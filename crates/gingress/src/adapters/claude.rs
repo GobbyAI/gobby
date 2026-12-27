@@ -8,7 +8,7 @@ use gobby_workflows::event::{
     HookEvent, HookEventType, HookResponse, SessionSource, TurnDisposition, WaitKind,
     WaitResolution, correlate_hook_lifecycle,
 };
-use gobby_workflows::normalize::{ShellError, normalize_tool_fields};
+use gobby_workflows::normalize::normalize_tool_fields;
 use gobby_workflows::seams::{CheckoutReads, NodeCheckoutBackend};
 use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, UtcOffset};
@@ -21,8 +21,9 @@ use super::degradation::{
     record_unsupported_response_fields,
 };
 use super::{
-    Adapter, AdapterKind, SessionMetadataOptions, copy_platform_session_metadata,
-    hook_event_timestamp, session_metadata_lines, system_message_has_session_banner,
+    Adapter, AdapterKind, SessionMetadataOptions, ToolNormalizationError,
+    copy_platform_session_metadata, hook_event_timestamp, session_metadata_lines,
+    system_message_has_session_banner,
 };
 use crate::envelope::{AdapterDelivery, truthy};
 
@@ -31,17 +32,6 @@ mod contract;
 pub use contract::spill_path;
 
 pub type ClaudeAdapterError = Box<dyn Error + Send + Sync>;
-
-#[derive(Debug)]
-struct ClaudeNormalizationError(ShellError);
-
-impl std::fmt::Display for ClaudeNormalizationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Claude tool normalization failed: {:?}", self.0)
-    }
-}
-
-impl Error for ClaudeNormalizationError {}
 
 type SpillReader<'a> = dyn Fn(&Path) -> io::Result<String> + 'a;
 type DegradationRecorder<'a> = dyn for<'event> Fn(AdapterDegradation<'event>) + 'a;
@@ -241,8 +231,12 @@ impl<B: NodeCheckoutBackend> Adapter for ClaudeAdapter<'_, '_, B> {
         }
         {
             let mut checkout = self.checkout.borrow_mut();
-            normalize_tool_fields(&mut **checkout, &mut data, true)
-                .map_err(ClaudeNormalizationError)?;
+            normalize_tool_fields(&mut **checkout, &mut data, true).map_err(|error| {
+                ToolNormalizationError {
+                    provider: "Claude",
+                    error,
+                }
+            })?;
         }
         if !data.get("prompt").is_some_and(truthy)
             && let Some(prompt) = data

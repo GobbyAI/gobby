@@ -314,6 +314,7 @@ impl DoorHandlers<'_> {
             .await?;
 
         let continuation = CompactContinuation {
+            pool: &handles.pool,
             worker: &*handles.worker_ops,
             deadline: self.deadline.into(),
         };

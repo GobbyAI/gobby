@@ -38,7 +38,7 @@ use crate::hook_handlers::{
             StartEffect,
             context_variables::{UserProfileReader, prepare_context_loss},
             handle_session_start,
-            native::NativeSessionStartResponse,
+            native::{NativeSessionStartResponse, SessionStartRuntime},
             startup_claim::ClaimOwner,
         },
     },
@@ -47,7 +47,7 @@ use crate::hook_handlers::{
 };
 use crate::lifecycle::worker_ops::{
     WorkerOps,
-    tests::{Answer, rig},
+    tests::{Answer, Loss, call_around_loss, leased_pool, rig},
 };
 
 const SESSION: Uuid = Uuid::from_u128(26581);
@@ -132,6 +132,7 @@ fn confirmed_session_start_worker_failure_completes_without_fallback() -> anyhow
         let (_sender, attached) = watch::channel(Some(rig.ops.clone()));
         let worker = WorkerOps::new(attached);
         let continuation = CompactContinuation {
+            pool: &pool,
             worker: &worker,
             deadline: Instant::now() + Duration::from_secs(3),
         };
@@ -324,6 +325,7 @@ fn grok_post_compact_worker_failure_completes_without_fallback() -> anyhow::Resu
         let (_sender, attached) = watch::channel(Some(rig.ops.clone()));
         let worker = WorkerOps::new(attached);
         let continuation = CompactContinuation {
+            pool: &pool,
             worker: &worker,
             deadline: Instant::now() + Duration::from_secs(3),
         };
@@ -448,4 +450,43 @@ fn delayed_provider_recovery_refuses_superseded_failure() -> anyhow::Result<()> 
         assert!(recovery_admitted(&pool, ADMITTED, current).await?);
         Ok(())
     })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_compact_continuation_sends_no_frame_after_the_lease_is_lost() {
+    let started = LifecycleRow {
+        identity: row(SessionSource::Droid),
+        parent_id: None,
+        agent_run_id: None,
+        transcript_path: None,
+        terminal_context: None,
+        admission: RowAdmission::Live,
+    };
+    for loss in [None].into_iter().chain(Loss::ALL.map(Some)) {
+        let rig = rig([
+            Answer::Held(Value::Null),
+            Answer::Reply(json!({"scheduled": true})),
+        ]);
+        let (pool, fence) = leased_pool();
+        let worker = WorkerOps::new(watch::channel(Some(rig.ops.clone())).1);
+        let continuation = CompactContinuation {
+            pool: &pool,
+            worker: &worker,
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let runtime = StartRuntime {
+            continuation: &continuation,
+            models: CatalogModels(&pool),
+        };
+
+        let call = runtime.schedule_compact_continuation(&started);
+        let (scheduled, sent) = call_around_loss(&rig, (&pool, &fence), loss, call).await;
+
+        assert_eq!(scheduled.is_ok(), loss.is_none(), "{loss:?}");
+        assert_eq!(
+            sent.len(),
+            usize::from(loss.is_none()),
+            "{loss:?}: {sent:?}"
+        );
+    }
 }

@@ -20,6 +20,7 @@ use gobby_sessions::hook_rows::{
 };
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::ports::TerminalBinding;
+use gobby_sessions::usage_ledger::write_session_usage_in;
 use serde_json::{Value, json};
 use support::{MACHINE, MARKER, PROJECT, SESSION, with_fixture, with_session};
 use tokio_postgres::error::SqlState;
@@ -32,6 +33,84 @@ fn collect_effects() -> (StatusSink, Arc<Mutex<Vec<StatusEffects>>>) {
         Arc::new(move |effect| effects.lock().expect("hook effects").push(effect))
     };
     (sink, effects)
+}
+
+#[test]
+fn update_rejects_invalid_status_even_for_a_missing_session() -> Result<()> {
+    with_session("active", async |pool| {
+        let (sink, effects) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let id = Uuid::new_v4();
+        let error = rows
+            .update(
+                id,
+                HookSessionPatch {
+                    status: Some("invalid-fixture-status"),
+                    ..HookSessionPatch::default()
+                },
+            )
+            .await
+            .expect_err("invalid status must fail before returning a missing row");
+        assert!(error.to_string().contains("Invalid session status"));
+        assert!(effects.lock().expect("hook effects").is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn usage_metadata_preserves_nullable_counts_and_rejects_negative_usage() -> Result<()> {
+    with_session("active", async |pool| {
+        pool.transaction(None, async |tx| -> Result<()> {
+            tx.execute(
+                "UPDATE sessions SET usage_input_tokens = NULL, usage_output_tokens = 9,
+                 usage_cache_creation_tokens = NULL, usage_cache_read_tokens = 4 WHERE id = $1",
+                &[&SESSION],
+            )
+            .await?;
+            assert_eq!(
+                write_session_usage_in(tx, SESSION, None, Some(9832), None).await?,
+                1
+            );
+            assert_eq!(
+                write_session_usage_in(tx, SESSION, None, None, Some("fixture-model")).await?,
+                1
+            );
+            let rejected = HookUsage {
+                output_tokens: -1,
+                ..HookUsage::default()
+            };
+            assert_eq!(
+                write_session_usage_in(tx, SESSION, Some(&rejected), Some(1), Some("refused"))
+                    .await?,
+                0,
+            );
+            assert_eq!(
+                write_session_usage_in(tx, SESSION, None, None, None).await?,
+                0
+            );
+            Ok(())
+        })
+        .await?;
+        let (sink, _) = collect_effects();
+        let rows = HookRows::new(&pool, &sink, None, MACHINE);
+        let row = rows.get(SESSION).await?.expect("usage row");
+        assert_eq!(row.usage_input_tokens, None);
+        assert_eq!(row.usage_output_tokens, Some(9));
+        assert_eq!(row.usage_cache_creation_tokens, None);
+        assert_eq!(row.usage_cache_read_tokens, Some(4));
+        assert_eq!(row.context_window, Some(9832));
+        assert_eq!(row.model.as_deref(), Some("fixture-model"));
+
+        rows.update_usage(SESSION, HookUsage::default()).await?;
+        let row = rows.get(SESSION).await?.expect("usage row");
+        assert_eq!(row.usage_input_tokens, Some(0));
+        assert_eq!(row.usage_output_tokens, Some(0));
+        assert_eq!(row.usage_cache_creation_tokens, Some(0));
+        assert_eq!(row.usage_cache_read_tokens, Some(0));
+        assert_eq!(row.context_window, Some(9832));
+        assert_eq!(row.model.as_deref(), Some("fixture-model"));
+        Ok(())
+    })
 }
 
 fn launch_request(expected_external_id: &str) -> HookLaunchBinding<'_> {

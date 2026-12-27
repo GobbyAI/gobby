@@ -17,11 +17,19 @@ use gobby_core::route_family::{BoxFut, RouteClaim, RouteFamily};
 
 mod admin;
 mod authority;
+pub mod feedback;
 pub mod hook_runtime;
 pub mod maintenance;
+pub mod metrics_tools;
 pub mod observations;
 pub mod resources;
 pub mod status;
+mod usage_ledger;
+
+pub use admin::collect_current_metrics;
+
+/// Monotonic process start shared by live metrics reads and periodic snapshots.
+pub struct MetricsStarted(pub std::time::Instant);
 
 /// The observability family and the state its start hook takes from the context.
 pub struct ObsFamily {

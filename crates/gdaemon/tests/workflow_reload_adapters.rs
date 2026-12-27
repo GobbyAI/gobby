@@ -199,7 +199,7 @@ fn http_family() -> &'static dyn RouteFamily<FrontDoorState> {
 }
 
 #[test]
-fn native_pipelines_family_claims_definition_routes_only() {
+fn pipelines_family_claims_definitions_and_executions_with_proxy_default() {
     let family = http_family();
     for (method, suffix) in [
         (Method::GET, ""),
@@ -233,6 +233,26 @@ fn native_pipelines_family_claims_definition_routes_only() {
     for (method, path) in [
         (Method::POST, "/api/pipelines/run"),
         (Method::GET, "/api/pipelines/executions"),
+        (Method::GET, "/api/pipelines/executions/search"),
+        (Method::GET, "/api/pipelines/execution-id"),
+        (Method::POST, "/api/pipelines/approve/token"),
+        (Method::POST, "/api/pipelines/reject/token"),
+    ] {
+        let (parts, _) = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(
+            family.claims(&parts),
+            "{} {} is unclaimed",
+            parts.method,
+            parts.uri
+        );
+    }
+    for (method, path) in [
+        (Method::GET, "/api/pipelines/run/extra"),
         (Method::PATCH, "/api/pipelines/definitions/id"),
         (Method::POST, "/api/pipelines/definitions/id/unknown"),
         (Method::GET, "/api/admin/workflows/reload"),

@@ -169,6 +169,7 @@ impl ReplayNative<'_> {
         };
         let status: StatusSink = Arc::new(|_| {});
         let continuation = CompactContinuation {
+            pool,
             worker: self.composition.worker,
             deadline: self.deadline.into(),
         };

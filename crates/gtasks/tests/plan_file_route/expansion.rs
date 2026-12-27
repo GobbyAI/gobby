@@ -1,13 +1,18 @@
 use super::*;
+use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
+use gobby_tasks::closure::{
+    ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
+};
 use gobby_tasks::mcp::expansion_candidate_fragments;
 
 const TOKEN: &str = "expansion-store-test";
-const TOOLS: [&str; 4] = [
+const TOOLS: [&str; 5] = [
     "get_expansion_run",
     "get_latest_expansion_run",
     "save_expansion_qa_result",
     "check_expansion_qa_result",
+    "validate_expansion_run",
 ];
 
 macro_rules! expansion_case {
@@ -23,6 +28,11 @@ macro_rules! expansion_case {
         )
     };
 }
+
+#[path = "expansion_output.rs"]
+mod output;
+#[path = "expansion_qa.rs"]
+mod qa;
 
 const CASES: [(&str, &str, &str); 12] = [
     expansion_case!("catalog_plans_mcp_get_expansion_run_completed"),
@@ -65,9 +75,31 @@ fn database(test: impl AsyncFnOnce(Client, Arc<Pool>) -> Result<()>) -> Result<(
     })
 }
 
+/// Lets every close pass.
+struct Allowing;
+
+impl ClosureEvaluator for Allowing {
+    fn evaluate<'a>(
+        &'a self,
+        _snapshot: &'a ClosureSnapshot,
+        _agent: &'a Value,
+        _rules: &'a [Value],
+    ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>> {
+        Box::pin(async {
+            Ok(ClosureDecision {
+                allowed: true,
+                blockers: Vec::new(),
+                policy_revision: "policy".into(),
+                snapshot_revision: "snapshot".into(),
+            })
+        })
+    }
+}
+
 fn expansion_registry(pool: Arc<Pool>) -> Result<ToolRegistry> {
     Ok(ToolRegistry::new(compose(expansion_candidate_fragments(
         pool,
+        Arc::new(Allowing),
     )))?)
 }
 
@@ -109,6 +141,75 @@ fn expansion_tools_are_dormant_and_listed_in_the_candidate() -> Result<()> {
         assert!(candidate.tool(OPS, tool).is_some(), "{tool} missing");
     }
     Ok(())
+}
+
+#[test]
+fn expansion_validation_reports_missing_compiled_and_applied_runs() -> Result<()> {
+    database(async |client, pool| {
+        const TOOL: &str = "validate_expansion_run";
+        let (name, recording, sql) =
+            expansion_case!("catalog_plans_mcp_get_expansion_run_compiled_auto_apply_off");
+        let case = parsed(recording);
+        let recorded_args = &case["invocation"]["arguments"];
+        let run_id = recorded_args["run_id"]
+            .as_str()
+            .context("recorded run ID")?;
+        let args = recorded_args.clone();
+        let registry = expansion_registry(pool)?;
+        let missing = registry
+            .call(OPS, TOOL, operator_context(None), args.clone())
+            .await?;
+        assert_eq!(
+            missing,
+            json!({"error": format!("Expansion run {run_id} not found")})
+        );
+
+        let project = seed_case(&client, name, sql).await?;
+        let compiled = registry
+            .call(OPS, TOOL, operator_context(Some(project)), args.clone())
+            .await?;
+        assert_eq!(
+            compiled,
+            json!({
+                "run_id": run_id,
+                "compiled": {
+                    "valid": true, "errors": [], "task_count": 1, "phase_count": 1,
+                    "plan_file": null
+                },
+                "applied": null
+            })
+        );
+
+        client
+            .execute(
+                "UPDATE expansion_runs
+                 SET status = 'completed', task_id_map_json = jsonb_build_object('task-1', parent_task_id)
+                 WHERE id = $1::text::uuid",
+                &[&run_id],
+            )
+            .await?;
+        let applied = registry
+            .call(OPS, TOOL, operator_context(Some(project)), args.clone())
+            .await?;
+        let mut expected = compiled;
+        expected["applied"] = json!({"valid": true, "errors": []});
+        assert_eq!(applied, expected);
+
+        client
+            .execute(
+                "UPDATE expansion_runs SET compiled_spec_json = NULL WHERE id = $1::text::uuid",
+                &[&run_id],
+            )
+            .await?;
+        let no_spec = registry
+            .call(OPS, TOOL, operator_context(Some(project)), args)
+            .await?;
+        assert_eq!(
+            no_spec,
+            json!({"error": format!("Expansion run {run_id} has no compiled spec")})
+        );
+        Ok(())
+    })
 }
 
 #[test]

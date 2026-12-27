@@ -1,0 +1,266 @@
+//! PostgreSQL persistence shared with the Python review evidence store.
+
+use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::Transaction;
+use serde_json::{Value, json};
+use tokio_postgres::Row;
+use uuid::Uuid;
+
+use super::{EvidenceError, SectionHash};
+
+#[derive(Debug)]
+pub struct ReviewEvidence {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub plan_path: String,
+    pub source_plan_path: Option<String>,
+    pub plan_hash: String,
+    pub sections: Vec<SectionHash>,
+    pub snapshot: Vec<u8>,
+    pub round_number: i32,
+    pub session_id: Option<Uuid>,
+    pub task_id: Option<Uuid>,
+    pub stage: Option<String>,
+    pub writer_session_id: Option<Uuid>,
+    pub coordinator_session_id: Option<Uuid>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub finalized_at: Option<DateTime<Utc>>,
+    pub expired_at: Option<DateTime<Utc>>,
+    pub round_result: Option<Value>,
+    pub approval_result: Option<Value>,
+    pub lesson_mint_status: Option<String>,
+    pub lesson_mint_detail: Option<Value>,
+    pub manifest_state: Option<String>,
+}
+
+impl ReviewEvidence {
+    fn from_row(row: Row) -> Result<Self, EvidenceError> {
+        let sections: Value = row.try_get("section_manifest")?;
+        let sections = serde_json::from_value(sections).map_err(|_| {
+            EvidenceError::refusal(
+                "invalid_evidence_row",
+                "stored review section manifest is invalid",
+            )
+        })?;
+        Ok(Self {
+            id: row.try_get("evidence_id")?,
+            project_id: row.try_get("project_id")?,
+            plan_path: row.try_get("plan_path")?,
+            source_plan_path: row.try_get("source_plan_path")?,
+            plan_hash: row.try_get("plan_hash")?,
+            sections,
+            snapshot: row.try_get("snapshot")?,
+            round_number: row.try_get("round_number")?,
+            session_id: row.try_get("session_id")?,
+            task_id: row.try_get("task_id")?,
+            stage: row.try_get("stage")?,
+            writer_session_id: row.try_get("static_writer_session_id")?,
+            coordinator_session_id: row.try_get("static_coordinator_session_id")?,
+            lease_expires_at: row.try_get("lease_expires_at")?,
+            finalized_at: row.try_get("finalized_at")?,
+            expired_at: row.try_get("expired_at")?,
+            round_result: row.try_get("round_result")?,
+            approval_result: row.try_get("approval_result")?,
+            lesson_mint_status: row.try_get("lesson_mint_status")?,
+            lesson_mint_detail: row.try_get("lesson_mint_detail")?,
+            manifest_state: row.try_get("manifest_state")?,
+        })
+    }
+
+    pub fn bound(&self) -> bool {
+        self.writer_session_id.is_some() && self.coordinator_session_id.is_some()
+    }
+
+    pub fn live(&self) -> bool {
+        self.finalized_at.is_none() && self.expired_at.is_none()
+    }
+
+    pub fn prepared_answer(&self) -> Value {
+        json!({
+            "ok": true,
+            "evidence_id": self.id.to_string(),
+            "plan_hash": self.plan_hash,
+            "sections": self.sections
+        })
+    }
+}
+
+/// Acquire the same per-plan transaction lock as Python, before taking evidence row locks.
+pub async fn lock_plan(
+    tx: &Transaction<'_>,
+    project: Uuid,
+    path: &str,
+) -> Result<(), EvidenceError> {
+    let key = format!("plan_review_evidence:{project}:{path}");
+    tx.query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+        .await?;
+    Ok(())
+}
+
+/// Project filtering makes an inaccessible evidence ID indistinguishable from a missing one.
+pub async fn evidence(
+    tx: &Transaction<'_>,
+    project: Uuid,
+    id: Uuid,
+    lock: bool,
+) -> Result<ReviewEvidence, EvidenceError> {
+    let statement = if lock {
+        "SELECT * FROM plan_review_evidence WHERE project_id = $1 AND evidence_id = $2 FOR UPDATE"
+    } else {
+        "SELECT * FROM plan_review_evidence WHERE project_id = $1 AND evidence_id = $2"
+    };
+    tx.query_opt(statement, &[&project, &id])
+        .await?
+        .map(ReviewEvidence::from_row)
+        .transpose()?
+        .ok_or_else(EvidenceError::not_found)
+}
+
+pub async fn attempts(
+    tx: &Transaction<'_>,
+    project: Uuid,
+    path: &str,
+) -> Result<Vec<ReviewEvidence>, EvidenceError> {
+    tx.query(
+        "SELECT * FROM plan_review_evidence WHERE project_id = $1 AND plan_path = $2
+         ORDER BY round_number, created_at, evidence_id",
+        &[&project, &path],
+    )
+    .await?
+    .into_iter()
+    .map(ReviewEvidence::from_row)
+    .collect()
+}
+
+pub async fn previous_finalized(
+    tx: &Transaction<'_>,
+    current: &ReviewEvidence,
+) -> Result<Option<ReviewEvidence>, EvidenceError> {
+    tx.query_opt(
+        "SELECT * FROM plan_review_evidence WHERE project_id = $1 AND plan_path = $2
+           AND round_number < $3 AND finalized_at IS NOT NULL AND expired_at IS NULL
+         ORDER BY round_number DESC, created_at DESC, evidence_id DESC LIMIT 1",
+        &[
+            &current.project_id,
+            &current.plan_path,
+            &current.round_number,
+        ],
+    )
+    .await?
+    .map(ReviewEvidence::from_row)
+    .transpose()
+}
+
+pub struct Capture<'a> {
+    pub project_id: Uuid,
+    pub session_id: Uuid,
+    pub plan_path: &'a str,
+    pub source_plan_path: &'a str,
+    pub plan_hash: &'a str,
+    pub sections: &'a [SectionHash],
+    pub snapshot: &'a [u8],
+    pub round_number: i32,
+}
+
+pub async fn insert(
+    tx: &Transaction<'_>,
+    capture: Capture<'_>,
+) -> Result<ReviewEvidence, EvidenceError> {
+    let id = Uuid::new_v4();
+    let sections = serde_json::to_value(capture.sections).map_err(|_| {
+        EvidenceError::refusal(
+            "invalid_evidence_row",
+            "review section manifest could not be encoded",
+        )
+    })?;
+    let row = tx
+        .query_one(
+            "INSERT INTO plan_review_evidence
+         (evidence_id, project_id, plan_path, source_plan_path, plan_hash, section_manifest,
+          snapshot, round_number, session_id, lease_expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW() + interval '2 hours')
+         RETURNING *",
+            &[
+                &id,
+                &capture.project_id,
+                &capture.plan_path,
+                &capture.source_plan_path,
+                &capture.plan_hash,
+                &sections,
+                &capture.snapshot,
+                &capture.round_number,
+                &capture.session_id,
+            ],
+        )
+        .await?;
+    ReviewEvidence::from_row(row)
+}
+
+pub async fn bind(
+    tx: &Transaction<'_>,
+    record: &ReviewEvidence,
+    writer: Uuid,
+    coordinator: Uuid,
+    source: &str,
+) -> Result<ReviewEvidence, EvidenceError> {
+    let row = tx
+        .query_one(
+            "UPDATE plan_review_evidence
+         SET static_writer_session_id = $2, static_coordinator_session_id = $3,
+             source_plan_path = COALESCE(source_plan_path, $4), lease_expires_at = NULL
+         WHERE evidence_id = $1 RETURNING *",
+            &[&record.id, &writer, &coordinator, &source],
+        )
+        .await?;
+    ReviewEvidence::from_row(row)
+}
+
+pub async fn expire(
+    tx: &Transaction<'_>,
+    record: &ReviewEvidence,
+) -> Result<ReviewEvidence, EvidenceError> {
+    let row = tx
+        .query_one(
+            "UPDATE plan_review_evidence SET expired_at = COALESCE(expired_at, NOW())
+         WHERE evidence_id = $1 RETURNING *",
+            &[&record.id],
+        )
+        .await?;
+    ReviewEvidence::from_row(row)
+}
+
+pub async fn finalize(
+    tx: &Transaction<'_>,
+    record: &ReviewEvidence,
+    result: &Value,
+) -> Result<ReviewEvidence, EvidenceError> {
+    let approval = result["verdict"] == "approved";
+    let row = tx
+        .query_one(
+            "UPDATE plan_review_evidence
+         SET round_result = $2, finalized_at = NOW(),
+             approval_result = CASE WHEN $3 THEN $2 ELSE approval_result END,
+             approved_at = CASE WHEN $3 THEN NOW() ELSE approved_at END,
+             lesson_mint_status = CASE WHEN $3 THEN 'pending' ELSE lesson_mint_status END
+         WHERE evidence_id = $1 RETURNING *",
+            &[&record.id, result, &approval],
+        )
+        .await?;
+    ReviewEvidence::from_row(row)
+}
+
+pub async fn mint_checkpoint(
+    tx: &Transaction<'_>,
+    record: &ReviewEvidence,
+    status: &str,
+    detail: &Value,
+) -> Result<ReviewEvidence, EvidenceError> {
+    let row = tx
+        .query_one(
+            "UPDATE plan_review_evidence SET lesson_mint_status = $2, lesson_mint_detail = $3
+         WHERE evidence_id = $1 RETURNING *",
+            &[&record.id, &status, detail],
+        )
+        .await?;
+    ReviewEvidence::from_row(row)
+}

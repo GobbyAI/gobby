@@ -268,7 +268,14 @@ fn sync_pinned_graph_file(
     pin: &pinned::PinAttempt,
 ) -> anyhow::Result<GraphFileSyncOutcome> {
     let written = code_graph::with_code_graph(ctx, |graph| {
-        pinned::sync_graph_attempt(graph, conn, &ctx.project_id, file_path, pin)
+        pinned::sync_graph_attempt(
+            graph,
+            conn,
+            &ctx.project_id,
+            file_path,
+            pin,
+            ctx.index_lease.as_ref(),
+        )
     })?;
     Ok(match written {
         Some(write) => GraphFileSyncOutcome::Synced {

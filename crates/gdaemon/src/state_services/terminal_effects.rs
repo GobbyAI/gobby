@@ -28,6 +28,8 @@ use crate::nodes::{HubNodes, internal_api};
 pub(crate) struct TerminalToolEffects<C> {
     pub ops: WorkerOps<C>,
     pub invoke_budget: Duration,
+    #[cfg(unix)]
+    pub native_gate: Option<Arc<crate::terminal_tools::target_gate::NativeTargetGate>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -61,6 +63,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
         Self {
             ops: self.ops.under_lease(pool),
             invoke_budget: self.invoke_budget,
+            #[cfg(unix)]
+            native_gate: self.native_gate.clone(),
         }
     }
 

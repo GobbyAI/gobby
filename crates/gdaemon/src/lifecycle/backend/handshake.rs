@@ -332,6 +332,10 @@ impl BackendSupervisor {
                             let deadline = Instant::now() + NOTICE;
                             match back_notices {
                                 BackNotices::Worker => {
+                                    let ops = match driver.serve_pool() {
+                                        Some(pool) => ops.under_lease(&pool),
+                                        None => ops,
+                                    };
                                     WorkerNotices::new(ops).send(Notice::Back, deadline).await
                                 }
                                 BackNotices::Mailbox { pool, machine_id } => {

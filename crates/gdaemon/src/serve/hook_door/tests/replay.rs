@@ -10,7 +10,7 @@ use gobby_ingress::{
     adapter_execution::AdapterOutcome,
     pipeline::{
         DispatchError,
-        receipt::{ReceiptPreparation, ReceiptRequest},
+        receipt::{AgyTurnBudget, ReceiptPreparation, ReceiptRequest},
     },
     receipt_store::HubReceiptPreparation,
 };
@@ -1279,7 +1279,7 @@ fn moved_bound_session_cannot_carry_prepare_or_spend_receipts() -> Result<()> {
             scope: EpochScope::Local,
             session_id: &session,
             envelope_id: ENVELOPE,
-            execution_num: Some(1),
+            agy_turn_budget: Some(AgyTurnBudget::Continue),
             staged_effects: &staged,
             skip_empty_receipt: false,
         };
@@ -1287,7 +1287,7 @@ fn moved_bound_session_cannot_carry_prepare_or_spend_receipts() -> Result<()> {
             .prepare_replay(
                 ReceiptRequest {
                     envelope_id: "n-1767225600000-previous",
-                    execution_num: None,
+                    agy_turn_budget: None,
                     ..request
                 },
                 scope,
@@ -1351,8 +1351,91 @@ fn moved_bound_session_cannot_carry_prepare_or_spend_receipts() -> Result<()> {
                 scope,
             )
             .await?
-            .context("fresh receipt with an admitted budget spend")?;
-        assert_eq!(fresh.force_continue_count, Some(1));
+            .context("fresh receipt from authorized replay")?;
+        assert_eq!(fresh.force_continue_count, None);
+        let spends: i64 = fixture
+            .pool
+            .transaction::<_, TransactionError, _>(None, async |tx| {
+                let row = tx
+                    .query_one(
+                        "SELECT count(*) FROM hook_force_continue_budgets WHERE session_id = $1",
+                        &[&SESSION],
+                    )
+                    .await?;
+                Ok(row.try_get(0)?)
+            })
+            .await?;
+        assert_eq!(spends, 0, "inbox replay never charges the session budget");
+        Ok(())
+    })
+}
+
+#[test]
+fn after_receipt_pruning_inbox_replay_cannot_reset_or_charge_the_turn() -> Result<()> {
+    with_hook_database(async |pool| {
+        let fixture = Fixture::new(pool).await?;
+        let store =
+            HubReceiptPreparation::new(Arc::clone(&fixture.pool), Arc::new(chrono::Utc::now));
+        let scope = binding().mutation_scope().context("bound delivery")?;
+        let session = SESSION.to_string();
+        let staged = StagedEffects::default();
+        let start = ReceiptRequest {
+            scope: EpochScope::Local,
+            session_id: &session,
+            envelope_id: "n-1767225600000-replay-start",
+            agy_turn_budget: Some(AgyTurnBudget::Start),
+            staged_effects: &staged,
+            skip_empty_receipt: false,
+        };
+        let charge = ReceiptRequest {
+            envelope_id: "n-1767225600001-replay-charge",
+            agy_turn_budget: Some(AgyTurnBudget::Continue),
+            ..start
+        };
+        assert!(store.prepare(start).await?.is_some());
+        assert_eq!(
+            store
+                .prepare(charge)
+                .await?
+                .and_then(|receipt| receipt.force_continue_count),
+            Some(1)
+        );
+        let aged = fixture
+            .pool
+            .transaction::<_, TransactionError, _>(None, async |tx| {
+                tx.execute(
+                    "UPDATE hook_receipt_effects
+                     SET state = 'acknowledged', transition_at = now() - interval '25 hours'
+                     WHERE session_id = $1",
+                    &[&SESSION],
+                )
+                .await
+            })
+            .await?;
+        assert_eq!(aged, 2);
+        let pruned =
+            gobby_ingress::maintenance::prune_hook_receipts(&fixture.pool, chrono::Utc::now(), 10)
+                .await?;
+        assert_eq!((pruned.deleted, pruned.budgets_deleted), (2, 0));
+
+        for request in [start, charge] {
+            let replay = store
+                .prepare_replay(request, scope)
+                .await?
+                .context("inbox receipt")?;
+            assert_eq!(replay.force_continue_count, None);
+            let used = fixture.pool.transaction::<_, TransactionError, _>(None, async |tx| {
+                let row = tx.query_one(
+                    "SELECT COALESCE(SUM(count), 0) FROM hook_force_continue_budgets WHERE session_id = $1",
+                    &[&SESSION],
+                ).await?;
+                Ok(row.try_get::<_, i64>(0)?)
+            }).await?;
+            assert_eq!(
+                used, 1,
+                "no turn reset or spend after pruning the replayed origin"
+            );
+        }
         Ok(())
     })
 }

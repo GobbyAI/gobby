@@ -19,6 +19,7 @@ use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableError;
+#[cfg(unix)]
 use gobby_sessions::composer::{ComposerRelease, ComposerReleasePort};
 use gobby_sessions::git_views::{CheckoutMode, CheckoutRead, CheckoutSession, Workspace};
 use gobby_sessions::http::{ReadServices, read_router};
@@ -32,10 +33,12 @@ use gobby_tasks::session_refs::{
     ClaimedIsolation, IsolationKind, claimed_isolations, closed_task_count, latest_landed_tip,
 };
 use gobby_templates::{DefinitionUnread, enabled_definition};
+#[cfg(unix)]
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
+#[cfg(unix)]
 use tokio::time::Instant;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
@@ -43,7 +46,14 @@ use uuid::Uuid;
 use super::admission::local::{BreakGlassRequest, break_glass_admits};
 use super::browser_testing::ObservedPeer;
 use super::{FrontDoorState, ws};
-use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, INVOKE_DEADLINE, Request};
+#[cfg(unix)]
+use crate::lifecycle::worker_channel::WorkerLink;
+#[cfg(unix)]
+use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
+use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
+#[cfg(unix)]
+use crate::lifecycle::worker_handshake::WorkerChannel;
+#[cfg(unix)]
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::periodic::driver::Backoff;
 use crate::sessions_ports::{
@@ -476,8 +486,13 @@ impl TaskRead for PoolTaskRead {
     }
 }
 
-struct WorkerComposer(WorkerOps);
+#[cfg(unix)]
+struct WorkerComposer<C = WorkerLink> {
+    worker: WorkerOps<C>,
+    pool: Arc<Pool>,
+}
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum WorkerComposerResult {
@@ -485,41 +500,76 @@ enum WorkerComposerResult {
     Refused { error_code: String, error: String },
 }
 
-impl ComposerRelease for WorkerComposer {
+#[cfg(unix)]
+impl<C: WorkerChannel + Send + Sync + 'static> WorkerComposer<C> {
+    /// Asks the worker for the release, under the caller's lease.
+    async fn ask(
+        &self,
+        session_id: &str,
+        caller_session_id: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
+        let reply = self
+            .worker
+            .under_lease(&self.pool)
+            .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "Terminal manager not available",
+                )
+            })?;
+        match serde_json::from_value(reply).map_err(DomainError::internal)? {
+            WorkerComposerResult::Released(terminal) => Ok(terminal),
+            WorkerComposerResult::Refused { error_code, error } => {
+                let class = match error_code.as_str() {
+                    "self_release" => DomainErrorClass::Forbidden,
+                    "no_live_terminal" => DomainErrorClass::Missing,
+                    "ledger_unavailable" => DomainErrorClass::Unavailable,
+                    _ => DomainErrorClass::Internal,
+                };
+                Err(DomainError::new(class, error).with_detail(json!({"error_code": error_code})))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<C: WorkerChannel + Send + Sync + 'static> ComposerRelease for WorkerComposer<C> {
     fn release<'a>(
         &'a self,
         session_id: &'a str,
         caller_session_id: Option<&'a str>,
     ) -> BoxFut<'a, Result<String, DomainError>> {
         Box::pin(async move {
-            let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
-            let reply = self
-                .0
-                .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
-                .await
-                .map_err(|_| {
-                    DomainError::new(
-                        DomainErrorClass::Unavailable,
-                        "Terminal manager not available",
-                    )
-                })?;
-            match serde_json::from_value(reply).map_err(DomainError::internal)? {
-                WorkerComposerResult::Released(terminal) => Ok(terminal),
-                WorkerComposerResult::Refused { error_code, error } => {
-                    let class = match error_code.as_str() {
-                        "self_release" => DomainErrorClass::Forbidden,
-                        "no_live_terminal" => DomainErrorClass::Missing,
-                        "ledger_unavailable" => DomainErrorClass::Unavailable,
-                        _ => DomainErrorClass::Internal,
-                    };
-                    Err(DomainError::new(class, error)
-                        .with_detail(json!({"error_code": error_code})))
-                }
+            let bound = crate::terminal_tools::terminal_for_session(
+                &self.pool, session_id, None, "", None, false,
+            )
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "Terminal manager not available",
+                )
+            })?;
+            if bound.is_none() {
+                return Err(DomainError::new(
+                    DomainErrorClass::Missing,
+                    format!("Session {session_id} has no live terminal"),
+                )
+                .with_detail(json!({"error_code": "no_live_terminal"})));
             }
+            self.ask(session_id, caller_session_id).await
         })
     }
 }
 
-pub(crate) fn composer_worker(worker: WorkerOps) -> ComposerReleasePort {
-    ComposerReleasePort(Arc::new(WorkerComposer(worker)))
+#[cfg(unix)]
+pub(crate) fn composer_worker(worker: WorkerOps, pool: Arc<Pool>) -> ComposerReleasePort {
+    ComposerReleasePort(Arc::new(WorkerComposer { worker, pool }))
 }
+
+#[cfg(all(test, unix))]
+#[path = "sessions/lost_lease_tests.rs"]
+mod lost_lease_tests;

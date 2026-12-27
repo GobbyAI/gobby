@@ -29,7 +29,7 @@ use gobby_comms::adapter::{
 };
 use gobby_comms::attachment_send::ATTACHMENT_CAP_KEY;
 use gobby_comms::attachment_send::operator::{
-    DAEMON_RUN_REFUSED, DirectoryCall, InstalledAgent, OperatorDirectory,
+    DAEMON_RUN_REFUSED, DirectoryCall, InstalledAgent, OperatorDirectory, OperatorIdentity,
 };
 use gobby_comms::attachment_send::roots::AttachmentScope;
 use gobby_comms::attachment_send::tools::SendAttachmentTools;
@@ -492,6 +492,7 @@ impl OperatorDirectory for Operator {
         self.answer(Some(InstalledAgent {
             enabled: true,
             operator_messaging: true,
+            communications_admin: false,
         }))
     }
     fn channels<'a>(&'a self) -> DirectoryCall<'a, Vec<ChannelConfig>> {
@@ -500,13 +501,13 @@ impl OperatorDirectory for Operator {
     fn active_channel<'a>(&'a self, _: &'a str) -> DirectoryCall<'a, Option<ChannelConfig>> {
         self.answer(Some(self.channel.clone()))
     }
-    fn identity_metadata<'a>(
-        &'a self,
-        _: Uuid,
-        _: &'a str,
-    ) -> DirectoryCall<'a, Option<Map<String, Value>>> {
-        let dm = Map::from_iter([("telegram_dm_conversation_id".into(), json!(OPERATOR_CHAT))]);
-        self.answer(Some(dm))
+    fn identity<'a>(&'a self, _: Uuid, _: &'a str) -> DirectoryCall<'a, Option<OperatorIdentity>> {
+        let metadata =
+            Map::from_iter([("telegram_dm_conversation_id".into(), json!(OPERATOR_CHAT))]);
+        self.answer(Some(OperatorIdentity {
+            id: Uuid::from_u128(1),
+            metadata,
+        }))
     }
 }
 

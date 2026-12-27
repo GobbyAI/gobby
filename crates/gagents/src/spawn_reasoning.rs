@@ -44,6 +44,18 @@ pub enum SpawnReasoningStatus {
     UnsupportedModel,
 }
 
+impl SpawnReasoningStatus {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotRequested => "not_requested",
+            Self::Applied => "applied",
+            Self::Unverified => "unverified",
+            Self::UnsupportedProvider => "unsupported_provider",
+            Self::UnsupportedModel => "unsupported_model",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct SpawnReasoningResolution {
     pub requested_effort: Option<String>,

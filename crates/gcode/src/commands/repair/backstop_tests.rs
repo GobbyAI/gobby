@@ -471,6 +471,7 @@ mod serial_db {
             overlay,
             path,
             &attempt,
+            None,
         )?
         .ok_or_else(|| anyhow::anyhow!("the projection of the pin of {path} was superseded"))?;
         Ok(())

@@ -2,8 +2,10 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use gobby_core::postgres_pool::Pool;
-use gobby_workflows::definitions::{InstalledProjectPolicyError, read_installed_project_policy};
+use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_workflows::definitions::{
+    InstalledProjectPolicyError, read_installed_project_policy, read_installed_project_policy_in,
+};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -54,11 +56,26 @@ pub async fn read_model_policy(
 ) -> Result<ProjectModelPolicy, ProjectModelPolicyError> {
     let policy = read_installed_project_policy(pool, project_id)
         .await
-        .map_err(|error| match error {
-            InstalledProjectPolicyError::Unavailable => ProjectModelPolicyError::Unavailable,
-            InstalledProjectPolicyError::InvalidPolicy => ProjectModelPolicyError::InvalidPolicy,
-        })?;
+        .map_err(policy_error)?;
     model_defaults(&policy)
+}
+
+/// Resolve the launch model policy in the caller's transaction snapshot.
+pub async fn read_model_policy_in(
+    tx: &Transaction<'_>,
+    project_id: Option<Uuid>,
+) -> Result<ProjectModelPolicy, ProjectModelPolicyError> {
+    let policy = read_installed_project_policy_in(tx, project_id)
+        .await
+        .map_err(policy_error)?;
+    model_defaults(&policy)
+}
+
+fn policy_error(error: InstalledProjectPolicyError) -> ProjectModelPolicyError {
+    match error {
+        InstalledProjectPolicyError::Unavailable => ProjectModelPolicyError::Unavailable,
+        InstalledProjectPolicyError::InvalidPolicy => ProjectModelPolicyError::InvalidPolicy,
+    }
 }
 
 fn model_defaults(

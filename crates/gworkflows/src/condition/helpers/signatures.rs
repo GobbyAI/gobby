@@ -169,6 +169,7 @@ const SIGNATURES: &[(&str, &[Param])] = &[
             required("provider"),
             optional("artifact_path"),
             optional("require_current_artifact"),
+            optional("plan_files"),
         ],
     ),
     (

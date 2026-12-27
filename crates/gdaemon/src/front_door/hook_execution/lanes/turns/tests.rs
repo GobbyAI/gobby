@@ -44,6 +44,8 @@ use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
 #[path = "tests/hung_worker.rs"]
 mod hung_worker;
+#[path = "tests/lost_lease.rs"]
+mod lost_lease;
 
 const OWNER: &str = "0b5c6d7e-8f90-4a1b-8c2d-3e4f5a6b7c8d";
 const MACHINE: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";

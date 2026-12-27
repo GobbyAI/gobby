@@ -87,6 +87,8 @@ impl MailboxNotices {
             pool: Arc::clone(&pool),
             #[cfg(unix)]
             worker_ops,
+            #[cfg(not(unix))]
+            worker_ops: std::marker::PhantomData::<crate::lifecycle::worker_channel::WorkerLink>,
             #[cfg(unix)]
             notice: true,
         };

@@ -21,6 +21,11 @@ pub enum ManifestError {
     EmptyComponent(&'static str),
     #[error("coverage manifest path already belongs to a different identity")]
     ForeignIdentity,
+    #[error(
+        "coverage manifest identity already exists with plan hash '{existing}'; \
+         new hash is '{new}'"
+    )]
+    HashCollision { existing: String, new: String },
     #[error("the coverage manifest cannot be encoded")]
     Encoding(#[source] serde_yaml::Error),
 }
@@ -144,17 +149,18 @@ fn preserve_rows(payload: &mut Value, existing: &Value) {
 }
 
 /// Publish an evaluated report under the plan guard. Recheck the input plan and any prior
-/// manifest immediately before replacing the YAML.
+/// manifest immediately before replacing the YAML. Only `regenerate` replaces a manifest of
+/// another plan hash or without a readable identity, and carries stable rows over.
 pub fn publish_coverage(
     folder: &PlanFolder,
     plan: &Path,
     plan_bytes: &[u8],
     record: &PlanRecord,
     mut payload: Value,
+    regenerate: bool,
 ) -> Result<PathBuf, ManifestError> {
-    if !identity_matches(&payload, record)?
-        || payload["header"]["plan_hash"] != record.plan_hash.as_deref().unwrap_or_default()
-    {
+    let new_hash = record.plan_hash.as_deref().unwrap_or_default();
+    if !identity_matches(&payload, record)? || payload["header"]["plan_hash"] != new_hash {
         return Err(ManifestError::ForeignIdentity);
     }
     let target = path(record)?;
@@ -163,10 +169,18 @@ pub fn publish_coverage(
     let existing = stored_manifest(previous.as_deref());
     let audit = match existing.as_ref() {
         Some(old) if identity_matches(old, record)? => {
-            preserve_rows(&mut payload, old);
             let old_hash = old["header"]["plan_hash"].as_str().unwrap_or_default();
-            (old_hash != record.plan_hash.as_deref().unwrap_or_default()).then_some(old_hash)
+            if regenerate {
+                preserve_rows(&mut payload, old);
+            } else if old_hash != new_hash {
+                return Err(ManifestError::HashCollision {
+                    existing: old_hash.to_owned(),
+                    new: new_hash.to_owned(),
+                });
+            }
+            (old_hash != new_hash).then_some(old_hash)
         }
+        _ if previous.is_some() && !regenerate => return Err(ManifestError::ForeignIdentity),
         _ => previous.as_ref().map(|_| "invalid-manifest"),
     };
     let rendered = serde_yaml::to_string(&payload).map_err(ManifestError::Encoding)?;
