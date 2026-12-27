@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use gobby_daemon as daemon;
 mod admission_fixes;
 mod admitted_identity;
+mod bearer_activation;
 mod blockers;
 mod marker_oracle;
 mod redaction;
@@ -403,17 +404,18 @@ async fn browser_refusal(case: &Case, builder: axum::http::request::Builder) {
 }
 
 #[tokio::test]
-async fn bearer_with_browser_cookie_on_restart_refused_403_without_port_call() {
+async fn bearer_activation_browser_testing_cookie_first() {
     let case = Case::new(Script::default());
-    browser_refusal(
-        &case,
-        bearer(RESTART_PATH, AGENT, "Bearer").header(COOKIE, browser_cookie("live")),
-    )
-    .await;
+    let request = bearer(RESTART_PATH, AGENT, "Bearer").header(COOKIE, browser_cookie("live"));
+    assert_eq!(
+        case.refuse(request, StatusCode::FORBIDDEN).await,
+        json!({"error":"Request rejected","code":"browser_authority_refused"})
+    );
+    case.assert_no_port_call();
 }
 
 #[tokio::test]
-async fn bearer_with_valid_break_glass_on_restart_is_break_glass_without_port_call() {
+async fn bearer_activation_break_glass_no_port_call() {
     let case = Case::new(Script::default());
     let credential = read_break_glass(case.home.path());
     let request = bearer(RESTART_PATH, AGENT, "Bearer")
@@ -434,8 +436,15 @@ async fn second_authorization_refusal(path: &str) {
 }
 
 #[tokio::test]
-async fn second_authorization_header_with_agent_bearer_on_restart_refused_without_port_call() {
-    second_authorization_refusal(RESTART_PATH).await;
+async fn bearer_activation_multiple_authorization_values_presence_refusal() {
+    let case = Case::new(Script::default());
+    let request =
+        bearer(RESTART_PATH, &key(), "Bearer").header(AUTHORIZATION, format!("Bearer {AGENT}"));
+    assert_eq!(
+        case.refuse(request, StatusCode::FORBIDDEN).await,
+        json!({"detail": MANAGED_ACTIVATION_REFUSED})
+    );
+    case.assert_no_port_call();
 }
 
 #[tokio::test]
