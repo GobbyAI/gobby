@@ -356,6 +356,19 @@ pub(super) async fn seed_case(
                     return Err(format!("{name}: principal label {label:?} is seeded twice"));
                 }
             }
+            "sql" => {
+                let file = body.as_str().unwrap_or_default();
+                if Path::new(file).file_name().and_then(|part| part.to_str()) != Some(file) {
+                    return Err(format!("{name}: a SQL seed names one corpus file"));
+                }
+                let path = crate::http_replay::v3_manifest()
+                    .with_file_name("seeds")
+                    .join(file);
+                let statements = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+                db.batch_execute(&statements)
+                    .await
+                    .map_err(sql_error("run a SQL seed"))?;
+            }
             other => return Err(format!("{name}: the {other} seed has no native step")),
         }
     }
@@ -381,13 +394,19 @@ async fn seed_principal(
     ) {
         return Err(format!("{name}: the {kind} principal has no native seed"));
     }
-    if body.get("fixed_session").is_some() || body.get("project").is_some() {
+    if body.get("project").is_some() {
         return Err(format!(
-            "{name}: a fixed-session or other-project principal has no native seed"
+            "{name}: an other-project principal has no native seed"
         ));
     }
     let source = body["source"].as_str().unwrap_or("claude");
-    let session_id = Uuid::new_v4().to_string();
+    // `recorder_v3_seeds.fixed_session_id`.
+    let session_id = if body["fixed_session"].as_bool().unwrap_or(false) {
+        Uuid::new_v5(&PILOT_NS, format!("{name}/{label}/session").as_bytes())
+    } else {
+        Uuid::new_v4()
+    }
+    .to_string();
     db.execute(
         "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, seq_num) \
          SELECT $1::text::uuid, $2, $3::text::uuid, $4, $5::text::uuid, 'active', \

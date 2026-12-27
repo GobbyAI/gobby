@@ -199,9 +199,9 @@ fn perform(action: Action) -> Result<Option<String>, String> {
     })
 }
 
-/// An interrupt ends the compose run with its children. Compose has its own process group, so
-/// the terminal's signal does not reach it.
-fn cancel_on_signal(cancel: CancelSignal) {
+/// An interrupt ends the docker command with its children. The command has its own process group,
+/// so the terminal's signal does not reach it.
+pub(super) fn cancel_on_signal(cancel: CancelSignal) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -226,8 +226,8 @@ fn cancel_on_signal(cancel: CancelSignal) {
 }
 
 /// The hub that the operator's bootstrap file names.
-struct OperatorHub<'a> {
-    home: &'a Path,
+pub(super) struct OperatorHub<'a> {
+    pub(super) home: &'a Path,
 }
 
 impl OperatorHub<'_> {
@@ -238,7 +238,7 @@ impl OperatorHub<'_> {
             .ok_or_else(|| "bootstrap.yaml has no database_url".into())
     }
 
-    fn pool(&self) -> Result<Arc<gobby_core::postgres_pool::Pool>, String> {
+    pub(super) fn pool(&self) -> Result<Arc<gobby_core::postgres_pool::Pool>, String> {
         native_pools::build_serve(&self.database_url()?)
             .map(Arc::new)
             .map_err(|_| "the hub's database_url cannot be used".into())

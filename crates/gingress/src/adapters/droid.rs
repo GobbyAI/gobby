@@ -22,7 +22,7 @@ use super::degradation::{
     AdapterDegradation, ContextEffect, ContextError, ContextPiece, page_context,
 };
 use super::help_routing::{HelpRouting, SkillExpansion};
-use super::{copy_platform_session_metadata, hook_event_timestamp};
+use super::{ToolNormalizationError, copy_platform_session_metadata, hook_event_timestamp};
 use crate::envelope::{AdapterDelivery, python_strip, truthy};
 
 mod contract;
@@ -295,7 +295,11 @@ fn normalize_event_data<B: NodeCheckoutBackend>(
         data.insert("tool_name".into(), Value::from("Bash"));
     }
     normalize_tool_fields(checkout, &mut data, false)
-        .map_err(|error| io::Error::other(format!("Droid tool normalization failed: {error:?}")))?;
+        .map_err(|error| ToolNormalizationError {
+            provider: "Droid",
+            error,
+        })
+        .map_err(io::Error::other)?;
     if !explicit_is_error {
         data.remove("is_error");
     }

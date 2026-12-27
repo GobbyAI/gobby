@@ -665,8 +665,7 @@ fn consume_step_approval_approves_once_and_clears_token() {
         return;
     };
     let execution = fixture.execution(PROJECT, "alpha-pipeline", "waiting_approval", None, 10.0);
-    // Already past its timeout: Python's consume has no expiry predicate.
-    let id = fixture.waiting_step(execution, "step-gate", "token-approve", 300.0, 10);
+    let id = fixture.waiting_step(execution, "step-gate", "token-approve", 300.0, 600);
     fixture.set_step(
         id,
         "error = 'stale error', output_json = '{\"kept\": true}'",
@@ -710,6 +709,39 @@ fn consume_step_approval_approves_once_and_clears_token() {
         fixture.run(store.get_step_by_approval_token("token-approve")),
         Ok(None)
     );
+}
+
+#[test]
+fn consume_step_approval_refuses_overdue_decisions_without_changing_the_step() {
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
+    let execution = fixture.execution(PROJECT, "alpha-pipeline", "waiting_approval", None, 10.0);
+    let id = fixture.waiting_step(execution, "step-gate", "token-overdue", 300.0, 10);
+    let before = fixture.step_row(id).expect("overdue step exists");
+    let store = fixture.store(Some(PROJECT));
+
+    assert_eq!(
+        fixture.run(store.consume_step_approval(
+            "token-overdue",
+            StepStatus::Pending,
+            Some("operator-one"),
+            None,
+        )),
+        Ok(None)
+    );
+    assert_eq!(fixture.step_row(id).as_ref(), Some(&before));
+
+    assert_eq!(
+        fixture.run(store.consume_step_approval(
+            "token-overdue",
+            StepStatus::Failed,
+            Some("operator-two"),
+            Some("late rejection"),
+        )),
+        Ok(None)
+    );
+    assert_eq!(fixture.step_row(id).as_ref(), Some(&before));
 }
 
 #[test]

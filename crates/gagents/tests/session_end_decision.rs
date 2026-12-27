@@ -20,6 +20,7 @@ fn facts() -> SessionEndFacts<'static> {
         run_counters: [0, 0],
         session_counters: [0, 0],
         transcript_counters: None,
+        transcript_cut: false,
         attested_turns: 0,
         closed_task: None,
         incomplete_step: None,
@@ -446,4 +447,70 @@ fn python_whitespace_and_line_separators_are_matched() {
             0
         )
     );
+}
+
+const UNKNOWN: &str = "Agent transcript could not be counted in time, activity unknown";
+
+fn left(text: &'static str) -> SessionEndFacts<'static> {
+    SessionEndFacts {
+        session: ResultSources {
+            summary_markdown: Some(text),
+            last_assistant_content: None,
+        },
+        ..facts()
+    }
+}
+
+/// #27453, no Python counterpart: a count cut for lack of time never reads as no activity. A result
+/// completes the run, unless it is an auth prompt, and the failure text carries none of it.
+#[test]
+fn a_cut_count_leaves_the_activity_unknown() {
+    let cut = |text| SessionEndFacts {
+        transcript_cut: true,
+        ..left(text)
+    };
+    assert_eq!(decide_session_end(&cut("done")), complete("done", 0, 0));
+    for text in ["", " \n\u{1c}", "Not authenticated"] {
+        assert_eq!(decide_session_end(&cut(text)), fail(UNKNOWN, text, 0, 0));
+    }
+
+    let closed_task = Some(closed(Some(7), 0, None));
+    let counted = SessionEndFacts {
+        closed_task,
+        ..left("")
+    };
+    let unknown = SessionEndFacts {
+        closed_task,
+        ..cut("")
+    };
+    let decision = decide_session_end(&unknown);
+    assert_eq!(decision.action, SessionEndAction::Complete);
+    assert_eq!(decision, decide_session_end(&counted));
+}
+
+/// An unfinished step fails the run whatever the count. Only a cut count says that the activity is
+/// unknown; a finished count of nothing keeps the no-activity text.
+#[test]
+fn an_unfinished_step_names_what_the_count_found() {
+    let step = Some(IncompleteStep {
+        workflow_name: "wf",
+        current_step: Some("polish"),
+        exit_condition: None,
+        eval_error: None,
+    });
+    let line = format!("{STEP}; workflow=wf; current_step=polish; exit_condition=<none>");
+    for (transcript_cut, activity) in [
+        (true, UNKNOWN.to_owned()),
+        (false, format!("{NO_ACTIVITY} - last pane output:\npartial")),
+    ] {
+        let facts = SessionEndFacts {
+            transcript_cut,
+            incomplete_step: step,
+            ..left("partial")
+        };
+        assert_eq!(
+            decide_session_end(&facts),
+            fail(&format!("{line}\n\n{activity}"), "partial", 0, 0)
+        );
+    }
 }

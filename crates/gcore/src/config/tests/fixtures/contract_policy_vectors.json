@@ -2172,6 +2172,46 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.codex_window_code_lifetime_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.codex_window_failed_proofs",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.codex_window_panes_at_once",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.codex_window_screen_lines",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.codex_window_search_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.compact_ghost_wait_seconds",
       "public": "plain",
       "removed": false
@@ -3933,6 +3973,14 @@
       "export": "plain",
       "identityField": null,
       "key": "terminal_host.socket_dir",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "terminal_host.write_ack_timeout_seconds",
       "public": "plain",
       "removed": false
     },

@@ -141,6 +141,37 @@ pub fn spawn_host_binary(
     env: &[(&str, &str)],
     removed: &[&str],
 ) -> HostProc {
+    start_host(
+        host_command(binary, socket_dir, extra, env, removed),
+        socket_dir,
+    )
+}
+
+/// Spawns `binary` as a host that leads a session of its own, so a signal sent
+/// to the host's session cannot reach the test runner.
+pub fn spawn_host_in_own_session(binary: &Path, socket_dir: &Path) -> HostProc {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = host_command(binary, socket_dir, &[], &[], &[]);
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    start_host(cmd, socket_dir)
+}
+
+fn host_command(
+    binary: &Path,
+    socket_dir: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+    removed: &[&str],
+) -> Command {
     let log_path = socket_dir.join("gterm.log");
     let token_path = socket_dir.join("bootstrap.yaml");
     if !token_path.exists() {
@@ -166,6 +197,10 @@ pub fn spawn_host_binary(
     for name in removed {
         cmd.env_remove(name);
     }
+    cmd
+}
+
+fn start_host(mut cmd: Command, socket_dir: &Path) -> HostProc {
     let child = cmd.spawn().expect("spawn gterm host");
     std::fs::write(socket_dir.join(SPAWN_PID_FILE), child.id().to_string())
         .expect("record spawned host pid");

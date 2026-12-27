@@ -104,7 +104,11 @@ async fn record(State(state): State<Arc<Mutex<HubState>>>, request: Request) -> 
     let (parts, body) = request.into_parts();
     // Admit oversized hook fixtures so ingress, rather than this fake, rejects them.
     let bytes = axum::body::to_bytes(body, 32 * 1024 * 1024).await.unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
     let path = parts.uri.path().to_owned();
     let (status, body, barrier) = {
         let mut state = state.lock().unwrap();

@@ -374,7 +374,7 @@ mod serial_db {
         let mut conn = connect(&database_url());
         let fence = WriteFence::new("bm25-repair-unseeded-deployment", 1);
 
-        let outcome = reindex(&mut conn, REQUIRED_INDEXES[0], Some(&fence));
+        let outcome = reindex(&mut conn, REQUIRED_INDEXES[0], Some(&fence), &|| true);
 
         assert!(
             matches!(outcome, Err(ReindexError::Stale(_))),
@@ -387,7 +387,7 @@ mod serial_db {
     fn reindex_reports_the_postgres_refusal_text() {
         let mut conn = connect(&database_url());
 
-        let outcome = reindex(&mut conn, "public.bm25_repair_absent_index", None);
+        let outcome = reindex(&mut conn, "public.bm25_repair_absent_index", None, &|| true);
 
         match outcome {
             Err(ReindexError::Failed(text)) => assert_eq!(
@@ -404,7 +404,7 @@ mod serial_db {
         let mut conn = connect(&database_url());
         let before = relfilenode(&mut conn, REQUIRED_INDEXES[1]);
 
-        let outcome = reindex(&mut conn, REQUIRED_INDEXES[1], None);
+        let outcome = reindex(&mut conn, REQUIRED_INDEXES[1], None, &|| true);
 
         assert!(outcome.is_ok(), "{outcome:?}");
         assert_ne!(

@@ -52,6 +52,15 @@ class TerminalHostConfig(BaseModel):
         gt=0,
         description="Maximum wait for the host to acknowledge a frame attachment.",
     )
+    write_ack_timeout_seconds: float = Field(
+        default=6.0,
+        gt=0,
+        le=30,
+        description=(
+            "Control write admission and acknowledgement budgets in seconds. "
+            "The acknowledgement budget also includes the batch's longest scheduled delay."
+        ),
+    )
     max_attachments_per_terminal: int = Field(
         default=32,
         ge=1,

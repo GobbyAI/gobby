@@ -1,5 +1,7 @@
 use anyhow::Context;
+use gobby_core::write_fence::{WriteFence, sync};
 use postgres::Client;
+use std::sync::Arc;
 
 use crate::schema;
 
@@ -16,6 +18,114 @@ pub use local_callee::*;
 pub use pin_gaps::*;
 pub use queries::*;
 pub use resolution::*;
+
+/// Daemon indexing also checks local admission. A managed child uses the
+/// capability-scoped database function to check the inherited fence.
+/// For a child, the database detects epoch rotation. The launcher owns stop
+/// and reaping when local daemon authority ends independently of that epoch.
+#[derive(Clone)]
+pub struct IndexLease {
+    fence: WriteFence,
+    active: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl std::fmt::Debug for IndexLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IndexLease")
+    }
+}
+
+impl IndexLease {
+    pub fn new(fence: WriteFence, active: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            fence,
+            active: Some(Arc::new(active)),
+        }
+    }
+
+    pub(crate) fn for_child(fence: WriteFence) -> Self {
+        Self {
+            fence,
+            active: None,
+        }
+    }
+
+    pub fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.active.as_ref().is_none_or(|active| active()),
+            "lost lease"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn guard(&self, tx: &mut postgres::Transaction<'_>) -> anyhow::Result<()> {
+        self.check()?;
+        if self.active.is_none() {
+            let refused = |_| anyhow::anyhow!("code index write fence refused");
+            bound_index_lock_wait(tx).map_err(refused)?;
+            let admitted: Option<bool> = tx
+                .query_one(
+                    "SELECT public.gobby_admit_code_index_write($1, $2)",
+                    &[&self.fence.token(), &self.fence.epoch()],
+                )
+                .and_then(|row| row.try_get(0))
+                .map_err(refused)?;
+            anyhow::ensure!(admitted == Some(true), "code index write fence refused");
+            return Ok(());
+        }
+        bound_index_lock_wait(tx)?;
+        sync::guard(tx, &self.fence)?;
+        self.check()
+    }
+
+    /// Check before an external effect and release the lock before starting it.
+    /// An effect already sent to a remote store cannot be rolled back here.
+    pub fn admit(&self, conn: &mut Client) -> anyhow::Result<()> {
+        transaction(conn, Some(self))?.rollback()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn transaction<'a>(
+    conn: &'a mut Client,
+    lease: Option<&IndexLease>,
+) -> anyhow::Result<postgres::Transaction<'a>> {
+    let Some(lease) = lease else {
+        return Ok(conn.transaction()?);
+    };
+    let mut tx = read_committed_transaction(conn)?;
+    lease.guard(&mut tx)?;
+    Ok(tx)
+}
+
+pub(crate) fn write_index<T>(
+    conn: &mut Client,
+    lease: Option<&IndexLease>,
+    write: impl FnOnce(&mut postgres::Transaction<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut tx = transaction(conn, lease)?;
+    let value = write(&mut tx)?;
+    if let Some(lease) = lease {
+        lease.check()?;
+    }
+    tx.commit()?;
+    Ok(value)
+}
+
+fn read_committed_transaction(
+    conn: &mut Client,
+) -> Result<postgres::Transaction<'_>, postgres::Error> {
+    conn.build_transaction()
+        .isolation_level(postgres::IsolationLevel::ReadCommitted)
+        .start()
+}
+
+pub(crate) fn bound_index_lock_wait(
+    tx: &mut postgres::Transaction<'_>,
+) -> Result<(), postgres::Error> {
+    // Match the freshness write path's bound so a row lock cannot strand a worker.
+    tx.batch_execute("SET LOCAL lock_timeout = '5s'")
+}
 
 /// Open a connection for command paths that may write to the hub.
 ///

@@ -325,13 +325,22 @@ pub(crate) fn rebuild_payload(
         let file_paths = db::list_indexed_file_paths(&mut conn, &ctx.project_id, &ctx.machine_id)?;
         let mut from_scratch = full || !lifecycle.collection_exists()?;
         if from_scratch {
-            db::reset_vectors_sync_for_project(&mut conn, &ctx.project_id)?;
+            ctx.write_index(&mut conn, |tx| {
+                db::reset_vectors_sync_for_project(tx, &ctx.project_id)
+            })?;
         }
-        let mut attempts = db::mark_unsynced_vector_sync_attempted(&mut conn, &ctx.project_id)?;
+        let mark_attempts = |conn: &mut postgres::Client| {
+            ctx.write_index(conn, |tx| {
+                db::mark_unsynced_vector_sync_attempted(tx, &ctx.project_id)
+            })
+        };
+        let mut attempts = mark_attempts(&mut conn)?;
         if attempts.is_empty() && !from_scratch {
             from_scratch = true;
-            db::reset_vectors_sync_for_project(&mut conn, &ctx.project_id)?;
-            attempts = db::mark_unsynced_vector_sync_attempted(&mut conn, &ctx.project_id)?;
+            ctx.write_index(&mut conn, |tx| {
+                db::reset_vectors_sync_for_project(tx, &ctx.project_id)
+            })?;
+            attempts = mark_attempts(&mut conn)?;
         }
         let already_synced = file_paths.len().saturating_sub(attempts.len());
         let symbols: Vec<_> = code_symbols::fetch_symbols_for_project(&mut conn, &ctx.project_id)?
@@ -343,15 +352,25 @@ pub(crate) fn rebuild_payload(
             symbols.iter().map(|symbol| symbol.file_path.as_str()),
             already_synced,
         );
+        sync.lease = ctx.index_lease.clone();
         let mut bar = ProgressBar::new(symbols.len(), ctx.quiet);
         bar.draw("embedding");
-        let output = lifecycle.rebuild_symbols(&symbols, &mut |symbol, outcome| {
+        let mut on_done = |symbol: &crate::models::Symbol, outcome| {
             bar.tick(&symbol.file_path);
             sync.symbol_done(&mut conn, &ctx.project_id, &symbol.file_path, outcome);
-        });
+        };
+        let output = if ctx.index_lease.is_some() {
+            lifecycle
+                .rebuild_symbols_with_admission(&symbols, &mut on_done, || ctx.admit_index_effect())
+        } else {
+            lifecycle
+                .rebuild_symbols(&symbols, &mut on_done)
+                .map_err(anyhow::Error::from)
+        };
         bar.finish();
         let mut output = output?;
         sync.finish(&mut conn, &ctx.project_id);
+        ctx.admit_index_effect()?;
         let files_synced = sync.files_synced;
         if !from_scratch && already_synced > 0 {
             output.summary.push_str(&format!(
@@ -369,6 +388,7 @@ pub(crate) fn rebuild_payload(
 pub(crate) struct RebuildSync {
     attempts: HashMap<String, db::VectorSyncAttempt>,
     remaining: HashMap<String, usize>,
+    lease: Option<db::IndexLease>,
     /// Files synced so far, counting those already synced before this run.
     pub(crate) files_synced: usize,
 }
@@ -387,6 +407,7 @@ impl RebuildSync {
         Self {
             attempts,
             remaining,
+            lease: None,
             files_synced: already_synced,
         }
     }
@@ -400,7 +421,13 @@ impl RebuildSync {
         outcome: RebuiltSymbol,
     ) {
         if record_symbol_done(&mut self.remaining, file_path, outcome)
-            && mark_file_synced(conn, project_id, &self.attempts, file_path)
+            && mark_file_synced(
+                conn,
+                self.lease.as_ref(),
+                project_id,
+                &self.attempts,
+                file_path,
+            )
         {
             self.files_synced += 1;
         }
@@ -411,7 +438,13 @@ impl RebuildSync {
     pub(crate) fn finish(&mut self, conn: &mut postgres::Client, project_id: &str) {
         for file_path in self.attempts.keys() {
             if !self.remaining.contains_key(file_path)
-                && mark_file_synced(conn, project_id, &self.attempts, file_path)
+                && mark_file_synced(
+                    conn,
+                    self.lease.as_ref(),
+                    project_id,
+                    &self.attempts,
+                    file_path,
+                )
             {
                 self.files_synced += 1;
             }
@@ -424,6 +457,7 @@ impl RebuildSync {
 /// is embedded again by the next rebuild.
 fn mark_file_synced(
     conn: &mut postgres::Client,
+    lease: Option<&db::IndexLease>,
     project_id: &str,
     attempts: &HashMap<String, db::VectorSyncAttempt>,
     file_path: &str,
@@ -431,13 +465,15 @@ fn mark_file_synced(
     let Some(attempt) = attempts.get(file_path) else {
         return false;
     };
-    db::mark_vectors_synced(
-        conn,
-        project_id,
-        file_path,
-        &attempt.content_hash,
-        attempt.attempted_at,
-    )
+    db::write_index(conn, lease, |tx| {
+        db::mark_vectors_synced(
+            tx,
+            project_id,
+            file_path,
+            &attempt.content_hash,
+            attempt.attempted_at,
+        )
+    })
     .unwrap_or_else(|error| {
         log::warn!("could not record vector sync progress for {file_path}: {error}");
         false
@@ -608,6 +644,7 @@ mod tests {
             code_vectors: crate::config::CodeVectorSettings::default(),
             machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing: gobby_core::config::IndexingConfig::default(),
             daemon_url: None,
             grant_ai: None,

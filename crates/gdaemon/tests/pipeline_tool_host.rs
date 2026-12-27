@@ -332,6 +332,7 @@ fn call(
         execution_id: execution,
         step_execution_id: Some(row),
         session_id: session,
+        launcher: LauncherScope::unbound(),
     }
 }
 

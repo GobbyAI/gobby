@@ -95,8 +95,9 @@ pub(super) fn refresh_project_stats(
 
     // A failed checkout fence here means the checkout moved under a running
     // index; the run must fail instead of reporting stale stats as success.
+    let mut tx = crate::db::transaction(conn, target.lease)?;
     api::upsert_project_stats(
-        conn,
+        &mut tx,
         machine_id,
         &IndexedProject {
             id: target.project_id.to_string(),
@@ -117,7 +118,9 @@ pub(super) fn refresh_project_stats(
             target.project_id,
             target.root_path.display()
         )
-    })
+    })?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub(super) fn get_stale_files(

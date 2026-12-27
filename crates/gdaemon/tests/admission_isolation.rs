@@ -35,6 +35,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily, first_segment,
 };
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness, route_allowed, upgrade_allowed,
 };
@@ -95,8 +96,11 @@ fn claims() -> AgentClaims {
 struct AlwaysLive;
 
 impl CapabilityLiveness for AlwaysLive {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 
@@ -776,7 +780,10 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// and its GET serves a confined caller too (`src/gobby/servers/routes/mcp/webhooks.py:31`).
 /// Its template list is served under the caller's selectors
 /// (`src/gobby/servers/routes/mcp/endpoints/templates.py:20`).
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 38] = [
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 44] = [
+    // The roster holds the caller's own project only
+    // (`src/gobby/servers/routes/attention.py:305-310`).
+    ("attention", "GET", "/api/attention/roster"),
     ("auth", "GET", "/api/auth/status"),
     ("auth", "POST", "/api/auth/logout"),
     ("health", "GET", "/api/health"),
@@ -787,10 +794,17 @@ const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 38] = [
     ("obs", "GET", "/api/admin/stats"),
     ("obs", "GET", "/api/admin/tokens/timeseries"),
     ("obs", "GET", "/api/admin/usage"),
+    ("obs", "GET", "/api/admin/usage/ledger"),
     ("obs", "GET", "/api/metrics/current"),
     ("obs", "GET", "/api/metrics/snapshots"),
     ("obs", "GET", "/api/traces"),
     ("obs", "GET", "/api/traces/{}"),
+    // Python's pipeline list serves a confined caller (`src/gobby/servers/browser_sessions.py:81-87`,
+    // `src/gobby/servers/routes/pipeline_definitions.py:184`).
+    ("pipelines", "GET", "/api/pipelines/definitions"),
+    ("pipelines", "GET", "/api/pipelines/executions"),
+    ("pipelines", "GET", "/api/pipelines/executions/search"),
+    ("pipelines", "GET", "/api/pipelines/{}"),
     ("projects", "GET", "/api/files/user-md"),
     ("projects", "GET", "/api/hub/user"),
     ("projects", "GET", "/api/chat/attachments/limits"),

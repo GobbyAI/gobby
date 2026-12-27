@@ -110,7 +110,9 @@ pub(super) fn build(
         }
     };
     let start_proof: Arc<dyn StartProofPort> = match form {
-        StartForm::Worker => Arc::new(WorkerStartProof::new(ops.clone())),
+        StartForm::Worker => {
+            Arc::new(WorkerStartProof::new(ops.clone()).with_pool(Arc::clone(pool)))
+        }
         StartForm::NoWorker => Arc::new(RustStartProof::without_config(home, bin)),
     };
     let ports = AdminLifecyclePorts {
@@ -158,7 +160,7 @@ impl crate::admin_lifecycle::ports::ProtectedRunsPort for UnavailableProtectedRu
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration;
 
     use gobby_core::postgres_pool::PoolSettings;
@@ -171,7 +173,7 @@ mod tests {
 
     const MACHINE: &str = "41000000-0000-4000-8000-00000000000a";
 
-    fn built(mode: RunnerMode, home: &Path) -> Option<AdminLifecyclePorts> {
+    pub(in crate::serve) fn built(mode: RunnerMode, home: &Path) -> Option<AdminLifecyclePorts> {
         built_as(StartForm::Worker, mode, home)
     }
 

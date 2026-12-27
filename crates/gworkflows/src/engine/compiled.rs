@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::condition::{Condition, ConditionError, FunctionSet, helpers};
+use crate::condition::{Condition, ConditionError, FunctionSet, Vocabulary, helpers};
 use crate::definitions::{
     DefinitionsUnavailable, EffectType, RuleDefinitionBody, RuleDefinitionSource, RuleEffect,
     RuleRepository, RuleTriggerEvent, StoredRule, decode_tags,
@@ -235,7 +235,7 @@ struct State {
 }
 
 /// Function names a condition may call: the closed helper inventory plus host helpers.
-pub type FunctionNames = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+pub type FunctionNames = Arc<dyn Vocabulary + Send + Sync>;
 
 pub struct CompiledRules {
     functions: FunctionNames,
@@ -260,6 +260,8 @@ pub struct CensusRow {
     id: Uuid,
     name: String,
     scope: String,
+    /// The trigger event, or `None` when the stored definition names no known one.
+    event: Option<&'static str>,
     revision: i64,
     status: &'static str,
     pub refusal_class: Option<CensusRefusal>,
@@ -292,7 +294,7 @@ pub fn census_stored_rules(database_url: &str) -> Result<Vec<CensusRow>, Definit
         .map_err(|_| DefinitionsUnavailable)?;
     snapshot.commit().map_err(|_| DefinitionsUnavailable)?;
 
-    let compiler = CompiledRules::new(Arc::new(rule_functions), Arc::new(Templates::new()));
+    let templates = Arc::new(Templates::new());
     rows.into_iter()
         .map(|row| {
             let text: String = row.try_get(4).map_err(|_| DefinitionsUnavailable)?;
@@ -305,6 +307,17 @@ pub fn census_stored_rules(database_url: &str) -> Result<Vec<CensusRow>, Definit
                 tags: decode_tags(row.try_get(5).map_err(|_| DefinitionsUnavailable)?),
                 source: row.try_get(6).map_err(|_| DefinitionsUnavailable)?,
             };
+            let event = stored
+                .definition
+                .as_ref()
+                .and_then(|definition| definition.get("event")?.as_str())
+                .and_then(RuleTriggerEvent::from_wire);
+            // A row without a known event is refused before any condition is read.
+            let functions = event.map_or(
+                FunctionSet::with_builtins(rule_functions),
+                condition_functions,
+            );
+            let compiler = CompiledRules::new(Arc::new(functions), Arc::clone(&templates));
             let (refusal_class, still_blocks) = match compiler.compile_row(&stored) {
                 Ok((rule, _, diagnostic)) => (
                     diagnostic,
@@ -322,6 +335,7 @@ pub fn census_stored_rules(database_url: &str) -> Result<Vec<CensusRow>, Definit
                 scope: stored
                     .project_id
                     .map_or_else(|| "global".into(), |id| id.to_string()),
+                event: event.map(RuleTriggerEvent::as_str),
                 revision: row.try_get(7).map_err(|_| DefinitionsUnavailable)?,
                 status: if refusal_class.is_some() {
                     "refused"

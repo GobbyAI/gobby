@@ -5,6 +5,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::header::COOKIE;
@@ -14,6 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use gobby_core::break_glass;
+use gobby_core::postgres_pool::Pool;
 use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -239,18 +241,26 @@ impl ProtectedRunsPort for WorkerProtectedRuns {
 }
 
 /// Python's restart start proof, begun and polled through the worker.
-pub struct WorkerStartProof<C = WorkerLink>(WorkerOps<C>);
+pub struct WorkerStartProof<C = WorkerLink> {
+    ops: WorkerOps<C>,
+    pool: Option<Arc<Pool>>,
+}
 
 impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
     pub fn new(ops: WorkerOps<C>) -> Self {
-        Self(ops)
+        Self { ops, pool: None }
+    }
+
+    pub(crate) fn with_pool(mut self, pool: Arc<Pool>) -> Self {
+        self.pool = Some(pool);
+        self
     }
 
     /// One begin or poll under its 1 s wait. A call that wrote no frame reached nothing on the
     /// worker, so it is made again at the next tick until `end`.
     /// `retries` counts the calls made again.
     async fn call(
-        &self,
+        ops: &WorkerOps<C>,
         action: &str,
         proof_id: &str,
         end: Instant,
@@ -259,9 +269,8 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
         let params = json!({"action": action, "proof_id": proof_id});
         loop {
             let deadline = end.min(Instant::now() + PROOF_CALL);
-            match self
-                .0
-                .invoke("restart_start_proof", params.clone(), deadline)
+            match ops
+                .invoke_bounded("restart_start_proof", params.clone(), deadline)
                 .await
             {
                 Err(OpError::Unwritten) if Instant::now() < end => {
@@ -279,20 +288,23 @@ impl<C: WorkerChannel + Send + 'static> WorkerStartProof<C> {
         retries: &mut u32,
     ) -> Result<Result<Option<String>, PortUnavailable>, (&'static str, OpError)> {
         let end = Instant::now() + PROOF_BOUND;
-        let begun = self
-            .call("begin", "", end, retries)
+        let begin = self
+            .pool
+            .as_ref()
+            .map_or_else(|| self.ops.clone(), |pool| self.ops.under_lease(pool));
+        let begun = Self::call(&begin, "begin", "", end, retries)
             .await
             .map_err(|e| ("begin", e))?;
         let Some(proof_id) = begun["proof_id"].as_str() else {
             return Ok(Err(proof_unreadable("begin")));
         };
+        let poll = self.ops.with_capture(None);
         loop {
             sleep_until(end.min(Instant::now() + PROOF_POLL)).await;
             if Instant::now() >= end {
                 return Err(("poll", OpError::Unwritten));
             }
-            let reply = self
-                .call("poll", proof_id, end, retries)
+            let reply = Self::call(&poll, "poll", proof_id, end, retries)
                 .await
                 .map_err(|e| ("poll", e))?;
             match (reply["done"].as_bool(), reply.get("refusal")) {
@@ -389,7 +401,11 @@ impl<C: WorkerChannel + Send + 'static> NoticePort for WorkerNotices<C> {
             let params =
                 json!({"notice": "back", "timeout_seconds": NOTICE.as_secs_f64().to_string()});
             let deadline = deadline.min(Instant::now() + NOTICE);
-            match self.0.invoke("restart_notice", params, deadline).await {
+            match self
+                .0
+                .invoke_bounded("restart_notice", params, deadline)
+                .await
+            {
                 Ok(reply) if reply["aborted"] == true => {
                     tracing::warn!(target: "gobby.lifecycle", "BACK notice aborted");
                 }

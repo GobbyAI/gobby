@@ -38,8 +38,8 @@ pub async fn decide_context(
     match claim().await {
         Ok(ContextMode::Live) if lost_context => ContextMode::Full { commit: None },
         Ok(mode) => mode,
-        Err(error) => {
-            tracing::warn!(?error, "could not claim SessionStart context");
+        Err(_) => {
+            tracing::warn!("could not claim SessionStart context");
             ContextMode::Full { commit: None }
         }
     }

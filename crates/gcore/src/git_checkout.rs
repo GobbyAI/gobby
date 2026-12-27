@@ -66,6 +66,11 @@ impl CheckoutIdentity {
         &self.root_path
     }
 
+    /// Persist the observed checkout and Git directories across an interrupted operation.
+    pub fn directory_ids(&self) -> [(u64, u64); 4] {
+        [self.root, self.marker, self.own, self.common].map(|id| (id.dev, id.ino))
+    }
+
     pub fn is_current(&self) -> bool {
         Self::at_path(&self.root_path).ok().as_ref() == Some(self)
     }
@@ -101,19 +106,25 @@ pub struct Checkout {
 impl Checkout {
     /// Opens the checkout at `root` and takes its snapshot.
     pub async fn open(root: &Path) -> Result<Self, Unavailable> {
-        Self::open_snapshot(root.to_owned(), None).await
+        Self::open_snapshot(root.to_owned(), None, false).await
+    }
+
+    /// Open a history snapshot suitable for unattended removal. Legacy grafts cause refusal.
+    pub async fn open_for_expiry(root: &Path) -> Result<Self, Unavailable> {
+        Self::open_snapshot(root.to_owned(), None, true).await
     }
 
     /// Read history only from metadata whose identity matches the earlier observation.
     pub async fn open_verified(identity: &CheckoutIdentity) -> Result<Self, Unavailable> {
-        Self::open_snapshot(identity.root_path.clone(), Some(identity.clone())).await
+        Self::open_snapshot(identity.root_path.clone(), Some(identity.clone()), false).await
     }
 
     async fn open_snapshot(
         root: PathBuf,
         verified: Option<CheckoutIdentity>,
+        strict_history: bool,
     ) -> Result<Self, Unavailable> {
-        tokio::task::spawn_blocking(move || snapshot::take(root, verified))
+        tokio::task::spawn_blocking(move || snapshot::take(root, verified, strict_history))
             .await
             .map_err(|_| Unavailable)?
             .map_err(|_| Unavailable)
@@ -149,6 +160,93 @@ impl Checkout {
             .map(|change| String::from_utf8(change.path).map_err(|_| Unavailable))
             .collect::<Result<_, _>>()?;
         Ok((root, paths))
+    }
+
+    /// Whether recursive removal could discard local files, including ignored files.
+    pub async fn has_unsaved_files(&self) -> Result<bool, Unavailable> {
+        if self.holds_gitlink {
+            return Err(Unavailable);
+        }
+        let status = success(
+            self.run(
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignored=matching",
+                    "--no-renames",
+                    "--ignore-submodules=all",
+                ],
+                STATUS_TIMEOUT,
+            )
+            .await?,
+        )?;
+        Ok(!status.is_empty())
+    }
+
+    /// Resolve a direct local branch to a commit from the admitted snapshot.
+    pub async fn local_branch_commit(&self, branch: &str) -> Result<String, Unavailable> {
+        let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        let reference = format!("refs/heads/{branch}");
+        success(
+            self.run(&["check-ref-format", &reference], REF_TIMEOUT)
+                .await?,
+        )?;
+        let commit = format!("{reference}^{{commit}}");
+        let bytes = success(
+            self.run(
+                &["rev-parse", "--verify", "--end-of-options", &commit],
+                REF_TIMEOUT,
+            )
+            .await?,
+        )?;
+        let oid = std::str::from_utf8(&bytes).map_err(|_| Unavailable)?.trim();
+        self.is_full_oid(oid)
+            .then(|| oid.to_owned())
+            .ok_or(Unavailable)
+    }
+
+    /// Whether the clone holds a stash or a local branch or tag beyond the given commit.
+    pub async fn has_unsaved_clone_refs(&self, base: &str) -> Result<bool, Unavailable> {
+        if !self.is_full_oid(base) {
+            return Err(Unavailable);
+        }
+        let refs = success(
+            self.run(
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objecttype) %(*objecttype)",
+                    "refs/stash",
+                    "refs/tags",
+                ],
+                REF_TIMEOUT,
+            )
+            .await?,
+        )?;
+        // An ancestry query can omit a tag that does not name a commit.
+        for line in std::str::from_utf8(&refs).map_err(|_| Unavailable)?.lines() {
+            let (reference, kinds) = line.split_once(' ').ok_or(Unavailable)?;
+            if reference.starts_with("refs/stash")
+                || !matches!(kinds.trim(), "commit" | "tag commit")
+            {
+                return Ok(true);
+            }
+        }
+        let unmerged = success(
+            self.run(
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    &format!("--no-merged={base}"),
+                    "refs/heads",
+                    "refs/tags",
+                ],
+                REF_TIMEOUT,
+            )
+            .await?,
+        )?;
+        Ok(!unmerged.is_empty())
     }
 
     async fn porcelain_status(&self, untracked: &str) -> Result<Vec<u8>, Unavailable> {
@@ -408,8 +506,9 @@ impl Checkout {
     }
 }
 
-/// Git with nothing inherited: no environment, and no system or global config.
-fn clean_git() -> Command {
+/// A Git process with ambient configuration, hooks, lazy fetching and replacement refs disabled.
+/// Callers must still validate repository-local configuration before acting on a live checkout.
+pub fn clean_git() -> Command {
     let mut command = Command::new("git");
     command
         .env_clear()

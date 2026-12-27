@@ -3,7 +3,7 @@
 //! The order itself lives in `order`, with the barrier's two slots and the cron slot below it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use gobby_core::bootstrap::RunMode;
@@ -30,6 +30,44 @@ pub use order::reclassify_fenced_runs;
 
 #[cfg(all(test, unix))]
 pub(crate) use order::has_no_work;
+
+/// The completed slots of one no-worker recovery round, bound to its generation and lease.
+/// Before admitting work, compare the generation and epoch with the current held lease and
+/// check for a committed stop. A skipped slot never satisfies an admission prerequisite.
+#[derive(Debug)]
+pub struct NoWorkerRecoveryOutcome {
+    generation: u64,
+    lease_epoch: Option<i64>,
+    succeeded: Vec<RecoverySlot>,
+    failed: Vec<RecoverySlot>,
+    retryable: bool,
+}
+
+impl NoWorkerRecoveryOutcome {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The epoch of the held write fence, or `None` for an unfenced node. `None` cannot admit
+    /// fenced work.
+    pub fn lease_epoch(&self) -> Option<i64> {
+        self.lease_epoch
+    }
+
+    /// Skipped slots are absent.
+    pub fn succeeded(&self) -> &[RecoverySlot] {
+        &self.succeeded
+    }
+
+    pub fn failed(&self) -> &[RecoverySlot] {
+        &self.failed
+    }
+
+    /// A native hook barrier slot ran and failed. This is an intermediate round.
+    pub fn retryable(&self) -> bool {
+        self.retryable
+    }
+}
 
 /// Runs the recovery order for each spawn of one supervisor process.
 pub struct RecoveryDriver {
@@ -61,8 +99,8 @@ pub struct RecoveryDriver {
     completed_entries: Mutex<HashSet<usize>>,
     /// The resolved horizon of the spawn now running.
     current_horizon: AtomicI64,
-    /// The lease lifetimes released in this process.
-    lifetimes_released: AtomicU64,
+    /// A released lifetime ends the initial start horizon, even before the first spawn.
+    lifetime_released: AtomicBool,
     /// The runs a slot's step held instead of settling, by slot, with the spawn that held them.
     held: Mutex<(u64, BTreeMap<RecoverySlot, Vec<String>>)>,
     pub(crate) monitor_readiness: crate::periodic::readiness::MonitorReadiness,
@@ -156,7 +194,7 @@ impl RecoveryDriver {
             once_done: Mutex::new(HashSet::new()),
             completed_entries: Mutex::new(HashSet::new()),
             current_horizon: AtomicI64::new(start_horizon_ms),
-            lifetimes_released: AtomicU64::new(0),
+            lifetime_released: AtomicBool::new(false),
             held: Mutex::new((0, BTreeMap::new())),
             monitor_readiness: Default::default(),
         }
@@ -178,6 +216,10 @@ impl RecoveryDriver {
 
     pub(crate) fn owners(&self) -> Option<&OwnerSnapshot> {
         self.owners.get().map(Arc::as_ref)
+    }
+
+    pub(crate) fn serve_pool(&self) -> Option<Arc<gobby_core::postgres_pool::Pool>> {
+        self.ctx.serve_pool()
     }
 
     fn registration_for(&self, slot: RecoverySlot) -> Option<&Registration> {
@@ -280,7 +322,7 @@ impl RecoveryDriver {
     pub fn begin_round(&self, row: &dyn RecoveryRow) -> Round {
         row.pending();
         let spawned = self.spawned.load(Ordering::SeqCst);
-        let released = self.lifetimes_released.load(Ordering::SeqCst);
+        let released = self.lifetime_released.load(Ordering::SeqCst);
         let round = Round {
             n: spawned + 1,
             kind: if spawned == 0 {
@@ -288,7 +330,7 @@ impl RecoveryDriver {
             } else {
                 SpawnKind::Respawn
             },
-            horizon: if spawned == 0 && released == 0 {
+            horizon: if spawned == 0 && !released {
                 HorizonRule::Bind(self.start_horizon_ms)
             } else {
                 HorizonRule::PhaseEnd
@@ -303,6 +345,13 @@ impl RecoveryDriver {
     /// The stored round.
     pub fn round(&self) -> Round {
         *self.round.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Observes the current recovery generation, which lease retirement resets before admission.
+    pub fn progress_watch(
+        &self,
+    ) -> tokio::sync::watch::Receiver<gobby_core::recovery_step::Reached> {
+        self.progress.subscribe()
     }
 
     /// The slots the stored round's spawn has succeeded so far; empty when the published
@@ -377,16 +426,31 @@ impl RecoveryDriver {
             exit,
             Ok(SupervisorExit::Standby | SupervisorExit::LeaseLost)
         ) {
-            self.once_done
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            self.completed_entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-            self.lifetimes_released.fetch_add(1, Ordering::SeqCst);
+            self.forget_lifetime();
         }
+    }
+
+    fn forget_lifetime(&self) {
+        self.once_done
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.completed_entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.lifetime_released.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn install_epoch_retirement(
+        self: &Arc<Self>,
+        lease: &mut crate::lease::ActiveDaemonLease,
+    ) {
+        let driver = Arc::clone(self);
+        lease.on_fresh_epoch(move || {
+            driver.progress.begin_attempt(0);
+            driver.forget_lifetime();
+        });
     }
 
     /// Whether the once-per-process step in `slot` already succeeded in this lease lifetime.

@@ -78,9 +78,6 @@ EXPECTED: dict[str, tuple[str, str, Any] | None] = {
     "workspace_snapshot_not_found": ("workspace_error", "code", "not_found"),
     "workspace_attach_not_configured": ("workspace_error", "code", "terminal_failed"),
 }
-# The unowned control refusal answers a null lease generation, which the golden encoder and
-# decoder refuse as a counter out of range; these are the only such replies.
-NULL_COUNTER = ("take_control_unowned", "release_control_unowned")
 # The refusals that must reach no workspace op: the dispatcher answers before any call.
 NO_OP_CALL = (
     "confined_workspace_op_refused",
@@ -183,9 +180,7 @@ def test_replies_are_encoded_as_the_golden_corpus_encodes() -> None:
                 if encoded != text:
                     unencoded.append(name)
     assert not unencoded, f"replies not in the golden encoding: {unencoded}"
-    assert sorted(refused) == sorted(NULL_COUNTER), (
-        f"replies the golden encoder refuses for a null counter: {refused}"
-    )
+    assert not refused, f"replies the golden encoder refuses for an invalid counter: {refused}"
 
 
 def test_takeover_tells_the_displaced_viewer() -> None:

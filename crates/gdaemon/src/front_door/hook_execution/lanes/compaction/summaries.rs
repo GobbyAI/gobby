@@ -31,7 +31,12 @@ impl Summaries {
                 .generate_hook_summary(target.id, target.scope)
                 .await;
             if outcome != HookSummaryOutcome::Stored {
-                tracing::warn!(session = %target.id, ?outcome, "no hook summary was stored");
+                tracing::warn!(
+                    target: "gobby.daemon",
+                    session = %target.id,
+                    ?outcome,
+                    "no hook summary was stored"
+                );
             }
         }));
         Ok(())
@@ -62,7 +67,12 @@ impl SummaryScheduler for Summaries {
                 .generate_owned_hook_summary(target.id, target.scope)
                 .await;
             if outcome != HookSummaryOutcome::Stored {
-                tracing::warn!(session = %target.id, ?outcome, "no hook summary was stored");
+                tracing::warn!(
+                    target: "gobby.daemon",
+                    session = %target.id,
+                    ?outcome,
+                    "no hook summary was stored"
+                );
             }
             Ok(())
         })

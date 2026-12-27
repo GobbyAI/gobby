@@ -28,6 +28,9 @@
   database session cookie for the machine's owner; prints ``{"user_id", "machine_id", "run_id",
   "inactive_run_id", "external_id", "session_id", "project_id", "bearer", "inactive_bearer",
   "session_cookie", "break_glass"}``;
+- ``unresolved-run <home>``: seeds a running agent run and a pre-bind hook that names it and that
+  another owner is still processing, so every barrier drain times out and leaves the run
+  unresolved; prints ``{"run_id", "envelope_id"}``;
 - ``run-state <home> <run_id>``: prints ``{"status"}``, the agent run's status or null;
 - ``cron-job <home> <name>``: writes an enabled hourly handler job of the E2E project whose
   next run is a day away, so no tick runs it, and prints ``{"job_id"}``;
@@ -166,6 +169,22 @@ def receipt_state(home: Path, session_id: str, envelope_id: str) -> dict[str, An
     return {**row, "staged_payload": _decode_jsonb(row["staged_payload"])}
 
 
+def receipt_budgets(home: Path, envelope_id: str) -> dict[str, Any]:
+    rows = _database(home).fetchall(
+        """
+        SELECT receipt.session_id::text, receipt.original_envelope_id,
+               receipt.current_envelope_id, receipt.state, receipt.delivery_generation,
+               budget.execution_num, budget.count
+        FROM hook_receipt_effects AS receipt
+        LEFT JOIN hook_force_continue_budgets AS budget ON budget.session_id = receipt.session_id
+        WHERE receipt.original_envelope_id = %s
+        ORDER BY receipt.session_id, receipt.receipt_id, budget.execution_num
+        """,
+        (envelope_id,),
+    )
+    return {"rows": rows}
+
+
 def latest_message(home: Path, session_id: str) -> dict[str, Any]:
     row = _database(home).fetchone(
         """
@@ -284,6 +303,50 @@ def credentials(home: Path, provider: str = "claude", agent_depth: str = "0") ->
     }
 
 
+def unresolved_run(home: Path) -> dict[str, Any]:
+    import hashlib
+    import uuid
+    from datetime import UTC, datetime, timedelta
+
+    from gobby.storage.agents import LocalAgentRunManager
+
+    parent = session(home, str(uuid.uuid4()))["session_id"]
+    runs = LocalAgentRunManager(_database(home))
+    run = runs.create(
+        parent_session_id=parent, provider="claude", prompt="synthetic unresolved run"
+    )
+    runs.start(run.id)
+    # An hour before any bind, so every generation's barrier counts it as residue.
+    stamped = datetime.now(UTC) - timedelta(hours=1)
+    envelope_id = f"n-{int(stamped.timestamp() * 1000)}-{uuid.uuid4()}"
+    envelope = {
+        "schema_version": 1,
+        "enqueued_at": stamped.isoformat(),
+        "critical": False,
+        "response_capability": "hook-response.v1",
+        "hook_type": "Notification",
+        "source": "claude",
+        "input_data": {
+            "machine_id": _machine_id(home),
+            "message": CONTENT,
+            "terminal_context": {"gobby_agent_run_id": run.id},
+        },
+        "headers": {},
+    }
+    marker = {
+        "envelope_id": envelope_id,
+        "status": "processing",
+        "lease_expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+    }
+    inbox = home / "hooks" / "inbox"
+    processed = inbox / "processed"
+    processed.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(envelope_id.encode("utf-8")).hexdigest()
+    (processed / f"{digest}.json").write_text(json.dumps(marker), encoding="utf-8")
+    (inbox / f"{envelope_id}.json").write_text(json.dumps(envelope), encoding="utf-8")
+    return {"run_id": run.id, "envelope_id": envelope_id}
+
+
 def run_state(home: Path, run_id: str) -> dict[str, Any]:
     row = _database(home).fetchone("SELECT status FROM agent_runs WHERE id = %s", (run_id,))
     return {"status": None if row is None else row["status"]}
@@ -321,11 +384,13 @@ COMMANDS: dict[str, Callable[..., dict[str, Any]]] = {
     "grok-briefing": grok_briefing,
     "old-receipt": old_receipt,
     "receipt-state": receipt_state,
+    "receipt-budgets": receipt_budgets,
     "latest-message": latest_message,
     "channel": channel,
     "inbound-state": inbound_state,
     "config": config,
     "credentials": credentials,
+    "unresolved-run": unresolved_run,
     "run-state": run_state,
     "cron-job": cron_job,
     "cron-runs": cron_runs,

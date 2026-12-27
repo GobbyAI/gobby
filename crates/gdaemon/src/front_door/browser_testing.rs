@@ -2,23 +2,26 @@
 //! request that is not a forwarded preflight, whatever its entry, and every claim phase.
 //!
 //! A request whose last `gobby_session` value is a class B cookie, outside
-//! `/api/internal/`, is declined while Python owns class B, so Python decides it. Under the
-//! native owner the front door decides it as Python's `AuthService.authenticate` and
+//! `/api/internal/`, is declined while Python owns class B, so Python decides it. The one
+//! exception is `/mcp`, which serves no class B session: there the front door refuses the
+//! methods Python's route gate would let through (see [`mcp_refusal`]). Under the native
+//! owner the front door decides a candidate as Python's `AuthService.authenticate` and
 //! `AuthMiddleware.dispatch` do, once per request.
 
 use std::net::SocketAddr;
 
 use axum::body::Body;
-use axum::http::{Extensions, HeaderMap, Request, Response};
+use axum::http::{Extensions, HeaderMap, Method, Request, Response, StatusCode};
 use gobby_core::admission::{Confinement, Refusal};
 
 use super::FrontDoorState;
 use super::admission::browser::{
     BrowserTesting, ClassBGate, ClassBRequest, class_b_candidate, confine, decide, gate,
-    unauthenticated_status,
+    route_allowed, unauthenticated_status,
 };
 use super::admission::cookie::session_cookie;
 use super::{request_path, ws};
+use crate::mcp::surface::MCP_PATH;
 
 /// The body a confined request may carry: axum's default body limit, the one a native
 /// route's extractors apply. A larger body is refused as an unreadable one.
@@ -52,9 +55,10 @@ pub(crate) fn decided_confinement(extensions: &Extensions) -> Option<Option<&Con
 pub enum Step {
     /// Not a class B candidate, or one the native decision let through: serve it as usual.
     Proceed(Request<Body>),
-    /// A class B candidate while Python owns class B: the native claim is declined.
+    /// A class B candidate while Python owns class B, which [`mcp_refusal`] does not answer:
+    /// the native claim is declined.
     Decline(Request<Body>),
-    /// The native decision answered the request.
+    /// The native decision, or [`mcp_refusal`], answered the request.
     Answer(Response<Body>),
 }
 
@@ -69,7 +73,10 @@ pub async fn step(state: &FrontDoorState, request: Request<Body>) -> Step {
         return Step::Proceed(request);
     }
     let BrowserTesting::Native { registry, liveness } = &state.browser_testing else {
-        return Step::Decline(request);
+        return match mcp_refusal(request.method(), &path) {
+            Some(refusal) => Step::Answer(refusal.into_response()),
+            None => Step::Decline(request),
+        };
     };
     let token = session_cookie(request.headers()).unwrap_or_default();
     let websocket = ws::is_upgrade(request.headers());
@@ -127,6 +134,15 @@ pub async fn step(state: &FrontDoorState, request: Request<Body>) -> Step {
     Step::Proceed(decided(request, Some(confinement)))
 }
 
+/// The refusal a class B candidate meets on `/mcp` while Python owns class B, for a method
+/// Python's route gate lets through: the one [`super::admission::scope_refusal`] gives on a
+/// route no browser scope serves. It reads neither the cookie's session nor any other
+/// header. Every other method is left to Python, whose route gate refuses it.
+fn mcp_refusal(method: &Method, path: &str) -> Option<Refusal> {
+    (path == MCP_PATH && route_allowed(method, path))
+        .then(|| Refusal::new(StatusCode::FORBIDDEN, Some("browser_route_forbidden")))
+}
+
 fn decided(mut request: Request<Body>, confinement: Option<Confinement>) -> Request<Body> {
     request.extensions_mut().insert(Decided(confinement));
     request
@@ -141,7 +157,7 @@ pub(crate) fn first_host(headers: &HeaderMap) -> Option<&str> {
 /// The refusal for a body the confinement check could not read.
 fn body_refused() -> Refusal {
     Refusal {
-        status: axum::http::StatusCode::FORBIDDEN,
+        status: StatusCode::FORBIDDEN,
         code: None,
         message: std::borrow::Cow::Borrowed("Browser body refused"),
     }

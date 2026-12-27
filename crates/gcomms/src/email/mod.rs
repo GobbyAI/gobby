@@ -1,5 +1,6 @@
 //! Email adapter on the communications runtime seam.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,6 +47,8 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Email over SMTP and IMAP. Each operation establishes an authenticated session.
 pub struct EmailAdapter {
     config: watch::Receiver<ConfigEpoch>,
+    /// Checked by [`Self::for_loopback`]; `None` in production.
+    token_loopback: Option<SocketAddr>,
     state: Arc<Mutex<State>>,
 }
 
@@ -242,8 +245,26 @@ impl EmailAdapter {
     pub fn new(config: watch::Receiver<ConfigEpoch>) -> Self {
         Self {
             config,
+            token_loopback: None,
             state: Arc::new(Mutex::new(State::default())),
         }
+    }
+
+    /// Points an integration test's OAuth token exchange at a loopback server. The address
+    /// comes only from this argument, never from channel settings.
+    pub fn for_loopback(
+        config: watch::Receiver<ConfigEpoch>,
+        token: SocketAddr,
+    ) -> Result<Self, AdapterError> {
+        if !token.ip().is_loopback() {
+            return Err(AdapterError::Config(
+                "email token exchange address is not loopback".into(),
+            ));
+        }
+        Ok(Self {
+            token_loopback: Some(token),
+            ..Self::new(config)
+        })
     }
 
     fn invalidate(&self) -> u64 {
@@ -478,13 +499,16 @@ impl ChannelAdapter for EmailAdapter {
         channel: &'a ChannelConfig,
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()> {
-        Box::pin(self.connect_with(
-            channel,
-            secrets,
-            EndpointPolicy::Https,
-            #[cfg(test)]
-            None,
-        ))
+        Box::pin(
+            self.connect_with(
+                channel,
+                secrets,
+                self.token_loopback
+                    .map_or(EndpointPolicy::Https, EndpointPolicy::HttpsAtLoopback),
+                #[cfg(test)]
+                None,
+            ),
+        )
     }
 
     fn disconnect(&self) -> AdapterCall<'_, ()> {

@@ -1018,7 +1018,8 @@ async fn graph_queue_matches_python() {
                 acquire_timeout: Duration::from_secs(2),
             },
         )
-        .expect("build isolated graph queue pool"),
+        .expect("build isolated graph queue pool")
+        .with_fence(WriteFence::new("scope-repair-fixture", 1)),
     );
     pool.get()
         .await

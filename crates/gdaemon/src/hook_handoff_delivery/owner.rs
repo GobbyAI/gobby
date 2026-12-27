@@ -140,9 +140,9 @@ impl Owner {
             };
             if !boundary.has_submitted(target.session_id).await
                 && let Some(attempt_id) = release_codex_compact_wait(&pool, target.session_id, awaiting_since, compacted).await?
-                && let Err(error) = continuation.schedule_for_attempt(&target, None, Utc::now(), &attempt_id).await
+                && continuation.schedule_for_attempt(&target, None, Utc::now(), &attempt_id).await.is_err()
             {
-                tracing::warn!(%error, session_id = %target.session_id, "manual compact continuation could not be scheduled");
+                tracing::warn!(session_id = %target.session_id, "manual compact continuation could not be scheduled");
             }
             Ok(())
         }).await
@@ -172,13 +172,13 @@ impl Owner {
         }
         while let Some(result) = jobs.try_join_next() {
             if let Err(error) = result {
-                tracing::error!(%error, "compact handoff worker failed");
+                tracing::error!(panicked = error.is_panic(), "compact handoff worker failed");
             }
         }
         let job = run(self.shutdown.subscribe());
         jobs.spawn(async move {
-            if let Err(error) = job.await {
-                tracing::warn!(%error, "compact handoff did not settle");
+            if job.await.is_err() {
+                tracing::warn!("compact handoff did not settle");
             }
         });
         true
@@ -202,7 +202,10 @@ impl Owner {
         self.shutdown.send_replace(true);
         while let Some(result) = jobs.join_next().await {
             if let Err(error) = result {
-                tracing::error!(%error, "compact handoff worker failed during shutdown");
+                tracing::error!(
+                    panicked = error.is_panic(),
+                    "compact handoff worker failed during shutdown"
+                );
             }
         }
     }
@@ -316,7 +319,7 @@ where
                                     let pool = &pool;
                                     async move { receipt_staged_compact(pool, &claim, continuation).await }
                                 }).await {
-                                    tracing::warn!(%error, "observed compact receipt could not be committed");
+                                    tracing::warn!(error_class = error.class().as_str(), "observed compact receipt could not be committed");
                                 }
                             }
                             agy::Outcome::EmptyConversation => rejected = Some((
@@ -376,11 +379,12 @@ where
                     && target.external_id == binding.external_id
                     && target.scope.machine_id == binding.machine_id
                     && Some(target.scope.project_id) == binding.project_id))
-            && let Err(error) = continuation_owner
+            && continuation_owner
                 .schedule_for_attempt(&target, proof.as_deref(), Utc::now(), &attempt_id)
                 .await
+                .is_err()
         {
-            tracing::warn!(%error, %session_id, "compact continuation could not be scheduled");
+            tracing::warn!(%session_id, "compact continuation could not be scheduled");
         }
     }
     Ok(())
@@ -409,8 +413,8 @@ async fn submit<C: CompactComposer>(
         match prepare_compact_continuation(pool, claim).await {
             Ok(true) => boundary.arm(claim).await,
             Ok(false) => false,
-            Err(error) => {
-                tracing::warn!(%error, "compact continuation marker could not be persisted");
+            Err(_) => {
+                tracing::warn!("compact continuation marker could not be persisted");
                 false
             }
         }

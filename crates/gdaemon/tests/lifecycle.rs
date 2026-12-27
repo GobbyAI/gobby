@@ -36,6 +36,7 @@ use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
 use super::common::fixture_isolation::{BACKEND_COMMAND, isolated_command};
+use super::lease::lost_mark::{MARKED_FIRST, Parked};
 use super::lease::{LIFETIME_OPEN, hub_lock};
 use super::native_ws_transport::OpenSocket;
 
@@ -2407,10 +2408,11 @@ async fn refusal(pool: &Pool) -> Result<Option<StaleAuthority>> {
     }
 }
 
-/// Waits until the pool refuses as revoked. The bound is a hang guard.
+/// Waits until the pool refuses as revoked. A lost lease refuses with the same value, so its
+/// mark must be gone too. The bound is a hang guard.
 async fn wait_until_revoked(pool: &Pool) -> Result<()> {
     timeout(Duration::from_secs(30), async {
-        while refusal(pool).await? != Some(StaleAuthority::revoked()) {
+        while pool.authority_lost() || refusal(pool).await? != Some(StaleAuthority::revoked()) {
             sleep(Duration::from_millis(10)).await;
         }
         anyhow::Ok(())
@@ -2485,11 +2487,12 @@ async fn the_serve_pool_writes_only_inside_an_admitted_lifetime() -> Result<()> 
             .context("the lost lifetime's services were never stopped")?;
         assert_eq!(
             refusal(&pool).await?,
-            Some(StaleAuthority {
-                expected: Some(1),
-                found: Some(2)
-            }),
-            "a stopping service keeps the epoch it was admitted under"
+            Some(StaleAuthority::revoked()),
+            "a stopping service is refused by its lost lease, before any epoch is read"
+        );
+        assert!(
+            pool.authority_lost(),
+            "a stopping service keeps the lost authority it was admitted under"
         );
         resume.notify_one();
         wait_until_revoked(&pool).await?;
@@ -3093,6 +3096,44 @@ async fn supervised_worker_sigterm(home: &Path, pid: i32) -> Result<()> {
         serde_json::from_str(signals.lines().next().context("missing SIGTERM record")?)?;
     assert_eq!(received["pid"], pid);
     Ok(())
+}
+
+#[tokio::test]
+async fn a_heartbeat_that_misses_the_lease_lock_marks_the_fence_before_lost_is_seen() -> Result<()>
+{
+    database_case(async |db| {
+        let run = supervised(
+            db,
+            "mark-lock-wait-owner",
+            LINGERS_DURING_FIRST_DRAIN,
+            |config| config.lease_lock_limit = Duration::from_millis(500),
+        )
+        .await?;
+        let mut supervisor = run.supervisor;
+        let (_stop, rx) = watch::channel(false);
+        let task = tokio::spawn(async move { supervisor.run(rx).await });
+        let _abort = AbortOnDrop(task.abort_handle());
+        supervised_worker_pid(&run.worker, run.home.path()).await?;
+        let held = run.lease.lock_as("test lease holder").await;
+        let parked = Parked::on(&held)?;
+
+        timeout(Duration::from_secs(30), async {
+            while parked.marked().is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the lease was never published lost")?;
+        drop(held);
+
+        assert_eq!(parked.marked(), MARKED_FIRST);
+        timeout(Duration::from_secs(60), task)
+            .await
+            .context("the supervisor never ended")??
+            .ok();
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

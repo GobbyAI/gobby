@@ -7,9 +7,10 @@ use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::periodic::{
     AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
 };
-use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
-use gobby_core::write_fence::{StaleAuthority, WriteFence};
+use gobby_core::postgres_pool::TransactionError;
 use gobby_ingress::maintenance::prune_workflow_audit;
+
+use crate::periodic::run_lease::RunLease;
 
 pub(super) const GROUP: &str = "workflow-audit-cleanup";
 pub(super) const STEP: &str = "workflow-audit-retention";
@@ -26,14 +27,12 @@ pub(super) fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep
     let pool = family.serve_pool().ok_or_else(|| {
         io::Error::other("Workflow audit retention requires the shared serve pool")
     })?;
-    let capture = pool.capture_fence_for(fence).ok_or_else(|| {
+    let lease = RunLease::new(pool, fence).ok_or_else(|| {
         io::Error::other("Workflow audit retention requires the matching serve pool fence")
     })?;
     Ok(Arc::new(Retention {
         family: family.clone(),
-        pool,
-        fence: fence.clone(),
-        capture,
+        lease,
         clock: context.clock.unwrap_or(SystemTime::now),
     }))
 }
@@ -50,9 +49,7 @@ fn retention_days(epoch: &ConfigEpoch) -> Option<u32> {
 
 struct Retention {
     family: FamilyContext,
-    pool: Arc<Pool>,
-    fence: WriteFence,
-    capture: FenceCapture,
+    lease: RunLease,
     clock: fn() -> SystemTime,
 }
 
@@ -66,27 +63,14 @@ impl NativeStep for Retention {
             || (retention_days(&self.family.config_epoch()), (self.clock)()),
             |context| (retention_days(&context.epoch), context.utc_anchor),
         );
-        let pool = Arc::clone(&self.pool);
-        let fence = self.fence.clone();
-        let capture = self.capture.clone();
-        Box::pin(async move {
+        let lease = self.lease.clone();
+        Box::pin(self.lease.clone().run(async move {
             let mut error = None;
             if let Some(days) = days
                 && !*stop.0.borrow()
             {
-                // The captured binding preserves the admitted epoch. Check the current
-                // pool binding first so a local lease loss also stops new attempts.
-                let result = if pool.capture_fence_for(&fence).is_some() {
-                    capture
-                        .scope(prune_workflow_audit(
-                            &pool,
-                            DateTime::<Utc>::from(anchor),
-                            days,
-                        ))
-                        .await
-                } else {
-                    Err(TransactionError::Stale(StaleAuthority::revoked()).into())
-                };
+                let result =
+                    prune_workflow_audit(lease.pool(), DateTime::<Utc>::from(anchor), days).await;
                 match result {
                     Ok(removed) if removed > 0 => {
                         tracing::info!(
@@ -116,6 +100,6 @@ impl NativeStep for Retention {
                 next_delay: None,
                 count: None,
             }
-        })
+        }))
     }
 }

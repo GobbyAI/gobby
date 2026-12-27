@@ -35,7 +35,7 @@ NON_MESSAGE_CONTENT_TYPES: frozenset[str] = RENDER_SKIP_CONTENT_TYPES | frozense
 
 
 class TranscriptParserErrorLog:
-    """Write unrecognized JSONL content to the configured parser diagnostic surface."""
+    """Write diagnostic metadata for unrecognized JSONL records."""
 
     def __init__(self, cli_name: str) -> None:
         self.cli_name = cli_name
@@ -46,13 +46,18 @@ class TranscriptParserErrorLog:
         return parser_error_log_path(self.cli_name)
 
     def log_unknown_block(
-        self, line_num: int, session_id: str | None, block_type: str, raw: dict[str, Any]
+        self, line_num: int, session_id: str | None, block_type: object, raw: dict[str, Any]
     ) -> None:
-        """Log format: [ISO timestamp] line:{N} session:{id} — Unknown block type: {type}\n{json}"""
+        """Log the type label and sorted top-level keys."""
         timestamp = datetime.now(UTC).isoformat()
-        session_str = session_id if session_id else "unknown"
-        json_raw = json.dumps(raw)
-        msg = f"[{timestamp}] line:{line_num} session:{session_str} — Unknown block type: {block_type}\n{json_raw}"
+        session_str = json.dumps(session_id or "unknown")[1:-1]
+        label = block_type if isinstance(block_type, str) and block_type else "<missing>"
+        label = json.dumps(label)[1:-1]
+        keys = json.dumps(sorted(raw))
+        msg = (
+            f"[{timestamp}] line:{line_num} session:{session_str} "
+            f"— Unknown block type: {label} keys:{keys}"
+        )
         self.logger.info(msg)
 
     def log_decode_failure(
@@ -71,7 +76,7 @@ class TranscriptParserErrorLog:
         decoded-but-not-an-object case, which is always ``non_json``.
 
         Log format: [ISO timestamp] line:{N} session:{id} — Malformed line
-        ({kind}): {detail}\n{raw_text}
+        ({kind}): {detail} ({size} bytes)
         """
         kind: DecodeFailureKind = (
             "non_json" if error is None else _classify_decode_failure(raw_text, error)
@@ -79,11 +84,12 @@ class TranscriptParserErrorLog:
         if kind == "empty":
             return
         timestamp = datetime.now(UTC).isoformat()
-        session_str = session_id if session_id else "unknown"
+        session_str = json.dumps(session_id or "unknown")[1:-1]
         detail = "Line is not a JSON object" if error is None else str(error)
+        size = len(raw_text.encode("utf-8", errors="surrogatepass"))
         msg = (
             f"[{timestamp}] line:{line_num} session:{session_str} "
-            f"— Malformed line ({kind}): {detail}\n{raw_text}"
+            f"— Malformed line ({kind}): {detail} ({size} bytes)"
         )
         if kind == "truncated":
             self.logger.info(msg)

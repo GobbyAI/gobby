@@ -28,3 +28,12 @@ pub mod webhooks;
 pub use execute::{Door, REPLAYED_HOLD_REASON, Replay, ReplayOutcome};
 pub use hook_responses::encodes_denial;
 pub use thread_credential::{ExchangeThreadCredential, ThreadCredentialExchange};
+
+/// Keep a request identifier useful in logs without copying an entire hook field.
+fn log_identifier(value: &str) -> &str {
+    const MAX_CHARS: usize = 128;
+    match value.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => &value[..end],
+        None => value,
+    }
+}

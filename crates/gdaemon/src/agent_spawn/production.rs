@@ -1,0 +1,445 @@
+use std::fs::OpenOptions;
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gobby_agents::capture::{Held, RunTerminal, StopOutcome, TerminalIncarnation};
+use gobby_agents::runs::completion::CompletionDelivery;
+use gobby_agents::spawn_occupancy::SpawnOccupancy;
+use gobby_core::bootstrap::HubDatabaseBootstrap;
+use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::process_identity::group::System;
+use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
+use gobby_core::{break_glass, capability_signing_key::capability_signing_key_path};
+use gobby_runtime::managed::ManagedCredentials;
+use gobby_runtime::managed_credentials_for_home;
+use gobby_runtime::spawn_grant::{SpawnGrantRequest, issue_spawn_grant};
+use gobby_terminals::repository;
+use serde_json::{Map, Value};
+use tokio::sync::watch;
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use crate::hub_launch::composition::{
+    AdmittedLaunch, LaunchOutcome, LaunchReceipt, dispatch_launch,
+};
+use crate::lifecycle::worker_ops::WorkerOps;
+use crate::mcp::{registry_hook::NativeToolsSlot, routing::Backend};
+use crate::node_commands::SpawnPayload;
+use crate::nodes::agents::launch::{LaunchContext, prepare};
+use crate::nodes::agents::sandbox::operator_bootstrap_path;
+use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
+use crate::nodes::{HubNodes, NativeRoutes};
+use crate::run_terminal::{GtermRunHost, RunTerminals};
+
+use super::{LaunchPlan, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation};
+
+#[derive(Clone)]
+pub(crate) struct Binding {
+    slot: watch::Sender<Option<Arc<SpawnHost>>>,
+    bootstrap_path: PathBuf,
+}
+
+impl Binding {
+    pub(crate) fn install(extensions: &mut Extensions, bootstrap_path: &Path) {
+        let (binding, receiver) = watch::channel::<Option<Arc<SpawnHost>>>(None);
+        extensions.insert(receiver);
+        extensions.insert(Self {
+            slot: binding,
+            bootstrap_path: bootstrap_path.to_owned(),
+        });
+    }
+
+    pub(crate) async fn start(
+        &self,
+        context: &FamilyContext,
+        pool: &Arc<Pool>,
+        routes: &NativeRoutes,
+        bootstrap: &HubDatabaseBootstrap,
+        home: &Path,
+        fence: WriteFence,
+    ) {
+        let native_spawn = context
+            .extension::<NativeToolsSlot>()
+            .and_then(|slot| slot.get())
+            .is_some_and(|tools| {
+                tools.table().backend("gobby-agents", "spawn_agent") == Backend::Native
+            });
+        if !native_spawn {
+            return;
+        }
+        let NativeRoutes::Hub(nodes) = routes else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "hub_route",
+                "Native spawn host unavailable"
+            );
+            return;
+        };
+        let Some(worker) = context.extension::<WorkerOps>() else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "worker",
+                "Native spawn host unavailable"
+            );
+            return;
+        };
+        let Some(database_url) = &bootstrap.database_url else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "hub_database",
+                "Native spawn host unavailable"
+            );
+            return;
+        };
+        let Some(machine) = gobby_core::machine::read_machine_id_from_home(home)
+            .ok()
+            .and_then(|id| id.parse().ok())
+        else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "machine_identity",
+                "Native spawn host unavailable"
+            );
+            return;
+        };
+        let config_home = home.to_owned();
+        let Ok(Ok(installation)) =
+            tokio::task::spawn_blocking(move || verify_srt_installation(&config_home)).await
+        else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "sandbox",
+                "Native spawn host unavailable"
+            );
+            return;
+        };
+        let front_door_url = format!("http://127.0.0.1:{}", bootstrap.daemon_port);
+        let Some(user_home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "user_home",
+                "Native spawn host unavailable"
+            );
+            return;
+        };
+        let context_for_launch = LaunchContext {
+            installation,
+            front_door_url,
+            home: user_home,
+            path_env: std::env::var("PATH").unwrap_or_default(),
+            ambient: std::env::vars_os()
+                .filter_map(|(key, value)| {
+                    Some((key.into_string().ok()?, value.into_string().ok()?))
+                })
+                .collect(),
+            cache_env: Default::default(),
+            daemon_port: bootstrap.daemon_port,
+            websocket_port: bootstrap.websocket_port,
+            platform: match std::env::consts::OS {
+                "macos" => "darwin",
+                system => system,
+            }
+            .to_owned(),
+        };
+        let hub = GtermRunHost::new(Arc::clone(pool), home.to_owned(), machine);
+        let terminals = RunTerminals::new(Arc::clone(pool), Arc::new(hub), Arc::new(System));
+        let io = HostIo {
+            worker,
+            nodes: Arc::clone(nodes),
+            machine,
+            home: home.to_owned(),
+            pool: Arc::clone(pool),
+            launch: context_for_launch,
+            terminals,
+            credentials: managed_credentials_for_home(
+                Arc::clone(pool),
+                database_url.clone(),
+                machine,
+                home,
+            )
+            .with_sql_timeout(gobby_runtime::spawn_grant::SPAWN_GRANT_SQL_TIMEOUT),
+            bootstrap_path: self.bootstrap_path.clone(),
+            config: context.subscribe_config(),
+            fence,
+        };
+        if let Ok(host) = SpawnHost::new(
+            Arc::clone(pool),
+            machine,
+            Arc::new(io),
+            Duration::from_secs(5),
+        ) {
+            let completion = context
+                .extension::<Arc<dyn CompletionDelivery>>()
+                .as_deref()
+                .cloned();
+            let occupancy = context.extension::<SpawnOccupancy>();
+            let host = Arc::new(host.with_completion(completion).with_occupancy(occupancy));
+            host.start_retirement_sweep();
+            self.slot.send_replace(Some(host));
+        } else {
+            tracing::warn!(
+                stage = "activate",
+                reason = "write_fence",
+                "Native spawn host unavailable"
+            );
+        }
+    }
+
+    pub(crate) async fn stop(&self) {
+        if let Some(host) = self.slot.send_replace(None) {
+            host.shutdown().await;
+        }
+    }
+}
+
+struct HostIo {
+    worker: Arc<WorkerOps>,
+    nodes: Arc<HubNodes>,
+    machine: Uuid,
+    home: PathBuf,
+    pool: Arc<Pool>,
+    launch: LaunchContext,
+    terminals: Arc<RunTerminals>,
+    credentials: ManagedCredentials,
+    bootstrap_path: PathBuf,
+    config: watch::Receiver<ConfigEpoch>,
+    fence: WriteFence,
+}
+
+fn credential_authority_roots(home: &Path, bound_bootstrap: &Path) -> io::Result<Vec<String>> {
+    let bound = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(bound_bootstrap)?;
+    if !bound.metadata()?.is_file() {
+        return Err(io::Error::other("the bound bootstrap is not a file"));
+    }
+    let bound_dir = bound_bootstrap
+        .parent()
+        .ok_or_else(|| io::Error::other("the bound bootstrap has no directory"))?;
+    let mut roots = vec![
+        home.join("bootstrap.yaml"),
+        home.join(".secret_kek"),
+        home.join("grants"),
+        home.join("tools").join("srt"),
+        home.join("session-credentials"),
+        bound_bootstrap.to_owned(),
+    ];
+    for dir in [home, bound_dir] {
+        roots.extend([
+            break_glass::path(dir),
+            break_glass::staging_path(dir),
+            capability_signing_key_path(dir),
+            dir.join(".capability_signing_key-staging"),
+        ]);
+    }
+    if let Some(operator) = operator_bootstrap_path()? {
+        if let Some(dir) = operator.parent() {
+            roots.extend([break_glass::path(dir), break_glass::staging_path(dir)]);
+        }
+        roots.push(operator);
+    }
+    roots
+        .into_iter()
+        .map(|root| {
+            root.into_os_string()
+                .into_string()
+                .map_err(|_| io::Error::other("a credential authority path is not UTF-8"))
+        })
+        .collect()
+}
+
+async fn compensate_spawn(
+    pool: &Pool,
+    credentials: &ManagedCredentials,
+    machine: Uuid,
+    run: Uuid,
+    clean_isolation: bool,
+) -> bool {
+    let Ok(generations) = credentials.outstanding_agent_generations(run).await else {
+        return false;
+    };
+    for generation in generations {
+        if !credentials
+            .revoke(run, Some(generation), "native_spawn_failed")
+            .await
+            .is_ok_and(|revoke| revoke.completed)
+        {
+            return false;
+        }
+    }
+    !clean_isolation || isolation::compensate(pool, machine, run).await.is_ok()
+}
+
+impl SpawnIo for HostIo {
+    fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
+        Some(Arc::clone(&self.config.borrow().active_values))
+    }
+
+    fn node_connected(&self, machine: Uuid) -> bool {
+        self.nodes.registry.is_connected(machine)
+    }
+
+    fn launch<'a>(
+        &'a self,
+        launch: AdmittedLaunch<'a>,
+        deadline: Instant,
+    ) -> BoxFut<'a, LaunchReceipt> {
+        Box::pin(async move {
+            let Some(worker) = self.worker.under_lease(&self.pool).current() else {
+                return LaunchReceipt {
+                    identity: launch.identity,
+                    outcome: LaunchOutcome::NotDispatched,
+                };
+            };
+            dispatch_launch(
+                &worker,
+                &self.nodes.registry,
+                self.machine,
+                launch,
+                deadline,
+            )
+            .await
+        })
+    }
+
+    fn prepare_hub<'a>(
+        &'a self,
+        payload: &'a SpawnPayload,
+        cwd: &'a str,
+    ) -> BoxFut<'a, Option<LaunchPlan>> {
+        Box::pin(async move {
+            let (cwd, branch) =
+                isolation::prepare(&self.pool, &self.home, self.machine, payload, cwd)
+                    .await
+                    .ok()?;
+            let run = payload.run_id.parse().ok()?;
+            let runtime = issue_spawn_grant(
+                &self.pool,
+                &self.credentials,
+                SpawnGrantRequest {
+                    fence: &self.fence,
+                    home: &self.home,
+                    user_home: &self.launch.home,
+                    workspace: cwd.to_str()?,
+                    machine: self.machine,
+                    project: payload.project_id.parse().ok()?,
+                    child: payload.session_id.parse().ok()?,
+                    run,
+                },
+            )
+            .await;
+            let Ok(runtime) = runtime else {
+                tracing::warn!(run_id = %run, stage = "credential_grant", "Agent launch credential unavailable");
+                return None;
+            };
+            let (home, mut context, mut payload) =
+                (self.home.clone(), self.launch.clone(), payload.clone());
+            dispatch::add_isolation_context(
+                &mut payload.prompt,
+                payload.workspace.mode,
+                branch.as_deref(),
+                cwd.to_str()?,
+                &payload.source_root,
+            );
+            context.cache_env.insert(
+                "GOBBY_MANAGED_EXECUTION_BOOTSTRAP".to_owned(),
+                runtime.grant_path.to_str()?.to_owned(),
+            );
+            tokio::task::spawn_blocking(move || {
+                let (argv, mut env) =
+                    prepare(&home, &context, &payload.run_id, &payload, &cwd).ok()?;
+                env.extend(runtime.env);
+                let cwd = cwd.into_os_string().into_string().ok()?;
+                Some(LaunchPlan { argv, env, cwd })
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    }
+
+    fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool> {
+        Box::pin(compensate_spawn(
+            &self.pool,
+            &self.credentials,
+            self.machine,
+            run,
+            clean_isolation,
+        ))
+    }
+
+    fn stop_unsettled_launch(&self, run: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
+        Box::pin(async move {
+            let port = self.terminals.terminal(run, terminal.terminal_id);
+            matches!(
+                port.stop(Some(&terminal), Duration::from_secs(10)).await,
+                Ok(Held::Attempt(StopOutcome::Confirmed))
+            )
+        })
+    }
+
+    fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>> {
+        Box::pin(async move {
+            let home = self.home.clone();
+            let bound = self.bootstrap_path.clone();
+            tokio::task::spawn_blocking(move || credential_authority_roots(&home, &bound))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        })
+    }
+
+    fn build_root<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<String>> {
+        let home = self.home.clone();
+        let pool = Arc::clone(&self.pool);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                crate::agent_effects::cargo_target::build_root(&home, &pool)
+                    .ok()?
+                    .into_os_string()
+                    .into_string()
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+    }
+
+    fn health(&self, run: Uuid, terminal: Uuid) -> BoxFut<'_, TerminalHealth> {
+        Box::pin(async move {
+            let row = self
+                .pool
+                .read_snapshot(async |tx| repository::get(tx, terminal).await)
+                .await;
+            let Ok(Some(row)) = row else {
+                return TerminalHealth::Uncertain;
+            };
+            if row.agent_run_id != Some(run) || row.machine_id != self.machine {
+                return TerminalHealth::Uncertain;
+            }
+            let port = self.terminals.terminal(run, terminal);
+            let bound = TerminalIncarnation::from(&row);
+            match port.present(Some(&bound)).await {
+                Ok(Held::Attempt(true)) => TerminalHealth::Live,
+                Ok(Held::Attempt(false)) => {
+                    let snapshot = match port.capture(Some(&bound)).await {
+                        Ok(Held::Attempt(snapshot)) => snapshot.map(|capture| capture.text),
+                        _ => None,
+                    };
+                    TerminalHealth::Dead { snapshot }
+                }
+                _ => TerminalHealth::Uncertain,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -272,10 +272,10 @@ fn timeout_seconds(approval: &Value) -> Result<Option<i32>, ExecError> {
     }
 }
 
-fn token_refused(token: &str) -> ExecError {
+pub(crate) fn token_refused(token: &str) -> ExecError {
     ExecError::Invalid(format!("Invalid or already used approval token: {token}"))
 }
 
-fn execution_missing(execution_id: Uuid) -> ExecError {
+pub(crate) fn execution_missing(execution_id: Uuid) -> ExecError {
     ExecError::Invalid(format!("Execution {execution_id} not found"))
 }

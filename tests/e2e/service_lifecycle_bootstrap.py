@@ -17,7 +17,9 @@ through ``readiness_bootstrap.py``. It reads ``<home>/service-lifecycle.json``:
   ``recovery-boots.jsonl``; default ``[1]``): it writes ``<home>/service-held-<n>-<step>`` and
   waits for ``<home>/service-release-<n>-<step>``; every other call runs at once. A hold with
   ``"armed": <name>`` and no ``boots`` applies instead to every worker that starts once
-  ``<home>/<name>`` exists;
+  ``<home>/<name>`` exists. A held session reconciliation first writes the
+  ``{"excluded_session_ids", "recovery_safe"}`` it received to
+  ``<home>/service-held-session-input-<n>.json``;
 - every hook envelope the worker marks processed appends ``{"pid", "envelope_id", "executed",
   "ms"}`` to ``<home>/service-dispatches.jsonl``: ``executed`` is true when the hook route marks
   the envelope it ran, with its response, and false for the inbox replay's own mark after that
@@ -64,7 +66,7 @@ OPS = "service-ops.jsonl"
 MONITOR_PASSES = "service-monitor-passes.jsonl"
 HELD = "service-held"
 RELEASE = "service-release"
-CLASSIFICATION_STEP = "hook_barrier_classification"
+SESSION_STEP = "restart_session_reconciliation"
 ENTRY_FAILED = "service-entry-failed"
 DROP_LISTENER = "service-drop-listener"
 LISTENER_DROPPED = "service-listener-dropped"
@@ -139,6 +141,7 @@ def _recorded_op(home: Path, directives: dict[str, Any], op: str) -> Callable[[A
     entry = op.removeprefix("start_")
     fail = directives.get("fail_entry") == entry
     mark = directives.get("degraded_mark")
+    drop_listener = entry == "http_serve" and directives.get("drop_listener") is True
 
     def wrap(original: Any) -> Any:
         is_async = inspect.iscoroutinefunction(original)
@@ -151,6 +154,14 @@ def _recorded_op(home: Path, directives: dict[str, Any], op: str) -> Callable[[A
             if fail and _claim(home, ENTRY_FAILED):
                 _append(home, OPS, {"pid": os.getpid(), "op": op, "ms": _now_ms(), "raised": True})
                 raise RuntimeError(f"service lifecycle fault at {entry}")
+            if drop_listener:
+
+                async def probe() -> dict[str, int]:
+                    return {"worker_pid": os.getpid()}
+
+                _runner().http_server.app.add_api_route(
+                    "/api/service-lifecycle/probe", probe, methods=["POST"]
+                )
 
         def after(result: Any, started: int) -> None:
             record: dict[str, Any] = {
@@ -164,7 +175,7 @@ def _recorded_op(home: Path, directives: dict[str, Any], op: str) -> Callable[[A
                 services = getattr(getattr(_runner(), "http_server", None), "services", None)
                 record["startup_ready"] = getattr(services, "startup_ready", None)
             _append(home, OPS, record)
-            if entry == "http_serve" and directives.get("drop_listener"):
+            if drop_listener:
                 asyncio.get_running_loop().create_task(_drop_listener_when_asked(home))
 
         if is_async:
@@ -232,10 +243,13 @@ def _held(home: Path, boot: int, step: str) -> Callable[[Any], Any]:
 
             @functools.wraps(original)
             async def held_async(*args: Any, **kwargs: Any) -> Any:
-                if step == CLASSIFICATION_STEP:
-                    result = args[1]
-                    (home / f"service-held-classification-input-{boot}.json").write_text(
-                        json.dumps({"timed_out": result.timed_out, "replayed": result.replayed})
+                if step == SESSION_STEP:
+                    received = {
+                        "excluded_session_ids": sorted(kwargs["excluded_session_ids"]),
+                        "recovery_safe": kwargs["recovery_safe"],
+                    }
+                    (home / f"service-held-session-input-{boot}.json").write_text(
+                        json.dumps(received), encoding="utf-8"
                     )
                 if _claim(home, held_name):
                     while not release.exists():

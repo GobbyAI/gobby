@@ -24,13 +24,14 @@ use axum::http::{Method, Request, Response, StatusCode, header::CONTENT_TYPE};
 use gobby_core::admission::{
     AgentClaims, InternalCall, InternalCallError, ObjectScope, OutboundRequest,
 };
-use gobby_core::bootstrap::RouteBackend;
+use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
 };
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_core::version_pins::MANAGED_BIN_VERSION_PINS;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -41,6 +42,7 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::registry::FAMILIES;
 use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::state::RuntimeState;
 use gobby_obs::hook_runtime;
 use gobby_obs::status::{CodeIndexVerification, GenerationEndpoints};
 use serde_json::{Value, json};
@@ -161,8 +163,11 @@ impl GenerationEndpoints for Endpoints {
 struct Liveness(AtomicBool);
 
 impl CapabilityLiveness for Liveness {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { self.0.load(Ordering::SeqCst) })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(self.0.load(Ordering::SeqCst)) })
     }
 }
 
@@ -180,6 +185,7 @@ struct StatusDoor {
     registry: Arc<BrowserTestingRegistry>,
     python: Arc<FakePython>,
     home: tempfile::TempDir,
+    stamp_observer: Arc<hook_runtime::Observer>,
 }
 
 impl StatusDoor {
@@ -202,6 +208,8 @@ impl StatusDoor {
         let home = tempfile::tempdir()?;
         let python = FakePython::new();
         let mut extensions = Extensions::new();
+        let stamp_observer = Arc::new(hook_runtime::Observer::start(home.path())?);
+        extensions.insert_shared(Arc::clone(&stamp_observer));
         extensions.insert(Arc::clone(&python) as Arc<dyn InternalCall>);
         if let Some(verification) = ports.verification {
             extensions.insert(verification as Arc<dyn CodeIndexVerification>);
@@ -240,17 +248,35 @@ impl StatusDoor {
             )
             .with_cors(CorsPolicy::default());
         state.context = Arc::new(ctx);
+        state.runtime = Some(Arc::new(RuntimeState {
+            mode: RunMode::Hub,
+            lease: None,
+            lease_state: None,
+            backend: tokio::sync::watch::channel(gobby_core::family::BackendStatus::Starting {
+                pid: 1,
+            })
+            .1,
+            backend_wait: tokio::sync::watch::channel(None).1,
+            write_token: Default::default(),
+            terminal_route: Default::default(),
+        }));
         let table = RouteTable::new(
             FAMILIES,
-            &BTreeMap::from([("obs".into(), RouteBackend::Native)]),
+            &BTreeMap::from([
+                ("obs".into(), RouteBackend::Native),
+                ("health".into(), RouteBackend::Native),
+            ]),
             &state,
         );
-        Ok(Self {
+        let fixture = Self {
             door: FrontDoor::new(state, table),
             registry,
             python,
             home,
-        })
+            stamp_observer,
+        };
+        fixture.wait_for_stamp("absent").await?;
+        Ok(fixture)
     }
 
     fn confined_cookie(&self, project: Uuid) -> String {
@@ -271,7 +297,11 @@ impl StatusDoor {
     }
 
     async fn get(&self, cookie: Option<&str>) -> Result<Reply> {
-        let mut request = Request::get(STATUS).header("host", "127.0.0.1:60887");
+        self.get_path(STATUS, cookie).await
+    }
+
+    async fn get_path(&self, path: &str, cookie: Option<&str>) -> Result<Reply> {
+        let mut request = Request::get(path).header("host", "127.0.0.1:60887");
         if let Some(cookie) = cookie {
             request = request.header("cookie", cookie);
         }
@@ -301,6 +331,47 @@ impl StatusDoor {
         std::fs::write(bin.join(".ghook-runtime.json"), contents)?;
         Ok(())
     }
+
+    async fn wait_for_stamp(&self, state: &str) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.stamp_observer.snapshot().to_json()["state"] != state {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn health_and_admin_status_use_the_same_bounded_stamp_observation() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    let door = StatusDoor::new(&db, Ports::default()).await?;
+    door.python.answer(&python_reply());
+
+    let mut contents = format!(
+        r#"{{"schema_version":1,"ghook_version":"{}","response_capability":"oversized-fixture-marker"}}"#,
+        ghook_pin()
+    )
+    .into_bytes();
+    contents.resize(128 * 1024, b' ');
+    door.stamp(&contents)?;
+    door.wait_for_stamp("malformed").await?;
+
+    let public = door.get_path("/api/health", None).await?;
+    assert_eq!(public.status, StatusCode::OK);
+    let expected = diagnostic(
+        door.home.path(),
+        "malformed",
+        "Runtime stamp could not be read (OSError).",
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    );
+    assert_eq!(public.json()?["hook_runtime"], expected);
+    assert_eq!(door.status().await?["hook_runtime"], expected);
+    Ok(())
 }
 
 async fn open_db() -> Result<TestDb> {
@@ -637,6 +708,7 @@ async fn status_computes_its_own_blocks_over_the_python_reply() -> Result<()> {
     // A stale stamp degrades the rollup through the native hook runtime.
     door.python.answer(&reply);
     door.stamp(br#"{"schema_version": 1, "ghook_version": "0.0.1"}"#)?;
+    door.wait_for_stamp("stale_version").await?;
     let body = door.status().await?;
     assert_eq!(body["hook_runtime"]["state"], json!("stale_version"));
     assert_eq!(body["status"], json!("degraded"), "a stale ghook degrades");
@@ -803,6 +875,7 @@ async fn status_takes_bound_ports_as_given() -> Result<()> {
         "an unhealthy verification"
     );
     assert_eq!(body["status"], json!("degraded"));
+    assert_eq!(body["degraded_services"], json!(["code_index_bm25"]));
     assert_eq!(body["generation_endpoints"], json!(rows), "the bound rows");
 
     // A bound port's None is null, with no fallback to the reply.
@@ -810,6 +883,7 @@ async fn status_takes_bound_ports_as_given() -> Result<()> {
     let body = door.status().await?;
     let expected = native_postgres(&db, &json!("fixture-host"), &Value::Null).await?;
     assert_eq!(body["postgres"], expected, "bound None is null");
+    assert_eq!(body["degraded_services"], json!([]));
 
     // With the backend down the bound ports still answer.
     door.python
@@ -942,6 +1016,119 @@ fn diagnostic(
         "response_capability": response_capability,
         "compatible": compatible,
     })
+}
+
+#[test]
+fn hook_runtime_rejects_an_oversized_valid_stamp() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin)?;
+    let stamp = bin.join(".ghook-runtime.json");
+    let mut contents = format!(
+        r#"{{"schema_version":1,"ghook_version":"{}","response_capability":"oversized-fixture-marker"}}"#,
+        ghook_pin()
+    )
+    .into_bytes();
+    contents.resize(128 * 1024, b' ');
+    std::fs::write(stamp, contents)?;
+
+    let observation = hook_runtime::read(home.path());
+    assert_eq!(
+        observation.to_json(),
+        diagnostic(
+            home.path(),
+            "malformed",
+            "Runtime stamp could not be read (OSError).",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        )
+    );
+    assert!(observation.is_degraded());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hook_runtime_rejects_a_fifo_without_waiting_for_a_writer() -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::time::timeout;
+
+    const CHILD_HOME: &str = "GOBBY_TEST_HOOK_RUNTIME_FIFO_HOME";
+    const READER_READY: &str = "FIFO fixture entering stamp observation";
+    if let Some(home) = std::env::var_os(CHILD_HOME) {
+        let home = Path::new(&home);
+        writeln!(std::io::stdout(), "\n{READER_READY}")?;
+        std::io::stdout().flush()?;
+        let observation = hook_runtime::read(home);
+        assert_eq!(
+            observation.to_json(),
+            diagnostic(
+                home,
+                "malformed",
+                "Runtime stamp could not be read (OSError).",
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            )
+        );
+        assert!(observation.is_degraded());
+        return Ok(());
+    }
+
+    let home = tempfile::tempdir()?;
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin)?;
+    let stamp = bin.join(".ghook-runtime.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&stamp)
+            .status()?
+            .success()
+    );
+
+    let mut reader = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "obs_status::hook_runtime_rejects_a_fifo_without_waiting_for_a_writer",
+            "--nocapture",
+        ])
+        .env(CHILD_HOME, home.path())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let result: Result<()> = async {
+        let stdout = reader.stdout.take().expect("child stdout is piped");
+        let mut lines = BufReader::new(stdout).lines();
+        timeout(Duration::from_secs(5), async {
+            while let Some(line) = lines.next_line().await? {
+                if line == READER_READY {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("FIFO reader child exited before starting the observation");
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("FIFO reader child did not start the observation"))??;
+        let status = timeout(Duration::from_secs(1), reader.wait())
+            .await
+            .map_err(|_| anyhow::anyhow!("FIFO observation must finish without a writer"))??;
+        anyhow::ensure!(status.success(), "FIFO observation failed: {status}");
+        Ok(())
+    }
+    .await;
+    if result.is_err() && reader.try_wait()?.is_none() {
+        match reader.kill().await {
+            Ok(()) => {}
+            Err(error) if reader.try_wait()?.is_none() => return Err(error.into()),
+            Err(_) => {}
+        }
+    }
+    result
 }
 
 #[test]

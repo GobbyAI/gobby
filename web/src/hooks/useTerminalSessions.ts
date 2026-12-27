@@ -40,11 +40,16 @@ import {
   terminalSetViewportMessage,
 } from "./terminalSessionMessages";
 import { readFocusHoldSeconds } from "./useSettings";
+import {
+  createSocketBackoff,
+  SOCKET_RECONNECT_MAX_MS,
+  SOCKET_STABLE_OPEN_MS,
+} from "./socketBackoff";
 
 export const TERMINAL_REQUEST_TIMEOUT_MS = 10_000;
 export const TERMINAL_RECONNECT_BASE_MS = 2_000;
-export const TERMINAL_RECONNECT_MAX_MS = 30_000;
-export const TERMINAL_STABLE_OPEN_MS = 1_000;
+export const TERMINAL_RECONNECT_MAX_MS = SOCKET_RECONNECT_MAX_MS;
+export const TERMINAL_STABLE_OPEN_MS = SOCKET_STABLE_OPEN_MS;
 /**
  * How often accumulated fragment buffers are swept. Well under the reassembly
  * timeout so a stalled message is dropped near its deadline rather than a
@@ -124,9 +129,9 @@ export function useTerminalSessions(
     useState<CreatedTerminalSession | null>(null);
   const [lease, setLease] = useState<ControlLeaseSnapshot>(EMPTY_CONTROL_LEASE);
   const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<number | null>(null);
-  const reconnectAttemptsRef = useRef(0);
-  const stableOpenTimeoutRef = useRef<number | null>(null);
+  const [backoff] = useState(() =>
+    createSocketBackoff(TERMINAL_RECONNECT_BASE_MS),
+  );
   // Cursor state is keyed to one walk (a fresh init/refresh listing plus its
   // continuation pages); a superseded walk's pages must not merge rows or
   // steer the cursor, or a refresh started mid-pagination under-fetches.
@@ -497,16 +502,7 @@ export function useTerminalSessions(
 
     ws.onopen = () => {
       if (!isCurrentConnection()) return;
-      // Accept-then-close (e.g. 4401 after accept) must not reset backoff;
-      // only a socket that stays open counts as a recovered connection.
-      if (stableOpenTimeoutRef.current !== null) {
-        clearTimeout(stableOpenTimeoutRef.current);
-      }
-      stableOpenTimeoutRef.current = window.setTimeout(() => {
-        stableOpenTimeoutRef.current = null;
-        if (!isCurrentConnection()) return;
-        reconnectAttemptsRef.current = 0;
-      }, TERMINAL_STABLE_OPEN_MS);
+      backoff.opened(isCurrentConnection);
       setConnected(true);
       ws.send(
         JSON.stringify({
@@ -520,10 +516,6 @@ export function useTerminalSessions(
 
     ws.onclose = () => {
       if (!isCurrentConnection()) return;
-      if (stableOpenTimeoutRef.current !== null) {
-        clearTimeout(stableOpenTimeoutRef.current);
-        stableOpenTimeoutRef.current = null;
-      }
       setConnected(false);
       setSessionsLoaded(false);
       listWalkRef.current = null;
@@ -536,20 +528,10 @@ export function useTerminalSessions(
       // The old attachment ids are dead, so the lease, the pending slot and
       // every unsettled write go with them; the pane comes back observe-only.
       control.reset("Reconnected before the keystroke was sent.");
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-      }
-      const attempt = reconnectAttemptsRef.current;
-      reconnectAttemptsRef.current = attempt + 1;
-      const delay = Math.min(
-        TERMINAL_RECONNECT_BASE_MS * 2 ** attempt,
-        TERMINAL_RECONNECT_MAX_MS,
-      );
-      reconnectTimeoutRef.current = window.setTimeout(() => {
+      backoff.schedule(() => {
         if (!isCurrentConnection()) return;
-        reconnectTimeoutRef.current = null;
         connectRef.current();
-      }, delay);
+      });
     };
 
     ws.onerror = (error) => {
@@ -584,7 +566,7 @@ export function useTerminalSessions(
         console.error("Terminal message handler failed:", data.type, e);
       }
     };
-  }, [control, pendingRequest]);
+  }, [backoff, control, pendingRequest]);
 
   useEffect(() => {
     connectRef.current = connect;
@@ -777,21 +759,13 @@ export function useTerminalSessions(
     connectRef.current();
     return () => {
       connectionGenerationRef.current += 1;
-      reconnectAttemptsRef.current = 0;
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-        reconnectTimeoutRef.current = null;
-      }
-      if (stableOpenTimeoutRef.current !== null) {
-        clearTimeout(stableOpenTimeoutRef.current);
-        stableOpenTimeoutRef.current = null;
-      }
+      backoff.reset();
       pendingRequest.dispose();
       const ws = wsRef.current;
       wsRef.current = null;
       ws?.close();
     };
-  }, [pendingRequest]);
+  }, [backoff, pendingRequest]);
 
   // The project picker changed: list again under the new scope.
   useEffect(() => {

@@ -19,12 +19,13 @@ gobby-ai = { path = "../gai" }
 gobby-core = { path = "../gcore", features = ["child-process", "route-family", "postgres-pool"] }
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
+gobby-source = { path = "../gsource" }
 gobby-tasks = { path = "../gtasks" }
 gobby-templates = { path = "../gtpl" }
 gobby-terminals = { path = "../gterminals" }
 gobby-workflows = { path = "../gworkflows" }
 chrono = "0.4"
-rustix = { version = "1", features = ["process", "time"] }
+rustix = { version = "1", features = ["fs", "process", "time"] }
 serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }

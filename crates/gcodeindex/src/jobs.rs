@@ -9,6 +9,7 @@ pub mod maintenance_launch;
 pub mod maintenance_log;
 pub mod maintenance_sweep;
 pub mod native;
+pub mod nightly;
 mod run;
 pub mod sync;
 pub mod sync_hub;
@@ -19,6 +20,9 @@ mod tests;
 
 use std::path::PathBuf;
 
+pub use gobby_code::node::hub::{
+    DEFAULT_LOCK_POLL, RepairOptions, repair_while as repair_bm25_while,
+};
 pub use run::{
     Interrupted, JobCtx, JobError, JobGuard, JobOutcome, JobSlot, JobSpec, run_async, run_blocking,
 };

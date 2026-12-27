@@ -57,7 +57,7 @@ async fn bound_user(
 
 /// Check that the caller's user owns `machine`. The answer is the registry identity of
 /// the caller, nil for one bound to no user. The error is the refusal code.
-pub(crate) async fn require_machine_owned(
+pub async fn require_machine_owned(
     effects: &dyn TerminalEffects,
     caller: &Caller,
     machine: Uuid,
