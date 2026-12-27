@@ -1,12 +1,26 @@
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::Extensions;
-use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
+use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead, HostEvent};
+use gobby_terminals::control::PROTOCOL_VERSION;
+use gobby_terminals::native_write::NativeWrite;
+use gobby_terminals::repository::{Backend, Ownership, State, Terminal};
+use gobby_terminals::write::{Delivery, Kind, Runtime, Stage, Step};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use uuid::Uuid;
 
 use super::*;
 use crate::state_services::tests::terminal_process_with;
+
+const EPOCH: &str = "fixture-epoch";
+const BOUND: Duration = Duration::from_secs(5);
 
 fn context() -> Result<FamilyContext> {
     let mut extensions = Extensions::new();
@@ -51,23 +65,177 @@ async fn composer_owner_stop_withholds_old_delivery_proof() -> Result<()> {
 }
 
 #[tokio::test]
-async fn composer_owner_waits_for_a_retiring_generation() -> Result<()> {
+async fn composer_owner_refuses_until_a_retiring_generation_releases() -> Result<()> {
     let home = tempfile::tempdir()?;
     let ctx = context()?;
     let retired =
         ComposerSaver::acquire(home.path(), Arc::new(Mutex::new(ComposerLedger::default())))
             .await?;
     let options = options(home.path());
-    let mut next = std::pin::pin!(ComposerOwner::start(&ctx, home.path(), &options));
-    tokio::select! {
-        result = &mut next => anyhow::bail!(
-            "successor resolved while predecessor still owned the path: {}",
-            result.err().map_or_else(|| "acquired".into(), |error| format!("{error:#}"))
-        ),
-        () = tokio::time::sleep(Duration::from_millis(100)) => {},
-    }
+    let host = HostFixture::start(home.path())?;
+    let successor = tokio::time::timeout(BOUND, ComposerOwner::start(&ctx, home.path(), &options))
+        .await
+        .expect("contended ownership must not block daemon startup")
+        .expect("contended ownership leaves the daemon running");
+    let writer = NativeWrite::new(options).with_composer_saver(Arc::clone(&successor.saver));
+    let terminal = terminal();
+    let input = Step {
+        kind: Kind::Input,
+        payload: "fixture input".into(),
+        submit: false,
+    };
+    let refused = writer
+        .write(&terminal, &input)
+        .await
+        .expect_err("lock held");
+    assert_eq!(refused.stage, Stage::None);
+    assert_eq!(refused.code, "composer_guard_unavailable");
+    assert_eq!(host.writes.load(Ordering::SeqCst), 0);
+
+    // Publish the predecessor's last checkpoint while it still owns the path.
+    let mut checkpoint = ComposerLedger::default();
+    checkpoint.record_spawn(&terminal.id.to_string(), EPOCH);
+    checkpoint.observe_host_event(EPOCH, 41, HostEvent::Control, None, 0.0);
+    checkpoint.save(&home.path().join("runtime/composer_ledger.json"))?;
     retired.close();
-    let successor = tokio::time::timeout(Duration::from_secs(2), next).await??;
+
+    let slot = ctx.extension::<NativeComposerLedger>().unwrap();
+    tokio::time::timeout(BOUND, async {
+        while slot.0.lock().await.host_cursor() != Some((EPOCH, 41)) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the running successor loads the predecessor's last checkpoint");
+    assert_eq!(
+        writer.write(&terminal, &input).await,
+        Ok(Delivery::Delivered)
+    );
+    assert_eq!(host.writes.load(Ordering::SeqCst), 1);
     successor.stop().await;
+    Ok(())
+}
+
+fn terminal() -> Terminal {
+    let now = chrono::Utc::now();
+    Terminal {
+        id: Uuid::new_v4(),
+        backend: Backend::Native,
+        ownership: Ownership::Gobby,
+        state: State::Pending,
+        spawn_key: None,
+        machine_id: Uuid::new_v4(),
+        project_id: Uuid::new_v4(),
+        session_id: None,
+        agent_run_id: None,
+        locator: Some(json!({"host_terminal_id": "fixture-slot"})),
+        locator_key: None,
+        title: None,
+        host_epoch: Some(EPOCH.into()),
+        rows: None,
+        cols: None,
+        attempt_generation: 0,
+        attempt_started_at: now,
+        process: None,
+        unresolved_writes: json!({}),
+        automatic_write_quarantined_at: None,
+        automatic_write_quarantine_action_key: None,
+        created_at: now,
+        updated_at: now,
+        liveness_at: None,
+    }
+}
+
+struct HostFixture {
+    _launch: gobby_test_support::signed_bash::LaunchDir,
+    _process: tokio::process::Child,
+    task: JoinHandle<Result<()>>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl HostFixture {
+    fn start(home: &Path) -> Result<Self> {
+        use gobby_test_support::signed_bash::{launch_dir, link_signed_bash};
+
+        let launch = launch_dir()?;
+        std::os::unix::fs::symlink(launch.path(), home.join("bin"))?;
+        let binary = launch.path().join("gterm");
+        link_signed_bash(&binary)?;
+        let process = tokio::process::Command::new(binary)
+            .args(["-c", "read -r line"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = process.id().context("fixture host pid")?;
+        std::fs::write(home.join("gterm.pid"), pid.to_string())?;
+        std::fs::write(home.join("gterm-control.token"), "fixture-token")?;
+        let listener = UnixListener::bind(home.join("gterm-control.sock"))?;
+        let writes = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::clone(&writes);
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            let mut ordinal = 0_u64;
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted?;
+                        ordinal += 1;
+                        let connection = format!("fixture:{ordinal}");
+                        let writes = Arc::clone(&recorded);
+                        connections.spawn(serve_host(stream, connection, pid, writes));
+                    }
+                    Some(result) = connections.join_next(), if !connections.is_empty() => {
+                        result??;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            _launch: launch,
+            _process: process,
+            task,
+            writes,
+        })
+    }
+}
+
+impl Drop for HostFixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve_host(
+    stream: tokio::net::UnixStream,
+    connection: String,
+    pid: u32,
+    writes: Arc<AtomicUsize>,
+) -> Result<()> {
+    let mut stream = BufReader::new(stream);
+    let mut line = String::new();
+    while stream.read_line(&mut line).await? != 0 {
+        let request: Value = serde_json::from_str(&line)?;
+        let mut response = match request["method"].as_str() {
+            Some("hello") if request["control_token"] == "fixture-token" => json!({
+                "ok": true, "host_epoch": EPOCH, "version": "fixture",
+                "protocol_version": PROTOCOL_VERSION, "connection_id": connection,
+            }),
+            Some("ping") => json!({
+                "ok": true, "host_epoch": EPOCH, "version": "fixture", "host_pid": pid,
+            }),
+            Some("write") => {
+                writes.fetch_add(1, Ordering::SeqCst);
+                json!({"ok": true, "written": true})
+            }
+            Some("subscribe_events") => return Ok(()),
+            method => anyhow::bail!("unexpected fixture host method {method:?}"),
+        };
+        response["id"] = request["id"].clone();
+        stream
+            .get_mut()
+            .write_all(format!("{response}\n").as_bytes())
+            .await?;
+        line.clear();
+    }
     Ok(())
 }
