@@ -116,7 +116,11 @@ async fn admit_ready(
     request: Request,
     next: Next,
 ) -> Response {
-    if store.get().is_some() && gate.get().is_some_and(Gate::admits) {
+    if gate.get().is_some_and(Gate::admits)
+        && store
+            .get()
+            .is_some_and(|store| store.family_context().config_epoch().revision > 0)
+    {
         next.run(request).await
     } else {
         (
