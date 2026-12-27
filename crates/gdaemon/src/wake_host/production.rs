@@ -127,7 +127,7 @@ impl ComposerProbe for LedgerProbe {
 /// ledger, and an unreadable one as blocked.
 pub fn load_ledger(home: &Path) -> ComposerLedger {
     ComposerLedger::load(&home.join("runtime/composer_ledger.json")).unwrap_or_else(|error| {
-        tracing::warn!(target: TARGET, kind = ?error.kind(), "Composer snapshot could not be recovered");
+        tracing::warn!(target: super::TARGET, kind = ?error.kind(), "Composer snapshot could not be recovered");
         ComposerLedger::unreadable()
     })
 }
