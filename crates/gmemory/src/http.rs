@@ -7,9 +7,10 @@ use std::sync::{Arc, OnceLock};
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{Method, StatusCode, Uri},
-    middleware,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Deserialize;
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 
 use self::query::Fields;
 use crate::{
+    projection_repair::Gate,
     search::Search,
     store::{ListFilter, MemoryLookup, MemoryStore, MemoryType, Visibility},
     write::policy::py_strip,
@@ -82,16 +84,47 @@ const LITERALS: [&str; 7] = [
     "crossrefs",
 ];
 
-pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Router<S> {
-    Router::new()
+pub(crate) fn router<S: Clone + Send + Sync + 'static>(
+    state: StoreState,
+    gate: Option<Arc<OnceLock<Gate>>>,
+) -> Router<S> {
+    let reads = Router::new()
         .route(PREFIX, get(list))
         .route(STATS, get(stats))
         .route(SEARCH, get(search))
-        .route("/api/memories/{memory_id}", get(one))
+        .route("/api/memories/{memory_id}", get(one));
+    let writes = writes::router();
+    let (reads, writes) = if let Some(gate) = gate {
+        let ready = (Arc::clone(&state), gate);
+        (
+            reads.route_layer(middleware::from_fn_with_state(ready.clone(), admit_ready)),
+            writes
+                .route_layer(middleware::from_fn_with_state(ready, admit_ready))
+                .route_layer(middleware::from_fn(writes::admit_write)),
+        )
+    } else {
+        (reads, writes.merge(graph_reads::router()))
+    };
+    reads
         .route_layer(middleware::from_fn(admission::admit_read))
-        .merge(writes::router())
-        .merge(graph_reads::router())
+        .merge(writes)
         .with_state(state)
+}
+
+async fn admit_ready(
+    State((store, gate)): State<(StoreState, Arc<OnceLock<Gate>>)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if store.get().is_some() && gate.get().is_some_and(Gate::admits) {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"code": "memory_unavailable", "detail": "Memory service unavailable"})),
+        )
+            .into_response()
+    }
 }
 
 /// The graph reads' project selector (`graph_reads.rs`).

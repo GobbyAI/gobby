@@ -107,6 +107,9 @@ pub fn fill_native_tools(ctx: &FamilyContext) {
 #[derive(Clone, Debug)]
 pub struct TemplatesHome(pub PathBuf);
 
+/// The process-owned Memory family shared with HTTP and lifecycle hooks.
+pub(crate) struct ServeMemory(pub &'static gobby_memory::MemoryFamily);
+
 /// What the production composer hands its contributors. A contributor that needs more
 /// adds a field here in its own commit.
 pub struct ServeDeps<'a> {
@@ -241,12 +244,15 @@ fn production_families_with_broker(
     }
     #[cfg(unix)]
     families.push(merge_family(deps));
-    // Dormant: the front door's Memory family binds no records until its activation.
+    let memory = deps
+        .services
+        .get::<ServeMemory>()
+        .map_or(&gobby_memory::MEMORY, |binding| binding.0);
     families.push(Box::new(
-        super::in_process::review_learning::ReviewLearningFamily::new(&gobby_memory::MEMORY),
+        super::in_process::review_learning::ReviewLearningFamily::new(memory),
     ));
     families.push(Box::new(super::in_process::memory::MemoryToolsFamily::new(
-        &gobby_memory::MEMORY,
+        memory,
     )));
     #[cfg(unix)]
     families.push(Box::new(crate::plans_registry::PlansTools(Arc::clone(
