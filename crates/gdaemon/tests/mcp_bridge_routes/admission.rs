@@ -1,13 +1,20 @@
 //! Exercise the bridge claims through the production front door and its write fence.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::routing::post;
+use axum::{Json, Router};
 use gobby_core::admission::AgentClaims;
 use gobby_core::api_key_format;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::FrontDoor;
-use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::admission::agent::{
+    AgentAuthority, AuthorityUnavailable, HubAgentAuthority,
+};
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -17,6 +24,9 @@ use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
 use gobby_test_support::database::RunDatabase;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::{
@@ -27,6 +37,66 @@ use super::{
 const SIGNING_KEY: [u8; 32] = [63; 32];
 const READY_VARIABLE: &str = "_mcp_proxy_ready";
 const WRAPPER: &str = "x-gobby-mcp-wrapper-protocol-version";
+const SESSION: &str = "x-gobby-session-id";
+const PROJECT: &str = "x-gobby-caller-project-id";
+const RUN: &str = "x-gobby-agent-run-id";
+const TERMINAL: &str = "x-gobby-terminal-context";
+
+struct WorkerReceipt {
+    session: Option<String>,
+    terminal: Option<String>,
+    body: Value,
+}
+
+struct ReadyWorker {
+    address: SocketAddr,
+    requests: mpsc::UnboundedReceiver<WorkerReceipt>,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+impl ReadyWorker {
+    async fn listen() -> Result<Self> {
+        let (sender, requests) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(READY, post(worker_ready))
+            .with_state(sender);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(async move { axum::serve(listener, app).await });
+        Ok(Self {
+            address,
+            requests,
+            task,
+        })
+    }
+}
+
+impl Drop for ReadyWorker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn worker_ready(
+    State(receipts): State<mpsc::UnboundedSender<WorkerReceipt>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let header = |name: &'static str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    receipts
+        .send(WorkerReceipt {
+            session: header(SESSION),
+            terminal: header(TERMINAL),
+            body,
+        })
+        .unwrap_or_else(|_| panic!("worker receipt channel is closed"));
+    Json(json!({"success": true, "session_id": "worker-resolved"}))
+}
 
 struct TestKey(KeyIdentity);
 
@@ -42,14 +112,18 @@ impl KeyResolver for TestKey {
     }
 }
 
-struct LiveSession(String);
+struct LiveSession(String, HubAgentAuthority);
 
 impl AgentAuthority for LiveSession {
     fn is_live<'a>(
         &'a self,
         claims: &'a AgentClaims,
     ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
-        Box::pin(async { Ok(claims.session_id == self.0) })
+        if claims.kind == "session" {
+            Box::pin(async { Ok(claims.session_id == self.0) })
+        } else {
+            self.1.is_live(claims)
+        }
     }
 
     fn resolve_session<'a>(
@@ -76,6 +150,9 @@ struct World {
     lease_owner: tokio_postgres::Client,
     own: Uuid,
     foreign: Uuid,
+    project: Uuid,
+    other_project: Uuid,
+    machine: Uuid,
     agent: String,
     key: String,
     cookie: String,
@@ -86,6 +163,10 @@ struct World {
 
 impl World {
     async fn open() -> Result<Self> {
+        Self::with_worker(None).await
+    }
+
+    async fn with_worker(worker: Option<SocketAddr>) -> Result<Self> {
         let database = tokio::task::spawn_blocking(crate::fixture_database::ready_database)
             .await?
             .context("bridge admission requires an isolated hub")?;
@@ -174,7 +255,10 @@ impl World {
             }))),
             Default::default(),
         )?);
-        let authority = Arc::new(LiveSession(own_id.clone()));
+        let authority = Arc::new(LiveSession(
+            own_id.clone(),
+            HubAgentAuthority::new(Arc::clone(&pool)),
+        ));
         let browser = Arc::new(BrowserTestingRegistry::new());
         let confined = browser.mint(
             &user.to_string(),
@@ -189,11 +273,14 @@ impl World {
                 exp: now + 3600,
             },
         );
-        let state = state_with(published(Map::new()), auth, Some(Arc::clone(&pool)))?
+        let mut state = state_with(published(Map::new()), auth, Some(Arc::clone(&pool)))?
             .with_credential_home(home.path().to_owned())
             .with_agent_authority(authority.clone())
             .with_session_cookies(Arc::new(SessionCookieVerifier::new(Arc::clone(&pool))))
             .with_browser_testing(BrowserTestingOwner::Native, browser, authority);
+        if let Some(worker) = worker {
+            state.target = worker;
+        }
         let table = RouteTable::new(
             FAMILIES,
             &BTreeMap::from([(BRIDGE.into(), RouteBackend::Native)]),
@@ -205,6 +292,9 @@ impl World {
             lease_owner,
             own,
             foreign,
+            project,
+            other_project,
+            machine,
             agent: format!("Bearer {agent}"),
             key: format!("Bearer {}", api_key_format::generate()),
             cookie: format!("gobby_session={session_cookie}"),
@@ -212,6 +302,109 @@ impl World {
             _home: home,
             _database: database,
         })
+    }
+
+    async fn send_agent(
+        &self,
+        method: Method,
+        path: &str,
+        selector: Uuid,
+        body: Value,
+    ) -> Result<axum::response::Response> {
+        self.send(
+            method,
+            path,
+            &[
+                ("authorization", &self.agent),
+                (SESSION, &selector.to_string()),
+                (PROJECT, &self.project.to_string()),
+            ],
+            body,
+        )
+        .await
+    }
+
+    async fn managed_run(
+        &self,
+        foreign: bool,
+        has_successor: bool,
+    ) -> Result<(Uuid, Option<Uuid>)> {
+        let run = Uuid::new_v4();
+        let (project, parent) = if foreign {
+            (self.other_project, self.foreign)
+        } else {
+            (self.project, self.own)
+        };
+        let successor = has_successor.then(Uuid::new_v4);
+        let client = self.pool.get().await?;
+        if let Some(child) = successor {
+            client
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+                 VALUES ($1, $2, $3, 'codex', $4, 2)",
+                    &[&child, &child.to_string(), &self.machine, &project],
+                )
+                .await?;
+        }
+        client
+            .execute(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                    provider, prompt, status)
+             VALUES ($1, $2, $3, $4, 'codex', 'bridge fixture', 'running')",
+                &[&run, &self.machine, &parent, &successor],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+                &[&run, &parent],
+            )
+            .await?;
+        if let Some(child) = successor {
+            client
+                .execute(
+                    "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+                    &[&run, &child],
+                )
+                .await?;
+        }
+        Ok((run, successor))
+    }
+
+    async fn send_managed_ready(&self, run: Uuid) -> Result<axum::response::Response> {
+        let now = chrono::Utc::now().timestamp();
+        let (session, project, machine, run) = (
+            self.own.to_string(),
+            self.project.to_string(),
+            self.machine.to_string(),
+            run.to_string(),
+        );
+        let agent = mint_agent_token(
+            &SIGNING_KEY,
+            &AgentTokenClaims {
+                session_id: &session,
+                project_id: &project,
+                machine_id: &machine,
+                iat: now - 60,
+                exp: now + 3600,
+                agent_run_id: Some(&run),
+                managed_execution_id: None,
+                kind: Some("agent_run"),
+            },
+        );
+        self.send(
+            Method::POST,
+            READY,
+            &[
+                ("authorization", &format!("Bearer {agent}")),
+                (SESSION, &session),
+                (PROJECT, &project),
+                (RUN, &run),
+                (WRAPPER, "1"),
+            ],
+            json!({}),
+        )
+        .await
     }
 
     async fn send(
@@ -312,14 +505,8 @@ async fn credentials_gate_both_bridge_routes_before_a_write() -> Result<()> {
 #[tokio::test]
 async fn bridge_ready_refuses_the_credential_of_a_different_session() -> Result<()> {
     let world = World::open().await?;
-    let auth = [("authorization", world.agent.as_str())];
     let rejected = world
-        .send(
-            Method::POST,
-            READY,
-            &[auth[0], ("x-gobby-session-id", &world.foreign.to_string())],
-            json!({}),
-        )
+        .send_agent(Method::POST, READY, world.foreign, json!({}))
         .await?;
     assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(json_body(rejected).await?["code"], "identity_mismatch");
@@ -331,15 +518,14 @@ async fn bridge_ready_refuses_the_credential_of_a_different_session() -> Result<
 #[tokio::test]
 async fn agent_reads_timeouts_and_can_only_mark_its_credential_session() -> Result<()> {
     let world = World::open().await?;
-    let auth = [("authorization", world.agent.as_str())];
     let timeouts = world
-        .send(Method::GET, TIMEOUTS, &auth, Value::Null)
+        .send_agent(Method::GET, TIMEOUTS, world.own, Value::Null)
         .await?;
     let ready = world
-        .send(
+        .send_agent(
             Method::POST,
             READY,
-            &auth,
+            world.own,
             json!({"session_id": world.foreign}),
         )
         .await?;
@@ -381,6 +567,160 @@ async fn unresolved_wrapper_returns_session_required_and_writes_nothing() -> Res
 }
 
 #[tokio::test]
+async fn bridge_ready_delegates_only_legacy_operator_context_to_the_worker() -> Result<()> {
+    let mut worker = ReadyWorker::listen().await?;
+    let world = World::with_worker(Some(worker.address)).await?;
+    let selector = world.own.to_string();
+    let terminal = r#"{"parent_pid":12345}"#;
+    let body = json!({"session_id": world.foreign, "marker": "bridge-fixture"});
+    for (header, value) in [(SESSION, selector.as_str()), (TERMINAL, terminal)] {
+        let response = world
+            .send(
+                Method::POST,
+                READY,
+                &[
+                    ("authorization", &world.key),
+                    (WRAPPER, "1"),
+                    (header, value),
+                ],
+                body.clone(),
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await?,
+            json!({"success": true, "session_id": "worker-resolved"})
+        );
+        let request = worker.requests.try_recv()?;
+        assert_eq!(
+            request.session.as_deref(),
+            (header == SESSION).then_some(value)
+        );
+        assert_eq!(
+            request.terminal.as_deref(),
+            (header == TERMINAL).then_some(value)
+        );
+        assert_eq!(request.body, body);
+    }
+    let rejected = world
+        .send_agent(Method::POST, READY, world.foreign, json!({}))
+        .await?;
+    let now = chrono::Utc::now().timestamp();
+    let expired = mint_agent_token(
+        &SIGNING_KEY,
+        &AgentTokenClaims {
+            session_id: &selector,
+            project_id: &world.project.to_string(),
+            machine_id: &world.machine.to_string(),
+            iat: now - 3600,
+            exp: now - 60,
+            agent_run_id: None,
+            managed_execution_id: None,
+            kind: Some("session"),
+        },
+    );
+    let expired = world
+        .send(
+            Method::POST,
+            READY,
+            &[
+                ("authorization", &format!("Bearer {expired}")),
+                (SESSION, &selector),
+                (TERMINAL, terminal),
+                (WRAPPER, "1"),
+            ],
+            json!({}),
+        )
+        .await?;
+    assert_eq!(
+        (rejected.status(), expired.status()),
+        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED)
+    );
+    assert!(worker.requests.is_empty());
+    assert_eq!(world.ready(world.own).await?, None);
+    assert_eq!(world.ready(world.foreign).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_ready_delegation_without_a_worker_is_session_required() -> Result<()> {
+    let world = World::open().await?;
+    let selector = world.own.to_string();
+    let mut statuses = Vec::new();
+    for (header, value) in [
+        (SESSION, selector.as_str()),
+        (TERMINAL, r#"{"parent_pid":12345}"#),
+    ] {
+        let response = world
+            .send(
+                Method::POST,
+                READY,
+                &[
+                    ("authorization", &world.key),
+                    (WRAPPER, "1"),
+                    (header, value),
+                ],
+                json!({}),
+            )
+            .await?;
+        statuses.push(response.status());
+        if response.status() == StatusCode::CONFLICT {
+            assert_eq!(
+                json_body(response).await?["detail"]["error_code"],
+                "SESSION_REQUIRED"
+            );
+        }
+    }
+    assert_eq!(statuses, [StatusCode::CONFLICT; 2]);
+    assert_eq!(world.ready(world.own).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_bridge_ready_marks_the_successor_after_clear() -> Result<()> {
+    let world = World::open().await?;
+    let (run, successor) = world.managed_run(false, true).await?;
+    let successor = successor.context("fixture successor")?;
+    let response = world.send_managed_ready(run).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await?,
+        json!({"success": true, "session_id": successor})
+    );
+    assert_eq!(world.ready(successor).await?, Some(true));
+    assert_eq!(world.ready(world.own).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_bridge_ready_refuses_a_foreign_run_without_writing() -> Result<()> {
+    let world = World::open().await?;
+    let (run, successor) = world.managed_run(true, true).await?;
+    let successor = successor.context("foreign fixture successor")?;
+    let response = world.send_managed_ready(run).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(world.ready(successor).await?, None);
+    assert_eq!(world.ready(world.own).await?, None);
+    assert_eq!(world.ready(world.foreign).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_bridge_ready_without_a_successor_marks_the_bound_session() -> Result<()> {
+    let world = World::open().await?;
+    let (run, _) = world.managed_run(false, false).await?;
+    let response = world.send_managed_ready(run).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await?,
+        json!({"success": true, "session_id": world.own})
+    );
+    assert_eq!(world.ready(world.own).await?, Some(true));
+    assert_eq!(world.ready(world.foreign).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn bridge_ready_refuses_lost_or_replaced_lease_without_writing() -> Result<()> {
     let mut observed = Vec::new();
     for replaced in [false, true] {
@@ -391,12 +731,7 @@ async fn bridge_ready_refuses_lost_or_replaced_lease_without_writing() -> Result
             world.pool.revoke_fence();
         }
         let response = world
-            .send(
-                Method::POST,
-                READY,
-                &[("authorization", &world.agent)],
-                json!({}),
-            )
+            .send_agent(Method::POST, READY, world.own, json!({}))
             .await?;
         let status = response.status();
         observed.push((replaced, status, json_body(response).await?));
