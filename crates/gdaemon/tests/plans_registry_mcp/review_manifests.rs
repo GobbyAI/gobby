@@ -644,6 +644,8 @@ fn pending_apply_recovers_v1_edit_after_rename_before_completion() -> Result<()>
     let (fixture, case, args) = recorded_fixture(&hub, "apply_plan_review_manifest_ok")?;
     let tool = "apply_plan_review_manifest";
     let path = fixture.plan();
+    let source = fs::read_to_string(&path)?;
+    fs::write(&path, with_v1_note(&source))?;
     hub.harness.execute(
         "CREATE FUNCTION fixture_wait_after_manifest_rename() RETURNS trigger LANGUAGE plpgsql AS $$
            BEGIN
@@ -677,7 +679,10 @@ fn pending_apply_recovers_v1_edit_after_rename_before_completion() -> Result<()>
                 if blocked {
                     let published = fs::read_to_string(&writer_path)?;
                     anyhow::ensure!(published.contains("## M1 Task Manifest"), "rename must precede the edit");
-                    let changed = with_v1_note(&published);
+                    let (before, after) = published
+                        .split_once("Concurrent changelog note.")
+                        .context("published V1 note")?;
+                    let changed = format!("{before}Updated changelog note.{after}");
                     fs::write(writer_path, &changed)?;
                     return Ok(changed);
                 }
