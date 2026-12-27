@@ -1174,6 +1174,69 @@ async fn exercise_second_end(fixture: &Fixture, resume_first: bool) -> anyhow::R
             .await?;
     }
     let next = Lifetime::new(fixture, None)?;
+    deliver_second_end(fixture, &next).await?;
+    let second = stored_session(fixture).await?;
+    assert_eq!(
+        second["status"], "expired",
+        "the new delivery is a real end"
+    );
+    if !resume_first {
+        assert_eq!(planning_labels(fixture).await?, json!(["retained"]));
+    }
+    assert_eq!(
+        second["pending_session_end"],
+        json!({"superseded_keys": [ENVELOPE]})
+    );
+
+    fixture
+        .sql(&format!(
+            "UPDATE sessions SET status = 'active' WHERE id = '{SESSION}'"
+        ))
+        .await?;
+    next.pass().await?;
+    let resumed = stored_session(fixture).await?;
+    assert_eq!(resumed["status"], "active");
+    assert_eq!(resumed["pending_session_end"], Value::Null);
+    assert!(!queued.exists());
+    quarantined(fixture)
+}
+
+#[test]
+fn a_second_end_leaves_the_old_debt_queued_when_cleanup_is_refused() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = spool_unmanaged(&fixture)?;
+        let labels = json!([format!("{PLAN_LABEL}{SESSION}"), "retained"]);
+        fixture.seed_task(labels.clone()).await?;
+        let cut = cut_unmanaged_end(&fixture).await?;
+        assert_eq!(cut["pending_session_end"]["spool_key"], ENVELOPE);
+
+        let next = Lifetime::new(&fixture, Some(Hold::RejectCleanup))?;
+        deliver_second_end(&fixture, &next).await?;
+        let second = stored_session(&fixture).await?;
+        assert_eq!(second["pending_session_end"], cut["pending_session_end"]);
+        assert_eq!(second["status"], "expired");
+        assert!(queued.exists());
+        assert_eq!(planning_labels(&fixture).await?, labels);
+
+        let retry = Lifetime::new(&fixture, None)?;
+        assert_eq!(retry.pass().await?, (1, 0));
+        assert!(!queued.exists());
+        assert_eq!(planning_labels(&fixture).await?, json!(["retained"]));
+        assert_eq!(
+            stored_session(&fixture).await?["pending_session_end"],
+            Value::Null
+        );
+        Ok(())
+    })
+}
+
+async fn planning_labels(fixture: &Fixture) -> anyhow::Result<Value> {
+    fixture
+        .json("SELECT labels FROM tasks WHERE id = $1", TASK)
+        .await
+}
+
+async fn deliver_second_end(fixture: &Fixture, next: &Lifetime) -> anyhow::Result<()> {
     let (_, mut delivery) = hook_delivery(
         fixture,
         handles(Arc::clone(&fixture.pool), &fixture.homes),
@@ -1192,27 +1255,7 @@ async fn exercise_second_end(fixture: &Fixture, resume_first: bool) -> anyhow::R
         .execute(delivery)
         .await
         .map_err(|error| anyhow::anyhow!("second end: {error:?}"))?;
-    let second = stored_session(fixture).await?;
-    assert_eq!(
-        second["status"], "expired",
-        "the new delivery is a real end"
-    );
-    assert_eq!(
-        second["pending_session_end"],
-        json!({"superseded_keys": [ENVELOPE]})
-    );
-
-    fixture
-        .sql(&format!(
-            "UPDATE sessions SET status = 'active' WHERE id = '{SESSION}'"
-        ))
-        .await?;
-    next.pass().await?;
-    let resumed = stored_session(fixture).await?;
-    assert_eq!(resumed["status"], "active");
-    assert_eq!(resumed["pending_session_end"], Value::Null);
-    assert!(!queued.exists());
-    quarantined(fixture)
+    Ok(())
 }
 
 #[test]
