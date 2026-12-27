@@ -2277,7 +2277,7 @@ fn an_archived_end_leaves_the_dead_runs_settlement_to_the_sweep() -> anyhow::Res
     run(async |fixture| {
         let (drain, _) = archive_end_after_a_later_turn(&fixture).await?;
         let deliveries = Arc::new(Deliveries::default());
-        let (ended, frames) = with_spawn_worker(&fixture, async |handles| {
+        let (ended, _) = with_spawn_worker(&fixture, async |handles| {
             sweep_over(&fixture, false, Arc::clone(&deliveries), handles).await
         })
         .await?;
@@ -2285,15 +2285,6 @@ fn an_archived_end_leaves_the_dead_runs_settlement_to_the_sweep() -> anyhow::Res
         let notices = deliveries.runs();
         let auto_link = drain.end.count("EnqueueAutoLink");
         let summary = drain.end.count("DispatchSummary");
-        eprintln!(
-            "archive then sweep: ended={ended:?}, session={}, run={}, claim={}, labels={}, \
-             completion={notices:?}, auto_link={auto_link}, summary={summary}, spawn_checks={frames:?}",
-            settled["session"]["status"],
-            settled["run"]["status"],
-            settled["task"]["claimed_by_session_id"],
-            settled["task"]["labels"],
-        );
-
         // The sweep settles the dead run after archival without replaying SessionEnd effects.
         assert_eq!(
             (
