@@ -263,6 +263,16 @@ fn classes(text: &str, known: &[&'static str]) -> Vec<&'static str> {
         .collect()
 }
 
+/// The known phrases of each daemon log line that has any, in log order.
+fn log_classes(home: &Path) -> Vec<Vec<&'static str>> {
+    fs::read_to_string(home.join("logs/daemon.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| classes(line, &LOG_CLASSES))
+        .filter(|found| !found.is_empty())
+        .collect()
+}
+
 /// The release reaches the worker only for a session with a terminal.
 fn seed_terminals(db: &mut postgres::Client) {
     for session in [BEFORE, ACCEPTED, QUEUED, AFTER_CUT, AFTER_NOTICE] {
@@ -372,7 +382,6 @@ fn a_lost_lease_refuses_unsent_calls_and_leaves_no_worker() {
                    "sent_ms": after_frame(answer.sent),
                    "answered_ms": after_frame(answer.answered)})
         });
-        let log = fs::read_to_string(home.join("logs/daemon.log")).unwrap_or_default();
         panic!(
             "the second call waits its turn; EARLY ANSWER (ms from the accepted frame) {:#}",
             json!({
@@ -383,11 +392,7 @@ fn a_lost_lease_refuses_unsent_calls_and_leaves_no_worker() {
                 "worker": {"before": worker, "now": worker_now},
                 "lease_sessions": {"before": lease, "now": lease_now},
                 "worker_events": events(&home),
-                "log_classes": log
-                    .lines()
-                    .map(|line| classes(line, &LOG_CLASSES))
-                    .filter(|found| !found.is_empty())
-                    .collect::<Vec<_>>(),
+                "log_classes": log_classes(&home),
             })
         );
     }
@@ -492,6 +497,7 @@ fn a_lost_lease_refuses_unsent_calls_and_leaves_no_worker() {
             "poll_ms": POLL.as_millis() as u64,
             "calls": calls,
             "worker_events": timeline,
+            "log_classes": log_classes(&home),
             "loss_reported_ms": millis(noticed),
             "worker": {"pid": worker, "exited_ms": millis(exited), "reaped_ms": millis(reaped)},
             "next_worker": next_times.map(|(exited, reaped)| json!({
