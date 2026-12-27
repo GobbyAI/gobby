@@ -81,6 +81,9 @@ async fn composer_owner_refuses_until_a_retiring_generation_releases() -> Result
             .await?;
     let options = options(home.path());
     let host = HostFixture::start(home.path())?;
+    let abandoned = ComposerOwner::start(&ctx, home.path(), &options).await?;
+    drop(abandoned);
+    assert!(!ctx.degraded().contains("composer_ledger"));
     let successor = tokio::time::timeout(BOUND, ComposerOwner::start(&ctx, home.path(), &options))
         .await
         .expect("contended ownership must not block daemon startup")
