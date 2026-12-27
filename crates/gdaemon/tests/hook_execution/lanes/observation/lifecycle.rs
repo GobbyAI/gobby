@@ -37,8 +37,9 @@ use uuid::Uuid;
 use crate::hook_execution::turn_begin_replay::{seed_live_effects, snapshot};
 use crate::hook_execution::{
     EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder, SESSION, allow, binding, decided, deny,
-    uuid,
+    hub_tool_call, uuid,
 };
+use crate::hooks_ingress::{Home, PEER, delivery, observe, scripted_door, session_post};
 
 /// A second session on the hub, the sender of the seeded messages.
 const OTHER: &str = "a1a1a1a1-b2b2-4c3c-8d4d-e5e5e5e5e5e5";
@@ -748,7 +749,8 @@ fn a_stop_reason_becomes_the_outcome_of_the_turn() -> Result<()> {
         let seen = marks(&hub, LifecycleEvent::Stop, data.clone())?;
         assert_eq!(seen.turn_disposition, outcome, "{data}");
     }
-    let other = json!({"reason": "completed"});
+    // The door holds a compaction that names no manual trigger.
+    let other = json!({"reason": "completed", "trigger": "manual"});
     let seen = marks(&hub, LifecycleEvent::PreCompact, other)?;
     assert_eq!(seen.turn_disposition, Unknown);
     Ok(())
@@ -828,6 +830,31 @@ fn a_tool_calls_input_marks_nothing() -> Result<()> {
         assert_eq!(seen.wait_resolution, None, "{tool}");
         assert_eq!(seen.request_id.as_deref(), Some("tool-1"), "{tool}");
     }
+    Ok(())
+}
+
+/// The wait marks are the chat runtime's alone: a CLI's hook that names them marks nothing.
+#[test]
+fn a_hook_through_the_http_door_cannot_mark_a_wait() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let home = Home::new(Some(HUB));
+    let execution = Arc::new(binding(&hub, Parts::with(&pass)));
+    let door = scripted_door(&home.path, execution, json!({}));
+    let mut input = hub_tool_call(&hub.project_dir);
+    input["hook_event_name"] = json!("PreToolUse");
+    input["_gobby_wait_kind"] = json!("approval");
+    input["_gobby_wait_resolution"] = json!("resumed");
+    let body = delivery("claude", "pre-tool-use", input);
+    let request = session_post("n-1767225600000-wait-marks", &body, SESSION);
+    let peer = PEER.parse()?;
+    runtime()?.block_on(async { observe(door.handle(request, peer, false).await).await });
+    let seen = pass
+        .marks()
+        .ok_or_else(|| anyhow!("the door's rule pass ran"))?;
+    assert_eq!(seen.wait_kind, None);
+    assert_eq!(seen.wait_resolution, None);
     Ok(())
 }
 
