@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 use super::pipeline_wait_host::{FIRST, Fixture, PROJECT};
 
+#[path = "pipeline_tool_host/runtime.rs"]
 mod runtime;
 
 /// The synthetic server of the step tools.

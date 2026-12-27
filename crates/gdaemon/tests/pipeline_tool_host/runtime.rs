@@ -24,6 +24,7 @@ use super::{
 use crate::pipeline_completions::{Dispatcher, Forward, Wake, completions};
 use crate::pipeline_wait_host::{OTHER_PROJECT, host};
 
+#[path = "runtime/operator.rs"]
 mod operator;
 
 struct Command;
