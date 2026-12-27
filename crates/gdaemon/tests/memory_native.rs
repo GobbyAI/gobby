@@ -959,6 +959,20 @@ struct MemoryCollection {
 }
 
 impl MemoryDependencies {
+    pub(super) fn verify_active_config(&self, database_url: &str, home: &Path) -> Result<()> {
+        verify_active_memory_config(
+            database_url,
+            home,
+            &[
+                ("databases.qdrant.url", json!(self.loopback)),
+                ("databases.falkordb.host", json!(self.graph_config.host)),
+                ("databases.falkordb.port", json!(self.graph_config.port)),
+                ("databases.falkordb.graph_name", json!(self.graph_name)),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub(super) fn start() -> Result<Self> {
         let graph = isolated_falkor()?.context("configure the isolated FalkorDB test service")?;
         let graph_config = FalkorConfig {
@@ -1267,7 +1281,6 @@ impl NoWorker {
         fs::write(root.path().join("machine_id"), SEED_MACHINE_ID)?;
         fs::write(root.path().join(".memory-no-worker-fixture"), [])?;
         configure(&root)?;
-        verify_active_memory_config(database_url, root.path())?;
 
         let mut command = fixture_command(&std::env::current_exe()?, root.path());
         assert_fixture_isolation(&root, &command);
@@ -1416,23 +1429,52 @@ pub(super) fn publish_memory_config(database_url: &str, home: &Path, project: &P
     Ok(())
 }
 
-pub(super) fn verify_active_memory_config(database_url: &str, home: &Path) -> Result<()> {
+fn verify_active_memory_config(
+    database_url: &str,
+    home: &Path,
+    expected: &[(&str, Value)],
+) -> Result<gobby_runtime::config::StateDocument> {
     let token = gobby_core::grant::deployment_token(home);
     let mut connection = connect_readwrite_without_grant(database_url)?;
     let row = connection
         .query_opt(
-            "SELECT revision, state::text FROM config_active_state WHERE deployment_token = $1",
+            "SELECT active.revision, active.state::text, durable.revision \
+             FROM config_active_state active CROSS JOIN config_state durable \
+             WHERE active.deployment_token = $1 AND durable.id = true",
             &[&token],
         )?
         .context("isolated Memory configuration was not published")?;
     let revision: i64 = row.get(0);
+    let current_revision: i64 = row.get(2);
+    ensure!(
+        revision == current_revision,
+        "the published Memory configuration is stale"
+    );
     let document: gobby_runtime::config::StateDocument = serde_json::from_str(row.get(1))
         .map_err(|_| anyhow::anyhow!("the published Memory configuration is unreadable"))?;
-    ensure!(
-        document.active_values.contains_key("databases.qdrant.url"),
-        "the published configuration lacks the isolated Memory vector store"
-    );
+    for (key, expected) in expected {
+        assert_live_config_key(&document, key)?;
+        ensure!(
+            document.active_values.get(*key) == Some(expected),
+            "the published Memory configuration does not match the fixture for {key}"
+        );
+    }
     eprintln!("Active Memory configuration revision {revision} verified");
+    Ok(document)
+}
+
+fn assert_live_config_key(
+    document: &gobby_runtime::config::StateDocument,
+    key: &str,
+) -> Result<()> {
+    ensure!(
+        !document
+            .pending_restart_keys
+            .iter()
+            .any(|pending| pending == key)
+            && !document.failed_live_keys.contains_key(key),
+        "the published Memory configuration has not activated {key}"
+    );
     Ok(())
 }
 
@@ -1585,7 +1627,8 @@ fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
         let dependencies = MemoryDependencies::start()?;
         let serve = NoWorker::start(database_url, hub, |root| {
             dependencies.configure(database_url, root.path())?;
-            publish_memory_config(database_url, root.path(), &root.files_home())
+            publish_memory_config(database_url, root.path(), &root.files_home())?;
+            dependencies.verify_active_config(database_url, root.path())
         })?;
         let failures = replay_without_worker(database_url, serve, scope)?;
         if matches!(scope, ReplayScope::Isolated(INVALIDATE)) {
@@ -1635,15 +1678,17 @@ fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value
         };
         let mut stores = None;
         let serve = NoWorker::start(database_url, hub, |root| {
-            stores = Some(RecorderStores::start(
+            let fixture = RecorderStores::start(
                 &python,
                 &repo,
                 database_url,
                 root.path(),
                 &root.files_home(),
                 &group,
-            )?);
-            Ok(())
+            )?;
+            let verified = fixture.verify_active_config(database_url, root.path());
+            stores = Some(fixture);
+            verified
         });
         let result = serve.and_then(|serve| replay_without_worker(database_url, serve, scope));
         failures.extend(finish_recorder_group(&group, stores, result)?);
@@ -1862,6 +1907,7 @@ fn finish_recorder_group(
 struct RecorderStores {
     child: Child,
     output: BufReader<ChildStdout>,
+    run_token: String,
 }
 
 impl RecorderStores {
@@ -1910,7 +1956,11 @@ impl RecorderStores {
         }
         let mut child = command.spawn().context("start Memory recorder stores")?;
         let output = BufReader::new(child.stdout.take().expect("recorder stdout"));
-        let mut fixture = Self { child, output };
+        let mut fixture = Self {
+            child,
+            output,
+            run_token: String::new(),
+        };
         let mut identity = String::new();
         fixture.output.read_line(&mut identity)?;
         let token = identity.trim().strip_prefix("TOKEN run_");
@@ -1921,6 +1971,7 @@ impl RecorderStores {
             "Memory recorder stores did not identify their run: {}",
             Self::failure_line(&identity),
         );
+        fixture.run_token = identity.trim().trim_start_matches("TOKEN ").to_owned();
         eprintln!("Memory recorder group {group}: {}", identity.trim());
         let mut ready = String::new();
         fixture.output.read_line(&mut ready)?;
@@ -1930,6 +1981,45 @@ impl RecorderStores {
             Self::failure_line(&ready),
         );
         Ok(fixture)
+    }
+
+    fn verify_active_config(&self, database_url: &str, home: &Path) -> Result<()> {
+        use gobby_core::embedding_generation::{CollectionNameResolver, ProjectionSourceKind};
+
+        let token = &self.run_token;
+        let document = verify_active_memory_config(
+            database_url,
+            home,
+            &[
+                ("databases.qdrant.url", json!("http://127.0.0.1:26333")),
+                (
+                    "databases.qdrant.collection_prefix",
+                    json!(format!("code_symbols_{token}_")),
+                ),
+                ("databases.falkordb.host", json!("127.0.0.1")),
+                ("databases.falkordb.port", json!(26379)),
+                (
+                    "databases.falkordb.graph_name",
+                    json!(format!("corpus_kg_{token}")),
+                ),
+            ],
+        )?;
+        const KEY: &str = "ai.embeddings.completed_switch";
+        assert_live_config_key(&document, KEY)?;
+        let names = CollectionNameResolver::for_run(&format!("corpus_{token}"))?;
+        let expected = json!({
+            "memories": names.physical_names[&ProjectionSourceKind::Memory],
+            "tool_embeddings": names.physical_names[&ProjectionSourceKind::Tool],
+        });
+        ensure!(
+            document
+                .active_values
+                .get(KEY)
+                .and_then(|value| value.get("physical_names"))
+                == Some(&expected),
+            "the published Memory configuration does not match the fixture for {KEY}.physical_names"
+        );
+        Ok(())
     }
 
     fn finish(mut self) -> Result<()> {
