@@ -164,6 +164,27 @@ fn nonzero_node_probe_is_refused_even_when_a_version_prints() -> Result<()> {
 }
 
 #[test]
+fn node_version_probe_does_not_inherit_the_parent_environment() -> Result<()> {
+    assert!(
+        ["CARGO_MANIFEST_DIR", "NEXTEST", "GOBBY_TEST_PROTECT"]
+            .into_iter()
+            .any(|name| std::env::var_os(name).is_some()),
+        "the test runner must supply an inherited-environment witness"
+    );
+    let dir = tempfile::tempdir()?;
+    let node = node_script(
+        dir.path(),
+        concat!(
+            "[ \"$1\" = --version ] || exit 1\n",
+            "[ -z \"${CARGO_MANIFEST_DIR+x}${NEXTEST+x}${GOBBY_TEST_PROTECT+x}\" ] || exit 1\n",
+            "echo v22.12.0\n",
+        ),
+    )?;
+    check_node_version(&node, HANG_GUARD)?;
+    Ok(())
+}
+
+#[test]
 fn current_node_version_passes_and_old_version_is_refused() -> Result<()> {
     let current_dir = tempfile::tempdir()?;
     let current = node_script(current_dir.path(), "echo v22.12.0")?;

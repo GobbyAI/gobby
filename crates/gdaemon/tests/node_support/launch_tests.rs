@@ -394,6 +394,79 @@ fn provider_env_layers() -> Result<()> {
 }
 
 #[cfg(unix)]
+const TERMINAL_ENVIRONMENT: [&str; 3] = ["xterm-256color", "truecolor", "1"];
+
+#[cfg(unix)]
+fn terminal_environment(case_name: &str) -> Result<[Option<String>; 3]> {
+    let mut case = CommandCase::new(case_name)?;
+    case.payload.extra_env.extend([
+        ("TERM".into(), "fixture-term".into()),
+        ("COLORTERM".into(), "fixture-colorterm".into()),
+        ("GTERM_ENV".into(), "fixture-host-marker".into()),
+    ]);
+    let mut env = case.environment()?.env;
+    let expected_path = case.expected["env"]["PATH"]
+        .as_str()
+        .context("fixture PATH")?;
+    assert_eq!(
+        env.get("PATH").map(String::as_str),
+        Some(expected_path),
+        "{case_name}: provider launch PATH"
+    );
+    Ok(["TERM", "COLORTERM", "GTERM_ENV"].map(|name| env.remove(name)))
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_launch_supplies_terminal_environment() -> Result<()> {
+    assert_eq!(
+        terminal_environment("claude-fresh")?,
+        TERMINAL_ENVIRONMENT.map(|value| Some(String::from(value)))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_launch_supplies_terminal_environment() -> Result<()> {
+    assert_eq!(
+        terminal_environment("codex-fresh")?,
+        TERMINAL_ENVIRONMENT.map(|value| Some(String::from(value)))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn grok_launch_supplies_terminal_environment() -> Result<()> {
+    assert_eq!(
+        terminal_environment("grok-terminal")?,
+        TERMINAL_ENVIRONMENT.map(|value| Some(String::from(value)))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn droid_launch_supplies_terminal_environment() -> Result<()> {
+    assert_eq!(
+        terminal_environment("droid-interactive")?,
+        TERMINAL_ENVIRONMENT.map(|value| Some(String::from(value)))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_launch_supplies_terminal_environment() -> Result<()> {
+    assert_eq!(
+        terminal_environment("agy-fresh")?,
+        TERMINAL_ENVIRONMENT.map(|value| Some(String::from(value)))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn provider_launch_environment_does_not_embed_the_prompt() -> Result<()> {
     let corpus = corpus()?;

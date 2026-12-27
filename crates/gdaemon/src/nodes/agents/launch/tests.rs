@@ -370,6 +370,72 @@ fn sandbox_protects_daemon_hook_config_without_exporting_its_location() -> Resul
     Ok(())
 }
 
+fn codex_fixture_with_ambient_env() -> Result<DroidPlanFixture> {
+    let mut fixture = fixture_with_ambient_env()?;
+    fixture.payload.provider = "codex".into();
+    fs::copy(
+        &fixture.executable,
+        fixture.executable.with_file_name("codex"),
+    )?;
+    Ok(fixture)
+}
+
+#[test]
+fn sandboxed_codex_protects_default_and_ambient_config_homes() -> Result<()> {
+    let mut fixture = codex_fixture_with_ambient_env()?;
+    let alternate = fixture.workspace.join("alternate-codex");
+    fixture.context.ambient.insert(
+        "CODEX_HOME".into(),
+        alternate.to_str().context("alternate config home")?.into(),
+    );
+    let controls = [
+        fixture.context.home.join(".codex/config.toml"),
+        alternate.join("config.toml"),
+    ];
+    for path in &controls {
+        fs::create_dir_all(path.parent().context("config directory")?)?;
+        fs::write(path, "")?;
+        fixture
+            .payload
+            .sandbox
+            .extra_write_paths
+            .push(path.to_str().context("config path")?.into());
+    }
+    let env = prepared_sandbox_env(&fixture)?;
+    let settings = fixture.settings_path().with_file_name("settings.json");
+    let policy: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    let denied = policy["filesystem"]["denyWrite"]
+        .as_array()
+        .context("SRT write deny list")?;
+    for (label, path) in ["default config", "alternate config"]
+        .into_iter()
+        .zip(&controls)
+    {
+        assert!(
+            denied
+                .iter()
+                .any(|entry| entry.as_str().map(Path::new) == Some(path.as_path())),
+            "{label} must be write-denied"
+        );
+    }
+    assert!(!env.contains_key("CODEX_HOME"));
+    Ok(())
+}
+
+#[test]
+fn sandboxed_codex_preserves_explicit_config_home() -> Result<()> {
+    let mut fixture = codex_fixture_with_ambient_env()?;
+    let explicit = fixture.workspace.join("requested-codex");
+    let explicit = explicit.to_str().context("requested config home")?;
+    fixture
+        .payload
+        .extra_env
+        .insert("CODEX_HOME".into(), explicit.into());
+    let env = prepared_sandbox_env(&fixture)?;
+    assert_eq!(env.get("CODEX_HOME").map(String::as_str), Some(explicit));
+    Ok(())
+}
+
 #[test]
 fn managed_sandboxed_spawn_keeps_only_launch_environment() -> Result<()> {
     let mut fixture = fixture_with_ambient_env()?;
