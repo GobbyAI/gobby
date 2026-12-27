@@ -21,7 +21,17 @@ const DEPLOYMENT: &str = "9800000000000001";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_spawn_records_the_fork_after_the_base_moves() -> Result<()> {
-    let database = tokio::task::spawn_blocking(test_database).await??;
+    let database = tokio::task::spawn_blocking(|| -> Result<_> {
+        let database = test_database()?;
+        ensure!(
+            database.name().is_some(),
+            "expected a disposable spawn database"
+        );
+        connect_readwrite_without_grant(database.url())?
+            .batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")?;
+        Ok(database)
+    })
+    .await??;
     let result = exercise_spawn_base(database.url()).await;
     tokio::task::spawn_blocking(move || database.teardown()).await??;
     result
@@ -62,9 +72,6 @@ async fn exercise_spawn_base(url: &str) -> Result<()> {
     );
     let client = pool.get().await?;
     seed_pending_run(&client, machine, project, user, run, child).await?;
-    client
-        .batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")
-        .await?;
     let cwd = cwd.to_str().context("fixture checkout path")?;
     let payload = SpawnPayload {
         project_name: "Synthetic".to_owned(),

@@ -748,9 +748,18 @@ async fn reconciliation_adopts_managed_checkouts_once_without_touching_files() -
         .register_expired(Kind::Worktree, "existing", &existing)
         .await?;
     let existing_base = "1111111111111111111111111111111111111111";
+    ensure!(
+        fixture.database.name().is_some(),
+        "expected a disposable reconciliation database"
+    );
+    let url = fixture.database.url().to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        connect_readwrite_without_grant(&url)?
+            .batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")?;
+        Ok(())
+    })
+    .await??;
     let conn = fixture.pool.get().await?;
-    conn.batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")
-        .await?;
     conn.execute(
         "UPDATE worktrees SET base_commit_sha=$2 WHERE id=$1",
         &[&existing_id, &existing_base],

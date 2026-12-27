@@ -5,6 +5,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use gobby_core::postgres::connect_readwrite_without_grant;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -24,10 +25,18 @@ fn source_metadata(fixture: &Fixture) -> PathBuf {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_create_records_the_new_branch_base_without_exposing_it_in_mcp() -> Result<()> {
     let fixture = open().await?;
+    anyhow::ensure!(
+        fixture._database.name().is_some(),
+        "expected a disposable checkout create database"
+    );
+    let url = fixture._database.url().to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        connect_readwrite_without_grant(&url)?
+            .batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")?;
+        Ok(())
+    })
+    .await??;
     let client = fixture.pool.get().await?;
-    client
-        .batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text")
-        .await?;
     git(&fixture.repo, &["branch", "existing-seat", CALLER_TIP])?;
 
     let created = fixture.create(&json!({"branch_name": "seat"})).await;
