@@ -165,6 +165,7 @@ impl LifecyclePort for Port {
                     LifecycleDecision::NoDecision
                 },
                 prompt_delivery,
+                plan_write: None,
             }
         })
     }

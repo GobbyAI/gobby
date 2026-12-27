@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::http::Request;
 use gobby_core::api_key_format;
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
@@ -315,10 +315,8 @@ where
     Fut: std::future::Future<Output = Result<()>>,
 {
     let key = api_key_format::generate();
-    let Some(run) = database(&key, State::LiveTerminal)? else {
-        println!("{}", gobby_test_support::full_daemon::SKIP_LINE);
-        return Ok(());
-    };
+    let run =
+        database(&key, State::LiveTerminal)?.context("this test needs the isolated test hub")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
