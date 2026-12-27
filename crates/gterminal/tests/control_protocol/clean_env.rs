@@ -1,6 +1,6 @@
+use gobby_test_support::signed_bash::LaunchDir;
 use serde_json::{json, Value};
 use std::os::unix::net::UnixStream;
-use tempfile::TempDir;
 
 use super::{connect, pane_text, rpc, seq_spawn, shutdown_after_snapshot, wait_until_host};
 use crate::host_support::{
@@ -25,7 +25,7 @@ const INHERITED_ENV: &str = r#"BEGIN {
     fflush(); system("/bin/sleep 20");
 }"#;
 
-fn host() -> (TempDir, HostProc, UnixStream, Value) {
+fn host() -> (LaunchDir, HostProc, UnixStream, Value) {
     let dir = temp_socket_dir();
     write_token(dir.path(), TOKEN);
     let child = spawn_host_with_env(
