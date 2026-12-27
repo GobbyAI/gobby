@@ -16,7 +16,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::process_identity::process_birth_identity;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
-use gobby_ingress::adapter_execution::{AdapterExecution, AdmittedDelivery};
+use gobby_ingress::adapter_execution::AdmittedDelivery;
 use gobby_ingress::envelope::Envelope;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
@@ -28,7 +28,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::*;
-use crate::front_door::hook_execution::lanes::fixture_handles;
+use crate::front_door::hook_execution::lanes::{Lanes, fixture_handles};
 
 const MACHINE: Uuid = Uuid::from_u128(101);
 const PROJECT: Uuid = Uuid::from_u128(102);
