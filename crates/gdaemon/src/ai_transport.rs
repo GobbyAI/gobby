@@ -11,6 +11,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::http::header::HOST;
 use axum::http::{HeaderValue, Request, Uri};
@@ -44,6 +45,10 @@ pub enum PeerScope {
     Loopback,
     /// Every resolved address is globally routable unicast.
     Public,
+    /// Every resolved address belongs to an approved private range.
+    Private,
+    /// HTTPS can use either private or public peers, but cannot mix the two.
+    ConfiguredHttps,
 }
 
 /// One granted origin: scheme, host and port, with the peer scope it resolves within.
@@ -51,6 +56,7 @@ pub enum PeerScope {
 pub struct Destination {
     origin: Origin,
     peers: PeerScope,
+    plaintext_warning: Option<Arc<AtomicBool>>,
 }
 
 impl Destination {
@@ -60,7 +66,37 @@ impl Destination {
         Some(Self {
             origin: Origin::parse(&base.parse().ok()?)?,
             peers,
+            plaintext_warning: None,
         })
+    }
+
+    /// An exact origin declared in an operator-managed model configuration.
+    pub(crate) fn configured_model(base: &str) -> Option<Self> {
+        let origin = Origin::parse(&base.parse().ok()?)?;
+        let loopback = match &origin.host {
+            Host::Ip(ip) => ip.to_canonical().is_loopback(),
+            Host::Name(name) => name == "localhost",
+        };
+        let peers = if loopback {
+            PeerScope::Loopback
+        } else if origin.https {
+            PeerScope::ConfiguredHttps
+        } else {
+            PeerScope::Private
+        };
+        Some(Self {
+            origin,
+            peers,
+            plaintext_warning: None,
+        })
+    }
+
+    pub(crate) fn is_private_http(&self) -> bool {
+        !self.origin.https && self.peers == PeerScope::Private
+    }
+
+    pub(crate) fn set_plaintext_warning(&mut self, warning: Arc<AtomicBool>) {
+        self.plaintext_warning = Some(warning);
     }
 }
 
@@ -154,12 +190,24 @@ fn default_port(https: bool) -> u16 {
 /// IPv4-compatible, NAT64 and other forms that embed an IPv4 address outside it.
 pub fn peer_in_scope(scope: PeerScope, ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
+    if ip == IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200))
+        || ip == IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254))
+    {
+        return false;
+    }
     match scope {
         PeerScope::Loopback => ip.is_loopback(),
         PeerScope::Public => match ip {
             IpAddr::V4(v4) => v4_global(v4) && !v4.is_multicast(),
             IpAddr::V6(v6) => v6.segments()[0] & 0xe000 == 0x2000 && is_global(ip),
         },
+        PeerScope::Private => match ip {
+            IpAddr::V4(v4) => v4.is_private() || in_v4_network(v4, V4_SHARED),
+            IpAddr::V6(v6) => v6.is_unique_local(),
+        },
+        PeerScope::ConfiguredHttps => {
+            peer_in_scope(PeerScope::Private, ip) || peer_in_scope(PeerScope::Public, ip)
+        }
     }
 }
 
@@ -182,7 +230,7 @@ pub(crate) async fn validate_destination(
     resolver: &dyn Resolve,
 ) -> Result<Vec<SocketAddr>, TransportError> {
     let origin = &destination.origin;
-    let peers = match &origin.host {
+    let mut peers = match &origin.host {
         Host::Ip(ip) => vec![SocketAddr::new(*ip, origin.port)],
         Host::Name(name) => {
             let mut answers = resolver
@@ -195,13 +243,26 @@ pub(crate) async fn validate_destination(
             answers
         }
     };
+    // A hostname may resolve to multiple addresses within one scope. Choose the
+    // private scope if present, then still require every other peer to belong to it.
+    let scope = match destination.peers {
+        PeerScope::ConfiguredHttps
+            if peers
+                .iter()
+                .any(|peer| peer_in_scope(PeerScope::Private, peer.ip())) =>
+        {
+            PeerScope::Private
+        }
+        PeerScope::ConfiguredHttps => PeerScope::Public,
+        scope => scope,
+    };
+    if scope == PeerScope::Private && matches!(&origin.host, Host::Name(_)) {
+        peers.retain(|peer| !matches!(peer.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local()));
+    }
     if peers.is_empty() {
         return Err(connect(RESOLVE_FAILED));
     }
-    if !peers
-        .iter()
-        .all(|peer| peer_in_scope(destination.peers, peer.ip()))
-    {
+    if !peers.iter().all(|peer| peer_in_scope(scope, peer.ip())) {
         return Err(other(REFUSED_PEER));
     }
     Ok(peers)
@@ -308,7 +369,13 @@ impl AiHttpTransport {
     }
 
     async fn connect(&self, destination: &Destination) -> Result<TcpStream, TransportError> {
-        for peer in validate_destination(destination, self.resolver.as_ref()).await? {
+        let peers = validate_destination(destination, self.resolver.as_ref()).await?;
+        if let Some(warned) = &destination.plaintext_warning
+            && !warned.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!("Configured private model endpoint uses plaintext HTTP");
+        }
+        for peer in peers {
             #[cfg(test)]
             let peer = self.test_peer.as_ref().map_or(peer, |select| select(peer));
             if let Ok(stream) = TcpStream::connect(peer).await {
@@ -451,12 +518,13 @@ fn is_global(ip: IpAddr) -> bool {
     }
 }
 
+fn in_v4_network(ip: Ipv4Addr, (net, prefix): (Ipv4Addr, u8)) -> bool {
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+    u32::from(ip) & mask == u32::from(net)
+}
+
 fn v4_global(ip: Ipv4Addr) -> bool {
-    let bits = u32::from(ip);
-    let within = |&(net, prefix): &(Ipv4Addr, u8)| {
-        let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-        bits & mask == u32::from(net)
-    };
+    let within = |&network: &(Ipv4Addr, u8)| in_v4_network(ip, network);
     let private = V4_PRIVATE.iter().any(within) && !V4_EXCEPTIONS.iter().any(within);
     !within(&V4_SHARED) && !private
 }

@@ -234,6 +234,15 @@ async fn apply(
         unset: request.unset,
         secrets: Vec::new(),
     };
+    if source != "user"
+        && let Some(key) = patch.keys().find(|key| key.ends_with(".api_base"))
+    {
+        return failure(
+            DomainErrorClass::Forbidden,
+            "config_patch_forbidden",
+            &format!("Only an operator may modify configuration key {key}"),
+        );
+    }
     for key in patch.keys() {
         match public_policy(key) {
             Some(ValuePolicy::Plain) => {}

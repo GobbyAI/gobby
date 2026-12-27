@@ -552,20 +552,35 @@ fn other_ai_address_keys_require_operator_on_both_patch_surfaces() {
         &managed,
         json!([{"type": "set_permission_response", "permission_decision": "allow"}]),
     );
+    let decision_address = "ai.decisions.api_base";
+    let operator = json!({"authorization": format!("Bearer {}", daemon.operator_key())});
+    let revision = stored_config(&daemon).0;
+    let (status, body) = daemon.request(
+        "PATCH",
+        PATH,
+        operator,
+        json!({
+            "expected_revision": revision,
+            "values": {decision_address: FIXTURE_ADDRESS, "ai.decisions.model": "fixture-model"}
+        }),
+    );
+    assert_eq!(status, 200, "seed decision endpoint: {body}");
     let initial = stored_config(&daemon);
+    assert_eq!(initial.0, revision + 1);
+    assert!(initial.1.get(decision_address).is_some());
     for (method, path, denied) in [("PATCH", PATH, 403), ("POST", MCP_PATH, 200)] {
-        for key in [
+        let mut changes = [
             "ai.embeddings.api_base",
-            "ai.decisions.api_base",
+            decision_address,
             "ai.decisions.overrides.choice.api_base",
             "ai.audio_transcribe.api_base",
-        ] {
-            let (status, body) = daemon.request(
-                method,
-                path,
-                agent_headers(&managed),
-                json!({"expected_revision": initial.0, "values": {key: REPLACEMENT_ADDRESS}}),
-            );
+        ]
+        .map(|key| (key, json!({"values": {key: REPLACEMENT_ADDRESS}})))
+        .to_vec();
+        changes.push((decision_address, json!({"unset": [decision_address]})));
+        for (key, mut request) in changes {
+            request["expected_revision"] = json!(initial.0);
+            let (status, body) = daemon.request(method, path, agent_headers(&managed), request);
             assert_eq!(status, denied, "{method} {key}: {body}");
             let error = body
                 .get("error")

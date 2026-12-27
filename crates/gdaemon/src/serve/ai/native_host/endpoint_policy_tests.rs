@@ -43,7 +43,7 @@ async fn checked(base: &str, resolver: &FixtureAnswer) -> Result<Vec<SocketAddr>
     let (publisher, mut active) = watch::channel(None);
     publish_endpoint(&publisher, 1, base);
     let snapshot = active.borrow().clone().unwrap();
-    let destination =
+    let (_, destination) =
         endpoint_destination(&mut active, &snapshot, "fixture").ok_or_else(refused)?;
     validate_destination(&destination, resolver).await
 }
@@ -146,7 +146,7 @@ async fn health_probe_reaches_private_http_and_refuses_public_http() {
     request.method = Method::GET;
     request.body = bytes::Bytes::new();
     assert!(
-        EndpointHealthHttp::send(&host, public, request)
+        EndpointHealthHttp::send(&host, public, "fixture".to_owned(), request)
             .await
             .is_err()
     );
@@ -158,7 +158,7 @@ async fn health_probe_reaches_private_http_and_refuses_public_http() {
     request.method = Method::GET;
     request.body = bytes::Bytes::new();
     let probe = async {
-        EndpointHealthHttp::send(&host, private, request)
+        EndpointHealthHttp::send(&host, private, "fixture".to_owned(), request)
             .await
             .expect("configured private HTTP health probe")
     };
@@ -225,10 +225,20 @@ fn private_plaintext_warning_is_scoped_and_redacted() {
             active.borrow().clone().unwrap()
         };
         for (revision, endpoints) in [
-            (1_i64, &[("fixture", 1), ("fixture", 1), ("other", 2)][..]),
+            (1_i64, &[("other", 1), ("fixture", 2), ("fixture", 2)][..]),
             (2, &[("fixture", 3)][..]),
         ] {
             let snapshot = published(revision);
+            if revision == 1 {
+                let mut request =
+                    generation_request("http://model.fixture.invalid:8443/v1/models".into());
+                request.method = Method::GET;
+                request.body = bytes::Bytes::new();
+                let probe =
+                    EndpointHealthHttp::send(&host, snapshot.clone(), "other".into(), request);
+                let (response, _) = tokio::join!(probe, reply(&listener));
+                assert_eq!(response.unwrap().body.as_ref(), b"ok");
+            }
             for (endpoint, warnings) in endpoints {
                 let send = async {
                     host.send_generation(&snapshot, endpoint, true, generation_request(base.into()))

@@ -188,7 +188,7 @@ async fn probe(state: &AiState, keys: &RandomState, target: HealthTarget) -> Opt
                 if current.has_changed() {
                     return None;
                 }
-                http.send(snapshot, request)
+                http.send(snapshot, target.name.clone(), request)
             };
             let republished = async {
                 if updates.changed().await.is_err() {
@@ -318,6 +318,7 @@ mod epoch_tests {
         fn send(
             &self,
             _: Arc<AiConfigSnapshot>,
+            _: String,
             request: HostRequest,
         ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
             AiHost::send(self, request)
@@ -408,6 +409,7 @@ mod epoch_tests {
         fn send(
             &self,
             _: Arc<AiConfigSnapshot>,
+            _: String,
             _: HostRequest,
         ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
             let gate = self
@@ -480,6 +482,7 @@ mod epoch_tests {
         fn send(
             &self,
             _: Arc<AiConfigSnapshot>,
+            _: String,
             request: HostRequest,
         ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
             if request.url.starts_with(self.early) {
@@ -619,6 +622,7 @@ mod epoch_tests {
         fn send(
             &self,
             _: Arc<AiConfigSnapshot>,
+            _: String,
             _: HostRequest,
         ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
             self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

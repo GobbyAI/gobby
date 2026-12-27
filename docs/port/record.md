@@ -11307,3 +11307,9 @@ Before publishing discovered tool inventory, verify that the connection spec gen
 - Before activating dormant hub launch, put its worker call under a bounded exchange and reconcile `InDoubt` without respawning. A written launch can outlive the caller deadline.
 
 The agents cut binds the native completion port once during startup, before families, listeners or workers serve. It keeps that binding for the lifetime of the daemon. Before activation, verify a handoff whose old worker call was still in flight when the new daemon delivered the same run, asserting one delivery and no second wake.
+
+### #27480 Native model endpoint transport
+
+- The operator approved refusing public plaintext HTTP as a difference from Python. Native requests use the exact configured origin and dial only addresses from the shared destination check. Public HTTPS and private HTTPS use certificate verification. Private plaintext HTTP warns once per endpoint and configuration without logging its URL or credentials.
+- Only an operator may set or unset an `api_base` leaf through the HTTP or MCP configuration patch. A denied patch applies none of its changes.
+- Before a native CLI chat can launch against a plaintext model endpoint, check its configured destination. Launch with a checked literal address or with a provider that pins its connection to the checked peer. Otherwise refuse the hostname before launching. The activation test must show that the refusal starts no process.

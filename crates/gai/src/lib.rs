@@ -47,6 +47,7 @@ pub trait EndpointHealthHttp: Send + Sync {
     fn send(
         &self,
         snapshot: Arc<AiConfigSnapshot>,
+        endpoint: String,
         request: HostRequest,
     ) -> BoxFut<'_, Result<HostResponse, TransportError>>;
 }
