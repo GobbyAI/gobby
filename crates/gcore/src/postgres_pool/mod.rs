@@ -107,6 +107,8 @@ pub struct Pool {
     /// How long `post_recycle` may take, in milliseconds. A connection whose reset outlasts
     /// it, such as one dropped while its statement still runs, is discarded.
     recycle_timeout_ms: Arc<AtomicU64>,
+    /// Cut reads whose end the server did not confirm in time.
+    failed_cancels: Arc<AtomicU64>,
 
     /// What this pool's guarded transactions are bound to.
     fence: Arc<fence::FenceSlot>,
@@ -180,6 +182,7 @@ impl Pool {
             listen_config: Arc::new(target.config),
             listen_session: SessionHook::new(name),
             recycle_timeout_ms,
+            failed_cancels: Arc::default(),
             fence: Arc::default(),
             #[cfg(test)]
             create_stall,
@@ -211,6 +214,12 @@ impl Pool {
     /// The bound each `post_recycle` currently runs under.
     pub fn recycle_timeout(&self) -> Duration {
         Duration::from_millis(self.recycle_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// How many cut reads ended without the server's word that their statement is over. Such a
+    /// statement can still run there after its connection has left the pool.
+    pub fn failed_cancels(&self) -> u64 {
+        self.failed_cancels.load(Ordering::Relaxed)
     }
 
     /// Pool size and idle connections, for observation.

@@ -69,7 +69,7 @@ mod steps;
 use answer::{LaneHold, broadcast};
 use binding_reads::{bound_session, proven_session};
 pub use failures::project_error;
-use failures::{NO_ANSWER, failed, failed_pass, registration_error, unavailable};
+use failures::{NO_ANSWER, answered, failed, failed_pass, registration_error, unavailable};
 use lanes::{LaneHandles, Lanes, SweepMode};
 pub use ports::{
     AgyBrainRoot, ClaudeProjectsRoot, CodexObservationsFactory, CodexObservationsPort,
@@ -80,7 +80,7 @@ pub use ports::{
 use replay::Detached;
 use session_claim::{Attribution, HookCaller, ProvenClaim, attributed_session, claim};
 pub(super) use steps::row_binding;
-use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continue};
+use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, bare, forces_continue};
 
 /// The adapter execution binding over the daemon's handles.
 pub struct HookExecution {
@@ -559,136 +559,142 @@ impl HookExecution {
                                     == Some(row.id)))
                 }) || proven.as_ref().is_some_and(|claim| claim.matches_row(row)))
         });
-        let mut mail = if let Some((recipient, _)) = recipient {
-            pending_messages::Delivery::prepare(
-                &self.context,
-                &pool,
-                &self.mailbox_reservations,
-                &lanes::HubSessionRefs {
-                    pool: Arc::clone(&pool),
-                },
-                hub,
-                recipient,
-                &event,
-            )
-            .await
-        } else {
-            None
-        };
-        let carrier_pool = carrier.map(|id| (id, &*pool));
-        let enriched = if let Some(mail) = &mail {
-            let mut with_mail = decision.clone();
-            mail.add_to(&mut with_mail);
-            match adapter.render_decision(with_mail, carrier_pool).await {
-                Ok(rendered)
-                    if rendered.context_shown
-                        && mail.appeared_in(&rendered.response)
-                        && pending_messages::open(&self.context)
-                        && mail.pin() =>
-                {
-                    Some(rendered)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let rendered = match enriched {
-            Some(rendered) => {
-                if let Some(mail) = &mail {
-                    staged_effects = merge_rendered_mail_effects(&staged_effects, &mail.effects());
-                }
-                rendered
-            }
-            None => {
-                mail = None;
-                adapter
-                    .render_decision(decision.clone(), carrier_pool)
-                    .await?
-            }
-        };
-        staged_effects = rendered.carried(staged_effects);
-        let mut response = rendered.response;
-        // hooks.py:282-284: only a forced continuation spends its execution's budget.
-        let execution_num = forces_continue(&response)
-            .then(|| execution_num(&adapter.envelope.input_data))
-            .flatten();
-        let receipt_session = receipt_owner.map(|id| id.to_string());
-        let request = replay_evidence::receipt_request(
-            scope,
-            receipt_session.as_deref().zip(delivery_id.as_deref()),
-            execution_num,
-            &staged_effects,
-            tool_decision,
-            skipped_begin,
-        );
-        let port = store.as_ref().map_or(
-            &UnboundReceiptPreparation as &dyn ReceiptPreparation,
-            |store| store.0.as_ref(),
-        );
-        let (receipt, shown_mail) = match (request, recipient, mail.is_some()) {
-            (Some(request), Some((session, row)), true) => {
-                let binding = (
-                    session,
-                    HookMutationScope {
-                        machine_id: row.machine_id,
-                        project_id: row.project_id,
-                    },
-                );
-                replay::prepare_mailbox_receipt(port, request, binding, &|| {
-                    pending_messages::open(&self.context)
-                })
-                .await?
-            }
-            (request, _, _) => (
-                replay::prepare_receipt(port, request, mutation_scope).await?,
-                false,
-            ),
-        };
-        if !shown_mail && mail.is_some() {
-            mail = None;
-            response = adapter
-                .render_decision(decision, carrier_pool)
-                .await?
-                .response;
-        }
-        // receipt_redelivery.py:113-148: a forced continuation stands only within a counted
-        // budget. Python keeps an uncounted one; it is stripped here (recorded difference).
-        let count = receipt
-            .as_ref()
-            .and_then(|receipt| receipt.force_continue_count);
-        response = strip_unbudgeted_force_continue(response, count);
-        // receipt_redelivery.py:113-114, :138-144: without a receipt the response stands.
-        if let Some(receipt) = receipt {
-            if let Some(mail) = &mut mail {
-                mail.keep_for_receipt();
-            }
-            response.insert(
-                "_gobby_delivery_receipt".to_owned(),
-                json!({
-                    "receipt_id": receipt.receipt_id,
-                    "original_envelope_id": receipt.original_envelope_id,
-                    "delivery_generation": receipt.delivery_generation,
-                }),
-            );
-        }
-        let hold = self
-            .hold(
-                scope,
-                &event,
-                row,
-                &adapter,
-                &response,
-                interaction_authority,
-            )
-            .await;
         // hook_manager.py:488-506, :759-760: a tool decision its own pass evaluated is a verdict.
-        Ok(AdapterOutcome {
-            response,
-            evaluated: tool_decision && verdict.is_some(),
-            credential: None,
-            hold,
-        })
+        let evaluated = tool_decision && verdict.is_some();
+        let bare_decision = bare(&decision);
+        let answer = async {
+            let mut mail = if let Some((recipient, _)) = recipient {
+                pending_messages::Delivery::prepare(
+                    &self.context,
+                    &pool,
+                    &self.mailbox_reservations,
+                    &lanes::HubSessionRefs {
+                        pool: Arc::clone(&pool),
+                    },
+                    hub,
+                    recipient,
+                    &event,
+                )
+                .await
+            } else {
+                None
+            };
+            let carrier_pool = carrier.map(|id| (id, &*pool));
+            let enriched = if let Some(mail) = &mail {
+                let mut with_mail = decision.clone();
+                mail.add_to(&mut with_mail);
+                match adapter.render_decision(with_mail, carrier_pool).await {
+                    Ok(rendered)
+                        if rendered.context_shown
+                            && mail.appeared_in(&rendered.response)
+                            && pending_messages::open(&self.context)
+                            && mail.pin() =>
+                    {
+                        Some(rendered)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let rendered = match enriched {
+                Some(rendered) => {
+                    if let Some(mail) = &mail {
+                        staged_effects =
+                            merge_rendered_mail_effects(&staged_effects, &mail.effects());
+                    }
+                    rendered
+                }
+                None => {
+                    mail = None;
+                    adapter
+                        .render_decision(decision.clone(), carrier_pool)
+                        .await?
+                }
+            };
+            staged_effects = rendered.carried(staged_effects);
+            let mut response = rendered.response;
+            // hooks.py:282-284: only a forced continuation spends its execution's budget.
+            let execution_num = forces_continue(&response)
+                .then(|| execution_num(&adapter.envelope.input_data))
+                .flatten();
+            let receipt_session = receipt_owner.map(|id| id.to_string());
+            let request = replay_evidence::receipt_request(
+                scope,
+                receipt_session.as_deref().zip(delivery_id.as_deref()),
+                execution_num,
+                &staged_effects,
+                tool_decision,
+                skipped_begin,
+            );
+            let port = store.as_ref().map_or(
+                &UnboundReceiptPreparation as &dyn ReceiptPreparation,
+                |store| store.0.as_ref(),
+            );
+            let (receipt, shown_mail) = match (request, recipient, mail.is_some()) {
+                (Some(request), Some((session, row)), true) => {
+                    let binding = (
+                        session,
+                        HookMutationScope {
+                            machine_id: row.machine_id,
+                            project_id: row.project_id,
+                        },
+                    );
+                    replay::prepare_mailbox_receipt(port, request, binding, &|| {
+                        pending_messages::open(&self.context)
+                    })
+                    .await?
+                }
+                (request, _, _) => (
+                    replay::prepare_receipt(port, request, mutation_scope).await?,
+                    false,
+                ),
+            };
+            if !shown_mail && mail.is_some() {
+                mail = None;
+                response = adapter
+                    .render_decision(decision, carrier_pool)
+                    .await?
+                    .response;
+            }
+            // receipt_redelivery.py:113-148: a forced continuation stands only within a counted
+            // budget. Python keeps an uncounted one; it is stripped here (recorded difference).
+            let count = receipt
+                .as_ref()
+                .and_then(|receipt| receipt.force_continue_count);
+            response = strip_unbudgeted_force_continue(response, count);
+            // receipt_redelivery.py:113-114, :138-144: without a receipt the response stands.
+            if let Some(receipt) = receipt {
+                if let Some(mail) = &mut mail {
+                    mail.keep_for_receipt();
+                }
+                response.insert(
+                    "_gobby_delivery_receipt".to_owned(),
+                    json!({
+                        "receipt_id": receipt.receipt_id,
+                        "original_envelope_id": receipt.original_envelope_id,
+                        "delivery_generation": receipt.delivery_generation,
+                    }),
+                );
+            }
+            let hold = self
+                .hold(
+                    scope,
+                    &event,
+                    row.clone(),
+                    &adapter,
+                    &response,
+                    interaction_authority,
+                )
+                .await;
+            Ok(AdapterOutcome {
+                response,
+                evaluated,
+                credential: None,
+                hold,
+            })
+        };
+        answered(&adapter, bare_decision, evaluated, answer).await
     }
 
     /// The hold a tool decision's answer still waits on. An after-tool hook ends its question's

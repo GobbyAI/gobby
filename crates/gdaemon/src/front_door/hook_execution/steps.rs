@@ -243,12 +243,7 @@ impl Translator {
         response: HookResponse,
         carrier: Option<(Uuid, &Pool)>,
     ) -> Result<RenderedDecision, AdapterExecutionError> {
-        let bare = HookResponse {
-            decision: response.decision,
-            reason: response.reason.clone(),
-            permission_decision: response.permission_decision,
-            ..HookResponse::default()
-        };
+        let bare = bare(&response);
         let agy = self.kind == AdapterKind::Agy;
         let (channel, variable, pending) = match self.carried_queue(carrier).await {
             Some((channel, variable, pending)) => (Some(channel), Some(variable), pending),
@@ -645,6 +640,16 @@ impl Native for AgyStep<'_, '_> {
                     effects,
                 )?,
         )
+    }
+}
+
+/// The decision of `response` without its context, which always fits the provider's grammar.
+pub(super) fn bare(response: &HookResponse) -> HookResponse {
+    HookResponse {
+        decision: response.decision,
+        reason: response.reason.clone(),
+        permission_decision: response.permission_decision,
+        ..HookResponse::default()
     }
 }
 

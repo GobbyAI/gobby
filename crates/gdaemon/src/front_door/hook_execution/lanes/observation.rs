@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use chrono::{SecondsFormat, Utc};
 use gobby_core::family::FramePublisher;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::handlers::enrichment::{ResponseEnricher, SessionRefRead};
 use gobby_ingress::pipeline::ordering::ResponseObservers;
@@ -79,19 +79,19 @@ impl HubUsage {
     /// The frame for the bound session's row, or nothing when the row cannot be read.
     async fn frame(&self, binding: WakeBinding<'_>, reported: Option<&str>) -> Option<Value> {
         let client = self.pool.get().await.ok()?;
-        let row = client
-            .query_opt(
-                "SELECT project_id, model, context_window, usage_input_tokens,
-                        usage_output_tokens, usage_cache_creation_tokens, usage_cache_read_tokens
-                 FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3",
-                &[
-                    &binding.session,
-                    &binding.scope.machine_id,
-                    &binding.scope.project_id,
-                ],
-            )
-            .await
-            .ok()??;
+        let row = FenceCapture::cut(client.query_opt(
+            "SELECT project_id, model, context_window, usage_input_tokens,
+                    usage_output_tokens, usage_cache_creation_tokens, usage_cache_read_tokens
+             FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3",
+            &[
+                &binding.session,
+                &binding.scope.machine_id,
+                &binding.scope.project_id,
+            ],
+        ))
+        .await
+        .ok()?
+        .ok()??;
         let project: Uuid = row.try_get(0).ok()?;
         let stored: Option<String> = row.try_get(1).ok()?;
         let window: Option<i32> = row.try_get(2).ok()?;

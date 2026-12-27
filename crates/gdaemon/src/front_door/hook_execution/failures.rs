@@ -4,14 +4,17 @@
 use std::time::Instant;
 
 use gobby_core::postgres_pool::{FenceCapture, Pool};
-use gobby_ingress::adapter_execution::AdapterExecutionError;
+use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
 use gobby_ingress::cwd_marker_checkout::CheckoutRegistrationError;
+use gobby_ingress::encodes_denial;
 use gobby_ingress::project::ProjectError;
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::lifecycle::tool_identity;
 use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse};
 use uuid::Uuid;
+
+use super::steps::Translator;
 
 /// The door's answer for a project the hook could not resolve: a refused request for a
 /// project nothing names (hooks.py:730), a failed hook for a failed read (hooks.py:863).
@@ -129,6 +132,43 @@ pub(super) async fn failed_pass(
         reason: Some(reason),
         ..HookResponse::default()
     })
+}
+
+/// Ends `answer`, all a hook still does once its passes have decided, at the cutoff in force. A
+/// hook with a cutoff decides on a tool: when `answer` is cut or fails, a denial goes out as
+/// `bare`, without its context, and any other decision refuses the tool. Mail and context that
+/// did not go out stay owed. Without a cutoff, `answer` stands as it ends.
+///
+/// Documented difference: here an allowed tool can still be refused, where Python runs it.
+pub(super) async fn answered(
+    adapter: &Translator,
+    bare: HookResponse,
+    evaluated: bool,
+    answer: impl Future<Output = Result<AdapterOutcome, AdapterExecutionError>>,
+) -> Result<AdapterOutcome, AdapterExecutionError> {
+    let error = match FenceCapture::cut(answer).await {
+        Ok(Ok(outcome)) => return Ok(outcome),
+        Ok(Err(error)) if FenceCapture::cutoff().is_none() => return Err(error),
+        Ok(Err(
+            AdapterExecutionError::Failed { message }
+            | AdapterExecutionError::InvalidRequest { message },
+        )) => unavailable(message),
+        Ok(Err(error)) => error,
+        Err(_) => unavailable(NO_ANSWER),
+    };
+    tracing::warn!(
+        target: "gobby.hooks",
+        "a decided hook answers without its context, messages and receipt: {error}"
+    );
+    match adapter.render_answer(bare) {
+        Ok(response) if encodes_denial(&response) => Ok(AdapterOutcome {
+            response,
+            evaluated,
+            credential: None,
+            hold: None,
+        }),
+        _ => Err(error),
+    }
 }
 
 /// The door's answer for a writer's typed refusal (hooks.py:730 and :863).

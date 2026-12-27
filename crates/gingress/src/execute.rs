@@ -223,20 +223,22 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
     // tool on an adapter timeout in a session nobody spawned. A reserve as long as the timeout
     // leaves no time to decide, so it is refused at once.
     let decides = is_tool_decision(&source, &hook_type);
-    let queued_until = if decides {
-        let config = RuleConfig::from_values(&context.config_epoch().active_values);
-        deadline
-            .checked_sub(config.blocking_call_reserve)
-            .unwrap_or_else(Instant::now)
-    } else {
-        deadline
-    };
+    let reserve = decides.then(|| {
+        RuleConfig::from_values(&context.config_epoch().active_values).blocking_call_reserve
+    });
+    let queued_until = reserve.map_or(deadline, |reserve| {
+        deadline.checked_sub(reserve).unwrap_or_else(Instant::now)
+    });
     let slot = match &session {
         None => None,
         Some(session) => match door.admission.acquire(session, timeout, queued_until).await {
             Some(slot) => Some(slot),
             None if decides => {
-                tracing::warn!(target: LOG, %session, %hook_type, "refusing a tool still queued behind its session's previous hook");
+                if reserve.is_some_and(|reserve| reserve >= timeout) {
+                    tracing::warn!(target: LOG, %session, %hook_type, "refusing every tool: hooks.blocking_call_reserve must be below hooks.adapter_timeout");
+                } else {
+                    tracing::warn!(target: LOG, %session, %hook_type, "refusing a tool still queued behind its session's previous hook");
+                }
                 pending.release().await;
                 return answer::manager_unavailable();
             }

@@ -2,6 +2,8 @@
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use deadpool_postgres::{ClientWrapper, Object};
@@ -27,6 +29,8 @@ struct Cut {
     at: Instant,
     tls: Option<postgres_openssl::MakeTlsConnector>,
     limit: Duration,
+    /// The pool's count of cuts the server did not confirm.
+    failed: Arc<AtomicU64>,
 }
 
 impl Pool {
@@ -43,6 +47,7 @@ impl Pool {
                 at,
                 tls: self.tls.clone(),
                 limit: self.recycle_timeout(),
+                failed: Arc::clone(&self.failed_cancels),
             }),
             unsettled: false,
         })
@@ -96,19 +101,33 @@ impl Drop for PooledClient {
 impl Cut {
     fn end(self, client: Object) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.unconfirmed("no runtime is left to cancel it");
             drop(Object::take(client));
             return;
         };
         runtime.spawn(async move {
-            // Best effort: the connection closes whether or not the server confirms.
-            let _ = tokio::time::timeout(self.limit, async {
+            let confirmed = tokio::time::timeout(self.limit, async {
                 cancel(client.cancel_token(), self.tls.as_ref()).await?;
                 // Answered once the server is done with the statement before it.
                 client.batch_execute("").await
             })
             .await;
+            match confirmed {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.unconfirmed(&error.to_string()),
+                Err(_) => self.unconfirmed(&format!("no answer within {:?}", self.limit)),
+            }
+            // The connection closes whether or not the server confirmed.
             drop(Object::take(client));
         });
+    }
+
+    /// Logs and counts a statement that may still run on the server.
+    fn unconfirmed(&self, reason: &str) {
+        let count = self.failed.fetch_add(1, Ordering::Relaxed) + 1;
+        log::warn!(
+            "the server did not confirm the end of a cut statement ({count} so far): {reason}"
+        );
     }
 }
 
