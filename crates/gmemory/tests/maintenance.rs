@@ -461,13 +461,15 @@ async fn maintenance_writes_require_operator_admission() {
 struct VectorState {
     redirect_scroll: bool,
     authenticated_scrolls: usize,
+    scroll_page_size: Option<usize>,
     points: BTreeSet<String>,
     scrolls: Vec<Value>,
     mutations: Vec<&'static str>,
     embedding_calls: usize,
     reject_upserts: bool,
     during_embedding: Option<&'static str>,
-    gate: Option<Arc<EmbeddingGate>>,
+    gate: Option<Arc<VectorGate>>,
+    first_delete_gate: Option<Arc<VectorGate>>,
     crossref_match: Option<CrossrefMatch>,
 }
 
@@ -477,16 +479,16 @@ struct CrossrefMatch {
     target: &'static str,
 }
 
-struct EmbeddingGate {
+struct VectorGate {
     entered: Semaphore,
     release: Semaphore,
 }
 
-impl EmbeddingGate {
-    async fn wait_for_embedding(&self) {
+impl VectorGate {
+    async fn wait_for_entry(&self) {
         timeout(BUDGET, self.entered.acquire())
             .await
-            .expect("embedding reached its gate")
+            .expect("vector request reached its gate")
             .expect("fixture gate is open")
             .forget();
     }
@@ -600,14 +602,15 @@ async fn vector_scroll(
         }
         return Redirect::temporary(SCROLL_REDIRECT).into_response();
     }
-    let mut ids = state.points.iter();
-    let point = match payload["offset"].as_str() {
-        None => ids.next(),
-        Some(offset) => ids.find(|id| id.as_str() >= offset),
-    };
-    let points = point
+    let offset = payload["offset"].as_str();
+    let mut ids = state
+        .points
+        .iter()
+        .skip_while(|id| offset.is_some_and(|offset| id.as_str() < offset));
+    let points = ids
+        .by_ref()
+        .take(state.scroll_page_size.unwrap_or(1))
         .map(|id| json!({"id": id}))
-        .into_iter()
         .collect::<Vec<_>>();
     Json(json!({"result": {"points": points, "next_page_offset": ids.next()}, "status": "ok"}))
         .into_response()
@@ -675,17 +678,28 @@ async fn vector_delete(
     State(state): State<Arc<Mutex<VectorState>>>,
     Json(payload): Json<Value>,
 ) -> Json<Value> {
-    let mut state = state.lock().expect("mock state");
-    if let Some(points) = payload["points"].as_array() {
-        for point in points {
-            state
-                .points
-                .remove(point.as_str().expect("delete point ID"));
+    let gate = {
+        let mut state = state.lock().expect("mock state");
+        if let Some(points) = payload["points"].as_array() {
+            for point in points {
+                state
+                    .points
+                    .remove(point.as_str().expect("delete point ID"));
+            }
+            state.mutations.push("delete");
+        } else {
+            state.points.clear();
+            state.mutations.push("clear");
         }
-        state.mutations.push("delete");
-    } else {
-        state.points.clear();
-        state.mutations.push("clear");
+        state.first_delete_gate.take()
+    };
+    if let Some(gate) = gate {
+        gate.entered.add_permits(1);
+        gate.release
+            .acquire()
+            .await
+            .expect("delete release")
+            .forget();
     }
     Json(json!({"result": {"status": "completed"}}))
 }
@@ -977,7 +991,7 @@ async fn reindex_losing_its_lease_leaves_vectors_and_repair_intent_untouched() {
     execute(&db, "UPDATE memories SET vector_needs_reindex = true").await;
     let vectors = Vectors::start(Arc::clone(&db), &[ORPHAN]).await;
     let (router, context) = fixture(&db, Some(&vectors)).await;
-    let gate = Arc::new(EmbeddingGate {
+    let gate = Arc::new(VectorGate {
         entered: Semaphore::new(0),
         release: Semaphore::new(0),
     });
@@ -990,7 +1004,7 @@ async fn reindex_losing_its_lease_leaves_vectors_and_repair_intent_untouched() {
         )
         .await
     });
-    gate.wait_for_embedding().await;
+    gate.wait_for_entry().await;
     context.serve_pool().expect("fixture pool").revoke_fence();
     gate.release.add_permits(1);
 
@@ -1006,6 +1020,43 @@ async fn reindex_losing_its_lease_leaves_vectors_and_repair_intent_untouched() {
     assert_eq!(state.embedding_calls, 1);
     assert_eq!(state.points, BTreeSet::from([ORPHAN.to_owned()]));
     assert!(state.mutations.is_empty(), "{:?}", state.mutations);
+}
+
+#[tokio::test]
+async fn reindex_losing_its_lease_between_deletes_keeps_the_next_batch() {
+    const VECTOR_BATCH: usize = 500;
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    let (router, context) = fixture(&db, Some(&vectors)).await;
+    let gate = Arc::new(VectorGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let remaining = uuid::Uuid::from_u128(VECTOR_BATCH as u128 + 1).to_string();
+    {
+        let mut state = vectors.state.lock().expect("mock state");
+        state.points = (1..=VECTOR_BATCH + 1)
+            .map(|id| uuid::Uuid::from_u128(id as u128).to_string())
+            .collect();
+        state.scroll_page_size = Some(VECTOR_BATCH);
+        state.first_delete_gate = Some(Arc::clone(&gate));
+    }
+
+    let run = tokio::spawn(async move { post(&router, "/api/memories/embeddings/reindex").await });
+    gate.wait_for_entry().await;
+    context.serve_pool().expect("fixture pool").revoke_fence();
+    gate.release.add_permits(1);
+
+    let (status, body) = timeout(BUDGET, run)
+        .await
+        .expect("reindex finishes after lease loss")
+        .expect("join reindex request");
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let state = vectors.state.lock().expect("mock state");
+    assert_eq!(state.mutations, ["delete"]);
+    assert_eq!(state.points, BTreeSet::from([remaining]));
+    let report = body.expect("reindex failure report");
+    assert_eq!(report["success"], false, "{report}");
 }
 
 #[tokio::test]
@@ -1090,7 +1141,7 @@ async fn crossrefs_and_invalidate_report_progress() {
     .await;
     let vectors = Vectors::start(Arc::clone(&db), &[LIVE]).await;
     let (router, _) = fixture(&db, Some(&vectors)).await;
-    let gate = Arc::new(EmbeddingGate {
+    let gate = Arc::new(VectorGate {
         entered: Semaphore::new(0),
         release: Semaphore::new(0),
     });
@@ -1100,7 +1151,7 @@ async fn crossrefs_and_invalidate_report_progress() {
         successful_report(&router, &first).await["vectors_cleared"],
         true
     );
-    gate.wait_for_embedding().await;
+    gate.wait_for_entry().await;
     let (status, before) = request(&router, Method::GET, JOB_STATUS).await;
     assert_eq!(status, StatusCode::OK);
     let before = before.expect("idle invalidate must be tracked");
@@ -1117,7 +1168,7 @@ async fn crossrefs_and_invalidate_report_progress() {
         .expect("clear report")
         .remove("graph_cleared");
     assert_eq!(occupied, expected);
-    gate.wait_for_embedding().await;
+    gate.wait_for_entry().await;
     let (status, during) = request(&router, Method::GET, JOB_STATUS).await;
     assert_eq!(status, StatusCode::OK);
     let during = during.expect("occupied job snapshot");
