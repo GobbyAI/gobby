@@ -940,19 +940,19 @@ pub const STDIO_REPLAYS: [(&str, &str); 11] = [
     ),
     (
         "mux_stdio_list_mcp_servers",
-        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
+        "http_replay::v3_cases_proxy_self_replay",
     ),
     (
         "mux_stdio_add_mcp_server",
-        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
+        "http_replay::v3_cases_proxy_self_replay",
     ),
     (
         "mux_stdio_remove_mcp_server",
-        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
+        "http_replay::v3_cases_proxy_self_replay",
     ),
     (
         "mux_stdio_import_mcp_server",
-        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
+        "http_replay::v3_cases_proxy_self_replay",
     ),
     (
         "mux_stdio_add_mcp_server_unbound",
@@ -1102,12 +1102,13 @@ impl GmcpStdio {
     /// naming the aliased project. Any other seed or credential is refused, and so is a case
     /// this driver's test does not own or has already replayed.
     pub fn replay(&self, case: &Value) -> Result<Value, String> {
-        self.replay_with(case, |_, call| call())
+        self.replay_with(case, |_, seed| seed(), |_, call| call())
     }
 
     pub(crate) fn replay_with(
         &self,
         case: &Value,
+        mut observe_seed: impl FnMut(&GatewayHarness, &mut dyn FnMut() -> (u16, Value)) -> (u16, Value),
         observe_call: impl FnOnce(&GatewayHarness, &dyn Fn() -> Value) -> Value,
     ) -> Result<Value, String> {
         let harness = &self.0;
@@ -1153,12 +1154,14 @@ impl GmcpStdio {
                     if body["credential"] != "operator" {
                         return Err(format!("{name}: an HTTP seed is sent as the operator only"));
                     }
-                    let (status, answer) = harness.request(
-                        body["method"].as_str().unwrap_or("POST"),
-                        body["path"].as_str().unwrap_or_default(),
-                        json!({"Authorization": format!("Bearer {}", harness.operator_key())}),
-                        sent,
-                    );
+                    let (status, answer) = observe_seed(harness, &mut || {
+                        harness.request(
+                            body["method"].as_str().unwrap_or("POST"),
+                            body["path"].as_str().unwrap_or_default(),
+                            json!({"Authorization": format!("Bearer {}", harness.operator_key())}),
+                            sent.take(),
+                        )
+                    });
                     if status >= 300 {
                         return Err(format!("{name}: the HTTP seed answered {status}: {answer}"));
                     }

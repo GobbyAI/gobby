@@ -116,6 +116,8 @@ use time::format_description::well_known::Rfc3339;
 #[cfg(unix)]
 use crate::common::gw2_harness::GmcpStdio;
 use crate::common::{TIMEOUT, frame, read_exact_into, start_front_door, ws_backend, ws_client};
+#[cfg(unix)]
+use crate::mcp_gw2_stdio::{replay_bound_mutation, start_mux_stdio_harness, teardown};
 
 /// A final, unmasked text frame: the frame header of one text payload.
 const TEXT_FIN: u8 = 0x81;
@@ -315,10 +317,17 @@ async fn observe_stdio(
     let path = v3_manifest().with_file_name(format!("{}.json", case.name));
     let raw: Value = serde_json::from_slice(&std::fs::read(&path).map_err(DriverError::Io)?)
         .map_err(|error| shape(format!("{}: {error}", path.display())))?;
-    let response = tokio::task::spawn_blocking(move || gmcp.replay(&raw))
-        .await
-        .map_err(|error| shape(format!("{}: the gmcp driver panicked: {error}", case.name)))?
-        .map_err(shape)?;
+    let bound_mutation = bound_mux_case(case) && case.name != "mux_stdio_list_mcp_servers";
+    let response = tokio::task::spawn_blocking(move || {
+        if bound_mutation {
+            replay_bound_mutation(&gmcp, &raw)
+        } else {
+            gmcp.replay(&raw)
+        }
+    })
+    .await
+    .map_err(|error| shape(format!("{}: the gmcp driver panicked: {error}", case.name)))?
+    .map_err(shape)?;
     Ok(Observation {
         response,
         db_delta: self_db_delta(case, window)?,
@@ -974,6 +983,18 @@ async fn a_backend_case_is_read_and_replays_against_the_backend_listener() {
     );
 }
 
+fn bound_mux_case(case: &Case) -> bool {
+    case.kind == Kind::Mcp
+        && mcp_session::transport(case) == Some("stdio")
+        && matches!(
+            case.name.as_str(),
+            "mux_stdio_list_mcp_servers"
+                | "mux_stdio_add_mcp_server"
+                | "mux_stdio_remove_mcp_server"
+                | "mux_stdio_import_mcp_server"
+        )
+}
+
 #[test]
 fn every_mux_stdio_recording_is_admitted() {
     let manifest = v3_manifest();
@@ -994,7 +1015,9 @@ fn every_mux_stdio_recording_is_admitted() {
 
     let mut admitted: Vec<_> = cases
         .iter()
-        .filter(|case| case.name.starts_with("mux_stdio_") && mcp_stdio::admits(case))
+        .filter(|case| {
+            case.name.starts_with("mux_stdio_") && (mcp_stdio::admits(case) || bound_mux_case(case))
+        })
         .map(|case| case.name.as_str())
         .collect();
     admitted.sort_unstable();
@@ -1046,8 +1069,25 @@ fn mux_stdio_refusal_adapts_only_the_exact_recorded_python_answer() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn v3_cases_proxy_self_replay() {
+    let (harness, _) = start_mux_stdio_harness();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime");
+    runtime.block_on(replay_v3_cases(&harness.gmcp_stdio()));
+    teardown(harness);
+}
+
+#[cfg(not(unix))]
 #[tokio::test]
 async fn v3_cases_proxy_self_replay() {
+    replay_v3_cases().await;
+}
+
+async fn replay_v3_cases(#[cfg(unix)] gmcp: &GmcpStdio) {
     let cases = proxied_cases(&v3_manifest());
     let listed = manifest_len(&v3_manifest());
     // Other families' cases and unsupported platform bindings keep their pinned refusal.
@@ -1056,23 +1096,29 @@ async fn v3_cases_proxy_self_replay() {
         mcp_stdio::BOUND_CASE,
         "projects_stdio_init_project",
         "projects_stdio_init_project_named",
-        "mux_stdio_list_mcp_servers",
-        "mux_stdio_add_mcp_server",
         "mux_stdio_add_mcp_server_unbound",
-        "mux_stdio_remove_mcp_server",
         "mux_stdio_remove_mcp_server_unbound",
-        "mux_stdio_import_mcp_server",
         "mux_stdio_import_mcp_server_unbound",
     ];
     let home = tempfile::tempdir().expect("home");
+    let recorded = Transports::recorded();
+    #[cfg(unix)]
+    let gateway = Transports {
+        gmcp: Some(gmcp.clone()),
+        ..recorded.clone()
+    };
     let mut replayed = 0;
     let mut stdio = Vec::new();
+    let mut platform_refused = 0;
     for case in &cases {
-        let observed = observe(case, home.path(), &open_window(), &Transports::recorded()).await;
-        if case.kind == Kind::Mcp
-            && mcp_session::transport(case) == Some("stdio")
-            && !mcp_stdio::admits(case)
-        {
+        let bound_mux = bound_mux_case(case);
+        #[cfg(unix)]
+        let transports = if bound_mux { &gateway } else { &recorded };
+        #[cfg(not(unix))]
+        let transports = &recorded;
+        let observed = observe(case, home.path(), &open_window(), transports).await;
+        let admitted = (bound_mux && cfg!(unix)) || mcp_stdio::admits(case);
+        if case.kind == Kind::Mcp && mcp_session::transport(case) == Some("stdio") && !admitted {
             assert!(
                 matches!(
                     &observed,
@@ -1083,7 +1129,11 @@ async fn v3_cases_proxy_self_replay() {
                 "{} is refused as unsupported: {observed:?}",
                 case.name
             );
-            stdio.push(case.name.as_str());
+            if bound_mux {
+                platform_refused += 1;
+            } else {
+                stdio.push(case.name.as_str());
+            }
             continue;
         }
         let observed = observed.expect("observe");
@@ -1097,7 +1147,7 @@ async fn v3_cases_proxy_self_replay() {
         "the stdio cases not yet replayed are the pinned set"
     );
     assert_eq!(
-        replayed + stdio.len(),
+        replayed + stdio.len() + platform_refused,
         listed,
         "every manifest case replays through the driver or is a pinned stdio case"
     );

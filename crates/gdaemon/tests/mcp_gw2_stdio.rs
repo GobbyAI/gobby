@@ -64,14 +64,8 @@ struct Divergence {
     source: &'static str,
 }
 
-/// The successful project and MCP server calls replayed by this module.
-const SUCCESSFUL_CASES: [&str; 5] = [
-    "projects_stdio_init_project_named",
-    "mux_stdio_list_mcp_servers",
-    "mux_stdio_add_mcp_server",
-    "mux_stdio_remove_mcp_server",
-    "mux_stdio_import_mcp_server",
-];
+/// The stdio case that successfully initializes a named project.
+const SUCCESSFUL_CASES: [&str; 1] = ["projects_stdio_init_project_named"];
 
 /// The stdio cases a client with no session-bound credential sends, answered locally.
 const UNBOUND: [&str; 4] = [
@@ -136,25 +130,10 @@ fn replayed(gmcp: &GmcpStdio, names: &[&str]) -> Vec<(String, Value, Value)> {
     runtime().block_on(async {
         let mut replayed = Vec::new();
         for case in &cases {
-            let response = if matches!(
-                case.name.as_str(),
-                "mux_stdio_add_mcp_server"
-                    | "mux_stdio_remove_mcp_server"
-                    | "mux_stdio_import_mcp_server"
-            ) {
-                let gmcp = gmcp.clone();
-                let case_path = v3_manifest().with_file_name(format!("{}.json", case.name));
-                tokio::task::spawn_blocking(move || replay_bound_mutation(&gmcp, &case_path))
-                    .await
-                    .expect("bound mutation replay task")
-            } else {
-                observe(case, home.path(), &open_window(), &transports)
-                    .await
-                    .unwrap_or_else(|error| {
-                        panic!("{} is observed through gmcp: {error:?}", case.name)
-                    })
-                    .response
-            };
+            let response = observe(case, home.path(), &open_window(), &transports)
+                .await
+                .unwrap_or_else(|error| panic!("{} is observed through gmcp: {error:?}", case.name))
+                .response;
             let recorded = case.response.clone().expect("a stdio case has a recording");
             replayed.push((case.name.clone(), response, recorded));
         }
@@ -162,28 +141,52 @@ fn replayed(gmcp: &GmcpStdio, names: &[&str]) -> Vec<(String, Value, Value)> {
     })
 }
 
-fn replay_bound_mutation(gmcp: &GmcpStdio, case_path: &std::path::Path) -> Value {
-    let case = serde_json::from_slice(&std::fs::read(case_path).expect("bound mutation recording"))
-        .expect("bound mutation JSON");
-    gmcp.replay_with(&case, |harness, call| {
-        let mut database = postgres::Client::connect(harness.database_url(), postgres::NoTls)
-            .expect("isolated registry database");
-        let rows_before = registry_rows(&mut database);
-        let inventory_before = registry_inventory(harness);
-        let reply = call();
+pub(crate) fn replay_bound_mutation(gmcp: &GmcpStdio, case: &Value) -> Result<Value, String> {
+    let mut seed_observed = false;
+    let reply = gmcp.replay_with(
+        case,
+        |harness, seed| {
+            let mut database = registry_database(harness);
+            let rows_before = registry_rows(&mut database);
+            let reply = seed();
+            assert!(
+                registry_rows(&mut database) != rows_before,
+                "{} operator HTTP seed changes stored server rows",
+                case["name"],
+            );
+            seed_observed = true;
+            reply
+        },
+        |harness, call| {
+            let mut database = registry_database(harness);
+            let rows_before = registry_rows(&mut database);
+            let inventory_before = registry_inventory(harness);
+            let reply = call();
+            assert!(
+                registry_rows(&mut database) == rows_before,
+                "{} changes no stored server rows",
+                case["name"],
+            );
+            assert!(
+                registry_inventory(harness) == inventory_before,
+                "{} leaves the registry connection states unchanged",
+                case["name"],
+            );
+            reply
+        },
+    )?;
+    if case["name"] == "mux_stdio_import_mcp_server" {
         assert!(
-            registry_rows(&mut database) == rows_before,
-            "{} changes no stored server rows",
-            case["name"],
+            seed_observed,
+            "the import recording includes its operator seed"
         );
-        assert!(
-            registry_inventory(harness) == inventory_before,
-            "{} leaves the registry connection states unchanged",
-            case["name"],
-        );
-        reply
-    })
-    .expect("replay bound mutation through daemon admission")
+    }
+    Ok(reply)
+}
+
+fn registry_database(harness: &GatewayHarness) -> postgres::Client {
+    postgres::Client::connect(harness.database_url(), postgres::NoTls)
+        .expect("isolated registry database")
 }
 
 fn registry_rows(database: &mut postgres::Client) -> Vec<Value> {
@@ -225,7 +228,7 @@ pub(crate) fn unbound_answer(name: &str, recorded: &Value) -> Value {
     expected
 }
 
-fn teardown(harness: Arc<GatewayHarness>) {
+pub(crate) fn teardown(harness: Arc<GatewayHarness>) {
     Arc::try_unwrap(harness)
         .ok()
         .expect("one harness owner")
@@ -335,8 +338,7 @@ fn lines_that_are_not_the_reply_do_not_extend_the_deadline() {
     );
 }
 
-#[test]
-fn successful_stdio_cases_match_pythons_recordings() {
+pub(crate) fn start_mux_stdio_harness() -> (Arc<GatewayHarness>, Value) {
     // The listing case was recorded on a daemon carrying its family's startup fixtures.
     let family = stdio_cases()
         .into_iter()
@@ -370,6 +372,12 @@ fn successful_stdio_cases_match_pythons_recordings() {
         );
         std::thread::sleep(Duration::from_millis(500));
     };
+    (harness, admission_before)
+}
+
+#[test]
+fn successful_stdio_cases_match_pythons_recordings() {
+    let (harness, admission_before) = start_mux_stdio_harness();
     let replayed = replayed(&harness.gmcp_stdio(), &SUCCESSFUL_CASES);
     let admission_after = if replayed
         .iter()
