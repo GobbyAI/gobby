@@ -195,6 +195,74 @@ fn droid_unmarked_exec_preserves_legacy_args_and_creates_no_settings() -> Result
     Ok(())
 }
 
+const FOREIGN_SESSION: &str = "different-daemon-session-fixture";
+
+fn fixture_with_ambient_session() -> Result<DroidPlanFixture> {
+    let mut fixture = DroidPlanFixture::new(None)?;
+    let scratch = fixture.gobby_home.parent().context("fixture root")?;
+    fixture.context.ambient.extend([
+        ("GOBBY_SESSION_ID".into(), FOREIGN_SESSION.into()),
+        (
+            "TMPDIR".into(),
+            scratch.to_str().context("fixture root")?.into(),
+        ),
+    ]);
+    fixture.payload.prompt_transport = None;
+    Ok(fixture)
+}
+
+#[test]
+fn sandboxed_spawn_uses_payload_session_for_cache_paths() -> Result<()> {
+    let fixture = fixture_with_ambient_session()?;
+    let (_, env) = prepare(
+        &fixture.gobby_home,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.workspace,
+    )
+    .map_err(|error| anyhow::anyhow!("{}", error.detail))?;
+    let cache = env.get("UV_CACHE_DIR").context("spawn cache path")?;
+    let owner_prefix = format!("{}-", fixture.payload.session_id);
+    let cache_name = Path::new(cache)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("spawn cache name")?;
+
+    assert!(
+        cache_name.starts_with(&owner_prefix),
+        "cache must belong to the payload session"
+    );
+    assert_eq!(
+        env.get("GOBBY_SESSION_ID"),
+        Some(&fixture.payload.session_id)
+    );
+    assert!(env.values().all(|value| !value.contains(FOREIGN_SESSION)));
+    Ok(())
+}
+
+#[test]
+fn sandboxed_spawn_refuses_empty_payload_session_even_with_ambient_session() -> Result<()> {
+    let mut fixture = fixture_with_ambient_session()?;
+    fixture.payload.session_id.clear();
+    let failure = prepare(
+        &fixture.gobby_home,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.workspace,
+    )
+    .map(|_| ())
+    .expect_err("empty payload session must refuse before spawning");
+
+    assert_eq!(failure.reason, ExitReason::PrepareFailed);
+    assert_eq!(
+        failure.detail,
+        "sandboxed spawn has no GOBBY_SESSION_ID; refusing a shared cache directory"
+    );
+    Ok(())
+}
+
 #[test]
 fn droid_exec_plan_refuses_a_preexisting_settings_link() -> Result<()> {
     let fixture = DroidPlanFixture::new(None)?;
