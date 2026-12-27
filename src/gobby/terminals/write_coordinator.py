@@ -106,6 +106,7 @@ class NativeWakeBatchRequest:
     wake_action_key: str
     operations: tuple[NativeBatchOperation, ...]
     on_submit_dispatch: Callable[[], None] | None = None
+    on_write_dispatch: Callable[[], None] | None = None
 
 
 class StaleTerminalLeaseError(RuntimeError):
@@ -527,6 +528,12 @@ class WriteCoordinator:
                             by_id[result.result_id] = result
                     return [by_id[target.result_id] for target in prepared]
 
+                # The exchange is committed here. Signal its owner before
+                # scheduling the child so a caller cannot cancel in that gap.
+                for target in prepared:
+                    callback = request_by_result[target.result_id].on_write_dispatch
+                    if callback is not None:
+                        callback()
                 in_flight = asyncio.create_task(dispatch_phases())
                 try:
                     batch_results = await in_flight
