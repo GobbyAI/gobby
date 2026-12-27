@@ -333,6 +333,9 @@ async fn gterm_stays_the_host_after_its_binary_is_replaced_and_unlinked() {
     std::fs::rename(&staged, &binary).unwrap();
     std::fs::remove_file(&binary).unwrap();
     let observed = process_is_host(child.id().expect("spawned fixture PID"), dir.path()).await;
+    let exit_status = child
+        .try_wait()
+        .expect("inspect unlinked fixture exit status");
     kill_and_reap_fixture(&mut child)
         .await
         .expect("reap unlinked gterm fixture");
@@ -340,7 +343,7 @@ async fn gterm_stays_the_host_after_its_binary_is_replaced_and_unlinked() {
     link_signed_bash(&binary).expect("restore launched gterm path");
     assert!(
         observed.unwrap(),
-        "a live gterm whose executable was replaced is still the host"
+        "a live gterm whose executable was replaced is still the host (fixture exit at observation: {exit_status:?})"
     );
 }
 
