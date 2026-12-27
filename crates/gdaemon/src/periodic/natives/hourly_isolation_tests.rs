@@ -859,6 +859,61 @@ async fn hourly_expiry_keeps_legacy_worktree_with_unknown_target() -> Result<()>
 
 #[cfg(unix)]
 #[tokio::test]
+async fn hourly_expiry_removes_worktree_merged_only_into_the_recorded_landing_branch() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Worktree, "train-member")?;
+    git(
+        &checkout,
+        &["commit", "--allow-empty", "-m", "landed only on the train"],
+    )?;
+    git(&fixture.source, &["branch", "train", "train-member"])?;
+    assert!(
+        git(
+            &fixture.source,
+            &["merge-base", "--is-ancestor", "train-member", "HEAD"],
+        )
+        .is_err()
+    );
+    assert!(
+        git(
+            &fixture.source,
+            &["rev-parse", "--verify", "train-member@{upstream}"],
+        )
+        .is_err()
+    );
+    let id = fixture
+        .register_expired(Kind::Worktree, "train-member", &checkout)
+        .await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET cleanup_target_branch='train' WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert!(!checkout.exists());
+    assert!(fixture.rows(Kind::Worktree).await?.is_empty());
+    assert!(
+        git(
+            &fixture.source,
+            &["show-ref", "--verify", "--quiet", "refs/heads/train-member"],
+        )
+        .is_err()
+    );
+    git(
+        &fixture.source,
+        &["show-ref", "--verify", "--quiet", "refs/heads/train"],
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn hourly_expiry_keeps_a_worktree_with_a_live_process_in_its_descendant() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
