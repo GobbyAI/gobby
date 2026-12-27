@@ -89,7 +89,11 @@ impl Session {
         target: &TurnIdentity,
         cancel: &ConnectCancel,
     ) -> Result<(), TurnStreamError> {
-        if cancel.is_cancelled() || !self.connect.is_vacant() {
+        if cancel.is_cancelled() {
+            return Err(TurnStreamError::Connection);
+        }
+        self.collect_abandoned_connect().await?;
+        if cancel.is_cancelled() {
             return Err(TurnStreamError::Connection);
         }
         if self.connection.as_mut().is_some_and(Connection::can_reuse) {
@@ -125,6 +129,20 @@ impl Session {
             return Err(TurnStreamError::Connection);
         }
         self.resume = Some(connection.sdk_session.clone());
+        Ok(())
+    }
+
+    async fn collect_abandoned_connect(&mut self) -> Result<(), TurnStreamError> {
+        if let Some(Ok(connection)) = self
+            .connect
+            .join()
+            .await
+            .map_err(|_| TurnStreamError::Connection)?
+        {
+            // The abandoned spawn never initialized the connection. The next attach
+            // closes it before spawning, and Stop closes it without initializing it.
+            self.connection = Some(connection);
+        }
         Ok(())
     }
 
@@ -334,7 +352,7 @@ impl ProviderHost for Host {
             let session = self.session(target).ok_or(UNAVAILABLE)?;
             let cancel = session.cancel.clone();
             let mut session = session.lock().await;
-            if cancel.is_cancelled() || !session.connect.is_vacant() {
+            if cancel.is_cancelled() {
                 return Err(UNAVAILABLE.into());
             }
             if session.connection.as_mut().is_some_and(|connection| {
@@ -359,9 +377,10 @@ impl ProviderHost for Host {
             };
             session.cancel.cancel();
             let mut state = session.lock().await;
-            if let Some(Ok(connection)) = state.connect.join().await.map_err(|_| UNAVAILABLE)? {
-                state.connection = Some(connection);
-            }
+            state
+                .collect_abandoned_connect()
+                .await
+                .map_err(|_| UNAVAILABLE)?;
             state.close().await.map_err(|_| UNAVAILABLE)?;
             self.forget(target, &session)?;
             Ok(StopOutcome::Stopped)

@@ -61,10 +61,6 @@ struct Connecting {
 }
 
 impl Connecting {
-    fn is_idle(&self) -> bool {
-        self.task.is_vacant() && self.unreaped.is_none() && self.late_connection.is_none()
-    }
-
     async fn finish(&mut self) -> Result<Option<Arc<Connection>>, ()> {
         match self.task.join().await? {
             Some(Ok(connection)) => Ok(Some(Arc::new(connection))),
@@ -160,7 +156,15 @@ impl Host {
         session: &Session,
     ) -> Result<(Arc<Connection>, Option<String>), TurnStreamError> {
         let mut state = session.state.lock().await;
-        if session.cancel.is_cancelled() || !state.connect.is_idle() {
+        if session.cancel.is_cancelled() {
+            return Err(TurnStreamError::Connection);
+        }
+        state
+            .connect
+            .stop()
+            .await
+            .map_err(|_| TurnStreamError::Connection)?;
+        if session.cancel.is_cancelled() {
             return Err(TurnStreamError::Connection);
         }
         let connection = &state.connection;
