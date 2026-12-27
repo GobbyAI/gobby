@@ -347,7 +347,7 @@ impl ChatRuntime {
         }) else {
             return error(sender, request_id, "Chat target is unavailable").await;
         };
-        if !self.pending_project_matches(&id, Some(&target.project_id)) {
+        if !self.pending_target_matches(&id, Some(&target)) {
             return error(sender, request_id, "Chat target is unavailable").await;
         }
         if let (Some(speech), Some(enabled)) = (
@@ -678,7 +678,7 @@ impl ChatRuntime {
             let Some(target) = self.live_target(&id).filter(|target| {
                 permits(connection, frame, &id, target)
                     && self.active_target_matches(target)
-                    && self.pending_project_matches(&id, Some(&target.project_id))
+                    && self.pending_target_matches(&id, Some(target))
             }) else {
                 continue;
             };
@@ -737,8 +737,7 @@ impl ChatRuntime {
                 }
             },
         };
-        let project = target.as_ref().map(|target| target.project_id.as_str());
-        let authorized = self.pending_project_matches(id, project)
+        let authorized = self.pending_target_matches(id, target.as_ref())
             && match &target {
                 Some(target) => {
                     permits(connection, frame, id, target) && self.active_target_matches(target)
@@ -796,12 +795,20 @@ impl ChatRuntime {
         send(sender, json!({"type": kind, "conversation_id": id})).await
     }
 
-    pub(crate) fn pending_project_matches(&self, id: &str, project: Option<&str>) -> bool {
+    pub(crate) fn pending_target_matches(&self, id: &str, target: Option<&TurnIdentity>) -> bool {
         self.state()
             .pending_configuration
             .get(id)
-            .and_then(|config| config.project_id.as_deref())
-            .is_none_or(|pending_project| Some(pending_project) == project)
+            .is_none_or(|config| {
+                config
+                    .project_id
+                    .as_deref()
+                    .is_none_or(|project| target.is_some_and(|target| target.project_id == project))
+                    && config
+                        .reset_plan_target
+                        .as_ref()
+                        .is_none_or(|reset| Some(reset) == target)
+            })
     }
 
     pub(crate) fn active_target_matches(&self, target: &TurnIdentity) -> bool {
