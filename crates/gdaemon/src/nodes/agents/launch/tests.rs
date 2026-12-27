@@ -789,6 +789,10 @@ fn droid_exec_plan_refuses_a_preexisting_settings_link() -> Result<()> {
     let target = fixture.gobby_home.join("sentinel");
     fs::write(&target, b"preserve this file")?;
     symlink(&target, &settings)?;
+    fs::write(
+        &fixture.executable,
+        "#!/bin/sh\n: > provider-started\nexit 99\n",
+    )?;
 
     let failure = fixture
         .prepare()
@@ -797,6 +801,7 @@ fn droid_exec_plan_refuses_a_preexisting_settings_link() -> Result<()> {
     assert_eq!(failure.detail, "droid_settings_file_unavailable");
     assert_eq!(fs::read_link(&settings)?, target);
     assert_eq!(fs::read(&target)?, b"preserve this file");
+    assert!(!fixture.workspace.join("provider-started").try_exists()?);
     Ok(())
 }
 
