@@ -1,9 +1,9 @@
 //! Provider launch, exits and host reconciliation for node-local agent runs.
+#[cfg(unix)]
+#[path = "launch/artifacts.rs"]
+pub(super) mod artifacts;
 #[path = "launch/private_stdin.rs"]
 mod private_stdin;
-#[cfg(unix)]
-#[path = "launch/prompt_cleanup.rs"]
-pub(super) mod prompt_cleanup;
 
 pub use private_stdin::dispatch_private_stdin;
 #[cfg(all(test, unix))]
@@ -26,7 +26,7 @@ use super::{
     workspace,
 };
 #[cfg(unix)]
-use crate::node_commands::{ExitReason, ReportExit, SpawnPayload};
+use crate::node_commands::{DroidMode, ExitReason, PromptTransport, ReportExit, SpawnPayload};
 #[cfg(unix)]
 use gobby_terminals::control::{ControlError, EventCursor, HostEventKind, SpawnRequest};
 use std::{
@@ -228,21 +228,26 @@ pub(crate) fn prepare(
     payload: &SpawnPayload,
     cwd: &Path,
 ) -> Result<(Vec<String>, BTreeMap<String, String>), LaunchFailure> {
-    let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
-    if private_prompt
-        && payload.provider == "droid"
-        && payload.droid_mode == crate::node_commands::DroidMode::Exec
-    {
-        return Err(LaunchFailure::new(
-            ExitReason::PrepareFailed,
-            "droid_exec_stdin_unverified",
-        ));
+    let droid_refusal = match (payload.provider.as_str(), payload.droid_mode) {
+        ("droid", DroidMode::Interactive) => Some("droid_interactive_settings_unverified"),
+        _ if uses_droid_settings(payload) => Some("droid_exec_stdin_unverified"),
+        _ => None,
+    };
+    if let Some(refusal) = droid_refusal {
+        return Err(LaunchFailure::new(ExitReason::PrepareFailed, refusal));
     }
     if payload.provider == "agy" {
         ensure_agy_support(&context.path_env, cwd)
             .map_err(|refusal| LaunchFailure::new(ExitReason::PrepareFailed, refusal))?;
     }
     prepare_plan(gobby_home, context, run_id, payload, cwd)
+}
+
+#[cfg(unix)]
+fn uses_droid_settings(payload: &SpawnPayload) -> bool {
+    payload.provider == "droid"
+        && payload.droid_mode == DroidMode::Exec
+        && payload.prompt_transport == Some(PromptTransport::PrivateV1)
 }
 
 #[cfg(unix)]
@@ -293,6 +298,14 @@ fn prepare_plan(
     )?;
     let mut command = build_command(payload, cwd, gobby_home, &sandbox, &provider_env.env)
         .map_err(prepare_error)?;
+    if uses_droid_settings(payload) {
+        let unavailable =
+            || LaunchFailure::new(ExitReason::PrepareFailed, "droid_settings_file_unavailable");
+        let assets = sandbox.settings.parent().ok_or_else(unavailable)?;
+        let settings = artifacts::write_droid_settings(gobby_home, run_id, assets)
+            .map_err(|_| unavailable())?;
+        command.extend(["--settings".into(), settings]);
+    }
     if private_prompt
         && payload.provider == "grok"
         && payload.execution_mode.as_deref() != Some("interactive")
@@ -603,7 +616,7 @@ async fn record_launched(
         .get(run_id)
         .is_some_and(|run| run.phase == RunPhase::Exited)
     {
-        prompt_cleanup::retire_prompt(&agents.home, run_id);
+        artifacts::retire(&agents.home, run_id);
     }
     Ok(!cancelled)
 }
@@ -630,7 +643,7 @@ pub(super) async fn record_failure(
         return failure;
     }
     if !failure.maybe_launched {
-        prompt_cleanup::retire_prompt(&agents.home, run_id);
+        artifacts::retire(&agents.home, run_id);
     }
     // A commit whose outcome is unknown may have launched the child, so its tree is never queued
     // for removal. The run settles as launched and its tree stays with the completion owner.
@@ -733,7 +746,7 @@ fn write_private(directory: &Path, path: &Path, prompt: &str) -> std::io::Result
 
 #[cfg(unix)]
 fn private_stdin_path(home: &Path, run_id: &str) -> Option<PathBuf> {
-    prompt_cleanup::valid_artifact_id(run_id)
+    artifacts::valid_artifact_id(run_id)
         .then(|| home.join("node/prompts").join(format!("{run_id}.stdin")))
 }
 
@@ -836,7 +849,7 @@ async fn settle_exit(
                 next.commit(&agents.home, &agents.changed)?;
                 *state = next;
             }
-            prompt_cleanup::retire_prompt(&agents.home, &run_id);
+            artifacts::retire(&agents.home, &run_id);
             return Ok(());
         }
         RunPhase::Accepted => return Ok(()),
@@ -844,7 +857,7 @@ async fn settle_exit(
     next.commit(&agents.home, &agents.changed)?;
     *state = next;
     if phase == RunPhase::Launched {
-        prompt_cleanup::retire_prompt(&agents.home, &run_id);
+        artifacts::retire(&agents.home, &run_id);
     }
     Ok(())
 }
@@ -901,7 +914,7 @@ pub async fn reconcile(agents: &NodeAgents) -> anyhow::Result<()> {
         *state = next;
     }
     for (run_id, _) in absent {
-        prompt_cleanup::retire_prompt(&agents.home, &run_id);
+        artifacts::retire(&agents.home, &run_id);
     }
     Ok(())
 }

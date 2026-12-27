@@ -1,9 +1,9 @@
-//! Retire node-local prompt copies without following replacement directories or links.
+//! Node-owned launch artifacts accessed without following replacement directories or links.
 
-use std::{os::fd::OwnedFd, path::Path};
+use std::{fs::File, io::Write, os::fd::OwnedFd, path::Path};
 
 use rustix::{
-    fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat, unlinkat},
+    fs::{AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, open, openat, statat, unlinkat},
     io::Errno,
 };
 
@@ -13,6 +13,8 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+const DROID_SETTINGS_NAME: &str = "droid-settings.json";
+const DROID_SETTINGS: &[u8] = br#"{"hooks":{"hooksDisabled":false}}"#;
 
 fn artifact_directory(home: &Path, namespace: &str, name: &str) -> rustix::io::Result<OwnedFd> {
     let home = open(home, DIRECTORY, Mode::empty())?;
@@ -20,10 +22,59 @@ fn artifact_directory(home: &Path, namespace: &str, name: &str) -> rustix::io::R
     openat(root, name, DIRECTORY, Mode::empty())
 }
 
-fn remove_copy(directory: &OwnedFd, name: &str) -> rustix::io::Result<()> {
+fn run_assets(directory: &OwnedFd, run_id: &str) -> rustix::io::Result<OwnedFd> {
+    let run = openat(directory, run_id, DIRECTORY, Mode::empty())?;
+    openat(run, "assets", DIRECTORY, Mode::empty())
+}
+
+pub(super) fn write_droid_settings(
+    home: &Path,
+    run_id: &str,
+    assets_path: &Path,
+) -> std::io::Result<String> {
+    if !valid_artifact_id(run_id)
+        || !assets_path.is_absolute()
+        || assets_path != home.join("run/sandbox").join(run_id).join("assets")
+    {
+        return Err(Errno::INVAL.into());
+    }
+    let path = assets_path
+        .join(DROID_SETTINGS_NAME)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Errno::INVAL)?;
+    let sandbox = artifact_directory(home, "run", "sandbox")?;
+    let assets = run_assets(&sandbox, run_id)?;
+    let info = fstat(&assets)?;
+    if info.st_uid != effective_uid() || info.st_mode & 0o777 != 0o700 {
+        return Err(Errno::PERM.into());
+    }
+    let mode = Mode::from_raw_mode(0o600);
+    let fd = openat(
+        &assets,
+        DROID_SETTINGS_NAME,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )?;
+    let mut file = File::from(fd);
+    let written = (|| {
+        fchmod(&file, mode)?;
+        file.write_all(DROID_SETTINGS)?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        let _ = unlinkat(&assets, DROID_SETTINGS_NAME, AtFlags::empty());
+        return Err(error);
+    }
+    Ok(path)
+}
+
+fn remove_assets(directory: &OwnedFd, run_id: &str) -> rustix::io::Result<()> {
     let result = (|| {
-        let run = openat(directory, name, DIRECTORY, Mode::empty())?;
-        let assets = openat(run, "assets", DIRECTORY, Mode::empty())?;
+        let assets = run_assets(directory, run_id)?;
+        if remove_file(&assets, DROID_SETTINGS_NAME).is_err() {
+            tracing::warn!(target: "gobby.nodes.agents", "droid_settings_file_cleanup_failed");
+        }
         remove_file(&assets, "prompt.md")
     })();
     match result {
@@ -38,8 +89,7 @@ fn remove_file(directory: &OwnedFd, name: &str) -> rustix::io::Result<()> {
         Err(Errno::NOENT) => return Ok(()),
         Err(error) => return Err(error),
     };
-    // SAFETY: geteuid has no arguments and does not access Rust memory.
-    if info.st_uid != unsafe { libc::geteuid() } {
+    if info.st_uid != effective_uid() {
         return Err(Errno::PERM);
     }
     match FileType::from_raw_mode(info.st_mode) {
@@ -48,12 +98,17 @@ fn remove_file(directory: &OwnedFd, name: &str) -> rustix::io::Result<()> {
     }
 }
 
-pub(super) fn retire_prompt(home: &Path, run_id: &str) {
+fn effective_uid() -> libc::uid_t {
+    // SAFETY: geteuid has no arguments and does not access Rust memory.
+    unsafe { libc::geteuid() }
+}
+
+pub(super) fn retire(home: &Path, run_id: &str) {
     if !valid_artifact_id(run_id) {
         return;
     }
     match artifact_directory(home, "run", "sandbox") {
-        Ok(directory) if remove_copy(&directory, run_id).is_err() => warn_cleanup(),
+        Ok(directory) if remove_assets(&directory, run_id).is_err() => warn_cleanup(),
         Err(error) if !matches!(error, Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => {
             warn_cleanup();
         }
@@ -77,8 +132,8 @@ pub(super) fn valid_artifact_id(run_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-pub(in crate::nodes::agents) fn sweep_orphan_prompts(home: &Path, state: &AgentState) {
-    sweep(home, state, "run", "sandbox", "", remove_copy);
+pub(in crate::nodes::agents) fn sweep_orphans(home: &Path, state: &AgentState) {
+    sweep(home, state, "run", "sandbox", "", remove_assets);
     sweep(home, state, "node", "prompts", ".stdin", remove_file);
 }
 
