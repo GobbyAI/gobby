@@ -379,7 +379,11 @@ fn a_worker_queue_size_out_of_range_refuses_the_start() {
                     "Invalid worker setting python_worker.queue_capacity: \
                      use a whole number from 1 to 64"
                 ),
-                "the refusal must name the key and its range"
+                "the refusal must name the key and its range; the log lines naming the key: {:?}",
+                reason
+                    .lines()
+                    .filter(|line| line.contains("python_worker.queue_capacity"))
+                    .collect::<Vec<_>>()
             );
         }
         Err(other) => panic!("the start must be refused by the queue size, got {other}"),
