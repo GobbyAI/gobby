@@ -26,7 +26,9 @@ use uuid::Uuid;
 
 use super::{
     DispatchError,
-    compaction::{CompactionOwnership, CompactionReader, VerifiedPostCompact, claude_subagent},
+    compaction::{
+        CompactionOwnership, CompactionReader, HookRoute, VerifiedPostCompact, claude_subagent,
+    },
     health::{HealthMonitor, ensure_daemon_ready},
     project::{ProjectReads, ProjectResolution, ProjectSource, pin_project, resolve_project},
     receipt::{
@@ -114,6 +116,7 @@ pub trait Webhooks: Send + Sync {
 }
 
 pub struct DispatchPorts<'a> {
+    pub route: HookRoute,
     pub project_reads: &'a dyn ProjectReads,
     pub hub_machine: &'a str,
     pub health: &'a dyn HealthMonitor,
@@ -243,10 +246,14 @@ impl HookManager {
             // The shared M7 producer runs at the admitted boundary, before any
             // session preparation or collaborator sees this event.
             correlate_hook_lifecycle(event);
-            let (route, verified_post) = self
-                .compaction
-                .route_in_project(event, scope, project, received_at, ports.transcript)
-                .await?;
+            let (route, verified_post) = match ports.route {
+                HookRoute::Chat => Default::default(),
+                HookRoute::Terminal => {
+                    self.compaction
+                        .route_in_project(event, scope, project, received_at, ports.transcript)
+                        .await?
+                }
+            };
             if route.held {
                 return Ok(HookResponse::default());
             }

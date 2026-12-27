@@ -23,7 +23,7 @@ use super::ready;
 use crate::{
     pipeline::{
         DispatchError,
-        compaction::{BoundaryQuery, BoundaryScan, CompactionReader},
+        compaction::{BoundaryQuery, BoundaryScan, CompactionReader, HookRoute},
         health::{HealthMonitor, HealthStatus},
         ordering::{
             AdmittedDelivery, DispatchPorts, HookCallerScope, HookManager, ResponseObservers,
@@ -168,6 +168,7 @@ impl Script {
 
     fn ports(&self) -> DispatchPorts<'_> {
         DispatchPorts {
+            route: HookRoute::Terminal,
             project_reads: self,
             hub_machine: "48340b8a-c3d3-4ede-9df0-024537a50cc6",
             health: self,
