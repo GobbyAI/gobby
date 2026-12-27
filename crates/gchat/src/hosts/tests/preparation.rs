@@ -585,10 +585,10 @@ async fn caller_reset_allows_a_new_turn_after_an_unsettled_mode() -> Result<()> 
     Ok(())
 }
 
-fn caller_turn_after_reset() -> CallerTurn {
+fn caller_turn_after_reset(request_id: &str) -> CallerTurn {
     CallerTurn {
         conversation_id: ID.into(),
-        request_id: SECOND.into(),
+        request_id: request_id.into(),
         content: "caller prompt after reset".into(),
         project_id: Some(PROJECT.into()),
         ..Default::default()
@@ -599,13 +599,17 @@ fn caller_turn_after_reset() -> CallerTurn {
 async fn caller_reset_saves_plan_before_the_next_launch_without_configure() -> Result<()> {
     let rig = reset_after_refused_plan_save().await?;
     assert_eq!(rig.fake.mode(), ChatMode::Bypass);
-    let calls_before_turn = rig.fake.calls().len();
     rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+    assert_caller_launches_in_plan_after_reset(&rig, SECOND).await
+}
+
+async fn assert_caller_launches_in_plan_after_reset(rig: &Rig, request_id: &str) -> Result<()> {
+    let calls_before_turn = rig.fake.calls().len();
 
     let caller = &rig.connection.caller;
     let call = rig.runtime.run_caller_turn(
         caller,
-        caller_turn_after_reset(),
+        caller_turn_after_reset(request_id),
         Arc::new(Output::default()),
     );
     let finish = async {
@@ -634,7 +638,7 @@ async fn caller_reset_saves_plan_before_the_next_launch_without_configure() -> R
     );
     assert_eq!(
         rig.fake.prompt_modes.lock().unwrap().last(),
-        Some(&(SECOND.into(), ChatMode::Plan))
+        Some(&(request_id.into(), ChatMode::Plan))
     );
     Ok(())
 }
@@ -648,7 +652,7 @@ async fn caller_reset_refuses_launch_if_the_next_plan_save_is_refused() -> Resul
     let output = Arc::new(Output::default());
     let call = rig.runtime.run_caller_turn(
         &rig.connection.caller,
-        caller_turn_after_reset(),
+        caller_turn_after_reset(SECOND),
         output.clone(),
     );
     let call = tokio::time::timeout(WAIT, async {
@@ -669,11 +673,15 @@ async fn caller_reset_refuses_launch_if_the_next_plan_save_is_refused() -> Resul
             .iter()
             .any(|call| call == "persist mode")
     );
-    let frames = output.0.lock().unwrap();
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0]["type"], "chat_error");
-    assert_eq!(frames[0]["request_id"], SECOND);
-    Ok(())
+    {
+        let frames = output.0.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["type"], "chat_error");
+        assert_eq!(frames[0]["request_id"], SECOND);
+    }
+
+    rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+    assert_caller_launches_in_plan_after_reset(&rig, "retry-after-refusal").await
 }
 
 #[tokio::test]
