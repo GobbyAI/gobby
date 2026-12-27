@@ -1702,7 +1702,7 @@ async def _send_pull_prompt(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cli_source", ["claude", "codex"])
-@pytest.mark.parametrize("seed", ["draft", "gap", "untracked"])
+@pytest.mark.parametrize("seed", ["gap", "untracked"])
 async def test_pull_prompt_refuses_unconfirmed_composer_and_keeps_durable_message(
     session_db: HubDatabase,
     composer_ledger: ComposerLedger,
@@ -1710,14 +1710,12 @@ async def test_pull_prompt_refuses_unconfirmed_composer_and_keeps_durable_messag
     cli_source: str,
     seed: str,
 ) -> None:
-    """A human draft, a host gap or an untracked pane refuses before any write."""
+    """A host gap or an untracked pane refuses before any write."""
     monkeypatch.setattr("gobby.sessions.compact_continuation.SUBMIT_VERIFY_SECONDS", 0.0)
     runtime = _FakeRuntime()
     runtime.composer_text = "unreadable frame containing the operator's unsent draft"
     target = "%13" if seed == "untracked" else "%12"
-    if seed == "draft":
-        composer_ledger.observe_write(target, origin="operator", kind="text", payload="draft")
-    elif seed == "gap":
+    if seed == "gap":
         composer_ledger.block(target, "gap")
 
     def retain() -> None:
@@ -1802,10 +1800,7 @@ async def test_pull_prompt_composer_refusal_logs_session_and_reason(
     caplog: pytest.LogCaptureFixture, composer_ledger: ComposerLedger
 ) -> None:
     runtime = _FakeRuntime()
-    runtime.composer_text = _claude_frame("❯ half-typed operator note")
-    composer_ledger.observe_write(
-        "%12", origin="operator", kind="text", payload="half-typed operator note"
-    )
+    composer_ledger.block("%12", "gap")
     failures: list[int] = []
 
     with caplog.at_level(logging.WARNING, logger="gobby.sessions.compact_continuation"):
@@ -1816,7 +1811,7 @@ async def test_pull_prompt_composer_refusal_logs_session_and_reason(
     assert runtime.sent_keys == []
     assert any(
         SESSION_ID in record.getMessage()
-        and "composer holds an operator draft" in record.getMessage()
+        and "composer could not be confirmed empty" in record.getMessage()
         for record in caplog.records
     )
 
@@ -1895,7 +1890,7 @@ async def test_confirmed_empty_pull_prompt_types_without_draining() -> None:
 
 
 @pytest.mark.parametrize(
-    "initial", ["empty", "held", "foreign", "prefix", "prefix-only", "changed"]
+    "initial", ["empty", "held", "foreign", "multiline", "prefix", "prefix-only", "changed"]
 )
 @pytest.mark.parametrize("cli_source", ["claude", "codex"])
 @pytest.mark.parametrize("width", [120, 200])
@@ -1911,6 +1906,7 @@ async def test_native_continuation_retries_only_its_exact_held_payload(
         "empty": "",
         "held": prompt,
         "foreign": "operator private draft",
+        "multiline": "operator private draft\nsecond line",
         "prefix": prompt + " operator addition",
         "prefix-only": textwrap.wrap(prompt, width=width - 2)[0],
         "changed": "",
@@ -1921,6 +1917,7 @@ async def test_native_continuation_retries_only_its_exact_held_payload(
         origin: WriteOrigin = "daemon" if initial == "held" else "operator"
         composer_ledger.observe_write(terminal_id, origin=origin, kind="text", payload=composer)
     operations: list[tuple[str, str]] = []
+    submitted: list[str] = []
     enter_attempts = 0
     runtime = NativeTerminalRuntime(cast(Any, object()))
 
@@ -1933,9 +1930,12 @@ async def test_native_continuation_retries_only_its_exact_held_payload(
             terminal_id, origin="daemon", kind=kind, payload=operation.payload
         )
         if operation.kind == "text":
-            composer = prompt
-        else:
-            assert operation.payload == "enter"
+            composer += operation.payload.removesuffix("\n")
+        elif operation.payload == "backspace":
+            composer = composer[:-1]
+        elif operation.payload == "ctrl_u":
+            composer = composer[: composer.rfind("\n") + 1]
+        elif operation.payload == "enter":
             enter_attempts += 1
             if enter_attempts == 1:
                 if initial == "changed":
@@ -1949,7 +1949,10 @@ async def test_native_continuation_retries_only_its_exact_held_payload(
                         "pane-input", NativeBatchFailure("none", "pty_busy", "queue full")
                     )
                 ]
+            submitted.append(composer)
             composer = ""
+        else:
+            assert operation.payload in {"insert", "delete", "ctrl_k"}
         return [NativeBatchResult("pane-input", Delivered())]
 
     async def snapshot(lines: int = 12, *, mode: SnapshotMode = "text") -> str:
@@ -1974,25 +1977,22 @@ async def test_native_continuation_retries_only_its_exact_held_payload(
         assert sent is False
         assert operations == [("text", prompt + "\n"), ("key", "enter")]
         assert failures == [0]
+        assert submitted == []
         assert composer == prompt + " operator addition"
-    elif initial in {"foreign", "prefix", "prefix-only"}:
-        assert sent is False
-        assert operations == []
-        assert failures == [0]
-        expected = {
-            "foreign": "operator private draft",
-            "prefix": prompt + " operator addition",
-            "prefix-only": textwrap.wrap(prompt, width=width - 2)[0],
-        }[initial]
-        assert composer == expected
     else:
         assert sent is True
         assert composer == ""
         assert failures == []
-        assert operations == ([("text", prompt + "\n")] if initial == "empty" else []) + [
+        assert submitted == [prompt]
+        assert operations[-3:] == [
+            ("text", prompt + "\n"),
             ("key", "enter"),
             ("key", "enter"),
         ]
+        if initial == "empty":
+            assert len(operations) == 3
+        else:
+            assert operations[0] == ("key", "insert")
 
 
 async def _no_before_agent() -> bool:
