@@ -2,7 +2,7 @@
 use std::ffi::OsString;
 use std::os::unix::fs::symlink;
 
-use gobby_ai::llm::endpoint_prepare::{CREDENTIAL, REMOVED, SELECTOR, UNKNOWN};
+use gobby_ai::llm::endpoint_prepare::{CREDENTIAL, MODEL_NAME, REMOVED, SELECTOR, UNKNOWN};
 use gobby_chat::hosts::claude::ports::{ClaudePort, ClaudeProcess};
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use gobby_chat::ws_config::ChatMode;
@@ -247,6 +247,8 @@ async fn a_model_that_cannot_be_prepared_is_refused() -> Result<()> {
         ("local", REMOVED),
         ("endpoint:", SELECTOR),
         ("endpoint:absent", UNKNOWN),
+        // A plain model that the CLI would take for an option.
+        ("-p", MODEL_NAME),
     ] {
         let refusal = files.refusal(&files.launch_on(model)).await;
         assert_eq!(refusal.as_deref(), Some(text), "{model}");
