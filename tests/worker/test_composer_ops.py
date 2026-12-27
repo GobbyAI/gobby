@@ -49,6 +49,9 @@ class RecordingLedger:
             self.submit_thread_loop = False
         self._record("record_submit", terminal_id, adopt=adopt, input_timeout=input_timeout)
 
+    def record_late_submit(self, terminal_id: str, *, submitted_at: datetime) -> None:
+        self._record("record_late_submit", terminal_id, submitted_at=submitted_at)
+
     def record_queued_submit(self, terminal_id: str, *, consumed_at: datetime) -> None:
         self._record("record_queued_submit", terminal_id, consumed_at=consumed_at)
 
@@ -265,6 +268,63 @@ async def test_a_value_outside_the_declared_set_is_refused(
     assert response.error is not None
     assert response.error.code == ErrorCode.INVALID_REQUEST
     owner.session_manager.get.assert_not_called()
+    assert ledger.calls == []
+
+
+@pytest.mark.parametrize("backend", ["native", "tmux"])
+async def test_a_record_with_its_submit_time_is_a_late_one(
+    composer_worker: ComposerWorker, backend: str
+) -> None:
+    """It adopts nothing and waits for no input, whatever the backend."""
+    owner, _, terminal, ledger = composer_worker
+    terminal.backend = backend
+
+    response = await invoke_op(
+        owner, "composer.record_submit", _identity() | {"submitted_at": CONSUMED_AT}
+    )
+
+    assert response.error is None, response
+    assert response.result is True
+    assert ledger.calls == [
+        (
+            "record_late_submit",
+            (TERMINAL,),
+            {"submitted_at": datetime(2026, 12, 18, 21, 4, 5, 123456, tzinfo=UTC)},
+        )
+    ]
+
+
+async def test_a_naive_submitted_at_is_refused(composer_worker: ComposerWorker) -> None:
+    owner, _, _, ledger = composer_worker
+
+    response = await invoke_op(
+        owner,
+        "composer.record_submit",
+        _identity() | {"submitted_at": "2026-12-18T21:04:05.123456"},
+    )
+
+    assert response.error is not None
+    assert response.error.code == ErrorCode.OP_FAILED
+    assert ledger.calls == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("machine_id", OTHER), ("status", "expired"), ("external_id", "other")]
+)
+async def test_a_late_record_for_another_machine_or_an_ended_session_is_refused(
+    composer_worker: ComposerWorker, field: str, value: str
+) -> None:
+    """The guard of every composer op: times of two machines are never compared."""
+    owner, row, _, ledger = composer_worker
+    params = _identity() | {"submitted_at": CONSUMED_AT}
+    if field == "machine_id":
+        params[field] = value
+    setattr(row, field, value)
+
+    response = await invoke_op(owner, "composer.record_submit", params)
+
+    assert response.error is not None
+    assert response.error.code == ErrorCode.OP_FAILED
     assert ledger.calls == []
 
 

@@ -458,6 +458,9 @@ class ComposerLedger:
             elif entry.flagged_seq > entry.clean_seq:
                 entry.clean_seq = entry.flagged_seq
 
+    def record_late_submit(self, terminal_id: str, *, submitted_at: datetime) -> None:
+        """A submit record that waited for a worker settles an Enter no newer than itself."""
+
     def record_queued_submit(self, terminal_id: str, *, consumed_at: datetime) -> None:
         """A consumed queued prompt settles its flagged submit and any live interrupt.
 
