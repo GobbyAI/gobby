@@ -391,6 +391,95 @@ async fn worktree_path_reuses_registered_row() -> Result<()> {
 }
 
 #[tokio::test]
+async fn worktree_removal_clears_each_matching_artifact_pair_once() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    let other_worktree = Uuid::new_v4();
+    let integration_only = Uuid::new_v4();
+    let primary_only = Uuid::new_v4();
+    let other_path = fixture.source.join("other-worktree");
+    let other_path = other_path.to_str().context("fixture path must be UTF-8")?;
+    let checkout_path = fixture
+        .checkout
+        .to_str()
+        .context("fixture path must be UTF-8")?;
+    let base = "0123456789012345678901234567890123456789";
+    let conn = fixture.pool.get().await?;
+    conn.execute(
+        "INSERT INTO worktrees(id, project_id, machine_id, branch_name, worktree_path)
+         VALUES ($1, $2, $3, 'other-worktree', $4)",
+        &[
+            &other_worktree,
+            &fixture.project,
+            &fixture.machine,
+            &other_path,
+        ],
+    )
+    .await?;
+    conn.execute(
+        "UPDATE task_artifacts SET base_commit_sha=$2, integration_branch='deleting-branch',
+            integration_workspace_id=$3 WHERE task_id=$1",
+        &[&fixture.task, &base, &fixture.id],
+    )
+    .await?;
+    for (task, primary, path, integration, branch) in [
+        (
+            integration_only,
+            other_worktree,
+            other_path,
+            fixture.id,
+            "deleting-branch",
+        ),
+        (
+            primary_only,
+            fixture.id,
+            checkout_path,
+            other_worktree,
+            "other-worktree",
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO tasks(id, project_id, title, validation_criteria)
+             VALUES ($1, $2, 'artifact fixture', 'clear only matching pairs')",
+            &[&task, &fixture.project],
+        )
+        .await?;
+        conn.execute(
+            "INSERT INTO task_artifacts(task_id, worktree_id, worktree_path, base_commit_sha,
+                integration_workspace_id, integration_branch) VALUES ($1, $2, $3, $4, $5, $6)",
+            &[&task, &primary, &path, &base, &integration, &branch],
+        )
+        .await?;
+    }
+    drop(conn);
+
+    let reply = fixture.delete_path().await;
+    let conn = fixture.pool.get().await?;
+    for (task, expected) in [
+        (fixture.task, json!([null, null, null, null, null])),
+        (
+            integration_only,
+            json!([other_worktree, other_path, base, null, null]),
+        ),
+        (
+            primary_only,
+            json!([null, null, null, other_worktree, "other-worktree"]),
+        ),
+    ] {
+        let row = conn
+            .query_one(
+                "SELECT jsonb_build_array(worktree_id, worktree_path, base_commit_sha,
+                    integration_workspace_id, integration_branch) FROM task_artifacts WHERE task_id=$1",
+                &[&task],
+            )
+            .await?;
+        assert_eq!(row.get::<_, Value>(0), expected, "artifact row for {task}");
+    }
+    drop(conn);
+    assert_eq!(reply["artifact_refs_cleared"], 3, "{reply}");
+    fixture.assert_deleted().await
+}
+
+#[tokio::test]
 async fn clone_path_reuses_registered_row() -> Result<()> {
     assert_existing_row_reuse(Kind::Clone).await
 }
