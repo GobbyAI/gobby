@@ -621,6 +621,152 @@ async fn dream_hidden_purge_waits_for_an_active_window() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn malformed_delete_window_preserves_aged_hidden_memory() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let database = database().await?;
+    let (db, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    seed(&db).await?;
+    let fence = WriteFence::new(TOKEN, 1);
+    let family = family(home.path(), database.url(), &fence)?;
+    let registry = registry(
+        &family,
+        database.url(),
+        &fence,
+        true,
+        Some(RouteBackend::Native),
+    );
+    let epoch = publish_retention_epoch(
+        &family,
+        1,
+        json!({
+            "memory.dream.enabled": true,
+            "memory.dream.purge_delete_after_days": "invalid",
+            "memory.dream.purge_review_after_days": 120,
+        }),
+    )
+    .await?;
+    let snapshot = || labels(&db, "SELECT to_jsonb(m)::text FROM memories m ORDER BY id");
+    let before = snapshot().await?;
+    assert_eq!(before.len(), 7, "including the eligible 31-day delete row");
+    let (_send, stop) = watch::channel(false);
+    let outcome = registry
+        .native(PURGE)
+        .context("bind the native purge")?
+        .run(
+            NativeStop(stop),
+            Some(&AttemptContext {
+                epoch,
+                utc_anchor: anchor(),
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(snapshot().await?, before, "malformed window deleted a row");
+    assert_eq!((outcome.ok, outcome.count), (true, Some(0)));
+    drop(db);
+    driver.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dream_retention_rechecks_configuration_after_admission() -> Result<()> {
+    let disabled = retention_after_publication(json!({
+        "memory.dream.enabled": false,
+        "memory.dream.purge_delete_after_days": 30,
+        "memory.dream.purge_review_after_days": 90,
+        "memory.dream.run_retention_days": 10,
+    }))
+    .await?;
+    let longer_windows = retention_after_publication(json!({
+        "memory.dream.enabled": true,
+        "memory.dream.purge_delete_after_days": 120,
+        "memory.dream.purge_review_after_days": 120,
+        "memory.dream.run_retention_days": 120,
+    }))
+    .await?;
+    assert_eq!(
+        (disabled, longer_windows),
+        ((true, true, true), (true, true, true)),
+        "purge and prune must skip successfully and preserve rows after disabling or extending the windows"
+    );
+    Ok(())
+}
+
+async fn retention_after_publication(updated: Value) -> Result<(bool, bool, bool)> {
+    let home = tempfile::tempdir()?;
+    let database = database().await?;
+    let (db, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    seed(&db).await?;
+    let fence = WriteFence::new(TOKEN, 1);
+    let family = family(home.path(), database.url(), &fence)?;
+    let registry = registry(
+        &family,
+        database.url(),
+        &fence,
+        true,
+        Some(RouteBackend::Native),
+    );
+    let admitted = AttemptContext {
+        epoch: publish_retention_epoch(
+            &family,
+            1,
+            json!({
+                "memory.dream.enabled": true,
+                "memory.dream.purge_delete_after_days": 30,
+                "memory.dream.purge_review_after_days": 90,
+                "memory.dream.run_retention_days": 10,
+            }),
+        )
+        .await?,
+        utc_anchor: anchor(),
+    };
+    let memories = || labels(&db, "SELECT to_jsonb(m)::text FROM memories m ORDER BY id");
+    let runs = || {
+        labels(
+            &db,
+            "SELECT to_jsonb(r)::text FROM memory_dream_runs r ORDER BY id",
+        )
+    };
+    let before = (memories().await?, runs().await?);
+    assert_eq!((before.0.len(), before.1.len()), (7, 4));
+    publish_retention_epoch(&family, 2, updated).await?;
+    let (_send, stop) = watch::channel(false);
+    let mut skipped = true;
+    for job in [PURGE, PRUNE] {
+        let outcome = registry
+            .native(job)
+            .context("bind the native retention job")?
+            .run(NativeStop(stop.clone()), Some(&admitted), None)
+            .await;
+        skipped &= (outcome.ok, outcome.count) == (true, Some(0));
+    }
+    let memories_preserved = memories().await? == before.0;
+    let runs_preserved = runs().await? == before.1;
+    drop(db);
+    driver.await??;
+    Ok((memories_preserved, runs_preserved, skipped))
+}
+
+async fn publish_retention_epoch(
+    family: &FamilyContext,
+    revision: i64,
+    values: Value,
+) -> Result<ConfigEpoch> {
+    let epoch = ConfigEpoch {
+        revision,
+        active_values: Arc::new(serde_json::from_value(values)?),
+    };
+    family
+        .config_publisher()
+        .reload(|| async { Ok::<_, anyhow::Error>(epoch.clone()) })
+        .await?;
+    assert_eq!(family.config_epoch().revision, revision);
+    Ok(epoch)
+}
+
 // Oracle: worker/periodic/sessions.py:171–204. Both actions have independent
 // grace windows and neither cleanup depends on memory.dream.enabled.
 #[tokio::test]

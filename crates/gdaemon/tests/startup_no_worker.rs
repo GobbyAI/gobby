@@ -1309,6 +1309,69 @@ fn no_worker_native_memory_accepts_published_omitted_settings() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<()> {
+    let mut preserved = Vec::new();
+    for (label, state) in [
+        ("missing", None),
+        ("unreadable", Some(json!({"active_values": []}))),
+        ("published", Some(memory_fixture_epoch())),
+    ] {
+        let run = ready_database().context("dream recovery test requires the isolated hub")?;
+        let mut database = client(run.url())?;
+        seed(&mut database, true)?;
+        let project = Uuid::new_v4();
+        let orphan = Uuid::new_v4();
+        let memory = Uuid::new_v4();
+        database.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'dream recovery config fixture')",
+            &[&project],
+        )?;
+        database.execute(
+            "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
+            &[&orphan, &project],
+        )?;
+        database.execute(
+            "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'recovery memory fixture')",
+            &[&memory, &project],
+        )?;
+        let snapshot = |database: &mut postgres::Client| -> Result<(String, String, String)> {
+            let row = database.query_one(
+                "SELECT r.status, to_jsonb(r)::text, to_jsonb(m)::text
+                   FROM memory_dream_runs r CROSS JOIN memories m
+                  WHERE r.id = $1 AND m.id = $2",
+                &[&orphan, &memory],
+            )?;
+            Ok((row.get(0), row.get(1), row.get(2)))
+        };
+        let before = snapshot(&mut database)?;
+        assert_eq!(before.0, "running");
+        let root = memory_fixture_root(run.url(), true)?;
+        if let Some(state) = state {
+            persist_fixture_epoch(&mut database, &root, &state)?;
+        }
+        let mut served = boot(&root, label);
+        assert!(wait_accept(&mut served, root.ports.http).accepted);
+        wait_for_row_matching(&mut served, root.ports.http, BOOT_WAIT, |row| {
+            row["restart_recovery_pending"] == false
+        })
+        .map_err(anyhow::Error::msg)?;
+        assert!(!root.path().join("backend-started").exists());
+        let after = snapshot(&mut database)?;
+        if label == "published" {
+            assert_eq!(after.0, "interrupted", "published recovery must run");
+        } else {
+            preserved.push((label, after.1 == before.1, after.2 == before.2));
+        }
+    }
+    assert_eq!(
+        preserved,
+        [("missing", true, true), ("unreadable", true, true)],
+        "both unavailable states must preserve the orphan run and its memory"
+    );
+    Ok(())
+}
+
 fn check_no_worker_memory_config(
     label: &str,
     state: Option<Value>,
