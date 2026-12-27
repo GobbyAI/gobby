@@ -1499,6 +1499,7 @@ async fn composition_preserves_startup() {
                 "terminal_ws",
                 "voice",
                 "webhooks",
+                "mcp-registry",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.
                 "ui",
