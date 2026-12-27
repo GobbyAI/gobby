@@ -4,6 +4,7 @@ use std::fmt;
 use std::io::{self, Read, Seek};
 
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::redaction::redact_and_bound;
 use gobby_core::tool_outcomes::normalize_tool_outcome;
 use gobby_sessions::transcripts::agy::read_current_user_prompt;
 use gobby_workflows::event::{
@@ -511,8 +512,19 @@ pub fn explicit_invocation_zero(input: &Map<String, Value>) -> bool {
         == Some(0)
 }
 
+/// AGY's own number of a Stop within its turn, from 0. Only a JSON integer counts.
+fn stop_execution_number(input: &Map<String, Value>) -> Option<u64> {
+    input
+        .get("execution_num")
+        .or_else(|| input.get("executionNum"))
+        .and_then(Value::as_u64)
+}
+
 /// Continuation markers one AGY user turn may emit.
 pub const FORCE_CONTINUE_LIMIT: u32 = 10;
+
+/// The longest logged refusal reason, in characters.
+const LOGGED_REASON_MAX_CHARS: usize = 512;
 
 /// Internal typed-dispatch metadata. Null means a budget was required but unconfirmed.
 pub(crate) const FORCE_CONTINUE_BUDGET: &str = "_gobby_force_continue_budget";
@@ -534,6 +546,55 @@ pub fn strip_unbudgeted_force_continue(
     }
 }
 
+/// End a refused Stop whose continuation count is unknown once AGY's own number of it reaches
+/// [`FORCE_CONTINUE_LIMIT`]. Without a readable number the refusal stands.
+pub fn end_uncounted_stop(
+    response: Map<String, Value>,
+    input: &Map<String, Value>,
+    session: Option<&str>,
+) -> Map<String, Value> {
+    if response.get("decision").and_then(Value::as_str) != Some("continue") {
+        return response;
+    }
+    let reason = logged_reason(&response);
+    match stop_execution_number(input) {
+        Some(execution_num) if execution_num >= u64::from(FORCE_CONTINUE_LIMIT) => {
+            tracing::warn!(
+                target: "gobby.hooks",
+                session,
+                execution_num,
+                reason,
+                "a refused AGY Stop passed at its execution number"
+            );
+            strip_force_continue(response)
+        }
+        Some(_) => response,
+        None => {
+            tracing::warn!(
+                target: "gobby.hooks",
+                session,
+                reason,
+                "a refused AGY Stop has no readable execution number"
+            );
+            response
+        }
+    }
+}
+
+/// The refusal's reason for one log line. A rule can render it from hook input, so secrets
+/// are scrubbed and the text is cut.
+fn logged_reason(response: &Map<String, Value>) -> String {
+    let reason = response
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    redact_and_bound(reason, LOGGED_REASON_MAX_CHARS)
+        .unwrap_or_else(|_| "reason withheld".to_owned())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Remove every continuation: the marker, and a refused Stop's decision and reason.
 pub fn strip_force_continue(mut response: Map<String, Value>) -> Map<String, Value> {
     strip_marker(&mut response);
@@ -552,7 +613,10 @@ fn strip_marker(response: &mut Map<String, Value>) {
 
 #[cfg(test)]
 mod force_continue_tests {
-    use super::{FORCE_CONTINUE_BUDGET, render_unqueued, strip_unbudgeted_force_continue};
+    use super::{
+        FORCE_CONTINUE_BUDGET, LOGGED_REASON_MAX_CHARS, end_uncounted_stop, logged_reason,
+        render_unqueued, strip_unbudgeted_force_continue,
+    };
     use gobby_workflows::event::{HookDecision, HookResponse};
     use serde_json::{Map, Value, json};
 
@@ -603,6 +667,49 @@ mod force_continue_tests {
                 Map::new()
             );
         }
+    }
+
+    #[test]
+    fn an_uncounted_stop_ends_at_a_whole_execution_number_of_ten() {
+        let refused = Map::from_iter([
+            ("decision".into(), json!("continue")),
+            ("reason".into(), json!("Review incomplete.")),
+        ]);
+        let ended = Map::new();
+        for (input, want) in [
+            (json!({"executionNum": 9}), &refused),
+            (json!({"executionNum": 10}), &ended),
+            (json!({"execution_num": 10}), &ended),
+            (json!({"executionNum": u64::MAX}), &ended),
+            (json!({}), &refused),
+            (json!({"executionNum": "10"}), &refused),
+            (json!({"executionNum": -1}), &refused),
+            (json!({"executionNum": 10.0}), &refused),
+            (json!({"executionNum": null}), &refused),
+        ] {
+            let fields = input.as_object().cloned().unwrap_or_default();
+            assert_eq!(
+                &end_uncounted_stop(refused.clone(), &fields, None),
+                want,
+                "{input}"
+            );
+        }
+        let unrelated = response();
+        let ten = Map::from_iter([("executionNum".into(), json!(10))]);
+        assert_eq!(end_uncounted_stop(unrelated.clone(), &ten, None), unrelated);
+    }
+
+    #[test]
+    fn a_logged_reason_is_one_bounded_line() {
+        let reason = |text: String| Map::from_iter([("reason".into(), json!(text))]);
+        assert_eq!(
+            logged_reason(&reason("Review\nincomplete.\r\n\tRun it.".into())),
+            "Review incomplete. Run it."
+        );
+        let long = logged_reason(&reason("x".repeat(LOGGED_REASON_MAX_CHARS * 2)));
+        assert!(long.starts_with('x'), "{long}");
+        assert!(long.chars().count() <= LOGGED_REASON_MAX_CHARS, "{long}");
+        assert_eq!(logged_reason(&Map::new()), "");
     }
 
     #[test]
