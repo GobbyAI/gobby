@@ -8,12 +8,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result};
 use gobby_chat::turn_output::{TurnOutput, TurnStreamError};
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
+use gobby_chat::ws_decisions::{DecisionError, DecisionHost, DecisionOutcome, DecisionRequest};
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_chat::ws_turn::{
     TurnChunk, TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnRequest, TurnSession,
 };
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::responder::{CommunicationsResponder, ResponderBackend, ResponderContext};
+use gobby_core::admission::Caller;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -30,7 +32,7 @@ use uuid::Uuid;
 use super::approvals::chatting_with;
 use super::chat_replies::{Comms, Place, context};
 use super::native_actions::{Loss, Native, eventually};
-use super::questions::{PERSONAL, approval, session_after, stored_session};
+use super::questions::{PERSONAL, approval, message_of, session_after, stored_session};
 use super::{WAIT, deliver_telegram_update, telegram_channel};
 
 const MEMBER: i64 = 4999;
@@ -63,6 +65,8 @@ struct Host {
     started: Notify,
     finish: Notify,
     refuses_end: AtomicBool,
+    /// Whether anyone answered an approval, a plan or a question.
+    decided: AtomicBool,
     /// Another session or project that every conversation is resolved to.
     elsewhere: Mutex<Option<(Option<Uuid>, Option<Uuid>)>>,
 }
@@ -204,6 +208,17 @@ impl TurnHost for Host {
             .rev()
             .find(|ran| ran.session == target.session_id);
         last.and_then(|ran| ran.model.clone())
+    }
+}
+
+impl DecisionHost for Host {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: DecisionRequest<'a>,
+    ) -> BoxFut<'a, Result<DecisionOutcome, DecisionError>> {
+        self.decided.store(true, Ordering::SeqCst);
+        Box::pin(async { Ok(DecisionOutcome::NotPending) })
     }
 }
 
@@ -497,11 +512,14 @@ async fn new_and_reset_leave_the_old_chat_behind() -> Result<()> {
 async fn a_changed_project_starts_another_chat_there() -> Result<()> {
     let chat = Chat::new().await?;
     let sender = Uuid::new_v4();
-    chat.says(sender, "one").await?;
+    let turn = chat.waiting(sender).await?;
     let moved = json!({"agent": "helper", "project_id": chat.native.project.to_string()});
     chat.backend
         .run_turn(message(sender, "two", &moved))
         .await?;
+    ended(turn).await?;
+    chat.host.finish.notify_one();
+    assert_eq!(chat.comms.texts(), ["answer: two"]);
     let ran = chat.host.ran();
     assert_eq!(ran.len(), 2);
     assert_ne!(ran[0].session, ran[1].session);
@@ -613,7 +631,9 @@ async fn a_lost_lease_stores_no_chat_and_sends_no_reply() -> Result<()> {
 /// admit the member.
 async fn composed(name: &str) -> Result<(Native, Arc<Host>, ChannelConfig)> {
     let host = Arc::new(Host::default());
-    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    let runtime = ChatRuntime::default()
+        .with_turn_host(host.clone())
+        .with_decision_host(host.clone());
     let native = chatting_with(Arc::new(runtime)).await?;
     let _ = host.pool.set(native.rig.pool.clone());
     let mut channel = telegram_channel(name, native.project);
@@ -712,6 +732,31 @@ async fn a_topics_message_is_answered_in_the_topic() -> Result<()> {
     assert_eq!(sends.len(), 1, "{sends:?}");
     assert_eq!(sends[0]["chat_id"], json!(GROUP.to_string()));
     assert_eq!(sends[0]["message_thread_id"], json!(TOPIC));
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// Only the web chat answers what a tool waits for. The sender's next message settles nothing and
+/// becomes a turn of its own once the waiting one ends.
+#[tokio::test]
+async fn a_message_during_a_tool_wait_approves_nothing() -> Result<()> {
+    let (native, host, channel) = composed("chat-wait").await?;
+    responder(&native)?;
+    session_after(&native, &channel, &message_of(MEMBER, 901, "wait")).await?;
+    host.started().await?;
+    session_after(&native, &channel, &message_of(MEMBER, 902, "approve")).await?;
+    assert_eq!(host.ran().len(), 1, "the tool still waits");
+    assert_eq!(native.sends(), [] as [Value; 0]);
+    host.finish.notify_one();
+    drained(&native).await?;
+    let ran = host.ran();
+    let contents: Vec<_> = ran.iter().map(|ran| ran.content.as_str()).collect();
+    assert_eq!(contents, ["wait", "approve"]);
+    assert_eq!(ran[0].session, ran[1].session);
+    assert_eq!(*host.stopped.lock().unwrap(), [] as [String; 0]);
+    assert!(!host.decided.load(Ordering::SeqCst), "a decision was given");
+    assert_eq!(native.sent("answer: wait"), 1);
+    assert_eq!(native.sent("answer: approve"), 1);
     native.rig.activation.runtime().stop().await;
     Ok(())
 }
