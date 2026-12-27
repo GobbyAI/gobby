@@ -180,6 +180,11 @@ impl MirrorWorker {
             WorkerOps::new(watch::channel(Some(ops)).1),
         ))
     }
+
+    async fn close(self) -> Result<()> {
+        drop(self.driver);
+        tokio::time::timeout(DEADLINE, self.replies).await??
+    }
 }
 
 pub(super) fn registration_database() -> Result<RunDatabase> {
@@ -529,9 +534,7 @@ impl Fixture {
         self.runtime.block_on(shutdown(Some(self.served)));
         drop(self.processor);
         drop(self.parts);
-        drop(self.mirror.driver);
-        self.runtime
-            .block_on(async { tokio::time::timeout(DEADLINE, self.mirror.replies).await?? })?;
+        self.runtime.block_on(self.mirror.close())?;
         self.database.teardown()?;
         Ok(())
     }
@@ -936,6 +939,7 @@ fn snapshot_failure_state(backend: RouteBackend, requested: bool) -> Result<(boo
         mut parts,
         served,
         processor,
+        mirror,
     } = Fixture::new()?;
     connect_readwrite_without_grant(database.url())?
         .batch_execute("ALTER TABLE sessions RENAME TO unavailable_sessions")?;
@@ -952,6 +956,7 @@ fn snapshot_failure_state(backend: RouteBackend, requested: bool) -> Result<(boo
     runtime.block_on(shutdown(served));
     drop(ctx);
     drop(processor);
+    runtime.block_on(mirror.close())?;
     database.teardown()?;
     Ok((owner_unavailable, door_available, running))
 }
