@@ -3615,6 +3615,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 120.0,
+      "description": "Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item.",
+      "key": "hooks.composer_submit_wait_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 16,
       "description": "Maximum pending inter-session messages considered for one Native Grok briefing.",
       "key": "hooks.grok_pending_message_selection",
