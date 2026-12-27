@@ -28,6 +28,7 @@ const FREE: Uuid = Uuid::from_u128(0x32000000000040008000000000000014);
 const STARVED: Uuid = Uuid::from_u128(0x32000000000040008000000000000015);
 const FED: Uuid = Uuid::from_u128(0x32000000000040008000000000000016);
 const TWICE: Uuid = Uuid::from_u128(0x32000000000040008000000000000017);
+const CUT: Uuid = Uuid::from_u128(0x32000000000040008000000000000018);
 
 /// How long a write that nothing should hold up may take before the row calls it held up.
 const UNHELD: Duration = Duration::from_secs(10);
@@ -362,6 +363,42 @@ fn a_write_without_a_connection_holds_up_no_other_session() -> Result<()> {
 
         drop(taken);
         assert_eq!(starved.await?.details["consecutive_passive_waits"], 1);
+        Ok(())
+    })
+}
+
+/// L4. A passive wait cancelled while it waits for a connection gives up its place, holds no
+/// connection, and leaves the streak as it was.
+#[test]
+fn a_cancelled_write_leaves_the_streak_alone() -> Result<()> {
+    with_session("active", async |pool| {
+        session(&pool, CUT, 17).await?;
+        let first = record_event(&pool, CUT, Some("cut-1"), passive(0)?).await?;
+        assert_eq!(first.details["consecutive_passive_waits"], 1, "guard");
+
+        let taken = (pool.get().await?, pool.get().await?);
+        tokio::select! {
+            biased;
+            done = record_event(&pool, CUT, Some("cut-2"), passive(5)?) => {
+                bail!("guard: the write needed no connection: {done:?}")
+            }
+            () = async {
+                while pool.status().waiting < 1 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert_eq!(pool.status().waiting, 0, "the cancelled write still waits");
+        drop(taken);
+        drop((pool.get().await?, pool.get().await?));
+
+        let next = record_event(&pool, CUT, Some("cut-3"), passive(10)?).await?;
+        assert_eq!(next.details["consecutive_passive_waits"], 2);
+        assert_eq!(
+            total(&pool, CUT).await?,
+            2,
+            "the cancelled write stored a row"
+        );
         Ok(())
     })
 }
