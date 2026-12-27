@@ -304,12 +304,16 @@ fn an_inherited_job_directory_costs_a_cli_no_pane() -> Result<()> {
 }
 
 /// Row 7. The daemon proved this Codex seat's pane. Its hooks come from the shared worker, which
-/// reports the pane variables it inherited; they do not replace the proven pane.
+/// reports the pane variables it inherited; they do not replace the proven pane. The row records
+/// no birth, so the thread's seat is unproven and the claim leaves the worker's variables in.
 #[test]
 fn a_shared_worker_leaves_a_proven_codex_pane_alone() -> Result<()> {
     const INHERITED: &str = "74747474-2222-4333-8444-555555555555";
     let (seat, worker) = (Shell::spawn(true)?, Shell::spawn(true)?);
-    let own = reported(seat.cli);
+    let mut own = reported(seat.cli);
+    own.as_object_mut()
+        .context("the reported context")?
+        .remove("parent_create_time");
     let hub = pane_hub("codex", "active", &own, &seat, Some(SESSION))?;
     live_pane(&hub, INHERITED, &worker, None)?;
     connect_readwrite_without_grant(hub.database.url())?.execute(
