@@ -113,7 +113,7 @@ async fn a_wake_without_a_place_is_refused_within_its_budget() {
 /// The wake is already sent, so a refused poll would report a delivered wake as unknown.
 #[tokio::test(start_paused = true)]
 async fn a_wake_whose_poll_meets_a_full_queue_still_learns_its_outcome() {
-    for (notice, _) in WAKE_OPS {
+    for (notice, [submit, poll]) in WAKE_OPS {
         let mut answers = vec![submitted(), Answer::Reply(json!({"status": "pending"}))];
         answers.extend(behind_a_full_queue([delivered()]));
         let rig = rig(answers);
@@ -130,11 +130,11 @@ async fn a_wake_whose_poll_meets_a_full_queue_still_learns_its_outcome() {
         let (woken, ()) = tokio::join!(wake.dispatch_live(&recipients), busy);
 
         assert_eq!(
-            woken.map(|outcomes| outcomes.len()),
-            Ok(1),
+            woken,
+            Ok(vec![json!({"session_id": SESSION, "delivered": true})]),
             "notice {notice}"
         );
-        assert_eq!(call_ops(&rig).len(), 3, "notice {notice}");
+        assert_eq!(call_ops(&rig), [submit, poll, poll], "notice {notice}");
     }
 }
 

@@ -145,8 +145,8 @@ fn a_provider_resume_waits_for_a_place_and_wakes_its_seat_once() -> anyhow::Resu
             error_type: "fixture-error",
             prompt: "Resume the interrupted work.",
         });
-        // The wake has one second from the stored row on.
-        let free = async {
+        tokio::pin!(wake);
+        let stored = tokio::time::timeout(Duration::from_secs(5), async {
             while owner
                 .query_one(STORED, &[&session_id])
                 .await?
@@ -155,14 +155,17 @@ fn a_provider_resume_waits_for_a_place_and_wakes_its_seat_once() -> anyhow::Resu
             {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            // The wake has one second from the stored row on.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            rig.worker.release();
             anyhow::Ok(())
-        };
-        let (woken, freed) = tokio::join!(wake, free);
-        freed?;
+        });
+        tokio::select! {
+            _ = &mut wake => anyhow::bail!("a full queue refused the wake"),
+            stored = stored => stored??,
+        }
+        rig.worker.release();
 
-        assert!(matches!(woken, WakeOutcome::Delivered));
+        assert!(matches!(wake.await, WakeOutcome::Delivered));
         assert_eq!(call_ops(&rig), ["submit_live_wakes", "poll_live_wakes"]);
         let stored = owner.query_one(STORED, &[&session_id]).await?;
         assert_eq!(stored.get::<_, i64>(0), 1, "one resume row");
