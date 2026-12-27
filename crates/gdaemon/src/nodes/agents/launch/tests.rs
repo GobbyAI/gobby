@@ -345,6 +345,39 @@ fn sandbox_preflight_gets_the_filtered_environment() -> Result<()> {
 }
 
 #[test]
+fn sandbox_preflight_refusal_removes_the_original_prompt() -> Result<()> {
+    let mut fixture = fixture_with_ambient_env()?;
+    fixture.payload.prompt = "synthetic preparation prompt".into();
+    let prompt_file = fixture
+        .gobby_home
+        .join(format!("node/prompts/{}.md", fixture.payload.run_id));
+    let stat_args = if cfg!(target_os = "macos") {
+        "-f '%Lp'"
+    } else {
+        "-c '%a'"
+    };
+    let prompt_arg = crate::nodes::agents::repair::shell_quote(
+        prompt_file.to_str().context("original prompt path")?,
+    );
+    fs::write(
+        &fixture.context.installation.node,
+        format!(
+            "#!/bin/sh\nmode=$(/usr/bin/stat {stat_args} {prompt_arg})\n\
+             if [ \"$mode\" = 600 ]; then echo fixture-refused >&2; fi\nexit 1\n",
+        ),
+    )?;
+
+    let error = prepared_sandbox_env(&fixture).expect_err("preflight must refuse preparation");
+
+    assert!(!prompt_file.try_exists()?, "remove the refused prompt");
+    assert!(
+        error.to_string().contains("fixture-refused"),
+        "preflight must see the original prompt with mode 0600"
+    );
+    Ok(())
+}
+
+#[test]
 fn sandbox_protects_daemon_hook_config_without_exporting_its_location() -> Result<()> {
     let mut fixture = fixture_with_ambient_env()?;
     let hooks = fixture.workspace.join("operator-hooks");

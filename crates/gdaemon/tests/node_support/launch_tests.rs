@@ -1914,6 +1914,52 @@ async fn record_grok_terminal_exit(fixture: &LaunchFixture) -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn launch_cancelled_during_preflight_removes_the_original_prompt() -> Result<()> {
+    let fixture = LaunchFixture::build(true).await?;
+    let (entered, release) = fixture.policy.as_ref().context("preflight barrier")?;
+    let prompt = fixture
+        .agents
+        .home
+        .join(format!("node/prompts/{}.md", fixture.payload.run_id));
+    let cancel = async {
+        let result = tokio::time::timeout(Duration::from_secs(45), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(10));
+            while !entered.try_exists()? {
+                poll.tick().await;
+            }
+            let mode = file_mode(&prompt);
+            fixture
+                .agents
+                .state
+                .lock()
+                .await
+                .cancelled
+                .insert(fixture.payload.run_id.clone(), u64::MAX);
+            mode
+        })
+        .await;
+        fs::write(release, [])?;
+        result.context("waiting for sandbox preflight")?
+    };
+
+    let (launched, mode) = tokio::join!(fixture.launch(), cancel);
+
+    assert!(!prompt.try_exists()?, "remove the cancelled prompt");
+    assert_eq!(mode?, 0o600);
+    let error = launched.expect_err("cancelled launch must refuse before host contact");
+    assert!(error.to_string().contains("preparation cancelled"));
+    assert!(
+        !fixture
+            .host
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "spawn")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn launch_removes_prompt_file() -> Result<()> {
     let fixture = LaunchFixture::new().await?;
     fixture.launch().await?;

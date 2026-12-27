@@ -3369,6 +3369,50 @@ fn chokepoint_codex_shell_snapshot_off() -> Result<()> {
 }
 
 #[test]
+fn chokepoint_cargo_ignores_ambient_shell_startup_paths() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ambient = [
+        ("BASH_ENV", "/fixture/ambient-bash"),
+        ("ZDOTDIR", "/fixture/ambient-zsh"),
+        ("GOBBY_CARGO_ORIGINAL_BASH_ENV", "/fixture/original-bash"),
+        ("GOBBY_CARGO_ORIGINAL_ZDOTDIR", "/fixture/original-zsh"),
+    ];
+    let (tree, inputs) = chokepoint_fixture(&root.path().join("cargo"), "claude", |inputs| {
+        inputs.env.extend(
+            ambient
+                .into_iter()
+                .map(|(name, path)| (name.to_owned(), path.to_owned())),
+        );
+    })?;
+    let cargo = tree.path("bin").join("cargo");
+    fs::write(&cargo, "#!/bin/sh\n")?;
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+    let prompt = chokepoint_prompt(&tree)?;
+    let node = monitor_node(&tree, "exit 0\n")?;
+    let _monitor = StopMonitor(monitor_pidfile(&tree));
+    let launch = prepare_launch_with(&inputs, &prompt, &srt_installation(&tree, node))?;
+    let assets = tree.path("run_root").join("assets");
+    let bash = Path::new(launch.env.get("BASH_ENV").context("managed BASH_ENV")?);
+    let zsh = Path::new(launch.env.get("ZDOTDIR").context("managed ZDOTDIR")?);
+    assert!(bash.starts_with(&assets) && zsh.starts_with(&assets));
+    let mut scripts = vec![fs::read_to_string(bash)?];
+    for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"] {
+        scripts.push(fs::read_to_string(zsh.join(name))?);
+    }
+    for (name, path) in ambient {
+        assert!(
+            !launch.env.values().any(|value| value.contains(path)),
+            "child environment carries ambient {name}"
+        );
+        assert!(
+            !scripts.iter().any(|script| script.contains(path)),
+            "managed shell startup carries ambient {name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn chokepoint_cargo_routes_through_run_shim() -> Result<()> {
     let root = tempfile::tempdir()?;
 
