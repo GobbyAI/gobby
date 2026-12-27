@@ -234,19 +234,41 @@ fn coordinator_apply_refuses_wrong_foreign_and_unadmitted_callers() -> Result<()
 
 #[test]
 fn handoff_apply_refuses_symlink_file_and_parent() -> Result<()> {
+    refuse_symlink_file_and_parent("apply_plan_handoff_manifest", 0)
+}
+
+#[test]
+fn review_manifest_apply_refuses_symlink_file_and_parent() -> Result<()> {
+    refuse_symlink_file_and_parent("apply_plan_review_manifest", 2)
+}
+
+#[test]
+fn repair_apply_refuses_symlink_file_and_parent() -> Result<()> {
+    refuse_symlink_file_and_parent("apply_plan_review_repairs", 1)
+}
+
+#[test]
+fn changelog_append_refuses_symlink_file_and_parent() -> Result<()> {
+    refuse_symlink_file_and_parent("append_plan_changelog_round", 1)
+}
+
+fn refuse_symlink_file_and_parent(tool: &str, participant: usize) -> Result<()> {
     let hub = Hub::open()?;
     let registry = hub.registry(2, false)?;
-    let (fixture, _, args) = recorded_fixture(&hub, "apply_plan_handoff_manifest_ok")?;
+    let (fixture, _, mut args) = recorded_fixture(&hub, &format!("{tool}_ok"))?;
+    if tool == "apply_plan_review_repairs" {
+        seed_typed_repair_findings(&hub, &fixture, &args);
+        args["accepted_finding_ids"] = json!(["F1"]);
+    }
     let bytes = fs::read(fixture.plan())?;
     let rows = fixture.rows(&hub);
     let plan = fixture.plan();
     let parent = plan.parent().context("plan directory")?;
-    let tool = "apply_plan_handoff_manifest";
 
     let target = plan.with_extension("original.md");
     fs::rename(&plan, &target)?;
     symlink(&target, &plan)?;
-    let reply = fixture.call(&hub, &registry, 0, tool, args.clone())?;
+    let reply = fixture.call(&hub, &registry, participant, tool, args.clone())?;
     assert_eq!(reply["error"], "invalid_plan_path", "file link: {reply}");
     assert_eq!(fs::read_link(&plan)?, target);
     assert_eq!(fs::read(&target)?, bytes);
@@ -257,7 +279,7 @@ fn handoff_apply_refuses_symlink_file_and_parent() -> Result<()> {
     let moved_directory = parent.with_extension("original");
     fs::rename(parent, &moved_directory)?;
     symlink(&moved_directory, parent)?;
-    let reply = fixture.call(&hub, &registry, 0, tool, args.clone())?;
+    let reply = fixture.call(&hub, &registry, participant, tool, args.clone())?;
     assert_eq!(reply["error"], "invalid_plan_path", "parent link: {reply}");
     assert_eq!(fs::read_link(parent)?, moved_directory);
     assert_eq!(fs::read(&plan)?, bytes);
@@ -265,9 +287,45 @@ fn handoff_apply_refuses_symlink_file_and_parent() -> Result<()> {
     fs::remove_file(parent)?;
     fs::rename(&moved_directory, parent)?;
 
+    let reply = fixture.call(&hub, &registry, participant, tool, args)?;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_ne!(fs::read(&plan)?, bytes);
+    if tool == "apply_plan_review_manifest" {
+        assert_eq!(fixture.rows(&hub)[0]["manifest_state"], "applied");
+    } else {
+        assert_eq!(fixture.rows(&hub), rows);
+    }
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn handoff_apply_refuses_absolute_path_outside_checkout() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let tool = "apply_plan_handoff_manifest";
+    let (fixture, _, args) = recorded_fixture(&hub, "apply_plan_handoff_manifest_ok")?;
+    let plan = fixture.plan();
+    let bytes = fs::read(&plan)?;
+    let rows = fixture.rows(&hub);
+    let outside_dir = tempfile::tempdir_in(hub.harness.gobby_home())?;
+    let outside = outside_dir.path().canonicalize()?.join(FILE);
+    assert!(!outside.starts_with(fixture.checkout.root()));
+    fs::create_dir_all(outside.parent().context("outside plan directory")?)?;
+    fs::write(&outside, &bytes)?;
+    let mut escaped_args = args.clone();
+    escaped_args["plan_path"] = json!(outside);
+
+    let reply = fixture.call(&hub, &registry, 0, tool, escaped_args)?;
+    assert_eq!(reply["error"], "invalid_plan_path", "{reply}");
+    assert_eq!(fs::read(&outside)?, bytes);
+    assert_eq!(fs::read(&plan)?, bytes);
+    assert_eq!(fixture.rows(&hub), rows);
+
     let reply = fixture.call(&hub, &registry, 0, tool, args)?;
     assert_eq!(reply["ok"], true, "{reply}");
     assert_ne!(fs::read(&plan)?, bytes);
+    assert_eq!(fs::read(&outside)?, bytes);
     assert_eq!(fixture.rows(&hub), rows);
     hub.harness.teardown();
     Ok(())
@@ -301,12 +359,8 @@ fn append_refuses_invalid_prose_and_accepts_the_recorded_prose() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn repairs_validate_the_entire_set_before_editing_and_retry_cleanly() -> Result<()> {
-    let hub = Hub::open()?;
-    let registry = hub.registry(2, false)?;
-    let (fixture, _, mut args) = recorded_fixture(&hub, "apply_plan_review_repairs_ok")?;
-    let mut result = fixture.rows(&hub)[0]["round_result"].clone();
+fn seed_typed_repair_findings(hub: &Hub, fixture: &ReviewFixture, args: &Value) {
+    let mut result = fixture.rows(hub)[0]["round_result"].clone();
     let finding = |id, section, artifact| {
         json!({
             "finding_id": id,
@@ -330,6 +384,14 @@ fn repairs_validate_the_entire_set_before_editing_and_retry_cleanly() -> Result<
          WHERE evidence_id = $1::text::uuid",
         &[&args["evidence_id"].as_str().unwrap(), &result.to_string()],
     );
+}
+
+#[test]
+fn repairs_validate_the_entire_set_before_editing_and_retry_cleanly() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let (fixture, _, mut args) = recorded_fixture(&hub, "apply_plan_review_repairs_ok")?;
+    seed_typed_repair_findings(&hub, &fixture, &args);
     let original = fs::read(fixture.plan())?;
     let rows = fixture.rows(&hub);
     let tool = "apply_plan_review_repairs";
