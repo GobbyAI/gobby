@@ -228,6 +228,17 @@ pub async fn mutate_in<T>(
 ) -> Result<T, SessionVariableError> {
     txn.acquire_lock(&SessionVariableMutation { session_id })
         .await?;
+    mutate_locked_in(txn, session_id, keys, apply_defaults, mutator).await
+}
+
+/// Mutate variables with the session variable advisory lock already held.
+pub async fn mutate_locked_in<T>(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+    keys: &[&str],
+    apply_defaults: bool,
+    mutator: impl FnOnce(&mut Map<String, Value>) -> (T, bool),
+) -> Result<T, SessionVariableError> {
     // Python sorts the declared keys with the two selection keys it always adds.
     let mut scope: Vec<String> = keys
         .iter()

@@ -30,7 +30,9 @@ use crate::front_door::hook_execution::HookExecution;
 use crate::front_door::hook_execution::lanes::{LaneHandles, LaneOverrides};
 use crate::front_door::hook_execution::replay::{ExecutionSlot, InboxReplay};
 use crate::hook_flip_lifecycle::AdmittedDispatch;
-use crate::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
+use crate::hook_handlers::composer::end_ports::{
+    EndDecision, EndDecisionError, EndRun, EndServices,
+};
 use crate::hook_handlers::session_end::SessionEndTerminal;
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::hook_receipt_ack::HubReceiptAck;
@@ -176,7 +178,7 @@ impl EndServices for HeldEnd {
         owner: WakeBinding<'a>,
         run_id: Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
         Box::pin(async move {
             self.hold_at(Hold::Decision).await;
             let held = if self.hold == Some(Hold::Count) {

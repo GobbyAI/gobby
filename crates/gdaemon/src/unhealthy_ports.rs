@@ -32,6 +32,7 @@ use gobby_sessions::status_sink_from;
 use uuid::Uuid;
 
 use crate::front_door::hook_execution::lanes::{LaneHandles, complete_dead_run};
+use crate::hook_handlers::composer::end_ports::EndDecisionError;
 use crate::hook_session_end::{OwnerSessionEndReleases, RowEndedRun, SessionEndScope};
 use crate::nodes::agents::sandbox::reaper::SandboxReaper;
 use crate::nodes::remote_reconcile::{
@@ -161,13 +162,23 @@ impl UnhealthyPorts for DaemonUnhealthyPorts {
                     DeadTerminalReason::Died.dead_reason().unwrap_or_default(),
                 ));
             };
-            if self
+            match self
                 .completion
                 .complete(run, scope, attested_turns.unwrap_or(0))
                 .await
-                .is_err()
             {
-                tracing::warn!(%run_id, "the dead run's completion failed");
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<EndDecisionError>(),
+                        Some(EndDecisionError::InvalidStepSnapshot)
+                    ) =>
+                {
+                    return Ok(DeadTerminal::Ended(
+                        DeadTerminalReason::Died.dead_reason().unwrap_or_default(),
+                    ));
+                }
+                Err(_) => tracing::warn!(%run_id, "the dead run's completion failed"),
+                Ok(_) => {}
             }
             Ok(DeadTerminal::Completing)
         })

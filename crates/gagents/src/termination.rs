@@ -128,7 +128,7 @@ pub async fn terminate_ended_session_attempt(
 ) -> Result<EndedRunOutcome, RunReadError> {
     let outcome = pool
         .fenced_transaction(None, async |tx| {
-            settle(tx, sessions, request, Some(attempt)).await
+            settle_ended_session_attempt_in(tx, sessions, request, attempt).await
         })
         .await?;
     if let EndedRunOutcome::Terminated { status } = outcome {
@@ -138,7 +138,8 @@ pub async fn terminate_ended_session_attempt(
 }
 
 /// Hand a settled run's completion off once, after commit.
-async fn hand_off(delivery: &dyn CompletionDelivery, run_id: Uuid, status: RunStatus) {
+/// Deliver completion for a run whose termination transaction has committed.
+pub async fn hand_off(delivery: &dyn CompletionDelivery, run_id: Uuid, status: RunStatus) {
     let status = stored_text(status);
     // The run is already settled, so a refusal while the daemon stops changes nothing here.
     let _ = delivery
@@ -161,6 +162,16 @@ async fn hand_off(delivery: &dyn CompletionDelivery, run_id: Uuid, status: RunSt
 
 /// Settle the run under its row lock. With `attempt`, a pending or running run at another
 /// attempt answers [`EndedRunOutcome::AttemptChanged`] and is not written.
+/// Settle the admitted attempt inside the caller's fenced transaction.
+pub async fn settle_ended_session_attempt_in(
+    tx: &Transaction<'_>,
+    sessions: StatusSink,
+    request: &EndedSessionRun<'_>,
+    attempt: RunAttempt,
+) -> Result<EndedRunOutcome, RunReadError> {
+    settle(tx, sessions, request, Some(attempt)).await
+}
+
 async fn settle(
     tx: &Transaction<'_>,
     sessions: StatusSink,

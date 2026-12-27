@@ -206,7 +206,7 @@ impl EndServices for HeldEnd {
         owner: WakeBinding<'a>,
         run_id: uuid::Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
         Box::pin(async move {
             if self.held.swap(false, Ordering::SeqCst) {
                 self.reached.notify_one();
