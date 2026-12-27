@@ -7,8 +7,27 @@ use serde_json::{Map, Value, json};
 
 use super::{CloseRefusal, Git, all_ancestors, candidate_paths};
 
+/// The branch setting from an effective installed policy, including its provenance failure.
 #[derive(Clone, PartialEq)]
-pub(in crate::close) struct Integration {
+pub(in crate::close) enum BranchPolicy {
+    Unavailable,
+    Unset,
+    Configured(Value),
+}
+
+impl BranchPolicy {
+    pub(in crate::close) fn of(policy: Option<&Map<String, Value>>) -> Self {
+        match policy {
+            None => Self::Unavailable,
+            Some(policy) => match policy.get("integration_branch") {
+                Some(value) => Self::Configured(value.clone()),
+                None => Self::Unset,
+            },
+        }
+    }
+}
+
+pub(super) struct Integration {
     pub(super) repo: Option<PathBuf>,
     pub(super) main: Option<PathBuf>,
     pub(super) linked_count: usize,
@@ -17,9 +36,9 @@ pub(in crate::close) struct Integration {
 }
 
 impl Integration {
-    pub(in crate::close) async fn capture(
+    pub(super) async fn observe(
         &self,
-        policy: Option<&Map<String, Value>>,
+        policy: Option<&BranchPolicy>,
         receipts: &Value,
         facts: &mut Map<String, Value>,
     ) -> Result<(), CloseRefusal> {
@@ -33,10 +52,9 @@ impl Integration {
             root,
         });
         let complete = self.linked_count != 0 && self.resolved.len() == self.linked_count;
-        let tip = if self.linked_count == 0 {
-            None
-        } else {
-            integration_tip(main.as_ref(), policy, facts).await?
+        let tip = match policy {
+            Some(policy) => integration_tip(main.as_ref(), policy, facts).await?,
+            None => None,
         };
         let target = main.as_ref().zip(tip.as_deref());
         let landed = match target {
@@ -59,7 +77,7 @@ impl Integration {
 
 async fn integration_tip(
     main: Option<&Git<'_>>,
-    policy: Option<&Map<String, Value>>,
+    policy: &BranchPolicy,
     facts: &mut Map<String, Value>,
 ) -> Result<Option<String>, CloseRefusal> {
     const INVALID: CloseRefusal = CloseRefusal::SnapshotUnavailable(
@@ -68,18 +86,23 @@ async fn integration_tip(
     const UNRESOLVED: CloseRefusal = CloseRefusal::SnapshotUnavailable(
         "The configured integration branch does not resolve to a local branch.",
     );
-    let policy = policy.ok_or(CloseRefusal::SnapshotUnavailable(
-        "The installed project policy is unavailable for integration branch resolution.",
-    ))?;
-    let Some(requested) = policy.get("integration_branch") else {
-        let Some(main) = main else {
-            return Ok(None);
-        };
-        let tip = match main.text(&["symbolic-ref", "--quiet", "HEAD"]).await {
-            Some(branch) if branch.starts_with("refs/heads/") => main.commit(&branch).await,
-            _ => None,
-        };
-        return Ok(tip);
+    let requested = match policy {
+        BranchPolicy::Unavailable => {
+            return Err(CloseRefusal::SnapshotUnavailable(
+                "The installed project policy is unavailable for integration branch resolution.",
+            ));
+        }
+        BranchPolicy::Unset => {
+            let Some(main) = main else {
+                return Ok(None);
+            };
+            let tip = match main.text(&["symbolic-ref", "--quiet", "HEAD"]).await {
+                Some(branch) if branch.starts_with("refs/heads/") => main.commit(&branch).await,
+                _ => None,
+            };
+            return Ok(tip);
+        }
+        BranchPolicy::Configured(requested) => requested,
     };
     let name = requested
         .as_str()

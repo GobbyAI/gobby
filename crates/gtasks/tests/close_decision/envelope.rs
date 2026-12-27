@@ -8,6 +8,7 @@ use gobby_tasks::close::envelope::{
     CloseEnvelope, finalize_close_envelope, prepare_close_envelope,
 };
 
+use super::await_window::{Gated, Seen};
 use super::{
     CALLER, CHILD, Checkout, Client, GUARDED, MACHINE, Mutex, OPERATOR, PROJECT, Scripted, Value,
     closed, fs, json, with_close_database,
@@ -376,6 +377,44 @@ fn configured_close_branch_move_during_decision_stales_close() -> Result<()> {
             Ok(super::allow(snapshot))
         });
         let outcome = finalize_close_envelope(&pool, &request, &evaluator, None).await;
+        assert!(
+            matches!(outcome, Err(super::CloseRefusal::Stale(_))),
+            "{outcome:?}"
+        );
+        assert!(!closed(&client, CHILD).await?.0);
+        Ok(())
+    })
+}
+
+#[test]
+fn configured_close_branch_policy_change_during_decision_stales_close() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let (checkout, _, linked) = close_branch_fixture(&client).await?;
+        let repo = &checkout.0;
+        git(repo, &["branch", "delivery", &linked])?;
+        git(repo, &["branch", "new-delivery", &linked])?;
+        configured_close_policy(
+            &client,
+            Some(PROJECT),
+            "synthetic-integration",
+            json!("delivery"),
+        )
+        .await?;
+        let mut request = envelope();
+        request.project_path = Some(repo);
+        request.commit_sha = Some(&linked);
+        let evaluator = Gated::write(
+            &client,
+            &pool,
+            1,
+            "UPDATE rule_definitions
+             SET definition_json = jsonb_set(definition_json,
+                 '{effects,0,value,integration_branch}', '\"new-delivery\"')
+             WHERE name = 'synthetic-integration'"
+                .to_owned(),
+        );
+        let outcome = finalize_close_envelope(&pool, &request, &evaluator, None).await;
+        assert_eq!(evaluator.seen(), Some(Seen::Write(Ok(1))));
         assert!(
             matches!(outcome, Err(super::CloseRefusal::Stale(_))),
             "{outcome:?}"

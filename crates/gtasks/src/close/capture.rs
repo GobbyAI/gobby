@@ -156,16 +156,13 @@ pub(super) async fn capture(
     let rows = rules::all(tx, task_project).await?;
     let effective = rules::effective(&rows, &task_project_text);
     let project_policy = rules::installed_project_policy(&effective, &rows);
+    if let Some(evidence) = capture.evidence {
+        evidence.check_branch_policy(task_id, project_policy.as_ref())?;
+    }
     let attestations = attestations(tx, task_id).await?;
     let mut facts = Map::new();
     facts.insert("closure_intent".to_owned(), json!("explicit"));
     facts.extend(capture.facts.clone());
-    if let Some(evidence) = capture.evidence {
-        evidence
-            .integration
-            .capture(project_policy.as_ref(), &evidence.raw_receipts, &mut facts)
-            .await?;
-    }
     facts.extend(subtree_facts(tx, task_id).await?);
     let children_closed = children.iter().all(|child| child["closed"] == true);
     facts.insert("children".to_owned(), Value::Array(children));
