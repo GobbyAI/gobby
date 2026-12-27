@@ -305,6 +305,17 @@ filter = '''package(gobby-daemon) & binary(suite) & (
 )'''
 setup = ['gdaemon-test-gterm', 'gdaemon-test-prereqs']
 
+# These daemon fixtures launch the candidate ghook executable as a subprocess.
+[scripts.setup.gdaemon-test-ghook]
+command = ["cargo", "build", "--locked", "-p", "gobby-hooks", "--bin", "ghook"]
+
+[[profile.default.scripts]]
+filter = '''package(gobby-daemon) & binary(suite) & (
+    test(=full_daemon::codex_window::a_prompt_links_its_window_among_real_panes) |
+    test(=service_drain::stop_restart::native_stop_refuses_live_tool_decisions_on_spawned_and_unspawned_seats)
+)'''
+setup = 'gdaemon-test-ghook'
+
 # Build gmcp before the stdio tests start their timeout or take the target lock.
 [scripts.setup.gdaemon-test-gmcp]
 command = ["cargo", "build", "--locked", "-p", "gobby-mcp", "--bin", "gmcp"]

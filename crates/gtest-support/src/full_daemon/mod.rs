@@ -451,6 +451,7 @@ impl FullDaemonBuilder<'_> {
         daemon.watch = Some(GroupWatch::start(
             daemon.daemon_pid,
             &host_dir.join("gterm.pid"),
+            &daemon.run_root().join("watchdog.stderr"),
         )?);
 
         if let Err(reason) = wait_ready(&mut daemon, &home).and_then(|()| daemon.record_worker()) {

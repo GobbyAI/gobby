@@ -468,6 +468,8 @@ fn failed_start_stops_a_worker_recorded_before_gdaemon_died() {
 /// all three.
 #[test]
 fn owner_death_tears_down_the_daemon_groups() {
+    use std::os::unix::process::CommandExt;
+
     // test-quality: allow SLEEP_IN_TEST -- a poll interval inside a deadline loop that waits for other processes to exit
     let Some(_) = test_hub() else {
         return;
@@ -487,6 +489,13 @@ fn owner_death_tears_down_the_daemon_groups() {
         // Exit without teardown or Drop: the owner's death is what the watchdog must survive.
         std::process::exit(0);
     }
+    let mut unrelated = Stray(
+        Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .expect("spawn a process in a separate group"),
+    );
     let output = Command::new(std::env::current_exe().expect("this test binary"))
         .arg("owner_death_tears_down_the_daemon_groups")
         .arg("--nocapture")
@@ -514,10 +523,18 @@ fn owner_death_tears_down_the_daemon_groups() {
         .map(PathBuf::from)
         .expect("the owner reports its run root");
     let deadline = Instant::now() + Duration::from_secs(15);
-    while [daemon, worker, host].iter().any(|&pid| pid_alive(pid)) && Instant::now() < deadline {
+    let groups_live = || {
+        process_rows()
+            .into_iter()
+            .any(|(pid, _, group, _)| [daemon, worker].contains(&group) && pid_alive(pid))
+    };
+    while ([daemon, worker, host].iter().any(|&pid| pid_alive(pid)) || groups_live())
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(100));
     }
     let survivors = processes_in_run(&root, &[daemon, worker, host]);
+    let watchdog_log = fs::read_to_string(root.join("watchdog.stderr")).unwrap_or_default();
     // The run root is left by the owner's death, so the test removes it once the check has run.
     let _ = fs::remove_dir_all(&root);
     for (name, pid) in [
@@ -525,11 +542,26 @@ fn owner_death_tears_down_the_daemon_groups() {
         ("worker", worker),
         ("gterm host", host),
     ] {
-        assert!(!pid_alive(pid), "the {name} (pid {pid}) outlived its owner");
+        assert!(
+            !pid_alive(pid),
+            "the {name} (pid {pid}) outlived its owner: {watchdog_log}"
+        );
     }
     assert!(
         survivors.is_empty(),
         "processes of the run outlived its owner: {survivors:?}"
+    );
+    assert!(
+        !groups_live(),
+        "the daemon and worker groups must both exit"
+    );
+    assert!(
+        unrelated
+            .0
+            .try_wait()
+            .expect("inspect the unrelated process")
+            .is_none(),
+        "the watchdog must leave the unrelated group alive"
     );
 }
 
@@ -811,10 +843,19 @@ fn default_terminal_ws_creates_and_kills_a_web_shell() {
     assert!(!report.processes_alive_at_drop);
 }
 
+#[cfg(unix)]
 #[test]
 fn default_terminal_ws_proxies_a_detached_hosts_first_frame() {
     let Some(_url) = test_hub() else { return };
-    let daemon = start_daemon().expect("the full daemon starts");
+    let shell_path = tempfile::tempdir().expect("make the restricted shell search path");
+    std::os::unix::fs::symlink("/bin/sh", shell_path.path().join("sh"))
+        .expect("make sh available on the restricted search path");
+    let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .seed(python_seed)
+        .path_prefix(shell_path.path())
+        .backend_script("tests/e2e/restricted_pane_path_bootstrap.py")
+        .start()
+        .expect("the full daemon starts with a shell search path that omits zsh");
     assert!(wait_for(|| admission_open(&daemon)), "admission opens");
     let host_pid = daemon
         .terminal_host_pid()
@@ -844,6 +885,29 @@ fn default_terminal_ws_proxies_a_detached_hosts_first_frame() {
             .expect("the terminal websocket answers")
             .expect("the websocket upgrades");
             terminal_ws_frame(&mut socket, "connection_established", None).await;
+
+            let control = json!({
+                "type": "terminal_create",
+                "request_id": "explicit-shell",
+                "project_id": PROJECT_ID,
+                "rows": 24,
+                "cols": 80,
+                "command": ["/bin/sh"],
+            });
+            socket
+                .send(Message::Text(control.to_string().into()))
+                .await
+                .expect("request the explicit shell on the same host");
+            let control = terminal_ws_frame(
+                &mut socket,
+                "terminal_create_result",
+                Some("explicit-shell"),
+            )
+            .await;
+            assert_eq!(control["success"], true, "explicit shell: {control}");
+            assert_eq!(control["backend"], "native");
+            assert!(control["terminal_id"].is_string());
+            eprintln!("restricted worker PATH: explicit shell reached the detached host");
 
             socket
                 .send(Message::Text(
