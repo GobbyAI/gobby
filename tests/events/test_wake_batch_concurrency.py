@@ -421,7 +421,7 @@ async def test_deferred_refresh_releases_the_session_lock_at_the_dispatch_deadli
 
 
 @pytest.mark.asyncio
-async def test_retry_stops_after_recording_a_started_write_fails(
+async def test_retry_stops_after_an_acknowledged_write_even_if_recording_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dispatcher, _ = _dispatcher([SLOW_ID], _empty_composer)
@@ -451,9 +451,8 @@ async def test_retry_stops_after_recording_a_started_write_fails(
 
     (outcome,) = retry_result
     assert outcome["session_id"] == SLOW_ID
-    assert outcome["delivered"] is False
-    assert outcome["method"] == "live_wake"
-    assert outcome["indeterminate"] is True
+    assert outcome["delivered"] is True
+    assert outcome["method"] == "terminal"
     sender.assert_awaited_once()
     record.assert_awaited_once()
     backoff.assert_awaited_once()
