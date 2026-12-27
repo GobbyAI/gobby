@@ -17,6 +17,8 @@ use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use serde_json::{Map, Value, json};
 use tower_service::Service;
 
+mod admission;
+
 const BRIDGE: &str = "mcp-bridge";
 const TIMEOUTS: &str = "/api/mcp/bridge/tool-timeouts";
 const READY: &str = "/api/mcp/bridge/ready";
@@ -31,6 +33,14 @@ fn state(epoch: ConfigEpoch) -> Result<FrontDoorState> {
         None,
         Default::default(),
     )?);
+    state_with(epoch, auth, None)
+}
+
+fn state_with(
+    epoch: ConfigEpoch,
+    auth: Arc<AuthState>,
+    serve_pool: Option<Arc<gobby_core::postgres_pool::Pool>>,
+) -> Result<FrontDoorState> {
     let mut state = FrontDoorState::new("127.0.0.1:0".parse()?, BackendState::Down, auth);
     let (config_publisher, config) = config_channel(epoch);
     state.context = Arc::new(FamilyContext::new(ContextParts {
@@ -38,7 +48,7 @@ fn state(epoch: ConfigEpoch) -> Result<FrontDoorState> {
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: None,
+        serve_pool,
         config,
         home: Default::default(),
         degraded: Default::default(),
