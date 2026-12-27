@@ -49,6 +49,10 @@ pub trait HostPorts: Send + Sync {
         key: &'a str,
     ) -> BoxFut<'a, Result<(), String>>;
     fn global_rules(&self) -> Option<Value>;
-    fn set_context_route(&self, target: &TurnIdentity, model: &str);
+    fn set_context_route<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>>;
     fn plan_timed_out<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>>;
 }

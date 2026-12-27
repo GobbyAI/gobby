@@ -315,8 +315,15 @@ impl HostPorts for Fake {
         self.rules.lock().unwrap().clone()
     }
 
-    fn set_context_route(&self, _: &TurnIdentity, model: &str) {
-        self.record(&format!("route {model}"));
+    fn set_context_route<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.record(&format!("route {model}"));
+            Ok(())
+        })
     }
 
     fn plan_timed_out<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {

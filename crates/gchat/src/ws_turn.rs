@@ -173,7 +173,13 @@ pub trait TurnHost: Send + Sync {
         self.end(target, TurnEnd::Stop)
     }
 
-    fn publish_preparation_model(&self, _target: &TurnIdentity, _model: &str) {}
+    fn publish_preparation_model<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// The target's tool policy now. The gate asks for every call, because an approval can add
     /// a rule during a turn.
@@ -514,8 +520,12 @@ impl ChatRuntime {
         if selection_written
             && let Some(model) = selected_model
             && (host_started || previous_model.as_deref() != Some(model))
+            && host
+                .publish_preparation_model(&request.target, model)
+                .await
+                .is_err()
         {
-            host.publish_preparation_model(&request.target, model);
+            tracing::warn!("Chat context route persistence failed");
         }
         if selection_written
             && let (Some(old), Some(new)) = (previous_model.as_deref(), selected_model)
