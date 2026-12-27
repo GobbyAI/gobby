@@ -345,6 +345,7 @@ where
         if let Some(admission) = &admission {
             extensions.insert(admission.clone());
         }
+        extensions.insert(crate::periodic::owners::PeriodicHealth::default());
         extensions.insert(gobby_sessions::activity_pulse::ActivityPulse::default());
         extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
             home.to_owned(),

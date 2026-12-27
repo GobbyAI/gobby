@@ -267,8 +267,9 @@ fn native_body(_: &FrontDoorState) -> Option<Response<Body>> {
 /// Adds native diagnostics to the public health response after any Compare diff.
 pub(super) async fn with_admission_report(
     response: Response<Body>,
-    admission: &super::worker_admission::AdmissionHandle,
+    admission: Option<&super::worker_admission::AdmissionHandle>,
     degraded: &gobby_core::family::DegradedServices,
+    periodic: Option<&crate::periodic::owners::PeriodicHealth>,
 ) -> Response<Body> {
     let (mut parts, body) = response.into_parts();
     let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
@@ -282,11 +283,20 @@ pub(super) async fn with_admission_report(
         .get("backend")
         .and_then(|backend| backend.get("admission"))
         .cloned()
-        .unwrap_or_else(|| admission.snapshot().report());
-    payload.insert(
-        "gdaemon".to_owned(),
-        json!({"admission": sealed_report, "degraded": degraded.names()}),
-    );
+        .or_else(|| admission.map(|handle| handle.snapshot().report()));
+    let periodic = periodic.and_then(|handle| handle.snapshot());
+    let mut names = degraded.names();
+    if periodic.as_ref().is_some_and(|report| report.degraded) {
+        let name = "periodic".to_owned();
+        if let Err(index) = names.binary_search(&name) {
+            names.insert(index, name);
+        }
+    }
+    let mut daemon = json!({"degraded": names, "periodic": periodic});
+    if let Some(admission) = sealed_report {
+        daemon["admission"] = admission;
+    }
+    payload.insert("gdaemon".to_owned(), daemon);
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     parts.headers.remove(axum::http::header::ETAG);
     Response::from_parts(
@@ -296,73 +306,4 @@ pub(super) async fn with_admission_report(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fmt;
-    use std::net::SocketAddr;
-
-    use http_body_util::BodyExt;
-
-    use super::*;
-
-    #[derive(Debug)]
-    struct Wrapped(std::io::Error);
-
-    impl fmt::Display for Wrapped {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("client error (SendRequest)")
-        }
-    }
-
-    impl Error for Wrapped {
-        fn source(&self) -> Option<&(dyn Error + 'static)> {
-            Some(&self.0)
-        }
-    }
-
-    #[tokio::test]
-    async fn unavailable_names_the_supervisor_wait_reason() {
-        let target = SocketAddr::from(([127, 0, 0, 1], 60987));
-        let wait = "backend supervisor waiting on the lease lock held by admin lease request";
-        let response = unavailable_waiting(target, BackendState::Starting, Some(wait));
-
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("body")
-            .to_bytes();
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-        assert_eq!(
-            body,
-            json!({
-                "status": "unavailable",
-                "backend": {"state": "starting", "target": "127.0.0.1:60987", "wait": wait},
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn bad_gateway_error_names_its_source_chain() {
-        let cause = std::io::Error::other("connection closed before message completed");
-        let target = SocketAddr::from(([127, 0, 0, 1], 60987));
-        let response = bad_gateway(target, Wrapped(cause));
-
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .expect("body")
-            .to_bytes();
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-        assert_eq!(
-            body,
-            json!({
-                "status": "bad_gateway",
-                "backend": {"target": "127.0.0.1:60987"},
-                "error": "client error (SendRequest): connection closed before message completed",
-            })
-        );
-    }
-}
+mod tests;

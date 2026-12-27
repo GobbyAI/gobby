@@ -170,6 +170,7 @@ enum Command {
 pub struct DriverHandle {
     commands: mpsc::UnboundedSender<Command>,
     task: JoinHandle<()>,
+    _report: Option<super::owners::PublishedReport>,
     /// Clones of the lease's senders, so `drain_by` fences the lease synchronously.
     mode: watch::Sender<Mode>,
     native_stop: watch::Sender<bool>,
@@ -217,12 +218,18 @@ impl DriverHandle {
         Self {
             commands,
             task,
+            _report: None,
             mode,
             native_stop,
             last_native_generation: AtomicU64::new(0),
             #[cfg(test)]
             unsettled: observed,
         }
+    }
+
+    pub(crate) fn with_report(mut self, report: Option<super::owners::PublishedReport>) -> Self {
+        self._report = report;
+        self
     }
 
     /// Waits until no outgoing native's join is pending.
@@ -882,6 +889,7 @@ impl Lease {
                 current.names.insert(spawned.id(), name);
             }
         }
+        self.registry.warn_periodic_health(admission.generation);
     }
 
     /// Stops the lease: the admission task is aborted, every group and native task is told at

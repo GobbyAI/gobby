@@ -503,10 +503,32 @@ impl BackendSupervisor {
                 *previous = Some(cron);
             }
         }
+        let report = self
+            .lease_work
+            .family
+            .as_ref()
+            .and_then(|family| family.extension::<periodic::owners::PeriodicHealth>())
+            .map(|health| {
+                let missing_slots = if self.spawns {
+                    Vec::new()
+                } else {
+                    self.recovery
+                        .as_ref()
+                        .map_or_else(Vec::new, |recovery| recovery.missing_periodic_slots())
+                };
+                registry.install_report(periodic::owners::ReportInputs {
+                    hub: deps.hub,
+                    no_worker: !self.spawns,
+                    missing_slots,
+                    lease: self.loss.as_ref().map(|loss| loss.watch()),
+                });
+                health.install(&registry)
+            });
         let started = match self.fence.as_ref().filter(|_| !self.spawns) {
             Some(fence) => Some(DriverHandle::spawn_fenced(registry, deps, fence.clone())),
             None => periodic::start(self.mode, registry, deps),
-        };
+        }
+        .map(|driver| driver.with_report(report));
         // A driver a previous lifetime did not end stops as its command channel closes.
         drop(std::mem::replace(
             &mut *lock(&self.lease_work.driver),
