@@ -270,8 +270,88 @@ fn a_session_start_on_a_held_session_row_ends_too() -> Result<()> {
     held.release()
 }
 
-/// A session end whose writes hit the limit is not acknowledged as done, and its queued delivery
-/// ends the session once.
+/// Two held ends of one session, then one that is free: none of the held ones counts as done, the
+/// second finds what the first left and changes nothing in `effects`, and the last ends the
+/// session. `effects` reads one text, what the steps before the status write store.
+fn a_second_held_end_changes_nothing(hub: &Hub, end: &Delivery, effects: &str) -> Result<()> {
+    let mut db = connect_readwrite_without_grant(hub.database.url())?;
+    let mut read =
+        |fact: &str| -> Result<String> { Ok(db.query_one(fact, &[])?.try_get::<_, String>(0)?) };
+    let untouched = read(effects)?;
+    let door = door_with(hub, &Recorder::new(allow));
+    let held = Held::end_status(hub)?;
+    let mut left = Vec::new();
+    for _ in 0..2 {
+        let started = Instant::now();
+        let answer = block_on(ended(&door, end))?;
+        let took = started.elapsed();
+        ensure!(took >= LIMIT, "guard: the write was not held: {took:?}");
+        assert!(answer.is_err(), "the end counts as done without its write");
+        left.push(read(effects)?);
+    }
+    ensure!(left[0] != untouched, "guard: no step ran before the write");
+    assert_eq!(left[0], left[1], "the second run of the steps changed them");
+    held.release()?;
+    block_on(ended(&door, end))?.map_err(|error| anyhow!("the free end failed: {error:?}"))?;
+    let status = format!("SELECT status FROM sessions WHERE id = '{SESSION}'");
+    assert_eq!(read(&status)?, "expired");
+    Ok(())
+}
+
+/// The identity reset of an operator's clear runs again when the held end is repeated.
+#[test]
+fn a_repeated_operator_clear_resets_the_identity_once() -> Result<()> {
+    let hub = fenced_hub()?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ('{SESSION}', '{{\"_agent_type\": \"end-fixture\", \"retained\": 2,
+                              \"_agent_definition_keys\": [\"owned\"], \"owned\": 1}}')"
+    ))?;
+    a_second_held_end_changes_nothing(
+        &hub,
+        &end(&hub, "clear"),
+        &format!("SELECT variables::text FROM session_variables WHERE session_id = '{SESSION}'"),
+    )
+}
+
+/// The cancel request of a spawned session's clear is stored again when the held end is repeated.
+#[test]
+fn a_repeated_spawned_clear_requests_one_cancellation() -> Result<()> {
+    const RUN: &str = "5d4c3b2a-1908-4f7e-8d6c-5b4a39281706";
+    const PARENT: &str = "6e5d4c3b-2a19-4087-9e7d-6c5b4a392817";
+    let hub = fenced_hub()?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(PARENT, "clear-run-parent", HUB, "claude", PROJECT)?;
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
+                                 prompt, status)
+         VALUES ('{RUN}', '{HUB}', '{PARENT}', '{SESSION}', 'claude', 'Synthetic run', 'running');
+         UPDATE sessions SET agent_run_id = '{RUN}', status = 'awaiting_handoff'
+         WHERE id = '{SESSION}'"
+    ))?;
+    let input = json!({
+        "session_id": EXTERNAL,
+        "cwd": hub.project_dir,
+        "machine_id": HUB,
+        "hook_event_name": "SessionEnd",
+        "reason": "clear",
+        "terminal_context": {"gobby_agent_run_id": RUN},
+    });
+    let clear = Delivery::claude("session-end", EpochScope::Local, input)
+        .header(SESSION)
+        .agent_run();
+    a_second_held_end_changes_nothing(
+        &hub,
+        &clear,
+        "SELECT jsonb_agg(jsonb_build_array(id, status, pending_terminal_action,
+                                            pending_terminal_reason) ORDER BY id)::text
+         FROM agent_runs",
+    )
+}
+
+/// A session end whose writes hit the limit is not acknowledged as done. Its queued delivery stays
+/// queued while the write is held, and ends the session once.
 #[test]
 fn a_held_session_end_is_refused_and_its_replay_ends_the_session_once() -> Result<()> {
     let hub = fenced_hub()?;
@@ -289,7 +369,6 @@ fn a_held_session_end_is_refused_and_its_replay_ends_the_session_once() -> Resul
     let started = Instant::now();
     let answer = block_on(ended(&execution, &end(&hub, "exit")))?;
     let took = started.elapsed();
-    held.release()?;
     ensure!(took >= LIMIT, "guard: the write was not held: {took:?}");
     assert!(answer.is_err(), "the end counts as done without its write");
     assert_ne!(stored()?.0, "expired");
@@ -308,14 +387,20 @@ fn a_held_session_end_is_refused_and_its_replay_ends_the_session_once() -> Resul
         session: Some(session),
         timeout: Duration::from_secs(5),
     };
-    let settled = block_on(async {
-        Ok(queue
-            .replay(replay(), |delivery| {
-                Box::pin(async move { execution.replay(delivery).await })
-            })
-            .await)
-    })?;
-    assert_eq!(settled, ReplayOutcome::Settled);
+    let pass = || {
+        let execution = Arc::clone(&execution);
+        block_on(async {
+            Ok(queue
+                .replay(replay(), |delivery| {
+                    Box::pin(async move { execution.replay(delivery).await })
+                })
+                .await)
+        })
+    };
+    assert_eq!(pass()?, ReplayOutcome::Failed, "the held end stays queued");
+    assert_ne!(stored()?.0, "expired");
+    held.release()?;
+    assert_eq!(pass()?, ReplayOutcome::Settled);
     let first = stored()?;
     assert_eq!(first.0, "expired");
     let repeated = block_on(async {

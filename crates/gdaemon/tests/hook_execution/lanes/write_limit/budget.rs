@@ -325,7 +325,8 @@ fn a_scheduled_recovery_keeps_its_own_limit() -> Result<()> {
     Ok(())
 }
 
-/// Control: the writes of a live session end keep a limit each after its rules used up theirs.
+/// The writes of a live session end keep a limit each after its rules used up theirs, and an end
+/// whose status write hit that limit is not acknowledged as done.
 #[test]
 fn a_live_session_end_keeps_its_own_limit() -> Result<()> {
     let hub = fenced_hub()?;
@@ -338,10 +339,10 @@ fn a_live_session_end_keeps_its_own_limit() -> Result<()> {
     session.release()?;
     audit.release()?;
     ended_at(hooks(&script)?[0][0], LIMIT);
-    ensure!(answer.is_err(), "guard: the status write was not held");
     assert!(
         took + SLACK > LIMIT * 2,
         "the rules' used-up budget cut the end: {took:?}"
     );
+    assert!(answer.is_err(), "the end counts as done without its write");
     Ok(())
 }

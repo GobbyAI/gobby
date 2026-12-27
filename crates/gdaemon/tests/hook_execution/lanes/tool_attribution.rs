@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
 use gobby_core::admission::AgentClaims;
@@ -35,9 +35,11 @@ use super::super::{
 use super::tool::{CALL, Claimed, TASK, bash, denied, edit, git};
 
 /// A skill only this file's rows install.
-pub(super) const SKILL: &str = "synthetic-lantern";
+const SKILL: &str = "synthetic-lantern";
 /// The router's qualifier: a name behind it is resolved through the capability catalog.
 const QUALIFIER: &str = "gobby:";
+/// A qualified name nothing installs: its answer lists the skills the session may use.
+pub(super) const UNKNOWN_SKILL: &str = "gobby:unlisted-lantern";
 const OTHER_TASK: &str = "2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091";
 /// The verified run a node's row-14 hooks come from.
 const NODE_RUN: &str = "3c4d5e6f-7081-4923-8a4b-5c6d7e8f9012";
@@ -707,19 +709,22 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
     Ok(())
 }
 
-/// The door refuses the session's Skill call.
-fn skill_call_is_refused(claimed: &Claimed) -> Result<()> {
-    let call = claimed.claude("PreToolUse", "Skill", json!({"skill": SKILL}), Some(CALL));
+/// The door refuses the session's call of `skill`; the text of that refusal, empty when the door
+/// is unavailable.
+fn refused_skill_call(claimed: &Claimed, skill: &str) -> Result<String> {
+    let call = claimed.claude("PreToolUse", "Skill", json!({"skill": skill}), Some(CALL));
     let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, call).header(SESSION);
     match run(
         &binding(&claimed.hub, Parts::with(&Recorder::new(allow))),
         &delivery,
     )? {
-        Ok(outcome) => assert!(denied(&outcome.response), "{:?}", outcome.response),
-        Err(AdapterExecutionError::Unavailable { .. }) => {}
+        Ok(outcome) => {
+            assert!(denied(&outcome.response), "{:?}", outcome.response);
+            Ok(text(&outcome.response))
+        }
+        Err(AdapterExecutionError::Unavailable { .. }) => Ok(String::new()),
         Err(error) => panic!("the client could let the call run: {error:?}"),
     }
-    Ok(())
 }
 
 /// `SKILL` is installed, and the session names a definition, which may exclude it.
@@ -732,15 +737,22 @@ pub(super) fn may_exclude_the_skill(claimed: &Claimed) -> Result<()> {
     Ok(())
 }
 
-/// While the skills that the session's definition excludes cannot be read, a Skill call is
-/// refused: it could be an excluded one.
+/// An unknown skill's answer lists the skills the session may use. While the excluded ones cannot
+/// be read, the call is refused without that list.
 #[test]
 fn unreadable_skill_exclusions_refuse_the_skill_call() -> Result<()> {
     let claimed = Claimed::new("claude")?;
     may_exclude_the_skill(&claimed)?;
+    let listed = refused_skill_call(&claimed, UNKNOWN_SKILL)?;
+    ensure!(listed.contains(SKILL), "guard: no skill list: {listed}");
     connect_readwrite_without_grant(claimed.hub.database.url())?
         .batch_execute("ALTER TABLE agent_definitions RENAME TO agent_definitions_unreadable")?;
-    skill_call_is_refused(&claimed)
+    let refused = refused_skill_call(&claimed, UNKNOWN_SKILL)?;
+    assert!(
+        !refused.contains(SKILL),
+        "the exclusions were not read: {refused}"
+    );
+    Ok(())
 }
 
 /// Row 15. While installed skills cannot be read, a Skill call is refused, unlike in
@@ -750,7 +762,7 @@ fn an_unreadable_skill_catalog_refuses_the_skill_call() -> Result<()> {
     let claimed = Claimed::new("claude")?;
     connect_readwrite_without_grant(claimed.hub.database.url())?
         .batch_execute("ALTER TABLE skills RENAME TO skills_unreadable")?;
-    skill_call_is_refused(&claimed)?;
+    refused_skill_call(&claimed, SKILL)?;
     let read = claimed.claude(
         "PreToolUse",
         "Read",

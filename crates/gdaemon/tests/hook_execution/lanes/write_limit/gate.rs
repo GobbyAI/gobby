@@ -10,7 +10,7 @@ use super::super::super::{NODE_PROJECT, deny, uuid};
 use super::super::compaction::door::installed_pass;
 use super::super::tool::{edit, git};
 use super::super::tool_attribution::{
-    SKILL, git_operation, may_exclude_the_skill, other_task_edits,
+    UNKNOWN_SKILL, git_operation, may_exclude_the_skill, other_task_edits,
 };
 use super::*;
 
@@ -186,7 +186,7 @@ fn a_late_delivery_refuses_before_a_connection() -> Result<()> {
     Ok(())
 }
 
-/// RED: a rule blocks the tool, and the audit of that block waits past the client.
+/// Control: a rule blocks the tool, and the audit of that block is held.
 #[test]
 fn a_blocking_rule_with_a_held_audit_still_refuses() -> Result<()> {
     const REASON: &str = "synthetic gate refusal";
@@ -313,7 +313,8 @@ fn a_held_git_begin_refuses_and_the_next_one_begins() -> Result<()> {
     Ok(())
 }
 
-/// RED: a Skill call is refused while the skills its session may not use are held up.
+/// RED: a Skill call of an unknown name is answered with the skills its session may use. While
+/// the excluded ones are held up, the call is refused.
 #[test]
 fn a_held_skill_exclusions_read_refuses() -> Result<()> {
     let claimed = Claimed::new("claude")?;
@@ -324,11 +325,11 @@ fn a_held_skill_exclusions_read_refuses() -> Result<()> {
         "LOCK TABLE agent_definitions IN ACCESS EXCLUSIVE MODE",
     )?;
     let answer = answered_while(&door, held, || {
-        let input = json!({"skill": SKILL});
+        let input = json!({"skill": UNKNOWN_SKILL});
         let call = body(&claimed, BEFORE_TOOL, "Skill", input, CALL);
         gate(BEFORE_TOOL, call)
     })?;
-    assert!(!runs(answer.as_ref()), "an excluded skill could have run");
+    assert!(!runs(answer.as_ref()), "the call could have run");
     Ok(())
 }
 
@@ -439,7 +440,7 @@ fn unreadable(hub: &Hub, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// RED: a session row that cannot be read is not a missing session.
+/// Control: a session row that cannot be read is not a missing session.
 #[test]
 fn a_failed_session_row_read_refuses() -> Result<()> {
     let ran = both(|claimed, hook| {
