@@ -105,22 +105,28 @@ pub(crate) async fn finalize_removed(
         .await
         .map_err(WriteError::row_statement)?;
     }
-    let artifact = format!("{}_id", kind.name());
-    let column = kind.path_column();
-    let other_column = match kind {
-        Kind::Worktree => Kind::Clone.path_column(),
-        Kind::Clone => Kind::Worktree.path_column(),
+    let clear_artifacts = match kind {
+        Kind::Worktree => {
+            "UPDATE task_artifacts
+             SET worktree_id=CASE WHEN worktree_id=$1 THEN NULL ELSE worktree_id END,
+                 worktree_path=CASE WHEN worktree_id=$1 THEN NULL ELSE worktree_path END,
+                 base_commit_sha=CASE WHEN worktree_id=$1 AND clone_path IS NULL
+                                      THEN NULL ELSE base_commit_sha END,
+                 integration_workspace_id=CASE WHEN integration_workspace_id=$1
+                                                THEN NULL ELSE integration_workspace_id END,
+                 integration_branch=CASE WHEN integration_workspace_id=$1
+                                          THEN NULL ELSE integration_branch END
+             WHERE worktree_id=$1 OR integration_workspace_id=$1"
+        }
+        Kind::Clone => {
+            "UPDATE task_artifacts
+             SET clone_id=NULL, clone_path=NULL,
+                 base_commit_sha=CASE WHEN worktree_path IS NULL THEN NULL ELSE base_commit_sha END
+             WHERE clone_id=$1"
+        }
     };
     let artifacts = tx
-        .execute(
-            &format!(
-                "UPDATE task_artifacts
-                 SET {artifact}=NULL, {column}=NULL,
-                     base_commit_sha=CASE WHEN {other_column} IS NULL THEN NULL ELSE base_commit_sha END
-                 WHERE {artifact}=$1"
-            ),
-            &[&id],
-        )
+        .execute(clear_artifacts, &[&id])
         .await
         .map_err(WriteError::row_statement)?;
     tx.execute(
