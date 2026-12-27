@@ -51,6 +51,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const INLINE_MEMORY: &str = "Saffron kestrel archive review memory fixture";
 const UNAUTHORIZED_MEMORY: &str = "Memory from the unauthenticated transport probe";
 const FOREIGN_PROJECT: &str = "00000000-0000-4000-8000-0000000000bb";
+const HTTP_DREAM_START: &str = "memory_dream_dry_run_ok";
+const MCP_DREAM_START: &str = "memory_mcp_memory_dream_ok";
+const INVALIDATE: &str = "memory_invalidate_ok";
 // The recorder is a client and seeds only the isolated run database. The
 // running daemon, including its auth, hook policy and tool dispatch, is Rust.
 const RECORD_CASES: &str = r#"
@@ -67,12 +70,23 @@ from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3 import RunDatabase, observe_template
 from tests.contracts.recorder_v3_seeds import case_project_id
+from tests.fixtures.hub_guard import check_derived_url, check_test_hub
 
 signal.alarm(1200)
 url, ws_port, project, pid, *paths = sys.argv[1:]
 home = Path(os.environ["GOBBY_HOME"])
 database_url = os.environ["MEMORY_REPLAY_DATABASE_URL"]
-run = RunDatabase(urlsplit(database_url).path.lstrip("/"), database_url, os.environ["DATABASE_URL"])
+base_url = os.environ["DATABASE_URL"]
+derived = urlsplit(database_url)
+base = urlsplit(base_url)
+dbname = derived.path.lstrip("/")
+check_test_hub(base_url, os.environ)
+check_derived_url(database_url, dbname)
+if derived.netloc != base.netloc or not dbname.startswith(
+    (f"gobby_harness_{os.getppid()}_", f"gobby_test_{os.getppid()}_")
+):
+    raise RuntimeError("Memory replay requires a disposable database on the isolated hub")
+run = RunDatabase(dbname, database_url, base_url)
 daemon = RecorderDaemon(url, int(ws_port), home, Path(project), int(pid))
 operator = {"Authorization": "Bearer " + os.environ["MEMORY_REPLAY_OPERATOR_KEY"]}
 mcp_caller = os.environ.get("MEMORY_REPLAY_MCP_CALLER")
@@ -89,7 +103,14 @@ for path in paths:
     case = json.loads(Path(path).read_text())
     name = case["name"]
     foreign = case.get("foreign_memory")
+    own_memory = case.get("own_memory")
     try:
+        # Each frozen recording started from an empty Memory store. This database belongs to
+        # this test alone. Clear only Memory state, before seeding or observing this request.
+        with run.connect() as connection, connection.transaction():
+            connection.execute("DELETE FROM memory_dream_snapshots")
+            connection.execute("DELETE FROM memory_dream_runs")
+            connection.execute("DELETE FROM memories")
         if foreign:
             with run.connect() as connection:
                 connection.execute(
@@ -102,8 +123,11 @@ for path in paths:
                     "VALUES (%s, %s, false, 'fact', %s, 'user')",
                     (foreign["id"], foreign["project_id"], foreign["content"]),
                 )
-            if case.get("invocation", {}).get("tool") == "search_memories":
-                case["response"]["result"]["project_id"] = case_project_id(name)
+            if own_memory:
+                if case["invocation"]["tool"] == "search_memories":
+                    case["response"]["result"]["project_id"] = case_project_id(name)
+                else:
+                    case["response"]["result"]["memories"][0]["project_id"] = case_project_id(name)
         if marker := case.get("expected_inline_memory"):
             # Park the global fixture until the inline case so it cannot change other recordings.
             with run.connect() as connection:
@@ -129,7 +153,8 @@ for path in paths:
         refused = (
             expected["status"] >= 400 if case["kind"] == "http" else expected["success"] is False
         )
-        check_no_write = refused or bool(foreign)
+        positive_search = own_memory and case["invocation"]["tool"] == "search_memories"
+        check_no_write = refused or (bool(foreign) and not positive_search)
         if check_no_write:
             # Recorder snapshots follow seeding, so the assertions isolate request effects.
             case.setdefault("db_delta", []).extend(
@@ -147,6 +172,20 @@ for path in paths:
             text = response.get("body", {}).get("hookSpecificOutput", {}).get("additionalContext", "")
             passed = response["status"] == 200 and '<memory-index trigger="turn">' in text and marker in text
             result = {"outcome": "passed" if passed else "native_inline_memory_missing"}
+        elif positive_search and response.get("success"):
+            # This synthetic search seeds two identical texts and compares exact scoped IDs.
+            # Scores include recency and ranking and are exercised by the frozen replay cases.
+            answer = response["result"]
+            with run.connect() as connection:
+                foreign_row, = connection.execute(
+                    "SELECT surfaced_count FROM memories WHERE id = %s", (foreign["id"],)
+                ).fetchone()
+            passed = (
+                answer["project_id"] == case_project_id(name)
+                and [memory["id"] for memory in answer["memories"]] == [own_memory]
+                and foreign_row == 0
+            )
+            result = {"outcome": "passed" if passed else "foreign_project_search_mismatch"}
         else:
             observed = {
                 field: [entry["recorded"] for entry in actual.get(field, [])]
@@ -182,13 +221,6 @@ for path in paths:
                 for frame in traceback.extract_tb(error.__traceback__)
             ],
         }
-    finally:
-        if foreign:
-            with run.connect() as connection:
-                connection.execute(
-                    "DELETE FROM memories WHERE id = %s AND project_id = %s",
-                    (foreign["id"], foreign["project_id"]),
-                )
     print("MEMORY_REPLAY " + json.dumps({"name": name, **result}), flush=True)
 "#;
 const ADMISSION_CLASSES: &[(&str, &str)] = &[
@@ -423,6 +455,39 @@ struct ReplayTarget<'a> {
     operator_key: &'a str,
 }
 
+#[derive(Clone, Copy)]
+enum ReplayScope<'a> {
+    Matrix(Option<&'a str>),
+    Isolated(&'a str),
+}
+
+impl ReplayScope<'_> {
+    fn cases(self) -> Result<Vec<Value>> {
+        let mut all = recorded_cases()?;
+        match self {
+            Self::Isolated(name) => all
+                .into_values()
+                .find(|case| case["name"] == name)
+                .map(|case| vec![case])
+                .context("missing asynchronous Memory recording"),
+            Self::Matrix(Some(_)) => Ok(all
+                .into_values()
+                .filter(|case| case["kind"] == "mcp")
+                .collect()),
+            Self::Matrix(None) => {
+                all.retain(|_, case| {
+                    let name = case["name"].as_str().unwrap_or_default();
+                    ![HTTP_DREAM_START, MCP_DREAM_START, INVALIDATE].contains(&name)
+                });
+                Ok(all
+                    .into_values()
+                    .chain(http_admission_cases()?.into_values())
+                    .collect())
+            }
+        }
+    }
+}
+
 fn write_project_boundary_cases(home: &Path) -> Result<Vec<PathBuf>> {
     let memory_id = "00000000-0000-4000-8000-0000000000bc";
     let content = "Private memory belonging to the foreign project fixture";
@@ -452,15 +517,22 @@ fn write_project_boundary_cases(home: &Path) -> Result<Vec<PathBuf>> {
     .map(|(fixture, check)| {
         let source = Path::new(CORPUS).join(format!("{fixture}.json"));
         let mut case: Value = serde_json::from_slice(&fs::read(source)?)?;
-        let name = format!("memory_foreign_project_{check}");
+        let name = if check.ends_with("_http") {
+            format!("memory_http_session_admission_{check}")
+        } else {
+            format!("memory_foreign_project_{check}")
+        };
         case["name"] = json!(name);
         case["foreign_memory"] = json!({
             "id": memory_id, "project_id": FOREIGN_PROJECT, "content": content,
         });
-        case["seed"]
+        let seed = case["seed"]
             .as_array_mut()
-            .context("the project boundary needs a seeded caller")?
-            .retain(|step| step.get("sql").is_none());
+            .context("the project boundary needs a seeded caller")?;
+        seed.retain(|step| step.get("sql").is_none());
+        if matches!(check, "list_mcp" | "search_mcp") {
+            seed.push(json!({"sql": "memory_native_project_boundary.sql"}));
+        }
         match check {
             "list_http" => case["request"]["query"]["project_id"] = json!(FOREIGN_PROJECT),
             "search_http" => case["request"]["query"]["q"] = json!(content),
@@ -468,9 +540,16 @@ fn write_project_boundary_cases(home: &Path) -> Result<Vec<PathBuf>> {
                 case["request"]["path"] = json!(format!("/api/memories/{memory_id}"));
             }
             "list_mcp" => {
-                case["response"]["result"] = json!({"memories": [], "count": 0});
+                let own_id = "00000000-0000-4000-8000-0000000000bd";
+                let memory = &mut case["response"]["result"]["memories"][0];
+                memory["id"] = json!(own_id);
+                memory["content"] = json!(content);
+                case["own_memory"] = json!(own_id);
             }
-            "search_mcp" => case["invocation"]["arguments"]["query"] = json!(content),
+            "search_mcp" => {
+                case["invocation"]["arguments"]["query"] = json!(content);
+                case["own_memory"] = json!("00000000-0000-4000-8000-0000000000be");
+            }
             "get_mcp" | "delete_mcp" => {
                 case["invocation"]["arguments"]["memory_id"] = json!(memory_id);
                 case["response"] = json!({
@@ -516,13 +595,13 @@ fn write_generic_rest_case(home: &Path) -> Result<PathBuf> {
 
 fn replay_recorded_cases(
     target: ReplayTarget<'_>,
-    cases: impl IntoIterator<Item = Value>,
+    scope: ReplayScope<'_>,
     inline: Option<&Path>,
-    mcp_caller: Option<&str>,
 ) -> Result<Vec<Value>> {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = checkout_python(&repo);
-    let mut case_names: BTreeSet<String> = cases
+    let mut case_names: BTreeSet<String> = scope
+        .cases()?
         .into_iter()
         .map(|case| {
             case["name"]
@@ -531,11 +610,22 @@ fn replay_recorded_cases(
                 .context("recorded memory case must have a name")
         })
         .collect::<Result<_>>()?;
-    let paths_from_corpus: Vec<_> = case_names
+    let mut corpus_names: Vec<_> = case_names.iter().collect();
+    corpus_names.sort_by_key(|name| {
+        if name.contains("rebuild_status") {
+            0
+        } else if name.as_str() == MCP_DREAM_START {
+            // Caller-specific matrices have one asynchronous case. Teardown follows it.
+            2
+        } else {
+            1
+        }
+    });
+    let paths_from_corpus: Vec<_> = corpus_names
         .iter()
         .map(|name| Path::new(CORPUS).join(format!("{name}.json")))
         .collect();
-    let probe_paths = if mcp_caller.is_none() {
+    let probe_paths = if matches!(scope, ReplayScope::Matrix(None)) {
         let mut paths = vec![write_generic_rest_case(target.home)?];
         paths.extend(write_project_boundary_cases(target.home)?);
         paths
@@ -573,7 +663,7 @@ fn replay_recorded_cases(
         .arg(target.project)
         .arg(target.pid.to_string())
         .args(paths);
-    if let Some(caller) = mcp_caller {
+    if let ReplayScope::Matrix(Some(caller)) = scope {
         client.env("MEMORY_REPLAY_MCP_CALLER", caller);
     }
     let output = client
@@ -1070,10 +1160,10 @@ fn reject_rest_transport_identity(serve: &NoWorker, database_url: &str) -> Resul
 fn replay_without_worker(
     database_url: &str,
     hub: bool,
-    mcp_caller: Option<&str>,
+    scope: ReplayScope<'_>,
 ) -> Result<Vec<Value>> {
     seed_startup(database_url)?;
-    if mcp_caller.is_none() {
+    if matches!(scope, ReplayScope::Matrix(None)) {
         seed_inline_memory_rule(database_url)?;
     }
     let dependencies = MemoryDependencies::start()?;
@@ -1082,18 +1172,10 @@ fn replay_without_worker(
         .and_then(|bootstrap| bootstrap.api_key)
         .context("the isolated daemon must publish an operator API key")?;
     let home = serve.recorder_home()?;
-    let mut cases = Vec::new();
-    let inline = if mcp_caller.is_none() {
+    let inline = if matches!(scope, ReplayScope::Matrix(None)) {
         reject_rest_transport_identity(&serve, database_url)?;
-        cases.extend(recorded_cases()?.into_values());
-        cases.extend(http_admission_cases()?.into_values());
         Some(write_inline_memory_case(&home)?)
     } else {
-        cases.extend(
-            recorded_cases()?
-                .into_values()
-                .filter(|case| case["kind"] == "mcp"),
-        );
         None
     };
     let result = replay_recorded_cases(
@@ -1106,18 +1188,17 @@ fn replay_without_worker(
             database_url,
             operator_key: &key,
         },
-        cases,
+        scope,
         inline.as_deref(),
-        mcp_caller,
     );
     serve.assert_backend_off();
     serve.stop()?;
     result
 }
 
-fn assert_workerless_replay(hub: bool, caller: Option<&str>) -> Result<()> {
+fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
     let database = ready_database().context("Memory replay requires the isolated test database")?;
-    let failures = replay_without_worker(database.url(), hub, caller)?;
+    let failures = replay_without_worker(database.url(), hub, scope)?;
     let mut counts = BTreeMap::new();
     for receipt in &failures {
         let outcome = receipt["outcome"]
@@ -1134,46 +1215,75 @@ fn assert_workerless_replay(hub: bool, caller: Option<&str>) -> Result<()> {
 
 #[test]
 fn workerless_hub_session() -> Result<()> {
-    assert_workerless_replay(true, None)
+    assert_workerless_replay(true, ReplayScope::Matrix(None))
 }
 
 #[test]
 fn workerless_hub_managed_agent() -> Result<()> {
-    assert_workerless_replay(true, Some("agent_run:caller"))
+    assert_workerless_replay(true, ReplayScope::Matrix(Some("agent_run:caller")))
 }
 
 #[test]
 fn workerless_hub_api_key() -> Result<()> {
-    assert_workerless_replay(true, Some("api_key:minted"))
+    assert_workerless_replay(true, ReplayScope::Matrix(Some("api_key:minted")))
 }
 
 #[test]
 fn workerless_hub_cookie() -> Result<()> {
-    assert_workerless_replay(true, Some("cookie:caller"))
+    assert_workerless_replay(true, ReplayScope::Matrix(Some("cookie:caller")))
 }
 
 #[test]
 fn workerless_standalone_session() -> Result<()> {
-    assert_workerless_replay(false, None)
+    assert_workerless_replay(false, ReplayScope::Matrix(None))
 }
 
 #[test]
 fn workerless_standalone_managed_agent() -> Result<()> {
-    assert_workerless_replay(false, Some("agent_run:caller"))
+    assert_workerless_replay(false, ReplayScope::Matrix(Some("agent_run:caller")))
 }
 
 #[test]
 fn workerless_standalone_api_key() -> Result<()> {
-    assert_workerless_replay(false, Some("api_key:minted"))
+    assert_workerless_replay(false, ReplayScope::Matrix(Some("api_key:minted")))
 }
 
 #[test]
 fn workerless_standalone_cookie() -> Result<()> {
-    assert_workerless_replay(false, Some("cookie:caller"))
+    assert_workerless_replay(false, ReplayScope::Matrix(Some("cookie:caller")))
 }
 
 #[test]
-fn recorded_memory_rows_use_the_worker_on_proxy() -> Result<()> {
+fn workerless_hub_http_dream_start() -> Result<()> {
+    assert_workerless_replay(true, ReplayScope::Isolated(HTTP_DREAM_START))
+}
+
+#[test]
+fn workerless_hub_mcp_dream_start() -> Result<()> {
+    assert_workerless_replay(true, ReplayScope::Isolated(MCP_DREAM_START))
+}
+
+#[test]
+fn workerless_hub_invalidate() -> Result<()> {
+    assert_workerless_replay(true, ReplayScope::Isolated(INVALIDATE))
+}
+
+#[test]
+fn workerless_standalone_http_dream_start() -> Result<()> {
+    assert_workerless_replay(false, ReplayScope::Isolated(HTTP_DREAM_START))
+}
+
+#[test]
+fn workerless_standalone_mcp_dream_start() -> Result<()> {
+    assert_workerless_replay(false, ReplayScope::Isolated(MCP_DREAM_START))
+}
+
+#[test]
+fn workerless_standalone_invalidate() -> Result<()> {
+    assert_workerless_replay(false, ReplayScope::Isolated(INVALIDATE))
+}
+
+fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
     let dependencies = Arc::new(MemoryDependencies::start()?);
     let settings = Arc::clone(&dependencies);
     let gateway = GatewayHarness::start(HarnessOptions {
@@ -1196,16 +1306,33 @@ fn recorded_memory_rows_use_the_worker_on_proxy() -> Result<()> {
             database_url: gateway.database_url(),
             operator_key: &gateway.operator_key(),
         },
-        recorded_cases()?
-            .into_values()
-            .chain(http_admission_cases()?.into_values()),
-        None,
+        scope,
         None,
     );
     gateway.teardown();
     let failures = result?;
     assert!(failures.is_empty(), "Proxy memory receipts: {failures:?}");
     Ok(())
+}
+
+#[test]
+fn proxy_recorded_memory_rows() -> Result<()> {
+    assert_proxy_replay(ReplayScope::Matrix(None))
+}
+
+#[test]
+fn proxy_http_dream_start() -> Result<()> {
+    assert_proxy_replay(ReplayScope::Isolated(HTTP_DREAM_START))
+}
+
+#[test]
+fn proxy_mcp_dream_start() -> Result<()> {
+    assert_proxy_replay(ReplayScope::Isolated(MCP_DREAM_START))
+}
+
+#[test]
+fn proxy_invalidate() -> Result<()> {
+    assert_proxy_replay(ReplayScope::Isolated(INVALIDATE))
 }
 
 #[tokio::test]
