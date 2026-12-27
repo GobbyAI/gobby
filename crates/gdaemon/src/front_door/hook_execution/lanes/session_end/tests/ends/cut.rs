@@ -35,8 +35,10 @@ use crate::hook_handlers::session_end::SessionEndTerminal;
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::hook_receipt_ack::HubReceiptAck;
 use crate::lifecycle::stop::control::StopControl;
-#[cfg(unix)]
-use crate::lifecycle::worker_ops::tests::Answer;
+use crate::lifecycle::worker_exchange::ExchangeDriver;
+use crate::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
+use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker};
+use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 use crate::periodic::unhealthy_agents::SweepHost;
 use crate::startup::progress::StartupProgress;
 use crate::unhealthy_ports;
@@ -777,10 +779,6 @@ async fn with_end_worker<T>(
     use tokio::sync::{mpsc, watch};
 
     use crate::lifecycle::worker_channel::{WorkerLink, read_frame};
-    use crate::lifecycle::worker_exchange::ExchangeDriver;
-    use crate::lifecycle::worker_handshake::{WorkerChannel, WorkerSession};
-    use crate::lifecycle::worker_ops::tests::FakeWorker;
-    use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 
     let (link, mut peer) = WorkerLink::test_pair()?;
     let (retire, _retires) = mpsc::unbounded_channel();
@@ -2119,14 +2117,7 @@ async fn archive_end_after_a_later_turn(fixture: &Fixture) -> anyhow::Result<(Li
     Ok((drain, active))
 }
 
-#[cfg(unix)]
-fn with_terminal_proof(
-    fixture: &Fixture,
-    handles: LaneHandles,
-    presence: Presence,
-    progress: Arc<StartupProgress>,
-    hold: Option<Hold>,
-) -> anyhow::Result<Lifetime> {
+fn terminal_proof_extensions(presence: Presence, progress: Arc<StartupProgress>) -> Extensions {
     let mut extensions = Extensions::new();
     extensions.insert_shared(progress);
     extensions.insert(SweepHost {
@@ -2137,7 +2128,70 @@ fn with_terminal_proof(
         }),
         sessions: Arc::new(|_| {}),
     });
+    extensions
+}
+
+#[cfg(unix)]
+fn with_terminal_proof(
+    fixture: &Fixture,
+    handles: LaneHandles,
+    presence: Presence,
+    progress: Arc<StartupProgress>,
+    hold: Option<Hold>,
+) -> anyhow::Result<Lifetime> {
+    let extensions = terminal_proof_extensions(presence, progress);
     Lifetime::over_extensions(fixture, hold, handles, None, extensions)
+}
+
+async fn bind_replay_pane(fixture: &Fixture) -> anyhow::Result<()> {
+    fixture.seed_pane().await?;
+    fixture
+        .sql(&format!(
+            "UPDATE agent_runs SET terminal_id = '{PANE}' WHERE id = '{RUN}';
+             UPDATE terminals SET agent_run_id = '{RUN}' WHERE id = '{PANE}'"
+        ))
+        .await
+}
+
+struct NoSpawnInDoubt;
+
+impl WorkerChannel for NoSpawnInDoubt {
+    async fn exchange(
+        &mut self,
+        request: &[u8],
+        reply_limit: usize,
+    ) -> Result<Vec<u8>, ChannelError> {
+        let mut worker = FakeWorker::answering([Answer::Reply(json!([]))]);
+        let reply = worker.exchange(request, reply_limit).await?;
+        assert_eq!(
+            worker.frames(),
+            [(
+                "terminal_spawns_in_doubt".into(),
+                json!({"terminal_ids": [PANE]})
+            )]
+        );
+        Ok(reply)
+    }
+}
+
+fn dead_replay_lifetime(
+    fixture: &Fixture,
+    hold: Option<Hold>,
+    mut handles: LaneHandles,
+    processor: Option<Arc<Processor>>,
+) -> anyhow::Result<(Lifetime, ExchangeDriver)> {
+    use tokio::sync::{mpsc, watch};
+
+    let (retire, _retires) = mpsc::unbounded_channel();
+    let session = WorkerSession::new(1).expect("the fixture worker generation is nonzero");
+    let (driver, client) = ExchangeDriver::spawn(NoSpawnInDoubt, session, retire.clone());
+    let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
+    handles.worker_ops = Arc::new(WorkerOps::new(watch::channel(Some(ops)).1));
+    let progress = Arc::new(StartupProgress::new());
+    progress.mark_recovery_ready();
+    let extensions = terminal_proof_extensions(Presence::Absent, progress);
+    let lifetime = Lifetime::over_extensions(fixture, hold, handles, processor, extensions)?;
+    Ok((lifetime, driver))
 }
 
 #[cfg(unix)]
@@ -2467,8 +2521,14 @@ fn an_end_cut_before_its_status_write_is_replayed_once_by_the_next_drain() -> an
         let label = format!("interactive:planning-in-progress:{SESSION}");
         fixture.seed_task(json!([label, "retained"])).await?;
         let queued = spool(&fixture)?;
+        bind_replay_pane(&fixture).await?;
 
-        let first = Lifetime::new(&fixture, Some(Hold::FirstStep))?;
+        let (first, _first_worker) = dead_replay_lifetime(
+            &fixture,
+            Some(Hold::FirstStep),
+            handles(Arc::clone(&fixture.pool), &fixture.homes),
+            None,
+        )?;
         let (pass, held) = tokio::join!(first.pass(), async {
             tokio::time::timeout(PROMPT, first.end.reached.notified())
                 .await
@@ -2485,7 +2545,12 @@ fn an_end_cut_before_its_status_write_is_replayed_once_by_the_next_drain() -> an
         assert_eq!(first.deliveries.runs(), Vec::<Uuid>::new());
         assert_eq!(first.end.count(""), 1, "no step follows the cut");
 
-        let next = Lifetime::new(&fixture, None)?;
+        let (next, _next_worker) = dead_replay_lifetime(
+            &fixture,
+            None,
+            handles(Arc::clone(&fixture.pool), &fixture.homes),
+            None,
+        )?;
         assert_eq!(next.pass().await?, (1, 0), "the next drain settles it");
         assert!(!queued.exists());
         let settled = rows(&fixture).await?;
