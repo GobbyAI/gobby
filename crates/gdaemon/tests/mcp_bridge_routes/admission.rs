@@ -632,13 +632,70 @@ async fn bridge_ready_delegates_only_legacy_operator_context_to_the_worker() -> 
             json!({}),
         )
         .await?;
-    assert_eq!(
-        (rejected.status(), expired.status()),
-        (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED)
+    let wrong_signature = mint_agent_token(
+        &[64; 32],
+        &AgentTokenClaims {
+            session_id: &selector,
+            project_id: &world.project.to_string(),
+            machine_id: &world.machine.to_string(),
+            iat: now - 60,
+            exp: now + 3600,
+            agent_run_id: None,
+            managed_execution_id: None,
+            kind: Some("session"),
+        },
     );
-    assert!(worker.requests.is_empty());
+    let wrong_signature = format!("Bearer {wrong_signature}");
+    let mut statuses = vec![rejected.status(), expired.status()];
+    for credential in [
+        Some(("authorization", wrong_signature.as_str())),
+        Some(("cookie", world.confined.as_str())),
+        None,
+    ] {
+        let mut headers = vec![
+            (SESSION, selector.as_str()),
+            (TERMINAL, terminal),
+            (WRAPPER, "1"),
+        ];
+        headers.extend(credential);
+        let denied = world.send(Method::POST, READY, &headers, json!({})).await?;
+        statuses.push(denied.status());
+        assert_eq!(world.ready(world.own).await?, None);
+        assert_eq!(world.ready(world.foreign).await?, None);
+    }
     assert_eq!(world.ready(world.own).await?, None);
+    let unbound_agent = world
+        .send(
+            Method::POST,
+            READY,
+            &[
+                ("authorization", &world.agent),
+                (PROJECT, &world.project.to_string()),
+                (TERMINAL, terminal),
+                (WRAPPER, "1"),
+            ],
+            json!({}),
+        )
+        .await?;
     assert_eq!(world.ready(world.foreign).await?, None);
+    assert!(
+        worker.requests.is_empty(),
+        "non-operator request reached the worker"
+    );
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::UNAUTHORIZED,
+        ]
+    );
+    match unbound_agent.status() {
+        StatusCode::OK => assert_eq!(world.ready(world.own).await?, Some(true)),
+        status => assert_eq!(status, StatusCode::UNAUTHORIZED),
+    }
     Ok(())
 }
 
