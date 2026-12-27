@@ -11,7 +11,7 @@ use gobby_chat::caller_turn::{CallerTurn, CallerTurnEnd};
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_comms::responder::{BackendError, BackendReply, ResponderBackend, ResponderContext};
 use gobby_core::admission::{Caller, Confinement, py_strip};
-use gobby_core::config::runtime_contract::exact_key_default;
+use gobby_core::config::exact_key_default;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::family::websocket::{WsFrame, WsSendRefused, WsSender};
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
@@ -221,7 +221,7 @@ impl ChatSessionBackend {
                 project_id: Some(project.clone()),
             };
             let ended = runtime.run_caller_turn(&caller, turn, Arc::clone(sink));
-            Ok(ended.await.ok())
+            Ok::<_, Refused>(ended.await.ok())
         };
         while_typing(comms.as_ref(), context, turn).await
     }
