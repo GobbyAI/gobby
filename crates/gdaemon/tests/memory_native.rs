@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,7 +33,7 @@ use gobby_runtime::config_write::{ConfigWrite, commit};
 use gobby_runtime::secrets::SecretStore;
 use gobby_runtime::validation::candidate::{ConfigPatch, SecretUpdate};
 use gobby_test_support::falkor_store::{isolated_falkor, unique_graph_name};
-use gobby_test_support::full_daemon::checkout_python;
+use gobby_test_support::full_daemon::{SeedContext, checkout_python};
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -70,8 +71,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+import psutil
 
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.sync.jsonl_io import project_backup_path
 from tests.contracts import http_corpus, pilot_policy
 from tests.contracts.normalizers_v3 import NormalizationError
 from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX
@@ -196,6 +199,7 @@ daemon = RecorderDaemon(url, int(ws_port), home, Path(project), int(pid))
 operator = {"Authorization": "Bearer " + os.environ["MEMORY_REPLAY_OPERATOR_KEY"]}
 mcp_caller = os.environ.get("MEMORY_REPLAY_MCP_CALLER")
 missing_definition = os.environ.get("MEMORY_REPLAY_MISSING_DEFINITION") == "1"
+uses_recorder_stores = os.environ.get("MEMORY_REPLAY_RECORDER_STORES") == "1"
 scratch = home / "memory-replay"
 scratch.mkdir()
 policy = pilot_policy.load_policy()
@@ -215,12 +219,25 @@ for path in paths:
     evidence = ReplayEvidence(registry, policy["RESPONSE_SECRET_FIELDS"])
     phase = "prepare_fixture"
     try:
-        # Each frozen recording started from an empty Memory store. This database belongs to
-        # this test alone. Clear only Memory state, before seeding or observing this request.
-        with run.connect() as connection, connection.transaction():
-            connection.execute("DELETE FROM memory_dream_snapshots")
-            connection.execute("DELETE FROM memory_dream_runs")
-            connection.execute("DELETE FROM memories")
+        if not uses_recorder_stores:
+            # Caller matrices share a database across otherwise independent recordings.
+            with run.connect() as connection, connection.transaction():
+                connection.execute("DELETE FROM memory_dream_snapshots")
+                connection.execute("DELETE FROM memory_dream_runs")
+                connection.execute("DELETE FROM memories")
+        if uses_recorder_stores and name == "memory_mcp_backup_memories_ok":
+            backup = project_backup_path(case_project_id(name), "memories.jsonl").resolve()
+            if not backup.is_relative_to(home.resolve()):
+                raise RuntimeError("Memory backup requires a disposable target")
+        if uses_recorder_stores and name == "memory_mcp_restore_memories_ok":
+            checkout = Path(project).resolve()
+            case_checkout = (recorder_home / "projects" / name).resolve()
+            if (checkout.parent != home.resolve().parent or
+                Path(psutil.Process(int(pid)).cwd()).resolve() != checkout or
+                not case_checkout.is_relative_to(recorder_home.resolve()) or
+                not all((root / ".gobby/memories.jsonl").resolve().is_relative_to(root)
+                        for root in (checkout, case_checkout))):
+                raise RuntimeError("Memory restore requires the disposable checkout")
         if foreign:
             with run.connect() as connection:
                 connection.execute(
@@ -384,6 +401,9 @@ for path in paths:
         if (evidence.exchange.get("path") == "/api/memories/invalidate" and
             isinstance(body, dict) and "vectors_error" in body):
             result["vectors_error"] = body["vectors_error"]
+        if (name in {"memory_embeddings_reindex_ok", "memory_mcp_reindex_embeddings_ok"} and
+            isinstance(body, dict) and "error" in body):
+            result["reindex_error"] = body["error"]
     result = registry.redact(http_corpus.redact_secrets(result))
     receipt = json.dumps({"name": name, **result})
     if registry.remaining_hits(receipt):
@@ -627,6 +647,8 @@ enum ReplayScope<'a> {
     Matrix(Option<&'a str>),
     Isolated(&'a str),
     DreamWithoutDefinition,
+    RecorderGroup(&'a [String]),
+    SyntheticProbes,
 }
 
 impl ReplayScope<'_> {
@@ -658,6 +680,16 @@ impl ReplayScope<'_> {
                     .chain(http_admission_cases()?.into_values())
                     .collect())
             }
+            Self::RecorderGroup(names) => Ok(Self::Matrix(None)
+                .cases()?
+                .into_iter()
+                .filter(|case| {
+                    case["name"]
+                        .as_str()
+                        .is_some_and(|name| names.iter().any(|selected| selected == name))
+                })
+                .collect()),
+            Self::SyntheticProbes => Ok(Vec::new()),
         }
     }
 }
@@ -785,22 +817,34 @@ fn replay_recorded_cases(
                 .context("recorded memory case must have a name")
         })
         .collect::<Result<_>>()?;
-    let mut corpus_names: Vec<_> = case_names.iter().collect();
-    corpus_names.sort_by_key(|name| {
-        if name.contains("rebuild_status") {
-            0
-        } else if name.as_str() == MCP_DREAM_START {
-            // Caller-specific matrices have one asynchronous case. Teardown follows it.
-            2
-        } else {
-            1
-        }
-    });
+    let corpus_names: Vec<_> = if let ReplayScope::RecorderGroup(names) = scope {
+        ensure!(
+            names.len() == case_names.len(),
+            "incomplete Memory recorder group"
+        );
+        names.iter().collect()
+    } else {
+        let mut names: Vec<_> = case_names.iter().collect();
+        names.sort_by_key(|name| {
+            if name.contains("rebuild_status") {
+                0
+            } else if name.as_str() == MCP_DREAM_START {
+                // Caller-specific matrices have one asynchronous case. Teardown follows it.
+                2
+            } else {
+                1
+            }
+        });
+        names
+    };
     let paths_from_corpus: Vec<_> = corpus_names
         .iter()
         .map(|name| Path::new(CORPUS).join(format!("{name}.json")))
         .collect();
-    let probe_paths = if matches!(scope, ReplayScope::Matrix(None)) {
+    let probe_paths = if matches!(
+        scope,
+        ReplayScope::Matrix(None) | ReplayScope::SyntheticProbes
+    ) {
         let mut paths = vec![write_generic_rest_case(target.home)?];
         paths.extend(write_project_boundary_cases(target.home)?);
         paths
@@ -843,6 +887,9 @@ fn replay_recorded_cases(
     }
     if matches!(scope, ReplayScope::DreamWithoutDefinition) {
         client.env("MEMORY_REPLAY_MISSING_DEFINITION", "1");
+    }
+    if matches!(scope, ReplayScope::RecorderGroup(_)) {
+        client.env("MEMORY_REPLAY_RECORDER_STORES", "1");
     }
     let output = client
         .output()
@@ -1622,7 +1669,144 @@ fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
 
 #[test]
 fn proxy_recorded_memory_rows() -> Result<()> {
-    assert_proxy_replay(ReplayScope::Matrix(None))
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cases = ReplayScope::Matrix(None).cases()?;
+    let plan = Command::new(checkout_python(&repo))
+        .current_dir(&repo)
+        .args(["-m", "tests.contracts.memory_acceptance_stores", "plan"])
+        .args(
+            cases
+                .iter()
+                .map(|case| case["name"].as_str().expect("case name")),
+        )
+        .stderr(Stdio::null())
+        .output()?;
+    ensure!(plan.status.success(), "Memory recorder grouping failed");
+    let mut groups: Vec<(String, Vec<String>)> = serde_json::from_slice(&plan.stdout)?;
+    ensure!(
+        groups.iter().map(|(_, names)| names.len()).sum::<usize>() == cases.len(),
+        "Memory recorder groups do not cover the selected corpus"
+    );
+    // Synthetic caller probes seed foreign rows. Give them a separate database from
+    // recorded rows whose results include whole-store counts and effects.
+    groups.push(("memory".into(), Vec::new()));
+    let mut failures = Vec::new();
+    for (group, names) in &groups {
+        let stores = Arc::new(Mutex::new(None));
+        let configured = Arc::clone(&stores);
+        let group_name = group.clone();
+        let gateway = GatewayHarness::try_start_with_native_tools(
+            HarnessOptions {
+                native_mount: true,
+                configure: Some(Box::new(move |context| {
+                    let fixture = RecorderStores::start(context, &group_name)
+                        .map_err(|error| error.to_string())?;
+                    *configured.lock().expect("Memory recorder stores") = Some(fixture);
+                    Ok(())
+                })),
+                ..HarnessOptions::default()
+            },
+            &[],
+        );
+        let result = gateway.map_err(anyhow::Error::from).and_then(|gateway| {
+            let (url, ws_port, home, project, pid) = gateway.replay_target();
+            let result = replay_recorded_cases(
+                ReplayTarget {
+                    url: &url,
+                    ws_port,
+                    project: &project,
+                    pid,
+                    home: &home,
+                    database_url: gateway.database_url(),
+                    operator_key: &gateway.operator_key(),
+                },
+                if names.is_empty() {
+                    ReplayScope::SyntheticProbes
+                } else {
+                    ReplayScope::RecorderGroup(names)
+                },
+                None,
+            );
+            gateway.teardown();
+            result
+        });
+        let cleanup = stores
+            .lock()
+            .expect("Memory recorder stores")
+            .take()
+            .map(RecorderStores::finish)
+            .transpose();
+        cleanup.with_context(|| format!("clean Memory recorder group {group}"))?;
+        failures.extend(result.with_context(|| format!("run Memory recorder group {group}"))?);
+    }
+    assert!(failures.is_empty(), "Proxy memory receipts: {failures:?}");
+    Ok(())
+}
+
+struct RecorderStores {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl RecorderStores {
+    fn start(context: &SeedContext<'_>, group: &str) -> Result<Self> {
+        let mut command = Command::new(context.python);
+        command
+            .current_dir(context.repo_root)
+            .env_clear()
+            .env("HOME", context.home)
+            .env("GOBBY_HOME", context.home)
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env("DATABASE_URL", std::env::var("DATABASE_URL")?)
+            .env("MEMORY_REPLAY_DATABASE_URL", context.database_url)
+            .args([
+                "-m",
+                "tests.contracts.memory_acceptance_stores",
+                "serve",
+                group,
+            ])
+            .arg(context.home)
+            .arg(context.project_dir)
+            .arg(SEED_MACHINE_ID)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(password) = std::env::var_os("GOBBY_TEST_FALKOR_PASSWORD") {
+            command.env("GOBBY_TEST_FALKOR_PASSWORD", password);
+        }
+        let mut child = command.spawn().context("start Memory recorder stores")?;
+        let output = BufReader::new(child.stdout.take().expect("recorder stdout"));
+        let mut fixture = Self { child, output };
+        let mut ready = String::new();
+        fixture.output.read_line(&mut ready)?;
+        ensure!(
+            ready.trim() == "READY",
+            "Memory recorder stores did not start"
+        );
+        Ok(fixture)
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.child.stdin.take();
+        let mut receipt = String::new();
+        self.output.read_line(&mut receipt)?;
+        let clean =
+            "CLEAN run-owned Qdrant inventory before=0 after=0; run graph removed if present";
+        ensure!(
+            self.child.wait()?.success() && receipt.trim() == clean,
+            "Memory recorder stores did not report successful cleanup"
+        );
+        eprintln!("{clean}");
+        Ok(())
+    }
+}
+
+impl Drop for RecorderStores {
+    fn drop(&mut self) {
+        // EOF leaves cleanup in the fixture even when the serving harness unwinds.
+        self.child.stdin.take();
+        let _ = self.child.wait();
+    }
 }
 
 #[test]
