@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn host_gobby_home_resolves_blank_current_user_and_absolute_paths() {
+    let home = tempfile::tempdir().unwrap();
+    let absolute = home.path().join("custom");
+    for (configured, expected) in [
+        (None, home.path().join(".gobby")),
+        (Some("".as_ref()), home.path().join(".gobby")),
+        (
+            Some(" \t\u{2003}\u{1c}".as_ref()),
+            home.path().join(".gobby"),
+        ),
+        (Some("~".as_ref()), home.path().to_owned()),
+        (Some("~/custom".as_ref()), absolute.clone()),
+        (Some(absolute.as_os_str()), absolute.clone()),
+    ] {
+        assert_eq!(
+            resolve_gobby_home(configured, || Some(home.path().to_owned())),
+            Some(expected),
+            "GOBBY_HOME={configured:?}",
+        );
+    }
+}
+
+#[test]
 fn api_key_ignores_the_socket_directory() {
     let root = tempfile::tempdir().expect("tempdir");
     let socket_dir = root.path().join("gterm-host");

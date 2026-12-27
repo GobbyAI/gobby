@@ -640,6 +640,26 @@ impl Pool {
         .await
     }
 
+    /// [`Self::transaction_until`] for writes that must hold the write fence: a pool that was
+    /// never armed refuses before its checkout, with [`TransactionError::Unfenced`]. Unlike
+    /// [`Self::fenced_transaction_until`], every wait inside `f` ends by `deadline` too.
+    pub async fn fenced_transaction_bounded<T, E, F>(
+        &self,
+        deadline: Instant,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.transaction_inner(None, Some(deadline), None, lock, true, async |txn| {
+            txn.statement_deadline = Some(deadline);
+            f(&*txn).await
+        })
+        .await
+    }
+
     /// Run under one absolute cutoff, including the server's COMMIT acknowledgement.
     /// An armed pool always uses its write fence. `require_fence` also refuses dormant pools.
     /// ROLLBACK cleanup is capped by `write_timeout`, the original full write budget.

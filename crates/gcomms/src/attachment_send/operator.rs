@@ -180,6 +180,11 @@ pub async fn operator_destination(
     else {
         return refuse(NO_LINKED_IDENTITY);
     };
+    recorded_dm(&metadata).ok_or_else(|| NO_RECORDED_DM.to_owned())
+}
+
+/// The DM chat id (without `dm:`) an identity's metadata records, if it is a positive decimal.
+pub fn recorded_dm(metadata: &Map<String, Value>) -> Option<String> {
     let chat_id = match metadata.get("telegram_dm_conversation_id") {
         Some(Value::Null) | None => metadata
             .get("conversation_reference")
@@ -187,10 +192,10 @@ pub async fn operator_destination(
             .and_then(|reference| reference.get("conversation_id")),
         recorded => recorded,
     };
-    match chat_id.and_then(Value::as_str) {
-        Some(chat_id) if positive_decimal(chat_id) => Ok(chat_id.to_owned()),
-        _ => refuse(NO_RECORDED_DM),
-    }
+    chat_id
+        .and_then(Value::as_str)
+        .filter(|chat_id| positive_decimal(chat_id))
+        .map(str::to_owned)
 }
 
 /// Python's `chat_id.isascii() and chat_id.isdecimal() and int(chat_id) > 0`.

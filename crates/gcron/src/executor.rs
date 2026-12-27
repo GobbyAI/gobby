@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::model::RunStatus;
 use crate::output_files::{CaptureFacts, OutputFiles};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionResult {
     pub status: RunStatus,
     pub output: Option<String>,
@@ -49,7 +49,7 @@ pub fn action_timeout(
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ShellResult {
     pub action: ActionResult,
     pub capture: CaptureFacts,

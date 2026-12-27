@@ -153,6 +153,10 @@ impl<'a> NativeStartAuthority<'a> {
         Ok(self)
     }
 
+    /// Whether no predecessor, and no headless thread, is proved for a clear.
+    pub fn clear_pending(&self) -> bool {
+        matches!(self.clear, None | Some((_, ClearSeatOutcome::Pending)))
+    }
     pub fn verified_session(&self) -> Option<&VerifiedSession> {
         self.verified_session.as_ref()
     }

@@ -18,10 +18,13 @@
 //! A producer handing its description to a child detaches by close alone. An adopted
 //! description becomes an owned claim only after acceptance.
 
+mod checked_daemon;
 mod inheritance;
 pub mod platform;
 mod record;
+mod stop_hold;
 
+pub use checked_daemon::{CheckedDaemonIdentity, read_checked_daemon};
 pub use inheritance::{
     InheritedClaimError, InheritedClaimInput, LOCK_FD_ENV, LOCK_GENERATION_ENV, LOCK_ROLE_ENV,
     adopt_inherited_claim,
@@ -29,6 +32,9 @@ pub use inheritance::{
 #[cfg(unix)]
 pub use record::ServiceReservation;
 pub use record::{PidRecord, ProbeState, Role, decode_record, encode_record};
+#[cfg(unix)]
+pub use stop_hold::{ServiceStopHold, recover_service_stop_hold};
+pub use stop_hold::{ServiceStopRecovery, UNSETTLED_SERVICE_STOP};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -130,7 +136,7 @@ impl PidFileClaim {
             .file
             .as_mut()
             .ok_or_else(|| invalid("claim is released"))?;
-        let record = clear_stale(read_record(file)?);
+        let record = clear_stale(stop_hold::read_startable(file)?);
         if reservation_is_live(reservation(&record).as_ref(), now(), current_boot_id()) {
             return Err(invalid("a service start reservation is already live"));
         }
@@ -279,10 +285,14 @@ fn open_lock(pid_file: &Path) -> io::Result<LockFile> {
 }
 
 fn read_record(file: &mut File) -> io::Result<Option<PidRecord>> {
+    Ok(decode_record(&read_lock_bytes(file)?))
+}
+
+fn read_lock_bytes(file: &mut File) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(0))?;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)?;
-    Ok(decode_record(&raw))
+    Ok(raw)
 }
 
 fn write_record(file: &mut File, record: &PidRecord) -> io::Result<()> {
@@ -354,6 +364,14 @@ fn role_record(role: &str, generation: &BigInt, ack: Value) -> io::Result<PidRec
         "generation".into(),
         RawValue::from_string(generation.to_string()).map_err(io::Error::other)?,
     );
+    if role == Role::Daemon.name()
+        && let Some(birth) = checked_daemon::live_birth_time_bits(std::process::id())
+    {
+        record.insert(
+            checked_daemon::BIRTH_TIME_KEY.into(),
+            to_raw_value(&birth).map_err(io::Error::other)?,
+        );
+    }
     Ok(record)
 }
 
@@ -467,11 +485,44 @@ enum DirectClaim {
 }
 
 fn acquire_direct(pid_file: &Path, role: Role) -> io::Result<DirectClaim> {
+    acquire_direct_with(pid_file, role, false, None)
+}
+
+fn acquire_direct_with(
+    pid_file: &Path,
+    role: Role,
+    reject_unknown: bool,
+    stopped: Option<&CheckedDaemonIdentity>,
+) -> io::Result<DirectClaim> {
     let mut file = open_lock(pid_file)?;
     if !try_lock(&file)? {
         return Ok(DirectClaim::LockHeld(file));
     }
-    let record = clear_stale(read_record(&mut file)?);
+    let record = read_record(&mut file)?;
+    if stop_hold::refuses_start(&file, record.as_ref())? {
+        return Ok(DirectClaim::Refused);
+    }
+    #[cfg(unix)]
+    if let Some(stopped) = stopped
+        && !stop_hold::matches_stopped_daemon(record.as_ref(), stopped)
+    {
+        return Ok(DirectClaim::Refused);
+    }
+    #[cfg(not(unix))]
+    let _ = stopped;
+    if reject_unknown {
+        let unknown = match &record {
+            None => file.metadata()?.len() != 0,
+            Some(record) => {
+                record_value(record, "state") == Some(json!("transitioning"))
+                    || record_value(record, "role") == Some(json!("transitioning"))
+            }
+        };
+        if unknown {
+            return Ok(DirectClaim::Refused);
+        }
+    }
+    let record = clear_stale(record);
     if reservation_is_live(reservation(&record).as_ref(), now(), current_boot_id())
         || other_pid_alive(pid_file)
     {
@@ -491,6 +542,31 @@ fn acquire_direct(pid_file: &Path, role: Role) -> io::Result<DirectClaim> {
         role,
         generation,
     }))
+}
+
+/// Admit a service-manager mutation only if the locked record proves a stopped daemon.
+///
+/// An undecodable or transitional record may describe a partially completed shutdown.
+/// The check runs under the same lock that publishes the maintenance claim.
+#[cfg(unix)]
+pub fn require_service_maintenance_claim(
+    pid_file: &Path,
+) -> Result<PidFileClaim, MaintenanceClaimError> {
+    require_service_stop_claim(pid_file, None)
+}
+
+#[cfg(unix)]
+pub fn require_service_stop_claim(
+    pid_file: &Path,
+    stopped: Option<&CheckedDaemonIdentity>,
+) -> Result<PidFileClaim, MaintenanceClaimError> {
+    match acquire_direct_with(pid_file, Role::Maintenance, true, stopped) {
+        Ok(DirectClaim::Acquired(claim)) => Ok(claim),
+        Ok(DirectClaim::LockHeld(_) | DirectClaim::Refused) => {
+            Err(MaintenanceClaimError::Busy(MaintenanceBusy::Unverified))
+        }
+        Err(_) => Err(MaintenanceClaimError::Unavailable),
+    }
 }
 
 /// Admission for a one-shot maintenance operation.
@@ -554,11 +630,15 @@ pub fn require_maintenance_claim(
 /// unreadable (including held bytes a platform will not read), changing or unproven is
 /// unverified. The caller rechecks that the lock is still held.
 fn daemon_candidate(pid_file: &Path, file: &mut File) -> Option<MaintenanceBusy> {
-    let mut raw = Vec::new();
-    file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_to_end(&mut raw).ok()?;
+    let raw = read_lock_bytes(file).ok()?;
     let record = decode_record(&raw)?;
-    let text = |key: &str| record_value(&record, key);
+    let (pid, generation) = daemon_record_identity(pid_file, &record)?;
+    let again = read_lock_bytes(file).ok()?;
+    (again == raw).then_some(MaintenanceBusy::VerifiedDaemon { pid, generation })
+}
+
+fn daemon_record_identity(pid_file: &Path, record: &PidRecord) -> Option<(u32, BigInt)> {
+    let text = |key: &str| record_value(record, key);
     if text("state") != Some(json!("daemon"))
         || text("role") != Some(json!("daemon"))
         || text("reservation") != Some(Value::Null)
@@ -574,10 +654,7 @@ fn daemon_candidate(pid_file: &Path, file: &mut File) -> Option<MaintenanceBusy>
     if bounded_pid(pid_file) != Some(pid) || platform::observe(pid) != ProcessObservation::Live {
         return None;
     }
-    let mut again = Vec::new();
-    file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_to_end(&mut again).ok()?;
-    (again == raw).then_some(MaintenanceBusy::VerifiedDaemon { pid, generation })
+    Some((pid, generation))
 }
 
 /// Reads a held lock without requiring write permission on its inode.
@@ -617,6 +694,38 @@ pub fn probe_daemon_lock(pid_file: &Path) -> io::Result<ProbeState> {
         _ if held => ProbeState::Transitioning,
         _ => ProbeState::Absent,
     })
+}
+
+/// Check readiness for the reservation issued by this particular start.
+#[cfg(unix)]
+pub fn service_start_acknowledged(
+    pid_file: &Path,
+    issued: &ServiceReservation,
+) -> io::Result<bool> {
+    let mut lock = match File::open(suffixed(pid_file, ".lock")) {
+        Ok(file) => LockFile(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if try_lock(&lock)? {
+        return Ok(false);
+    }
+    let Some(record) = read_record(&mut lock)? else {
+        return Ok(false);
+    };
+    let Some((pid, _)) = daemon_record_identity(pid_file, &record) else {
+        return Ok(false);
+    };
+    let Some(ack) = record_value(&record, "ack") else {
+        return Ok(false);
+    };
+    let age = now() - issued.issued_at;
+    Ok(issued.boot_id == current_boot_id()
+        && (0.0..AGE_BOUND as f64).contains(&age)
+        && ack.get("status").and_then(Value::as_str) == Some("converted")
+        && ack.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
+        && ack.get("nonce").and_then(Value::as_str) == Some(issued.nonce.as_str())
+        && !try_lock(&lock)?)
 }
 
 /// Windows nonce files belong to the native Windows service start (task #26175); until it
@@ -723,7 +832,7 @@ pub fn reserve_service_start(pid_file: &Path, backend: &str) -> io::Result<Servi
     if !try_lock(&file)? {
         return Err(invalid("singleton lock is held"));
     }
-    let record = clear_stale(read_record(&mut file)?);
+    let record = clear_stale(stop_hold::read_startable(&mut file)?);
     if reservation_is_live(reservation(&record).as_ref(), now(), current_boot_id()) {
         return Err(invalid("a service start reservation is already live"));
     }
@@ -745,7 +854,7 @@ pub fn convert_or_acquire_service_claim(
     if !try_lock(&file)? {
         return Err(invalid("singleton lock is held"));
     }
-    let record = clear_stale(read_record(&mut file)?);
+    let record = clear_stale(stop_hold::read_startable(&mut file)?);
     let payload = reservation(&record);
     let live = reservation_is_live(payload.as_ref(), now(), current_boot_id());
     let ack = if live {
@@ -760,7 +869,7 @@ pub fn convert_or_acquire_service_claim(
             .as_str()
             .ok_or_else(|| invalid("missing nonce"))?;
         consume_nonce(path, expected)?;
-        json!({"status":"converted","pid":std::process::id()})
+        json!({"status":"converted","pid":std::process::id(),"nonce":expected})
     } else {
         if nonce_path.is_some_and(Path::is_file) {
             return Err(invalid("service nonce replay refused"));
@@ -800,7 +909,11 @@ pub fn cancel_service_reservation(pid_file: &Path) -> io::Result<ProbeState> {
     if !try_lock(&file)? {
         return probe_daemon_lock(pid_file);
     }
-    if let Some(payload) = reservation(&read_record(&mut file)?)
+    let record = read_record(&mut file)?;
+    if stop_hold::refuses_start(&file, record.as_ref())? {
+        return Ok(ProbeState::Transitioning);
+    }
+    if let Some(payload) = reservation(&record)
         && let (Some(path), Some(nonce)) =
             (payload["nonce_path"].as_str(), payload["nonce"].as_str())
     {
@@ -809,4 +922,41 @@ pub fn cancel_service_reservation(pid_file: &Path) -> io::Result<ProbeState> {
     file.set_len(0)?;
     file.sync_all()?;
     Ok(ProbeState::Absent)
+}
+
+/// Cancels the caller's reservation if it still owns the singleton record.
+/// Returns false if the claim was consumed, replaced, or already removed.
+#[cfg(unix)]
+pub fn cancel_issued_service_reservation(
+    pid_file: &Path,
+    issued: &ServiceReservation,
+) -> io::Result<bool> {
+    let mut lock = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(suffixed(pid_file, ".lock"))
+    {
+        Ok(file) => LockFile(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !try_lock(&lock)? {
+        return Ok(false);
+    }
+    let record = read_record(&mut lock)?;
+    if stop_hold::refuses_start(&lock, record.as_ref())? {
+        return Ok(false);
+    }
+    let Some(current) = reservation(&record) else {
+        return Ok(false);
+    };
+    if current["nonce"].as_str() != Some(issued.nonce.as_str())
+        || current["nonce_path"].as_str().map(Path::new) != Some(issued.nonce_path.as_path())
+    {
+        return Ok(false);
+    }
+    unlink_matching_nonce(&issued.nonce_path, &issued.nonce);
+    lock.set_len(0)?;
+    lock.sync_all()?;
+    Ok(true)
 }

@@ -50,6 +50,13 @@ use std::{
 
 // The native owner can be enabled once every bundled kind, including skills, is ready.
 const NATIVE_BUNDLED_CONTENT: bool = false;
+const NATIVE_LANDED_IMPORT: bool = false;
+
+#[derive(Clone, Copy)]
+pub(super) struct TemplateFixture {
+    pub published: fn() -> Result<()>,
+    pub imported: Option<fn() -> Result<()>>,
+}
 
 /// How often the configuration poller reads the active configuration.
 const CONFIG_POLL: Duration = Duration::from_secs(5);
@@ -89,7 +96,7 @@ pub(super) fn raise_nofile_limit(
 
 pub(super) enum ServeFixture {
     #[cfg(unix)]
-    PublishTemplates(fn() -> Result<()>),
+    PublishTemplates(TemplateFixture),
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
 }
@@ -356,19 +363,20 @@ where
         }
         extensions.insert(mcp::registry_hook::TemplatesHome(home.to_owned()));
         let machine_id = gobby_core::machine::read_machine_id_from_home(home);
-        if let Ok(id) = &machine_id
-            && let Ok(id) = id.parse()
-        {
-            extensions.insert(native_reload::WorkflowReload::new(
-                Arc::clone(&pool),
-                home.to_owned(),
-                id,
-            ));
+        let workflow_reload = machine_id.as_ref().ok().and_then(|id| id.parse().ok()).map(|id| {
+            native_reload::WorkflowReload::new(Arc::clone(&pool), home.to_owned(), id)
+        });
+        if let Some(reload) = &workflow_reload {
+            extensions.insert(reload.clone());
         }
         extensions.insert(gobby_terminals::ws::TerminalHandle::default());
         extensions.insert_shared(Arc::clone(&state.terminal_route));
         super::bm25_startup::install(&mut extensions, &bootstrap);
         extensions.insert(broker.clone());
+        extensions.insert(native_reload::pipeline_definitions(
+            Arc::clone(&pool),
+            broker.clone(),
+        ));
         crate::workspace_effects::composition::WorkspaceRoutes::default().install_reads(
             &mut extensions,
             Arc::clone(&pool),
@@ -452,18 +460,40 @@ where
         supervisor = wired;
         let template_fixture = match fixture {
             #[cfg(unix)]
-            Some(ServeFixture::PublishTemplates(published)) => Some(published),
+            Some(ServeFixture::PublishTemplates(template_fixture)) => Some(template_fixture),
             _ => None,
         };
-        if (NATIVE_BUNDLED_CONTENT || template_fixture.is_some()) && runner == RunnerMode::Rust {
+        let native_templates = NATIVE_BUNDLED_CONTENT || template_fixture.is_some();
+        let fixture_imported = template_fixture.as_ref().and_then(|fixture| fixture.imported);
+        let landed_import = if runner == RunnerMode::Rust
+            && (NATIVE_LANDED_IMPORT || fixture_imported.is_some())
+        {
+            anyhow::ensure!(
+                native_templates,
+                "Native landed startup import requires native bundled publication"
+            );
+            Some(workflow_reload.context("Native landed startup import requires a machine ID")?)
+        } else {
+            None
+        };
+        if runner == RunnerMode::Rust && native_templates {
             match form {
                 StartForm::Worker => {
                     supervisor = supervisor
                         .with_native_templates(native_templates::worker_template_publisher(&pool));
+                    if let Some(importer) = landed_import {
+                        supervisor = supervisor.with_native_landed_import(
+                            native_templates::worker_landed_importer(importer),
+                        );
+                    }
                 }
                 StartForm::NoWorker => {
                     extensions.insert(native_templates::no_worker_template_publisher(
-                        &pool, home, template_fixture,
+                        &pool,
+                        home,
+                        template_fixture.map(|fixture| fixture.published),
+                        landed_import,
+                        fixture_imported,
                     ));
                 }
             }

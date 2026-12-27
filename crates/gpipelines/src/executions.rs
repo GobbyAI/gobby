@@ -6,7 +6,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::json::{CANONICAL, Json};
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_runtime::{json as python_json, pystr};
 use serde_json::Value;
 use tokio_postgres::Row;
@@ -256,6 +256,33 @@ const FILTER: &str = "($1::uuid IS NULL OR project_id = $1)
 
 const STALL_TRANSITION: &str = "Stalled executions can only remain running or transition to failed";
 const STALL_MARKER: &str = "A stalled execution can only fail with a nonempty failure_error";
+
+/// Distinct session IDs with a pending, running, or approval-gated execution.
+///
+/// The caller supplies the session IDs already selected for its scope.
+pub async fn active_execution_sessions(
+    pool: &Pool,
+    session_ids: &[Uuid],
+) -> Result<Vec<Uuid>, DomainError> {
+    if session_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    pool.transaction(None, async |tx| {
+        tx.query(
+            "SELECT DISTINCT session_id FROM pipeline_executions
+             WHERE status IN ('pending', 'running', 'waiting_approval')
+             AND session_id IS NOT NULL AND session_id = ANY($1)",
+            &[&session_ids],
+        )
+        .await?
+        .iter()
+        .map(|row| Ok(row.try_get(0)?))
+        .collect::<Result<_, RowError>>()
+        .map_err(TransactionError::from)
+    })
+    .await
+    .map_err(DomainError::internal)
+}
 
 /// Definition snapshot of exactly one execution, across every project.
 ///

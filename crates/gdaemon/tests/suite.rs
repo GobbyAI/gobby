@@ -338,6 +338,9 @@ mod mcp_completion;
 #[cfg(unix)]
 mod mcp_confined_lists;
 
+#[cfg(unix)]
+mod mcp_coordination_wait;
+
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]
 mod mcp_discovery;
@@ -393,6 +396,7 @@ mod mcp_proxy_compat;
 
 #[path = "mcp_registry_hook.rs"]
 mod mcp_registry_hook;
+mod mcp_spawn_preview;
 
 #[path = "mcp_resolve.rs"]
 mod mcp_resolve;
@@ -556,6 +560,8 @@ mod project_purge_serve;
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
 
+#[cfg(unix)]
+mod plans_registry_mcp;
 #[cfg(unix)]
 #[path = "projects_mcp.rs"]
 mod projects_mcp;

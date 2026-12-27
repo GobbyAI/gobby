@@ -264,7 +264,19 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-workflows".to_owned(),
         RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec(),
     ));
-    // Python lists the agent-definition tools right after the rule and variable tools.
+    // Python lists pipeline definitions between rule and variable tools and agent definitions.
+    let pipeline_tools = [
+        "list_pipelines",
+        "get_pipeline",
+        "create_pipeline",
+        "update_pipeline",
+        "delete_pipeline",
+        "export_pipeline",
+    ];
+    expected.push((
+        "gobby-workflows".to_owned(),
+        pipeline_tools.map(str::to_owned).to_vec(),
+    ));
     expected.push(("gobby-workflows".to_owned(), agent_definition_tools()));
     expected.push((
         "gobby".to_owned(),
@@ -277,6 +289,11 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "apply_agent_definition".to_owned(),
             "send_attachment".to_owned(),
             "get_attachment".to_owned(),
+            "send_message".to_owned(),
+            "get_inter_session_message".to_owned(),
+            "get_inter_session_messages".to_owned(),
+            "can_spawn_agent".to_owned(),
+            "evaluate_spawn".to_owned(),
         ],
     ));
     expected.push((
@@ -303,6 +320,22 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
     ));
     expected.push((REVIEW_LEARNING.to_owned(), review_learning_tools()));
     expected.push((MEMORY_SERVER.to_owned(), memory_tools()));
+    #[cfg(unix)]
+    expected.push((
+        "gobby-plans".to_owned(),
+        [
+            "create_plan",
+            "get_plan",
+            "list_plans",
+            "archive_plan",
+            "update_plan_hash",
+            "regenerate_coverage_manifest",
+            "delete_plan",
+            "validate_plan",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
@@ -325,6 +358,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .map(|tool| tool.name().to_owned())
         .collect();
     let mut listed = RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec();
+    listed.extend(pipeline_tools.map(str::to_owned));
     listed.extend(agent_definition_tools());
     assert_eq!(workflows, listed);
     let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
@@ -587,13 +621,22 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         "apply_persona",
         "apply_agent_definition",
         "send_attachment",
-        "get_attachment"
+        "get_attachment",
+        "send_message",
+        "get_inter_session_message",
+        "get_inter_session_messages",
+        "can_spawn_agent",
+        "evaluate_spawn"
     ]));
     let backends = BackendTable::compiled_default(&registry);
-    for (name, read_only) in [("send_attachment", false), ("get_attachment", true)] {
-        let tool = registry
-            .tool("gobby-agents", name)
-            .expect("attachment tool");
+    for (name, read_only) in [
+        ("send_attachment", false),
+        ("get_attachment", true),
+        ("send_message", false),
+        ("get_inter_session_message", true),
+        ("get_inter_session_messages", true),
+    ] {
+        let tool = registry.tool("gobby-agents", name).expect("messaging tool");
         assert_eq!(tool.read_only(), read_only);
         assert_eq!(backends.backend("gobby-agents", name), Backend::Proxy);
     }

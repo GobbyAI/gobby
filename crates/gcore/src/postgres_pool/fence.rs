@@ -81,7 +81,8 @@ impl FenceCapture {
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         if !matches!((&*current, &self.binding),
-            (Binding::Armed(active), Binding::Armed(bound)) if Arc::ptr_eq(active, bound))
+            (Binding::Armed(active), Binding::Armed(bound))
+                if Arc::ptr_eq(active, bound) && !bound.is_lost())
         {
             self.refused.store(true, Ordering::Release);
             return Err(StaleAuthority::revoked().into());
@@ -89,27 +90,46 @@ impl FenceCapture {
         Ok(effect())
     }
 
-    /// Long-lived workers must stop admitting writes after local revocation,
+    /// Long-lived workers must stop admitting writes after local revocation or a lost lease,
     /// even when the database epoch has not advanced yet.
     pub fn is_current(&self) -> bool {
         match (&self.binding, self.slot.current()) {
             (Binding::Dormant, Binding::Dormant) => true,
-            (Binding::Armed(original), Binding::Armed(current)) => Arc::ptr_eq(original, &current),
+            (Binding::Armed(original), Binding::Armed(current)) => {
+                Arc::ptr_eq(original, &current) && !original.is_lost()
+            }
             _ => false,
         }
+    }
+
+    /// Whether the lease this capture is bound to was lost. A dormant or revoked binding, or a
+    /// rebind since, answers false.
+    pub fn authority_lost(&self) -> bool {
+        matches!(&self.binding, Binding::Armed(fence) if fence.is_lost())
     }
 
     pub fn is_armed_for(&self, pool: &Pool) -> bool {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
     }
 
-    /// Whether the pool still hands out the fence this capture holds: armed, and neither revoked
-    /// nor rebound to another lease since.
+    /// Whether the pool still hands out the fence this capture holds: armed, its lease not lost,
+    /// and neither revoked nor rebound to another lease since.
     pub fn is_current_for(&self, pool: &Pool) -> bool {
         Arc::ptr_eq(&self.slot, &pool.fence)
             && matches!(
                 (&self.binding, pool.fence.current()),
-                (Binding::Armed(captured), Binding::Armed(live)) if *captured == live
+                (Binding::Armed(captured), Binding::Armed(live))
+                    if *captured == live && !captured.is_lost() && !live.is_lost()
+            )
+    }
+
+    /// Whether both captures took the same armed binding of the same pool. A lease that was lost
+    /// and won again in between is another binding, whatever its epoch.
+    pub fn same_lease(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+            && matches!(
+                (&self.binding, &other.binding),
+                (Binding::Armed(mine), Binding::Armed(theirs)) if Arc::ptr_eq(mine, theirs)
             )
     }
 
@@ -230,6 +250,18 @@ impl Pool {
     /// [`Self::rebind_fence`]. A pool revoked once is never dormant again.
     pub fn revoke_fence(&self) {
         self.fence.set(Binding::Revoked);
+    }
+
+    /// Whether the lease behind the binding a transaction opened now would use was lost. For an
+    /// effect no transaction guards; a dormant or revoked pool answers false.
+    pub fn authority_lost(&self) -> bool {
+        self.effective_capture().authority_lost()
+    }
+
+    /// The capture of this pool in force on this task, else a new one of its current binding:
+    /// what a transaction opened now runs under, for an effect that another task dispatches.
+    pub fn effective_capture(&self) -> FenceCapture {
+        FenceCapture::current_for(self).unwrap_or_else(|| self.capture_fence())
     }
 
     /// This pool's current binding, for one request to keep through its handling.

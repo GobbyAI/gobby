@@ -11,6 +11,7 @@ use gobby_chat::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
 use gobby_chat::ws_decisions::{
     ChatDecision, DecisionError, DecisionHost, DecisionOutcome, DecisionRequest,
@@ -48,14 +49,24 @@ enum Step {
     Acknowledged(Uuid),
 }
 
-type Log = Arc<Mutex<Vec<Step>>>;
+type Log = Arc<LogState>;
+
+#[derive(Default)]
+struct LogState {
+    steps: Mutex<Vec<Step>>,
+    stopped: Notify,
+}
 
 fn push(log: &Log, step: Step) {
-    log.lock().expect("log").push(step);
+    let stopped = matches!(step, Step::Lifecycle(LifecycleEvent::Stop, _));
+    log.steps.lock().expect("log").push(step);
+    if stopped {
+        log.stopped.notify_one();
+    }
 }
 
 fn steps(log: &Log) -> Vec<Step> {
-    log.lock().expect("log").clone()
+    log.steps.lock().expect("log").clone()
 }
 
 /// The lifecycle evaluations in `log`, in order.
@@ -225,7 +236,7 @@ impl TurnHost for Host {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             push(&self.log, Step::Streamed(request.request_id.clone()));
             if request.content == "block" {
@@ -238,11 +249,13 @@ impl TurnHost for Host {
                     content_blocks: Vec::new(),
                 })
                 .await
-                .map_err(|_| "output closed".to_owned())?;
+                .map_err(|_| TurnStreamError::OutputClosed)?;
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk-session".into(),
                 tool_calls_count: 0,
                 usage: None,
+                context_window: None,
+                duration_ms: None,
             })
         })
     }
@@ -461,12 +474,8 @@ async fn a_completed_turn_evaluates_stop_completed_after_done() {
 
     fixture.finished_turn(SHARED, "turn").await;
     let stop = Step::Lifecycle(LifecycleEvent::Stop, id(SESSION));
-    let evaluated = tokio::time::timeout(Duration::from_secs(2), async {
-        while !steps(&fixture.log).contains(&stop) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    let evaluated =
+        tokio::time::timeout(Duration::from_secs(2), fixture.log.stopped.notified()).await;
 
     let all = steps(&fixture.log);
     assert!(evaluated.is_ok(), "Stop was never evaluated: {all:?}");

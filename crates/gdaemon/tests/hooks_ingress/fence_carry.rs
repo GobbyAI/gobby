@@ -39,6 +39,9 @@ use super::{
     observe, unkeyed_resolver,
 };
 
+#[path = "fence_carry/lost_lease.rs"]
+mod lost_lease;
+
 /// The deployment whose fence the serve pool is armed with.
 const TOKEN: &str = "fencecarry000001";
 const SESSION: &str = "synthetic-fence-carry-session";
@@ -48,6 +51,8 @@ const VERDICT_HEADER: &str = "x-gobby-hook-verdict";
 struct Hub {
     _run: gobby_test_support::database::RunDatabase,
     url: String,
+    /// The fence of the lease the pool was opened under.
+    fence: WriteFence,
     pool: Arc<Pool>,
 }
 
@@ -73,6 +78,7 @@ impl Hub {
             )
             .expect("the deployment row");
         let _entered = runtime.enter();
+        let fence = WriteFence::new(TOKEN, 1);
         let pool = Pool::build(
             &url,
             PoolSettings {
@@ -82,10 +88,11 @@ impl Hub {
             },
         )
         .expect("the serve pool")
-        .with_fence(WriteFence::new(TOKEN, 1));
+        .with_fence(fence.clone());
         Self {
             _run: run,
             url,
+            fence,
             pool: Arc::new(pool),
         }
     }
@@ -185,6 +192,8 @@ enum Act {
     Minted,
     /// Writes once, ungated, and answers `continue`.
     Plain,
+    /// Waits before its only write, then answers `continue`.
+    WriteLate,
 }
 
 /// A hook that writes under the serve pool's fence. Gated acts write once, signal `started`, wait
@@ -232,6 +241,7 @@ fn answer(response: Value, evaluated: bool) -> AdapterOutcome {
         evaluated,
         credential: None,
         hold: None,
+        notice: None,
     }
 }
 
@@ -263,6 +273,12 @@ impl AdapterExecution for FencedHook {
             .pop_front()
             .unwrap_or(Act::Plain);
         Box::pin(async move {
+            if matches!(act, Act::WriteLate) {
+                self.started.notify_one();
+                self.release.notified().await;
+                let _ = write(&self.pool, &format!("{run}-late")).await;
+                return Ok(allow());
+            }
             let before = write(&self.pool, &format!("{run}-before")).await;
             let gated = match act {
                 Act::Plain => return Ok(allow()),

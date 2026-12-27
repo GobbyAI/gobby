@@ -164,7 +164,7 @@ fn run_locked(ctx: &Context, started: Instant) -> anyhow::Result<RepairOutput> {
             }
         }
         let full_reindex = match result? {
-            RunIndexLockedOutput::Projections(payload) => payload,
+            RunIndexLockedOutput::Projections(payload) => *payload,
             RunIndexLockedOutput::IndexOnly(_) => {
                 anyhow::bail!("full reindex returned no projection report")
             }

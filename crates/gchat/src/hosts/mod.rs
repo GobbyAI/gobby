@@ -8,6 +8,8 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::turn_hooks::TurnPolicy;
+use crate::turn_output::{STREAM_UNAVAILABLE as UNAVAILABLE, TurnStreamError};
+use crate::ws_config::ChatMode;
 use crate::ws_turn::{
     TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
 };
@@ -18,13 +20,13 @@ mod claude;
 mod codex;
 mod droid;
 pub mod interactions;
+pub mod launch;
 pub mod ports;
 pub mod state;
 
+use launch::ProviderLaunch;
 use ports::{HostPorts, StoredChat};
 use state::{Callbacks, STOP_LIMIT, Session};
-
-const UNAVAILABLE: &str = "Chat provider unavailable";
 
 pub enum StopOutcome {
     Stopped,
@@ -32,9 +34,29 @@ pub enum StopOutcome {
 }
 
 pub trait ProviderHost: Send + Sync {
+    /// Report whether the next turn needs fresh launch inputs for this session.
+    fn needs_new_launch(&self, _target: &TurnIdentity) -> bool {
+        false
+    }
+
+    /// Render mode context while the chat state is locked. Implementations must
+    /// be pure and include supplied feedback whenever they return context.
+    fn mode_context(
+        &self,
+        mode: ChatMode,
+        approved: bool,
+        feedback: Option<&str>,
+    ) -> Option<String> {
+        interactions::managed_mode_context(mode, approved, feedback)
+    }
+
     /// A failed start must leave no provider process behind. A cancelled start
     /// may be partial, so the router calls stop on the provider it selected.
-    fn start<'a>(&'a self, _request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+    fn start<'a>(
+        &'a self,
+        _request: &'a TurnRequest,
+        _launch: ProviderLaunch,
+    ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async { Err(UNAVAILABLE.into()) })
     }
 
@@ -43,8 +65,8 @@ pub trait ProviderHost: Send + Sync {
         _request: &'a TurnRequest,
         _output: &'a mut TurnOutput<'_>,
         _callbacks: Callbacks,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
-        Box::pin(async { Err(UNAVAILABLE.into()) })
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
+        Box::pin(async { Err(TurnStreamError::Internal) })
     }
 
     fn interrupt<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
@@ -96,16 +118,47 @@ impl Registry {
     }
 
     async fn stop(&self, session: &Session) -> Result<(), String> {
+        let already_stopped = {
+            let state = session.state();
+            state.relaunch_pending && !state.must_stop
+        };
         session.revoke(true, None);
-        session.state().must_stop = true;
+        if !already_stopped {
+            session.state().must_stop = true;
+            Self::stop_provider(session).await?;
+        }
+        self.sessions().remove(&session.target);
+        Ok(())
+    }
+
+    async fn stop_provider(session: &Session) -> Result<(), String> {
         session.join_interrupt().await;
         session.wait_for_writes().await;
         tokio::time::timeout(STOP_LIMIT, session.provider.stop(&session.target))
             .await
             .map_err(|_| UNAVAILABLE)?
             .map_err(|_| UNAVAILABLE)?;
-        self.sessions().remove(&session.target);
         Ok(())
+    }
+
+    async fn retire(session: &Session) -> Result<(), String> {
+        {
+            let mut state = session.state();
+            state.pending.clear();
+            state.relaunch_pending = true;
+            state.must_stop = true;
+        }
+        Self::stop_provider(session).await?;
+        session.state().must_stop = false;
+        Ok(())
+    }
+
+    async fn stop_after_interrupt(&self, session: &Session) -> Result<(), String> {
+        if session.needs_relaunch() {
+            Self::retire(session).await
+        } else {
+            self.stop(session).await
+        }
     }
 
     async fn end(
@@ -124,22 +177,32 @@ impl Registry {
             return Ok(());
         }
         session.join_interrupt().await;
-        if ending || session.state().must_stop {
+        if ending {
             self.stop(&session).await?;
+        } else if session.state().must_stop {
+            self.stop_after_interrupt(&session).await?;
         }
         Ok(())
     }
 
-    async fn ready(&self, target: &TurnIdentity) -> Result<Option<Arc<Session>>, String> {
+    async fn current(&self, target: &TurnIdentity) -> Result<Option<Arc<Session>>, String> {
         let session = self.sessions().get(target).cloned();
         if let Some(current) = &session {
             current.join_interrupt().await;
-            if current.state().must_stop {
+            let must_stop = current.state().must_stop;
+            if must_stop && !current.needs_relaunch() {
                 self.stop(current).await?;
                 return Ok(None);
             }
         }
         Ok(session)
+    }
+
+    async fn ready(&self, target: &TurnIdentity) -> Result<Option<Arc<Session>>, String> {
+        Ok(self.current(target).await?.filter(|session| {
+            let ready = session.state().host_ready();
+            ready && !session.needs_relaunch()
+        }))
     }
 }
 
@@ -148,6 +211,7 @@ struct Starting {
     registry: Arc<Registry>,
     session: Arc<Session>,
     gate: Option<OwnedMutexGuard<()>>,
+    retain_session: bool,
 }
 
 impl Drop for Starting {
@@ -156,10 +220,15 @@ impl Drop for Starting {
             self.session.state().must_stop = true;
             let registry = self.registry.clone();
             let session = self.session.clone();
+            let retain_session = self.retain_session;
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
                     let _gate = gate;
-                    let _ = registry.stop(&session).await;
+                    if retain_session {
+                        let _ = Registry::retire(&session).await;
+                    } else {
+                        let _ = registry.stop(&session).await;
+                    }
                 });
             }
         }
@@ -227,6 +296,81 @@ impl ChatHosts {
     pub fn callbacks(&self, target: &TurnIdentity) -> Option<Callbacks> {
         self.session(target).and_then(|session| session.callbacks())
     }
+
+    async fn relaunch(
+        &self,
+        request: &TurnRequest,
+        mut row: StoredChat,
+        name: &str,
+        session: Arc<Session>,
+        gate: OwnedMutexGuard<()>,
+    ) -> Result<TurnSession, String> {
+        let (needs_stop, model) = {
+            let state = session.state();
+            if state.active_token().is_some() || state.ending {
+                return Err(UNAVAILABLE.into());
+            }
+            (
+                !state.relaunch_pending || state.must_stop,
+                state.model.clone(),
+            )
+        };
+        let mut starting = Starting {
+            registry: self.registry.clone(),
+            session: session.clone(),
+            gate: Some(gate),
+            retain_session: true,
+        };
+        if needs_stop && let Err(error) = Registry::retire(&session).await {
+            starting.gate.take();
+            return Err(error);
+        }
+        // Launch resolution does not start the provider. Cancellation here
+        // leaves the confirmed stop available to the next prepare.
+        let gate = starting.gate.take();
+        let mut request = request.clone();
+        row.model = model.or_else(|| request.model.clone()).or(row.model);
+        request.model.clone_from(&row.model);
+        let config = request
+            .live_config
+            .get_or_insert_with(|| row.config.clone());
+        if config.mode.level() < row.config.mode.level() {
+            row.config.mode = config.mode;
+        } else {
+            config.mode = row.config.mode;
+        }
+        let launch = self
+            .ports
+            .launch(name, &request, &row)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let effective_mode = launch.permission_mode;
+        starting.gate = gate;
+        let result = session.provider.start(&request, launch).await;
+        if let Ok(started) = result
+            && started.config.provider.as_deref() == Some(name)
+        {
+            {
+                let mut state = session.state();
+                if state
+                    .started
+                    .as_ref()
+                    .is_some_and(|previous| previous.config.mode != effective_mode)
+                {
+                    state.plan.set_mode(effective_mode);
+                }
+                state.ended_row = row.ended;
+                state.started = Some(started.clone());
+                state.relaunch_pending = false;
+            }
+            starting.gate.take();
+            return Ok(started);
+        }
+        let stopped = Registry::retire(&session).await;
+        starting.gate.take();
+        stopped?;
+        Err(UNAVAILABLE.into())
+    }
 }
 
 impl TurnHost for ChatHosts {
@@ -245,9 +389,20 @@ impl TurnHost for ChatHosts {
 
     fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
+            self.prepare_with_host_status(request)
+                .await
+                .map(|(session, _)| session)
+        })
+    }
+
+    fn prepare_with_host_status<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+    ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
+        Box::pin(async move {
             let target = &request.target;
             let gate = self.registry.lock(target).await;
-            let current = self.registry.ready(target).await?;
+            let current = self.registry.current(target).await?;
             let row = self
                 .read(&target.conversation_id, Some(&target.session_id))
                 .await?
@@ -265,6 +420,12 @@ impl TurnHost for ChatHosts {
                 if !Arc::ptr_eq(&live.provider, provider) {
                     return Err(UNAVAILABLE.into());
                 }
+                if live.needs_relaunch() {
+                    return self
+                        .relaunch(request, row, name, live, gate)
+                        .await
+                        .map(|started| (started, true));
+                }
                 let mut state = live.state();
                 state.ended_row = row.ended;
                 let mut started = state.started.clone().ok_or(UNAVAILABLE)?;
@@ -280,8 +441,13 @@ impl TurnHost for ChatHosts {
                     .clone()
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
                 state.started = Some(started.clone());
-                return Ok(started);
+                return Ok((started, false));
             }
+            let launch = self
+                .ports
+                .launch(name, request, &row)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
             let session = Arc::new(Session::new(
                 provider.clone(),
                 self.ports.clone(),
@@ -295,8 +461,9 @@ impl TurnHost for ChatHosts {
                 registry: self.registry.clone(),
                 session: session.clone(),
                 gate: Some(gate),
+                retain_session: false,
             };
-            let result = provider.start(request).await;
+            let result = provider.start(request, launch).await;
             let Ok(started) = result else {
                 self.registry.sessions().remove(target);
                 starting.gate.take();
@@ -310,7 +477,7 @@ impl TurnHost for ChatHosts {
             }
             session.state().started = Some(started.clone());
             starting.gate.take();
-            Ok(started)
+            Ok((started, true))
         })
     }
 
@@ -318,24 +485,26 @@ impl TurnHost for ChatHosts {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             let gate = self.registry.lock(&request.target).await;
             let session = self
                 .registry
                 .ready(&request.target)
-                .await?
-                .ok_or(UNAVAILABLE)?;
+                .await
+                .map_err(|_| TurnStreamError::Internal)?
+                .ok_or(TurnStreamError::Internal)?;
             if session.state().ended_row {
                 self.ports
                     .activate(&request.target)
                     .await
-                    .map_err(|_| UNAVAILABLE)?;
+                    .map_err(|_| TurnStreamError::Internal)?;
                 session.state().ended_row = false;
             }
             let (mut guard, context, callbacks) = session
                 .install(&request.request_id, output.hooks())
-                .map_err(|_| UNAVAILABLE)?;
+                .map_err(|_| TurnStreamError::Internal)?;
+            output.bind_callbacks(callbacks.clone());
             drop(gate);
             let mut adjusted;
             let request = if let Some(context) = context {
@@ -349,11 +518,7 @@ impl TurnHost for ChatHosts {
             } else {
                 request
             };
-            let result = session
-                .provider
-                .stream(request, output, callbacks)
-                .await
-                .map_err(|_| UNAVAILABLE.into());
+            let result = session.provider.stream(request, output, callbacks).await;
             guard.finished = true;
             result
         })
@@ -375,7 +540,7 @@ impl TurnHost for ChatHosts {
             .map(|rules| global_approval_rules(Some(&rules)))
             .unwrap_or_default();
         let state = session.state();
-        if state.must_stop || state.ending || state.started.is_none() {
+        if !state.host_ready() {
             return TurnPolicy::default();
         }
         TurnPolicy {

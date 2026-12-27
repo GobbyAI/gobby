@@ -10,6 +10,8 @@ use gobby_core::project_metadata::MetadataRefusal;
 use serde_json::{Value, json};
 
 #[cfg(unix)]
+pub mod checkout_guard;
+#[cfg(unix)]
 mod lifecycle;
 #[cfg(unix)]
 pub use lifecycle::merge_status;

@@ -3,6 +3,15 @@
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub const MAX_AGENT_DEPTH: i32 = 5;
+
+/// The refusal shared by spawn admission and the read-only previews.
+pub fn depth_refusal(depth: Option<i32>, max_depth: i32) -> Option<String> {
+    let depth = depth.unwrap_or_default();
+    (depth >= max_depth)
+        .then(|| format!("Max agent depth ({max_depth}) exceeded. Current depth: {depth}"))
+}
+
 /// The outcome of resolving the requested parent or the current session.
 pub enum SpawnParent<'a> {
     NoContext,
@@ -50,13 +59,13 @@ pub async fn can_spawn_agent<E>(
                 "reason": format!("Parent session {id} not found")
             }));
         }
-        SpawnParent::Present { id, depth } => (id, depth.unwrap_or_default()),
+        SpawnParent::Present { id, depth } => (id, depth),
     };
-    if depth >= max_depth {
+    if let Some(reason) = depth_refusal(depth, max_depth) {
         return Ok(json!({
             "success": true,
             "can_spawn": false,
-            "reason": format!("Max agent depth ({max_depth}) exceeded. Current depth: {depth}")
+            "reason": reason
         }));
     }
     if let Some(scope) = scope {

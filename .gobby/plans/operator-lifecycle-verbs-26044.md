@@ -63,6 +63,7 @@ Attestation `fb1e8684` and the brief's last section name conditions. Their owner
 - The trusted bin directory is created before the first native promotion: the installer, V1B (#26045). 5.3 refuses a missing one.
 - Owner-only protection on Windows: #27153.
 - 2.5 has landed on its named cut before CP-PREDELETE-CUT's commit A, because service starts reach gdaemon directly from then on.
+- #27452 has landed before `stop` (3.2) or any verb that calls it goes live: it proves which daemon answers before a signal is sent.
 
 ## P1: Shared ground
 `kind: framing`
@@ -282,7 +283,7 @@ Targets:
 
 - Reuse `crates/gdaemon/src/admin_lifecycle/handoff_guard.rs::PgHandoffGuard.try_hold` and its release. It holds the lock, reads `set_handoff_pending` markers and ignores one older than 30 minutes.
 - Output contract: exit 0 when clear, nonzero with Python's message when blocked (`src/gobby/cli/_daemon_handoffs.py::protect_pending_handoffs`). `--wait` retries once a second up to the 30 minute limit. A failed hub read refuses.
-- Callers: cutover, hub-backup, pack, unpack, and stop and restart when the route answers the typed 503.
+- Callers: cutover, hub-backup, pack, unpack, and stop and restart when the route answers the typed 503, from #27452 on.
 - Python tests to replay: `tests/cli/test_daemon_handoffs.py`. Security read required: it decides whether a daemon stop may lose a handoff.
 
 **Acceptance:**
@@ -312,6 +313,7 @@ Targets:
 - Restage: port `src/gobby/cli/install_setup_srt.py`, lines 149 to 204, over the bytes that `crates/gdaemon/src/nodes/agents/sandbox/verify.rs` embeds. It runs before the verify and changes only a drifted runner.
 - Flags: `--checkout <DIR>`, `--candidate <PATH>` and `--expected-identity <JSON>`, all optional. Exit 0 prints nothing; a refusal prints its text on stderr and exits 1. The unhealthy-service check stays with `managed-services refusal` (4.1).
 - The sandbox flags come from the native configuration service over the bootstrap's database URL. A failed read refuses.
+- Python also refuses a checkout with uncommitted bundled content, because its startup sync publishes that content. gdaemon publishes only what it embeds, so this proof does not refuse; a test covers that dirty checkout files allow the start. A caller that can publish checkout templates keeps the refusal (lead's ruling, 2026-12-25).
 - Python tests to replay: `tests/cli/test_daemon_preflight.py`, `tests/cli/test_restart_build_root_preflight.py`, `tests/cli/test_daemon_set_coherence.py`. Security read required.
 
 **Acceptance:**
@@ -443,7 +445,7 @@ Targets:
 - 3.1.2 - Each distinct backend state prints once, and a timeout names the last one. test: `crates/gclient/src/command/health/tests.rs::startup_states_print_once`.
 - 3.1.3 - A first Standby answer keeps waiting, and a standby that stays is refused. test: `crates/gclient/src/command/health/tests.rs::the_lease_window_is_not_a_failure`.
 
-### 3.2 stop (depends: 1.2, 1.3, 2.1, 3.1, 4.1)
+### 3.2 stop (depends: 1.2, 1.3, 2.1, 3.1, 3.5, 4.1)
 `kind: deliverable`
 
 Category: code. Implementation domain: backend.
@@ -456,24 +458,28 @@ Targets:
 **Research context:**
 
 - Python: `src/gobby/cli/daemon_lifecycle.py::_do_stop`, `_request_admin_stop`, `_admin_stop_outcome`, `_unload_service_job`, `src/gobby/cli/daemon_singleton.py::stop_singleton_gate` and `src/gobby/cli/utils_shutdown.py::stop_daemon`. Options: `--docker`, `--force`, `--wait`, `--terminals`; `--force` with `--wait` is a usage error.
-- Order: activation admission (1.3), the singleton gate over the shared record (1.2), protected runs (1.3), then the admin shutdown route. The route answers 409 `handoff_pending`; `--wait` retries each second up to 30 minutes and `--force` passes force. On the typed 503, run `gdaemon handoff-guard` and use the signal fallback.
+- Order: activation admission (1.3), the singleton gate over the shared record (1.2), protected runs (1.3), then the admin shutdown route. The route answers 409 `handoff_pending`; `--wait` retries each second up to 30 minutes and `--force` passes force.
+- The verb has no signal fallback in this leaf (coordinator's ruling c7609634, 2026-12-26). The route keeps its authenticated, checked 503. The verb refuses on a checked and on an unchecked 503, with and without `--force`, sends no signal, and never repeats the request unchecked, because the reply alone does not prove which process answered. The follow-up #27452 adds that proof and then the fallback. Until it lands, a daemon that answers only 503 cannot be stopped with this verb.
 - `stop.rs` exports the stop function that restart, cutover, restore, hub-backup, pack and unpack call. It stops only a process whose identity the record proves.
 - The answer of the protected-run check can belong to a daemon that is replaced before the stop. The verb records the daemon's process and generation before admission and requires the same identity when it stops. If it changed, the verb stops nothing and asks again or returns. This holds with `--force` too, and the server's own check without force stays. An address from the environment can point away from the recorded daemon, so a refused connection alone never proves that no daemon runs.
-- `gdaemon handoff-guard` (2.1) releases its handoff lock before it exits, so its answer is old when the signal is sent. Before the signal fallback is activated, this leaf proves that no handoff can be staged between the successful check and the signal, and that the signal reaches the daemon generation that was checked (lead's gate, 2026-12-25).
+- `Probe::Refused` is a hint only. The probe resolves the host again after the request, and its bind check accepts an unspecified address, or any address where the system allows nonlocal binds. Before a lifecycle decision uses it, pin the resolved addresses to the request and leave an unspecified or unproven target unanswered, with a control for a wildcard and for a changed address. 3.3 needs the singleton record in the same way (readers, 2026-12-25).
+- `gdaemon handoff-guard` (2.1) releases its handoff lock before it exits, so its answer would be old when a signal is sent. #27452 owns that race: no handoff can be staged between the successful check and the signal, and the signal reaches the daemon generation that was checked (lead's gate, 2026-12-25). It binds the proof to the connection that was actually accepted. gobby#23322 and gobby#23402 read its design before any code.
+- Intended difference from Python, which unloads the service job as part of its stop: this verb first ends the daemon that it admitted, bound to that daemon's identity, and only then calls 3.5's `service_stop`. After a forced end, launchd or systemd may start a new daemon after about 10 seconds. When that daemon takes the singleton first, `service_stop` refuses and the verb reports an incomplete stop. A service-manager failure is never reported as a successful stop (lead's ruling, 2026-12-26). An unknown outcome of the manager's stop leaves 3.5's start hold. This verb's singleton gate cancels an ordinary live reservation as Python does, but it clears that hold only by 3.5's rule.
 - A plain stop leaves the terminal host running. `--docker` calls `gdaemon managed-services stop` (4.1).
 - Goldens: `cli_v1a_stop_not_running`, `cli_v1a_stop_unknown_option`. Tests to replay: `tests/cli/test_daemon_singleton.py`, `tests/cli/test_lifecycle_daemon_commands.py`. Security read required.
 
-**Granularity:** the route path and the signal fallback are one stop with one result. They share the gate and the admission, so they stay together.
+**Granularity:** the gate, the admission, the route and the service stop are one stop with one result, so they stay together. The signal fallback is #27452, because it needs its own design read.
 
 **Acceptance:**
 
 - 3.2.1 - The stop goldens replay. test: `crates/gclient/src/command/stop/tests.rs::goldens_replay`.
 - 3.2.2 - A 409 refuses, `--wait` goes on once it clears, and `--force` passes force. test: `crates/gclient/src/command/stop/tests.rs::a_pending_handoff_holds_the_stop`.
 - 3.2.3 - A process that the record does not prove is never signalled. test: `crates/gclient/src/command/stop/tests.rs::an_unproven_holder_is_left_alone`.
-- 3.2.4 - The typed 503 runs the handoff guard before any signal. test: `crates/gclient/src/command/stop/tests.rs::the_fallback_asks_the_guard_first`.
+- 3.2.4 - An authenticated, checked 503 is a clear refusal with no signal, with and without `--force`. test: `crates/gclient/src/command/stop/tests.rs::a_checked_503_refuses_without_a_signal`.
 - 3.2.5 - A seat is refused before any request is sent. test: `crates/gclient/src/command/stop/tests.rs::a_seat_sends_nothing`.
 - 3.2.6 - A listener that is replaced between the check and the stop is not stopped, with and without `--force`. test: `crates/gclient/src/command/stop/tests.rs::a_replaced_daemon_is_not_stopped`.
-- 3.2.7 - A handoff that is staged after the guard's check and before the signal holds the signal, and a daemon generation that changes in that window gets no signal, with and without `--force`. test: `crates/gclient/src/command/stop/tests.rs::nothing_opens_between_the_guard_and_the_signal`.
+- 3.2.7 - An unchecked 503 is the same refusal with no signal, with and without `--force`, and no answer makes the verb repeat its request unchecked. test: `crates/gclient/src/command/stop/tests.rs::an_unchecked_503_is_never_a_fallback`.
+- 3.2.8 - The service job is stopped only after the admitted daemon has exited. A replacement that takes the singleton after a forced end, and a failing service manager, each give an incomplete stop and a failure exit. test: `crates/gclient/src/command/stop/tests.rs::a_stop_that_leaves_a_daemon_is_incomplete`.
 
 ### 3.3 start (depends: 1.2, 1.3, 1.4, 1.5, 2.2, 2.3, 3.1, 3.5, 4.1)
 `kind: deliverable`
@@ -542,6 +548,10 @@ Targets:
 - `crates/gclient/src/command/service/launchd.rs`
 - `crates/gclient/src/command/service/systemd.rs`
 - `crates/gclient/src/command/service/tests.rs`
+- `crates/gcore/src/pid_file.rs`
+- `crates/gcore/src/pid_file/record.rs`
+- `crates/gcore/tests/pid_file_record.rs`
+- `docs/port/record.md`
 
 **Research context:**
 
@@ -549,7 +559,21 @@ Targets:
 - The unit is Rust text with the fields of the two templates under `src/gobby/install/shared/services/`. It runs `gdaemon serve` from the resolved gdaemon, named by its absolute path, with the home as working directory and the installing shell's PATH with gdaemon's directory first. It carries no `GOBBY_BACKEND_COMMAND` and names no Python. No uv step runs.
 - Install prints no `Python:` or `CLI:` line, names the distribution, and prints that distribution's upgrade line.
 - Install and enable reserve the commanded start (1.2). When the service manager never starts the unit, release the reservation; Python leaves it live for 30 seconds (`docs/port/record.md`, line 2664).
-- `service.rs` exports the start, stop and restart calls that 3.2, 3.3 and 3.4 use.
+- 1.2 has only the operator's unconditional cancellation, which could remove a newer reservation. This leaf adds a cancellation to gobby-core that compares the issued nonce and nonce path with the current reservation under its lock. A mismatch leaves both files untouched. The unconditional cancellation stays.
+- Readiness is bound to the issued reservation. The conversion acknowledgement gains one optional field, the nonce of the reservation that it consumed. A start counts as ready only when the acknowledgement carries the issued nonce within the deadline; a missing, wrong or expired one does not. Python's readers ignore the field, and an acknowledgement that Python wrote has none, so it never proves readiness here. The nonce is consumed by then, and it still stays out of Debug output, logs and refusal texts (coordinator's ruling 7f068578, 2026-12-26).
+- An unknown stop leaves a durable refusal. When the manager's stop call times out, its client vanishes or its answer cannot be read, the verb turns its held claim into a start hold with no unclaimed interval, and exits nonzero with an incomplete stop. The hold is one record of 1.2 that combines two existing forms: its `state` is `transitioning`, and it carries a reservation whose `age_bound_seconds` never runs out, so elapsed time never ends it. In Rust and in Python the reservation refuses every claim and every new reservation, and the state is read before the reservation, so Python's `gobby stop` refuses and cancels nothing. Python needs no change. The granted additive state is used only if the tests show that this record does not hold. The hold also keeps the PID, birth and generation of the checked daemon. On macOS the recorded boot id is the boot time as local text, so a new time zone or a clock change alters it without a reboot and makes the reservation look stale. Native claims therefore recognise the hold itself and refuse whatever the boot id says (same ruling, and 6577a901).
+- The hold has no nonce file. The unit always carries the nonce path, so a daemon that the manager starts would otherwise consume the hold as its own start.
+- While the hold stands, every start path refuses, also after the client has exited. Only a later verb clears it, after the manager reports the job settled and the recorded process identity is proven gone. No path may call the unconditional cancellation on it. Python calls that only for a plain live reservation (`src/gobby/cli/daemon_singleton.py`, `stop_singleton_gate`) and for one that it issued itself (`src/gobby/cli/daemon_start.py`).
+- Reboot recovery is a separate commit of this leaf, after the first dormant one, with its tests first and 23402's clearance of its design and of the exact commit. The hold gains one optional field, the kernel's boot session id: `kern.bootsessionuuid` on macOS, `/proc/sys/kernel/random/boot_id` on Linux. The hold is cleared only when both ids are valid and differ, the current manager reports no unsettled action on the unit, and the record is still the exact hold that was read. A missing or unreadable id, the formatted boot time and elapsed time never clear it. No new dependency and no second fence. If current Python does not read a hold with the field as before, the writer stops and tells the coordinator (coordinator's ruling 476ba2a2, 2026-12-26).
+- The recovery's design names the process that clears the hold when the manager starts the daemon by itself after a reboot, so that the daemon does not stay down until someone runs a verb. Every refusal by a hold says that an earlier stop is not settled and names the command that clears it. After a reboot that command can prove the old identity gone (security read, 2026-12-26).
+- Windows has no such id here and keeps an indeterminate hold after a reboot. The port record says so.
+- Activation of the native service verbs needs the reboot recovery landed and the coexistence condition below met.
+- Coexistence restriction (coordinator's ruling 6577a901, 2026-12-26): Python stays unchanged. The one known way past the hold in Python is a changed boot id, after which its claims take the reservation for stale. This leaf names it in `docs/port/record.md`, and the native service verbs stay inactive while a Python start or stop path can act on a hold. Dormant landing is allowed.
+- The accepted commit of 1.2 stays frozen. The shared changes are commits of this leaf, with the agreement of 23479 and 23478, and 23402 and 23418 read their tests first. A counterexample from a real service manager goes to the coordinator. No test calls a real manager.
+- Intended difference from Python: install, uninstall and disable refuse while a daemon runs and name `gobby stop`, because Python's versions stop it without the handoff and protected-run checks. Reinstalling the service under a live daemon therefore takes two commands. The PID record and the singleton lock decide, never HTTP, and a malformed record refuses. The check stays in force through the call that changes the service, so no daemon starts in between. enable changes nothing when a daemon already runs. Every verb that changes something takes the activation admission first (lead's ruling, 2026-12-25).
+- `service.rs` exports the start, stop and restart calls that 3.2, 3.3 and 3.4 use. The service manager's stop cannot name a daemon, so the exported stop and restart run only after the caller has ended the admitted daemon. They take the singleton maintenance claim before any manager call and hold it through the manager's stop. When a daemon already holds the singleton, they refuse with an error that differs from a manager failure, and call no manager. Restart converts the held claim into its start reservation with no unclaimed interval, and cleans up only that reservation. Every managed start path honors the claim. A manager failure is returned (lead's ruling, 2026-12-26).
+- The singleton claim protects only the caller's own home, while the manager goes by service label. Before any manager call that changes something, and again under the claim, the verb therefore compares `GOBBY_HOME` in the unit file and in the loaded job with its own canonical home. A mismatch, an ambiguous unit or an unreadable one refuses with no such call. One read-only manager query is allowed for the comparison. A missing variable passes only at the default home (security read, 2026-12-26).
+- Intended difference from Python: `service install --verbose` is still accepted, but `gdaemon serve` has no such flag. The unit is the same as without it. A successful admitted install then prints one fixed line on stderr that says the flag has no effect; stdout and the exit status stay as they are (lead's ruling, 2026-12-26).
 - Goldens: every `cli_v1a_service` case; install takes a fixture copy (D9). Test to replay: `tests/cli/test_cli_service.py`. Path values are quoted for XML and for systemd. Security read required.
 
 **Granularity:** launchd and systemd are two managers behind one verb and one unit text. The goldens and the reservation rule are shared, so they stay in one leaf.
@@ -561,6 +585,22 @@ Targets:
 - 3.5.3 - A path with special characters cannot add a unit field. test: `crates/gclient/src/command/service/tests.rs::unit_values_are_quoted`.
 - 3.5.4 - A manager that starts nothing leaves no reservation. test: `crates/gclient/src/command/service/tests.rs::a_failed_enable_releases_the_reservation`.
 - 3.5.5 - Tests write to temporary unit directories only. test: `crates/gclient/src/command/service/tests.rs::unit_paths_stay_in_the_test_home`.
+- 3.5.6 - A reservation that gclient issues at 1800000000.0000067 is expired at 1800000030.0000067, with the features that gclient ships. test: `crates/gclient/src/command/service/tests.rs::a_reservation_expires_exactly`.
+- 3.5.7 - A cancellation with the issued nonce removes that reservation, and a newer reservation survives it. test: `crates/gcore/tests/pid_file_record.rs::a_late_cancel_keeps_a_newer_reservation`.
+- 3.5.8 - With a live daemon or a malformed record, install, uninstall and disable refuse, name `gobby stop` and make no service-manager call; enable with a live daemon makes none either. test: `crates/gclient/src/command/service/tests.rs::a_live_daemon_is_left_alone`.
+- 3.5.9 - A daemon start is refused from the check until the service change is done. test: `crates/gclient/src/command/service/tests.rs::no_daemon_starts_during_a_service_change`.
+- 3.5.10 - The exported stop holds the singleton claim through the manager's stop and returns a manager failure. When a daemon holds the singleton, stop and restart refuse and call no manager. test: `crates/gclient/src/command/service/tests.rs::a_service_stop_holds_the_singleton`.
+- 3.5.11 - The exported restart turns its claim into the start reservation without an unclaimed interval, and a failed restart removes only that reservation. test: `crates/gclient/src/command/service/tests.rs::a_service_restart_hands_its_claim_to_the_start`.
+- 3.5.12 - A unit file or a loaded job that names another home, an unreadable unit, and a unit without `GOBBY_HOME` outside the default home each refuse every verb that changes something, before the claim and again under it, with no manager call but the one query. test: `crates/gclient/src/command/service/tests.rs::a_service_of_another_home_is_left_alone`.
+- 3.5.13 - An install with `--verbose` writes the same unit, stdout and exit status as one without it, and adds one fixed line on stderr. test: `crates/gclient/src/command/service/tests.rs::verbose_install_reports_that_logging_follows_configuration`.
+- 3.5.14 - A unit that sets `GOBBY_HOME` twice is refused, even with equal values, with no manager call and the unit unchanged. test: `crates/gclient/src/command/service/tests.rs::an_ambiguous_home_refuses_without_manager_calls`.
+- 3.5.15 - A start is ready only with an acknowledgement that carries the issued nonce. A foreign daemon, a replaced, cancelled or expired reservation, and an acknowledgement without the field each fail the launch. test: `crates/gclient/src/command/service/tests.rs::readiness_belongs_to_the_issued_start`.
+- 3.5.16 - Python ignores the new field. Against a hold, also one issued long ago, Python's direct claim, service claim, new reservation and stop gate each refuse and leave the record's bytes unchanged. test: `crates/gcore/tests/pid_file_record.rs::python_reads_the_new_record`.
+- 3.5.17 - A stop whose client times out or vanishes exits nonzero as incomplete. Every start path, a daemon that carries the unit's nonce path included, then refuses in a new process. test: `crates/gclient/src/command/service/tests.rs::an_unsettled_stop_refuses_every_start`.
+- 3.5.18 - A later verb clears the hold only when the manager reports the job settled and the recorded identity is gone; either one alone leaves it, and so do elapsed time and a changed boot id. test: `crates/gclient/src/command/service/tests.rs::a_hold_ends_only_with_settlement_and_identity`.
+- 3.5.19 - Reboot recovery: two valid and different boot session ids, a settled manager and an unchanged hold clear it. An equal, missing or unreadable id, an unsettled manager and a hold that was replaced after the read each keep it. test: `crates/gclient/src/command/service/tests.rs::a_proven_reboot_ends_the_hold`.
+- 3.5.20 - Python treats a hold with the boot session id as 3.5.16 says. test: `crates/gcore/tests/pid_file_record.rs::python_reads_the_boot_session_field`.
+- 3.5.21 - A daemon that the manager starts against a hold is refused with a text that names the unsettled stop and the command that clears it, and after a proven reboot that command clears it. test: `crates/gclient/src/command/service/tests.rs::a_hold_names_the_command_that_clears_it`.
 
 ### 3.6 status (depends: 1.4, 2.3, 3.1, 3.5)
 `kind: deliverable`
@@ -753,6 +793,7 @@ Targets:
 - `crates/gclient/src/command/rollback/restore.rs`
 - `crates/gclient/src/command/rollback/hold_clear.rs`
 - `crates/gclient/src/command/rollback/hold_clear_tests.rs`
+- `crates/gclient/src/command/rollback/tests.rs::unported_commands_refuse_until_their_pair_lands`
 
 **Research context:**
 
@@ -760,6 +801,7 @@ Targets:
 - Python: `src/gobby/cli/rollback.py::_hold_clear`. It clears the hold, then the freeze of the checkout named by `--path`, but only a freeze that is bound to a task. A seat is refused with the text of `spawned_hold_clear_refusal`.
 - `crates/gtasks/src/landing_freeze.rs` (127 lines) owns the freeze file. gclient may depend on gobby-core only, so the file code moves there and gtasks re-exports it. The file format does not change.
 - `restore.rs` is created here as a slot that still answers "not ported"; 5.2 fills it.
+- `unported_commands_refuse_until_their_pair_lands` loses only its `hold clear` assertion, whose coverage moves to `hold_clear_tests.rs`. It keeps its `restore` assertion.
 - Goldens: `cli_v1a_rollback_hold_clear`, `cli_v1a_rollback_hold_clear_missing_path`. Security read required.
 
 **Acceptance:**
@@ -776,6 +818,7 @@ Category: code. Implementation domain: backend.
 Targets:
 - `crates/gclient/src/command/rollback/restore.rs`
 - `crates/gclient/src/command/rollback/restore_tests.rs`
+- `crates/gclient/src/command/rollback/tests.rs::unported_commands_refuse_until_their_pair_lands`
 - `crates/gcore/src/installed_set/promotion/restore/execute.rs::*` — scope-reason: a failed restore returns the warnings that it collected
 
 **Research context:**
@@ -783,6 +826,7 @@ Targets:
 - `crates/gcore/src/installed_set/promotion/restore/run.rs::run_restore` takes four caller functions: the start refusal, the stop, the target check and the start. Wire them to `gdaemon start-proof` in candidate mode, 3.2's stop and 3.3's start.
 - Python: `src/gobby/cli/rollback.py::_restore` and `_report_outcome`. Options: `--bin`, `--all`, `--hold-token`, `--wait`. The source identities and commits come from the admitted generation manifest.
 - Open conditions of attestation `fb1e8684`: the failure path must return the swap warnings collected before the failure, which `execute.rs` drops today, and stored `task_id` and `expires_at` must be escaped before terminal output.
+- After 5.1, `unported_commands_refuse_until_their_pair_lands` holds only its `restore` assertion. 5.2 removes the test, and `restore_tests.rs` covers both a restore that succeeds and one that is refused.
 - After a gclient restore, print that the `gobby` alias may still name the burned version. S3-NAME settles it.
 - Goldens: `cli_v1a_rollback_restore_absent_generation`, `cli_v1a_rollback_restore_bin_and_all`. Test to replay: `tests/install/test_bin_restore.py`. Security read required.
 
@@ -923,6 +967,7 @@ Targets:
 - The maintenance claim comes from the shared PID record (1.2, `require_maintenance_claim`). The prewalk, the link graph check, the free-space check and the refusal of an output inside a source stay.
 - Reuse `crates/gcore/src/files_home.rs` for held-directory access: a restore writes through directory handles that it holds and follows no link. It strips setuid, setgid and sticky bits and refuses a duplicate member. The archive is created 0600 and its staging directory 0700.
 - `merge_bootstrap_preserving_files_home` keeps the destination's files_home. A restore requires the archived machine id to be named.
+- Unlike Python, archive and restore refuse a files_home that holds a Gobby key file name or is or contains the Gobby home, and refusal texts carry no path outside the operator's terminal (port record).
 - Security read required.
 
 **Acceptance:**
@@ -934,6 +979,13 @@ Targets:
 - 6.4.5 - A directory that is replaced by a link during the restore receives no write outside the root. test: `crates/gmaint/tests/files_archive.rs::a_swapped_directory_is_not_followed`.
 - 6.4.6 - Special mode bits are stripped, and a duplicate member is refused. test: `crates/gmaint/tests/files_archive.rs::special_bits_and_duplicates`.
 - 6.4.7 - The archive and its staging directory are private from their creation. test: `crates/gmaint/tests/files_archive.rs::archives_are_created_private`.
+- 6.4.8 - A Gobby key file name at any depth and in any letter case, as a file or a directory, refuses the archive before any file is opened, and no archive or staging directory stays. test: `crates/gmaint/tests/files_archive.rs::key_files_refuse_the_archive`.
+- 6.4.9 - An archive that holds such a name restores nothing. test: `crates/gmaint/tests/files_archive.rs::key_files_refuse_a_restore`.
+- 6.4.10 - Archive and restore refuse a files_home that is or contains the Gobby home, also through a link. test: `crates/gmaint/tests/files_archive.rs::a_files_home_around_the_gobby_home_is_refused`.
+- 6.4.11 - The user's own `.env`, `*.pem`, `*.key` and `id_*` files are archived and restored. test: `crates/gmaint/tests/files_archive.rs::the_users_own_credentials_are_archived`.
+- 6.4.12 - The documented files_home, inside the Gobby home beside the key file, is accepted. test: `crates/gmaint/tests/files_archive.rs::the_documented_files_home_is_accepted`.
+- 6.4.13 - A refusal carries no path in its error text or debug output, and the operator's terminal text is escaped. test: `crates/gmaint/tests/files_archive.rs::refusals_carry_no_path`.
+- 6.4.14 - The refused key names equal the list that protects them from agent commands. test: `crates/gmaint/tests/files_archive.rs::the_key_names_match_the_protected_list`.
 
 ### 6.5 Verification in disposable containers (depends: 6.2, 6.3, 6.4)
 `kind: deliverable`
@@ -993,6 +1045,8 @@ hub-backup restore (section 6.7 until 2026-12-25):
 - The manifest gate runs first, then the target check with 4.3's three targets. Globals are replayed without passwords, and restored run principals are removed.
 - A URL given on the command line is visible in the process list, as it is in Python. Accept it from `GOBBY_DATABASE_URL` too, and never print it. gclient passes it on through the child's environment only (D1).
 - A running daemon refuses the restore, and the one-shot holds the maintenance claim until its last write (D12).
+- 6.4 delivers only the merged bootstrap result. This leaf publishes it, last, under its lock and by an atomic replace. No restored value appears in output or errors, and the operator-only path text never goes to a log.
+- The caller opens the files_home archive once, without following a link, and passes that handle to the restore. An archive output that exists already stays refused, which differs from Python (recorded with #27365).
 - Goldens: `cli_v1a_hub_backup_restore_missing_backup`, `cli_v1a_hub_backup_restore_missing_database_url`. Security read required.
 
 **Acceptance:**
@@ -1009,6 +1063,12 @@ hub-backup restore (section 6.7 until 2026-12-25):
 - 6.6.10 - No run principal is left after the restore. test: `crates/gmaint/tests/hub_backup_restore.rs::restored_run_principals_are_removed`.
 - 6.6.11 - A running daemon refuses the restore, and no daemon starts before its last write. test: `crates/gmaint/tests/hub_backup_restore.rs::no_daemon_runs_during_a_restore`.
 - 6.6.12 - The database URL is absent from the child's arguments and from all output. test: `crates/gclient/src/command/hub_backup/tests.rs::the_url_stays_in_the_environment`.
+- 6.6.13 - The staging directory and the destination's parent are refused unless they are trusted, and nothing else can change them between validation and the rename. test: `crates/gmaint/tests/hub_backup_run.rs::publishing_needs_trusted_parents`.
+- 6.6.14 - After a failed sync of the parent the published directory stays, and its manifest, artifacts and parent are verified again. test: `crates/gmaint/tests/hub_backup_run.rs::a_failed_parent_sync_keeps_the_backup`.
+- 6.6.15 - A live PID, a claim that another process holds and a malformed PID file each refuse, through the real record and lock. The operation's own valid maintenance claim admits it, and a daemon start is refused while that claim is held. test: `crates/gmaint/tests/hub_backup_restore.rs::a_restore_needs_a_proven_absence`.
+- 6.6.16 - The manifest gate refuses a backup that is too old, names another source, has one store without `restore_verified`, has a changed artifact, or has a `created_at` more than 300 seconds in the future; it accepts a sound one, and one that is exactly 300 seconds ahead. The last refusal is an intended difference from Python. test: `crates/gmaint/tests/hub_backup_restore.rs::the_manifest_gate_names_each_refusal`.
+- 6.6.17 - A target with another port, user, database or system identifier is refused. test: `crates/gmaint/tests/hub_backup_restore.rs::the_database_target_must_match`.
+- 6.6.18 - After a restore the published `bootstrap.yaml` is 0600 and keeps the destination's files_home, and it is unchanged when the restore fails. test: `crates/gmaint/tests/hub_backup_restore.rs::the_bootstrap_is_published_last`.
 
 ### 6.8 pack and unpack (depends: 1.3, 2.1, 2.2, 3.2, 3.3, 4.3, 6.4)
 `kind: deliverable`

@@ -17,7 +17,7 @@ use gobby_comms::telegram_actions::{ActionSession, OperatorConversation};
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolFamily, ToolRegistry, ToolServer};
 use gobby_runtime::secrets::SecretStore;
 
-use crate::comms_activation::{CommsActivation, NativeCommsInputs};
+use crate::comms_activation::{CommsActions, CommsActivation, NativeCommsInputs};
 
 use super::{
     Arc, BoxFut, Context, Fixture, HUB, Mutex, PROJECT, Pool, SESSION, USER, Uuid, Value, json,
@@ -45,7 +45,7 @@ impl LiveOwner {
             NativeCommsInputs {
                 pool: Arc::clone(&pool),
                 machine_id: HUB,
-                actions: Arc::new(NoInboundDelivery),
+                actions: CommsActions::Supplied(Arc::new(NoInboundDelivery)),
                 adapters: Arc::new(LocalAdapterFactory),
                 secrets: Arc::new(SecretStore::new(Arc::clone(&pool), home.clone())),
             },

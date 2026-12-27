@@ -1,6 +1,6 @@
 use super::*;
 
-const PROVIDER_TOOL_HOOKS: [(&str, &str); 5] = [
+pub(super) const PROVIDER_TOOL_HOOKS: [(&str, &str); 5] = [
     ("claude", "pre-tool-use"),
     ("codex", "PreToolUse"),
     ("droid", "PreToolUse"),

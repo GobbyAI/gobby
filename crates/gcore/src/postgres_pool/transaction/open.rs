@@ -66,8 +66,8 @@ impl Pool {
         match self.binding() {
             Binding::Dormant if required => Err(TransactionError::Unfenced),
             Binding::Dormant => Ok(None),
-            Binding::Armed(fence) => Ok(Some(fence)),
-            Binding::Revoked => {
+            Binding::Armed(fence) if !fence.is_lost() => Ok(Some(fence)),
+            Binding::Armed(_) | Binding::Revoked => {
                 self.note_refused();
                 Err(StaleAuthority::revoked().into())
             }

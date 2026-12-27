@@ -90,6 +90,13 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "memory",
         cut: dream_reconcile_cut,
     },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(
+            RecoverySlot::CompletionSubscriberRecovery,
+        )],
+        family: "agents",
+        cut: crate::completion_delivery::native::cut_active,
+    },
     // The web-chat start (#27031). Dormant: CP-WAVE3-CUT activates it, after #26936(b) registers
     // the native step; an active cut without that registration fails the slot (D-27031-2).
     OwnerRow {
@@ -130,6 +137,11 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         )],
         family: "hooks",
         cut: hook_inbox_cut,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::WakeReplayOpen)],
+        family: crate::wake_host::replay::FAMILY,
+        cut: crate::wake_host::replay::owner_cut,
     },
     // The Native AI family's activation runs its own endpoint health owner.
     OwnerRow {
