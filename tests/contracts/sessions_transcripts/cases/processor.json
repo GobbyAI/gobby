@@ -421,7 +421,8 @@
                   "message_count": 5,
                   "turn_count": 1,
                   "tool_call_count": 1,
-                  "last_assistant_content": "Widget step 0 done."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done."
                 },
                 "outcome": "ok"
               }
@@ -771,7 +772,8 @@
                   "message_count": 7,
                   "turn_count": 2,
                   "tool_call_count": 1,
-                  "last_assistant_content": "Widget step 0 done."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done."
                 },
                 "outcome": "ok"
               }
@@ -1333,7 +1335,8 @@
                   "message_count": 21,
                   "turn_count": 2,
                   "tool_call_count": 9,
-                  "last_assistant_content": "Compacting."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Compacting."
                 },
                 "outcome": "ok"
               }
@@ -1601,7 +1604,8 @@
                   "message_count": 2,
                   "turn_count": 1,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Widget step 0 done."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done."
                 },
                 "outcome": "ok"
               }
@@ -1773,7 +1777,8 @@
                   "message_count": 3,
                   "turn_count": 2,
                   "tool_call_count": 0,
-                  "last_assistant_content": "late"
+                  "new_assistant_content": "late",
+                  "refreshed_assistant_content": null
                 },
                 "outcome": "ok"
               }
@@ -1945,7 +1950,8 @@
                   "message_count": 5,
                   "turn_count": 3,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Widget step 0 done."
+                  "new_assistant_content": "Widget step 0 done.",
+                  "refreshed_assistant_content": null
                 },
                 "outcome": "ok"
               }
@@ -2296,7 +2302,8 @@
                   "message_count": 6,
                   "turn_count": 3,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Widget step 2 done."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 2 done."
                 },
                 "outcome": "ok"
               }
@@ -2450,7 +2457,8 @@
                   "message_count": 2,
                   "turn_count": 1,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Widget step 0 done."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done."
                 },
                 "outcome": "ok"
               }
@@ -2604,7 +2612,8 @@
                   "message_count": 2,
                   "turn_count": 1,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Widget step 0 done."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done."
                 },
                 "outcome": "ok"
               }
@@ -2841,7 +2850,8 @@
                   "message_count": 1,
                   "turn_count": 0,
                   "tool_call_count": 0,
-                  "last_assistant_content": null
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": null
                 },
                 "outcome": "ok"
               }
@@ -3350,7 +3360,8 @@
                   "message_count": 2,
                   "turn_count": 1,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Widget step 0 done."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 0 done."
                 },
                 "outcome": "ok"
               }
@@ -3895,7 +3906,8 @@
                   "message_count": 2,
                   "turn_count": 1,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Final answer text."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Final answer text."
                 },
                 "outcome": "ok"
               },
@@ -4074,7 +4086,8 @@
                   "message_count": 4,
                   "turn_count": 2,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Second reply."
+                  "new_assistant_content": "Second reply.",
+                  "refreshed_assistant_content": null
                 },
                 "outcome": "ok"
               }
@@ -4504,7 +4517,8 @@
                   "message_count": 4,
                   "turn_count": 2,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Widget step 1 done."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget step 1 done."
                 },
                 "outcome": "ok"
               }
@@ -6424,7 +6438,8 @@
                   "message_count": 5,
                   "turn_count": 2,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Mirrored reply."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Mirrored reply."
                 },
                 "outcome": "ok"
               }

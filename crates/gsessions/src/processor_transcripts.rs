@@ -512,7 +512,7 @@ fn parse_batch(
     let messages = || {
         records.iter().filter_map(|record| match record {
             TranscriptRecord::Message(message) => Some(message),
-            TranscriptRecord::ToolEvent(_) => None,
+            TranscriptRecord::ToolEvent(_) | TranscriptRecord::GroupEnd => None,
         })
     };
     let has_message = messages().any(|message| message.content_type != "session_title");

@@ -242,6 +242,7 @@
           "next_parser_index": 21,
           "next_raw_line_no": 6,
           "safe_to_start_event": true,
+          "last_group_closed": false,
           "logical_size": null,
           "parser_state": {}
         }
@@ -261,7 +262,7 @@
           "<sha256 of source path>.gobby-index.json.lock"
         ],
         "sidecar": {
-          "schema_version": 6,
+          "schema_version": 7,
           "source_path": "<home>/transcripts/sidecar.jsonl",
           "source_device": "<source_device>",
           "source_inode": "<source_inode>",
@@ -352,12 +353,13 @@
           "next_parser_index": 21,
           "next_raw_line_no": 6,
           "safe_to_start_event": true,
+          "last_group_closed": false,
           "logical_size": null,
           "parser_state": {},
           "post_pass_adjustments": []
         },
         "checkpoint": {
-          "schema_version": 6,
+          "schema_version": 7,
           "source_path": "<home>/transcripts/sidecar.jsonl",
           "source_device": "<source_device>",
           "source_inode": "<source_inode>",
@@ -459,6 +461,7 @@
           "next_parser_index": 21,
           "next_raw_line_no": 6,
           "safe_to_start_event": true,
+          "last_group_closed": false,
           "logical_size": null,
           "parser_state": {}
         },
@@ -596,6 +599,7 @@
           "next_parser_index": 12,
           "next_raw_line_no": 12,
           "safe_to_start_event": true,
+          "last_group_closed": false,
           "logical_size": null,
           "parser_state": {}
         },
@@ -719,6 +723,7 @@
           "next_parser_index": 12,
           "next_raw_line_no": 12,
           "safe_to_start_event": true,
+          "last_group_closed": false,
           "logical_size": null,
           "parser_state": {}
         },
