@@ -3995,15 +3995,33 @@ fn a_node_tool_call_fails_closed_on_the_unbound_checkout() -> Result<()> {
     });
     let delivery = Delivery::claude("pre-tool-use", node()?, input);
     let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    let response = claude_render(HookResponse {
+        decision: HookDecision::Deny,
+        reason: Some(
+            "Gobby could not read the checkout of this shell command, so the call was blocked. \
+             Trying again may help."
+                .to_owned(),
+        ),
+        ..HookResponse::default()
+    });
+    let text = json!(response).to_string();
+    assert!(gobby_ingress::encodes_denial(&response), "{text}");
+    assert!(!text.contains(NODE), "the answer names the machine: {text}");
+    assert!(
+        !text.contains("CheckoutReadUnavailable"),
+        "the answer carries the error: {text}"
+    );
     assert_eq!(
         outcome,
-        Err(AdapterExecutionError::Failed {
-            message: format!(
-                "Claude tool normalization failed: Read(Unavailable(CheckoutReadUnavailable \
-                 {{ code: ChannelClosed, machine_id: {NODE} }}))"
-            ),
+        Ok(AdapterOutcome {
+            response,
+            evaluated: false,
+            credential: None,
+            hold: None,
+            notice: None,
         })
     );
+    assert_eq!(pass.seen(), None, "the rule pass ran");
     Ok(())
 }
 
