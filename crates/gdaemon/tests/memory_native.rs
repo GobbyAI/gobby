@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use gobby_core::bootstrap::{parse_hub_database_bootstrap, read_hub_database_bootstrap_file};
@@ -380,6 +380,10 @@ for path in paths:
         result.setdefault("step", "compare_case")
         result["exchange"] = (evidence.exchange if result["outcome"] == "recorder_error" else
                               {key: value for key, value in evidence.exchange.items() if key != "body"})
+        body = evidence.exchange.get("body")
+        if (evidence.exchange.get("path") == "/api/memories/invalidate" and
+            isinstance(body, dict) and "vectors_error" in body):
+            result["vectors_error"] = body["vectors_error"]
     result = registry.redact(http_corpus.redact_secrets(result))
     receipt = json.dumps({"name": name, **result})
     if registry.remaining_hits(receipt):
@@ -899,9 +903,12 @@ pub(super) struct MemoryDependencies {
     vectors: Arc<Mutex<MemoryCollection>>,
 }
 
+#[derive(Debug, Default)]
 struct MemoryCollection {
     exists: bool,
     deletes: Vec<String>,
+    point_deletes: Vec<(String, bool)>,
+    unmatched: Vec<(String, String)>,
 }
 
 impl MemoryDependencies {
@@ -923,7 +930,7 @@ impl MemoryDependencies {
         })?;
         let vectors = Arc::new(Mutex::new(MemoryCollection {
             exists: true,
-            deletes: Vec::new(),
+            ..MemoryCollection::default()
         }));
         let routes = dependency_routes(Arc::clone(&vectors));
         let server = runtime.spawn(async move {
@@ -1053,6 +1060,17 @@ fn dependency_routes(vectors: Arc<Mutex<MemoryCollection>>) -> Router {
             get(|| async { Json(json!({"status": "ok", "result": {"collections": []}})) }),
         )
         .route(
+            "/collections/{collection}/exists",
+            get(
+                |State(vectors): State<Arc<Mutex<MemoryCollection>>>,
+                 AxumPath(name): AxumPath<String>| async move {
+                    let exists = name != MEMORY_COLLECTION
+                        || vectors.lock().expect("collection state").exists;
+                    Json(json!({"status": "ok", "result": {"exists": exists}}))
+                },
+            ),
+        )
+        .route(
             "/collections/{collection}",
             get(
                 |State(vectors): State<Arc<Mutex<MemoryCollection>>>,
@@ -1068,8 +1086,13 @@ fn dependency_routes(vectors: Arc<Mutex<MemoryCollection>>) -> Router {
                     (
                         StatusCode::OK,
                         Json(json!({"status": "ok", "result": {
-                            "status": "green", "points_count": 0, "indexed_vectors_count": 0,
-                            "config": {"params": {"vectors": {"size": 3, "distance": "Cosine"}}},
+                            "status": "green", "optimizer_status": "ok", "segments_count": 1,
+                            "points_count": 0, "indexed_vectors_count": 0, "payload_schema": {},
+                            "config": {
+                                "params": {"vectors": {"size": 3, "distance": "Cosine"}},
+                                "hnsw_config": {"m": 16, "ef_construct": 100, "full_scan_threshold": 10000},
+                                "optimizer_config": {"default_segment_number": 1, "flush_interval_sec": 5},
+                            },
                         }})),
                     )
                 },
@@ -1120,7 +1143,29 @@ fn dependency_routes(vectors: Arc<Mutex<MemoryCollection>>) -> Router {
         )
         .route(
             "/collections/{collection}/points/delete",
-            post(|| async { Json(json!({"status": "ok", "result": {"status": "completed"}})) }),
+            post(
+                |State(vectors): State<Arc<Mutex<MemoryCollection>>>,
+                 uri: Uri,
+                 Json(body): Json<Value>| async move {
+                    let global = body.get("filter") == Some(&json!({"must": []}));
+                    vectors
+                        .lock()
+                        .expect("collection state")
+                        .point_deletes
+                        .push((uri.path().to_owned(), global));
+                    Json(json!({"status": "ok", "result": {"status": "completed"}}))
+                },
+            ),
+        )
+        .fallback(
+            |State(vectors): State<Arc<Mutex<MemoryCollection>>>, request: Request| async move {
+                let mut vectors = vectors.lock().expect("collection state");
+                vectors.unmatched.push((
+                    request.method().to_string(),
+                    request.uri().path().to_owned(),
+                ));
+                StatusCode::NOT_FOUND
+            },
         )
         .with_state(vectors)
 }
@@ -1430,7 +1475,19 @@ fn replay_without_worker(
     );
     serve.assert_backend_off();
     serve.stop()?;
-    result
+    let failures = result?;
+    if matches!(scope, ReplayScope::Isolated(INVALIDATE)) {
+        let vectors = dependencies.vectors.lock().expect("collection state");
+        assert!(
+            failures.is_empty(),
+            "Native invalidate receipts: {failures:?}\nQdrant requests: {vectors:?}"
+        );
+        assert!(
+            matches!(vectors.point_deletes.as_slice(), [(_, true)]) && vectors.deletes.is_empty(),
+            "Native invalidate must clear all points and preserve the collection: {vectors:?}"
+        );
+    }
+    Ok(failures)
 }
 
 fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
@@ -1548,9 +1605,12 @@ fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
     );
     gateway.teardown();
     let failures = result?;
-    assert!(failures.is_empty(), "Proxy memory receipts: {failures:?}");
+    let vectors = dependencies.vectors.lock().expect("collection state");
+    assert!(
+        failures.is_empty(),
+        "Proxy memory receipts: {failures:?}\nQdrant requests: {vectors:?}"
+    );
     if matches!(scope, ReplayScope::Isolated(INVALIDATE)) {
-        let vectors = dependencies.vectors.lock().expect("collection state");
         assert_eq!(
             vectors.deletes,
             [MEMORY_COLLECTION.to_owned()],
