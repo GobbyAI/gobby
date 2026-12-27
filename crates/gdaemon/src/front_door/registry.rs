@@ -39,7 +39,7 @@ use super::surfaces::{
     MachinesFamily, NodeChannelFamily, NodeInternalFamily, RuntimeChallengeFamily, WsBridgeFamily,
     WsNativeFamily,
 };
-use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
+use super::{FrontDoorState, health::HealthFamily, nodehub::NodeHubFamily, routes::TerminalFamily};
 use crate::admin_lifecycle::AdminLifecycleFamily;
 use crate::auth_family::AUTH;
 use crate::startup::family::StartupProgressFamily;
@@ -81,6 +81,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &HealthFamily,
     &HooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &MEMORY,
+    &NodeHubFamily,
     &OBS,
     &PIPELINES,
     &PROJECTS,
