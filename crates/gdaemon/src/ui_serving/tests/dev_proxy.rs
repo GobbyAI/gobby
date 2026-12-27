@@ -23,8 +23,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 use super::hmr::{
-    Answer, Dial, Head, ReservedVitePort, Vite, assert_waited, available_loopbacks, skip, v4,
-    within,
+    Answer, Dial, Head, Vite, assert_unused_vite_port, assert_waited, available_loopbacks, skip,
+    unused_vite_port, v4, within,
 };
 use crate::ui_serving::dev_proxy;
 
@@ -880,8 +880,9 @@ async fn client_disconnect_499() {
 /// A connection nobody takes is `httpx.ConnectError` (`_app_ui.py:264-266`).
 #[tokio::test]
 async fn upstream_down_502() {
-    let unbound = ReservedVitePort::new(v4());
-    let answered = answer(ask(get("/x"), unbound.port())).await;
+    let port = unused_vite_port();
+    assert_unused_vite_port(port).await;
+    let answered = answer(ask(get("/x"), port)).await;
     assert_eq!(answered.text(), UNAVAILABLE);
 }
 
