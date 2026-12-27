@@ -203,6 +203,71 @@ async def test_fallback_can_use_the_same_terminal_after_native_batch(
     fallback.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_fallback", [False, True], ids=["ready", "pre-write-stall"])
+async def test_independent_fallback_runs_while_native_ack_is_held(
+    monkeypatch: pytest.MonkeyPatch,
+    hold_fallback: bool,
+) -> None:
+    native = replace(make_memory_terminal(backend="native"), session_id=READY_ID)
+    fallback = replace(make_memory_terminal(backend="native"), session_id=SLOW_ID)
+    sessions = {
+        READY_ID: _Session(READY_ID, NATIVE_TERMINAL_CONTEXT, project_id=native.project_id),
+        SLOW_ID: _Session(
+            SLOW_ID, NATIVE_TERMINAL_CONTEXT, agent_depth=1, project_id=fallback.project_id
+        ),
+    }
+    store = MemoryTerminalStore(native)
+    store.rows[fallback.id] = fallback
+    dispatcher, sender = _dispatcher_with_store(sessions, store, _empty_composer)
+    wake_batch.bind_wake_dispatch_timeout(dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_ms)
+    release_ack = asyncio.Event()
+    locks = _ComposerLocks()
+    fallback_sender = AsyncMock()
+    retry = MagicMock()
+
+    async def write(targets: list[NativeWakeTarget]) -> list[dict[str, Any]]:
+        wake_batch.mark_wake_dispatch([target.session_id for target in targets])
+        await release_ack.wait()
+        return await _deliver(targets)
+
+    async def gate(_session_id: str, *_args: Any) -> None:
+        if hold_fallback:
+            await release_ack.wait()
+
+    sender.side_effect = write
+    _track_deliveries(dispatcher, monkeypatch)
+    monkeypatch.setattr("gobby.terminals.composer_lock._coordinator", locks)
+    monkeypatch.setattr("gobby.events.wake_batch.target_gate", AsyncMock(return_value=None))
+    fallback_gate = AsyncMock(side_effect=gate)
+    monkeypatch.setattr("gobby.events.wake.target_gate", fallback_gate)
+    monkeypatch.setattr(dispatcher, "_terminal_sender", fallback_sender)
+    monkeypatch.setattr(dispatcher, "_schedule_composer_retry", retry)
+
+    try:
+        native_result, fallback_result = await asyncio.wait_for(
+            dispatcher.dispatch_live_wakes([READY_ID, SLOW_ID]), 4
+        )
+        assert native_result["indeterminate"] is True
+        assert fallback_result["delivered"] is not hold_fallback
+        assert not fallback_result.get("indeterminate")
+        assert locks.logical_action_lock(native.id).locked()
+    finally:
+        release_ack.set()
+        async with asyncio.timeout(2), composer_action_lock(native.id):
+            pass
+
+    assert _sent_session_ids(sender) == [READY_ID]
+    fallback_gate.assert_awaited_once()
+    if hold_fallback:
+        assert fallback_result["decline_reason"] == "wake_dispatch_deadline"
+        fallback_sender.assert_not_awaited()
+        retry.assert_called_once_with(SLOW_ID)
+    else:
+        fallback_sender.assert_awaited_once()
+        retry.assert_not_called()
+
+
 class _HeldBatch:
     """A two-recipient batch whose first recipient's composer probe waits for release."""
 
@@ -274,6 +339,80 @@ async def test_stuck_probe_is_withheld_and_releases_other_recipient(
 
 
 @pytest.mark.asyncio
+async def test_deadline_followup_also_releases_the_session_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatcher, _ = _dispatcher([SLOW_ID], _empty_composer)
+    wake_batch.bind_wake_dispatch_timeout(dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_ms)
+    retry_probe_cancelled = asyncio.Event()
+    retry_backoff = asyncio.Event()
+    wait_for_probe = asyncio.Event()
+
+    async def stuck_probe(_session_id: str, *, require_unread: bool = False) -> dict[str, Any]:
+        try:
+            await wait_for_probe.wait()
+        finally:
+            if require_unread:
+                retry_probe_cancelled.set()
+        raise AssertionError("the stuck probe should be cancelled")
+
+    async def wait_for_retry(_delay: float) -> None:
+        if probe.await_count >= 2:
+            await retry_backoff.wait()
+
+    probe = AsyncMock(side_effect=stuck_probe)
+    monkeypatch.setattr(dispatcher, "_dispatch_live_wake_unlocked", probe)
+    monkeypatch.setattr(dispatcher, "_composer_retry_wait", wait_for_retry)
+    outcome = await asyncio.wait_for(wake_batch.dispatch_mailbox_wake(dispatcher, SLOW_ID), 4)
+    retry = dispatcher._composer_retries[SLOW_ID]
+    try:
+        assert outcome["skipped"] == "wake_dispatch_deadline"
+        assert outcome["decline_reason"] == "wake_dispatch_deadline"
+        await asyncio.wait_for(retry_probe_cancelled.wait(), 4)
+        assert not dispatcher._live_wake_locks[SLOW_ID].locked()
+        assert probe.await_count == 2
+        probe.assert_awaited_with(SLOW_ID, require_unread=True)
+    finally:
+        retry.cancel()
+        await asyncio.gather(retry, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_deferred_refresh_releases_the_session_lock_at_the_dispatch_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatcher, _ = _dispatcher([SLOW_ID], _empty_composer)
+    wake_batch.bind_wake_dispatch_timeout(dispatcher, SHORT_DISPATCH.wake_dispatch_timeout_ms)
+    cancelled = asyncio.Event()
+    wait_for_probe = asyncio.Event()
+
+    async def stuck_probe(_session_id: str, *, require_unread: bool) -> dict[str, Any]:
+        assert require_unread
+        try:
+            await wait_for_probe.wait()
+        finally:
+            cancelled.set()
+        raise AssertionError("the stuck probe should be cancelled")
+
+    probe = AsyncMock(side_effect=stuck_probe)
+    refresh = AsyncMock()
+    followup = MagicMock()
+    monkeypatch.setattr(dispatcher, "_dispatch_live_wake_unlocked", probe)
+    monkeypatch.setattr(dispatcher, "_lifecycle_refresh", refresh)
+    monkeypatch.setattr(dispatcher, "_reconcile_idle_prompt", AsyncMock(return_value="idle"))
+    monkeypatch.setattr(dispatcher, "_schedule_wake_followup", followup)
+
+    await asyncio.wait_for(dispatcher._refresh_and_retry_wake(SLOW_ID), 4)
+    await asyncio.wait_for(cancelled.wait(), 2)
+
+    assert not dispatcher._live_wake_locks[SLOW_ID].locked()
+    refresh.assert_awaited_once_with(SLOW_ID)
+    probe.assert_awaited_once_with(SLOW_ID, require_unread=True)
+    followup.assert_called_once()
+    assert followup.call_args.args[1]["skipped"] == "wake_dispatch_deadline"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True], ids=["deadline", "caller-cancelled"])
 async def test_inflight_write_keeps_composer_locked_until_settlement(
     monkeypatch: pytest.MonkeyPatch, cancel: bool
@@ -328,6 +467,23 @@ def test_invalid_dispatch_timeout_uses_default(invalid: object) -> None:
     wake_batch.bind_wake_dispatch_timeout(dispatcher, invalid)
     default_seconds = DEFAULT_WAKE_DISPATCH_TIMEOUT_MS / 1_000
     assert wake_batch.wake_dispatch_timeout_seconds(dispatcher) == default_seconds
+
+
+@pytest.mark.asyncio
+async def test_duplicate_recipient_reuses_the_first_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatcher, sender = _dispatcher([READY_ID], _empty_composer)
+    _track_deliveries(dispatcher, monkeypatch)
+    gate = AsyncMock(return_value=None)
+    monkeypatch.setattr("gobby.events.wake_batch.target_gate", gate)
+
+    first, duplicate = await dispatcher.dispatch_live_wakes([READY_ID, READY_ID])
+
+    assert first["delivered"] is True
+    assert duplicate == first
+    assert _sent_session_ids(sender) == [READY_ID]
+    gate.assert_awaited_once()
 
 
 @pytest.mark.asyncio

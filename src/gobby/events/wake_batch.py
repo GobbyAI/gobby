@@ -17,7 +17,7 @@ from gobby.config.terminal_host import (
     MAX_WAKE_DISPATCH_TIMEOUT_MS,
     MIN_WAKE_DISPATCH_TIMEOUT_MS,
 )
-from gobby.events.live_wake import wake_debounced_result, wake_failure
+from gobby.events.live_wake import normalize_live_wake_result, wake_debounced_result, wake_failure
 from gobby.events.wake import NativeWakeTarget, WakeDispatcher
 from gobby.events.wake_target import target_gate
 from gobby.terminals.composer_lock import composer_action_lock
@@ -88,12 +88,14 @@ def _deadline_result(session_id: str, *, started: bool = False) -> dict[str, Any
     }
 
 
-def _cancel_pending_retries(dispatcher: WakeDispatcher, session_id: str) -> None:
+def _cancel_pending_retries(
+    dispatcher: WakeDispatcher, session_id: str, *, except_task: asyncio.Task[Any] | None = None
+) -> None:
     # A previous withheld result may already have queued a retry for this
     # unread mailbox. It must not replay a write whose outcome is unknown.
     for retries in (dispatcher._composer_retries, dispatcher._deferred_refreshes):
         task = retries.get(session_id)
-        if task is not None:
+        if task is not None and task is not except_task:
             task.cancel()
 
 
@@ -136,7 +138,7 @@ async def dispatch_mailbox_wake(
 ) -> dict[str, Any]:
     """Bound the existing singleton entry point without changing its routing."""
     if not isinstance(dispatcher, WakeDispatcher):
-        return await dispatcher.dispatch_live_wake(session_id)
+        return normalize_live_wake_result(await dispatcher.dispatch_live_wake(session_id))
 
     async def dispatch() -> dict[str, Any]:
         result = await dispatcher.dispatch_live_wake(session_id)
@@ -153,7 +155,7 @@ async def dispatch_mailbox_wake(
             _cancel_pending_retries(dispatcher, session_id)
         else:
             dispatcher._schedule_wake_followup(session_id, result)
-    return result
+    return normalize_live_wake_result(result)
 
 
 @contextmanager
@@ -307,30 +309,38 @@ async def dispatch_live_wakes(
     if not session_ids:
         return []
     timeout = wake_dispatch_timeout_seconds(dispatcher)
-    deadline = asyncio.get_running_loop().time() + timeout
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    unique_sessions = list(dict.fromkeys(session_ids))
     results: dict[str, dict[str, Any]] = {}
-    attempt = _DispatchAttempt(session_ids)
-    fallback = await _await_dispatch(
-        _dispatch_native(dispatcher, session_ids, results, timeout / 4), attempt, deadline
-    )
-    if fallback is not None:
-        async with asyncio.TaskGroup() as group:
-            fallback_tasks = {
-                session_id: group.create_task(_bounded_fallback(dispatcher, session_id, deadline))
-                for session_id in fallback
-            }
-        for session_id, task in fallback_tasks.items():
-            results[session_id] = task.result()
-    outcomes = []
-    for session_id in session_ids:
-        result = results.get(session_id)
-        if result is None:
+    attempt = _DispatchAttempt(unique_sessions)
+    fallback_ready: asyncio.Future[dict[str, None]] = loop.create_future()
+
+    async def dispatch_fallback(session_id: str) -> None:
+        results[session_id] = await _bounded_fallback(dispatcher, session_id, deadline)
+
+    async def start_fallbacks(group: asyncio.TaskGroup) -> None:
+        for session_id in await fallback_ready:
+            group.create_task(dispatch_fallback(session_id))
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(start_fallbacks(group))
+        try:
+            await _await_dispatch(
+                _dispatch_native(dispatcher, unique_sessions, results, timeout / 4, fallback_ready),
+                attempt,
+                deadline,
+            )
+        finally:
+            if not fallback_ready.done():
+                fallback_ready.set_result({})
+    for session_id in unique_sessions:
+        if session_id not in results:
             started = session_id in attempt.started
-            result = _deadline_result(session_id, started=started)
+            results[session_id] = _deadline_result(session_id, started=started)
             if started:
                 _cancel_pending_retries(dispatcher, session_id)
-        outcomes.append(result)
-    return outcomes
+    return [results[session_id] for session_id in session_ids]
 
 
 def _session_lock(dispatcher: WakeDispatcher, session_id: str) -> asyncio.Lock:
@@ -346,7 +356,8 @@ async def _dispatch_native(
     session_ids: list[str],
     results: dict[str, dict[str, Any]],
     step_timeout: float,
-) -> dict[str, None]:
+    fallback_ready: asyncio.Future[dict[str, None]],
+) -> None:
     concurrent = in_notice_dispatch()
     loop = asyncio.get_running_loop()
     held_sessions: dict[str, asyncio.Lock] = {}
@@ -358,7 +369,7 @@ async def _dispatch_native(
 
     async with AsyncExitStack() as stack:
         lock_deadline = loop.time() + step_timeout
-        for session_id in sorted(set(session_ids)):
+        for session_id in sorted(session_ids):
             lock = _session_lock(dispatcher, session_id)
             try:
                 async with asyncio.timeout_at(lock_deadline):
@@ -380,13 +391,16 @@ async def _dispatch_native(
         unlocked_sessions = [session_id for session_id in session_ids if session_id not in results]
         unlocked = await _in_order(unlocked_sessions, prepare, concurrent=concurrent)
         targets = {str(step.terminal.id) for step in unlocked if isinstance(step, _Candidate)}
+        composer_locks: dict[str, AsyncExitStack] = {}
         busy: set[str] = set()
         lock_deadline = loop.time() + step_timeout
         for terminal_id in sorted(targets):
             try:
                 async with asyncio.timeout_at(lock_deadline):
                     # The owned task keeps this lock from the probe through ACK.
-                    await stack.enter_async_context(composer_action_lock(terminal_id))
+                    lock_stack = await stack.enter_async_context(AsyncExitStack())
+                    await lock_stack.enter_async_context(composer_action_lock(terminal_id))
+                    composer_locks[terminal_id] = lock_stack
             except TimeoutError:
                 busy.add(terminal_id)
 
@@ -413,32 +427,57 @@ async def _dispatch_native(
             elif isinstance(outcome, dict):
                 results[session_id] = outcome
 
+        # Let independent fallbacks proceed while the native host owes an ACK.
+        # A fallback sharing a native terminal still waits on its composer lock.
+        native_sessions = {target.session_id for target in native_targets}
+        for session_id in unlocked_sessions:
+            if session_id not in native_sessions:
+                release_session(session_id)
+        native_terminals = {target.terminal_id for target in native_targets}
+        for terminal_id, lock_stack in composer_locks.items():
+            if terminal_id not in native_terminals:
+                await lock_stack.aclose()
+        if not fallback_ready.done():
+            fallback_ready.set_result(fallback)
         if native_targets:
-            native_sessions = {target.session_id for target in native_targets}
-            for session_id in unlocked_sessions:
-                if session_id not in native_sessions:
-                    release_session(session_id)
             for result in await _send_native(dispatcher, native_targets):
                 session_id = str(result["session_id"])
                 if result.get("indeterminate") is True:
                     _cancel_pending_retries(dispatcher, session_id)
                 results[session_id] = result
 
-    return fallback
+
+async def dispatch_mailbox_retry(
+    dispatcher: WakeDispatcher, session_id: str, *, on_locked: Callable[[], None] | None = None
+) -> dict[str, Any]:
+    """Retry an unread mailbox through the same bounded dispatch as a fallback."""
+    deadline = asyncio.get_running_loop().time() + wake_dispatch_timeout_seconds(dispatcher)
+    return await _bounded_fallback(
+        dispatcher, session_id, deadline, require_unread=True, on_locked=on_locked
+    )
 
 
 async def _bounded_fallback(
-    dispatcher: WakeDispatcher, session_id: str, deadline: float
+    dispatcher: WakeDispatcher,
+    session_id: str,
+    deadline: float,
+    *,
+    require_unread: bool = False,
+    on_locked: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     # Each fallback obtains its own session and composer locks and re-reads state.
-    # Its composer can be one of the terminals the native batch just released.
     attempt = _DispatchAttempt((session_id,))
+    retry_task = asyncio.current_task() if require_unread else None
     if asyncio.get_running_loop().time() < deadline:
-        result = await _await_dispatch(_send_fallback(dispatcher, session_id), attempt, deadline)
+        result = await _await_dispatch(
+            _send_fallback(dispatcher, session_id, require_unread, retry_task, on_locked),
+            attempt,
+            deadline,
+        )
         if result is not None:
             return result
     if attempt.started:
-        _cancel_pending_retries(dispatcher, session_id)
+        _cancel_pending_retries(dispatcher, session_id, except_task=retry_task)
     return _deadline_result(session_id, started=bool(attempt.started))
 
 
@@ -506,16 +545,25 @@ async def _send_batch(
 async def _send_fallback(
     dispatcher: WakeDispatcher,
     session_id: str,
+    require_unread: bool,
+    retry_task: asyncio.Task[Any] | None,
+    on_locked: Callable[[], None] | None,
 ) -> dict[str, Any]:
     try:
         async with _session_lock(dispatcher, session_id):
-            result = await dispatcher._dispatch_live_wake_unlocked(session_id)
+            if on_locked is not None:
+                on_locked()
+            result = await dispatcher._dispatch_live_wake_unlocked(
+                session_id, require_unread=require_unread
+            )
             if result.get("indeterminate") is True:
-                _cancel_pending_retries(dispatcher, session_id)
+                _cancel_pending_retries(dispatcher, session_id, except_task=retry_task)
             return result
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        if require_unread:
+            raise
         logger.warning("Wake dispatch failed for session %s", session_id, exc_info=True)
         return wake_failure(
             session_id,

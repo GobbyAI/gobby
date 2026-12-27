@@ -394,18 +394,13 @@ class WakeDispatcher:
         task.add_done_callback(forget)
 
     async def _retry_withheld_wake(self, session_id: str) -> None:
+        from gobby.events.wake_batch import dispatch_mailbox_retry
+
         delay = COMPOSER_RETRY_BASE_SECONDS
         await self._composer_retry_wait(delay)
         while True:
-            lock = self._live_wake_locks.get(session_id)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._live_wake_locks[session_id] = lock
             try:
-                async with lock:
-                    result = await self._dispatch_live_wake_unlocked(
-                        session_id, require_unread=True
-                    )
+                result = await dispatch_mailbox_retry(self, session_id)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -460,6 +455,8 @@ class WakeDispatcher:
         )
 
     async def _refresh_and_retry_wake(self, session_id: str) -> None:
+        from gobby.events.wake_batch import dispatch_mailbox_retry
+
         assert self._lifecycle_refresh is not None
         # Phase marks: refresh, idle-prompt reconcile, lock wait, dispatch. The
         # four phases tile the span, so their sum is duration_ms.
@@ -488,20 +485,22 @@ class WakeDispatcher:
                 exc_info=True,
             )
         reconciled = time.monotonic()
-        lock = self._live_wake_locks.get(session_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._live_wake_locks[session_id] = lock
+        locked: float | None = None
+
+        def mark_locked() -> None:
+            nonlocal locked
+            locked = time.monotonic()
+
         try:
-            async with lock:
-                locked = time.monotonic()
-                result = await self._dispatch_live_wake_unlocked(session_id, require_unread=True)
+            result = await dispatch_mailbox_retry(self, session_id, on_locked=mark_locked)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.warning("Deferred wake failed for session %s", session_id, exc_info=True)
             return
         finished = time.monotonic()
+        if locked is None:
+            locked = finished
         skipped = result.get("skipped")
         # The refresh may have idled the row only to find a composer that was
         # not confirmed empty: the withheld message still owes a retry.
