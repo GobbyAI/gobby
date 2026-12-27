@@ -1530,8 +1530,11 @@ fn replay_without_worker(
             "Native invalidate receipts: {failures:?}\nQdrant requests: {vectors:?}"
         );
         assert!(
-            matches!(vectors.point_deletes.as_slice(), [(_, true)]) && vectors.deletes.is_empty(),
-            "Native invalidate must clear all points and preserve the collection: {vectors:?}"
+            matches!(
+                vectors.point_deletes.as_slice(),
+                [(path, true)] if path == "/collections/memories/points/delete"
+            ) && vectors.deletes.is_empty(),
+            "Native invalidate must clear all points in the memories collection and preserve it: {vectors:?}"
         );
     }
     Ok(failures)
