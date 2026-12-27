@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use super::hook_definition_reads;
 use anyhow::Result;
-use gobby_core::capabilities::holds_capability;
+use axum::http::StatusCode;
+use gobby_core::admission::AgentClaims;
+use gobby_core::capabilities::ACTIVATE_DAEMON;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -12,7 +14,14 @@ use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::condition::rule_queries::{
     DefinitionRecord, InvalidDefinition, RuleSelection,
 };
+use serde_json::json;
 use uuid::Uuid;
+
+use crate::admin_lifecycle::bodies::MANAGED_ACTIVATION_REFUSED;
+use crate::admin_lifecycle::native_activation::DefinitionActivationCapability;
+use crate::admin_lifecycle::ports::{
+    ActivationCapabilityPort, CapabilityDecision, VerifiedActivation,
+};
 
 const PROJECT: Uuid = Uuid::from_u128(111);
 const OTHER_PROJECT: Uuid = Uuid::from_u128(112);
@@ -236,12 +245,14 @@ async fn session_definition_resolves_activation_permission() -> Result<()> {
                FROM agent_definitions WHERE name = 'fixture-off' AND project_id IS NOT NULL;"#,
         )
         .await?;
-    let mut reads = (hook_definition_reads(pool))();
-    for (session, expected) in [
-        (311, Some("activate_daemon")),
-        (312, Some("*")),
-        (313, None), // The disabled project definition shadows the enabled global one.
-        (314, None), // The selected definition body is invalid.
+    let reader = hook_definition_reads(pool);
+    let mut reads = reader();
+    let port = DefinitionActivationCapability(reader);
+    for (session, project, expected) in [
+        (311, PROJECT, Some(ACTIVATE_DAEMON)),
+        (312, OTHER_PROJECT, Some("*")),
+        (313, PROJECT, None), // The disabled project definition shadows the enabled global one.
+        (314, PROJECT, None), // The selected definition body is invalid.
     ] {
         let session = Uuid::from_u128(session).to_string();
         let definition = reads.session_definition(&session).await.unwrap();
@@ -252,9 +263,30 @@ async fn session_definition_resolves_activation_permission() -> Result<()> {
                 .as_deref(),
             "session {session}"
         );
+        let activation = VerifiedActivation {
+            claims: AgentClaims {
+                kind: "agent_run".into(),
+                session_id: session.clone(),
+                project_id: project.to_string(),
+                machine_id: MACHINE.to_string(),
+                agent_run_id: Some(Uuid::from_u128(411).to_string()),
+                managed_execution_id: None,
+                iat: 0,
+                exp: i64::MAX,
+            },
+            operation: "restart",
+        };
+        let decision = if expected.is_some() {
+            CapabilityDecision::Allowed
+        } else {
+            CapabilityDecision::Refused {
+                status: StatusCode::FORBIDDEN,
+                body: json!({"detail": MANAGED_ACTIVATION_REFUSED}),
+            }
+        };
         assert_eq!(
-            definition.is_some_and(|row| holds_capability(&row.capabilities, "activate_daemon")),
-            expected.is_some(),
+            port.decide(&activation).await,
+            Ok(decision),
             "session {session}"
         );
     }

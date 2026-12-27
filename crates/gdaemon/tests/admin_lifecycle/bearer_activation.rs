@@ -96,10 +96,6 @@ async fn bearer_activation_admits_live_capability() {
         let request = seat_bearer(Request::post(path))
             .body(Body::empty())
             .unwrap();
-        let header = request.headers()[AUTHORIZATION]
-            .to_str()
-            .unwrap()
-            .to_owned();
         assert_eq!(case.admit(request, peer()).await.unwrap(), Caller::Managed);
         let seen = decide.seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the capability port decides {path}");
@@ -108,7 +104,6 @@ async fn bearer_activation_admits_live_capability() {
         assert_eq!(seen[0].claims.project_id, "proj-a");
         assert_eq!(seen[0].claims.machine_id, "machine-1");
         assert_eq!(seen[0].claims.agent_run_id.as_deref(), Some("run-1"));
-        assert!(seen[0].bearer.as_deref() == header.strip_prefix("Bearer "));
         case.assert_no_port_call();
     }
 }

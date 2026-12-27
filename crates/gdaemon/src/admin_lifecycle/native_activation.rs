@@ -1,27 +1,32 @@
-//! The signed managed activation, verified natively (R24; rulings 4fb7f84b, 1a8e0ce8 and
-//! 105a24b3). While the runtime-signed family owns the signed-request store, a signed restart is
-//! proved here, its nonce spent once, and only then is its capability decided through the narrow
-//! [`ActivationCapabilityPort`]. While it does not, and for every bearer request, the worker's
-//! `admit_managed_activation` decides unchanged.
+//! Managed activation verifies the proof before asking [`ActivationCapabilityPort`] to decide.
+//! The worker retains signed restarts while the runtime-signed family leaves the nonce store
+//! under Python ownership.
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use bytes::Bytes;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use futures_util::future::BoxFuture;
 use gobby_core::admission::AgentClaims;
+use gobby_core::capabilities::{ACTIVATE_DAEMON, holds_capability};
 use gobby_core::capability_signing_key::read_capability_signing_key;
+use gobby_core::capability_token::classify_agent_token;
 use gobby_runtime::signed::{self, SignedRequest, SignedRequests, SignedVerdict};
+use gobby_workflows::engine::native_driver::DefinitionReads;
 use serde_json::json;
 
-use super::RESTART_PATH;
+use super::admission::restart_intent_target;
+use super::bodies::MANAGED_ACTIVATION_REFUSED;
 use super::ports::{
     ActivationCapabilityPort, CapabilityDecision, ManagedActivationPort, ManagedRequest,
     ManagedVerdict, PortUnavailable, SignedHeaders, VerifiedActivation,
 };
-use crate::front_door::admission::agent::{AgentAuthority, agent_claims};
+use crate::front_door::admission::agent::{AgentAuthority, agent_claims, identity_matches_checked};
+use crate::front_door::admission::matrix::capability_allows;
+
+// Match the previous worker admission budget for the installed-definition lookup.
+const DEFINITION_READ_TIMEOUT: Duration = Duration::from_millis(4500);
 
 /// What a native signed proof reads: the store the runtime-signed family issues from, whether
 /// that family owns it, the Gobby home holding the capability signing key, and the liveness
@@ -46,8 +51,7 @@ impl SignedProof {
     }
 }
 
-/// The managed activation port: the signed form natively while the store is owned here, the
-/// worker's decision otherwise.
+/// The managed activation port with a worker fallback for Python-owned signed requests.
 pub struct NativeManagedActivation<W> {
     worker: W,
     capability: Option<Arc<dyn ActivationCapabilityPort>>,
@@ -55,7 +59,7 @@ pub struct NativeManagedActivation<W> {
 }
 
 impl<W: ManagedActivationPort> NativeManagedActivation<W> {
-    /// `capability` is `None` until its owner binds it; a signed activation then refuses.
+    /// An unbound `capability` fails closed after verification.
     pub fn new(
         worker: W,
         capability: Option<Arc<dyn ActivationCapabilityPort>>,
@@ -74,17 +78,58 @@ impl<W: ManagedActivationPort> ManagedActivationPort for NativeManagedActivation
         &self,
         request: ManagedRequest,
     ) -> BoxFuture<'_, Result<ManagedVerdict, PortUnavailable>> {
-        if !(self.proof.owner)() || request.signed.is_none() {
+        if request.signed.is_none() {
+            return Box::pin(self.admit_bearer(request));
+        }
+        if !(self.proof.owner)() {
             return self.worker.admit(request);
         }
         let Some(operation) = signed::route_operation(&request.method, &request.raw_path) else {
-            return self.worker.admit(request);
+            return Box::pin(async { Ok(rejected("signed_request_rejected")) });
         };
         Box::pin(self.admit_signed(request, operation))
     }
 }
 
 impl<W: ManagedActivationPort> NativeManagedActivation<W> {
+    async fn admit_bearer(
+        &self,
+        request: ManagedRequest,
+    ) -> Result<ManagedVerdict, PortUnavailable> {
+        let Some(bearer) = request.bearer.as_deref() else {
+            return Ok(rejected("invalid_token"));
+        };
+        let home = self.proof.home.clone();
+        let key = tokio::task::spawn_blocking(move || read_capability_signing_key(&home).ok())
+            .await
+            .map_err(|_| PortUnavailable)?;
+        let claims = match classify_agent_token(bearer, key.as_ref(), unix_now()) {
+            Ok(claims) => agent_claims(claims),
+            Err(refusal) => return Ok(rejected(refusal.code())),
+        };
+        if !restart_intent_target(&request.raw_path, &request.raw_query) {
+            return Ok(rejected("route_not_permitted"));
+        }
+        let Some(route) = capability_allows(&request.method, &request.raw_path) else {
+            return Ok(rejected("route_not_permitted"));
+        };
+        let authority = self.proof.authority.as_deref().ok_or(PortUnavailable)?;
+        if !authority
+            .liveness(&claims)
+            .await
+            .map_err(|_| PortUnavailable)?
+        {
+            return Ok(rejected("run_inactive"));
+        }
+        if !identity_matches_checked(authority, &claims, &request.identity, route.bind_identity)
+            .await
+            .map_err(|_| PortUnavailable)?
+        {
+            return Ok(rejected("identity_mismatch"));
+        }
+        self.decide(claims, "restart").await
+    }
+
     /// Proof first: the MAC verifies, the nonce is spent once and the capability is live. Only
     /// then is the capability decided, and an unbound or unreachable port refuses.
     async fn admit_signed(
@@ -135,18 +180,16 @@ impl<W: ManagedActivationPort> NativeManagedActivation<W> {
             }
             SignedVerdict::RunInactive => return Ok(rejected("run_inactive")),
         };
-        let Some(capability) = self.capability.as_ref() else {
-            return Err(PortUnavailable);
-        };
-        let bearer = key
-            .as_ref()
-            .and_then(|key| signed::signed_bearer(key, &signed_headers.payload).ok())
-            .map(|(token, _)| token);
-        let activation = VerifiedActivation {
-            claims: agent_claims(claims),
-            operation,
-            bearer,
-        };
+        self.decide(agent_claims(claims), operation).await
+    }
+
+    async fn decide(
+        &self,
+        claims: AgentClaims,
+        operation: &'static str,
+    ) -> Result<ManagedVerdict, PortUnavailable> {
+        let capability = self.capability.as_ref().ok_or(PortUnavailable)?;
+        let activation = VerifiedActivation { claims, operation };
         Ok(match capability.decide(&activation).await? {
             CapabilityDecision::Allowed => ManagedVerdict::Admitted,
             CapabilityDecision::Refused { status, body } => {
@@ -184,68 +227,39 @@ fn unix_now() -> i64 {
         .unwrap_or(i64::MAX)
 }
 
-/// The interim capability binding (ruling 105a24b3): the worker's `admit_managed_activation` in
-/// bearer form, sent only the verified capability and identity headers synthesized from its
-/// claims. CP-WAVE4-CUT rebinds the port to the AgentDefinitions seam and deletes this binding.
-pub struct WorkerActivationCapability<W>(W);
+/// The capability decision from a verified session's enabled installed definition.
+pub(crate) struct DefinitionActivationCapability(pub(crate) DefinitionReads);
 
-impl<W: ManagedActivationPort> WorkerActivationCapability<W> {
-    pub fn new(worker: W) -> Self {
-        Self(worker)
-    }
-}
-
-impl<W: ManagedActivationPort> ActivationCapabilityPort for WorkerActivationCapability<W> {
+impl ActivationCapabilityPort for DefinitionActivationCapability {
     fn decide<'a>(
         &'a self,
         activation: &'a VerifiedActivation,
     ) -> BoxFuture<'a, Result<CapabilityDecision, PortUnavailable>> {
-        let (Some(bearer), "restart") = (activation.bearer.as_ref(), activation.operation) else {
-            return Box::pin(async { Err(PortUnavailable) });
-        };
-        let Some(identity) = claimed_identity(&activation.claims) else {
-            return Box::pin(async { Err(PortUnavailable) });
-        };
-        let request = ManagedRequest {
-            method: Method::POST,
-            raw_path: RESTART_PATH.to_owned(),
-            raw_query: Bytes::new(),
-            body: Bytes::new(),
-            signed: None,
-            bearer: Some(bearer.clone()),
-            identity,
-        };
         Box::pin(async move {
-            Ok(match self.0.admit(request).await? {
-                ManagedVerdict::Admitted => CapabilityDecision::Allowed,
-                ManagedVerdict::Refused { status, body } => {
-                    CapabilityDecision::Refused { status, body }
+            let claims = &activation.claims;
+            if activation.operation == "restart"
+                && (claims.agent_run_id.is_some() || claims.managed_execution_id.is_some())
+            {
+                let mut reads = (self.0)();
+                let definition = tokio::time::timeout(
+                    DEFINITION_READ_TIMEOUT,
+                    reads.session_definition(&claims.session_id),
+                )
+                .await
+                .map_err(|_| PortUnavailable)?
+                .map_err(|_| PortUnavailable)?;
+                if definition
+                    .is_some_and(|row| holds_capability(&row.capabilities, ACTIVATE_DAEMON))
+                {
+                    return Ok(CapabilityDecision::Allowed);
                 }
+            }
+            Ok(CapabilityDecision::Refused {
+                status: StatusCode::FORBIDDEN,
+                body: json!({"detail": MANAGED_ACTIVATION_REFUSED}),
             })
         })
     }
-}
-
-/// The managed identity headers, synthesized only from the verified claims, in the order the
-/// worker reads them. Nothing the caller sent is forwarded.
-fn claimed_identity(claims: &AgentClaims) -> Option<HeaderMap> {
-    let mut headers = HeaderMap::new();
-    let fields = [
-        ("x-gobby-caller-project-id", Some(&claims.project_id)),
-        ("x-gobby-project-id", Some(&claims.project_id)),
-        ("x-gobby-session-id", Some(&claims.session_id)),
-        ("x-gobby-agent-run-id", claims.agent_run_id.as_ref()),
-        (
-            "x-gobby-managed-execution-id",
-            claims.managed_execution_id.as_ref(),
-        ),
-    ];
-    for (name, value) in fields {
-        if let Some(value) = value {
-            headers.insert(name, HeaderValue::from_str(value).ok()?);
-        }
-    }
-    Some(headers)
 }
 
 #[cfg(all(test, unix))]
