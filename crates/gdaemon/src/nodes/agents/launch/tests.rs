@@ -333,9 +333,14 @@ fn sandbox_preflight_gets_the_filtered_environment() -> Result<()> {
         &fixture.context.installation.node,
         concat!(
             "#!/bin/sh\n",
-            "[ -z \"${SYNTHETIC_DAEMON_ONLY+x}\" ] || exit 91\n",
-            "[ -z \"${CARGO_MANIFEST_DIR+x}${NEXTEST+x}${GOBBY_TEST_PROTECT+x}\" ] || exit 93\n",
-            "[ \"${TERM-}\" = xterm-256color ] || exit 92\n",
+            "failures=''\n",
+            "[ -z \"${SYNTHETIC_DAEMON_ONLY+x}\" ] || ",
+            "failures=\"$failures unfiltered-launch-map\"\n",
+            "[ -z \"${CARGO_MANIFEST_DIR+x}${NEXTEST+x}${GOBBY_TEST_PROTECT+x}\" ] || ",
+            "failures=\"$failures inherited-process-environment\"\n",
+            "[ \"${TERM-}\" = xterm-256color ] || ",
+            "failures=\"$failures missing-allowlisted-value\"\n",
+            "[ -z \"$failures\" ] || { printf '%s\\n' \"$failures\" >&2; exit 1; }\n",
         ),
     )?;
     prepared_sandbox_env(&fixture)?;
