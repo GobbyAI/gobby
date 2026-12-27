@@ -38,6 +38,8 @@ struct Comms {
     attached: Mutex<Option<Result<String, ()>>>,
     looked_up: Mutex<Vec<(Uuid, Uuid)>>,
     sent: Mutex<Vec<Value>>,
+    /// Every reply is recorded and then fails.
+    sending_fails: bool,
     typed: Mutex<Vec<Instant>>,
     /// The typing call that fails, counted from 1.
     typing_fails_at: Option<usize>,
@@ -108,6 +110,9 @@ impl ChatComms for Comms {
                 "session": session_id,
                 "metadata": metadata,
             }));
+            if self.sending_fails {
+                return Err(PlatformError);
+            }
             Ok(())
         })
     }
@@ -382,6 +387,25 @@ async fn a_failed_attachment_lookup_sends_nothing_and_fails_the_turn() {
         Err(WsSendRefused)
     );
     assert_eq!(comms.sent(), [] as [Value; 0]);
+}
+
+/// The failed message can have reached the chat, so nothing follows it.
+#[tokio::test]
+async fn a_failed_send_ends_the_turn_and_is_not_repeated() {
+    for (last, text) in [(done(), "Hi"), (error(), RAW_ERROR)] {
+        let comms = Arc::new(Comms {
+            sending_fails: true,
+            ..Comms::default()
+        });
+        let transport = ChatReplyTransport::new(comms.clone(), context(Place::Private, "hi"));
+        let send = |frame: Value| transport.send(WsFrame::Text(frame.to_string()));
+        assert_eq!(send(chunk("Hi")).await, Ok(()));
+        assert_eq!(send(last).await, Err(WsSendRefused));
+        for late in [error(), chunk("late"), done()] {
+            let _ = send(late).await;
+        }
+        assert_eq!(comms.sent(), [reply(Place::Private, text, SESSION)]);
+    }
 }
 
 /// No mirror carries an error, so an attached session's is sent too.
