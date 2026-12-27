@@ -529,8 +529,7 @@ async fn refused_mode_persist_never_prompts_under_the_previous_permissions() -> 
     Ok(())
 }
 
-#[tokio::test]
-async fn caller_reset_allows_a_new_turn_after_an_unsettled_mode() -> Result<()> {
+async fn reset_after_refused_plan_save() -> Result<Rig> {
     let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
     rig.fake.refuse_mode_persist.store(true, Ordering::SeqCst);
     set_mode(&rig, ChatMode::Plan).await?;
@@ -548,6 +547,13 @@ async fn caller_reset_allows_a_new_turn_after_an_unsettled_mode() -> Result<()> 
             .await
             .map_err(anyhow::Error::msg)?
     );
+    Ok(rig)
+}
+
+#[tokio::test]
+async fn caller_reset_allows_a_new_turn_after_an_unsettled_mode() -> Result<()> {
+    let rig = reset_after_refused_plan_save().await?;
+    let caller = &rig.connection.caller;
     rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
     rig.runtime
         .configure_caller_conversation(caller, ID, "plan", "default", PROJECT)
@@ -576,6 +582,97 @@ async fn caller_reset_allows_a_new_turn_after_an_unsettled_mode() -> Result<()> 
         rig.fake.prompt_modes.lock().unwrap().last(),
         Some(&(SECOND.into(), ChatMode::Plan))
     );
+    Ok(())
+}
+
+fn caller_turn_after_reset() -> CallerTurn {
+    CallerTurn {
+        conversation_id: ID.into(),
+        request_id: SECOND.into(),
+        content: "caller prompt after reset".into(),
+        project_id: Some(PROJECT.into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn caller_reset_saves_plan_before_the_next_launch_without_configure() -> Result<()> {
+    let rig = reset_after_refused_plan_save().await?;
+    assert_eq!(rig.fake.mode(), ChatMode::Bypass);
+    let calls_before_turn = rig.fake.calls().len();
+    rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+
+    let caller = &rig.connection.caller;
+    let call = rig.runtime.run_caller_turn(
+        caller,
+        caller_turn_after_reset(),
+        Arc::new(Output::default()),
+    );
+    let finish = async {
+        rig.fake.started.notified().await;
+        rig.fake.finish.notify_one();
+    };
+    let (call, ()) = tokio::time::timeout(WAIT, async { tokio::join!(call, finish) })
+        .await
+        .context("the caller must start again after reset without configure")?;
+    assert!(matches!(call, Ok(CallerTurnEnd::Finished)));
+    assert_eq!(
+        *rig.fake.mode_writes.lock().unwrap(),
+        [(caller.clone(), SESSION.to_owned(), ChatMode::Plan)]
+    );
+    let calls = rig.fake.calls();
+    let calls = &calls[calls_before_turn..];
+    let persist = calls.iter().position(|call| call == "persist mode");
+    let start = calls.iter().position(|call| call == "start claude");
+    assert!(
+        matches!((persist, start), (Some(persist), Some(start)) if persist < start),
+        "Plan must be saved before the successor starts: {calls:?}"
+    );
+    assert_eq!(
+        rig.fake.launch_modes.lock().unwrap().last(),
+        Some(&ChatMode::Plan)
+    );
+    assert_eq!(
+        rig.fake.prompt_modes.lock().unwrap().last(),
+        Some(&(SECOND.into(), ChatMode::Plan))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn caller_reset_refuses_launch_if_the_next_plan_save_is_refused() -> Result<()> {
+    let rig = reset_after_refused_plan_save().await?;
+    assert_eq!(rig.fake.mode(), ChatMode::Bypass);
+    let launches = rig.fake.launch_modes.lock().unwrap().len();
+    let calls_before_turn = rig.fake.calls().len();
+    let output = Arc::new(Output::default());
+    let call = rig.runtime.run_caller_turn(
+        &rig.connection.caller,
+        caller_turn_after_reset(),
+        output.clone(),
+    );
+    let call = tokio::time::timeout(WAIT, async {
+        tokio::select! {
+            result = call => Ok(result),
+            () = rig.fake.started.notified() => {
+                anyhow::bail!("the caller reset launched despite a refused Plan save")
+            }
+        }
+    })
+    .await
+    .context("the refused Plan save must settle the caller turn")??;
+    assert!(matches!(call, Ok(CallerTurnEnd::Finished)));
+    assert_eq!(rig.fake.launch_modes.lock().unwrap().len(), launches);
+    assert!(rig.fake.mode_writes.lock().unwrap().is_empty());
+    assert!(
+        rig.fake.calls()[calls_before_turn..]
+            .iter()
+            .any(|call| call == "persist mode")
+    );
+    let frames = output.0.lock().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], "chat_error");
+    assert_eq!(frames[0]["request_id"], SECOND);
     Ok(())
 }
 
