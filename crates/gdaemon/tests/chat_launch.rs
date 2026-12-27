@@ -16,7 +16,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
         database.url(),
         PoolSettings {
             max_size: 2,
-            application_name: "gobby-chat-launch-test".into(),
+            application_name: "gobby-gdaemon-chat-launch-test".into(),
             acquire_timeout: Duration::from_secs(10),
         },
     )?;
@@ -26,7 +26,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
         session_id: "32000000-0000-4000-8000-000000000002".into(),
     };
     let source = "32000000-0000-4000-8000-000000000004";
-    let mut client = pool.get().await?;
+    let client = pool.get().await?;
     client
         .batch_execute(
             "INSERT INTO users (id, email, name, password_hash)
@@ -66,7 +66,10 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
 
     // Both conversations have readable history. A guarded source request
     // must also finish while PostgreSQL would block any history read.
-    let lock = client.transaction().await?;
+    let (mut owner, connection) =
+        tokio_postgres::connect(database.url(), tokio_postgres::NoTls).await?;
+    let connection = tokio::spawn(connection);
+    let lock = owner.transaction().await?;
     lock.batch_execute("LOCK TABLE chat_messages IN ACCESS EXCLUSIVE MODE")
         .await?;
     let source_result = tokio::time::timeout(
@@ -83,14 +86,14 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
         load_launch_history(&pool, &foreign, None).await,
         LaunchHistory::Loaded(_)
     ));
-    client
+    owner
         .batch_execute("ALTER TABLE session_variables RENAME TO fixture_unreadable_variables")
         .await?;
     assert!(matches!(
         load_launch_history(&pool, &target, None).await,
         LaunchHistory::Unreadable
     ));
-    client
+    owner
         .batch_execute("ALTER TABLE fixture_unreadable_variables RENAME TO session_variables")
         .await?;
 
@@ -108,13 +111,18 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
             &[&target.session_id],
         )
         .await?;
-    client
+    owner
         .batch_execute("ALTER TABLE chat_messages RENAME TO fixture_unreadable_history")
         .await?;
     assert!(matches!(
         load_launch_history(&pool, &target, None).await,
         LaunchHistory::Unreadable
     ));
+    owner
+        .batch_execute("ALTER TABLE fixture_unreadable_history RENAME TO chat_messages")
+        .await?;
+    drop(owner);
+    connection.await??;
     drop(client);
     drop(pool);
     database.teardown()?;

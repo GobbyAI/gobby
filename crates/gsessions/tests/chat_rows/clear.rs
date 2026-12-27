@@ -89,7 +89,7 @@ fn clear_keeps_identity_and_activation_consumes_only_the_matching_marker() -> Re
 
 #[test]
 fn clear_refuses_an_ineligible_row_and_rolls_back_a_failed_write() -> Result<()> {
-    with_session("active", async |pool| {
+    with_fixture("active", async |pool, url| {
         let (sink, events) = capture();
         assert!(!clear_chat(&pool, sink.clone()).await?);
         as_chat(&pool).await?;
@@ -97,16 +97,26 @@ fn clear_refuses_an_ineligible_row_and_rolls_back_a_failed_write() -> Result<()>
         pool.transaction(None, async |tx| {
             assert!(!clear(tx, SESSION, Uuid::new_v4(), sink.clone()).await?);
             assert!(!clear(tx, Uuid::new_v4(), PROJECT, sink.clone()).await?);
-            tx.execute(
-                "ALTER TABLE sessions ADD CHECK (status <> 'completed')",
-                &[],
-            )
-            .await?;
             Ok::<_, TransactionError>(())
         })
         .await?;
 
-        assert!(clear_chat(&pool, sink).await.is_err());
+        let (owner, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+        let connection = tokio::spawn(connection);
+        owner
+            .batch_execute(
+                "ALTER TABLE sessions ADD CONSTRAINT fixture_clear_write_failure
+                 CHECK (status <> 'completed')",
+            )
+            .await?;
+        let clear_result = clear_chat(&pool, sink).await;
+        owner
+            .batch_execute("ALTER TABLE sessions DROP CONSTRAINT fixture_clear_write_failure")
+            .await?;
+        drop(owner);
+        connection.await??;
+
+        assert!(clear_result.is_err());
         let (after, marker) = prepare_row(&pool).await?;
         assert!(!marker);
         assert_eq!(after.status, before.status);
