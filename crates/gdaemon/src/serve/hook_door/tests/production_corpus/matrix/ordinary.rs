@@ -224,23 +224,32 @@ async fn seat_start(id: &str, pool: Arc<Pool>) -> Result<()> {
 }
 
 #[test]
-fn production_hook_corpus_intended_system_message() -> Result<()> {
-    with_hook_database(async |pool| seat_start("claude-session-start-system-message", pool).await)
+fn production_hook_corpus_intended_system_message() {
+    let result = with_hook_database(async |pool| {
+        seat_start("claude-session-start-system-message", pool).await
+    });
+    assert!(result.is_ok(), "system-message start: {result:#?}");
 }
 
 #[test]
-fn production_hook_corpus_intended_cleared_session() -> Result<()> {
-    with_hook_database(async |pool| seat_start("claude-session-start-cleared", pool).await)
+fn production_hook_corpus_intended_cleared_session() {
+    let result =
+        with_hook_database(async |pool| seat_start("claude-session-start-cleared", pool).await);
+    assert!(result.is_ok(), "clear successor: {result:#?}");
 }
 
 #[test]
-fn production_hook_corpus_intended_resumed_session() -> Result<()> {
-    with_hook_database(async |pool| seat_start("claude-session-start-resumed", pool).await)
+fn production_hook_corpus_intended_resumed_session() {
+    let result =
+        with_hook_database(async |pool| seat_start("claude-session-start-resumed", pool).await);
+    assert!(result.is_ok(), "resume seat: {result:#?}");
 }
 
 #[test]
-fn production_hook_corpus_intended_compacted_session() -> Result<()> {
-    with_hook_database(async |pool| seat_start("codex-session-start-compacted", pool).await)
+fn production_hook_corpus_intended_compacted_session() {
+    let result =
+        with_hook_database(async |pool| seat_start("codex-session-start-compacted", pool).await);
+    assert!(result.is_ok(), "compact seat: {result:#?}");
 }
 
 #[test]
@@ -362,15 +371,19 @@ async fn denied_tool(id: &str, pool: Arc<Pool>) -> Result<()> {
 }
 
 #[test]
-fn production_hook_corpus_intended_webhook_denial() -> Result<()> {
-    with_hook_database(async |pool| denied_tool("claude-blocking-webhook-denies-tool", pool).await)
+fn production_hook_corpus_intended_webhook_denial() {
+    let result = with_hook_database(async |pool| {
+        denied_tool("claude-blocking-webhook-denies-tool", pool).await
+    });
+    assert!(result.is_ok(), "webhook denial: {result:#?}");
 }
 
 #[test]
-fn production_hook_corpus_intended_rule_denial() -> Result<()> {
-    with_hook_database(async |pool| {
+fn production_hook_corpus_intended_rule_denial() {
+    let result = with_hook_database(async |pool| {
         denied_tool("claude-rule-block-short-circuits-handler", pool).await
-    })
+    });
+    assert!(result.is_ok(), "rule denial: {result:#?}");
 }
 
 #[test]
