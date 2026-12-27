@@ -43,7 +43,7 @@ pub struct SuppressionAudit {
 /// a cutoff: its finished block goes out with its own reason although the step failed. Any other
 /// outcome ends with the step's error.
 pub(super) fn block_survives<R: Default>(
-    outcome: &PassOutcome,
+    outcome: &DriverOutcome,
     step: Result<R, DriverError>,
 ) -> Result<R, DriverError> {
     match step {
