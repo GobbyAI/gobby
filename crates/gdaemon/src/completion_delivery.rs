@@ -260,14 +260,13 @@ pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
     })));
     let (halt, halted) = watch::channel(false);
     let revoking = tokio::spawn(revoke_each(ports.revoke, ended, halted.clone()));
-    let task = tokio::spawn(deliver(
-        ops,
-        ports.pool,
-        ports.pending,
-        progress,
-        received,
-        halted,
-    ));
+    let delivery_port = native.clone();
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            () = deliver(ops, ports.pool, ports.pending, progress, received, halted.clone(), delivery_port) => {}
+            () = native::retry(scheduled, halted) => {}
+        }
+    });
     let stop = DeliveryStop {
         admission: Arc::clone(&admission),
         native,
@@ -422,7 +421,7 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
             let settled = tokio::select! {
                 biased;
                 () = halted(&mut halt) => return,
-                settled = attempt(&ops, &pool, &pending, &entry.handoff) => settled,
+                settled = deliver_one(&ops, &pool, &pending, &native, &entry.queued) => settled,
             };
             while let Ok(handoff) = received.try_recv() {
                 keep(&mut kept, &mut admitted, handoff);
@@ -443,12 +442,13 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
 
 async fn deliver_one<C: WorkerChannel + Send + 'static>(
     ops: &WorkerOps<C>,
+    pool: &Pool,
     pending: &PendingRead,
     native: &native::NativePort,
     queued: &QueuedHandoff,
 ) -> bool {
     let (Some(delivery), Some(fence)) = (native.live(), &queued.fence) else {
-        return attempt(ops, pending, &queued.handoff).await;
+        return attempt(ops, pool, pending, &queued.handoff).await;
     };
     match fence.clone().scope(delivery.deliver(&queued.handoff)).await {
         Ok(native::DeliveryResult::Settled) => true,

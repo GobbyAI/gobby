@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 #[path = "completion_delivery_tests/lost_lease.rs"]
 mod lost_lease;
+#[path = "completion_delivery_tests/native.rs"]
+mod native;
 #[path = "completion_delivery_tests/revoke.rs"]
 mod revoke;
 #[path = "completion_delivery_tests/revoke_hub.rs"]
