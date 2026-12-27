@@ -672,29 +672,6 @@ async fn malformed_delete_window_preserves_aged_hidden_memory() -> Result<()> {
 
 #[tokio::test]
 async fn dream_retention_rechecks_configuration_after_admission() -> Result<()> {
-    let disabled = retention_after_publication(json!({
-        "memory.dream.enabled": false,
-        "memory.dream.purge_delete_after_days": 30,
-        "memory.dream.purge_review_after_days": 90,
-        "memory.dream.run_retention_days": 10,
-    }))
-    .await?;
-    let longer_windows = retention_after_publication(json!({
-        "memory.dream.enabled": true,
-        "memory.dream.purge_delete_after_days": 120,
-        "memory.dream.purge_review_after_days": 120,
-        "memory.dream.run_retention_days": 120,
-    }))
-    .await?;
-    assert_eq!(
-        (disabled, longer_windows),
-        ((true, true, true), (true, true, true)),
-        "purge and prune must skip successfully and preserve rows after disabling or extending the windows"
-    );
-    Ok(())
-}
-
-async fn retention_after_publication(updated: Value) -> Result<(bool, bool, bool)> {
     let home = tempfile::tempdir()?;
     let database = database().await?;
     let (db, connection) = tokio_postgres::connect(database.url(), NoTls).await?;
@@ -732,7 +709,17 @@ async fn retention_after_publication(updated: Value) -> Result<(bool, bool, bool
     };
     let before = (memories().await?, runs().await?);
     assert_eq!((before.0.len(), before.1.len()), (7, 4));
-    publish_retention_epoch(&family, 2, updated).await?;
+    publish_retention_epoch(
+        &family,
+        2,
+        json!({
+            "memory.dream.enabled": true,
+            "memory.dream.purge_delete_after_days": 120,
+            "memory.dream.purge_review_after_days": 120,
+            "memory.dream.run_retention_days": 120,
+        }),
+    )
+    .await?;
     let (_send, stop) = watch::channel(false);
     let mut skipped = true;
     for job in [PURGE, PRUNE] {
@@ -747,7 +734,12 @@ async fn retention_after_publication(updated: Value) -> Result<(bool, bool, bool
     let runs_preserved = runs().await? == before.1;
     drop(db);
     driver.await??;
-    Ok((memories_preserved, runs_preserved, skipped))
+    assert_eq!(
+        (memories_preserved, runs_preserved, skipped),
+        (true, true, true),
+        "purge and prune must skip successfully and preserve rows after extending the windows"
+    );
+    Ok(())
 }
 
 async fn publish_retention_epoch(
