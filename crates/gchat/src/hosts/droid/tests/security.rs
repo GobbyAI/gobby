@@ -1,4 +1,5 @@
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::{env, fs, time::Duration};
 
@@ -85,6 +86,7 @@ async fn child_receives_the_chat_marker_and_excludes_the_parent_harness_variable
     assert_eq!((chat_marker, inherited_harness), (true, false));
 }
 
+#[cfg(unix)]
 fn edit_through_link(selected: &str) -> Fixture {
     let edit = json!({
         "toolUse": {
@@ -96,6 +98,7 @@ fn edit_through_link(selected: &str) -> Fixture {
     permission_fixture(request(vec![edit]), selected)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn symlink_target_outside_the_workspace_is_cancelled_before_policy() {
     let fixture = edit_through_link("cancel");
@@ -108,6 +111,7 @@ async fn symlink_target_outside_the_workspace_is_cancelled_before_policy() {
     assert!(fixture.gates().is_empty(), "outside target reached policy");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn symlink_target_inside_the_workspace_can_receive_proceed_once() {
     let fixture = edit_through_link("proceed_once");
