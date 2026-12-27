@@ -200,6 +200,224 @@ fn command(request: &str, name: &str, payload: Value) -> Value {
         "command":name,"payload":payload})
 }
 
+const ENDPOINT_ENV_KEY: &str = "GOBBY_CODEX_ENDPOINT_API_KEY";
+const ENDPOINT_ENV_VALUE: &str = "fixture-only-endpoint-value";
+const REFUSED_ENV_VALUE: &str = "fixture-only-refused-value";
+
+// Inspect the admission result before releasing preparation, including on the RED revision.
+async fn admit_env_spawn(
+    fixture: &CommandsFixture,
+    payload: &SpawnPayload,
+) -> Result<commands::Dispatched> {
+    let frame = command(&payload.run_id, "agent.spawn", json!(payload));
+    let context = Arc::new(fixture.launch.context.clone());
+    let admission = commands::admit(&fixture.launch.agents, &context, frame).await;
+    let commands::Admitted::Answered(answer) = admission else {
+        anyhow::bail!("spawn must return an admission answer");
+    };
+    Ok(answer)
+}
+
+async fn assert_env_refusal<'a>(
+    fixture: &CommandsFixture,
+    run_id: &str,
+    answer: &'a commands::Dispatched,
+) -> Result<&'a str> {
+    let reply = &answer.reply;
+    assert_eq!(reply["request_id"], run_id);
+    assert_eq!(reply["ok"], false, "extra_env refusal for {run_id}");
+    assert_eq!(reply["error"]["code"], "invalid_payload");
+    assert_eq!(reply["error"]["stage"], "none");
+    let message = reply["error"]["message"]
+        .as_str()
+        .context("refusal detail")?;
+    assert!(!message.contains(ENDPOINT_ENV_VALUE));
+    assert!(!message.contains(REFUSED_ENV_VALUE));
+    {
+        let state = fixture.launch.agents.state.lock().await;
+        assert!(!state.runs.contains_key(run_id));
+        assert!(!state.cancelled.contains_key(run_id));
+    }
+    let home = &fixture.launch.agents.home;
+    let persisted = persisted_state(home)?;
+    assert!(!persisted.runs.contains_key(run_id));
+    assert!(!persisted.cancelled.contains_key(run_id));
+    assert!(
+        !fixture.ready.try_exists()?,
+        "workspace preparation started"
+    );
+    assert!(!home.join("prompt-modes").try_exists()?, "preflight ran");
+    assert!(
+        !home
+            .join("node/prompts")
+            .join(format!("{run_id}.md"))
+            .try_exists()?
+    );
+    assert!(launch_methods(fixture).is_empty(), "host launch requested");
+    Ok(message)
+}
+
+#[tokio::test]
+async fn node_spawn_refuses_unapproved_extra_env_before_effects() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let refused = REFUSED_ENV_VALUE;
+    let endpoint = ENDPOINT_ENV_KEY;
+    let nul_value = format!("{refused}\0");
+    for (label, provider, resume, key, value) in [
+        ("other-provider", "claude", false, endpoint, refused),
+        (
+            "endpoint-case",
+            "codex",
+            false,
+            "gobby_codex_endpoint_api_key",
+            refused,
+        ),
+        ("path-case", "codex", false, "Path", refused),
+        ("identity", "codex", true, "GOBBY_SESSION_ID", refused),
+        ("unknown", "codex", false, "UNRECOGNIZED_FIXTURE", refused),
+        ("node-options", "codex", false, "NODE_OPTIONS", refused),
+        ("node-path", "codex", false, "NODE_PATH", refused),
+        ("ld-preload", "codex", false, "LD_PRELOAD", refused),
+        (
+            "ld-library-path",
+            "codex",
+            false,
+            "LD_LIBRARY_PATH",
+            refused,
+        ),
+        ("ld-audit", "codex", false, "LD_AUDIT", refused),
+        ("dyld", "codex", false, "DYLD_INSERT_LIBRARIES", refused),
+        ("bash-env", "codex", false, "BASH_ENV", refused),
+        ("zdotdir", "codex", false, "ZDOTDIR", refused),
+        ("empty-key", "codex", false, "", refused),
+        ("equals-key", "codex", false, "INVALID=NAME", refused),
+        ("nul-key", "codex", false, "INVALID\0NAME", refused),
+        ("nul-value", "codex", false, endpoint, &nul_value),
+    ] {
+        let mut payload = fixture.launch.payload.clone();
+        payload.run_id = label.into();
+        payload.provider = provider.into();
+        if resume {
+            payload.resume_session_id = Some("fixture-resume".into());
+            payload.prompt_transport = Some(PromptTransport::PrivateV1);
+            payload.prompt.clear();
+        }
+        payload.extra_env.insert(key.into(), value.into());
+        let answer = admit_env_spawn(&fixture, &payload).await?;
+        let message = assert_env_refusal(&fixture, label, &answer).await?;
+        let name = format!("\"{}\"", key.escape_default());
+        assert!(message.contains(&name), "missing refused name for {label}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_spawn_reports_bounded_sorted_extra_env_name_only() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let mut payload = fixture.launch.payload.clone();
+    payload.provider = "codex".into();
+    payload
+        .extra_env
+        .insert("Z_UNKNOWN".into(), REFUSED_ENV_VALUE.into());
+    payload
+        .extra_env
+        .insert(ENDPOINT_ENV_KEY.into(), ENDPOINT_ENV_VALUE.into());
+    payload
+        .extra_env
+        .insert(format!("A\n{}", "x".repeat(250)), REFUSED_ENV_VALUE.into());
+    let answer = admit_env_spawn(&fixture, &payload).await?;
+    let message = assert_env_refusal(&fixture, &payload.run_id, &answer).await?;
+    assert!(
+        message.contains("\"A\\n"),
+        "first sorted key must be escaped"
+    );
+    assert!(!message.chars().any(char::is_control));
+    assert!(!message.contains("Z_UNKNOWN"));
+    assert!(!message.contains(ENDPOINT_ENV_KEY));
+    assert!(
+        message.len() <= 128,
+        "refused key diagnostic must be bounded"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_spawn_accepts_empty_extra_env_for_every_provider() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    for provider in ["claude", "codex", "grok", "droid", "agy"] {
+        let mut payload = fixture.launch.payload.clone();
+        payload.run_id = format!("empty-env-{provider}");
+        payload.provider = provider.into();
+        let answer = admit_env_spawn(&fixture, &payload).await?;
+        ok(&answer.reply, &payload.run_id, json!({"accepted": true}));
+    }
+    assert!(launch_methods(&fixture).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_spawn_refuses_path_and_accepts_a_corrected_retry() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let mut payload = fixture.launch.payload.clone();
+    payload
+        .extra_env
+        .insert("PATH".into(), REFUSED_ENV_VALUE.into());
+    let answer = admit_env_spawn(&fixture, &payload).await?;
+    let message = assert_env_refusal(&fixture, &payload.run_id, &answer).await?;
+    assert!(message.contains("\"PATH\""));
+    payload.extra_env.clear();
+    let retry = admit_env_spawn(&fixture, &payload).await?;
+    ok(&retry.reply, &payload.run_id, json!({"accepted": true}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_spawn_preserves_codex_endpoint_env_and_accepted_duplicate_reply() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let mut payload = fixture.launch.payload.clone();
+    payload.provider = "codex".into();
+    payload.provider_args.clear();
+    payload
+        .extra_env
+        .insert(ENDPOINT_ENV_KEY.into(), ENDPOINT_ENV_VALUE.into());
+    let codex = fixture.launch.tree.path("bin").join("codex");
+    executable(
+        &codex,
+        &format!("test \"${{{ENDPOINT_ENV_KEY}:-}}\" = '{ENDPOINT_ENV_VALUE}'"),
+    )?;
+    let first = admit_env_spawn(&fixture, &payload).await?;
+    ok(&first.reply, &payload.run_id, json!({"accepted": true}));
+
+    payload
+        .extra_env
+        .insert("PATH".into(), REFUSED_ENV_VALUE.into());
+    let duplicate = admit_env_spawn(&fixture, &payload).await?;
+    ok(&duplicate.reply, &payload.run_id, json!({"accepted": true}));
+    drop(duplicate);
+    assert!(launch_methods(&fixture).is_empty());
+    first.delivered();
+
+    let host = &fixture.launch.host;
+    tokio::time::timeout(WAIT, host.wait_for_requests("spawn_commit", 1)).await?;
+    let requests = host.requests();
+    let mut spawns = requests
+        .iter()
+        .filter(|request| request["method"] == "spawn");
+    let spawn = spawns.next().context("prepared host spawn")?;
+    assert!(spawns.next().is_none(), "duplicate must not launch again");
+    let env: BTreeMap<String, String> = serde_json::from_value(spawn["env"].clone())?;
+    let child = tokio::process::Command::new(codex)
+        .env_clear()
+        .envs(env)
+        .status()
+        .await?;
+    assert!(
+        child.success(),
+        "isolated provider child must receive endpoint env"
+    );
+    Ok(())
+}
+
 fn ok(reply: &Value, request: &str, result: Value) {
     assert_eq!(reply["type"], "reply");
     assert_eq!(reply["request_id"], request);
@@ -1327,16 +1545,7 @@ async fn launch_rollback_keeps_a_tree_another_remover_holds() -> Result<()> {
         "a busy rollback keeps the record queued for retry"
     );
     drop(held);
-    // A child another test forks shares the lock's descriptor until it execs, so the release
-    // can trail the drop; a busy retry keeps the record, as the next pass would.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        workspace::retry_removals(&fixture.launch.agents).await?;
-        if !tree.exists() || tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    workspace::retry_removals(&fixture.launch.agents).await?;
     assert!(!tree.exists(), "the retry removes the rolled-back tree");
     assert!(
         !persisted_state(&fixture.launch.agents.home)?
