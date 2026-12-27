@@ -56,6 +56,10 @@ pub const UNADMITTED_OPS: &[&str] = &["admit_managed_activation"];
 /// its deadline and retire the worker.
 pub const MIN_WRITE_BUDGET: Duration = Duration::from_millis(100);
 
+/// The class of a call the worker's full queue refused. Nothing was sent, and other refusals that
+/// answer [`OpError::Unwritten`] have their own class.
+pub(crate) const QUEUE_FULL: &str = "queue_full";
+
 pub(crate) enum NoticeWakeOp {
     Submit,
     Poll,
@@ -230,7 +234,8 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 Admission::Bounded,
                 Some(&mut observed),
             )
-            .await;
+            .await
+            .map_err(|(error, _)| error);
         (result, observed)
     }
 
@@ -242,6 +247,19 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         deadline: Instant,
     ) -> Result<Value, OpError> {
         self.call(op, params, deadline, Admission::BoundedPoll)
+            .await
+    }
+
+    /// [`Self::invoke`], with the fixed class name of the check that refused the call: for a
+    /// caller whose own answer hides the reason and who logs it instead, or who tries again on
+    /// [`QUEUE_FULL`] alone.
+    pub(crate) async fn invoke_classed(
+        &self,
+        op: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, (OpError, &'static str)> {
+        self.call_observing(op, params, deadline, Admission::Admitted, None)
             .await
     }
 
@@ -285,8 +303,10 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
     ) -> Result<Value, OpError> {
         self.call_observing(op, params, deadline, admission, None)
             .await
+            .map_err(|(error, _)| error)
     }
 
+    /// [`Self::call`], with the fixed class name of the check that refused the call.
     async fn call_observing(
         &self,
         op: &str,
@@ -294,15 +314,20 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         deadline: Instant,
         admission: Admission,
         mut observed: Option<&mut CompletionObservation>,
-    ) -> Result<Value, OpError> {
+    ) -> Result<Value, (OpError, &'static str)> {
         if self.stop.is_set() {
-            return Err(OpError::Channel);
+            return Err((OpError::Channel, "stop_begun_at_queue"));
         }
-        if admission.lease_refusal(self.lease.as_ref()).is_some() {
+        if let Some(code) = admission.lease_refusal(self.lease.as_ref()) {
             if let Some(observed) = observed.as_mut() {
                 observed.refused = true;
             }
-            return Err(OpError::NotServing);
+            let class = if code == LEASE_REPLACED {
+                "lease_replaced_at_queue"
+            } else {
+                "lease_lost_at_queue"
+            };
+            return Err((OpError::NotServing, class));
         }
         let phase = Phase::default();
         let guard = AbandonOnDrop(phase.clone());
@@ -316,12 +341,12 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         let request = if admission == Admission::ReadOnly {
             self.client
                 .read_only_request(op, params, dispatch)
-                .ok_or(OpError::Inadmissible)?
+                .ok_or((OpError::Inadmissible, "inadmissible"))?
         } else {
             let handoff = if admission == Admission::Composer && op == HANDOFF_DELIVERY_OP {
                 Some(
                     self.claim_handoff(&params, &dispatch.phase)
-                        .ok_or(OpError::Unwritten)?,
+                        .ok_or((OpError::Unwritten, "handoff_in_flight"))?,
                 )
             } else {
                 None
@@ -350,12 +375,12 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             .client
             .try_request(request)
             .map_err(|error| match error {
-                ExchangeError::Busy => OpError::Unwritten,
-                _ => OpError::Channel,
+                ExchangeError::Busy => (OpError::Unwritten, QUEUE_FULL),
+                _ => (OpError::Channel, "exchange_not_open"),
             })?;
         let Ok(outcome) = timeout_at(deadline, &mut reply).await else {
             if guard.0.abandon() {
-                return Err(OpError::Unwritten);
+                return Err((OpError::Unwritten, "deadline_in_queue"));
             }
             // The frame was written and its outcome is unknown. An admitted caller's deadline
             // replaces the worker for ordinary admitted calls. Notice wakes keep admission
@@ -370,7 +395,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 observed.dispatched = true;
                 observed.late_reply = Some(reply);
             }
-            return Err(OpError::Deadline);
+            return Err((OpError::Deadline, "deadline_after_frame"));
         };
         if let Some(observed) = observed {
             observed.dispatched = !guard.0.abandon();
@@ -378,15 +403,23 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         }
         match outcome {
             Ok(delivered) => Ok(delivered.reply),
-            Err(ExchangeError::OpFailed(body)) => Err(OpError::OpFailed(body.message)),
+            Err(ExchangeError::OpFailed(body)) => {
+                Err((OpError::OpFailed(body.message), "op_failed"))
+            }
             Err(ExchangeError::Refused(body)) => Err(match body.code.as_str() {
-                "unknown_command" => OpError::UnknownCommand,
-                "not_ready" | LEASE_LOST | LEASE_REPLACED => OpError::NotServing,
+                "unknown_command" => (OpError::UnknownCommand, "unknown_command"),
+                "not_ready" => (OpError::NotServing, "worker_not_ready"),
+                LEASE_LOST => (OpError::NotServing, "lease_lost_at_dispatch"),
+                LEASE_REPLACED => (OpError::NotServing, "lease_replaced_at_dispatch"),
                 // A call abandoned in the queue, by its deadline or its caller.
-                CALLER_GONE => OpError::Unwritten,
-                _ => OpError::Channel,
+                CALLER_GONE => (OpError::Unwritten, "caller_gone"),
+                STOP_BEGUN => (OpError::Channel, "stop_begun_at_dispatch"),
+                _ => (OpError::Channel, "refused_by_worker"),
             }),
-            Err(_) => Err(OpError::Channel),
+            Err(ExchangeError::Fenced) => Err((OpError::Channel, "stop_fence_up")),
+            Err(ExchangeError::Closed) => Err((OpError::Channel, "exchange_closed")),
+            Err(ExchangeError::Unknown) => Err((OpError::Channel, "outcome_unknown")),
+            Err(_) => Err((OpError::Channel, "not_sendable")),
         }
     }
 
