@@ -12,7 +12,7 @@ use gobby_ai::llm::TextGenerationService;
 use gobby_core::embedding_generation::EmbeddingGenerationState;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::mcp::ToolCaller;
-use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::tool_results::envelope::ResultForm;
 use gobby_runtime::secrets::SecretStore;
@@ -143,6 +143,12 @@ impl fmt::Display for Failure {
 }
 
 impl std::error::Error for Failure {}
+
+impl From<TransactionError> for Failure {
+    fn from(_: TransactionError) -> Self {
+        FENCED
+    }
+}
 
 const REFUSED: Failure = Failure::new(
     "SERVER_UNAVAILABLE",
@@ -537,20 +543,14 @@ impl ExternalBackend {
     ) -> Result<(), Failure> {
         fence
             .clone()
-            .scope(async {
-                let mut connection = self.db.get().await.map_err(|_| FENCED)?;
-                let transaction = connection.transaction().await.map_err(|_| FENCED)?;
-                self.db
-                    .check_external_authority(&transaction)
+            .scope(self.db.fenced_transaction(None, async |tx| {
+                tx.check_external_authority(&self.db).await?;
+                self.connection_matches(tx, row, expected)
                     .await
-                    .map_err(|_| FENCED)?;
-                let current = self
-                    .connection_matches(&transaction, row, expected)
-                    .await
-                    .map_err(|_| REFUSED)?;
-                transaction.rollback().await.map_err(|_| FENCED)?;
-                current.then_some(()).ok_or(REFUSED)
-            })
+                    .map_err(|_| REFUSED)?
+                    .then_some(())
+                    .ok_or(REFUSED)
+            }))
             .await
     }
 

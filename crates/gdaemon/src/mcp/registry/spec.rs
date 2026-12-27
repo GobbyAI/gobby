@@ -132,13 +132,14 @@ pub(crate) async fn build_spec_with_bearer(
     resolve_spec(
         row,
         bearer,
-        async |name| {
+        |name: String| async move {
             secrets
-                .secret_scoped(name, Some(row.project_id))
+                .secret_scoped(&name, Some(row.project_id))
                 .await
+                .map(|value| (name, value))
                 .map_err(|_| ())
         },
-        async |template| {
+        |template| async move {
             template_runtime_launch(pool, row.project_id, template)
                 .await
                 .map_err(|_| ())
@@ -157,12 +158,13 @@ pub(crate) async fn build_spec_in(
     resolve_spec(
         row,
         bearer,
-        async |name| {
-            secret_write::get_scoped(tx, secrets, name, Some(row.project_id))
+        |name: String| async move {
+            secret_write::get_scoped(tx, secrets, &name, Some(row.project_id))
                 .await
+                .map(|value| (name, value))
                 .map_err(|_| ())
         },
-        async |template| {
+        |template| async move {
             let stored = tx
                 .query_opt(
                     TEMPLATE_RUNTIME_LAUNCH,
@@ -176,12 +178,16 @@ pub(crate) async fn build_spec_in(
     .await
 }
 
-async fn resolve_spec(
+async fn resolve_spec<S, L>(
     row: &ServerRow,
     bearer: Option<String>,
-    secret: impl AsyncFn(&str) -> Result<Option<String>, ()>,
-    template_launch: impl AsyncFnOnce(Uuid) -> Result<Option<Value>, ()>,
-) -> Result<ResolvedSpec, SpecError> {
+    secret: impl Fn(String) -> S,
+    template_launch: impl FnOnce(Uuid) -> L,
+) -> Result<ResolvedSpec, SpecError>
+where
+    S: Future<Output = Result<(String, Option<String>), ()>> + Send,
+    L: Future<Output = Result<Option<Value>, ()>> + Send,
+{
     let server = || row.name.clone();
     if !row.enabled {
         return Err(SpecError::Disabled { server: server() });
@@ -239,11 +245,11 @@ async fn resolve_spec(
     let mut values = BTreeMap::new();
     let mut missing = Vec::new();
     for name in names {
-        match secret(&name).await {
-            Ok(Some(value)) => {
+        match secret(name).await {
+            Ok((name, Some(value))) => {
                 values.insert(name, value);
             }
-            Ok(None) => missing.push(name),
+            Ok((name, None)) => missing.push(name),
             Err(_) => return Err(storage("secret store")),
         }
     }
