@@ -825,20 +825,27 @@ fn snapshot_blocks_direct_passes_and_temporary_codex_registration() -> Result<()
 
 #[test]
 fn snapshot_failure_never_publishes_a_pump() -> Result<()> {
-    assert_snapshot_failure_owner(RouteBackend::Native, true, true)
+    let (owner_unavailable, door_available, running) =
+        snapshot_failure_state(RouteBackend::Native, true)?;
+    assert!(owner_unavailable);
+    assert!(!door_available);
+    assert!(!running);
+    Ok(())
 }
 
 #[test]
 fn unavailable_snapshot_keeps_dormant_and_proxy_owners() -> Result<()> {
-    assert_snapshot_failure_owner(RouteBackend::Native, false, false)?;
-    assert_snapshot_failure_owner(RouteBackend::Proxy, true, false)
+    for (backend, requested) in [(RouteBackend::Native, false), (RouteBackend::Proxy, true)] {
+        let (owner_unavailable, door_available, running) =
+            snapshot_failure_state(backend, requested)?;
+        assert!(!owner_unavailable);
+        assert!(door_available);
+        assert!(!running);
+    }
+    Ok(())
 }
 
-fn assert_snapshot_failure_owner(
-    backend: RouteBackend,
-    requested: bool,
-    unavailable: bool,
-) -> Result<()> {
+fn snapshot_failure_state(backend: RouteBackend, requested: bool) -> Result<(bool, bool, bool)> {
     let Fixture {
         runtime,
         database,
@@ -864,10 +871,7 @@ fn assert_snapshot_failure_owner(
     drop(ctx);
     drop(processor);
     database.teardown()?;
-    assert_eq!(owner_unavailable, unavailable);
-    assert_eq!(door_available, !unavailable);
-    assert!(!running);
-    Ok(())
+    Ok((owner_unavailable, door_available, running))
 }
 
 #[test]
