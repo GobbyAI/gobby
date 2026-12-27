@@ -265,7 +265,7 @@ impl FrontDoor {
         peer: SocketAddr,
         https: bool,
     ) -> Response<Body> {
-        nodehub::remember_checkout_headers(&mut request);
+        nodehub::remember_checkout_header(&mut request);
         observe_peer(request.headers_mut(), peer, https);
         // The loopback compat endpoint is reachable only from gdaemon's own client, never
         // through either door, so it answers before claims, relays or the backend see it.

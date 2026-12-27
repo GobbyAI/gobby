@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use axum::body::Body;
-use axum::http::{HeaderValue, Method, Request, StatusCode};
+use axum::http::{Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use gobby_core::admission::{Admission, Caller};
@@ -80,29 +80,24 @@ impl RouteFamily<FrontDoorState> for NodeHubFamily {
     }
 }
 
-#[derive(Clone)]
-struct ClientMachineHeaders(Vec<HeaderValue>);
+#[derive(Clone, Copy)]
+struct ClientMachineHeader;
 
 pub(super) fn is_checkout(method: &Method, path: &str) -> bool {
     *method == Method::POST && path == CHECKOUTS
 }
 
 /// The front door strips untrusted identity headers before binding a verified caller.
-/// Keep the checkout header values separately so the handler can reject conflicts.
-pub(super) fn remember_checkout_headers(request: &mut Request<Body>) {
+/// Mark any supplied checkout machine header so the handler can refuse it.
+pub(super) fn remember_checkout_header(request: &mut Request<Body>) {
     if request.headers().contains_key(MACHINE_HEADER)
         && is_checkout(request.method(), &request_path::of(request))
     {
-        let supplied = request.headers().get_all(MACHINE_HEADER);
-        // Two values suffice to reject any duplicate.
-        let headers = supplied.iter().take(2).cloned().collect();
-        request
-            .extensions_mut()
-            .insert(ClientMachineHeaders(headers));
+        request.extensions_mut().insert(ClientMachineHeader);
     }
 }
 
-async fn serve_request(state: &FrontDoorState, mut request: Request<Body>) -> Response {
+async fn serve_request(state: &FrontDoorState, request: Request<Body>) -> Response {
     let NativeRoutes::Hub(hub) = &state.native else {
         return internal_api::not_found();
     };
@@ -145,11 +140,8 @@ async fn serve_request(state: &FrontDoorState, mut request: Request<Body>) -> Re
             else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
-            let headers = request.extensions_mut().remove::<ClientMachineHeaders>();
-            let headers = headers
-                .as_ref()
-                .map_or(&[][..], |headers| headers.0.as_slice());
-            checkouts::serve(request, &machine, pool, limit, headers).await
+            let header_supplied = request.extensions().get::<ClientMachineHeader>().is_some();
+            checkouts::serve(request, &machine, pool, limit, header_supplied).await
         }
         _ => internal_api::not_found(),
     }
