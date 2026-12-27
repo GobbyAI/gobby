@@ -211,7 +211,7 @@ fn existing_record(
 }
 
 #[cfg(unix)]
-pub(crate) async fn create(record: &WorkspaceRecord) -> Result<()> {
+pub(crate) async fn create(record: &WorkspaceRecord) -> Result<String> {
     let git = DaemonGit::new();
     let base = record
         .base_branch
@@ -265,7 +265,7 @@ pub(crate) async fn create(record: &WorkspaceRecord) -> Result<()> {
             .await?;
         }
     }
-    Ok(())
+    Ok(commit.to_owned())
 }
 
 #[cfg(unix)]

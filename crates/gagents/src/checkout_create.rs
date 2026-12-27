@@ -466,7 +466,8 @@ async fn create(plan: Plan<'_>) -> Result<Result<Value, Failure>, DomainError> {
         }
     };
 
-    let (row, id, version) = match insert(&plan, &path, &base.branch, task).await {
+    let base_commit_sha = undo.created.branch_ref.as_ref().map(|_| undo.fork.as_str());
+    let (row, id, version) = match insert(&plan, &path, &base.branch, base_commit_sha, task).await {
         Ok(row) => row,
         Err(error) => {
             undo.run().await?;
@@ -523,19 +524,34 @@ async fn insert(
     plan: &Plan<'_>,
     path: &Path,
     base_branch: &str,
+    base_commit_sha: Option<&str>,
     task: Option<Uuid>,
 ) -> Result<(Value, Uuid, String), String> {
     let path = path.to_string_lossy().into_owned();
     let id = Uuid::new_v4();
-    let row = plan.pool.transaction(None, async |tx| -> Result<_, TransactionError> {
-        tx.query_one(
-            "INSERT INTO worktrees (id, project_id, machine_id, task_id, branch_name,
-                worktree_path, base_branch, agent_session_id, status, last_activity_at, workspace_role)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 'active', now(), $8)
-             RETURNING to_jsonb(worktrees.*), xmin::text",
-            &[&id, &plan.project, &plan.local, &task, &plan.branch, &path, &base_branch, &plan.role],
-        ).await
-    })
+    let row = plan
+        .pool
+        .transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.query_one(
+                "INSERT INTO worktrees (id, project_id, machine_id, task_id, branch_name,
+                    worktree_path, base_branch, agent_session_id, status, last_activity_at,
+                    workspace_role, base_commit_sha)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 'active', now(), $8, $9)
+                 RETURNING to_jsonb(worktrees.*), xmin::text",
+                &[
+                    &id,
+                    &plan.project,
+                    &plan.local,
+                    &task,
+                    &plan.branch,
+                    &path,
+                    &base_branch,
+                    &plan.role,
+                    &base_commit_sha,
+                ],
+            )
+            .await
+        })
         .await
         .map_err(|error| DomainError::internal(error).to_string())?;
     Ok((row.get(0), id, row.get(1)))

@@ -1573,6 +1573,7 @@ async fn interrupted_local_removal_finishes_only_the_missing_checkout_record() -
         )
         .await?;
     git(&fixture.source, &["worktree", "remove", path(&removed)?])?;
+    git(&fixture.source, &["branch", "-d", "interrupted"])?;
 
     for _ in 0..2 {
         for step in STEPS {

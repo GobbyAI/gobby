@@ -7,6 +7,7 @@ use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::session_variables::merge_variables_in;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
+use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
 use crate::node_commands::{SpawnMode, SpawnPayload, WorkspaceMode};
@@ -57,7 +58,7 @@ pub(super) async fn prepare(
         ensure!(updated == 1, "agent isolation attempt is unavailable");
         Ok::<_, anyhow::Error>(())
     }).await?;
-    workspace::create(&record)
+    let base_commit_sha = workspace::create(&record)
         .await
         .map_err(|_| anyhow::anyhow!("agent isolation could not be created"))?;
     record.created = true;
@@ -73,7 +74,7 @@ pub(super) async fn prepare(
         Ok::<_, anyhow::Error>(())
     }).await?;
     pool.transaction_until(Instant::now() + ISOLATION_WRITE_TIMEOUT, None, async |tx| {
-        bind(tx, run, project, child, machine, &record).await
+        bind(tx, run, project, child, machine, &record, &base_commit_sha).await
     })
     .await?;
     Ok((record.path, Some(record.branch_name)))
@@ -86,19 +87,21 @@ async fn bind(
     child: Uuid,
     machine: Uuid,
     record: &WorkspaceRecord,
+    base_commit_sha: &str,
 ) -> anyhow::Result<()> {
     let path = record
         .path
         .to_str()
         .context("agent isolation path is not UTF-8")?;
-    let (sql, worktree, clone) = match record.mode {
+    let (sql, worktree, clone, parameter_count) = match record.mode {
         WorkspaceMode::Worktree => (
             "INSERT INTO worktrees (id, project_id, machine_id, task_id, branch_name,
-             worktree_path, base_branch, agent_session_id, status)
-             SELECT id, $2, machine_id, task_id, $3, $4, $5, child_session_id, 'active'
+             worktree_path, base_branch, agent_session_id, status, base_commit_sha)
+             SELECT id, $2, machine_id, task_id, $3, $4, $5, child_session_id, 'active', $7
              FROM agent_runs WHERE id = $1 AND machine_id = $6 AND status = 'pending'",
             Some(run),
             None,
+            7,
         ),
         WorkspaceMode::Clone => (
             "INSERT INTO clones (id, project_id, machine_id, task_id, branch_name,
@@ -107,6 +110,7 @@ async fn bind(
              FROM agent_runs WHERE id = $1 AND machine_id = $6 AND status = 'pending'",
             None,
             Some(run),
+            6,
         ),
     };
     let key = if worktree.is_some() {
@@ -126,19 +130,16 @@ async fn bind(
         )
         .await?;
     ensure!(bound == 1, "agent seat changed during isolation setup");
-    let inserted = tx
-        .execute(
-            sql,
-            &[
-                &run,
-                &project,
-                &record.branch_name,
-                &path,
-                &record.base_branch,
-                &machine,
-            ],
-        )
-        .await?;
+    let parameters: [&(dyn ToSql + Sync); 7] = [
+        &run,
+        &project,
+        &record.branch_name,
+        &path,
+        &record.base_branch,
+        &machine,
+        &base_commit_sha,
+    ];
+    let inserted = tx.execute(sql, &parameters[..parameter_count]).await?;
     ensure!(inserted == 1, "agent run changed during isolation setup");
     let metadata = json!({"owned_isolation": record, "cwd": path, "branch_name": record.branch_name,
         "worktree_id": worktree, "clone_id": clone});
