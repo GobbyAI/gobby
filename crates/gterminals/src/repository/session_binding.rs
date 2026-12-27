@@ -129,6 +129,67 @@ pub async fn bind_session(
     Ok(BindOutcome::Bound { cleared_pane })
 }
 
+/// Lock `terminal_id` together with the open gobby panes `session_id` holds on this machine
+/// and return the row of `terminal_id`, or none when an agent run owns it.
+///
+/// Callers hold the session row's lock. One statement takes every pane in id order and leaves
+/// run-owned panes unlocked, so two binds cannot wait for each other's panes.
+pub async fn lock_open_panes(
+    tx: &Transaction<'_>,
+    terminal_id: Uuid,
+    session_id: Uuid,
+    machine_id: Uuid,
+) -> Result<Option<Terminal>, RepositoryError> {
+    let locked = tx
+        .query(
+            "SELECT to_jsonb(t)::text AS terminal FROM terminals t
+             WHERE t.agent_run_id IS NULL
+               AND (t.id = $1::text::uuid
+                    OR (t.session_id = $2::text::uuid AND t.machine_id = $3::text::uuid
+                        AND t.ownership = 'gobby' AND t.state IN ('pending', 'live')))
+             ORDER BY t.id
+             FOR UPDATE",
+            &[
+                &terminal_id.to_string(),
+                &session_id.to_string(),
+                &machine_id.to_string(),
+            ],
+        )
+        .await?;
+    for row in locked {
+        let encoded: String = row.try_get("terminal").map_err(TransactionError::from)?;
+        let terminal: Terminal = serde_json::from_str(&encoded)?;
+        if terminal.id == terminal_id {
+            return Ok(Some(terminal));
+        }
+    }
+    Ok(None)
+}
+
+/// Release every other open gobby pane `session_id` holds on this machine, after its CLI was
+/// proven to sit in `bound` and [`bind_session`] bound it. A CLI sits in one pane, and a pane
+/// left bound here would refuse its real owner. Panes an agent run owns stay bound.
+pub async fn release_other_open_panes(
+    tx: &Transaction<'_>,
+    bound: Uuid,
+    session_id: Uuid,
+    machine_id: Uuid,
+) -> Result<(), RepositoryError> {
+    tx.execute(
+        "UPDATE terminals SET session_id = NULL, updated_at = now()
+         WHERE session_id = $1::text::uuid AND id <> $2::text::uuid
+           AND machine_id = $3::text::uuid AND ownership = 'gobby'
+           AND agent_run_id IS NULL AND state IN ('pending', 'live')",
+        &[
+            &session_id.to_string(),
+            &bound.to_string(),
+            &machine_id.to_string(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 /// The newest orphaned terminal bound to `session_id` that no agent run owns: a row an
 /// earlier expiry fenced, or one Python could not kill. Expiry treats it as tracked, so a
 /// retry refuses it instead of signalling the recorded CLI process.

@@ -219,14 +219,26 @@ impl NativeTerminalStore {
                     return Ok(None);
                 };
                 let pane = match seat {
-                    Some(seat) => repository::get_for_update(tx, seat.terminal)
-                        .await?
-                        .filter(|pane| {
+                    Some(seat) => {
+                        let open = session_binding::lock_open_panes(
+                            tx,
+                            seat.terminal,
+                            session,
+                            self.machine,
+                        )
+                        .await?;
+                        // A run-owned pane is never bound here, so it is read without a lock.
+                        let pane = match open {
+                            None => repository::get(tx, seat.terminal).await?,
+                            open => open,
+                        };
+                        pane.filter(|pane| {
                             PaneShell::of(pane) == Some(seat.shell)
                                 && process_birth_identity(seat.cli.pid).as_ref()
                                     == Some(&seat.cli.birth)
                         })
-                        .map(|pane| (pane, &seat.cli)),
+                        .map(|pane| (pane, &seat.cli))
+                    }
                     None => None,
                 };
                 if let Some((pane, cli)) = &pane
@@ -262,7 +274,8 @@ impl NativeTerminalStore {
     }
 
     /// Binds the proven `pane` to `row` when `cli` is the CLI a live terminal row records and no
-    /// other live session holds the pane. A pane of another project is stored and not bound.
+    /// other live session holds the pane, then releases the other open panes `row` still holds.
+    /// A pane of another project or of an agent run is stored and not bound.
     async fn bind_proven(
         &self,
         tx: &Transaction<'_>,
@@ -282,7 +295,7 @@ impl NativeTerminalStore {
             .status
             .as_deref()
             .is_some_and(|status| TERMINAL_OWNER_STATUSES.contains(&status));
-        if !records_cli || !live {
+        if !records_cli || !live || pane.agent_run_id.is_some() {
             return Ok(());
         }
         let previous = pane.session_id.filter(|holder| *holder != row.id);
@@ -294,6 +307,9 @@ impl NativeTerminalStore {
         let outcome =
             session_binding::bind_session(tx, pane.id, row.id, row.project_id, previous).await?;
         self.announce_cleared(tx, &outcome);
+        if outcome != session_binding::BindOutcome::Refused {
+            session_binding::release_other_open_panes(tx, pane.id, row.id, self.machine).await?;
+        }
         Ok(())
     }
 }

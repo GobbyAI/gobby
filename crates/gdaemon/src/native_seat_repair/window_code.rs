@@ -232,14 +232,15 @@ impl NativeSeatRepair {
             .iter()
             .find(|row| row.id == session.id && unchanged(row, session))
             .ok_or(Abort::Refused(Refusal::SessionChanged))?;
-        let terminal = repository::get_for_update(tx, proven.terminal.id)
-            .await?
-            .filter(|terminal| {
-                eligible(terminal, &seat_session(own))
-                    && shown_by(terminal, claim.pane)
-                    && other_holder(terminal, session.id) == found.holder
-            })
-            .ok_or(Abort::Refused(Refusal::TerminalChanged))?;
+        let terminal =
+            session_binding::lock_open_panes(tx, proven.terminal.id, session.id, self.machine)
+                .await?
+                .filter(|terminal| {
+                    eligible(terminal, &seat_session(own))
+                        && shown_by(terminal, claim.pane)
+                        && other_holder(terminal, session.id) == found.holder
+                })
+                .ok_or(Abort::Refused(Refusal::TerminalChanged))?;
         let rows = HookRows::new(&self.pool, &self.status, None, self.machine);
         for holder in locked.iter().filter(|row| row.id != session.id) {
             if self.needs_idle_holder(claim, found.window, holder)? && !found.holder_idle {
@@ -263,6 +264,8 @@ impl NativeSeatRepair {
         if outcome == session_binding::BindOutcome::Refused {
             return Err(Abort::Refused(Refusal::TerminalChanged));
         }
+        session_binding::release_other_open_panes(tx, terminal.id, session.id, self.machine)
+            .await?;
         let mut context = without_window(own);
         context.extend(
             proven

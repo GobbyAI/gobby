@@ -291,9 +291,10 @@ impl NativeTerminalStore {
                 let Some(stored) = lock_admitted(tx, row, false, statuses).await? else {
                     return Ok(TerminalBindOutcome::NoCandidate);
                 };
-                let Some(terminal) = repository::get_for_update(tx, terminal_id)
-                    .await?
-                    .filter(|terminal| in_scope(terminal, row))
+                let Some(terminal) =
+                    session_binding::lock_open_panes(tx, terminal_id, row.id, self.machine)
+                        .await?
+                        .filter(|terminal| in_scope(terminal, row))
                 else {
                     return Ok(TerminalBindOutcome::NoCandidate);
                 };
@@ -333,7 +334,16 @@ impl NativeTerminalStore {
                 .await?;
                 self.announce_cleared(tx, &outcome);
                 Ok(match outcome {
-                    session_binding::BindOutcome::Bound { .. } => TerminalBindOutcome::Bound,
+                    session_binding::BindOutcome::Bound { .. } => {
+                        session_binding::release_other_open_panes(
+                            tx,
+                            terminal.id,
+                            row.id,
+                            self.machine,
+                        )
+                        .await?;
+                        TerminalBindOutcome::Bound
+                    }
                     session_binding::BindOutcome::Refused => {
                         clear_evaluated_refusal(tx, row, &terminal, stored, proof, &self.status)
                             .await?;
