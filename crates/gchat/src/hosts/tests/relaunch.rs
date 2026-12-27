@@ -314,7 +314,7 @@ async fn refused_cleared_activation_stops_and_discards_the_provider_without_stre
 async fn refused_uncleared_activation_stops_and_discards_the_provider_without_streaming() {
     let (provider, rig) = rig();
     let request = request("agy");
-    provider.ended.store(true, Ordering::SeqCst);
+    rig.fake.ended.store(true, Ordering::SeqCst);
     provider.refuse_activation.store(true, Ordering::SeqCst);
     let started = rig.hosts.prepare(&request).await.unwrap();
 
