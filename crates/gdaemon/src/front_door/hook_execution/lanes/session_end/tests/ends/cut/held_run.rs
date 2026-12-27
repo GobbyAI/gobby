@@ -72,6 +72,7 @@ fn an_end_whose_run_is_held_ends_in_time_and_the_sweep_ends_the_run_once() -> an
         })
         .await;
         let left = rows(&fixture).await?;
+        let pane = fixture.pane().await?;
         holder.batch_execute("ROLLBACK").await?;
         drop(holder);
         assert!(waited, "guard: the end never reached the held run");
@@ -81,6 +82,7 @@ fn an_end_whose_run_is_held_ends_in_time_and_the_sweep_ends_the_run_once() -> an
         );
         assert_eq!(left["run"]["status"], "running", "guard: the run was held");
         ended.context("the end waits on the held run without a limit")??;
+        assert_eq!(pane, json!(["exited", SESSION]), "the held end's pane");
         assert_eq!(deliveries.runs(), Vec::<Uuid>::new());
 
         // The sweep finds a run by its terminal. The end above cannot check that terminal's spawn

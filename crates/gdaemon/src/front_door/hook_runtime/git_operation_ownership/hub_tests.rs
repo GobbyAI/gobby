@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
+use anyhow::Context as _;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
@@ -310,6 +311,15 @@ async fn with_owner<T>(
     work: impl AsyncFnOnce(&GitOperationOwnership<'_>, GitOperationScope) -> T,
 ) -> T {
     let deadline = Instant::now() + Duration::from_secs(30);
+    with_owner_until(pool, session_id, deadline, work).await
+}
+
+async fn with_owner_until<T>(
+    pool: &Arc<Pool>,
+    session_id: Uuid,
+    deadline: Instant,
+    work: impl AsyncFnOnce(&GitOperationOwnership<'_>, GitOperationScope) -> T,
+) -> T {
     let reads = HookFactReads::new(
         Arc::clone(pool),
         EpochScope::Local,
@@ -345,6 +355,78 @@ fn pending(previous: Value) -> Value {
     json!({
         "call_id": CALL, "pending": true, "started_at": 1.5, "before": null,
         "before_hashes": {}, "continuing": previous.is_object(), "previous": previous,
+    })
+}
+
+/// Locks the session's variables, which hold its Git operation entries.
+async fn hold_entries(pool: &Pool) -> anyhow::Result<deadpool_postgres::Client> {
+    let holder = pool.get().await?;
+    holder
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM session_variables WHERE session_id = '{SESSION}' FOR UPDATE"
+        ))
+        .await?;
+    Ok(holder)
+}
+
+/// Control: a begin held until its deadline claims nothing once the lock is gone, so the next
+/// operation in that checkout begins.
+#[test]
+fn a_begin_held_until_its_deadline_leaves_no_pending_entry() -> anyhow::Result<()> {
+    let repository = Repository::new()?;
+    run(async |pool| {
+        register_checkout(&pool, &repository.root).await?;
+        store(&pool, &json!({})).await?;
+        let holder = hold_entries(&pool).await?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let begun = with_owner_until(&pool, SESSION, deadline, async |owner, scope| {
+            owner
+                .begin_git_operation_call(scope, CALL, &[&repository.root])
+                .await
+        })
+        .await;
+        assert!(begun.is_err(), "guard: the begin was not held");
+        holder.batch_execute("ROLLBACK").await?;
+        drop(holder);
+
+        // Time for a write that outlived the begin.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(entries(&pool).await?, json!({}));
+        assert_eq!(begin(&pool, NEXT, &[&repository.root]).await, Ok(()));
+        Ok(())
+    })
+}
+
+/// Control: the rollback of a begin that was cut after its commit waits for the lock, then removes
+/// its own entry and never the one a later begin stored in between.
+#[test]
+fn a_rollback_removes_its_own_entry_and_never_a_later_one() -> anyhow::Result<()> {
+    const ROOT: &str = "/fixture/checkout";
+    run(async |pool| {
+        let own = pending(Value::Null);
+        let mut later = own.clone();
+        later["call_id"] = json!(NEXT);
+        for (stored, left) in [(&own, json!({})), (&later, json!({ROOT: later.clone()}))] {
+            store(&pool, &json!({ROOT: stored})).await?;
+            let holder = hold_entries(&pool).await?;
+            let rollback = with_owner(&pool, SESSION, async |owner, scope| {
+                BeginRollback {
+                    host: owner.host,
+                    scope,
+                    published: Map::from_iter([(ROOT.to_owned(), own.clone())]),
+                    fence: FenceCapture::current(),
+                }
+                .start()
+            })
+            .await
+            .context("the rollback")?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!rollback.is_finished(), "guard: the rollback was not held");
+            holder.batch_execute("ROLLBACK").await?;
+            assert_eq!(rollback.await?, Ok(()));
+            assert_eq!(entries(&pool).await?, left);
+        }
+        Ok(())
     })
 }
 

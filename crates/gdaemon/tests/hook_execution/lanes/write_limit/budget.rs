@@ -56,6 +56,7 @@ async fn act(pool: &Pool, step: Step) -> (Done, Duration) {
         Step::FreeWithoutConnection => {
             let lent = (pool.get().await, pool.get().await);
             assert!(lent.0.is_ok() && lent.1.is_ok(), "guard: the pool is lent");
+            assert_eq!(pool.status().max_size, 2, "guard: two are the whole pool");
             started = Instant::now();
             run_sql(pool, "SELECT 1").await
         }

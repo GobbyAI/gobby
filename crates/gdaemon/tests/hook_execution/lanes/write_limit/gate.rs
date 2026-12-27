@@ -1,0 +1,508 @@
+//! A before-tool or permission hook refuses when the database holds up or fails a step before its
+//! decision. Every such step ends `hooks.blocking_call_reserve` before the delivery's deadline, so
+//! the refusal is the daemon's answer. The session is one nobody spawned: its client lets the tool
+//! run on an adapter timeout.
+
+use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, WebhookPorts};
+use gobby_ingress::encodes_denial;
+use gobby_ingress::pipeline::DispatchError;
+use gobby_ingress::pipeline::ordering::Webhooks;
+use gobby_workflows::engine::driver::PassProject;
+use gobby_workflows::event::{HookEvent, HookResponse};
+
+use super::super::super::{NODE_PROJECT, deny, uuid};
+use super::super::compaction::door::installed_pass;
+use super::super::tool::{Blocking, edit, webhook_block};
+use super::*;
+
+const RESERVE: Duration = Duration::from_secs(1);
+/// What a wait may differ from its limit on a busy machine.
+const SLACK: Duration = Duration::from_millis(600);
+/// Each hook's type and the event name in its body.
+const BEFORE_TOOL: (&str, &str) = ("pre-tool-use", "PreToolUse");
+const PERMISSION: (&str, &str) = ("permission-request", "PermissionRequest");
+const REFUSED: [(&str, bool); 2] = [("PreToolUse", false), ("PermissionRequest", false)];
+
+const VARIABLE_WRITES: &str = "LOCK TABLE session_variables IN SHARE MODE";
+const NO_VARIABLES: &str = "ALTER TABLE session_variables RENAME TO session_variables_gone";
+
+fn config() -> ConfigEpoch {
+    ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(Map::from_iter([
+            (
+                "hooks.adapter_timeout".to_owned(),
+                json!(LIMIT.as_secs_f64()),
+            ),
+            (
+                "hooks.blocking_call_reserve".to_owned(),
+                json!(RESERVE.as_secs_f64()),
+            ),
+        ])),
+    }
+}
+
+fn parts<D>(driver: &Arc<D>) -> Parts<D> {
+    Parts {
+        config: config(),
+        ..Parts::with(driver)
+    }
+}
+
+fn recorded(hub: &Hub, reply: fn() -> Result<DriverOutcome, DriverError>) -> HookExecution {
+    binding(hub, parts(&Recorder::new(reply)))
+}
+
+/// The door with the production rule pass.
+fn installed(hub: &Hub) -> Result<HookExecution> {
+    Ok(binding(hub, parts(&installed_pass(hub, config())?)))
+}
+
+fn body(claimed: &Claimed, hook: (&str, &str), tool: &str, input: Value, call: &str) -> Value {
+    let mut body = claimed.claude(hook.1, tool, input, Some(call));
+    if let Some(body) = body.as_object_mut() {
+        body.remove("tool_response");
+    }
+    body
+}
+
+/// A delivery whose budget starts now, so build it after the lock is taken.
+fn gate(hook: (&'static str, &str), body: Value) -> Delivery {
+    delivery(hook.0, body, "n-1766200000200-gate").deadline(Instant::now() + LIMIT)
+}
+
+fn read(claimed: &Claimed, hook: (&'static str, &str)) -> Delivery {
+    let input = json!({"file_path": "README.md"});
+    gate(hook, body(claimed, hook, "Read", input, CALL))
+}
+
+/// The door's answer, if it came before the ingress gives up at the delivery's deadline.
+async fn answered(door: &HookExecution, delivery: &Delivery) -> Option<Answer> {
+    tokio::time::timeout_at(delivery.deadline.into(), door.execute(delivery.admitted()))
+        .await
+        .ok()
+}
+
+/// What the client does with it (crates/ghook/src/dispatch.rs): a denial and an unusable verdict
+/// stop the tool, and an adapter timeout lets it run.
+fn runs(answer: Option<&Answer>) -> bool {
+    match answer {
+        Some(Ok(outcome)) => !encodes_denial(&outcome.response),
+        Some(Err(AdapterExecutionError::Unavailable { .. })) => false,
+        Some(Err(_)) | None => true,
+    }
+}
+
+async fn lets_run(door: &HookExecution, delivery: &Delivery) -> bool {
+    runs(answered(door, delivery).await.as_ref())
+}
+
+/// `row` for each of the two hooks, on a hub of its own.
+fn both(
+    row: impl Fn(&Claimed, (&'static str, &'static str)) -> Result<bool>,
+) -> Result<Vec<(&'static str, bool)>> {
+    [BEFORE_TOOL, PERMISSION]
+        .into_iter()
+        .map(|hook| Ok((hook.1, row(&Claimed::new("claude")?, hook)?)))
+        .collect()
+}
+
+/// Whether the tool runs while `lock` holds up a read of the production path.
+fn runs_while_held(lock: &'static str) -> Result<Vec<(&'static str, bool)>> {
+    both(|claimed, hook| {
+        let door = installed(&claimed.hub)?;
+        let held = Held::new(claimed, lock)?;
+        let delivery = read(claimed, hook);
+        let started = Instant::now();
+        let ran = block_on(async { Ok(lets_run(&door, &delivery).await) })?;
+        let took = started.elapsed();
+        held.release()?;
+        ensure!(
+            took + SLACK > LIMIT - RESERVE,
+            "guard: the {} hook never reached the held read: {took:?}",
+            hook.1
+        );
+        Ok(ran)
+    })
+}
+
+/// RED: the hook's first read waits until the client has given up.
+#[test]
+fn a_held_session_row_read_refuses() -> Result<()> {
+    let ran = runs_while_held("LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")?;
+    assert_eq!(ran, REFUSED);
+    Ok(())
+}
+
+/// RED: the same for a later read, the session's variables.
+#[test]
+fn a_held_variable_load_refuses() -> Result<()> {
+    let ran = runs_while_held("LOCK TABLE session_variables IN ACCESS EXCLUSIVE MODE")?;
+    assert_eq!(ran, REFUSED);
+    Ok(())
+}
+
+/// RED: the same for the checkout roots.
+#[test]
+fn a_held_checkout_read_refuses() -> Result<()> {
+    let ran = runs_while_held("LOCK TABLE project_checkouts IN ACCESS EXCLUSIVE MODE")?;
+    assert_eq!(ran, REFUSED);
+    Ok(())
+}
+
+/// RED: the same for the project.
+#[test]
+fn a_held_project_read_refuses() -> Result<()> {
+    let ran = runs_while_held("LOCK TABLE projects IN ACCESS EXCLUSIVE MODE")?;
+    assert_eq!(ran, REFUSED);
+    Ok(())
+}
+
+/// Whether the tool runs with `left` of the budget and every connection of the pool lent.
+fn runs_without_a_connection(left: Duration) -> Result<Vec<(&'static str, bool)>> {
+    both(|claimed, hook| {
+        let door = recorded(&claimed.hub, allow);
+        let pool = &claimed.hub.pool;
+        block_on(async {
+            let _lent = (pool.get().await?, pool.get().await?);
+            ensure!(pool.status().max_size == 2, "guard: two are the whole pool");
+            let delivery = read(claimed, hook).deadline(Instant::now() + left);
+            Ok(lets_run(&door, &delivery).await)
+        })
+    })
+}
+
+/// RED: the wait for a connection counts, so a full pool refuses in time.
+#[test]
+fn a_full_pool_refuses() -> Result<()> {
+    assert_eq!(runs_without_a_connection(LIMIT)?, REFUSED);
+    Ok(())
+}
+
+/// RED: a delivery with less than the reserve left is refused without a connection.
+#[test]
+fn a_late_delivery_refuses_before_a_connection() -> Result<()> {
+    let left = RESERVE - Duration::from_millis(100);
+    assert_eq!(runs_without_a_connection(left)?, REFUSED);
+    Ok(())
+}
+
+/// RED: a rule blocks the tool, and the audit of that block waits past the client.
+#[test]
+fn a_blocking_rule_with_a_held_audit_still_refuses() -> Result<()> {
+    const REASON: &str = "synthetic gate refusal";
+    let ran = both(|claimed, hook| {
+        let event = if hook == BEFORE_TOOL {
+            "before_tool"
+        } else {
+            "permission_request"
+        };
+        let rule = json!({
+            "event": event,
+            "effects": [{"type": "block", "reason": REASON}],
+        });
+        connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+            "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags)
+             VALUES (gen_random_uuid(), 'synthetic-gate', 10, $1::text::jsonb, true,
+                     '[\"default\"]'::jsonb)",
+            &[&rule.to_string()],
+        )?;
+        let door = installed(&claimed.hub)?;
+        let held = Held::new(claimed, AUDIT)?;
+        let delivery = read(claimed, hook);
+        let answer = block_on(async { Ok(answered(&door, &delivery).await) })?;
+        held.release()?;
+        if let Some(Ok(outcome)) = &answer {
+            let text = json!(outcome.response).to_string();
+            ensure!(text.contains(REASON), "the rule's reason was lost: {text}");
+        }
+        Ok(runs(answer.as_ref()))
+    })?;
+    assert_eq!(ran, REFUSED);
+    Ok(())
+}
+
+/// A webhook that refuses the call and locks the session's variables first, so only the cleanup
+/// after the refusal is held.
+struct HoldsCleanup {
+    url: String,
+    held: Mutex<Option<Held>>,
+}
+
+/// [`HoldsCleanup`] as the door's webhook part.
+#[derive(Clone)]
+struct Holding(Arc<HoldsCleanup>);
+
+impl Webhooks for Holding {
+    fn blocking<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        // Without the lock the row's guard fails.
+        if let Ok(held) = Held::at(self.0.url.clone(), VARIABLE_WRITES)
+            && let Ok(mut slot) = self.0.held.lock()
+        {
+            *slot = Some(held);
+        }
+        Box::pin(async { webhook_block() })
+    }
+
+    fn dispatch<'a>(
+        &'a self,
+        _event: &'a HookEvent,
+        _response: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self, _timeout: Duration) -> BoxFut<'_, Result<(), DispatchError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl LaneOverrides for Holding {
+    fn webhooks(&self) -> Option<WebhookPorts> {
+        Some(WebhookPorts {
+            broadcast: Arc::new(Blocking(webhook_block)),
+            webhooks: Arc::new(self.clone()),
+        })
+    }
+}
+
+/// RED: the refusal waits for its held cleanup until the client has given up. What the cut cleanup
+/// leaves blocks neither the session's next try nor another session's edit of the file.
+#[test]
+fn a_refusal_is_not_lost_to_its_cleanup_and_leaves_the_file_free() -> Result<()> {
+    const NEIGHBOR: &str = "22222222-2222-4333-8444-555555555555";
+    const NEIGHBOR_EXTERNAL: &str = "claude-external-2";
+    let ran = both(|claimed, hook| {
+        claimed
+            .hub
+            .session(NEIGHBOR, NEIGHBOR_EXTERNAL, HUB, "claude", PROJECT)?;
+        let part = Holding(Arc::new(HoldsCleanup {
+            url: claimed.hub.database.url().to_owned(),
+            held: Mutex::default(),
+        }));
+        let refusing = Parts {
+            lanes: Some(Arc::new(part.clone())),
+            ..parts(&Recorder::new(allow))
+        };
+        let door = binding(&claimed.hub, refusing);
+        let write = |call: &str| body(claimed, hook, "Edit", edit(claimed, "a.rs"), call);
+        let first = gate(hook, write(CALL));
+        let ran = block_on(async { Ok(lets_run(&door, &first).await) })?;
+        let held = part.0.held.lock().map_err(|_| anyhow!("the lock"))?.take();
+        held.context("guard: the webhook took no lock")?.release()?;
+
+        let free = recorded(&claimed.hub, allow);
+        let mut other = write("call-3");
+        other["session_id"] = json!(NEIGHBOR_EXTERNAL);
+        block_on(async {
+            assert!(
+                lets_run(&free, &gate(hook, write("call-2"))).await,
+                "{}: the session's own next try is refused",
+                hook.1
+            );
+            assert!(
+                lets_run(&free, &gate(hook, other).header(NEIGHBOR)).await,
+                "{}: another session's edit is refused",
+                hook.1
+            );
+            Ok(())
+        })?;
+        Ok(ran)
+    })?;
+    assert_eq!(ran, REFUSED);
+    Ok(())
+}
+
+/// RED: the start of the call's binding is held.
+#[test]
+fn a_held_binding_start_refuses() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let door = recorded(&claimed.hub, allow);
+    let held = Held::new(&claimed, VARIABLE_WRITES)?;
+    let delivery = read(&claimed, BEFORE_TOOL);
+    let ran = block_on(async { Ok(lets_run(&door, &delivery).await) })?;
+    held.release()?;
+    assert!(!ran, "the tool ran without a binding");
+    Ok(())
+}
+
+/// RED: the start of the call's binding fails at once.
+#[test]
+fn a_failed_binding_start_refuses() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let door = recorded(&claimed.hub, allow);
+    connect_readwrite_without_grant(claimed.hub.database.url())?.batch_execute(NO_VARIABLES)?;
+    let delivery = read(&claimed, BEFORE_TOOL);
+    let ran = block_on(async { Ok(lets_run(&door, &delivery).await) })?;
+    assert!(!ran, "the tool ran without a binding");
+    Ok(())
+}
+
+/// RED: rules that cannot see the session's variables decide nothing.
+#[test]
+fn a_failed_variable_load_refuses() -> Result<()> {
+    let ran = both(|claimed, hook| {
+        let door = installed(&claimed.hub)?;
+        connect_readwrite_without_grant(claimed.hub.database.url())?.batch_execute(NO_VARIABLES)?;
+        let delivery = read(claimed, hook);
+        block_on(async { Ok(lets_run(&door, &delivery).await) })
+    })?;
+    assert_eq!(ran, REFUSED);
+    Ok(())
+}
+
+/// A driver whose one transaction asks for a deadline after the delivery's own.
+struct Later {
+    pool: Arc<Pool>,
+    took: Mutex<Option<Duration>>,
+}
+
+impl RuleDriver for Later {
+    fn evaluate<'a>(
+        &'a self,
+        _: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let _held = self
+                .pool
+                .transaction_until((started + LIMIT * 2).into(), None, async |txn| {
+                    txn.execute("DELETE FROM workflow_audit_log", &[])
+                        .await
+                        .map(|_| ())
+                })
+                .await;
+            if let Ok(mut took) = self.took.lock() {
+                *took = Some(started.elapsed());
+            }
+            allow()
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        OutcomeSnapshot::new()
+    }
+}
+
+/// RED: a step that asks for a later deadline still ends at the hook's cutoff.
+#[test]
+fn the_cutoff_wins_over_a_later_deadline() -> Result<()> {
+    for hook in [BEFORE_TOOL, PERMISSION] {
+        let claimed = Claimed::new("claude")?;
+        let driver = Arc::new(Later {
+            pool: Arc::clone(&claimed.hub.pool),
+            took: Mutex::default(),
+        });
+        let door = binding(&claimed.hub, parts(&driver));
+        let held = Held::new(&claimed, AUDIT)?;
+        let delivery = read(&claimed, hook);
+        block_on(async { Ok(lets_run(&door, &delivery).await) })?;
+        held.release()?;
+        let took = *driver.took.lock().map_err(|_| anyhow!("the driver"))?;
+        assert!(
+            took.is_some_and(|took| took < LIMIT - RESERVE + SLACK),
+            "{}: the step outlived the cutoff: {took:?}",
+            hook.1
+        );
+    }
+    Ok(())
+}
+
+/// Every read that meets the row of session `id` fails, and every other read works.
+fn unreadable(hub: &Hub, id: &str) -> Result<()> {
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+        "ALTER TABLE sessions RENAME TO sessions_stored;
+         CREATE FUNCTION unreadable() RETURNS boolean LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'unreadable'; END $$;
+         CREATE VIEW sessions AS
+             SELECT * FROM sessions_stored WHERE id <> '{id}' OR unreadable();"
+    ))?;
+    Ok(())
+}
+
+/// RED: a session row that cannot be read is not a missing session.
+#[test]
+fn a_failed_session_row_read_refuses() -> Result<()> {
+    let ran = both(|claimed, hook| {
+        let door = recorded(&claimed.hub, allow);
+        unreadable(&claimed.hub, SESSION)?;
+        let delivery = read(claimed, hook);
+        block_on(async { Ok(lets_run(&door, &delivery).await) })
+    })?;
+    assert_eq!(ran, REFUSED);
+    Ok(())
+}
+
+/// Blocks every tool in the session's project and none elsewhere.
+struct ProjectRule;
+
+impl RuleDriver for ProjectRule {
+    fn evaluate<'a>(
+        &'a self,
+        input: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        let blocked =
+            uuid(PROJECT).is_ok_and(|project| input.project == PassProject::Project(project));
+        Box::pin(async move { if blocked { deny() } else { allow() } })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        OutcomeSnapshot::new()
+    }
+}
+
+/// Whether a call in another project's folder runs when its terminal names session `hint`.
+fn runs_elsewhere(hint: &str, broken: bool) -> Result<Vec<(&'static str, bool)>> {
+    both(|claimed, hook| {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path().canonicalize()?;
+        std::fs::create_dir_all(root.join(".gobby"))?;
+        std::fs::write(
+            root.join(".gobby/project.json"),
+            json!({"id": NODE_PROJECT, "name": "hook-execution-node"}).to_string(),
+        )?;
+        connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[&HUB, &NODE_PROJECT, &root.to_string_lossy().as_ref()],
+        )?;
+        if broken {
+            unreadable(&claimed.hub, SESSION)?;
+        }
+        let input = json!({"file_path": "README.md"});
+        let mut call = body(claimed, hook, "Read", input, CALL);
+        call["session_id"] = json!("claude-external-unknown");
+        call["cwd"] = json!(root);
+        call["terminal_context"] = json!({"gobby_session_id": hint});
+        let door = binding(&claimed.hub, parts(&Arc::new(ProjectRule)));
+        let delivery = Delivery::claude(hook.0, EpochScope::Local, call)
+            .envelope("n-1766200000200-gate")
+            .deadline(Instant::now() + LIMIT);
+        block_on(async { Ok(lets_run(&door, &delivery).await) })
+    })
+}
+
+/// RED: when the named session cannot be read, the folder's project would decide instead of the
+/// session's, which blocks the tool.
+#[test]
+fn a_failed_session_read_never_picks_the_folders_project() -> Result<()> {
+    let readable = runs_elsewhere(SESSION, false)?;
+    ensure!(
+        readable == REFUSED,
+        "guard: the session's project decides: {readable:?}"
+    );
+    assert_eq!(runs_elsewhere(SESSION, true)?, REFUSED);
+    Ok(())
+}
+
+/// Control: a session that does not exist still leaves the choice to the folder.
+#[test]
+fn an_absent_session_leaves_the_project_to_the_folder() -> Result<()> {
+    let ran = runs_elsewhere("99999999-2222-4333-8444-555555555555", false)?;
+    assert_eq!(ran, [("PreToolUse", true), ("PermissionRequest", true)]);
+    Ok(())
+}

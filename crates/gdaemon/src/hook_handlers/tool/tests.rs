@@ -681,42 +681,32 @@ async fn before_tool_non_git_ownership_refusal_and_unexpected_faults() {
         tool("Edit"),
         Ports::bound().fault(Fault::BindingUnexpected),
         Err(effect_error(Fault::BindingUnexpected)),
-        &trace,
-    )
-    .await;
-
-    let trace = ordinary_trace("Edit");
-    check(
-        tool("Edit"),
-        Ports::bound().fault(Fault::EditUnexpected),
-        Err(effect_error(Fault::EditUnexpected)),
-        &trace,
-    )
-    .await;
-    let mut refused = trace;
-    refused.push(Call::Release);
-    check(
-        tool("Edit"),
-        Ports::bound()
-            .fault(Fault::EditRefused)
-            .fault(Fault::Release),
-        Err(effect_error(Fault::Release)),
         &refused,
     )
     .await;
+
+    let mut refused = ordinary_trace("Edit");
     refused.extend([
+        Call::Release,
         Call::Complete(Some(json!(true))),
         Call::Turn(BeforeToolTurn::Finish),
     ]);
     check(
         tool("Edit"),
-        Ports::bound()
-            .fault(Fault::EditRefused)
-            .fault(Fault::Complete),
-        Ok(block(OWNERSHIP_REFUSAL)),
+        Ports::bound().fault(Fault::EditUnexpected),
+        Err(effect_error(Fault::EditUnexpected)),
         &refused,
     )
     .await;
+    for cleanup in [Fault::Release, Fault::Complete] {
+        check(
+            tool("Edit"),
+            Ports::bound().fault(Fault::EditRefused).fault(cleanup),
+            Ok(block(OWNERSHIP_REFUSAL)),
+            &refused,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

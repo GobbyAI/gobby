@@ -702,24 +702,44 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
     Ok(())
 }
 
-/// Row 15. While installed skills cannot be read, a Skill call goes through as a native call
-/// with no context (skill_interceptor.py's warning path), and the next tool call still records
-/// its tool start. The capability catalog itself is the bundled one, which no row can break at
-/// the door, so the row breaks the skill read behind the same fallback.
+/// The door refuses the session's Skill call.
+fn skill_call_is_refused(claimed: &Claimed) -> Result<()> {
+    let call = claimed.claude("PreToolUse", "Skill", json!({"skill": SKILL}), Some(CALL));
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, call).header(SESSION);
+    match run(
+        &binding(&claimed.hub, Parts::with(&Recorder::new(allow))),
+        &delivery,
+    )? {
+        Ok(outcome) => assert!(denied(&outcome.response), "{:?}", outcome.response),
+        Err(AdapterExecutionError::Unavailable { .. }) => {}
+        Err(error) => panic!("the client could let the call run: {error:?}"),
+    }
+    Ok(())
+}
+
+/// While the skills that the session's definition excludes cannot be read, a Skill call is
+/// refused: it could be an excluded one.
 #[test]
-fn an_unreadable_skill_catalog_lets_the_skill_call_through() -> Result<()> {
+fn unreadable_skill_exclusions_refuse_the_skill_call() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    skill(&claimed.hub, None)?;
+    let mut admin = connect_readwrite_without_grant(claimed.hub.database.url())?;
+    admin.batch_execute(&format!(
+        "UPDATE session_variables SET variables = variables || '{{\"_agent_type\": \"fixture\"}}'
+         WHERE session_id = '{SESSION}';
+         ALTER TABLE agent_definitions RENAME TO agent_definitions_unreadable"
+    ))?;
+    skill_call_is_refused(&claimed)
+}
+
+/// Row 15. While installed skills cannot be read, a Skill call is refused, unlike in
+/// skill_interceptor.py, and the next tool call still records its tool start.
+#[test]
+fn an_unreadable_skill_catalog_refuses_the_skill_call() -> Result<()> {
     let claimed = Claimed::new("claude")?;
     connect_readwrite_without_grant(claimed.hub.database.url())?
         .batch_execute("ALTER TABLE skills RENAME TO skills_unreadable")?;
-    let call = claimed.claude("PreToolUse", "Skill", json!({"skill": SKILL}), Some(CALL));
-
-    let response = claimed.answer_with(allow, "pre-tool-use", call)?;
-
-    assert!(!denied(&response), "{response:?}");
-    assert!(
-        !text(&response).contains("additionalContext"),
-        "{response:?}"
-    );
+    skill_call_is_refused(&claimed)?;
     let read = claimed.claude(
         "PreToolUse",
         "Read",

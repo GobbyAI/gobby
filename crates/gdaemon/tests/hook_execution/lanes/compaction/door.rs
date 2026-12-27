@@ -269,7 +269,32 @@ fn a_post_compact_clears_the_usage_and_reports_one_boundary() -> Result<()> {
 }
 
 /// The production rule pass, over the hub's installed rules.
-struct Installed(Arc<dyn RuleDriver>);
+pub(in super::super) struct Installed(Arc<dyn RuleDriver>);
+
+pub(in super::super) fn installed_pass(hub: &Hub, config: ConfigEpoch) -> Result<Arc<Installed>> {
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            hub_paths: None,
+            proxies: Arc::new(Unused),
+            observer_host: ObserverHost {
+                user_home: hub.home.clone(),
+                archive_dir: hub.home.join("synthetic-archive"),
+                transcript_permits: Arc::clone(hub.transcripts.permits()),
+                config: config_channel(config).1,
+                native_failures: Default::default(),
+            },
+            registrations: Arc::new(NativeToolsSlot::default()),
+            helpers: Arc::new(Unused),
+            runs: Arc::new(UnboundRunTermination::default()),
+            pending_tool_contexts: Arc::new(UnboundPendingContexts),
+            activation: Arc::new(UnboundActivation),
+            inline_tools: NativeToolsSlot::default(),
+        },
+    );
+    Ok(Arc::new(Installed(passes.hook.driver)))
+}
 
 impl RuleDriver for Installed {
     fn evaluate<'a>(
@@ -346,32 +371,12 @@ fn the_next_observed_tool_call_after_a_post_compact_shows_no_pressure_and_no_blo
                  '[\"default\"]'::jsonb)",
         &[&rule.to_string()],
     )?;
-    let passes = rule_pass(
-        Arc::clone(&hub.pool),
-        uuid(HUB)?,
-        PolicySeams {
-            hub_paths: None,
-            proxies: Arc::new(Unused),
-            observer_host: ObserverHost {
-                user_home: hub.home.clone(),
-                archive_dir: hub.home.join("synthetic-archive"),
-                transcript_permits: Arc::clone(hub.transcripts.permits()),
-                config: config_channel(ConfigEpoch::unpublished()).1,
-                native_failures: Default::default(),
-            },
-            registrations: Arc::new(NativeToolsSlot::default()),
-            helpers: Arc::new(Unused),
-            runs: Arc::new(UnboundRunTermination::default()),
-            pending_tool_contexts: Arc::new(UnboundPendingContexts),
-            activation: Arc::new(UnboundActivation),
-            inline_tools: NativeToolsSlot::default(),
-        },
-    );
+    let pass = installed_pass(&hub, ConfigEpoch::unpublished())?;
     let built: Built = Arc::default();
     let parts = Parts {
         codex: Some(codex_port(&built)),
         lanes: Some(Arc::new(Doubles(Arc::clone(&base.calls)))),
-        ..Parts::with(&Arc::new(Installed(passes.hook.driver)))
+        ..Parts::with(&pass)
     };
     let seat = Door {
         door: binding(&hub, parts),

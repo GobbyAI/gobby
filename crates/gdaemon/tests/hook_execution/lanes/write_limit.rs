@@ -29,6 +29,7 @@ use super::session_end::{ENVELOPE_ID, end, fenced_hub, queued_end};
 use super::tool::{CALL, Claimed, bash};
 
 mod budget;
+mod gate;
 
 const LIMIT: Duration = Duration::from_secs(3);
 /// Several limits: a hook still running then waits without one.
@@ -56,7 +57,10 @@ impl Held {
     }
 
     fn on(hub: &Hub, lock: &'static str) -> Result<Self> {
-        let url = hub.database.url().to_owned();
+        Self::at(hub.database.url().to_owned(), lock)
+    }
+
+    fn at(url: String, lock: &'static str) -> Result<Self> {
         let (ready, taken) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let holder = thread::spawn(move || {

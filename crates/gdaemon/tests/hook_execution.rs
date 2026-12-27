@@ -2311,10 +2311,12 @@ fn taken_audit_rows(hub: &Hub) -> Result<Vec<[Option<String>; 8]>> {
 }
 
 /// Rule-pass failures follow Python's policy except that a Stop state-load failure continues
-/// with an allow audit row. Blocked decisions are audited under the bound session.
+/// with an allow audit row, and a database limit before the delivery's own deadline blocks a tool
+/// decision. Blocked decisions are audited under the bound session.
 #[test]
 fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
     const SAFETY: &str = "hook-before-tool-safety";
+    const DATABASE: &str = "The database did not answer in time. Try again.";
     const DEFINITIONS: &str =
         "Workflow evaluation failed; blocking tool call for safety: DefinitionsUnavailable";
     const INPUT: &str =
@@ -2344,7 +2346,13 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
     let mut expected = Vec::new();
     let mut observed = Vec::new();
     for (name, (hook_type, event_name, fields), reply, bound, failing) in [
-        ("tool deadline", tool, deadline, true, Failing::Retries),
+        (
+            "tool database limit",
+            tool,
+            deadline,
+            true,
+            Failing::Blocks(DATABASE, SAFETY, "Read"),
+        ),
         (
             "tool definitions",
             tool,
@@ -2381,11 +2389,11 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
             Failing::Blocks(SEAM, SAFETY, "Read"),
         ),
         (
-            "permission deadline",
+            "permission database limit",
             permission,
             deadline,
             true,
-            Failing::Retries,
+            Failing::Blocks(DATABASE, SAFETY, "Read"),
         ),
         (
             "permission seam",
