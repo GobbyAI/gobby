@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:c0e5f3c658da2f4987f3f822613db4130d3fe918"
+    "head:3b37351299a97b4765b9452513f4dd91267c4cf2"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -861,6 +861,9 @@
         },
         "provider_capabilities": {
           "refresh_enabled": false
+        },
+        "python_worker": {
+          "queue_capacity": 4
         },
         "recommend_tools": {
           "candidates": [
@@ -2056,6 +2059,9 @@
         },
         "provider_capabilities": {
           "refresh_enabled": false
+        },
+        "python_worker": {
+          "queue_capacity": 4
         },
         "recommend_tools": {
           "candidates": [
