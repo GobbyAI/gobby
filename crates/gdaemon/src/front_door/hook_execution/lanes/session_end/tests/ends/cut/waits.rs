@@ -70,12 +70,12 @@ async fn queued_lifetime(
     fixture: &Fixture,
     hangs: Hangs,
     reserve: Option<f64>,
-) -> anyhow::Result<(Lifetime, ExchangeDriver, Option<ExchangeDriver>)> {
+) -> anyhow::Result<(Lifetime, Option<ExchangeDriver>)> {
     bind_replay_pane(fixture).await?;
     let (handles, processor, driver) = lifetime_parts(fixture, hangs, reserve).await?;
     let hold = hangs.count.then_some(Hold::Count);
-    let (lifetime, spawn_check) = dead_replay_lifetime(fixture, hold, handles, processor)?;
-    Ok((lifetime, spawn_check, driver))
+    let lifetime = dead_replay_lifetime(fixture, hold, handles, processor)?;
+    Ok((lifetime, driver))
 }
 
 async fn lifetime_parts(
@@ -173,7 +173,7 @@ async fn settles_in_one_pass(
 ) -> anyhow::Result<Value> {
     let logs = logs()?;
     let queued = spool(fixture)?;
-    let (lifetime, _spawn_check, _driver) = queued_lifetime(fixture, hangs, reserve).await?;
+    let (lifetime, _driver) = queued_lifetime(fixture, hangs, reserve).await?;
     let pass = lifetime.pass().await?;
     let logs = logged(&logs)?;
     assert_eq!(pass, (1, 0), "one pass settles the end");
@@ -338,8 +338,7 @@ fn an_unreadable_transcript_still_fails_a_replayed_run() -> anyhow::Result<()> {
         )?;
         let logs = logs()?;
         spool(&fixture)?;
-        let (lifetime, _spawn_check, _driver) =
-            queued_lifetime(&fixture, Hangs::default(), None).await?;
+        let (lifetime, _driver) = queued_lifetime(&fixture, Hangs::default(), None).await?;
         let pass = lifetime.pass().await?;
         logged(&logs)?;
         assert_eq!(pass, (1, 0));

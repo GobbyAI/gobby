@@ -35,9 +35,13 @@ use crate::hook_handlers::session_end::SessionEndTerminal;
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::hook_receipt_ack::HubReceiptAck;
 use crate::lifecycle::stop::control::StopControl;
+#[cfg(unix)]
 use crate::lifecycle::worker_exchange::ExchangeDriver;
-use crate::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
+#[cfg(unix)]
+use crate::lifecycle::worker_handshake::{WorkerChannel, WorkerSession};
+#[cfg(unix)]
 use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker};
+#[cfg(unix)]
 use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 use crate::periodic::unhealthy_agents::SweepHost;
 use crate::startup::progress::StartupProgress;
@@ -82,6 +86,8 @@ struct HeldEnd {
     reached: Notify,
     proceed: Notify,
     steps: Mutex<Vec<String>>,
+    #[cfg(unix)]
+    decisions_started: AtomicUsize,
 }
 
 impl HeldEnd {
@@ -181,6 +187,8 @@ impl EndServices for HeldEnd {
                 .acquire_many(u32::try_from(held).expect("a few permits"))
                 .await
                 .expect("open permits");
+            #[cfg(unix)]
+            self.decisions_started.fetch_add(1, Ordering::Relaxed);
             let decision = self
                 .services
                 .decision(owner, run_id, attested_turns)
@@ -217,6 +225,8 @@ struct Lifetime {
     drain: HubInboxDrain,
     /// The drain's dispatcher holds the door weakly.
     door: Arc<HookExecution>,
+    #[cfg(unix)]
+    replay_worker: Option<ReplayWorker>,
 }
 
 impl Lifetime {
@@ -251,6 +261,8 @@ impl Lifetime {
             reached: Notify::new(),
             proceed: Notify::new(),
             steps: Mutex::default(),
+            #[cfg(unix)]
+            decisions_started: AtomicUsize::new(0),
         });
         let deliveries = Arc::new(Deliveries::default());
         let overrides = Arc::new(EndOverride {
@@ -286,14 +298,39 @@ impl Lifetime {
             deliveries,
             drain,
             door,
+            #[cfg(unix)]
+            replay_worker: None,
         })
     }
 
     /// One recovery pass: how many hooks it settled and how many it left.
     async fn pass(&self) -> anyhow::Result<(u64, u64)> {
-        let fields = self
-            .drain
-            .drain_once(HORIZON)
+        let pass = self.drain.drain_once(HORIZON);
+        #[cfg(unix)]
+        let pass = async {
+            if let Some(worker) = &self.replay_worker {
+                let mut peer = worker.peer.lock().await;
+                let before = self.end.decisions_started.load(Ordering::Relaxed);
+                let mut requests = 0;
+                tokio::pin!(pass);
+                let result = loop {
+                    tokio::select! {
+                        biased;
+                        () = answer_replay_worker(&mut peer) => requests += 1,
+                        result = &mut pass => break result,
+                    }
+                };
+                let decisions = self.end.decisions_started.load(Ordering::Relaxed) - before;
+                assert_eq!(
+                    requests, decisions,
+                    "spawn checks for the admitted replay decisions"
+                );
+                result
+            } else {
+                pass.await
+            }
+        };
+        let fields = pass
             .await
             .map_err(|error| anyhow::anyhow!("the drain pass failed: {error:?}"))?;
         Ok((fields.replayed, fields.residue_hook_count))
@@ -523,7 +560,7 @@ async fn seed_queued_run(fixture: &Fixture) -> anyhow::Result<PathBuf> {
 }
 
 async fn cut_after_commit(fixture: &Fixture) -> anyhow::Result<(Value, (u64, u64))> {
-    let (first, _worker) = dead_replay(fixture, Some(Hold::AfterCommit))?;
+    let first = dead_replay(fixture, Some(Hold::AfterCommit))?;
     let (pass, snapshot) = tokio::join!(first.pass(), async {
         tokio::time::timeout(PROMPT, first.end.reached.notified())
             .await
@@ -540,7 +577,7 @@ fn a_cut_while_preparing_the_verdict_commits_no_part_of_the_end() -> anyhow::Res
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
         bind_replay_pane(&fixture).await?;
-        let (first, _worker) = dead_replay(&fixture, Some(Hold::Decision))?;
+        let first = dead_replay(&fixture, Some(Hold::Decision))?;
         let (pass, before_commit) = tokio::join!(first.pass(), async {
             tokio::time::timeout(PROMPT, first.end.reached.notified())
                 .await
@@ -591,7 +628,7 @@ fn a_run_settlement_error_rolls_back_expiry_and_retries_the_delivery() -> anyhow
             Some("test settlement refusal")
         );
 
-        let (first, _worker) = dead_replay(&fixture, None)?;
+        let first = dead_replay(&fixture, None)?;
         assert_eq!(
             first.pass().await?,
             (0, 1),
@@ -607,7 +644,7 @@ fn a_run_settlement_error_rolls_back_expiry_and_retries_the_delivery() -> anyhow
         fixture
             .sql("BEGIN; SET LOCAL ROLE NONE; DROP TRIGGER reject_run_settlement ON agent_runs; COMMIT")
             .await?;
-        let (retry, _retry_worker) = dead_replay(&fixture, None)?;
+        let retry = dead_replay(&fixture, None)?;
         assert_eq!(retry.pass().await?, (1, 0));
         let committed = rows(&fixture).await?;
         assert_eq!(committed["session"]["status"], "expired");
@@ -624,7 +661,7 @@ fn a_verdict_cannot_expire_the_session_of_a_new_run_attempt() -> anyhow::Result<
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
         bind_replay_pane(&fixture).await?;
-        let (first, _worker) = dead_replay(&fixture, Some(Hold::VerdictReady))?;
+        let first = dead_replay(&fixture, Some(Hold::VerdictReady))?;
         let (pass, newer) = tokio::join!(first.pass(), async {
             tokio::time::timeout(PROMPT, first.end.reached.notified()).await?;
             fixture
@@ -655,7 +692,7 @@ fn losing_the_daemon_lease_after_the_verdict_keeps_the_unwritten_end_queued() ->
         let queued = seed_queued_run(&fixture).await?;
         bind_replay_pane(&fixture).await?;
         let prior = rows(&fixture).await?;
-        let (first, _worker) = dead_replay(&fixture, Some(Hold::VerdictReady))?;
+        let first = dead_replay(&fixture, Some(Hold::VerdictReady))?;
         let (pass, lost) = tokio::join!(first.pass(), async {
             tokio::time::timeout(PROMPT, first.end.reached.notified()).await?;
             fixture
@@ -1516,7 +1553,7 @@ fn a_refused_release_keeps_the_mark_and_the_delivery() -> anyhow::Result<()> {
         bind_replay_pane(&fixture).await?;
         fixture.seed_steps().await?;
 
-        let (failed, _worker) = dead_replay(&fixture, Some(Hold::RejectCleanup))?;
+        let failed = dead_replay(&fixture, Some(Hold::RejectCleanup))?;
         assert_eq!(failed.pass().await?, (0, 1));
         assert!(queued.exists());
         let committed = rows(&fixture).await?;
@@ -1762,7 +1799,7 @@ fn an_existing_termination_intent_keeps_its_outcome_and_the_end_owes_cleanup() -
             ))
             .await?;
 
-        let (pending, _worker) = dead_replay(&fixture, None)?;
+        let pending = dead_replay(&fixture, None)?;
         assert_eq!(pending.pass().await?, (0, 1));
         let held = rows(&fixture).await?;
         assert_eq!(held["session"]["status"], "expired");
@@ -2157,6 +2194,7 @@ fn with_terminal_proof(
     Lifetime::over_extensions(fixture, hold, handles, None, extensions)
 }
 
+#[cfg(unix)]
 async fn bind_replay_pane(fixture: &Fixture) -> anyhow::Result<()> {
     fixture.seed_pane().await?;
     fixture
@@ -2167,51 +2205,77 @@ async fn bind_replay_pane(fixture: &Fixture) -> anyhow::Result<()> {
         .await
 }
 
-struct NoSpawnInDoubt;
+#[cfg(not(unix))]
+async fn bind_replay_pane(_fixture: &Fixture) -> anyhow::Result<()> {
+    Ok(())
+}
 
-impl WorkerChannel for NoSpawnInDoubt {
-    async fn exchange(
-        &mut self,
-        request: &[u8],
-        reply_limit: usize,
-    ) -> Result<Vec<u8>, ChannelError> {
-        let mut worker = FakeWorker::answering([Answer::Reply(json!([]))]);
-        let reply = worker.exchange(request, reply_limit).await?;
-        assert_eq!(
-            worker.frames(),
-            [(
-                "terminal_spawns_in_doubt".into(),
-                json!({"terminal_ids": [PANE]})
-            )]
-        );
-        Ok(reply)
-    }
+#[cfg(unix)]
+struct ReplayWorker {
+    peer: tokio::sync::Mutex<tokio::net::UnixStream>,
+    _driver: ExchangeDriver,
+}
+
+#[cfg(unix)]
+async fn answer_replay_worker(peer: &mut tokio::net::UnixStream) {
+    use tokio::io::AsyncWriteExt;
+
+    let request = crate::lifecycle::worker_channel::read_frame(peer, 64 * 1024)
+        .await
+        .expect("read the replay spawn check");
+    let mut worker = FakeWorker::answering([Answer::Reply(json!([]))]);
+    let reply = worker
+        .exchange(&request, 64 * 1024)
+        .await
+        .expect("answer the replay spawn check");
+    assert_eq!(
+        worker.frames(),
+        [(
+            "terminal_spawns_in_doubt".into(),
+            json!({"terminal_ids": [PANE]})
+        )]
+    );
+    peer.write_u32(u32::try_from(reply.len()).expect("a bounded reply"))
+        .await
+        .expect("write the replay spawn check reply length");
+    peer.write_all(&reply)
+        .await
+        .expect("write the replay spawn check reply");
 }
 
 fn dead_replay_lifetime(
     fixture: &Fixture,
     hold: Option<Hold>,
-    mut handles: LaneHandles,
+    handles: LaneHandles,
     processor: Option<Arc<Processor>>,
-) -> anyhow::Result<(Lifetime, ExchangeDriver)> {
-    use tokio::sync::{mpsc, watch};
+) -> anyhow::Result<Lifetime> {
+    #[cfg(unix)]
+    {
+        use tokio::sync::{mpsc, watch};
 
-    let (retire, _retires) = mpsc::unbounded_channel();
-    let session = WorkerSession::new(1).expect("the fixture worker generation is nonzero");
-    let (driver, client) = ExchangeDriver::spawn(NoSpawnInDoubt, session, retire.clone());
-    let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
-    handles.worker_ops = Arc::new(WorkerOps::new(watch::channel(Some(ops)).1));
-    let progress = Arc::new(StartupProgress::new());
-    progress.mark_recovery_ready();
-    let extensions = terminal_proof_extensions(Presence::Absent, progress);
-    let lifetime = Lifetime::over_extensions(fixture, hold, handles, processor, extensions)?;
-    Ok((lifetime, driver))
+        let mut handles = handles;
+        let (link, peer) = crate::lifecycle::worker_channel::WorkerLink::test_pair()?;
+        let (retire, _retires) = mpsc::unbounded_channel();
+        let session = WorkerSession::new(1).expect("the fixture worker generation is nonzero");
+        let (driver, client) = ExchangeDriver::spawn(link, session, retire.clone());
+        let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
+        handles.worker_ops = Arc::new(WorkerOps::new(watch::channel(Some(ops)).1));
+        let progress = Arc::new(StartupProgress::new());
+        progress.mark_recovery_ready();
+        let extensions = terminal_proof_extensions(Presence::Absent, progress);
+        let mut lifetime =
+            Lifetime::over_extensions(fixture, hold, handles, processor, extensions)?;
+        lifetime.replay_worker = Some(ReplayWorker {
+            peer: peer.into(),
+            _driver: driver,
+        });
+        Ok(lifetime)
+    }
+    #[cfg(not(unix))]
+    Lifetime::over(fixture, hold, handles, processor)
 }
 
-fn dead_replay(
-    fixture: &Fixture,
-    hold: Option<Hold>,
-) -> anyhow::Result<(Lifetime, ExchangeDriver)> {
+fn dead_replay(fixture: &Fixture, hold: Option<Hold>) -> anyhow::Result<Lifetime> {
     dead_replay_lifetime(
         fixture,
         hold,
@@ -2549,7 +2613,7 @@ fn an_end_cut_before_its_status_write_is_replayed_once_by_the_next_drain() -> an
         let queued = spool(&fixture)?;
         bind_replay_pane(&fixture).await?;
 
-        let (first, _first_worker) = dead_replay_lifetime(
+        let first = dead_replay_lifetime(
             &fixture,
             Some(Hold::FirstStep),
             handles(Arc::clone(&fixture.pool), &fixture.homes),
@@ -2571,7 +2635,7 @@ fn an_end_cut_before_its_status_write_is_replayed_once_by_the_next_drain() -> an
         assert_eq!(first.deliveries.runs(), Vec::<Uuid>::new());
         assert_eq!(first.end.count(""), 1, "no step follows the cut");
 
-        let (next, _next_worker) = dead_replay_lifetime(
+        let next = dead_replay_lifetime(
             &fixture,
             None,
             handles(Arc::clone(&fixture.pool), &fixture.homes),
