@@ -116,6 +116,10 @@ mod callers_replay;
 mod chat_history;
 
 #[cfg(unix)]
+#[path = "chat_host_claude.rs"]
+mod chat_host_claude;
+
+#[cfg(unix)]
 #[path = "child_watchdog.rs"]
 mod child_watchdog;
 

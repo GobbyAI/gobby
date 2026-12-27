@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use gobby_core::acp::CallbackError;
 use gobby_core::acp::claude::{ClaudeControlCallback, ClaudeControlRequest};
+use gobby_core::postgres_pool::FenceCapture;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::timeout;
@@ -13,7 +14,7 @@ use tokio::time::timeout;
 use super::Chat;
 use super::delivery::{Anchor, Delivery};
 use super::permissions::{Decided, Source, judge};
-use super::ports::StagedContext;
+use super::ports::{Paged, StagedContext};
 use crate::build_compaction_context;
 use crate::hosts::state::Callbacks;
 use crate::turn_hooks::ToolResult;
@@ -28,8 +29,12 @@ const CONTEXT_FAILED: &str = "Session context is unavailable";
 pub(super) struct Turn {
     pub callbacks: Callbacks,
     pub request_id: String,
+    /// The daemon's write lease as the turn began. Every commit of the turn runs under it.
+    pub lease: FenceCapture,
     /// Context the prompt hook still has to send.
     pub parts: Mutex<Vec<String>>,
+    /// The last of these parts is history.
+    pub history: bool,
     /// Held while an answer takes from the queue and while the queue is stored.
     pub delivery: AsyncMutex<Delivery<Staged>>,
     /// Context that did not fit a subagent's answer, by agent. It goes with the turn.
@@ -109,6 +114,7 @@ async fn hook(chat: Option<&Chat>, input: &Value) -> Value {
                 "UserPromptSubmit" => chat.prompt_hook(&turn).await,
                 "PostToolUse" => chat.tool_hook(&turn, input).await,
                 "PreCompact" => chat.compaction_hook(&turn, input).await,
+                "Stop" => chat.stop_hook(&turn, input).await,
                 _ => json!({}),
             }
         }
@@ -154,7 +160,8 @@ impl Chat {
             return;
         }
         // A tool decision waits for this, and the CLI waits for the decision.
-        let report = self.port.transcript(&self.target, Path::new(path));
+        let session = input["session_id"].as_str().unwrap_or_default();
+        let report = self.port.transcript(&self.target, session, Path::new(path));
         if !matches!(timeout(TRANSCRIPT_LIMIT, report).await, Ok(Ok(()))) {
             self.state().transcript_reported = false;
         }
@@ -230,6 +237,27 @@ impl Chat {
         answer("PreCompact", context)
     }
 
+    /// Of the CLI's input only `stop_hook_active` goes on: the rest could name what Gobby
+    /// alone says about a turn. Queued context waits for the next prompt.
+    async fn stop_hook(&self, turn: &Turn, input: &Value) -> Value {
+        let Ok(hooks) = turn.callbacks.hooks(&turn.request_id) else {
+            return json!({});
+        };
+        match hooks.may_stop(input["stop_hook_active"] == true).await {
+            Ok(context) => {
+                let parts = context.take().into_iter().collect();
+                answer("Stop", self.page_apart(turn, None, parts).await)
+            }
+            Err(reason) => {
+                let mut held = json!({"decision": "block"});
+                if let Some(reason) = reason {
+                    held["reason"] = reason.into();
+                }
+                held
+            }
+        }
+    }
+
     /// Take what fits one answer. Nothing is stored before Claude has the answer.
     async fn page(
         &self,
@@ -247,12 +275,29 @@ impl Chat {
             .port
             .page(&self.target, staged, &owed[taken..], parts)
             .await;
-        let Ok((text, context)) = paged else {
+        let Ok(paged) = paged else {
             turn.failed.notify_one();
             return Err(());
         };
+        let Paged {
+            text,
+            context,
+            waiting,
+        } = paged;
+        // What the parts left is at the end, and until a commit only the host has it. History
+        // is the last part of a prompt and stays owed by itself.
+        let history = match waiting.last() {
+            Some(entries) if turn.history && matches!(anchor, Anchor::Prompt) => *entries,
+            _ => 0,
+        };
+        let end = context.rest.len();
+        let start = end - waiting.iter().sum::<usize>();
+        let fresh = context.rest[start..end - history].to_vec();
+        // Entries added during the page call stay behind these.
+        let place = owed.len();
+        let owed = place + fresh.len();
+        drop(self.state().owed.splice(place..place, fresh));
         if text.is_some() || matches!(anchor, Anchor::Prompt) {
-            let owed = owed.len();
             delivery.answered(anchor, Staged { context, owed });
         }
         Ok(text)
@@ -281,10 +326,11 @@ impl Chat {
             .port
             .page(&self.target, Some(&staged), &[], parts)
             .await;
-        let Ok((text, StagedContext { rest, .. })) = paged else {
+        let Ok(Paged { text, context, .. }) = paged else {
             turn.failed.notify_one();
             return None;
         };
+        let rest = context.rest;
         match agent {
             Some(agent) => {
                 rests.insert(agent.to_owned(), rest);

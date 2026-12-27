@@ -88,7 +88,7 @@ pub enum WaitKind {
 }
 
 impl WaitKind {
-    fn from_wire(value: &str) -> Option<Self> {
+    pub fn from_wire(value: &str) -> Option<Self> {
         [Self::Input, Self::Approval, Self::Handoff]
             .into_iter()
             .find(|variant| variant.as_str() == value)
@@ -112,7 +112,7 @@ pub enum WaitResolution {
 }
 
 impl WaitResolution {
-    fn from_wire(value: &str) -> Option<Self> {
+    pub fn from_wire(value: &str) -> Option<Self> {
         [Self::Resumed, Self::Abandoned, Self::Ambiguous]
             .into_iter()
             .find(|variant| variant.as_str() == value)

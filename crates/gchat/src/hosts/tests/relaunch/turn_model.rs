@@ -1,9 +1,11 @@
-use super::super::storage;
+use super::super::{preparation::assert_interrupted, storage};
 use super::*;
 use crate::hosts::state::StorageRole;
 use crate::ws_turn::TurnUsage;
 use gobby_core::postgres_pool::Pool;
 use std::sync::atomic::AtomicUsize;
+
+use anyhow::Context;
 
 #[path = "turn_effort.rs"]
 mod turn_effort;
@@ -241,7 +243,8 @@ async fn cancelled_web_prepare_leaves_the_previous_model_ready_for_recovery() ->
 }
 
 #[tokio::test]
-async fn stop_queued_during_model_relaunch_interrupts_the_started_turn() -> anyhow::Result<()> {
+async fn stop_during_model_relaunch_cancels_preparation_without_persisting_selection()
+-> anyhow::Result<()> {
     let Some((_database, pool)) = storage::fixture().await? else {
         return Ok(());
     };
@@ -251,37 +254,20 @@ async fn stop_queued_during_model_relaunch_interrupts_the_started_turn() -> anyh
     prepare(&rig, "agy").await;
     rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
     rig.fake.hold_start.store(true, Ordering::SeqCst);
-    let sending = send_model(&rig, "agy", TURN);
-    tokio::pin!(sending);
+    let stopping = async {
+        rig.fake.starting.notified().await;
+        rig.send("stop_chat", TURN).await;
+    };
     tokio::time::timeout(WAIT, async {
-        tokio::select! {
-            () = rig.fake.starting.notified() => Ok(()),
-            () = &mut sending => anyhow::bail!("request settled before the held start"),
-        }
+        tokio::join!(send_model(&rig, "agy", TURN), stopping)
     })
-    .await??;
-    let stopping = rig.send("stop_chat", TURN);
-    tokio::pin!(stopping);
-    tokio::select! {
-        biased;
-        () = &mut stopping => anyhow::bail!("Stop passed the conversation lock during provider start"),
-        () = std::future::ready(()) => {}
-    }
-    rig.fake.hold_start.store(false, Ordering::SeqCst);
-    rig.fake.resume_start.notify_one();
-    tokio::time::timeout(WAIT, async { tokio::join!(sending, stopping) }).await?;
+    .await
+    .context("Stop must finish while model relaunch is blocked")?;
 
     assert_eq!(provider.launch_count(), 2);
-    assert_eq!(stored_model(&pool).await?, "new-model");
+    assert_eq!(stored_model(&pool).await?, "old");
     assert_eq!(provider.calls_to(&format!("stream {TURN}")), 0);
-    let frames = rig.frames();
-    let terminal: Vec<_> = frames
-        .iter()
-        .filter(|frame| frame["done"] == true)
-        .collect();
-    assert_eq!(terminal.len(), 1);
-    assert_eq!(terminal[0]["request_id"], TURN);
-    assert_eq!(terminal[0]["interrupted"], true);
+    assert_interrupted(&rig.frames());
     Ok(())
 }
 

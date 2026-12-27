@@ -20,6 +20,7 @@ mod agy;
 pub use agy::{Host as AgyHost, LaunchConfig as AgyHostConfig};
 pub mod claude;
 pub mod codex;
+mod connect_task;
 mod droid;
 pub mod interactions;
 pub mod launch;
@@ -52,8 +53,8 @@ pub trait ProviderHost: Send + Sync {
         interactions::managed_mode_context(mode, approved, feedback)
     }
 
-    /// A failed start must leave no provider process behind. A cancelled start
-    /// may be partial, so the router calls stop on the provider it selected.
+    /// Keep ownership of a connect and any child it spawns until a checked stop
+    /// confirms cleanup. The router may drop a pending start before calling stop.
     fn start<'a>(
         &'a self,
         _request: &'a TurnRequest,
@@ -240,6 +241,27 @@ fn launch_effort(effort: &str) -> Option<&str> {
     (effort != "auto").then_some(effort)
 }
 
+impl Starting {
+    async fn retire(&mut self) -> Result<(), String> {
+        // Keep the same checked stop and gate if the preparation waiter is dropped.
+        let gate = self.gate.take();
+        let session = self.session.clone();
+        session.state().preparation_stop_failed = true;
+        let (gate, result) = tokio::spawn(async move {
+            let result = Registry::retire(&session).await;
+            if result.is_ok() {
+                session.state().preparation_stop_failed = false;
+            }
+            (gate, result)
+        })
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+        self.gate = gate;
+        self.session.state().preparation_stop_failed = false;
+        result
+    }
+}
+
 impl Drop for Starting {
     fn drop(&mut self) {
         if let Some(gate) = self.gate.take() {
@@ -250,10 +272,13 @@ impl Drop for Starting {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
                     let _gate = gate;
-                    if retain_session {
-                        let _ = Registry::retire(&session).await;
+                    let result = if retain_session {
+                        Registry::retire(&session).await
                     } else {
-                        let _ = registry.stop(&session).await;
+                        registry.stop(&session).await
+                    };
+                    if result.is_err() {
+                        session.state().preparation_stop_failed = true;
                     }
                 });
             }
@@ -319,16 +344,29 @@ impl ChatHosts {
         model: &str,
         defer_relaunch: bool,
     ) -> Result<(), String> {
-        let _gate = self.registry.lock(target).await;
+        let gate = self.registry.lock(target).await;
         let session = self.registry.ready(target).await?.ok_or(UNAVAILABLE)?;
+        if defer_relaunch {
+            let mut switching = Starting {
+                registry: self.registry.clone(),
+                session: session.clone(),
+                gate: Some(gate),
+                retain_session: true,
+            };
+            let result = session.provider.switch_model(target, model).await;
+            // Keep the registry locked through publication on normal completion.
+            let _gate = switching.gate.take();
+            result.map_err(|_| UNAVAILABLE)?;
+            if !session.needs_relaunch() {
+                session.state().model = Some(model.into());
+            }
+            return Ok(());
+        }
         session
             .provider
             .switch_model(target, model)
             .await
             .map_err(|_| UNAVAILABLE)?;
-        if defer_relaunch && session.needs_relaunch() {
-            return Ok(());
-        }
         self.ports.set_context_route(target, model);
         session.state().model = Some(model.into());
         Ok(())
@@ -364,7 +402,7 @@ impl ChatHosts {
             gate: Some(gate),
             retain_session: true,
         };
-        if needs_stop && let Err(error) = Registry::retire(&session).await {
+        if needs_stop && let Err(error) = starting.retire().await {
             starting.gate.take();
             return Err(error);
         }
@@ -421,13 +459,10 @@ impl ChatHosts {
                 state.started = Some(started.clone());
                 state.relaunch_pending = false;
             }
-            if let Some(model) = selection.model {
-                self.ports.set_context_route(&request.target, model);
-            }
             starting.gate.take();
             return Ok(started);
         }
-        let stopped = Registry::retire(&session).await;
+        let stopped = starting.retire().await;
         starting.gate.take();
         stopped?;
         Err(UNAVAILABLE.into())
@@ -522,7 +557,9 @@ impl ChatHosts {
         };
         let result = provider.start(request, launch).await;
         let Ok(started) = result else {
-            self.registry.sessions().remove(target);
+            // A provider may have retained an unconfirmed child. Keep its
+            // registry slot unavailable until a later operation confirms stop.
+            session.state().must_stop = true;
             starting.gate.take();
             return Err(UNAVAILABLE.into());
         };
@@ -539,9 +576,6 @@ impl ChatHosts {
             if web && let Some(model) = &request.model {
                 state.model = Some(model.clone());
             }
-        }
-        if web && let Some(model) = &request.model {
-            self.ports.set_context_route(target, model);
         }
         starting.gate.take();
         Ok((started, true))
@@ -678,6 +712,65 @@ impl TurnHost for ChatHosts {
             .and_then(|session| session.state().model.clone())
     }
 
+    fn preparation_selection(
+        &self,
+        target: &TurnIdentity,
+    ) -> Option<crate::ws_turn::PreparationSelection> {
+        let session = self.session(target)?;
+        let needs_relaunch = session.needs_relaunch();
+        let state = session.state();
+        Some(crate::ws_turn::PreparationSelection {
+            model: state.model.clone(),
+            reasoning_effort: state.reasoning_effort.clone(),
+            needs_relaunch,
+        })
+    }
+
+    fn cancel_preparation<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        selection: Option<&'a crate::ws_turn::PreparationSelection>,
+        configuration_changed: bool,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            // Starting's cleanup owns this gate until it confirms the process stopped.
+            let _gate = self.registry.lock(target).await;
+            let Some(session) = self.session(target) else {
+                return Ok(());
+            };
+            if std::mem::take(&mut session.state().preparation_stop_failed) {
+                return Err(UNAVAILABLE.into());
+            }
+            let Some(selection) = selection else {
+                return self.registry.stop(&session).await;
+            };
+            let needs_relaunch = session.needs_relaunch();
+            let already_stopped = {
+                let mut state = session.state();
+                if state.model == selection.model
+                    && state.reasoning_effort == selection.reasoning_effort
+                    && !state.must_stop
+                    && !needs_relaunch
+                    && !selection.needs_relaunch
+                    && !configuration_changed
+                {
+                    return Ok(());
+                }
+                state.model = selection.model.clone();
+                state.reasoning_effort = selection.reasoning_effort.clone();
+                state.relaunch_pending && !state.must_stop
+            };
+            if !already_stopped {
+                Registry::retire(&session).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn publish_preparation_model(&self, target: &TurnIdentity, model: &str) {
+        self.ports.set_context_route(target, model);
+    }
+
     fn tool_policy(&self, target: &TurnIdentity) -> TurnPolicy {
         let Some(session) = self.session(target) else {
             return TurnPolicy::default();
@@ -725,3 +818,5 @@ use crate::ws_reconnect::{ReconnectHost, ReconnectSnapshot};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::preparation_test_host;

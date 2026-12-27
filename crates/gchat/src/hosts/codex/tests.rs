@@ -10,6 +10,7 @@ use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSender};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::Host;
@@ -81,6 +82,7 @@ struct Ports {
     sandbox_policy: Mutex<Option<Value>>,
     agent_context: Mutex<Option<String>>,
     acknowledgements: Mutex<usize>,
+    acknowledged: Notify,
     persisted_approvals: Mutex<usize>,
     stored_approval_keys: Mutex<Option<Vec<String>>>,
     tool_calls: Mutex<Vec<Map<String, Value>>>,
@@ -250,6 +252,7 @@ impl LifecyclePort for Ports {
         Box::pin(async move {
             *self.acknowledgements.lock().unwrap() += 1;
             delivery.mark_acknowledged();
+            self.acknowledged.notify_one();
             Ok(())
         })
     }
@@ -365,6 +368,7 @@ impl Fixture {
             sandbox_policy: Mutex::new(None),
             agent_context: Mutex::new(None),
             acknowledgements: Mutex::new(0),
+            acknowledged: Notify::new(),
             persisted_approvals: Mutex::new(0),
             stored_approval_keys: Mutex::new(None),
             tool_calls: Mutex::new(Vec::new()),
@@ -542,24 +546,27 @@ async fn cancellation_interrupts_the_accepted_turn_once() {
     let fixture = Fixture::new(":", None);
     let turn = fixture.turn();
     tokio::pin!(turn);
-    let accepted = tokio::time::timeout(LIMIT, async {
-        while *fixture.output.ports.acknowledgements.lock().unwrap() == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    });
+    let accepted = tokio::time::timeout(LIMIT, fixture.output.ports.acknowledged.notified());
     tokio::select! {
         result = &mut turn => panic!("turn ended before cancellation: {result:?}"),
         ready = accepted => ready.expect("provider must accept the prompt"),
     }
-    assert!(fixture.runtime.interrupt(&target()).await);
+    assert!(
+        fixture
+            .runtime
+            .interrupt(&target())
+            .await
+            .expect("interrupt turn")
+    );
     assert_eq!(
         tokio::time::timeout(LIMIT, turn).await.unwrap(),
         CallerTurnEnd::Interrupted,
     );
     let interrupt_method = "\"method\":\"turn/interrupt\"";
     tokio::time::timeout(LIMIT, async {
+        let mut interval = tokio::time::interval(Duration::from_millis(5));
         while !fixture.wire().contains(interrupt_method) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            interval.tick().await;
         }
     })
     .await
@@ -818,6 +825,7 @@ printf 'policy-change-seen\n' >> "$wire""#,
     tokio::pin!(turn);
     let target = target();
     let pending = tokio::time::timeout(LIMIT, async {
+        let mut interval = tokio::time::interval(Duration::from_millis(5));
         loop {
             if let Some(snapshot) = ReconnectHost::pending(&*fixture.hosts, &target).await {
                 break snapshot.interactions[0]["interaction_id"]
@@ -825,7 +833,7 @@ printf 'policy-change-seen\n' >> "$wire""#,
                     .unwrap()
                     .to_owned();
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            interval.tick().await;
         }
     });
     let approval_id = tokio::select! {
@@ -834,8 +842,9 @@ printf 'policy-change-seen\n' >> "$wire""#,
     };
     fs::write(fixture.root.join("change-policy"), []).unwrap();
     let policy_changed = tokio::time::timeout(LIMIT, async {
+        let mut interval = tokio::time::interval(Duration::from_millis(5));
         while !fixture.wire().contains("policy-change-seen") {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            interval.tick().await;
         }
     });
     let ended = tokio::select! {
