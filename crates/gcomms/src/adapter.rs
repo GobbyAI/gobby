@@ -190,6 +190,16 @@ pub trait ChannelAdapter: Send + Sync {
     /// Sends a message; the platform's message id when it returns one.
     fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>>;
 
+    /// Shows once that the bot is typing in `conversation`, or in its `thread` (Python's
+    /// `send_typing`).
+    fn send_typing<'a>(
+        &'a self,
+        _conversation: &'a str,
+        _thread: Option<&'a str>,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
+    }
+
     /// Rewrites an existing stored message in place when the adapter supports it.
     fn edit_stored<'a>(&'a self, _edit: StoredEdit<'a>) -> BoxFut<'a, Result<(), EditError>> {
         Box::pin(async {

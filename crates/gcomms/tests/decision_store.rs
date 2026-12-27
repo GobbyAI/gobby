@@ -20,6 +20,7 @@ use gobby_comms::model::{CommsMessage, Direction};
 use gobby_comms::outbound::{OutboundResult, finish_outbound, insert_outbound};
 use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_decisions::DecisionStore;
+use gobby_comms::telegram_press::Press;
 use hub::Fixture;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -698,6 +699,56 @@ async fn accept_stamps_a_comms_asker_for_the_responder() -> Result<()> {
         json!(false),
         "a comms session is never woken"
     );
+    Ok(())
+}
+
+/// The asker is deleted after the press was checked and before its answer is stored.
+#[tokio::test]
+async fn a_press_on_a_deleted_askers_decision_stores_nothing() -> Result<()> {
+    let Some(hub) = Hub::open().await? else {
+        return Ok(());
+    };
+    // The channel's operator, who may answer any session's decision.
+    let config = json!({"operator_project_id": Uuid::from_u128(1), "allow_from": [DESTINATION]});
+    hub.db
+        .client
+        .execute(
+            "UPDATE comms_channels SET enabled = true, config_json = $1 WHERE id = $2",
+            &[&config, &MAIN_CHANNEL],
+        )
+        .await?;
+    let press = |decision_id| Press {
+        channel_id: MAIN_CHANNEL,
+        decision_id,
+        sender_id: DESTINATION.into(),
+        chat_id: DESTINATION.into(),
+        in_topic: false,
+    };
+    let accept = async |decision, answer, platform_id| {
+        let store = HubDecisionStore::new(hub.db.pool.clone(), SYSTEM_SESSION);
+        let click = callback(answer, decision, platform_id);
+        let store = store.for_press(press(decision));
+        store.accept_callback_decision(decision, 2, &click).await
+    };
+    for (decision, platform_id) in [(DECISION, "100"), (SECOND_DECISION, "101")] {
+        let state = pending(platform_id, 2);
+        hub.plant_decision(decision, Some(OTHER_ASKER), platform_id, &state)
+            .await?;
+        assert!(
+            press(decision).allowed(&hub.db.pool).await?,
+            "{platform_id}"
+        );
+    }
+    let answered = accept(SECOND_DECISION, SECOND_ANSWER, "cb-1").await?;
+    assert!(answered.is_some(), "a live asker's decision is answered");
+
+    hub.db
+        .client
+        .execute("DELETE FROM sessions WHERE id = $1", &[&OTHER_ASKER])
+        .await?;
+    let before = (hub.stored(DECISION).await?, hub.counts().await?);
+    assert_eq!(accept(DECISION, ANSWER, "cb-2").await?, None);
+    assert_eq!((hub.stored(DECISION).await?, hub.counts().await?), before);
     Ok(())
 }
 
