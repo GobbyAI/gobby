@@ -15,13 +15,14 @@ use gobby_core::postgres_pool::Pool;
 use gobby_sessions::stop::count_active_waits;
 use gobby_sessions::transcript_service::{TranscriptHost, activity_counts};
 use gobby_terminals::SpawnOwners;
+use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::incomplete_step::{IncompleteStepWorkflow, incomplete_step};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use crate::hook_handlers::composer::end_ports::EndDecision;
+use crate::hook_handlers::composer::end_ports::{EndDecision, EndDecisionError};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 
 /// Where the facts outside the hub come from.
@@ -174,7 +175,10 @@ async fn unfinished_step<S: SpawnOwners>(
         .transaction(None, async |txn| {
             incomplete_step(txn, session, &variables, sources.tool_classes)
                 .await
-                .map_err(|_| anyhow::anyhow!("the step workflow could not be read"))
+                .map_err(|error| match error {
+                    DriverError::InputUnavailable => EndDecisionError::InvalidStepSnapshot.into(),
+                    _ => anyhow::anyhow!("the step workflow could not be read"),
+                })
         })
         .await
 }
