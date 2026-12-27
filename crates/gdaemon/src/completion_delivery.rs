@@ -213,14 +213,9 @@ async fn stored_status(pool: &Pool, run_id: Uuid) -> Result<Option<String>, Revo
 
 /// Where an accepted handoff goes: the run to its delivery, its id to the revoke.
 struct Queues {
-    handoffs: mpsc::UnboundedSender<QueuedHandoff>,
+    handoffs: mpsc::UnboundedSender<AdmittedHandoff>,
     revokes: mpsc::UnboundedSender<Uuid>,
     native: native::NativePort,
-}
-
-struct QueuedHandoff {
-    handoff: CompletionHandoff,
-    fence: Option<FenceCapture>,
 }
 
 type Admission = Arc<Mutex<Option<Queues>>>;
@@ -317,10 +312,15 @@ impl CompletionDelivery for Deliverer {
         {
             Some(queues) if !queues.native.unavailable() => {
                 let run_id = run_of(&handoff);
-                let fence = queues.native.live().map(native::NativeDelivery::capture);
+                let native_fence = queues.native.live().map(native::NativeDelivery::capture);
+                let capture = self.pool.as_ref().map(|pool| pool.effective_capture());
                 let accepted = queues
                     .handoffs
-                    .send(QueuedHandoff { handoff, fence })
+                    .send(AdmittedHandoff {
+                        handoff,
+                        capture,
+                        native_fence,
+                    })
                     .is_ok();
                 if accepted && queues.revokes.send(run_id).is_err() {
                     warn_unrevoked(run_id, &RevokeFailure::Unavailable);
@@ -368,11 +368,16 @@ async fn revoke_each(
     }
 }
 
-/// A kept run: its latest hand-off, the time of its next call, and the admission number of
-/// that hand-off.
+struct AdmittedHandoff {
+    handoff: CompletionHandoff,
+    capture: Option<FenceCapture>,
+    native_fence: Option<FenceCapture>,
+}
+
+/// A kept run is due again only after its latest call or late reply has been reconciled.
 struct Kept {
-    queued: QueuedHandoff,
-    due: Instant,
+    delivery: AdmittedHandoff,
+    due: Option<Instant>,
     admitted: u64,
     retry_generation: Option<u64>,
     late_cancel: Option<oneshot::Sender<()>>,
@@ -386,14 +391,16 @@ struct LateCompletion {
 }
 
 /// Keeps a hand-off, replacing any earlier one for its run; it is due at once.
-fn keep(kept: &mut HashMap<Uuid, Kept>, admitted: &mut u64, queued: QueuedHandoff) {
+fn keep(kept: &mut HashMap<Uuid, Kept>, admitted: &mut u64, delivery: AdmittedHandoff) {
     *admitted += 1;
     let entry = Kept {
         due: Some(Instant::now()),
         admitted: *admitted,
-        queued,
+        delivery,
+        retry_generation: None,
+        late_cancel: None,
     };
-    kept.insert(run_of(&entry.queued.handoff), entry);
+    kept.insert(run_of(&entry.delivery.handoff), entry);
 }
 
 /// The one task. A later hand-off for a kept run replaces it, also while recovery is pending
@@ -403,7 +410,7 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
     ops: WorkerOps<C>,
     pending: PendingRead,
     progress: RecoveryProgress,
-    mut received: mpsc::UnboundedReceiver<QueuedHandoff>,
+    mut received: mpsc::UnboundedReceiver<AdmittedHandoff>,
     mut halt: watch::Receiver<bool>,
     native: native::NativePort,
 ) {
@@ -458,23 +465,10 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
         };
         let called = entry.admitted;
         let retry_generation = entry.retry_generation;
-        let worker = entry.delivery.capture.as_ref().map_or_else(
-            || ops.clone(),
-            |capture| ops.with_capture(Some(capture.clone())),
-        );
-        let outcome = if entry
-            .delivery
-            .capture
-            .as_ref()
-            .is_some_and(|capture| !capture.is_current())
-        {
-            Attempt::Dropped
-        } else {
-            tokio::select! {
-                biased;
-                () = halted(&mut halt) => return,
-                outcome = attempt(&worker, &pending, &entry.delivery.handoff, retry_generation) => outcome,
-            }
+        let outcome = tokio::select! {
+            biased;
+            () = halted(&mut halt) => return,
+            outcome = deliver_one(&ops, &pending, &native, &entry.delivery, retry_generation) => outcome,
         };
         while let Ok(handoff) = received.try_recv() {
             keep(&mut kept, &mut admitted, handoff);
@@ -489,18 +483,9 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
             Attempt::Settled | Attempt::Dropped => {
                 kept.remove(&run_id);
             }
-            let now = Instant::now();
-            let Some((&run_id, entry)) = kept.iter().find(|(_, entry)| entry.due <= now) else {
-                break;
-            };
-            let called = entry.admitted;
-            let settled = tokio::select! {
-                biased;
-                () = halted(&mut halt) => return,
-                settled = deliver_one(&ops, &pending, &native, &entry.queued) => settled,
-            };
-            while let Ok(handoff) = received.try_recv() {
-                keep(&mut kept, &mut admitted, handoff);
+            Attempt::Exhausted(count) => {
+                log_pending(run_id, count);
+                kept.remove(&run_id);
             }
             Attempt::Retry => entry.due = Some(Instant::now() + RETRY),
             Attempt::Late { generation, reply } => {
@@ -542,25 +527,41 @@ async fn deliver_one<C: WorkerChannel + Send + 'static>(
     ops: &WorkerOps<C>,
     pending: &PendingRead,
     native: &native::NativePort,
-    queued: &QueuedHandoff,
-) -> bool {
-    let (Some(delivery), Some(fence)) = (native.live(), &queued.fence) else {
-        return attempt(ops, pending, &queued.handoff).await;
-    };
-    match fence.clone().scope(delivery.deliver(&queued.handoff)).await {
-        Ok(native::DeliveryResult::Settled) => true,
-        Ok(native::DeliveryResult::RetryWake) => false,
-        Err(error) if native::lost_authority(&error) => true,
-        Err(error) => {
-            tracing::warn!(
-                target: "gobby.agents",
-                run_id = %run_of(&queued.handoff),
-                error_class = native::error_class(&error),
-                "Native agent completion delivery will retry"
-            );
-            false
-        }
+    admitted: &AdmittedHandoff,
+    retry_generation: Option<u64>,
+) -> Attempt {
+    if let (Some(delivery), Some(fence)) = (native.live(), &admitted.native_fence) {
+        return match fence
+            .clone()
+            .scope(delivery.deliver(&admitted.handoff))
+            .await
+        {
+            Ok(native::DeliveryResult::Settled) => Attempt::Settled,
+            Ok(native::DeliveryResult::RetryWake) => Attempt::Retry,
+            Err(error) if native::lost_authority(&error) => Attempt::Dropped,
+            Err(error) => {
+                tracing::warn!(
+                    target: "gobby.agents",
+                    run_id = %run_of(&admitted.handoff),
+                    error_class = native::error_class(&error),
+                    "Native agent completion delivery will retry"
+                );
+                Attempt::Retry
+            }
+        };
     }
+    if admitted
+        .capture
+        .as_ref()
+        .is_some_and(|capture| !capture.is_current())
+    {
+        return Attempt::Dropped;
+    }
+    let worker = admitted.capture.as_ref().map_or_else(
+        || ops.clone(),
+        |capture| ops.with_capture(Some(capture.clone())),
+    );
+    attempt(&worker, pending, &admitted.handoff, retry_generation).await
 }
 
 fn run_of(handoff: &CompletionHandoff) -> Uuid {
