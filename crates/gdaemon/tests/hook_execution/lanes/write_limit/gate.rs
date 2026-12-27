@@ -3,16 +3,15 @@
 //! the refusal is the daemon's answer. The session is one nobody spawned: its client lets the tool
 //! run on an adapter timeout.
 
-use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, WebhookPorts};
 use gobby_ingress::encodes_denial;
-use gobby_ingress::pipeline::DispatchError;
-use gobby_ingress::pipeline::ordering::Webhooks;
 use gobby_workflows::engine::driver::PassProject;
-use gobby_workflows::event::{HookEvent, HookResponse};
 
 use super::super::super::{NODE_PROJECT, deny, uuid};
 use super::super::compaction::door::installed_pass;
-use super::super::tool::{Blocking, edit, webhook_block};
+use super::super::tool::{edit, git};
+use super::super::tool_attribution::{
+    SKILL, git_operation, may_exclude_the_skill, other_task_edits,
+};
 use super::*;
 
 const RESERVE: Duration = Duration::from_secs(1);
@@ -222,98 +221,114 @@ fn a_blocking_rule_with_a_held_audit_still_refuses() -> Result<()> {
     Ok(())
 }
 
-/// A webhook that refuses the call and locks the session's variables first, so only the cleanup
-/// after the refusal is held.
-struct HoldsCleanup {
-    url: String,
-    held: Mutex<Option<Held>>,
+/// One before-tool call while `held` holds up a step: the door's answer, and proof that the hook
+/// reached that step.
+fn answered_while(
+    door: &HookExecution,
+    held: Held,
+    delivery: impl FnOnce() -> Delivery,
+) -> Result<Option<Answer>> {
+    let started = Instant::now();
+    let answer = block_on(async { Ok(answered(door, &delivery()).await) })?;
+    let took = started.elapsed();
+    held.release()?;
+    ensure!(
+        took + SLACK > LIMIT - RESERVE,
+        "guard: the hook never reached the held step: {took:?}"
+    );
+    Ok(answer)
 }
 
-/// [`HoldsCleanup`] as the door's webhook part.
-#[derive(Clone)]
-struct Holding(Arc<HoldsCleanup>);
-
-impl Webhooks for Holding {
-    fn blocking<'a>(
-        &'a self,
-        _event: &'a HookEvent,
-        _deadline: Instant,
-    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
-        // Without the lock the row's guard fails.
-        if let Ok(held) = Held::at(self.0.url.clone(), VARIABLE_WRITES)
-            && let Ok(mut slot) = self.0.held.lock()
-        {
-            *slot = Some(held);
-        }
-        Box::pin(async { webhook_block() })
-    }
-
-    fn dispatch<'a>(
-        &'a self,
-        _event: &'a HookEvent,
-        _response: &'a HookResponse,
-    ) -> BoxFut<'a, Result<(), DispatchError>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn close(&self, _timeout: Duration) -> BoxFut<'_, Result<(), DispatchError>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-impl LaneOverrides for Holding {
-    fn webhooks(&self) -> Option<WebhookPorts> {
-        Some(WebhookPorts {
-            broadcast: Arc::new(Blocking(webhook_block)),
-            webhooks: Arc::new(self.clone()),
-        })
-    }
-}
-
-/// RED: the refusal waits for its held cleanup until the client has given up. What the cut cleanup
-/// leaves blocks neither the session's next try nor another session's edit of the file.
+/// RED: the handler refuses an edit, and the refusal waits for its held cleanup until the client
+/// has given up. What the cut cleanup leaves blocks neither the session's next try nor another
+/// session's edit of the file.
 #[test]
 fn a_refusal_is_not_lost_to_its_cleanup_and_leaves_the_file_free() -> Result<()> {
     const NEIGHBOR: &str = "22222222-2222-4333-8444-555555555555";
     const NEIGHBOR_EXTERNAL: &str = "claude-external-2";
-    let ran = both(|claimed, hook| {
-        claimed
-            .hub
-            .session(NEIGHBOR, NEIGHBOR_EXTERNAL, HUB, "claude", PROJECT)?;
-        let part = Holding(Arc::new(HoldsCleanup {
-            url: claimed.hub.database.url().to_owned(),
-            held: Mutex::default(),
-        }));
-        let refusing = Parts {
-            lanes: Some(Arc::new(part.clone())),
-            ..parts(&Recorder::new(allow))
-        };
-        let door = binding(&claimed.hub, refusing);
-        let write = |call: &str| body(claimed, hook, "Edit", edit(claimed, "a.rs"), call);
-        let first = gate(hook, write(CALL));
-        let ran = block_on(async { Ok(lets_run(&door, &first).await) })?;
-        let held = part.0.held.lock().map_err(|_| anyhow!("the lock"))?.take();
-        held.context("guard: the webhook took no lock")?.release()?;
+    let claimed = Claimed::new("claude")?;
+    claimed
+        .hub
+        .session(NEIGHBOR, NEIGHBOR_EXTERNAL, HUB, "claude", PROJECT)?;
+    other_task_edits(&claimed, "held.rs")?;
+    let door = recorded(&claimed.hub, allow);
+    let write = |call: &str| {
+        let input = edit(&claimed, "held.rs");
+        body(&claimed, BEFORE_TOOL, "Edit", input, call)
+    };
+    // The first write that finds the call's binding stored is the cleanup's.
+    let bound = format!("OLD.variables::text LIKE '%claude:{CALL}%'");
+    let held = Held::updates(&claimed.hub, "session_variables", &bound)?;
+    let answer = answered_while(&door, held, || gate(BEFORE_TOOL, write(CALL)))?;
+    let Some(Ok(outcome)) = answer else {
+        panic!("the refusal was lost to its cleanup");
+    };
+    let text = json!(outcome.response).to_string();
+    assert!(text.contains("are live-attributed to #2"), "{text}");
+    assert!(encodes_denial(&outcome.response), "{text}");
 
-        let free = recorded(&claimed.hub, allow);
-        let mut other = write("call-3");
-        other["session_id"] = json!(NEIGHBOR_EXTERNAL);
-        block_on(async {
-            assert!(
-                lets_run(&free, &gate(hook, write("call-2"))).await,
-                "{}: the session's own next try is refused",
-                hook.1
-            );
-            assert!(
-                lets_run(&free, &gate(hook, other).header(NEIGHBOR)).await,
-                "{}: another session's edit is refused",
-                hook.1
-            );
-            Ok(())
-        })?;
-        Ok(ran)
+    connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        "UPDATE session_variables SET variables = variables - 'task_live_edit_starts'",
+        &[],
+    )?;
+    let mut other = write("call-3");
+    other["session_id"] = json!(NEIGHBOR_EXTERNAL);
+    block_on(async {
+        assert!(
+            lets_run(&door, &gate(BEFORE_TOOL, write("call-2"))).await,
+            "the session's own next try is refused"
+        );
+        assert!(
+            lets_run(&door, &gate(BEFORE_TOOL, other).header(NEIGHBOR)).await,
+            "another session's edit is refused"
+        );
+        Ok(())
+    })
+}
+
+/// RED: a Git operation whose entry cannot be stored in time is refused, leaves no pending entry,
+/// and the next one begins.
+#[test]
+fn a_held_git_begin_refuses_and_the_next_one_begins() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let root = std::path::Path::new(&claimed.root);
+    git(root, &["commit", "--quiet", "--allow-empty", "-m", "start"])?;
+    git(root, &["branch", "feature"])?;
+    let door = recorded(&claimed.hub, allow);
+    let merge = |call: &str| {
+        let input = bash("git merge feature");
+        let call = body(&claimed, BEFORE_TOOL, "Bash", input, call);
+        gate(BEFORE_TOOL, call)
+    };
+    let held = Held::updates(
+        &claimed.hub,
+        "session_variables",
+        "(NEW.variables -> 'git_operation_ownership')::text LIKE '%\"pending\": true%'",
+    )?;
+    let answer = answered_while(&door, held, || merge(CALL))?;
+    assert!(!runs(answer.as_ref()), "the operation ran unowned");
+    assert_eq!(git_operation(&claimed)?, None);
+    let next = block_on(async { Ok(lets_run(&door, &merge("call-2")).await) })?;
+    assert!(next, "the next operation is refused");
+    Ok(())
+}
+
+/// RED: a Skill call is refused while the skills its session may not use are held up.
+#[test]
+fn a_held_skill_exclusions_read_refuses() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    may_exclude_the_skill(&claimed)?;
+    let door = recorded(&claimed.hub, allow);
+    let held = Held::new(
+        &claimed,
+        "LOCK TABLE agent_definitions IN ACCESS EXCLUSIVE MODE",
+    )?;
+    let answer = answered_while(&door, held, || {
+        let input = json!({"skill": SKILL});
+        let call = body(&claimed, BEFORE_TOOL, "Skill", input, CALL);
+        gate(BEFORE_TOOL, call)
     })?;
-    assert_eq!(ran, REFUSED);
+    assert!(!runs(answer.as_ref()), "an excluded skill could have run");
     Ok(())
 }
 

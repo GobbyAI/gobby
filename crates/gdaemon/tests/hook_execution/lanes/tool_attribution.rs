@@ -35,7 +35,7 @@ use super::super::{
 use super::tool::{CALL, Claimed, TASK, bash, denied, edit, git};
 
 /// A skill only this file's rows install.
-const SKILL: &str = "synthetic-lantern";
+pub(super) const SKILL: &str = "synthetic-lantern";
 /// The router's qualifier: a name behind it is resolved through the capability catalog.
 const QUALIFIER: &str = "gobby:";
 const OTHER_TASK: &str = "2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091";
@@ -472,7 +472,7 @@ fn codex_call(claimed: &Claimed, tool: &str, input: Value) -> Value {
 }
 
 /// The session's Git operation entry for `CALL`, if any.
-fn git_operation(claimed: &Claimed) -> Result<Option<Value>> {
+pub(super) fn git_operation(claimed: &Claimed) -> Result<Option<Value>> {
     Ok(claimed.variables()?["git_operation_ownership"]
         .as_object()
         .and_then(|entries| entries.values().find(|entry| entry["call_id"] == CALL))
@@ -563,27 +563,32 @@ fn a_git_operation_begins_and_finishes_through_the_door() -> Result<()> {
     Ok(())
 }
 
+/// Another task the session claims holds `name` live.
+pub(super) fn other_task_edits(claimed: &Claimed, name: &str) -> Result<()> {
+    connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+         VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
+        &[&OTHER_TASK, &PROJECT, &SESSION],
+    )?;
+    claimed.hub.variables(
+        SESSION,
+        &json!({
+            "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
+            "task_selection_history": [
+                {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
+            ],
+            "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {name: 100.0}}},
+        }),
+    )
+}
+
 /// Row 13. The before-tool handler's own refusal: an edit of a path another claimed task holds
 /// live is blocked and names that task; an edit of a free path is allowed and bound.
 #[test]
 fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
     for (name, held) in [("held.rs", true), ("free.rs", false)] {
         let claimed = Claimed::new("claude")?;
-        connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
-            "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
-             VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
-            &[&OTHER_TASK, &PROJECT, &SESSION],
-        )?;
-        claimed.hub.variables(
-            SESSION,
-            &json!({
-                "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
-                "task_selection_history": [
-                    {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
-                ],
-                "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {"held.rs": 100.0}}},
-            }),
-        )?;
+        other_task_edits(&claimed, "held.rs")?;
         let pre = claimed.claude("PreToolUse", "Edit", edit(&claimed, name), Some(CALL));
 
         let response = claimed.answer_with(allow, "pre-tool-use", pre)?;
@@ -717,18 +722,24 @@ fn skill_call_is_refused(claimed: &Claimed) -> Result<()> {
     Ok(())
 }
 
+/// `SKILL` is installed, and the session names a definition, which may exclude it.
+pub(super) fn may_exclude_the_skill(claimed: &Claimed) -> Result<()> {
+    skill(&claimed.hub, None)?;
+    connect_readwrite_without_grant(claimed.hub.database.url())?.batch_execute(&format!(
+        "UPDATE session_variables SET variables = variables || '{{\"_agent_type\": \"fixture\"}}'
+         WHERE session_id = '{SESSION}'"
+    ))?;
+    Ok(())
+}
+
 /// While the skills that the session's definition excludes cannot be read, a Skill call is
 /// refused: it could be an excluded one.
 #[test]
 fn unreadable_skill_exclusions_refuse_the_skill_call() -> Result<()> {
     let claimed = Claimed::new("claude")?;
-    skill(&claimed.hub, None)?;
-    let mut admin = connect_readwrite_without_grant(claimed.hub.database.url())?;
-    admin.batch_execute(&format!(
-        "UPDATE session_variables SET variables = variables || '{{\"_agent_type\": \"fixture\"}}'
-         WHERE session_id = '{SESSION}';
-         ALTER TABLE agent_definitions RENAME TO agent_definitions_unreadable"
-    ))?;
+    may_exclude_the_skill(&claimed)?;
+    connect_readwrite_without_grant(claimed.hub.database.url())?
+        .batch_execute("ALTER TABLE agent_definitions RENAME TO agent_definitions_unreadable")?;
     skill_call_is_refused(&claimed)
 }
 

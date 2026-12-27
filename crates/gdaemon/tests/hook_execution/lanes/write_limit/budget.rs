@@ -16,9 +16,7 @@ enum Step {
     Held,
     /// The same write under the caller's own deadline of [`TIGHT`].
     Tight,
-    /// A transaction nothing holds up.
-    Free,
-    /// The same while every connection of the pool is lent.
+    /// A transaction nothing holds up, while every connection of the pool is lent.
     FreeWithoutConnection,
     /// A transaction of one second.
     Slow,
@@ -52,7 +50,6 @@ async fn act(pool: &Pool, step: Step) -> (Done, Duration) {
             })
             .await
         }
-        Step::Free => run_sql(pool, "SELECT 1").await,
         Step::FreeWithoutConnection => {
             let lent = (pool.get().await, pool.get().await);
             assert!(lent.0.is_ok() && lent.1.is_ok(), "guard: the pool is lent");
@@ -334,7 +331,7 @@ fn a_live_session_end_keeps_its_own_limit() -> Result<()> {
     let hub = fenced_hub()?;
     hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
     let (door, script) = scripted(&hub, &[Step::Held], RESERVE);
-    let (audit, session) = (Held::on(&hub, AUDIT)?, Held::on(&hub, SESSION_ROW)?);
+    let (audit, session) = (Held::on(&hub, AUDIT)?, Held::end_status(&hub)?);
     let started = Instant::now();
     let answer = block_on(ended(&door, &end(&hub, "exit")))?;
     let took = started.elapsed();

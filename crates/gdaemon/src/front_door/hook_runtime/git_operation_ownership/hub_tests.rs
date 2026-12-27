@@ -358,12 +358,13 @@ fn pending(previous: Value) -> Value {
     })
 }
 
-/// Locks the session's variables, which hold its Git operation entries.
+/// Locks the session's row, which every change of its Git operation entries locks first, also one
+/// that then stores nothing.
 async fn hold_entries(pool: &Pool) -> anyhow::Result<deadpool_postgres::Client> {
     let holder = pool.get().await?;
     holder
         .batch_execute(&format!(
-            "BEGIN; SELECT 1 FROM session_variables WHERE session_id = '{SESSION}' FOR UPDATE"
+            "BEGIN; SELECT 1 FROM sessions WHERE id = '{SESSION}' FOR UPDATE"
         ))
         .await?;
     Ok(holder)

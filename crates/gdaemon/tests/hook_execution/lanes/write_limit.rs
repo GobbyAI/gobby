@@ -57,10 +57,7 @@ impl Held {
     }
 
     fn on(hub: &Hub, lock: &'static str) -> Result<Self> {
-        Self::at(hub.database.url().to_owned(), lock)
-    }
-
-    fn at(url: String, lock: &'static str) -> Result<Self> {
+        let url = hub.database.url().to_owned();
         let (ready, taken) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let holder = thread::spawn(move || {
@@ -79,6 +76,22 @@ impl Held {
         };
         taken.recv().context("the lock was not taken")?;
         Ok(held)
+    }
+
+    /// Holds the updates of `table` that match `when`, and nothing else.
+    fn updates(hub: &Hub, table: &str, when: &str) -> Result<Self> {
+        connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+            "CREATE FUNCTION wait_for_holder() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN PERFORM pg_advisory_xact_lock_shared(27453); RETURN NEW; END $$;
+             CREATE TRIGGER held_update BEFORE UPDATE ON {table} FOR EACH ROW
+                 WHEN ({when}) EXECUTE FUNCTION wait_for_holder()"
+        ))?;
+        Self::on(hub, "SELECT pg_advisory_xact_lock(27453)")
+    }
+
+    /// Holds the write that ends the session, and none before it.
+    fn end_status(hub: &Hub) -> Result<Self> {
+        Self::updates(hub, "sessions", "NEW.status = 'expired'")
     }
 
     fn release(mut self) -> Result<()> {
@@ -272,9 +285,12 @@ fn a_held_session_end_is_refused_and_its_replay_ends_the_session_once() -> Resul
         Ok((row.try_get(0)?, row.try_get(1)?))
     };
     let execution = Arc::new(door_with(&hub, &Recorder::new(allow)));
-    let held = Held::on(&hub, SESSION_ROW)?;
+    let held = Held::end_status(&hub)?;
+    let started = Instant::now();
     let answer = block_on(ended(&execution, &end(&hub, "exit")))?;
+    let took = started.elapsed();
     held.release()?;
+    ensure!(took >= LIMIT, "guard: the write was not held: {took:?}");
     assert!(answer.is_err(), "the end counts as done without its write");
     assert_ne!(stored()?.0, "expired");
 
