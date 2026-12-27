@@ -60,6 +60,51 @@ fn wait_for_queue(root: &FixtureRoot, observer: &mut postgres::Client, blocker: 
     Ok(())
 }
 
+fn observe_invalidation(
+    root: &FixtureRoot,
+    project: Uuid,
+    receive: &mpsc::Receiver<Option<(u16, Value)>>,
+) -> Result<(Option<(u16, Value)>, bool)> {
+    let first_signal_by = Instant::now() + Duration::from_secs(3);
+    let mut sample_until = None;
+    let mut reply = None;
+    let mut job_visible = false;
+    loop {
+        let remaining = sample_until
+            .unwrap_or(first_signal_by)
+            .saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let interval = remaining.min(Duration::from_millis(20));
+        if reply.is_some() {
+            // The request sender has finished. Only the status file can still change.
+            thread::sleep(interval);
+        } else {
+            match receive.recv_timeout(interval) {
+                Ok(response) => reply = Some(response.context("operator invalidate response")?),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if let Some(job) = observe_file(root, "memory-job-status")?
+            && job["status"] == "running"
+            && job["project_id"] == json!(project)
+            && job["job_id"].as_str().is_some()
+        {
+            job_visible = true;
+        }
+        if sample_until.is_none() && (reply.is_some() || job_visible) {
+            sample_until = Some(Instant::now() + Duration::from_millis(500));
+        }
+    }
+    anyhow::ensure!(
+        sample_until.is_some(),
+        "invalidate produced no signal within 3 seconds"
+    );
+    Ok((reply, job_visible))
+}
+
 #[test]
 fn no_worker_native_invalidate_shares_maintenance_coordination() -> Result<()> {
     let run = ready_database().context("memory coordination requires an isolated test hub")?;
@@ -130,29 +175,7 @@ fn no_worker_native_invalidate_shares_maintenance_coordination() -> Result<()> {
     let request = thread::spawn(move || {
         let _ = send.send(request_with_headers(port, "POST", &path, &headers));
     });
-    let mut early_reply = None;
-    let mut job_visible = false;
-    let observe_until = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < observe_until {
-        match receive.recv_timeout(Duration::from_millis(20)) {
-            Ok(reply) => {
-                early_reply = Some(reply);
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(error) => return Err(error.into()),
-        }
-        if let Some(job) = observe_file(&root, "memory-job-status")?
-            && job["status"] == "running"
-            && job["project_id"] == json!(clear_project)
-            && job["job_id"].as_str().is_some()
-        {
-            job_visible = true;
-        }
-    }
-    if early_reply.is_none() {
-        early_reply = receive.try_recv().ok();
-    }
+    let (early_reply, job_visible) = observe_invalidation(&root, clear_project, &receive)?;
     let finished_while_held = early_reply.is_some();
     anyhow::ensure!(
         observe_file(&root, "memory-queue-result")?.is_none()
@@ -162,14 +185,16 @@ fn no_worker_native_invalidate_shares_maintenance_coordination() -> Result<()> {
     hold.rollback()?;
     let reply = match early_reply {
         Some(reply) => reply,
-        None => receive.recv_timeout(Duration::from_secs(5))?,
+        None => receive
+            .recv_timeout(Duration::from_secs(5))?
+            .context("operator invalidate response")?,
     };
     request
         .join()
         .map_err(|_| anyhow::anyhow!("invalidate thread panicked"))?;
     fs::write(root.path().join("memory-observer-stop"), [])?;
     assert!(!root.path().join("backend-started").exists());
-    assert_eq!(reply.context("operator invalidate response")?.0, 200);
+    assert_eq!(reply.0, 200);
     assert_eq!(
         (finished_while_held, job_visible),
         (false, true),
