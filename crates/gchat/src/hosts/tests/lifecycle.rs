@@ -475,6 +475,8 @@ async fn reset_refuses_pending_interactions_and_reloads_stored_keys() {
     tokio::time::timeout(WAIT, rig.fake.started.notified())
         .await
         .unwrap();
+    assert!(rig.pending().await.is_none());
+    assert!(callbacks.hooks(TURN).is_err());
     assert_eq!(rig.hosts.tool_policy(&target()).approved_tools, ["stored"]);
 }
 

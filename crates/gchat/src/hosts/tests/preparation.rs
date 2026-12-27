@@ -600,13 +600,16 @@ async fn caller_reset_saves_plan_before_the_next_launch_without_configure() -> R
     let rig = reset_after_refused_plan_save().await?;
     assert_eq!(rig.fake.mode(), ChatMode::Bypass);
     rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
-    assert_caller_launches_in_plan_after_reset(&rig, SECOND).await
+    assert_caller_launches_in_plan_after_reset(&rig, &rig.connection.caller, SECOND).await
 }
 
-async fn assert_caller_launches_in_plan_after_reset(rig: &Rig, request_id: &str) -> Result<()> {
+async fn assert_caller_launches_in_plan_after_reset(
+    rig: &Rig,
+    caller: &Caller,
+    request_id: &str,
+) -> Result<()> {
     let calls_before_turn = rig.fake.calls().len();
 
-    let caller = &rig.connection.caller;
     let call = rig.runtime.run_caller_turn(
         caller,
         caller_turn_after_reset(request_id),
@@ -681,7 +684,90 @@ async fn caller_reset_refuses_launch_if_the_next_plan_save_is_refused() -> Resul
     }
 
     rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
-    assert_caller_launches_in_plan_after_reset(&rig, "retry-after-refusal").await
+    assert_caller_launches_in_plan_after_reset(&rig, &rig.connection.caller, "retry-after-refusal")
+        .await
+}
+
+fn confined_reset_caller(project: &str, session: &str) -> Caller {
+    Caller::BrowserConfined(Confinement {
+        user_id: "other-fixture-user".into(),
+        project_id: project.into(),
+        session_id: Some(session.into()),
+        run_id: None,
+        expires_at: i64::MAX,
+    })
+}
+
+#[tokio::test]
+async fn caller_reset_saves_plan_under_a_different_authorized_caller() -> Result<()> {
+    let rig = reset_after_refused_plan_save().await?;
+    rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+    let caller = confined_reset_caller(PROJECT, SESSION);
+    assert_caller_launches_in_plan_after_reset(&rig, &caller, SECOND).await
+}
+
+#[tokio::test]
+async fn caller_reset_refuses_an_unauthorized_caller_without_consuming_plan() -> Result<()> {
+    let rig = reset_after_refused_plan_save().await?;
+    rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+    let caller = confined_reset_caller(PROJECT, "foreign-session");
+    assert_reset_successor_refused(&rig, &caller).await?;
+    assert_caller_launches_in_plan_after_reset(&rig, &rig.connection.caller, "authorized-retry")
+        .await
+}
+
+#[tokio::test]
+async fn caller_reset_refuses_a_re_resolved_session_without_consuming_plan() -> Result<()> {
+    assert_re_resolved_reset_successor_refused(TurnIdentity {
+        session_id: "foreign-session".into(),
+        ..target()
+    })
+    .await
+}
+
+#[tokio::test]
+async fn caller_reset_refuses_a_re_resolved_project_without_consuming_plan() -> Result<()> {
+    assert_re_resolved_reset_successor_refused(TurnIdentity {
+        project_id: "foreign-project".into(),
+        ..target()
+    })
+    .await
+}
+
+async fn assert_re_resolved_reset_successor_refused(resolved: TurnIdentity) -> Result<()> {
+    let rig = reset_after_refused_plan_save().await?;
+    rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+    *rig.fake.row.lock().unwrap() = Some(resolved);
+    let caller = &rig.connection.caller;
+    assert_reset_successor_refused(&rig, caller).await?;
+    *rig.fake.row.lock().unwrap() = None;
+    assert_caller_launches_in_plan_after_reset(&rig, caller, "original-target-retry").await
+}
+
+async fn assert_reset_successor_refused(rig: &Rig, caller: &Caller) -> Result<()> {
+    let launches = rig.fake.launch_modes.lock().unwrap().len();
+    let prompts = rig.fake.prompt_modes.lock().unwrap().len();
+    let output = Arc::new(Output::default());
+    // A Telegram successor does not supply a project selector.
+    let turn = CallerTurn {
+        project_id: None,
+        ..caller_turn_after_reset(SECOND)
+    };
+    let result = tokio::time::timeout(
+        WAIT,
+        rig.runtime.run_caller_turn(caller, turn, output.clone()),
+    )
+    .await
+    .context("the reset successor must be refused at admission")?;
+    assert!(matches!(result, Ok(CallerTurnEnd::Finished)));
+    assert_eq!(rig.fake.launch_modes.lock().unwrap().len(), launches);
+    assert_eq!(rig.fake.prompt_modes.lock().unwrap().len(), prompts);
+    assert!(rig.fake.mode_writes.lock().unwrap().is_empty());
+    let frames = output.0.lock().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], "error");
+    assert_eq!(frames[0]["request_id"], SECOND);
+    Ok(())
 }
 
 #[tokio::test]
