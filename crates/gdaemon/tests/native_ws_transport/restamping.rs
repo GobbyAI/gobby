@@ -8,8 +8,10 @@ use crate::terminal_family_inventory::publish_inventory_state;
 use gobby_client::app::Workspace;
 use gobby_client::daemon::{Daemon, DaemonEvent, LiveDaemon, WorkspaceEvent, WorkspaceSnapshot};
 use gobby_core::bootstrap::RouteBackend;
+use gobby_daemon::front_door::routes::terminal_route_latch;
 use gobby_daemon::websocket::broker::BroadcastBrokerPublisher;
 use gobby_daemon::websocket::registry::ClaimMatch;
+use gobby_terminals::family::SupervisorMode;
 use gobby_terminals::ws::{TerminalHandle, TerminalLease};
 use gobby_terminals::ws_protocol::{
     TERMINAL_LIST_MAX_ENCODED_BYTES, TERMINAL_WS_FRAGMENT_MAX_REASSEMBLY_BYTES,
@@ -101,7 +103,20 @@ async fn connect(mode: RouteBackend) -> Fixture {
     let lease = handle.as_ref().and_then(|handle| handle.current());
     state.native_ws = harness.native.clone();
     state.ws_listener = true;
-    let table = RouteTable::new(FAMILIES, &BTreeMap::from([(FAMILY.into(), mode)]), &state);
+    // An explicit Native row would also move the terminal host out of Python.
+    let routes = if mode == RouteBackend::Native {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(FAMILY.into(), mode)])
+    };
+    assert_eq!(
+        terminal_route_latch(&routes)
+            .expect("terminal route")
+            .mode(),
+        SupervisorMode::Observer,
+        "Python must own the terminal host",
+    );
+    let table = RouteTable::new(FAMILIES, &routes, &state);
     assert_eq!(
         matches!(table.websocket().lookup("terminal_list"), ClaimMatch::Claimed(claim) if claim.family == FAMILY),
         lease.is_some(),
