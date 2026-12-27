@@ -5,7 +5,7 @@ use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError, quote_iden
 use gobby_core::schema::auth_schema_for;
 use uuid::Uuid;
 
-use super::RunReadError;
+use super::{RunCursor, RunReadError};
 
 struct ParkedBinding {
     run: Uuid,
@@ -27,13 +27,41 @@ async fn schema(pool: &Pool) -> Result<String, RunReadError> {
     Ok(quote_identifier(&auth_schema_for(name)).map_err(DomainError::internal)?)
 }
 
-pub(super) async fn pending_runs(pool: &Pool, machine: Uuid) -> Result<Vec<Uuid>, RunReadError> {
+pub(super) async fn pending_runs(
+    pool: &Pool,
+    machine: Uuid,
+    after: Option<RunCursor>,
+    limit: i64,
+) -> Result<Vec<RunCursor>, RunReadError> {
     let auth = schema(pool).await?;
-    Ok(parked_bindings(pool, &auth, machine, None, &[])
-        .await?
+    let source = parked_source(&auth);
+    let (after_at, after_id) = after.unzip();
+    let client = pool.get().await.map_err(TransactionError::from)?;
+    let rows = client
+        .query(
+            &format!(
+                "SELECT DISTINCT run.updated_at, run.id {source}
+                 AND ($2::timestamptz IS NULL OR (run.updated_at, run.id) > ($2, $3))
+                 ORDER BY run.updated_at, run.id LIMIT $4"
+            ),
+            &[&machine, &after_at, &after_id, &limit],
+        )
+        .await
+        .map_err(TransactionError::from)?;
+    Ok(rows
         .into_iter()
-        .map(|binding| binding.run)
+        .map(|row| (row.get(0), row.get(1)))
         .collect())
+}
+
+fn parked_source(auth: &str) -> String {
+    format!(
+        "FROM {auth}.managed_binding_states($1) binding
+         JOIN agent_runs run ON run.id = binding.agent_run_id
+         JOIN terminals terminal ON terminal.id = run.terminal_id AND terminal.agent_run_id = run.id
+          AND terminal.machine_id = run.machine_id AND terminal.state = 'exited'
+         WHERE binding.owner_kind = 'agent_run' AND run.machine_id = $1 AND {PARKED}"
+    )
 }
 
 async fn parked_bindings(
@@ -43,16 +71,12 @@ async fn parked_bindings(
     selected: Option<&[Uuid]>,
     excluded: &[Uuid],
 ) -> Result<Vec<ParkedBinding>, RunReadError> {
+    let source = parked_source(auth);
     let client = pool.get().await.map_err(TransactionError::from)?;
     let rows = client
         .query(
             &format!(
-                "SELECT run.id, binding.managed_execution_id, binding.credential_generation
-         FROM {auth}.managed_binding_states($1) binding
-         JOIN agent_runs run ON run.id = binding.agent_run_id
-         JOIN terminals terminal ON terminal.id = run.terminal_id AND terminal.agent_run_id = run.id
-          AND terminal.machine_id = run.machine_id AND terminal.state = 'exited'
-         WHERE binding.owner_kind = 'agent_run' AND run.machine_id = $1 AND {PARKED}
+                "SELECT run.id, binding.managed_execution_id, binding.credential_generation {source}
            AND ($2::uuid[] IS NULL OR run.id = ANY($2)) AND NOT run.id = ANY($3)
          ORDER BY run.id, binding.credential_generation"
             ),

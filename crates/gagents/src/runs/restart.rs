@@ -1,6 +1,8 @@
 //! Proof-based reconciliation of machine-local runs after daemon restart.
 
-use chrono::{TimeDelta, Utc};
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_sessions::mutate::StatusSink;
 use gobby_tasks::write::dispatch_mutex::DispatchMutexRow;
@@ -18,34 +20,72 @@ const BLOCKED_REASON: &str = "reconciliation_blocked_reason";
 const SPAWN_LEASE: &str = "spawn_lease_run_id";
 const PAGE: usize = 500;
 
-/// Capture the exact set for a periodic pass before the inbox barrier runs.
-pub async fn fenced_runs(pool: &Pool, machine: Uuid) -> Result<Vec<Uuid>, RunReadError> {
+/// Last scanned run in the periodic sweep's `(updated_at, id)` order.
+pub type RunCursor = (DateTime<Utc>, Uuid);
+
+/// Capture the next bounded set for a periodic pass before the inbox barrier runs.
+pub async fn fenced_runs(
+    pool: &Pool,
+    machine: Uuid,
+    mut after: Option<RunCursor>,
+) -> Result<(Vec<Uuid>, Option<RunCursor>), RunReadError> {
+    loop {
+        let candidates = fenced_candidates(pool, machine, after).await?;
+        let mut ids = Vec::new();
+        let mut last = None;
+        for (key, eligible) in candidates.into_iter().take(PAGE) {
+            last = Some(key);
+            if eligible {
+                ids.push(key.1);
+            }
+        }
+        if last.is_none() || !ids.is_empty() {
+            ids.sort_unstable();
+            ids.dedup();
+            return Ok((ids, last));
+        }
+        // A page of legacy metadata or provisional resumes may contain no eligible run.
+        after = last;
+    }
+}
+
+async fn fenced_candidates(
+    pool: &Pool,
+    machine: Uuid,
+    after: Option<RunCursor>,
+) -> Result<BTreeMap<RunCursor, bool>, RunReadError> {
+    let (after_at, after_id) = after.unzip();
     let client = pool.get().await.map_err(TransactionError::from)?;
     let rows = client
         .query(
-            "SELECT id, resume_metadata_json FROM agent_runs
+            "SELECT updated_at, id, resume_metadata_json FROM agent_runs
              WHERE machine_id = $1 AND status IN ('pending', 'running')
-             ORDER BY updated_at, id",
-            &[&machine],
+               AND ($2::timestamptz IS NULL OR (updated_at, id) > ($2, $3))
+               AND (resume_metadata_json -> 'reconciliation_pending' = 'true'::jsonb
+                    OR jsonb_typeof(resume_metadata_json) = 'string')
+             ORDER BY updated_at, id LIMIT $4",
+            &[&machine, &after_at, &after_id, &(PAGE as i64)],
         )
         .await
         .map_err(TransactionError::from)?;
     drop(client);
-    let mut ids = active_fences(rows);
-    ids.extend(credentials::pending_runs(pool, machine).await?);
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(ids)
-}
-
-fn active_fences(rows: Vec<tokio_postgres::Row>) -> Vec<Uuid> {
-    rows.into_iter()
-        .filter_map(|row| {
-            let metadata = metadata(row.get(1));
-            (flag(&metadata, PENDING) && !provisional(&metadata)).then(|| row.get(0))
+    let mut candidates: BTreeMap<_, _> = rows
+        .into_iter()
+        .map(|row| {
+            let metadata = metadata(row.get(2));
+            (
+                (row.get(0), row.get(1)),
+                flag(&metadata, PENDING) && !provisional(&metadata),
+            )
         })
-        .take(PAGE)
-        .collect()
+        .collect();
+    candidates.extend(
+        credentials::pending_runs(pool, machine, after, PAGE as i64)
+            .await?
+            .into_iter()
+            .map(|key| (key, true)),
+    );
+    Ok(candidates)
 }
 
 /// Startup considers unfenced local runs. A periodic pass considers only its captured IDs.

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use gobby_agents::runs::{RunReadError, restart};
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::family::{Extensions, FamilyContext};
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::recovery_step::{
     NativeRecoveryStep, RecoveryRegistry, RecoverySlot, StepInput, StepOutput, StepTiming,
 };
@@ -91,7 +92,23 @@ fn ids(values: &[String]) -> Vec<Uuid> {
 
 impl NativeAttentionHost {
     pub(crate) async fn fenced_restart_runs(&self) -> Result<Vec<Uuid>, RunReadError> {
-        restart::fenced_runs(&self.pool, self.machine_id).await
+        let fence =
+            FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
+        let mut cursor = self.restart_run_cursor.lock().await;
+        let after = cursor
+            .as_ref()
+            .filter(|(source, _)| source.is_current())
+            .map(|(_, after)| *after);
+        fence.with_current_binding(&self.pool, || ())?;
+        let (mut ids, mut last) = restart::fenced_runs(&self.pool, self.machine_id, after).await?;
+        if ids.is_empty() && after.is_some() {
+            (ids, last) = restart::fenced_runs(&self.pool, self.machine_id, None).await?;
+        }
+        // Capture advances even if classification later excludes or defers this page.
+        fence.with_current_binding(&self.pool, || {
+            *cursor = last.map(|last| (fence.clone(), last));
+        })?;
+        Ok(ids)
     }
 
     pub(crate) async fn reconcile_restart_runs(

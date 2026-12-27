@@ -15,9 +15,10 @@ use gobby_agents::host::{
 use gobby_agents::messaging::wake::{
     LiveWake, LiveWakeDispatcher, WAKE_PROMPT, WakeRequest, WebChatWake,
 };
+use gobby_agents::runs::restart::RunCursor;
 use gobby_core::admission::Caller;
 use gobby_core::domain_error::DomainError;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
 use tokio::sync::Mutex;
@@ -59,6 +60,7 @@ pub struct NativeAttentionHost {
     /// None until serve owns the local terminal services.
     terminal: Option<TerminalHandles>,
     restart: RestartPolicy,
+    restart_run_cursor: Mutex<Option<(FenceCapture, RunCursor)>>,
     /// Carries the status effects of a reconcile that idles a session.
     sink: StatusSink,
     /// The sessions whose wake a focused pane withheld, by terminal.
@@ -79,6 +81,7 @@ impl NativeAttentionHost {
             machine_id,
             terminal,
             restart: RestartPolicy::default(),
+            restart_run_cursor: Mutex::default(),
             sink,
             focus_holds: Mutex::default(),
         }

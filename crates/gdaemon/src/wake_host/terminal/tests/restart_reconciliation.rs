@@ -258,6 +258,8 @@ async fn restart_recheck_rotates_past_blocked_fences_and_retries_an_excluded_run
     reconcile_runs(&rig, Some(&retry), &[]).await?;
     assert_eq!(run_state(&rig, recoverable).await?.status, "cancelled");
     assert!(run_state(&rig, blocked[499]).await?.fenced());
+    assert_eq!(rig.hub.host.fenced_restart_runs().await?, blocked);
+    assert_eq!(rig.hub.host.fenced_restart_runs().await?, blocked);
     Ok(())
 }
 

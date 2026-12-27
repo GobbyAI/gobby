@@ -154,7 +154,7 @@ impl NativeAttentionHost {
                         let local = tx
                             .query_opt(
                                 "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2
-                         AND session_type = 'terminal' FOR UPDATE",
+                         AND session_type = 'terminal' FOR NO KEY UPDATE",
                                 &[&id, &self.machine_id],
                             )
                             .await?;
