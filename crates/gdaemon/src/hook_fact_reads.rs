@@ -47,6 +47,7 @@ use ownership::{LiveOwner, local_fingerprints, local_operation_identity, node_fi
 use stop_confirmation::ConfiguredStopConfirmation;
 #[cfg(test)]
 use stop_confirmation::StopConfirmation;
+pub use stop_confirmation::{StopConfirmationModel, StopConfirmationSettings};
 use stop_evidence::StopEvidence;
 
 #[cfg(test)]

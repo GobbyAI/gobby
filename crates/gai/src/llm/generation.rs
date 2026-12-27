@@ -355,7 +355,7 @@ impl TextGenerationService {
         &self,
         request: TextGenerationRequest,
     ) -> Result<Map<String, Value>, GenerationError> {
-        self.generate_json_with_deadline(request, None).await
+        self.generate_json_checked(request, |_| Ok(())).await
     }
 
     /// Limit model work separately from CLI cleanup, within the caller's hard deadline.
@@ -365,29 +365,25 @@ impl TextGenerationService {
         deadline: Instant,
         work_limit: Duration,
     ) -> Result<Map<String, Value>, GenerationError> {
+        self.generate_json_checked_before(request, deadline, work_limit, |_| Ok(()))
+            .await
+    }
+
+    /// [`Self::generate_json_checked`] in one budget for every candidate.
+    pub async fn generate_json_checked_before(
+        &self,
+        request: TextGenerationRequest,
+        deadline: Instant,
+        work_limit: Duration,
+        check: impl Fn(&Map<String, Value>) -> Result<(), String>,
+    ) -> Result<Map<String, Value>, GenerationError> {
         let deadlines = GenerationDeadlines::new(Instant::now(), deadline, work_limit);
         tokio::time::timeout_at(
             deadlines.finish,
-            self.generate_json_with_deadline(request, Some(deadlines)),
+            self.generate_checked(request, Some(deadlines), None, check),
         )
         .await
         .map_err(|_| GenerationError::Failed("JSON generation exceeded its deadline".into()))?
-    }
-
-    async fn generate_json_with_deadline(
-        &self,
-        request: TextGenerationRequest,
-        deadlines: Option<GenerationDeadlines>,
-    ) -> Result<Map<String, Value>, GenerationError> {
-        self.generate_with(
-            &request,
-            GenerationFormat::Json,
-            deadlines,
-            None,
-            |result| parse_json_object(&result.text).map_err(Into::into),
-        )
-        .await
-        .map_err(|failure| failure.error)
     }
 
     /// Python `generate_json` with a schema: `check` runs on each candidate's object, and a
@@ -397,19 +393,20 @@ impl TextGenerationService {
         request: TextGenerationRequest,
         check: impl Fn(&Map<String, Value>) -> Result<(), String>,
     ) -> Result<Map<String, Value>, GenerationError> {
-        self.generate_checked(request, None, check).await
+        self.generate_checked(request, None, None, check).await
     }
 
     async fn generate_checked(
         &self,
         request: TextGenerationRequest,
+        deadlines: Option<GenerationDeadlines>,
         cancelled: Option<watch::Receiver<bool>>,
         check: impl Fn(&Map<String, Value>) -> Result<(), String>,
     ) -> Result<Map<String, Value>, GenerationError> {
         self.generate_with(
             &request,
             GenerationFormat::Json,
-            None,
+            deadlines,
             cancelled,
             |result| {
                 let object = parse_json_object(&result.text)?;
@@ -428,7 +425,8 @@ impl TextGenerationService {
         cancelled: watch::Receiver<bool>,
         check: impl Fn(&Map<String, Value>) -> Result<(), String>,
     ) -> Result<Map<String, Value>, GenerationError> {
-        self.generate_checked(request, Some(cancelled), check).await
+        self.generate_checked(request, None, Some(cancelled), check)
+            .await
     }
 
     /// Return the first valid JSON outcome or a body-free exhaustion classification.

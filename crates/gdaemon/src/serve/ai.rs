@@ -29,6 +29,7 @@ use crate::front_door::admission::grant::{
 };
 use crate::front_door::registry::surfaces;
 use crate::front_door::sessions::summary_model::summary_model_port;
+use crate::hook_fact_reads::StopConfirmationModel;
 use gobby_core::route_family::RouteFamily;
 
 mod capabilities;
@@ -264,9 +265,9 @@ fn install_summary(
         Arc::new(DormantAiHost),
         Arc::new(generation_host::GenerationHost::for_summary(config)),
     );
-    extensions.insert(summary_model_port(Arc::new(TextGenerationService::new(
-        summary_state,
-    ))));
+    let service = Arc::new(TextGenerationService::new(summary_state));
+    extensions.insert(StopConfirmationModel(Arc::clone(&service)));
+    extensions.insert(summary_model_port(service));
 }
 
 /// Installs the shared AI state over a fixture host. Secrets stay dormant.
