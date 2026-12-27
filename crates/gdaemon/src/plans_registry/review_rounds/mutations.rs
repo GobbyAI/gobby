@@ -290,16 +290,22 @@ fn approval_entries(record: &ReviewEvidence, payload: &Value) -> Result<Vec<Valu
     Ok(manifest.entries)
 }
 
+enum Preparation {
+    Ready,
+    Applied(Value),
+    Revoked(EvidenceError),
+}
+
 async fn prepare_intent(
     tx: &Transaction<'_>,
     context: &ToolContext,
     args: &Value,
     digest: &str,
     payload: &Value,
-) -> Result<Option<Value>, EvidenceError> {
+) -> Result<Preparation, EvidenceError> {
     let (record, file) = admitted_apply(tx, context, args).await?;
     if let Some(result) = match_intent(&record, digest, payload)? {
-        return Ok(Some(result));
+        return Ok(Preparation::Applied(result));
     }
     if record.manifest_state.is_none() && record.round_result.is_some() {
         return Err(fail(
@@ -307,17 +313,37 @@ async fn prepare_intent(
             "manifest evidence did not enter the pending state",
         ));
     }
-    if record.manifest_state.as_deref() == Some("pending") && record.manifest_result.is_some() {
-        return Ok(None);
+    let pending = record.manifest_state.as_deref() == Some("pending");
+    let source = sha256(&file.bytes);
+    if pending
+        && record.manifest_result.as_ref().is_some_and(|hashes| {
+            hashes["source_plan_hash"] == source || hashes["rendered_plan_hash"] == source
+        })
+    {
+        return Ok(Preparation::Ready);
     }
     let entries = approval_entries(&record, payload)?;
-    verify_reviewed(&record.sections, &file.bytes)?;
-    let rendered = render_manifest(&file.absolute(), &file.bytes, &entries)?;
-    let hashes = json!({
-        "source_plan_hash": sha256(&file.bytes),
-        "rendered_plan_hash": sha256(&rendered)
-    });
-    store::begin_manifest_apply(tx, &record, digest, payload, &hashes).await?;
+    let outcome = match verify_reviewed(&record.sections, &file.bytes) {
+        Ok(()) => {
+            let rendered = render_manifest(&file.absolute(), &file.bytes, &entries)?;
+            let hashes = json!({
+                "source_plan_hash": source,
+                "rendered_plan_hash": sha256(&rendered)
+            });
+            store::begin_manifest_apply(tx, &record, digest, payload, &hashes).await?;
+            Preparation::Ready
+        }
+        Err(
+            error @ EvidenceError::Rejected {
+                code: "stale_plan_evidence",
+                ..
+            },
+        ) if pending => {
+            store::revoke_manifest_intent(tx, &record).await?;
+            Preparation::Revoked(error)
+        }
+        Err(error) => return Err(error),
+    };
     // Source drift while recording the intent must roll back before publication.
     block(move || {
         file.folder
@@ -325,7 +351,7 @@ async fn prepare_intent(
             .map_err(publication_error)
     })
     .await?;
-    Ok(None)
+    Ok(outcome)
 }
 
 pub(super) async fn apply_review_manifest(
@@ -336,14 +362,17 @@ pub(super) async fn apply_review_manifest(
     let fence = pool.effective_capture();
     let payload = &args["round_result"];
     let digest = canonical_digest(payload)?;
-    let existing = fence
+    let preparation = fence
         .clone()
         .scope(pool.fenced_transaction(None, async |tx| {
             prepare_intent(tx, context, args, &digest, payload).await
         }))
         .await?;
-    if let Some(result) = existing {
-        return Ok(json!({"ok": true, "result": result}));
+    match preparation {
+        Preparation::Ready => {}
+        Preparation::Applied(result) => return Ok(json!({"ok": true, "result": result})),
+        // Return the refusal after the transaction commits the revocation.
+        Preparation::Revoked(error) => return Err(error),
     }
 
     fence.clone().scope(pool.fenced_transaction(None, async |tx| {

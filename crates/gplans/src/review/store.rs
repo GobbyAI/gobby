@@ -110,6 +110,20 @@ pub async fn begin_manifest_apply(
     Ok(())
 }
 
+pub async fn revoke_manifest_intent(
+    tx: &Transaction<'_>,
+    record: &ReviewEvidence,
+) -> Result<(), EvidenceError> {
+    tx.execute(
+        "UPDATE plan_review_evidence SET manifest_state = 'revoked', round_result = NULL
+         WHERE evidence_id = $1 AND manifest_state = 'pending'
+           AND finalized_at IS NULL AND expired_at IS NULL",
+        &[&record.id],
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn complete_manifest_apply(
     tx: &Transaction<'_>,
     record: &ReviewEvidence,

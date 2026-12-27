@@ -16,8 +16,9 @@ use super::{EvidenceError, build_section_manifest};
 static TARGET_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*targets?\s*:").unwrap());
 static BULLET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:[-*+]|\d+[.)])\s+").unwrap());
-static ACCEPTANCE_BULLET: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\s*)[-*+]\s+\d+(?:\.\d+)+(\s*(?:—|–|-)\s*)").unwrap());
+static ACCEPTANCE_BULLET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\s*)-\s+[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+(\s+(?:-|—)\s+).*$").unwrap()
+});
 
 pub struct RepairOutcome {
     pub bytes: Vec<u8>,
@@ -218,7 +219,11 @@ fn acceptance_body(item: &Value) -> Result<String, EvidenceError> {
     if !valid {
         return Err(invalid("acceptance repair has an invalid artifact"));
     }
-    Ok(format!("{prose} {artifact}"))
+    Ok(format!(
+        "{}. {}.",
+        prose.trim_end_matches('.'),
+        artifact.trim_end_matches('.')
+    ))
 }
 
 fn normalized(body: &str) -> String {
