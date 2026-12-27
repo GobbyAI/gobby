@@ -36,6 +36,7 @@ use crate::ws_turn::{
 };
 
 mod permissions;
+mod stops;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
@@ -218,6 +219,12 @@ struct State {
     results: Vec<Option<TurnStreamError>>,
     hold_tools: bool,
     hold_transcript: bool,
+    /// The data of every Stop that was evaluated.
+    stops: Vec<Value>,
+    /// What the rules answer when Claude asks to stop, in order. `Null` stands for rules
+    /// that failed or were late.
+    stop_answers: VecDeque<Value>,
+    hold_stop: bool,
     /// What the BeforeTool rules answer. `Null` stands for rules that failed.
     judgement: Option<Value>,
     /// Files below the root whose write the plan write rule admits. It blocks every other
@@ -237,6 +244,7 @@ struct Fake {
     root: PathBuf,
     state: Mutex<State>,
     release_tools: Notify,
+    release_stop: Notify,
 }
 
 impl Fake {
@@ -457,6 +465,28 @@ impl LifecyclePort for Fake {
         _deadline: Instant,
     ) -> LifecycleFuture<'a, LifecyclePass> {
         Box::pin(async move {
+            if event == LifecycleEvent::Stop {
+                // The turn runner's own Stop names a reason; Claude's question does not.
+                let asked = !data.contains_key("reason");
+                let (answer, hold) = {
+                    let mut state = self.state();
+                    state.evaluated.push(event);
+                    state.stops.push(Value::Object(data));
+                    let answer = asked.then(|| state.stop_answers.pop_front()).flatten();
+                    (answer, state.hold_stop && asked)
+                };
+                if hold {
+                    self.release_stop.notified().await;
+                }
+                return LifecyclePass {
+                    decision: match answer {
+                        Some(Value::Object(response)) => LifecycleDecision::Response(response),
+                        _ => LifecycleDecision::NoDecision,
+                    },
+                    prompt_delivery: None,
+                    plan_write: None,
+                };
+            }
             let judged = event == LifecycleEvent::BeforeTool;
             let mut plan_write = None;
             let admitted = self.state().admitted.clone().filter(|_| judged);
@@ -648,6 +678,9 @@ impl Rig {
                 results: Vec::new(),
                 hold_tools: false,
                 hold_transcript: false,
+                stops: Vec::new(),
+                stop_answers: VecDeque::new(),
+                hold_stop: false,
                 judgement: None,
                 admitted: None,
                 workspace: Vec::new(),
@@ -657,6 +690,7 @@ impl Rig {
                 sandbox_lists: Some(rendered_lists()),
             }),
             release_tools: Notify::new(),
+            release_stop: Notify::new(),
         });
         let host = Arc::new(Host::new(fake.clone()));
         let provider: Arc<dyn ProviderHost> = host.clone();

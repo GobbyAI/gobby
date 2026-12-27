@@ -357,6 +357,34 @@ impl TurnHooks {
             .await
     }
 
+    /// The provider asks whether it may stop. `Err` holds it in this turn, with the rules' reason.
+    /// An answer that comes after the turn stopped neither holds it nor gives context.
+    pub async fn may_stop(&self, stop_hook_active: bool) -> Result<ToolContext, Option<String>> {
+        if self.running().is_err() {
+            return Ok(self.context(None));
+        }
+        let data = json!({"stop_hook_active": stop_hook_active});
+        let answer = self
+            .evaluate(LifecycleEvent::Stop, data, self.rule_mode())
+            .await;
+        let Ok(Some(LifecyclePass {
+            decision: LifecycleDecision::Response(response),
+            ..
+        })) = answer
+        else {
+            return Ok(self.context(None));
+        };
+        if self.running().is_err() {
+            return Ok(self.context(None));
+        }
+        let text = |key: &str| response.get(key).and_then(Value::as_str);
+        if text("decision") == Some("block") {
+            let reason = text("reason").filter(|reason| !reason.is_empty());
+            return Err(reason.map(str::to_owned));
+        }
+        Ok(self.context(response_context(&response)))
+    }
+
     /// Reports that a plan waits for approval. Only a refusal has an effect.
     pub async fn plan_permission(&self, interaction_id: &str) -> Result<(), ToolRefusal> {
         let data = json!({
