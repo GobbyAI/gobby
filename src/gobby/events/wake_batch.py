@@ -13,9 +13,9 @@ from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakKeyDictionary
 
 from gobby.config.terminal_host import (
-    DEFAULT_WAKE_DISPATCH_TIMEOUT_SECONDS,
-    MAX_WAKE_DISPATCH_TIMEOUT_SECONDS,
-    MIN_WAKE_DISPATCH_TIMEOUT_SECONDS,
+    DEFAULT_WAKE_DISPATCH_TIMEOUT_MS,
+    MAX_WAKE_DISPATCH_TIMEOUT_MS,
+    MIN_WAKE_DISPATCH_TIMEOUT_MS,
 )
 from gobby.events.live_wake import wake_debounced_result, wake_failure
 from gobby.events.wake import NativeWakeTarget, WakeDispatcher
@@ -48,20 +48,20 @@ class _DispatchAttempt:
 
 _ATTEMPT: ContextVar[_DispatchAttempt | None] = ContextVar("wake_dispatch_attempt", default=None)
 _OWNED_WORK: set[asyncio.Task[Any]] = set()
-_TIMEOUTS: WeakKeyDictionary[WakeDispatcher, float] = WeakKeyDictionary()
+_TIMEOUTS: WeakKeyDictionary[WakeDispatcher, int] = WeakKeyDictionary()
 
 
 def bind_wake_dispatch_timeout(dispatcher: WakeDispatcher, value: object) -> None:
     """Bind the active startup setting to this dispatcher for its lifetime."""
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        if MIN_WAKE_DISPATCH_TIMEOUT_SECONDS <= value <= MAX_WAKE_DISPATCH_TIMEOUT_SECONDS:
-            _TIMEOUTS[dispatcher] = float(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        if MIN_WAKE_DISPATCH_TIMEOUT_MS <= value <= MAX_WAKE_DISPATCH_TIMEOUT_MS:
+            _TIMEOUTS[dispatcher] = value
             return
-    _TIMEOUTS[dispatcher] = DEFAULT_WAKE_DISPATCH_TIMEOUT_SECONDS
+    _TIMEOUTS[dispatcher] = DEFAULT_WAKE_DISPATCH_TIMEOUT_MS
 
 
 def wake_dispatch_timeout_seconds(dispatcher: WakeDispatcher) -> float:
-    return _TIMEOUTS.get(dispatcher, DEFAULT_WAKE_DISPATCH_TIMEOUT_SECONDS)
+    return _TIMEOUTS.get(dispatcher, DEFAULT_WAKE_DISPATCH_TIMEOUT_MS) / 1_000
 
 
 def mark_wake_dispatch(recipients: Collection[str] | None = None) -> None:

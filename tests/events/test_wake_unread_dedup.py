@@ -446,8 +446,8 @@ async def test_dispatch_deadline_leaves_unread_mail_without_retry(
 
     sender = HeldSender()
     dispatcher = harness.dispatcher(sender)
-    settings = TerminalHostConfig(wake_dispatch_timeout_seconds=0.8)
-    wake_batch_module.bind_wake_dispatch_timeout(dispatcher, settings.wake_dispatch_timeout_seconds)
+    settings = TerminalHostConfig(wake_dispatch_timeout_ms=800)
+    wake_batch_module.bind_wake_dispatch_timeout(dispatcher, settings.wake_dispatch_timeout_ms)
     monkeypatch.setattr(dispatcher, "_composer_retry_wait", wait_for_retry)
     dispatcher._schedule_composer_retry(harness.recipient)
     retry = dispatcher._composer_retries[harness.recipient]

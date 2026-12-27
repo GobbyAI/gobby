@@ -471,7 +471,7 @@ def init_orchestration(runner: GobbyRunner, config: DaemonConfig) -> None:
         attention_manager=runner.attention_manager,
     )
     bind_wake_dispatch_timeout(
-        runner.wake_dispatcher, config.terminal_host.wake_dispatch_timeout_seconds
+        runner.wake_dispatcher, config.terminal_host.wake_dispatch_timeout_ms
     )
     runner.wake_replay_coordinator = WakeReplayCoordinator(
         message_manager=ism_manager,
