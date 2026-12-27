@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -107,10 +107,11 @@ class _ObservedLock(asyncio.Lock):
         super().__init__()
         self.waiting = asyncio.Event()
 
-    async def acquire(self) -> bool:
+    async def acquire(self) -> Literal[True]:
         if self.locked():
             self.waiting.set()
-        return await super().acquire()
+        await super().acquire()
+        return True
 
 
 def _track_deliveries(dispatcher: WakeDispatcher, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -448,6 +449,9 @@ async def test_retry_stops_after_recording_a_started_write_fails(
     await asyncio.wait_for(dispatcher._retry_withheld_wake(SLOW_ID), 4)
 
     (outcome,) = retry_result
+    assert outcome["session_id"] == SLOW_ID
+    assert outcome["delivered"] is False
+    assert outcome["method"] == "live_wake"
     assert outcome["indeterminate"] is True
     sender.assert_awaited_once()
     record.assert_awaited_once()
@@ -483,7 +487,9 @@ async def test_singleton_followup_routes_release_the_lock_at_deadline(
         dispatcher.release_focus_hold("terminal")
         (task,) = dispatcher._focus_releases
         await asyncio.wait_for(task, 4)
-        assert probe.await_args.kwargs["require_unread"] is True
+        awaited = probe.await_args
+        assert awaited is not None
+        assert awaited.kwargs["require_unread"] is True
     else:
         persist = AsyncMock(return_value=True)
         monkeypatch.setattr("gobby.events.wake.persist_completion_notification", persist)
@@ -495,8 +501,10 @@ async def test_singleton_followup_routes_release_the_lock_at_deadline(
         )
         assert result["ism_persisted"] is True
         assert result["decline_reason"] == "wake_dispatch_deadline"
-        assert probe.await_args.kwargs["bypass_debounce"] is True
-        assert probe.await_args.kwargs["prompt"] == "Review completion"
+        awaited = probe.await_args
+        assert awaited is not None
+        assert awaited.kwargs["bypass_debounce"] is True
+        assert awaited.kwargs["prompt"] == "Review completion"
         persist.assert_awaited_once()
 
     await asyncio.wait_for(cancelled.wait(), 2)
