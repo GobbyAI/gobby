@@ -1,16 +1,14 @@
 //! Provision one managed datastore from the assets deployed by the operator CLI.
 
 use std::ffi::OsStr;
+use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
-use gobby_core::bootstrap::{
-    DatastoreMode, parse_files_home_view, parse_hub_database_bootstrap,
-    postgres_database_url_from_bootstrap,
-};
+use gobby_core::bootstrap::DatastoreMode;
 use gobby_core::durable_file::FileLock;
 use gobby_core::files_home::held_folder::HeldFolder;
-use gobby_core::local_api_key::{publish_bootstrap_expecting, read_regular_bootstrap};
+use gobby_core::local_api_key::publish_bootstrap_expecting;
 use serde_yaml::{Mapping, Value};
 
 use crate::bootstrap_file;
@@ -28,7 +26,7 @@ impl Services {
     pub async fn install_preflight(&self) -> Result<(), String> {
         self.check_install_docker().await?;
         let home = HeldFolder::hold(&self.home).map_err(|error| error.to_string())?;
-        read_bootstrap(&home, &self.home.join("bootstrap.yaml")).map(|_| ())
+        read_bootstrap(&home).map(|_| ())
     }
 
     /// Installs one service and returns its lock for any final configuration publication.
@@ -63,17 +61,23 @@ impl Services {
             InstallTarget::Postgres => {
                 let bootstrap_lock =
                     bootstrap_file::lock(&bootstrap_path, self.limits.lock, cancel).await?;
-                let (document, url) = read_bootstrap(&home, &bootstrap_path)?;
+                let (document, bootstrap) = read_bootstrap(&home)?;
+                let runtime =
+                    environment::postgres_runtime(&bootstrap, &bootstrap_path, &self.assets)?;
                 if cancel.is_cancelled() {
                     return Err("Interrupted before updating bootstrap.yaml".into());
                 }
                 write_postgres_defaults(&bootstrap_lock, &bootstrap_path, &document)?;
-                let runtime = environment::resolve_postgres(&self.home, &self.assets)?;
-                (runtime, Some(url))
+                (runtime, bootstrap.database_url)
             }
             InstallTarget::Qdrant { port } => {
-                read_bootstrap(&home, &bootstrap_path)?;
-                let runtime = environment::resolve_qdrant_install(&self.home, &self.assets, port)?;
+                let (_, bootstrap) = read_bootstrap(&home)?;
+                let runtime = environment::resolve_qdrant_install(
+                    &bootstrap,
+                    &bootstrap_path,
+                    &self.assets,
+                    port,
+                )?;
                 (runtime, None)
             }
         };
@@ -108,8 +112,8 @@ impl Services {
     }
 }
 
-fn read_bootstrap(home: &HeldFolder, path: &Path) -> Result<(Mapping, String), String> {
-    let file = home.open(OsStr::new("bootstrap.yaml"))
+fn read_bootstrap(home: &HeldFolder) -> Result<(Mapping, environment::Bootstrap), String> {
+    let mut file = home.open(OsStr::new("bootstrap.yaml"))
         .map_err(|_| "Local bootstrap must name an existing files_home. Run `gobby install --files-home <absolute-dir>`.")?;
     let metadata = file
         .metadata()
@@ -124,28 +128,28 @@ fn read_bootstrap(home: &HeldFolder, path: &Path) -> Result<(Mapping, String), S
             return Err("bootstrap.yaml must be private".into());
         }
     }
-    let document = read_regular_bootstrap(path).map_err(|_| "could not read bootstrap.yaml")?;
-    let text = serde_yaml::to_string(&document).map_err(|_| "could not encode bootstrap.yaml")?;
-    let view = parse_files_home_view(&text)
-        .map_err(|_| "the bootstrap files_home configuration is invalid")?;
-    if view.datastore_mode != DatastoreMode::Local {
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|_| "could not read bootstrap.yaml")?;
+    let bootstrap = environment::Bootstrap::parse(&text)?;
+    if bootstrap.datastore_mode != DatastoreMode::Local {
         return Err("Managed datastore installation runs on the local hub".into());
     }
-    let files_home = view
+    let files_home = bootstrap
         .files_home
         .as_deref()
         .ok_or("files_home is not configured")?;
     if !Path::new(files_home).is_dir() {
         return Err("the configured files_home is unavailable".into());
     }
-    let database_url = parse_hub_database_bootstrap(&text)
-        .map_err(|_| "the bootstrap database configuration is invalid")?
-        .as_ref()
-        .and_then(postgres_database_url_from_bootstrap)
-        .ok_or(
-            "bootstrap.yaml has no database_url. Run `gobby install` to configure PostgreSQL.",
-        )?;
-    Ok((document, database_url))
+    if bootstrap.database_url.is_none() {
+        return Err(
+            "bootstrap.yaml has no database_url. Run `gobby install` to configure PostgreSQL."
+                .into(),
+        );
+    }
+    let document = serde_yaml::from_str(&text).map_err(|_| "bootstrap.yaml is not valid YAML")?;
+    Ok((document, bootstrap))
 }
 
 fn write_postgres_defaults(lock: &FileLock, path: &Path, expected: &Mapping) -> Result<(), String> {
