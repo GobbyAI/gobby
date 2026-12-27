@@ -529,7 +529,7 @@ async fn refused_mode_persist_never_prompts_under_the_previous_permissions() -> 
     Ok(())
 }
 
-async fn reset_after_refused_plan_save() -> Result<Rig> {
+async fn live_after_refused_plan_save() -> Result<Rig> {
     let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
     rig.fake.refuse_mode_persist.store(true, Ordering::SeqCst);
     set_mode(&rig, ChatMode::Plan).await?;
@@ -539,7 +539,11 @@ async fn reset_after_refused_plan_save() -> Result<Rig> {
         .await?;
     wait_for_preparation_end(&rig).await?;
     assert_one_preparation_error(&frames);
+    Ok(rig)
+}
 
+async fn reset_after_refused_plan_save() -> Result<Rig> {
+    let rig = live_after_refused_plan_save().await?;
     let caller = &rig.connection.caller;
     assert!(
         rig.runtime
@@ -548,6 +552,119 @@ async fn reset_after_refused_plan_save() -> Result<Rig> {
             .map_err(anyhow::Error::msg)?
     );
     Ok(rig)
+}
+
+#[tokio::test]
+async fn switching_an_unsettled_chat_saves_plan_before_the_next_launch() -> Result<()> {
+    let mut outcomes = Vec::new();
+    for (kind, field, value, reply, provider) in [
+        (
+            "set_agent",
+            "agent_name",
+            "fixture-agent",
+            "agent_changed",
+            "claude",
+        ),
+        (
+            "set_provider",
+            "provider",
+            "codex",
+            "provider_switched",
+            "codex",
+        ),
+        (
+            "set_project",
+            "project_id",
+            "other",
+            "project_switched",
+            "claude",
+        ),
+        (
+            "set_worktree",
+            "worktree_id",
+            "fixture-worktree",
+            "worktree_switched",
+            "claude",
+        ),
+    ] {
+        let rig = live_after_refused_plan_save().await?;
+        rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+        let outcome = switch_and_prompt(&rig, kind, field, value, reply, provider).await?;
+        outcomes.push((kind, outcome));
+    }
+    assert_eq!(
+        outcomes,
+        ["set_agent", "set_provider", "set_project", "set_worktree"]
+            .map(|kind| (kind, (true, Some(ChatMode::Plan), Some(ChatMode::Plan))))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn switching_a_settled_chat_preserves_its_stored_mode() -> Result<()> {
+    let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
+    rig.fake.resume_read.notify_one();
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+    rig.send("stop_chat", "stop-before-switch").await;
+    let outcome = switch_and_prompt(
+        &rig,
+        "set_provider",
+        "provider",
+        "codex",
+        "provider_switched",
+        "codex",
+    )
+    .await?;
+    assert_eq!(
+        outcome,
+        (false, Some(ChatMode::Bypass), Some(ChatMode::Bypass))
+    );
+    assert!(rig.fake.mode_writes.lock().unwrap().is_empty());
+    Ok(())
+}
+
+async fn switch_and_prompt(
+    rig: &Rig,
+    kind: &'static str,
+    field: &str,
+    value: &str,
+    reply: &str,
+    provider: &str,
+) -> Result<(bool, Option<ChatMode>, Option<ChatMode>)> {
+    *rig.fake.switch_hosts.lock().unwrap() = Arc::downgrade(&rig.hosts);
+    let mut frame = json!({"type": kind, "conversation_id": ID});
+    frame[field] = json!(value);
+    send(rig, &rig.connection, kind, frame).await?;
+    assert!(rig.frames().iter().any(|frame| frame["type"] == reply));
+    if kind == "set_project" {
+        *rig.fake.row.lock().unwrap() = Some(TurnIdentity {
+            project_id: value.into(),
+            ..target()
+        });
+    }
+    let before_turn = rig.fake.calls().len();
+    let mut frame = message(SECOND, ID);
+    frame["provider"] = json!(provider);
+    send(rig, &rig.connection, "chat_message", frame).await?;
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+    let calls = rig.fake.calls();
+    let calls = &calls[before_turn..];
+    let start = calls
+        .iter()
+        .position(|call| call == &format!("start {provider}"))
+        .context("successor launch")?;
+    let saved = calls[..start].iter().any(|call| call == "persist mode");
+    let launched = rig.fake.launch_modes.lock().unwrap().last().copied();
+    let prompted = rig
+        .fake
+        .prompt_modes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| id == SECOND)
+        .map(|(_, mode)| *mode);
+    rig.send("stop_chat", "stop-after-switch").await;
+    Ok((saved, launched, prompted))
 }
 
 #[tokio::test]
@@ -711,40 +828,48 @@ async fn caller_reset_refuses_an_unauthorized_caller_without_consuming_plan() ->
     let rig = reset_after_refused_plan_save().await?;
     rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
     let caller = confined_reset_caller(PROJECT, "foreign-session");
-    assert_reset_successor_refused(&rig, &caller).await?;
+    assert_eq!(
+        refused_reset_successor(&rig, &caller).await?["request_id"],
+        SECOND
+    );
     assert_caller_launches_in_plan_after_reset(&rig, &rig.connection.caller, "authorized-retry")
         .await
 }
 
 #[tokio::test]
 async fn caller_reset_refuses_a_re_resolved_session_without_consuming_plan() -> Result<()> {
-    assert_re_resolved_reset_successor_refused(TurnIdentity {
+    let refusal = re_resolved_reset_successor_refusal(TurnIdentity {
         session_id: "foreign-session".into(),
         ..target()
     })
-    .await
+    .await?;
+    assert_eq!(refusal["request_id"], SECOND);
+    Ok(())
 }
 
 #[tokio::test]
 async fn caller_reset_refuses_a_re_resolved_project_without_consuming_plan() -> Result<()> {
-    assert_re_resolved_reset_successor_refused(TurnIdentity {
+    let refusal = re_resolved_reset_successor_refusal(TurnIdentity {
         project_id: "foreign-project".into(),
         ..target()
     })
-    .await
+    .await?;
+    assert_eq!(refusal["request_id"], SECOND);
+    Ok(())
 }
 
-async fn assert_re_resolved_reset_successor_refused(resolved: TurnIdentity) -> Result<()> {
+async fn re_resolved_reset_successor_refusal(resolved: TurnIdentity) -> Result<Value> {
     let rig = reset_after_refused_plan_save().await?;
     rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
     *rig.fake.row.lock().unwrap() = Some(resolved);
     let caller = &rig.connection.caller;
-    assert_reset_successor_refused(&rig, caller).await?;
+    let refusal = refused_reset_successor(&rig, caller).await?;
     *rig.fake.row.lock().unwrap() = None;
-    assert_caller_launches_in_plan_after_reset(&rig, caller, "original-target-retry").await
+    assert_caller_launches_in_plan_after_reset(&rig, caller, "original-target-retry").await?;
+    Ok(refusal)
 }
 
-async fn assert_reset_successor_refused(rig: &Rig, caller: &Caller) -> Result<()> {
+async fn refused_reset_successor(rig: &Rig, caller: &Caller) -> Result<Value> {
     let launches = rig.fake.launch_modes.lock().unwrap().len();
     let prompts = rig.fake.prompt_modes.lock().unwrap().len();
     let output = Arc::new(Output::default());
@@ -766,8 +891,7 @@ async fn assert_reset_successor_refused(rig: &Rig, caller: &Caller) -> Result<()
     let frames = output.0.lock().unwrap();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0]["type"], "error");
-    assert_eq!(frames[0]["request_id"], SECOND);
-    Ok(())
+    Ok(frames[0].clone())
 }
 
 #[tokio::test]
