@@ -1236,6 +1236,7 @@ async fn expiry_continues_after_one_candidate_statement_is_cancelled() -> Result
 #[tokio::test]
 async fn missing_cleanup_continues_after_a_database_error_for_one_row() -> Result<()> {
     let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
     let blocked = fixture.home.join("blocked-absent");
     let eligible = fixture.home.join("eligible-absent");
     let blocked_id = fixture
@@ -1268,6 +1269,74 @@ async fn missing_cleanup_continues_after_a_database_error_for_one_row() -> Resul
         fixture.rows(Kind::Worktree).await?,
         BTreeSet::from([blocked_id])
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn absent_checkout_with_preserved_branch_keeps_its_registry_and_targets() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Worktree, "partial-expiry")?;
+    let id = fixture
+        .register_expired(Kind::Worktree, "partial-expiry", &checkout)
+        .await?;
+    let target = fixture
+        .home
+        .join("cache/sandbox/cargo-target")
+        .join(crate::nodes::agents::sandbox::checkout_component(&checkout));
+    fs::create_dir_all(&target)?;
+    fs::write(target.join("keep"), b"partial expiry")?;
+    git(&fixture.source, &["worktree", "remove", path(&checkout)?])?;
+    assert!(!checkout.exists());
+
+    fixture.run(EXPIRED_WORKTREES).await?;
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    fixture.run(MISSING_RECORDS).await?;
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    assert!(target.join("keep").is_file());
+    git(
+        &fixture.source,
+        &["show-ref", "--verify", "refs/heads/partial-expiry"],
+    )?;
+
+    git(&fixture.source, &["branch", "-d", "partial-expiry"])?;
+    fixture.run(MISSING_RECORDS).await?;
+    assert!(fixture.rows(Kind::Worktree).await?.is_empty());
+    assert!(!target.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_cleanup_keeps_worktree_when_source_checkout_is_unknown_or_invalid() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let checkout = fixture.home.join("missing-source");
+    let id = fixture
+        .register_expired(Kind::Worktree, "missing-source", &checkout)
+        .await?;
+    fixture.run(MISSING_RECORDS).await?;
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+
+    fixture.source_checkout().await?;
+    fs::rename(
+        fixture.source.join(".git"),
+        fixture.source.join("unavailable"),
+    )?;
+    fixture.run(MISSING_RECORDS).await?;
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_cleanup_keeps_worktree_without_a_recorded_branch() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.home.join("unknown-branch");
+    let id = fixture
+        .register_expired(Kind::Worktree, "", &checkout)
+        .await?;
+    fixture.run(MISSING_RECORDS).await?;
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
     Ok(())
 }
 

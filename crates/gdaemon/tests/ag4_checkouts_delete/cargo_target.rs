@@ -75,6 +75,32 @@ async fn worktree_mcp(fixture: &Fixture, tool: &str, arguments: &Value) -> Resul
 }
 
 #[tokio::test]
+async fn expired_worktree_retry_keeps_the_branch_for_an_ordinary_delete() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    mark_expired(&fixture).await?;
+    close_fixture_task(&fixture).await?;
+    let path = fixture.checkout.to_str().context("checkout path")?;
+    git(&fixture.source, &["worktree", "remove", path])?;
+    assert!(!fixture.checkout.exists());
+
+    cleanup_expired(&fixture, false).await?;
+    assert_eq!(fixture.records().await?, vec![fixture.id]);
+    let branch = format!("refs/heads/{}", fixture.kind.branch());
+    git(&fixture.source, &["show-ref", "--verify", &branch])?;
+
+    let result = worktree_mcp(
+        &fixture,
+        "delete_worktree",
+        &json!({"worktree_path": fixture.checkout, "merged_into": "main"}),
+    )
+    .await?;
+    assert_eq!(result.get("success"), Some(&Value::Bool(true)), "{result}");
+    assert!(fixture.records().await?.is_empty());
+    assert!(git(&fixture.source, &["show-ref", "--verify", &branch]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn expired_worktree_removes_checkout_and_cargo_targets_only_after_task_close() -> Result<()> {
     let fixture = Fixture::open(Kind::Worktree).await?;
     mark_expired(&fixture).await?;
