@@ -1,7 +1,6 @@
 //! The transcript processor: registration, polling, flushes and turn completion.
 //!
-//! Dormant: nothing constructs one yet. Failures a pass cannot report through its result
-//! stay silent here, because daemon event-loop paths add no logging. Usage and quota
+//! Native ownership is dormant by default. Usage and quota
 //! effects live in `processor_usage`; the transcript mirror, speech and broadcast
 //! effects in `processor_effects`, which logs only Python's five warnings.
 
@@ -12,7 +11,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -25,10 +24,12 @@ use crate::processor_transcripts::{
     Completion, PassOutcome, Progress, Registration, TurnLock, blocking, run_pass,
 };
 use crate::processor_usage::store_counts;
+use crate::register::LIVE_STATUSES;
 use crate::transcript_mirror::TranscriptMirror;
 use crate::transcript_processing::ModelWindows;
 use crate::transcript_service::MISSING_TRANSCRIPT_PATH;
 use crate::transcripts::message_stats::MessageStats;
+use crate::transcripts::reader::cli_format;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const COMPLETE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,6 +43,18 @@ const INDEX_SUBDIRECTORY: &str = "processor";
 
 const STOPPED: &str = "processor is stopped";
 const NOT_REGISTERED: &str = "session is not registered";
+const REGISTERING: &str = "processor is registering live sessions";
+const GENERATION_LOST: &str = "processor serve generation is unavailable";
+
+pub(crate) fn check_generation(fence: Option<&FenceCapture>) -> Result<(), DomainError> {
+    if fence.is_some_and(|generation| !generation.is_current()) {
+        return Err(DomainError::new(
+            DomainErrorClass::Unavailable,
+            GENERATION_LOST,
+        ));
+    }
+    Ok(())
+}
 
 /// A completed flush attempt, including ordinary processor refusals.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -186,6 +199,7 @@ struct Inner {
 struct State {
     stopped: bool,
     poll: Option<JoinHandle<()>>,
+    generation: Option<NativeGeneration>,
     registrations: HashMap<Uuid, Arc<Registration>>,
     last_ticket: u64,
     /// The newest registration call that took effect for each session, or the newest
@@ -195,9 +209,26 @@ struct State {
     turns: HashMap<Uuid, TurnLock>,
 }
 
+struct NativeGeneration {
+    fence: FenceCapture,
+    registering: bool,
+}
+
 impl State {
     fn is_running(&self) -> bool {
         self.poll.as_ref().is_some_and(|poll| !poll.is_finished())
+    }
+
+    fn pass_refusal(&self) -> Option<&'static str> {
+        if self.stopped {
+            return Some(STOPPED);
+        }
+        let generation = self.generation.as_ref()?;
+        if !generation.fence.is_current() {
+            Some(GENERATION_LOST)
+        } else {
+            generation.registering.then_some(REGISTERING)
+        }
     }
 
     fn is_current(&self, registration: &Arc<Registration>) -> bool {
@@ -206,13 +237,13 @@ impl State {
             .is_some_and(|current| Arc::ptr_eq(current, registration))
     }
 
-    /// Whether a registration of this path stays as it is. The call still counts, so an
-    /// older one for another path cannot replace it.
-    fn keeps_existing(&mut self, session_id: Uuid, path: &Path, ticket: u64) -> bool {
+    /// Whether a registration of this transcript stays as it is. The call still counts,
+    /// so an older one for another transcript cannot replace it.
+    fn keeps_existing(&mut self, session_id: Uuid, path: &Path, source: &str, ticket: u64) -> bool {
         let same_path = self
             .registrations
             .get(&session_id)
-            .is_some_and(|current| current.path == path);
+            .is_some_and(|current| current.path == path && current.source == source);
         if same_path {
             self.settle(session_id, ticket);
         }
@@ -242,8 +273,13 @@ impl State {
 
     fn unregister(&mut self, session_id: Uuid) {
         let ticket = self.ticket();
-        self.settle(session_id, ticket);
-        self.registrations.remove(&session_id);
+        self.retire_registration(session_id, ticket);
+    }
+
+    fn retire_registration(&mut self, session_id: Uuid, ticket: u64) {
+        if self.settle(session_id, ticket) {
+            self.registrations.remove(&session_id);
+        }
     }
 }
 
@@ -262,11 +298,94 @@ impl Processor {
     /// Starts the poll loop. A running processor keeps the one it has.
     pub async fn start(&self) {
         let mut state = self.inner.state();
-        if state.is_running() {
+        if state.is_running() || (state.generation.is_some() && state.pass_refusal().is_some()) {
             return;
         }
+        self.spawn_poll(&mut state);
+    }
+
+    fn spawn_poll(&self, state: &mut State) {
         state.stopped = false;
         state.poll = Some(tokio::spawn(poll(self.inner.clone())));
+    }
+
+    /// Captures one generation's live transcript rows and opens the processor only after
+    /// registration. Concurrent lifecycle notifications use newer registration tickets.
+    pub async fn start_registered(
+        &self,
+        pool: &Pool,
+        after_capture: impl std::future::Future<Output = ()>,
+    ) -> Result<(), DomainError> {
+        let fence = pool.capture_fence();
+        let machine = self.inner.host.local_machine();
+        if machine.is_nil() || !fence.is_armed_for(pool) {
+            return Err(DomainError::new(
+                DomainErrorClass::Unavailable,
+                GENERATION_LOST,
+            ));
+        }
+        let ticket = {
+            let mut state = self.inner.state();
+            if state.is_running() || state.stopped || state.generation.is_some() {
+                return Err(DomainError::new(
+                    DomainErrorClass::Conflict,
+                    "processor generation was already initialized",
+                ));
+            }
+            state.generation = Some(NativeGeneration {
+                fence: fence.clone(),
+                registering: true,
+            });
+            state.ticket()
+        };
+        let rows = fence
+            .clone()
+            .scope(pool.fenced_transaction(None, async |tx| {
+                tx.query(
+                    "SELECT id, transcript_path, source FROM sessions
+                     WHERE machine_id = $1 AND status = ANY($2)
+                       AND transcript_path <> '' AND transcript_path <> $3
+                     ORDER BY id",
+                    &[
+                        &machine,
+                        &LIVE_STATUSES.as_slice(),
+                        &MISSING_TRANSCRIPT_PATH,
+                    ],
+                )
+                .await
+            }))
+            .await
+            .map_err(DomainError::internal)?;
+        after_capture.await;
+        for row in rows {
+            check_generation(Some(&fence))?;
+            let id = row.try_get(0).map_err(DomainError::internal)?;
+            let path: String = row.try_get(1).map_err(DomainError::internal)?;
+            let source: String = row.try_get(2).map_err(DomainError::internal)?;
+            if self
+                .inner
+                .register_at(id, Path::new(&path), &source, ticket)
+                .await
+                .is_err()
+            {
+                tracing::warn!("processor transcript refused");
+            }
+        }
+        let _drained = self.inner.active.write().await;
+        {
+            let mut state = self.inner.state();
+            if state.stopped || !fence.is_current() {
+                return Err(DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    GENERATION_LOST,
+                ));
+            }
+            if let Some(generation) = state.generation.as_mut() {
+                generation.registering = false;
+            }
+            self.spawn_poll(&mut state);
+        }
+        Ok(())
     }
 
     /// Closes admission, drains active passes and joins the poll loop.
@@ -328,6 +447,9 @@ impl Processor {
 
     /// Runs one bounded pass. False means a catch-up has bytes left.
     pub async fn process(&self, session_id: Uuid, at_eof: bool) -> Result<bool, DomainError> {
+        if let Some(reason @ (REGISTERING | GENERATION_LOST)) = self.inner.state().pass_refusal() {
+            return Err(DomainError::new(DomainErrorClass::Unavailable, reason));
+        }
         match self.inner.registration(session_id) {
             Some(registration) => self.inner.process(&registration, at_eof).await,
             None => Ok(true),
@@ -336,16 +458,16 @@ impl Processor {
 
     /// Passes until the whole transcript is read. A failed pass is reported in the result.
     pub async fn flush(&self, session_id: Uuid) -> Result<SessionFlushResult, DomainError> {
-        if self.inner.state().stopped {
-            return Ok(SessionFlushResult::refused(STOPPED));
+        if let Some(reason) = self.inner.state().pass_refusal() {
+            return Ok(SessionFlushResult::refused(reason));
         }
         let Some(registration) = self.inner.registration(session_id) else {
             return Ok(SessionFlushResult::refused(NOT_REGISTERED));
         };
         loop {
             let pass = self.inner.process(&registration, true).await;
-            if self.inner.state().stopped {
-                return Ok(SessionFlushResult::refused(STOPPED));
+            if let Some(reason) = self.inner.refusal(&registration) {
+                return Ok(SessionFlushResult::refused(reason));
             }
             match pass {
                 Ok(true) => return Ok(SessionFlushResult::flushed()),
@@ -363,9 +485,19 @@ impl Processor {
         session_id: Uuid,
         expected_final_text: Option<&str>,
     ) -> Result<SessionFlushResult, DomainError> {
+        self.inner
+            .in_generation(self.complete_registered_turn(session_id, expected_final_text))
+            .await
+    }
+
+    async fn complete_registered_turn(
+        &self,
+        session_id: Uuid,
+        expected_final_text: Option<&str>,
+    ) -> Result<SessionFlushResult, DomainError> {
         let inner = &self.inner;
-        if inner.state().stopped {
-            return Ok(SessionFlushResult::refused(STOPPED));
+        if let Some(reason) = inner.state().pass_refusal() {
+            return Ok(SessionFlushResult::refused(reason));
         }
         let Some(registration) = inner.registration(session_id) else {
             return Ok(SessionFlushResult::refused(NOT_REGISTERED));
@@ -373,6 +505,9 @@ impl Processor {
         let deadline = inner.host.now() + COMPLETE_TURN_TIMEOUT;
         let _active = inner.active.read().await;
         let _turn = registration.turn.lock().await;
+        if let Some(refusal) = inner.refusal(&registration) {
+            return Ok(SessionFlushResult::refused(refusal));
+        }
         registration.progress().completion = None;
         let mut armed = false;
         loop {
@@ -424,6 +559,9 @@ impl Processor {
         session_id: Uuid,
     ) -> Result<SessionFlushResult, DomainError> {
         let inner = &self.inner;
+        if let Some(reason) = inner.state().pass_refusal() {
+            return Ok(SessionFlushResult::refused(reason));
+        }
         let registered = inner
             .registration(session_id)
             .is_some_and(|registration| registration.source == "codex");
@@ -500,14 +638,50 @@ impl Inner {
         self.state().registrations.values().cloned().collect()
     }
 
+    async fn in_generation<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, DomainError>>,
+    ) -> Result<T, DomainError> {
+        match self.generation_fence() {
+            Some(fence) => self.work_fence(&fence)?.scope(work).await,
+            None => work.await,
+        }
+    }
+
+    fn generation_fence(&self) -> Option<FenceCapture> {
+        self.state()
+            .generation
+            .as_ref()
+            .map(|generation| generation.fence.clone())
+    }
+
+    /// Reuse a hook's capture and refusal flag. Work admitted under another lease
+    /// cannot inherit the processor's current authority.
+    fn work_fence(&self, generation: &FenceCapture) -> Result<FenceCapture, DomainError> {
+        let caller = self
+            .host
+            .ledger()
+            .and_then(|ledger| FenceCapture::current_for(ledger.pool));
+        if let Some(caller) = caller {
+            if !caller.same_lease(generation) || !generation.is_current() {
+                caller.note_refused();
+                return Err(DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    GENERATION_LOST,
+                ));
+            }
+            return Ok(caller);
+        }
+        check_generation(Some(generation))?;
+        Ok(generation.with_own_flag())
+    }
+
     /// Why this registration takes no more work, if it does not.
     fn refusal(&self, registration: &Arc<Registration>) -> Option<&'static str> {
         let state = self.state();
-        if state.stopped {
-            Some(STOPPED)
-        } else {
-            (!state.is_current(registration)).then_some(NOT_REGISTERED)
-        }
+        state
+            .pass_refusal()
+            .or_else(|| (!state.is_current(registration)).then_some(NOT_REGISTERED))
     }
 
     /// Returns the registration this call made, or none when the path was already
@@ -519,17 +693,68 @@ impl Inner {
         source: &str,
     ) -> Result<Option<Arc<Registration>>, DomainError> {
         let ticket = self.state().ticket();
+        self.register_at(session_id, path, source, ticket).await
+    }
+
+    async fn register_at(
+        &self,
+        session_id: Uuid,
+        path: &Path,
+        source: &str,
+        ticket: u64,
+    ) -> Result<Option<Arc<Registration>>, DomainError> {
+        let _active = self.active.read().await;
+        let fence = {
+            let state = self.state();
+            if state.stopped && state.generation.is_some() {
+                return Err(DomainError::new(DomainErrorClass::Unavailable, STOPPED));
+            }
+            if state
+                .settled
+                .get(&session_id)
+                .is_some_and(|newest| *newest >= ticket)
+            {
+                return Ok(None);
+            }
+            state
+                .generation
+                .as_ref()
+                .map(|generation| generation.fence.clone())
+        };
+        let register = self.open_registration(session_id, path, source, ticket, fence.as_ref());
+        if let Some(fence) = fence.as_ref() {
+            self.work_fence(fence)?.scope(register).await
+        } else {
+            register.await
+        }
+    }
+
+    async fn open_registration(
+        &self,
+        session_id: Uuid,
+        path: &Path,
+        source: &str,
+        ticket: u64,
+        fence: Option<&FenceCapture>,
+    ) -> Result<Option<Arc<Registration>>, DomainError> {
         let row = self.host.session(session_id).await?;
+        let superseded = fence.is_some()
+            && row.as_ref().is_some_and(|row| {
+                row.source != source || row.transcript_path.as_deref() != Some(path)
+            });
         // Ownership comes before any use of the path, so another machine's transcript is
         // never looked up, opened or indexed here.
         if let Err(refusal) = self.authorize(session_id, row) {
-            let mut state = self.state();
-            if state.settle(session_id, ticket) {
-                state.registrations.remove(&session_id);
-            }
+            self.state().retire_registration(session_id, ticket);
             return Err(refusal);
         }
-        if self.state().keeps_existing(session_id, path, ticket) {
+        if superseded {
+            return Ok(None);
+        }
+        if self
+            .state()
+            .keeps_existing(session_id, path, source, ticket)
+        {
             return Ok(None);
         }
         let turn = self.state().turn(session_id);
@@ -539,16 +764,54 @@ impl Inner {
         // below reads what it left, and no pass may store newer counts before the resumed
         // ones are written.
         let _turn = turn.lock().await;
+        check_generation(fence)?;
+        if self
+            .state()
+            .settled
+            .get(&session_id)
+            .is_some_and(|newest| *newest >= ticket)
+        {
+            return Ok(None);
+        }
+        let require_readable = fence.is_some();
+        if require_readable && cli_format(source).name() != source {
+            self.state().retire_registration(session_id, ticket);
+            return Err(DomainError::new(
+                DomainErrorClass::Validation,
+                "unknown transcript provider",
+            ));
+        }
         let (open_path, roots, cache_dir, open_source) = (
             path.to_path_buf(),
             self.host.transcript_roots(),
             self.cache_dir.clone(),
             source.to_owned(),
         );
+        let open_fence = fence.cloned();
         let progress = blocking(move || {
-            Progress::open(&open_path, &roots, &cache_dir, &open_source, session_id)
+            check_generation(open_fence.as_ref())?;
+            Ok::<_, DomainError>(Progress::open(
+                &open_path,
+                &roots,
+                &cache_dir,
+                &open_source,
+                session_id,
+                require_readable,
+            ))
         })
-        .await?;
+        .await??;
+        check_generation(fence)?;
+        let progress = match progress {
+            Some(progress) => progress,
+            None if !require_readable => Progress::default(),
+            None => {
+                self.state().retire_registration(session_id, ticket);
+                return Err(DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "transcript is unavailable",
+                ));
+            }
+        };
         let resumed = progress.stats.clone();
         let registration = Arc::new(Registration::new(
             session_id,
@@ -559,7 +822,9 @@ impl Inner {
         ));
         {
             let mut state = self.state();
-            if state.keeps_existing(session_id, path, ticket) || !state.settle(session_id, ticket) {
+            if state.keeps_existing(session_id, path, source, ticket)
+                || !state.settle(session_id, ticket)
+            {
                 return Ok(None);
             }
             state.registrations.insert(session_id, registration.clone());
@@ -619,18 +884,27 @@ impl Inner {
     ) -> Result<bool, DomainError> {
         let _active = self.active.read().await;
         let _turn = registration.turn.lock().await;
-        if self.refusal(registration).is_some() {
-            return Ok(true);
+        if let Some(reason) = self.refusal(registration) {
+            return match reason {
+                REGISTERING | GENERATION_LOST => {
+                    Err(DomainError::new(DomainErrorClass::Unavailable, reason))
+                }
+                _ => Ok(true),
+            };
         }
-        let pending = registration.progress().completion.is_some();
-        let pass = self.pass(registration, at_eof || pending).await?;
-        if pass.caught_up
-            && pending
-            && let Some(published) = self.finish_pending_turn(registration)
-        {
-            processor_effects::publish(self.host.as_ref(), registration, published).await;
-        }
-        Ok(pass.caught_up)
+        self.in_generation(async {
+            let pending = registration.progress().completion.is_some();
+            let pass = self.pass(registration, at_eof || pending).await?;
+            if self.refusal(registration).is_none()
+                && pass.caught_up
+                && pending
+                && let Some(published) = self.finish_pending_turn(registration)
+            {
+                processor_effects::publish(self.host.as_ref(), registration, published).await;
+            }
+            Ok(pass.caught_up)
+        })
+        .await
     }
 
     async fn pass(
@@ -638,7 +912,15 @@ impl Inner {
         registration: &Arc<Registration>,
         at_eof: bool,
     ) -> Result<PassOutcome, DomainError> {
-        run_pass(self.host.as_ref(), &self.cache_dir, registration, at_eof).await
+        let fence = self.generation_fence();
+        run_pass(
+            self.host.as_ref(),
+            &self.cache_dir,
+            registration,
+            at_eof,
+            fence.as_ref(),
+        )
+        .await
     }
 
     /// Closes the open group when it satisfies the pending completion. The caller holds

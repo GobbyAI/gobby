@@ -33,7 +33,7 @@ use crate::front_door::hook_execution::lanes::{Lanes, fixture_handles};
 const MACHINE: Uuid = Uuid::from_u128(101);
 const PROJECT: Uuid = Uuid::from_u128(102);
 const OWNER: Uuid = Uuid::from_u128(103);
-const DEPLOYMENT: &str = "processor-registration-fixture";
+pub(super) const DEPLOYMENT: &str = "processor-registration-fixture";
 const DEADLINE: Duration = Duration::from_secs(15);
 
 struct Admission;
@@ -133,24 +133,34 @@ struct Fixture {
     processor: Arc<Processor>,
 }
 
+pub(super) fn registration_database() -> Result<RunDatabase> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    ensure!(guard.mode == GuardMode::TestHub, "use an isolated test hub");
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    connect_readwrite_without_grant(database.url())?.execute(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ($1, 1, 'fixture')",
+        &[&DEPLOYMENT],
+    )?;
+    Ok(database)
+}
+
 impl Fixture {
     fn new() -> Result<Self> {
         // Keep the synchronous migration, seed queries and teardown outside Tokio.
         let runtime = Runtime::new()?;
-        let url = database_url_for_tests()?;
-        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
-        ensure!(guard.mode == GuardMode::TestHub, "use an isolated test hub");
-        let identity = schema_identity();
-        let database = start_migrated_run_database(
-            &guard,
-            identity.runner_protocol_version,
-            &identity.root_hash,
-            |url| {
-                let mut client = connect_readwrite_without_grant(url)?;
-                SchemaRunner::new(&mut client, "public")?.apply()?;
-                Ok(())
-            },
-        )?;
+        let database = registration_database()?;
         let home = tempfile::tempdir()?;
         let project = tempfile::tempdir()?;
         std::fs::write(home.path().join("machine_id"), MACHINE.to_string())?;
@@ -166,9 +176,7 @@ impl Fixture {
             "INSERT INTO users (id, email, name, password_hash)
              VALUES ('{OWNER}', 'processor@example.test', 'Fixture', 'unused');
              INSERT INTO machines (id, owner_user_id) VALUES ('{MACHINE}', '{OWNER}');
-             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'fixture');
-             INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
-             VALUES ('{DEPLOYMENT}', 1, 'fixture');"
+             INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'fixture');"
         ))?;
         client.execute(
             "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",

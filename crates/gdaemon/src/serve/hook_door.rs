@@ -574,7 +574,19 @@ async fn install_processor(
         return Err("native processor requires an armed hook door");
     }
     let processor = registered_processor(&mut parts.extensions, pool)?;
-    processor.start().await;
+    #[cfg(all(test, unix))]
+    let gate = parts
+        .extensions
+        .get::<processor_registration_tests::SnapshotGate>();
+    processor
+        .start_registered(pool, async {
+            #[cfg(all(test, unix))]
+            if let Some(gate) = gate {
+                gate.hold().await;
+            }
+        })
+        .await
+        .map_err(|_| "native processor registration snapshot unavailable")?;
     served.processor = Some(Arc::clone(&processor));
     parts.extensions.insert(ProcessorOwner::Native(processor));
     Ok(())

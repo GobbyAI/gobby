@@ -281,15 +281,18 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
                 SeedParentTurn => StartFact::ParentTurn,
                 RestoreFoundWorkGate => StartFact::RestoreFoundWork,
                 RetireClearPredecessor => {
-                    return self
-                        .rows
+                    self.rows
                         .retire_clear_predecessor(
                             row,
                             self.predecessor.as_ref(),
                             &ClearClaims(self.rows.pool),
                             self.input.status,
                         )
-                        .await;
+                        .await?;
+                    if let Some(predecessor) = self.predecessor.as_ref() {
+                        self.input.processor.unregister(predecessor.id);
+                    }
+                    return Ok(());
                 }
                 BindWorkspace => {
                     return bind_workspace(self.rows.pool, self.input.workspace, row).await;
