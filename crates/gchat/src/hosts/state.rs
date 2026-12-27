@@ -41,6 +41,7 @@ pub(super) struct State {
     pub approved: Vec<String>,
     pub ended_row: bool,
     pub must_stop: bool,
+    pub preparation_stop_failed: bool,
     // Keep the chat state while its provider is stopped or awaiting cleanup.
     pub relaunch_pending: bool,
     pub ending: bool,
@@ -151,6 +152,7 @@ impl Session {
                 approved: row.approved_tools,
                 ended_row: row.ended,
                 must_stop: false,
+                preparation_stop_failed: false,
                 relaunch_pending: false,
                 ending: false,
                 plan: PlanState::default(),

@@ -8,6 +8,7 @@ use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
+use super::connect_task::{ConnectCancel, ConnectTask};
 use super::{Callbacks, ProviderHost, StopOutcome, UNAVAILABLE, launch::ProviderLaunch};
 use crate::turn_output::{TurnOutput, TurnStreamError};
 use crate::ws_turn::{TurnCompletion, TurnIdentity, TurnRequest, TurnSession};
@@ -23,16 +24,28 @@ use transport::{Connection, Connector};
 
 #[derive(Default)]
 pub(super) struct Host {
-    connector: Option<Connector>,
-    sessions: Mutex<HashMap<TurnIdentity, Arc<AsyncMutex<Session>>>>,
+    connector: Option<Arc<Connector>>,
+    sessions: Mutex<HashMap<TurnIdentity, Arc<Slot>>>,
+}
+
+struct Slot {
+    state: AsyncMutex<Session>,
+    cancel: ConnectCancel,
+}
+
+impl Slot {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, Session> {
+        self.state.lock().await
+    }
 }
 
 struct Session {
-    launch: ProviderLaunch,
+    launch: Arc<ProviderLaunch>,
     connection: Option<Connection>,
+    connect: ConnectTask<Result<Connection, TurnStreamError>>,
+    model: Option<String>,
     resume: Option<String>,
     persona_due: bool,
-    stopping: bool,
 }
 
 impl Host {
@@ -43,25 +56,21 @@ impl Host {
         sandbox: Option<gobby_core::acp::SandboxPrepare>,
     ) -> Self {
         Self {
-            connector: Some(Connector {
+            connector: Some(Arc::new(Connector {
                 program,
                 watchdog,
                 sandbox,
                 stop_failures: Default::default(),
-            }),
+            })),
             ..Self::default()
         }
     }
 
-    fn session(&self, target: &TurnIdentity) -> Option<Arc<AsyncMutex<Session>>> {
+    fn session(&self, target: &TurnIdentity) -> Option<Arc<Slot>> {
         self.sessions.lock().ok()?.get(target).cloned()
     }
 
-    fn forget(
-        &self,
-        target: &TurnIdentity,
-        session: &Arc<AsyncMutex<Session>>,
-    ) -> Result<(), String> {
+    fn forget(&self, target: &TurnIdentity, session: &Arc<Slot>) -> Result<(), String> {
         let mut sessions = self.sessions.lock().map_err(|_| UNAVAILABLE)?;
         if sessions
             .get(target)
@@ -76,27 +85,64 @@ impl Host {
 impl Session {
     async fn attach(
         &mut self,
-        connector: &Connector,
+        connector: &Arc<Connector>,
         target: &TurnIdentity,
+        cancel: &ConnectCancel,
     ) -> Result<(), TurnStreamError> {
-        if self.stopping {
+        if cancel.is_cancelled() {
+            return Err(TurnStreamError::Connection);
+        }
+        self.collect_abandoned_connect().await?;
+        if cancel.is_cancelled() {
             return Err(TurnStreamError::Connection);
         }
         if self.connection.as_mut().is_some_and(Connection::can_reuse) {
             return Ok(());
         }
         self.close().await?;
+        let (connector, launch, target, signal) = (
+            connector.clone(),
+            self.launch.clone(),
+            target.clone(),
+            cancel.clone(),
+        );
+        self.connect
+            .spawn(async move { connector.spawn(&launch, &target, &signal).await });
+        let result = self
+            .connect
+            .join()
+            .await
+            .map_err(|_| TurnStreamError::Connection)?;
         let connection = self
             .connection
-            .insert(connector.spawn(&self.launch, target).await?);
-        if let Err(error) = connection
-            .initialize(&self.launch, self.resume.as_deref())
-            .await
-        {
+            .insert(result.ok_or(TurnStreamError::Connection)??);
+        let initialized = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(TurnStreamError::Connection),
+            result = connection.initialize(&self.launch, self.resume.as_deref(), self.model.as_deref()) => result,
+        };
+        if let Err(error) = initialized {
             let _ = self.close().await;
             return Err(error);
         }
+        if cancel.is_cancelled() {
+            return Err(TurnStreamError::Connection);
+        }
         self.resume = Some(connection.sdk_session.clone());
+        Ok(())
+    }
+
+    async fn collect_abandoned_connect(&mut self) -> Result<(), TurnStreamError> {
+        if let Some(Ok(connection)) = self
+            .connect
+            .join()
+            .await
+            .map_err(|_| TurnStreamError::Connection)?
+        {
+            // The abandoned spawn never initialized the connection. The next attach
+            // closes it before spawning, and Stop closes it without initializing it.
+            self.connection = Some(connection);
+        }
         Ok(())
     }
 
@@ -187,20 +233,36 @@ impl ProviderHost for Host {
                 plan_auto_switch: false,
                 available_commands: None,
             };
-            let session = Arc::new(AsyncMutex::new(Session {
-                resume: launch.provider_resume_id.clone(),
-                launch,
-                connection: None,
-                persona_due: true,
-                stopping: false,
-            }));
-            self.sessions
-                .lock()
-                .map_err(|_| UNAVAILABLE)?
-                .insert(request.target.clone(), session.clone());
+            let session = Arc::new(Slot {
+                state: AsyncMutex::new(Session {
+                    resume: launch.provider_resume_id.clone(),
+                    model: launch.model.clone(),
+                    launch: Arc::new(launch),
+                    connection: None,
+                    connect: ConnectTask::default(),
+                    persona_due: true,
+                }),
+                cancel: ConnectCancel::new(),
+            });
+            {
+                use std::collections::hash_map::Entry;
+
+                let mut sessions = self.sessions.lock().map_err(|_| UNAVAILABLE)?;
+                let Entry::Vacant(entry) = sessions.entry(request.target.clone()) else {
+                    return Err(UNAVAILABLE.into());
+                };
+                entry.insert(session.clone());
+            }
             let mut state = session.lock().await;
-            if state.attach(connector, &request.target).await.is_err() {
-                if state.connection.is_none() {
+            if state
+                .attach(connector, &request.target, &session.cancel)
+                .await
+                .is_err()
+            {
+                if !session.cancel.is_cancelled()
+                    && state.connection.is_none()
+                    && state.connect.is_vacant()
+                {
                     self.forget(&request.target, &session)?;
                 }
                 return Err(UNAVAILABLE.into());
@@ -220,8 +282,9 @@ impl ProviderHost for Host {
             let session = self
                 .session(&request.target)
                 .ok_or(TurnStreamError::Internal)?;
+            let cancel = session.cancel.clone();
             let mut session = session.lock().await;
-            session.attach(connector, &request.target).await?;
+            session.attach(connector, &request.target, &cancel).await?;
             let prompt = session.prompt(request);
             let Session {
                 launch,
@@ -287,8 +350,9 @@ impl ProviderHost for Host {
         Box::pin(async move {
             let connector = self.connector.as_ref().ok_or(UNAVAILABLE)?;
             let session = self.session(target).ok_or(UNAVAILABLE)?;
+            let cancel = session.cancel.clone();
             let mut session = session.lock().await;
-            if session.stopping {
+            if cancel.is_cancelled() {
                 return Err(UNAVAILABLE.into());
             }
             if session.connection.as_mut().is_some_and(|connection| {
@@ -297,9 +361,9 @@ impl ProviderHost for Host {
                 return Ok(());
             }
             session.close().await.map_err(|_| UNAVAILABLE)?;
-            let old_model = session.launch.model.replace(model.into());
-            if session.attach(connector, target).await.is_err() {
-                session.launch.model = old_model;
+            let old_model = session.model.replace(model.into());
+            if session.attach(connector, target, &cancel).await.is_err() {
+                session.model = old_model;
                 return Err(UNAVAILABLE.into());
             }
             Ok(())
@@ -311,8 +375,12 @@ impl ProviderHost for Host {
             let Some(session) = self.session(target) else {
                 return Ok(StopOutcome::AlreadyGone);
             };
+            session.cancel.cancel();
             let mut state = session.lock().await;
-            state.stopping = true;
+            state
+                .collect_abandoned_connect()
+                .await
+                .map_err(|_| UNAVAILABLE)?;
             state.close().await.map_err(|_| UNAVAILABLE)?;
             self.forget(target, &session)?;
             Ok(StopOutcome::Stopped)
