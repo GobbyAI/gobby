@@ -8,7 +8,10 @@ use gobby_core::hook_ledger::Ledger;
 use gobby_core::route_family::RouteFamily;
 use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::{Door, Replay, ReplayOutcome};
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout},
+};
 
 use super::super::sweep::AllowEnd;
 use super::*;
