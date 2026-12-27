@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:c0e5f3c658da2f4987f3f822613db4130d3fe918"
+    "head:6d75834c9ce677f799673c66e82977ccf321dce1"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -997,6 +997,7 @@
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
           "socket_dir": "@pattern@",
+          "wake_dispatch_timeout_ms": 4000,
           "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
@@ -2192,6 +2193,7 @@
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
           "socket_dir": "@pattern@",
+          "wake_dispatch_timeout_ms": 4000,
           "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
