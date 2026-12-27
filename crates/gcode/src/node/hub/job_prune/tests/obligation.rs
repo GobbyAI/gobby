@@ -729,3 +729,66 @@ fn scheduled_prune_keeps_points_without_the_target_project_label() {
         assert!(!outcome.completed.contains(&fixture.orphan.to_string()));
     }
 }
+
+#[test]
+fn operator_prune_clears_legacy_vectors_for_deleted_or_missing_checkouts() {
+    let graph = gobby_test_support::falkor_store::isolated_falkor()
+        .expect("isolated graph store")
+        .expect("operator cleanup requires the isolated graph store");
+    for deleted in [false, true] {
+        let run = run_database();
+        let mut conn = connect_readwrite_without_grant(run.url()).expect("fixture database");
+        let root = tempfile::tempdir().expect("fixture checkout");
+        let project = db::id_param(&seed_checkout(&mut conn, root.path())).expect("project ID");
+        if deleted {
+            conn.execute(
+                "UPDATE projects SET deleted_at = now() WHERE id = $1",
+                &[&project],
+            )
+            .expect("delete project");
+        } else {
+            let missing = root.path().join("missing");
+            conn.execute(
+                "UPDATE code_indexed_project_states SET root_path = $1 WHERE project_id = $2",
+                &[&missing.to_string_lossy(), &project],
+            )
+            .expect("point selector at missing checkout");
+        }
+        let (url, requests) = crate::vector::code_symbols::tests::spawn_http_responses(vec![
+            (200, json!({"result": {"count": 1}})),
+            (200, json!({"result": {"status": "completed"}})),
+        ]);
+        let mut hub = hub();
+        hub.falkor = Some(FalkorConfig {
+            host: graph.host.clone(),
+            port: graph.port,
+            password: Some(graph.password.clone()),
+        });
+        hub.qdrant = Some(QdrantConfig {
+            url: Some(url),
+            api_key: None,
+        });
+
+        let outcome = prune_all(run.url(), &hub, 2, PruneEntry::Wait, true)
+            .expect("operator prune")
+            .expect("prune ran");
+
+        let requests = requests.join().expect("vector requests");
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("/points/count "));
+        assert!(requests[1].contains("/points/delete?wait=true "));
+        for request in requests {
+            let (_, body) = request.split_once("\r\n\r\n").expect("HTTP body");
+            let body: serde_json::Value = serde_json::from_str(body).expect("request JSON");
+            assert_eq!(
+                body["filter"]["must"],
+                json!([
+                    {"key": "project_id", "match": {"value": project.to_string()}}
+                ])
+            );
+        }
+        assert_eq!(outcome.completed, [project.to_string()]);
+        assert_eq!(cleanup_state(&mut conn, project), (false, false, false));
+        assert!(dirty_rows(&mut conn, project).is_empty());
+    }
+}

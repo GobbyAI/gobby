@@ -997,7 +997,7 @@ fn scheduled_graph_reset_checks_the_lease_inside_the_write() {
     seed_prunable_versions(&mut conn, root.path(), other.path());
     seed_lease(&mut conn);
     let machine = db::id_param(MACHINE).expect("hub machine");
-    let project = snapshot_projects(&mut conn, machine)
+    let project = snapshot_projects(&mut conn, machine, true)
         .expect("indexed projects")
         .remove(0);
     let ctx = hub().context(run.url(), &project);

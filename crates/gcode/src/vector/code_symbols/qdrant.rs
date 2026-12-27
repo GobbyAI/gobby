@@ -447,35 +447,31 @@ fn delete_qdrant_collection(
 
 /// A scheduled delete can match only the point identities and payloads it observed.
 pub(crate) struct ObservedBatch {
-    filter: Value,
+    ids: Vec<Value>,
+    path: String,
+    write_id: String,
 }
 
-pub(crate) fn observed_batches(points: Vec<PointIdentity>) -> Vec<ObservedBatch> {
+pub(crate) fn observed_batches(project_id: &str, points: Vec<PointIdentity>) -> Vec<ObservedBatch> {
     let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for point in points {
-        if let (Some(project), Some(path), Some(write)) =
-            (point.project_id, point.file_path, point.write_id)
+        if point.project_id.as_deref() == Some(project_id)
+            && let (Some(path), Some(write)) = (point.file_path, point.write_id)
         {
-            groups
-                .entry((project, path, write))
-                .or_default()
-                .push(point.id);
+            groups.entry((path, write)).or_default().push(point.id);
         }
     }
     let mut batches = Vec::new();
-    for ((project, path, write), ids) in groups {
+    for ((path, write_id), ids) in groups {
         for ids in ids.chunks(QDRANT_SCROLL_LIMIT) {
-            let has_id: Vec<_> = ids
+            let ids = ids
                 .iter()
                 .map(|id| id.parse::<u64>().map_or_else(|_| json!(id), Value::from))
                 .collect();
             batches.push(ObservedBatch {
-                filter: json!({"must": [
-                    {"has_id": has_id},
-                    {"key": "project_id", "match": {"value": project}},
-                    {"key": "file_path", "match": {"value": path}},
-                    {"key": "write_id", "match": {"value": write}},
-                ]}),
+                ids,
+                path: path.clone(),
+                write_id: write_id.clone(),
             });
         }
     }
@@ -488,8 +484,23 @@ pub(crate) fn delete_observed_batch(
     batch: &ObservedBatch,
 ) -> Result<(), VectorLifecycleError> {
     let collection = collection_name(CODE_SYMBOL_COLLECTION_PREFIX, project_id)?;
-    delete_points(&qdrant_http_client()?, qdrant, &collection, &batch.filter)?;
+    let filter = json!({"must": [
+        {"has_id": batch.ids},
+        {"key": "project_id", "match": {"value": project_id}},
+        {"key": "file_path", "match": {"value": batch.path}},
+        {"key": "write_id", "match": {"value": batch.write_id}},
+    ]});
+    delete_points(&qdrant_http_client()?, qdrant, &collection, &filter)?;
     Ok(())
+}
+
+pub(crate) fn clear_project_points(
+    qdrant: &QdrantConfig,
+    project_id: &str,
+) -> Result<usize, VectorLifecycleError> {
+    let client = qdrant_http_client()?;
+    let collection = collection_name(CODE_SYMBOL_COLLECTION_PREFIX, project_id)?;
+    delete_vectors_for_filter(&client, qdrant, &collection, project_id, None)
 }
 
 pub(super) fn delete_vectors_for_filter(

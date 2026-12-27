@@ -6,6 +6,10 @@ use super::{ProjectResult, PruneGuard};
 use crate::commands::graph::clear_prune_graph;
 use crate::config::Context;
 
+mod operator;
+
+pub(super) use operator::project as operator_project;
+
 /// Removes a project that this machine cannot sync any more. The project row stays: it leads
 /// the orphan sweep to points that a delayed write adds later.
 pub(super) fn project(

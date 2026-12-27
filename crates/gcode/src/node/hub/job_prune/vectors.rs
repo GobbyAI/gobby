@@ -255,19 +255,26 @@ pub(super) fn clear(
     };
 
     // An older gcode's rewrite has no stamp either, so a delete could not tell them apart.
-    let (stamped, untagged): (Vec<_>, Vec<_>) = points.into_iter().partition(|point| {
-        point.project_id.is_some() && point.file_path.is_some() && point.write_id.is_some()
-    });
-    let stale = stamped
+    let mut unowned = false;
+    let mut unstamped = false;
+    let stale = points
         .into_iter()
         .filter(|point| {
+            if point.project_id.as_deref() != Some(project_id.as_str()) {
+                unowned = true;
+                return false;
+            }
+            if point.file_path.is_none() || point.write_id.is_none() {
+                unstamped = true;
+                return false;
+            }
             point
                 .file_path
                 .as_ref()
                 .is_some_and(|path| !changed.contains(path))
         })
         .collect();
-    for batch in observed_batches(stale) {
+    for batch in observed_batches(&project_id, stale) {
         let allowed = guard.write(conn, |tx| {
             Ok(!protectors(tx, target)?.any() && is_current(tx, target, &reason)?)
         })?;
@@ -276,7 +283,10 @@ pub(super) fn clear(
         }
         delete_observed_batch(config, &project_id, &batch)?;
     }
-    if !untagged.is_empty() {
+    if unowned {
+        return Ok(ProjectResult::Skipped("deferred_unowned_vectors"));
+    }
+    if unstamped {
         return Ok(ProjectResult::Skipped("deferred_unstamped_vectors"));
     }
     if !changed.is_empty() {

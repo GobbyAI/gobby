@@ -76,7 +76,7 @@ struct Project {
 
 /// Every lead to a project that may need cleanup: the machines' selectors, and the unconfirmed
 /// vector deletes that outlive them. Another machine's lead counts only for a deleted project.
-/// Binds `$1` machine and `$2` one project or null; this machine's selector comes first.
+/// Binds `$1` machine, `$2` one project or null, and `$3` to include scheduled obligations.
 const LEADS: &str = "SELECT DISTINCT ON (l.project_id) l.project_id, l.root_path,
         l.selected AND l.machine_id = $1 AS selected,
         p.deleted_at IS NOT NULL AS deleted, p.id IS NOT NULL AS registered
@@ -86,7 +86,7 @@ const LEADS: &str = "SELECT DISTINCT ON (l.project_id) l.project_id, l.root_path
          UNION ALL
          SELECT machine_id, project_id, root_path, false
          FROM code_index_prune_dirty_projects
-         WHERE starts_with(reason, 'vector_delete_unconfirmed:')
+         WHERE $3::boolean AND starts_with(reason, 'vector_delete_unconfirmed:')
      ) l LEFT JOIN projects p ON p.id = l.project_id
      WHERE (l.machine_id = $1 OR p.deleted_at IS NOT NULL)
        AND ($2::uuid IS NULL OR l.project_id = $2)
@@ -232,7 +232,11 @@ fn prune_pass(
             IndexLockPolicy::maintenance_try()
         },
     };
-    let mut projects = snapshot_projects(&mut conn, machine)?;
+    let mut projects = snapshot_projects(
+        &mut conn,
+        machine,
+        matches!(guard, PruneGuard::Scheduled { .. }),
+    )?;
     let run_id = Uuid::new_v4().to_string();
     let mut outcome = GlobalPruneOutcome::default();
     for project in &mut projects {
@@ -299,8 +303,12 @@ fn enter(entry: PruneEntry) -> Option<MutexGuard<'static, ()>> {
     }
 }
 
-fn snapshot_projects(conn: &mut Client, machine: Uuid) -> anyhow::Result<Vec<Project>> {
-    conn.query(LEADS, &[&machine, &None::<Uuid>])?
+fn snapshot_projects(
+    conn: &mut Client,
+    machine: Uuid,
+    scheduled: bool,
+) -> anyhow::Result<Vec<Project>> {
+    conn.query(LEADS, &[&machine, &None::<Uuid>, &scheduled])?
         .iter()
         .map(|row| {
             let root: String = row.try_get("root_path")?;
@@ -337,13 +345,17 @@ fn prune_project(
         }
         Err(error) => return Err(error),
     };
-    let Some(state) = conn.query_opt(LEADS, &[&machine, &Some(project.id)])? else {
+    let scheduled = matches!(guard, PruneGuard::Scheduled { .. });
+    let Some(state) = conn.query_opt(LEADS, &[&machine, &Some(project.id), &scheduled])? else {
         return Ok(ProjectResult::Completed("reconciled"));
     };
     let root: String = state.try_get("root_path")?;
     project.root = PathBuf::from(root);
     if project.root.as_os_str().is_empty() {
         return Ok(ProjectResult::Skipped("missing_root"));
+    }
+    if !scheduled && has_pending_projection(conn, machine, project.id)? {
+        return Ok(ProjectResult::Completed("deferred_pending_sync"));
     }
     let registry = if state.try_get::<_, bool>("registered")? {
         Some(state.try_get::<_, bool>("deleted")?)
@@ -368,7 +380,7 @@ fn prune_project(
         }
         Some(false) => {
             // Only a live checkout still gets the sync that settles its pending files.
-            if has_pending_projection(conn, machine, project.id)? {
+            if scheduled && has_pending_projection(conn, machine, project.id)? {
                 return Ok(ProjectResult::Completed("deferred_pending_sync"));
             }
             let result = prune_project_unattended(
@@ -402,7 +414,12 @@ fn prune_project(
         root: &project.root,
         registry,
     };
-    reconcile::project(conn, &target, &ctx, guard)
+    if scheduled {
+        reconcile::project(conn, &target, &ctx, guard)
+    } else {
+        reconcile::operator_project(conn, &target, &ctx)?;
+        Ok(ProjectResult::Completed("reconciled"))
+    }
 }
 
 fn root_matches(root: &Path, project: &str) -> bool {
