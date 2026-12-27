@@ -706,6 +706,35 @@ impl ChannelAdapter for TelegramAdapter {
         Box::pin(self.send(message))
     }
 
+    /// Called once without a retry: after a wait the typing state can be out of date.
+    fn send_typing<'a>(
+        &'a self,
+        conversation: &'a str,
+        thread: Option<&'a str>,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async move {
+            let mut payload = json!({"chat_id": conversation, "action": "typing"});
+            if let Some(thread) = thread {
+                payload["message_thread_id"] = json!(outbound_thread_id(thread)?);
+            }
+            let http = self.http()?;
+            let answer = http
+                .call_once("sendChatAction", Some(&payload))
+                .await
+                .map_err(http_error)?;
+            if answer.get("ok").is_some_and(truthy) {
+                return Ok(());
+            }
+            let description = answer
+                .get("description")
+                .map_or_else(|| "unknown Telegram API error".to_owned(), py_str);
+            Err(AdapterError::Platform(format!(
+                "Telegram sendChatAction failed: {}",
+                http.clean_description(&description)
+            )))
+        })
+    }
+
     fn edit_stored<'a>(&'a self, edit: StoredEdit<'a>) -> BoxFut<'a, Result<(), EditError>> {
         Box::pin(self.edit_stored_message(edit))
     }
