@@ -305,7 +305,8 @@ fn a_named_session_is_recorded_and_needs_no_claim() -> Result<()> {
 /// the task named in the request alone, as Python's does.
 #[test]
 fn closing_the_last_child_archives_the_plans_of_its_ancestor_epics() -> Result<()> {
-    archives_ancestor_plans(async |router| close(router, CHILD, None).await)
+    archives_ancestor_plans(async |router| close(router, CHILD, None).await)?;
+    Ok(())
 }
 
 /// A delete or a reparent of the last open child closes the same chain
@@ -315,7 +316,8 @@ fn deleting_the_last_child_archives_the_plans_of_its_ancestor_epics() -> Result<
     archives_ancestor_plans(async |router| {
         let path = format!("/api/tasks/{CHILD}");
         task_request(router, Method::DELETE, &path, Value::Null).await
-    })
+    })?;
+    Ok(())
 }
 
 #[test]
@@ -324,7 +326,8 @@ fn reparenting_the_last_child_archives_the_plans_of_its_ancestor_epics() -> Resu
         let path = format!("/api/tasks/{CHILD}");
         let body = json!({"parent_task_id": null});
         task_request(router, Method::PATCH, &path, body).await
-    })
+    })?;
+    Ok(())
 }
 
 /// Sends one request that takes the last open child from a chain of two epics, each with a plan.
