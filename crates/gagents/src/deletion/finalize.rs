@@ -1,10 +1,13 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gobby_core::{domain_error::DomainError, postgres_pool::Transaction};
+use serde_json::json;
 use uuid::Uuid;
 
-use super::{Kind, WriteError};
+use super::{Kind, Outcome, WriteError};
+use crate::effects::{LocalRemoveOutcome, LocalWorkspaceRemove, PreparedLocalRemoval};
 
+#[derive(Clone, Copy)]
 pub(crate) struct RemovalIdentity<'a> {
     pub kind: Kind,
     pub id: Uuid,
@@ -16,6 +19,77 @@ pub(crate) struct RemovalIdentity<'a> {
 pub(crate) enum Finalization {
     Reserved,
     Hourly,
+}
+
+pub(super) async fn retirement_root(
+    kind: Kind,
+    id: Uuid,
+    path: &str,
+    remote: bool,
+    recovery: bool,
+) -> Option<PathBuf> {
+    if !matches!(kind, Kind::Worktree) {
+        return None;
+    }
+    let root = Path::new(path);
+    if remote {
+        return root.is_absolute().then(|| root.to_path_buf());
+    }
+    match tokio::fs::canonicalize(root).await {
+        Ok(canonical) if root.is_absolute() && canonical.as_os_str() == root.as_os_str() => {
+            Some(canonical)
+        }
+        Ok(_) => {
+            tracing::warn!(
+                target: "gobby",
+                worktree_id = %id,
+                "Skipping code index selector retirement because the canonical path differs from the registered path"
+            );
+            None
+        }
+        Err(error) if recovery && error.kind() == std::io::ErrorKind::NotFound => {
+            root.is_absolute().then(|| root.to_path_buf())
+        }
+        Err(_) => None,
+    }
+}
+
+pub(super) async fn finish_local_expiry(
+    tx: &Transaction<'_>,
+    checkout: RemovalIdentity<'_>,
+    request: LocalWorkspaceRemove,
+    remove: PreparedLocalRemoval,
+) -> Result<Outcome, WriteError> {
+    let branch = request.branch_name.clone();
+    Ok(match remove(request).await {
+        LocalRemoveOutcome::Removed => {
+            let artifacts =
+                finalize_removed(tx, checkout, Some(checkout.path), Finalization::Hourly).await?;
+            Outcome::Removed {
+                id: checkout.id,
+                project: checkout.project,
+                machine: checkout.machine,
+                branch,
+                path: checkout.path.to_owned(),
+                artifacts,
+                remote: false,
+            }
+        }
+        LocalRemoveOutcome::Refused {
+            error,
+            error_code,
+            uncommitted_changes,
+        } => Outcome::Refused(
+            json!({"error": error, "error_code": error_code, "uncommitted_changes": uncommitted_changes}),
+        ),
+        LocalRemoveOutcome::Incomplete {
+            error,
+            error_code,
+            git_deleted,
+        } => Outcome::Incomplete(
+            json!({"error": error, "error_code": error_code, "git_deleted": git_deleted}),
+        ),
+    })
 }
 
 /// Finalize a removal while the caller holds the matching checkout row lock.

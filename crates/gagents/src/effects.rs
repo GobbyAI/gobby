@@ -85,8 +85,16 @@ pub enum LocalRemovalSurface {
     Recovery,
     /// Unattended expiry, which requires proof that all local work is merged.
     HourlyExpiry,
+    /// Explicit cleanup of expired worktrees, using the same deletion proof.
+    ExpiredWorktree,
     /// Remove derived build targets for an already absent checkout.
     MissingRegistry,
+}
+
+impl LocalRemovalSurface {
+    pub fn requires_expiry_proof(self) -> bool {
+        matches!(self, Self::HourlyExpiry | Self::ExpiredWorktree)
+    }
 }
 
 /// A removal of a checkout this machine owns.
