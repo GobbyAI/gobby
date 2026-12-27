@@ -264,6 +264,39 @@ async fn restart_recheck_rotates_past_blocked_fences_and_retries_an_excluded_run
 }
 
 #[tokio::test]
+async fn restart_recheck_advances_after_an_ineligible_legacy_page() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (recoverable, _) = terminal_run(&rig, "exited", true).await?;
+    let legacy_ids: Vec<_> = (1..=500).map(Uuid::from_u128).collect();
+    let legacy_metadata = json!(r#"{"reconciliation_pending":false}"#);
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "INSERT INTO agent_runs
+                 (id, parent_session_id, machine_id, provider, prompt, status,
+                  resume_metadata_json, updated_at)
+             SELECT legacy.id, run.parent_session_id, run.machine_id, run.provider, run.prompt,
+                    'running', $2, '2000-01-01'::timestamptz
+             FROM agent_runs run CROSS JOIN unnest($3::uuid[]) AS legacy(id)
+             WHERE run.id = $1",
+            &[&recoverable, &legacy_metadata, &legacy_ids],
+        )
+        .await?;
+
+    let first = rig.hub.host.fenced_restart_runs().await?;
+    assert!(first.is_empty(), "the first capture scanned a second page");
+    assert_eq!(run_state(&rig, recoverable).await?.status, "running");
+
+    let next = rig.hub.host.fenced_restart_runs().await?;
+    assert_eq!(next.as_slice(), &[recoverable]);
+    reconcile_runs(&rig, Some(&next), &[]).await?;
+    assert_eq!(run_state(&rig, recoverable).await?.status, "cancelled");
+    Ok(())
+}
+
+#[tokio::test]
 async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
     let observed = observe_parked_run_revocation(false).await?;
     assert!(observed.could_login);
