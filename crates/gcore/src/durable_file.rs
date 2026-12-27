@@ -15,16 +15,22 @@ use std::path::{Path, PathBuf};
 pub struct FileLock {
     file: File,
     /// The file that a sidecar lock guards.
+    #[cfg(feature = "postgres")]
     target: Option<PathBuf>,
 }
 
 impl FileLock {
     /// Wraps a file whose exclusive lock the caller has just taken.
     pub fn from_locked(file: File) -> Self {
-        Self { file, target: None }
+        Self {
+            file,
+            #[cfg(feature = "postgres")]
+            target: None,
+        }
     }
 
     /// Whether this is the sidecar lock that was taken for `path`.
+    #[cfg(feature = "postgres")]
     pub(crate) fn guards(&self, path: &Path) -> bool {
         self.target.as_deref() == Some(path)
     }
@@ -51,8 +57,13 @@ impl Drop for FileLock {
 /// 0600, held with `flock(LOCK_EX)` and no timeout, so it interlocks with Python's lock.
 #[cfg(unix)]
 pub fn exclusive_file_lock(path: &Path) -> io::Result<FileLock> {
-    let mut lock = exclusive_lock_file(&sibling(path, ".", ".lock")?)?;
-    lock.target = Some(path.to_owned());
+    let lock = exclusive_lock_file(&sibling(path, ".", ".lock")?)?;
+    #[cfg(feature = "postgres")]
+    let lock = {
+        let mut lock = lock;
+        lock.target = Some(path.to_owned());
+        lock
+    };
     Ok(lock)
 }
 
@@ -63,6 +74,7 @@ pub fn try_exclusive_file_lock(path: &Path) -> io::Result<Option<FileLock>> {
     match try_exclusive_lock(&file) {
         Ok(true) => Ok(Some(FileLock {
             file,
+            #[cfg(feature = "postgres")]
             target: Some(path.to_owned()),
         })),
         Ok(false) => Ok(None),

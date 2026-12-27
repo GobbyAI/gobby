@@ -583,6 +583,7 @@ def test_launcher_backend_runs_readiness_bootstrap_with_live_audit(tmp_path: Pat
     expected = [
         sys.executable,
         str(REPO_ROOT / "tests" / "e2e" / "readiness_bootstrap.py"),
+        "--observe-session-expire",
         "gobby.runner",
         "--config",
         str(config),
@@ -602,6 +603,12 @@ def test_launcher_backend_runs_readiness_bootstrap_with_live_audit(tmp_path: Pat
         assert daemon is not None and daemon.home == home, "the launcher started no daemon"
         log = recorder_v3_isolation.daemon_write_log(run_root)
         assert log.exists() and log.read_text().strip(), "the daemon's write audit is not live"
+        timings = home / "logs" / "startup-timings.jsonl"
+        events = (json.loads(line) for line in timings.read_text().splitlines())
+        expiry_states = [
+            event["state"] for event in events if event.get("stage") == "first session-expire pass"
+        ]
+        assert expiry_states == ["started", "completed"], "expiry must complete before readiness"
 
 
 @pytest.mark.integration

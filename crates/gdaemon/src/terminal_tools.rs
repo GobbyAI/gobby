@@ -563,6 +563,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             .filter(|context| context.is_object());
         let cleared = match self
             .effects
+            .under_lease(&self.pool)
             .send_keys_target_refusal(&target.id, context, clear_held, wake)
             .await
         {
@@ -610,7 +611,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             "origin": "daemon", "kind": kind, "payload": payload,
             "submit": submit, "idempotency_key": key,
         });
-        write_result(self.effects.write_terminal(request).await, &target.id)
+        let effects = self.effects.under_lease(&self.pool);
+        write_result(effects.write_terminal(request).await, &target.id)
     }
 
     async fn send_policy_refusal(
@@ -743,7 +745,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         if !matches!(terminal.state, State::Live | State::Orphaned) {
             return refused("not_live", format!("Terminal {id} is not live"));
         }
-        match self.effects.terminate_terminal(id).await {
+        let effects = self.effects.under_lease(&self.pool);
+        match effects.terminate_terminal(id).await {
             Ok(answer) if answer.error.is_none() && answer.killed => {
                 json!({"success": true, "terminal_id": id, "state": "exited"})
             }

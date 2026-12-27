@@ -35,6 +35,9 @@ use uuid::Uuid;
 
 use super::common::{Hub, terminal};
 
+#[path = "ws_effects/lost_authority.rs"]
+mod lost_authority;
+
 const TERMINAL: Uuid = Uuid::from_u128(3);
 const EPOCH: &str = "fixture-host-epoch";
 
@@ -145,6 +148,8 @@ struct SizingProbe {
     commands: Mutex<Vec<(u16, u16)>>,
     dimensions: Mutex<Option<(u16, u16)>>,
     refuse_next_resize: AtomicBool,
+    refuse_records: AtomicBool,
+    authority_lost: AtomicBool,
 }
 
 struct Effects {
@@ -274,9 +279,18 @@ impl TerminalEffects for Effects {
         Box::pin(async move {
             assert_eq!(terminal, TERMINAL);
             let probe = self.sizing.as_ref().expect("sizing probe");
+            if probe.refuse_records.load(Ordering::Relaxed) {
+                return Err(EffectUnavailable);
+            }
             *probe.dimensions.lock().expect("dimensions") = Some((rows, cols));
             Ok(())
         })
+    }
+
+    fn authority_lost(&self) -> bool {
+        self.sizing
+            .as_ref()
+            .is_some_and(|probe| probe.authority_lost.load(Ordering::Relaxed))
     }
 
     fn machine_owner(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Uuid>, EffectUnavailable>> {

@@ -61,6 +61,11 @@ pub(super) async fn close(
     let Some(variables) = receipts.scoped_variables(session).await? else {
         return Ok(());
     };
+    let mut own = event.clone();
+    own.data.remove("verification_execution_id");
+    receipts
+        .end_archived_credit(session, &variables, &own)
+        .await?;
     let Some(calls) = variables.get(BINDINGS) else {
         return Ok(());
     };
@@ -77,8 +82,6 @@ pub(super) async fn close(
         .settle_archived(session, &variables, &call_id)
         .await?;
     // A final result can arrive under another id, so the edits are released by the call's own.
-    let mut own = event.clone();
-    own.data.remove("verification_execution_id");
     own.lifecycle.request_id = Some(call_id.clone());
     HookEditOwner::new(Arc::clone(&handles.pool), || UnboundCheckoutBackend, None)
         .release_worktree_edit_calls(

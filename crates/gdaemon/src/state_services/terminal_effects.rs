@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gobby_core::postgres_pool::Pool;
 use gobby_terminals::repository::Terminal;
 use gobby_terminals::turn_observer::OperatorWriteOutcome;
 use gobby_terminals::write::{
@@ -57,6 +58,16 @@ pub(crate) struct Termination {
 }
 
 impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
+    /// The same effects for one caller, refused once the lease `pool` holds for it now was lost.
+    pub(crate) fn under_lease(&self, pool: &Pool) -> Self {
+        Self {
+            ops: self.ops.under_lease(pool),
+            invoke_budget: self.invoke_budget,
+            #[cfg(unix)]
+            native_gate: self.native_gate.clone(),
+        }
+    }
+
     async fn invoke(&self, op: &str, params: Value) -> Result<Value, OpError> {
         self.ops
             .invoke(op, params, Instant::now() + self.invoke_budget)
@@ -118,12 +129,12 @@ impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
     }
 }
 
-impl TerminalWsEffects {
+impl<C: WorkerChannel + Send + 'static> TerminalWsEffects<C> {
     /// `terminals.attach_history_lines`, read for each attach because it can change.
     pub(super) async fn history_lines(&self) -> anyhow::Result<usize> {
         let stored: Option<String> = self
             .pool
-            .transaction(None, async |tx| {
+            .read_snapshot(async |tx| {
                 let row = tx
                     .query_opt(
                         "SELECT value FROM config_store WHERE key = 'terminals.attach_history_lines'",
@@ -138,21 +149,39 @@ impl TerminalWsEffects {
         })
     }
 
-    /// Invokes a worker op. An error is the reason the client is told.
-    pub(super) async fn invoke(&self, op: &str, params: Value) -> Result<Value, String> {
-        let ops = self.ops.as_ref().ok_or("the worker is unavailable")?;
-        ops.invoke(op, params, Instant::now() + INVOKE_DEADLINE)
-            .await
-            .map_err(|error| match error {
-                OpError::OpFailed(message) => message,
-                OpError::Deadline => "the worker did not answer in time".to_owned(),
-                OpError::NotServing
-                | OpError::UnknownCommand
-                | OpError::Unwritten
-                | OpError::Channel
-                | OpError::Inadmissible => "the worker is unavailable".to_owned(),
-            })
+    /// The worker handle for one effect, refused once this caller's lease was lost.
+    pub(super) fn leased_ops(&self) -> Option<WorkerOps<C>> {
+        self.ops.as_ref().map(|ops| ops.under_lease(&self.pool))
     }
+
+    /// Invokes a worker op that only reads. An error is the reason the client is told.
+    pub(super) async fn invoke(&self, op: &str, params: Value) -> Result<Value, String> {
+        invoke(self.ops.as_deref(), op, params).await
+    }
+
+    /// Invokes a worker op that changes a terminal, under this caller's lease.
+    pub(super) async fn effect(&self, op: &str, params: Value) -> Result<Value, String> {
+        invoke(self.leased_ops().as_ref(), op, params).await
+    }
+}
+
+async fn invoke<C: WorkerChannel + Send + 'static>(
+    ops: Option<&WorkerOps<C>>,
+    op: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let ops = ops.ok_or("the worker is unavailable")?;
+    ops.invoke(op, params, Instant::now() + INVOKE_DEADLINE)
+        .await
+        .map_err(|error| match error {
+            OpError::OpFailed(message) => message,
+            OpError::Deadline => "the worker did not answer in time".to_owned(),
+            OpError::NotServing
+            | OpError::UnknownCommand
+            | OpError::Unwritten
+            | OpError::Channel
+            | OpError::Inadmissible => "the worker is unavailable".to_owned(),
+        })
 }
 
 pub(super) async fn operator<C: WorkerChannel + Send + 'static>(

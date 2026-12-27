@@ -76,7 +76,24 @@ async fn spawn_door_with_host(
         &gobby_core::grant::deployment_token(run.home),
         seed::FENCING_EPOCH,
     ));
-    let resolver = Arc::new(PostgresKeyResolver::new(Arc::clone(&pool)));
+    // Key usage is updated independently of the request. Keep its checkouts out
+    // of the spawn pool observed by the batch cancellation and concurrency tests.
+    let auth_pool = Arc::new(
+        Pool::build(
+            run.run_url,
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-spawn-http-replay-auth".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .map_err(|error| error.to_string())?,
+    );
+    auth_pool.rebind_fence(WriteFence::new(
+        &gobby_core::grant::deployment_token(run.home),
+        seed::FENCING_EPOCH,
+    ));
+    let resolver = Arc::new(PostgresKeyResolver::new(auth_pool));
     let authority = Arc::new(HubAgentAuthority::new(Arc::clone(&pool)));
     let auth = AuthState::new(
         FRONT_DOOR_SECRET.to_owned(),

@@ -739,7 +739,7 @@ async fn agy_sends_slash_prefixed_prompt_as_message_text() -> Result<()> {
 async fn agy_streams_one_turn_and_acknowledges_before_output() -> Result<()> {
     let fixture = Fixture::new(concat!(
         "launch *\n",
-        "expect-stdin-json {\"event\":\"user\",\"message\":{\"content\":\"carried context\\n\\nFirst question\"}}\n",
+        "expect-stdin-json {\"event\":\"user\",\"message\":{\"content\":\"<gobby-context>\\ncarried context\\n</gobby-context>\\n\\nFirst question\"}}\n",
         "stdout {\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"provider-id\",\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"first delta\"}}\n",
         "stdout {\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"conversation_id\":\"provider-id\",\"num_turns\":1,\"response\":\"first delta\",\"usage\":{\"input_tokens\":10,\"output_tokens\":3,\"cache_read_tokens\":5}}}\n",
         "expect-stdin-json {\"event\":\"user\",\"message\":{\"content\":\"Second question\"}}\n",

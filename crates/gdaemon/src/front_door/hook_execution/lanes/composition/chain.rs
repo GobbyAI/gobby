@@ -667,6 +667,7 @@ impl Lanes {
             thread_seat: delivery.caller().seat,
         };
         let mut carried = StagedEffects::default();
+        let after_tool = event.event_type == HookEventType::AfterTool;
         let response = composition
             .dispatch_with_lane_owners(
                 manager,
@@ -688,7 +689,9 @@ impl Lanes {
             )
             .await;
         let pass = std::mem::take(&mut *held.live.lock().unwrap_or_else(PoisonError::into_inner));
-        if pass.handler_failed {
+        // A failed after-tool handler answers as it does without staged effects, so the hook stays
+        // queued. The effects are dropped here, and the replay stages them again.
+        if pass.handler_failed && !after_tool {
             return Err(DispatchError::Rule(DriverError::SeamUnavailable));
         }
         let response = response?;

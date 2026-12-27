@@ -145,12 +145,23 @@ const SESSION_WRITES: [&str; 13] = [
     "restore_session_transcript",
 ];
 
-/// The session fragments `production_families` composes after the task reads.
-fn session_fragments() -> Vec<(String, Vec<String>)> {
+/// The registry and session fragments composed after the task reads.
+fn registry_and_session_fragments() -> Vec<(String, Vec<String>)> {
     vec![
         (
             "gobby-hub".to_owned(),
             vec!["list_cross_project_sessions".to_owned()],
+        ),
+        (
+            "gobby".to_owned(),
+            [
+                "list_mcp_servers",
+                "add_mcp_server",
+                "import_mcp_server",
+                "remove_mcp_server",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         ),
         (
             "gobby-sessions".to_owned(),
@@ -264,7 +275,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         })
         .collect();
     let mut expected = task_and_project_fragments();
-    expected.extend(session_fragments());
+    expected.extend(registry_and_session_fragments());
     #[cfg(unix)]
     expected.push((
         "gobby-sessions".to_owned(),
@@ -287,7 +298,19 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-workflows".to_owned(),
         RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec(),
     ));
-    // Python lists the agent-definition tools right after the rule and variable tools.
+    // Python lists pipeline definitions between rule and variable tools and agent definitions.
+    let pipeline_tools = [
+        "list_pipelines",
+        "get_pipeline",
+        "create_pipeline",
+        "update_pipeline",
+        "delete_pipeline",
+        "export_pipeline",
+    ];
+    expected.push((
+        "gobby-workflows".to_owned(),
+        pipeline_tools.map(str::to_owned).to_vec(),
+    ));
     expected.push(("gobby-workflows".to_owned(), agent_definition_tools()));
     expected.push((
         "gobby".to_owned(),
@@ -385,6 +408,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .map(|tool| tool.name().to_owned())
         .collect();
     let mut listed = RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec();
+    listed.extend(pipeline_tools.map(str::to_owned));
     listed.extend(agent_definition_tools());
     assert_eq!(workflows, listed);
     let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
