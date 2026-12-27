@@ -2702,6 +2702,7 @@ fn an_end_cut_before_its_status_write_is_replayed_once_by_the_next_drain() -> an
         assert_eq!(settled["session"]["status"], "expired");
         assert_eq!(settled["run"]["status"], "success");
         assert_eq!(settled["task"]["labels"], json!(["retained"]));
+        assert_eq!(settled["session"]["pending_session_end"], Value::Null);
         assert_eq!(next.deliveries.runs(), [uuid(RUN)]);
         for step in ["EnqueueAutoLink", "DispatchSummary"] {
             assert_eq!(next.end.count(step), 1, "{step}");
@@ -2715,6 +2716,95 @@ fn an_end_cut_before_its_status_write_is_replayed_once_by_the_next_drain() -> an
         assert_eq!(rows(&fixture).await?, settled);
         assert_eq!(next.deliveries.runs(), [uuid(RUN)]);
         assert_eq!(next.end.count(""), steps, "no step runs twice");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_busy_live_end_stays_queued_when_the_holder_is_cut_before_commit() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
+        let first = Lifetime::new(&fixture, Some(Hold::FirstStep))?;
+        let delivery = || {
+            hook_delivery(
+                &fixture,
+                handles(Arc::clone(&fixture.pool), &fixture.homes),
+                None,
+                &first.deliveries,
+            )
+            .map(|(_, delivery)| delivery)
+        };
+        let holder = delivery()?;
+        let mut second = delivery()?;
+        second.admitted_header = Some(ENVELOPE.into());
+        let during = async {
+            tokio::time::timeout(PROMPT, first.end.reached.notified())
+                .await
+                .context("the holder never reached its first step")?;
+            let result = tokio::time::timeout(PROMPT, first.door.execute(second)).await?;
+            assert!(result.is_err(), "a busy end must not acknowledge the spool");
+            assert!(queued.exists());
+            assert_eq!(stored_session(&fixture).await?["status"], "active");
+            anyhow::Ok(())
+        };
+        tokio::select! {
+            result = during => result?,
+            _ = first.door.execute(holder) => anyhow::bail!("the holder returned before the cut"),
+        }
+        assert!(first.deliveries.runs().is_empty());
+
+        let next = dead_replay(&fixture, None)?;
+        assert_eq!(next.pass().await?, (1, 0));
+        assert!(!queued.exists());
+        let settled = rows(&fixture).await?;
+        assert_eq!(settled["session"]["status"], "expired");
+        assert_eq!(settled["session"]["pending_session_end"], Value::Null);
+        assert_eq!(next.deliveries.runs(), [uuid(RUN)]);
+        assert_eq!(next.pass().await?, (0, 0));
+        assert_eq!(rows(&fixture).await?, settled);
+        assert_eq!(next.deliveries.runs(), [uuid(RUN)]);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_unconfirmed_managed_live_end_leaves_settlement_to_the_inbox_drain() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
+        let original = std::fs::read(&queued)?;
+        let mut unconfirmed: Value = serde_json::from_slice(&original)?;
+        unconfirmed["response_capability"] = Value::Null;
+        std::fs::write(&queued, serde_json::to_vec(&unconfirmed)?)?;
+        let live = Lifetime::new(&fixture, None)?;
+        let (_, mut delivery) = hook_delivery(
+            &fixture,
+            handles(Arc::clone(&fixture.pool), &fixture.homes),
+            None,
+            &live.deliveries,
+        )?;
+        delivery.admitted_header = Some(ENVELOPE.into());
+        assert!(
+            live.door.execute(delivery).await.is_err(),
+            "an unconfirmed keyed end must be refused before settlement"
+        );
+        let before = rows(&fixture).await?;
+        assert_eq!(before["session"]["status"], "active");
+        assert_eq!(before["session"]["pending_session_end"], Value::Null);
+        assert_eq!(before["run"]["status"], "running");
+        assert!(live.deliveries.runs().is_empty());
+        assert!(queued.exists());
+
+        std::fs::write(&queued, original)?;
+        let drain = dead_replay(&fixture, None)?;
+        assert_eq!(drain.pass().await?, (1, 0));
+        assert!(!queued.exists());
+        let settled = rows(&fixture).await?;
+        assert_eq!(settled["session"]["status"], "expired");
+        assert_eq!(settled["session"]["pending_session_end"], Value::Null);
+        assert_eq!(settled["task"]["labels"], json!(["retained"]));
+        assert_eq!(drain.deliveries.runs(), [uuid(RUN)]);
         Ok(())
     })
 }
