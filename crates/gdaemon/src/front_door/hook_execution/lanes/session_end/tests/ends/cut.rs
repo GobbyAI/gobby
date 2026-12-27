@@ -523,7 +523,7 @@ async fn seed_queued_run(fixture: &Fixture) -> anyhow::Result<PathBuf> {
 }
 
 async fn cut_after_commit(fixture: &Fixture) -> anyhow::Result<(Value, (u64, u64))> {
-    let first = Lifetime::new(fixture, Some(Hold::AfterCommit))?;
+    let (first, _worker) = dead_replay(fixture, Some(Hold::AfterCommit))?;
     let (pass, snapshot) = tokio::join!(first.pass(), async {
         tokio::time::timeout(PROMPT, first.end.reached.notified())
             .await
@@ -539,7 +539,8 @@ async fn cut_after_commit(fixture: &Fixture) -> anyhow::Result<(Value, (u64, u64
 fn a_cut_while_preparing_the_verdict_commits_no_part_of_the_end() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
-        let first = Lifetime::new(&fixture, Some(Hold::Decision))?;
+        bind_replay_pane(&fixture).await?;
+        let (first, _worker) = dead_replay(&fixture, Some(Hold::Decision))?;
         let (pass, before_commit) = tokio::join!(first.pass(), async {
             tokio::time::timeout(PROMPT, first.end.reached.notified())
                 .await
@@ -563,6 +564,7 @@ fn a_cut_while_preparing_the_verdict_commits_no_part_of_the_end() -> anyhow::Res
 fn a_run_settlement_error_rolls_back_expiry_and_retries_the_delivery() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         fixture
             .sql(&format!(
                 "BEGIN;
@@ -589,7 +591,7 @@ fn a_run_settlement_error_rolls_back_expiry_and_retries_the_delivery() -> anyhow
             Some("test settlement refusal")
         );
 
-        let first = Lifetime::new(&fixture, None)?;
+        let (first, _worker) = dead_replay(&fixture, None)?;
         assert_eq!(
             first.pass().await?,
             (0, 1),
@@ -605,7 +607,7 @@ fn a_run_settlement_error_rolls_back_expiry_and_retries_the_delivery() -> anyhow
         fixture
             .sql("BEGIN; SET LOCAL ROLE NONE; DROP TRIGGER reject_run_settlement ON agent_runs; COMMIT")
             .await?;
-        let retry = Lifetime::new(&fixture, None)?;
+        let (retry, _retry_worker) = dead_replay(&fixture, None)?;
         assert_eq!(retry.pass().await?, (1, 0));
         let committed = rows(&fixture).await?;
         assert_eq!(committed["session"]["status"], "expired");
@@ -621,7 +623,8 @@ fn a_run_settlement_error_rolls_back_expiry_and_retries_the_delivery() -> anyhow
 fn a_verdict_cannot_expire_the_session_of_a_new_run_attempt() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
-        let first = Lifetime::new(&fixture, Some(Hold::VerdictReady))?;
+        bind_replay_pane(&fixture).await?;
+        let (first, _worker) = dead_replay(&fixture, Some(Hold::VerdictReady))?;
         let (pass, newer) = tokio::join!(first.pass(), async {
             tokio::time::timeout(PROMPT, first.end.reached.notified()).await?;
             fixture
@@ -650,8 +653,9 @@ fn losing_the_daemon_lease_after_the_verdict_keeps_the_unwritten_end_queued() ->
 {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         let prior = rows(&fixture).await?;
-        let first = Lifetime::new(&fixture, Some(Hold::VerdictReady))?;
+        let (first, _worker) = dead_replay(&fixture, Some(Hold::VerdictReady))?;
         let (pass, lost) = tokio::join!(first.pass(), async {
             tokio::time::timeout(PROMPT, first.end.reached.notified()).await?;
             fixture
@@ -1007,6 +1011,7 @@ async fn observe_end_lock_order(
 fn the_drain_finishes_an_end_even_if_its_spool_file_disappears() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         fixture.seed_steps().await?;
         let (cut, _) = cut_after_commit(&fixture).await?;
         std::fs::remove_file(&queued)?;
@@ -1508,9 +1513,10 @@ async fn exercise_pruned_replay(fixture: &Fixture, replace: bool) -> anyhow::Res
 fn a_refused_release_keeps_the_mark_and_the_delivery() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         fixture.seed_steps().await?;
 
-        let failed = Lifetime::new(&fixture, Some(Hold::RejectCleanup))?;
+        let (failed, _worker) = dead_replay(&fixture, Some(Hold::RejectCleanup))?;
         assert_eq!(failed.pass().await?, (0, 1));
         assert!(queued.exists());
         let committed = rows(&fixture).await?;
@@ -1539,6 +1545,7 @@ fn a_refused_release_keeps_the_mark_and_the_delivery() -> anyhow::Result<()> {
 fn a_resume_and_later_expiry_do_not_authorize_the_previous_delivery() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         let (cut, _) = cut_after_commit(&fixture).await?;
         assert_eq!(cut["session"]["pending_session_end"]["spool_key"], ENVELOPE);
         fixture
@@ -1572,6 +1579,7 @@ fn a_resume_and_later_expiry_do_not_authorize_the_previous_delivery() -> anyhow:
 fn a_resume_during_recovery_protects_the_new_sessions_resources() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         fixture
             .seed_variables(json!({EPIC: "/end-lane/old"}))
             .await?;
@@ -1621,6 +1629,7 @@ fn a_resume_during_recovery_protects_the_new_sessions_resources() -> anyhow::Res
 fn a_reused_run_id_does_not_authorize_the_old_attempt() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         let (cut, _) = cut_after_commit(&fixture).await?;
         assert_eq!(cut["session"]["pending_session_end"]["spool_key"], ENVELOPE);
         fixture
@@ -1650,6 +1659,7 @@ fn a_reused_run_id_does_not_authorize_the_old_attempt() -> anyhow::Result<()> {
 fn a_changed_run_owner_invalidates_only_the_old_end() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         let (cut, _) = cut_after_commit(&fixture).await?;
         assert_eq!(cut["session"]["pending_session_end"]["spool_key"], ENVELOPE);
         let newer_run = Uuid::new_v4();
@@ -1684,6 +1694,7 @@ fn a_changed_run_owner_invalidates_only_the_old_end() -> anyhow::Result<()> {
 fn concurrent_drains_do_not_finish_one_end_twice() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         let (cut, _) = cut_after_commit(&fixture).await?;
         let a = Lifetime::new(&fixture, None)?;
         let b = Lifetime::new(&fixture, None)?;
@@ -1708,6 +1719,7 @@ fn concurrent_drains_do_not_finish_one_end_twice() -> anyhow::Result<()> {
 fn an_http_end_cannot_recover_a_pending_inbox_end() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         let (cut, _) = cut_after_commit(&fixture).await?;
         assert_eq!(cut["session"]["pending_session_end"]["spool_key"], ENVELOPE);
         let attempts = Lifetime::new(&fixture, None)?;
@@ -1741,6 +1753,7 @@ fn an_existing_termination_intent_keeps_its_outcome_and_the_end_owes_cleanup() -
 {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         fixture
             .sql(&format!(
                 "UPDATE agent_runs SET pending_terminal_action = 'fail',
@@ -1749,7 +1762,7 @@ fn an_existing_termination_intent_keeps_its_outcome_and_the_end_owes_cleanup() -
             ))
             .await?;
 
-        let pending = Lifetime::new(&fixture, None)?;
+        let (pending, _worker) = dead_replay(&fixture, None)?;
         assert_eq!(pending.pass().await?, (0, 1));
         let held = rows(&fixture).await?;
         assert_eq!(held["session"]["status"], "expired");
@@ -1789,6 +1802,7 @@ fn an_existing_termination_intent_keeps_its_outcome_and_the_end_owes_cleanup() -
 fn transcript_archival_does_not_clear_the_pending_end() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
+        bind_replay_pane(&fixture).await?;
         let (cut, _) = cut_after_commit(&fixture).await?;
         fixture
             .sql(&format!(
@@ -2192,6 +2206,18 @@ fn dead_replay_lifetime(
     let extensions = terminal_proof_extensions(Presence::Absent, progress);
     let lifetime = Lifetime::over_extensions(fixture, hold, handles, processor, extensions)?;
     Ok((lifetime, driver))
+}
+
+fn dead_replay(
+    fixture: &Fixture,
+    hold: Option<Hold>,
+) -> anyhow::Result<(Lifetime, ExchangeDriver)> {
+    dead_replay_lifetime(
+        fixture,
+        hold,
+        handles(Arc::clone(&fixture.pool), &fixture.homes),
+        None,
+    )
 }
 
 #[cfg(unix)]
