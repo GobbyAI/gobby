@@ -47,8 +47,12 @@ use super::admission::local::{BreakGlassRequest, break_glass_admits};
 use super::browser_testing::ObservedPeer;
 use super::{FrontDoorState, ws};
 #[cfg(unix)]
+use crate::lifecycle::worker_channel::WorkerLink;
+#[cfg(unix)]
 use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
+#[cfg(unix)]
+use crate::lifecycle::worker_handshake::WorkerChannel;
 #[cfg(unix)]
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::periodic::driver::Backoff;
@@ -483,8 +487,8 @@ impl TaskRead for PoolTaskRead {
 }
 
 #[cfg(unix)]
-struct WorkerComposer {
-    worker: WorkerOps,
+struct WorkerComposer<C = WorkerLink> {
+    worker: WorkerOps<C>,
     pool: Arc<Pool>,
 }
 
@@ -497,7 +501,42 @@ enum WorkerComposerResult {
 }
 
 #[cfg(unix)]
-impl ComposerRelease for WorkerComposer {
+impl<C: WorkerChannel + Send + Sync + 'static> WorkerComposer<C> {
+    /// Asks the worker for the release, under the caller's lease.
+    async fn ask(
+        &self,
+        session_id: &str,
+        caller_session_id: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
+        let reply = self
+            .worker
+            .under_lease(&self.pool)
+            .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "Terminal manager not available",
+                )
+            })?;
+        match serde_json::from_value(reply).map_err(DomainError::internal)? {
+            WorkerComposerResult::Released(terminal) => Ok(terminal),
+            WorkerComposerResult::Refused { error_code, error } => {
+                let class = match error_code.as_str() {
+                    "self_release" => DomainErrorClass::Forbidden,
+                    "no_live_terminal" => DomainErrorClass::Missing,
+                    "ledger_unavailable" => DomainErrorClass::Unavailable,
+                    _ => DomainErrorClass::Internal,
+                };
+                Err(DomainError::new(class, error).with_detail(json!({"error_code": error_code})))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<C: WorkerChannel + Send + Sync + 'static> ComposerRelease for WorkerComposer<C> {
     fn release<'a>(
         &'a self,
         session_id: &'a str,
@@ -521,30 +560,7 @@ impl ComposerRelease for WorkerComposer {
                 )
                 .with_detail(json!({"error_code": "no_live_terminal"})));
             }
-            let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
-            let reply = self
-                .worker
-                .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
-                .await
-                .map_err(|_| {
-                    DomainError::new(
-                        DomainErrorClass::Unavailable,
-                        "Terminal manager not available",
-                    )
-                })?;
-            match serde_json::from_value(reply).map_err(DomainError::internal)? {
-                WorkerComposerResult::Released(terminal) => Ok(terminal),
-                WorkerComposerResult::Refused { error_code, error } => {
-                    let class = match error_code.as_str() {
-                        "self_release" => DomainErrorClass::Forbidden,
-                        "no_live_terminal" => DomainErrorClass::Missing,
-                        "ledger_unavailable" => DomainErrorClass::Unavailable,
-                        _ => DomainErrorClass::Internal,
-                    };
-                    Err(DomainError::new(class, error)
-                        .with_detail(json!({"error_code": error_code})))
-                }
-            }
+            self.ask(session_id, caller_session_id).await
         })
     }
 }
@@ -554,6 +570,6 @@ pub(crate) fn composer_worker(worker: WorkerOps, pool: Arc<Pool>) -> ComposerRel
     ComposerReleasePort(Arc::new(WorkerComposer { worker, pool }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "sessions/lost_lease_tests.rs"]
 mod lost_lease_tests;

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
-use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, leased_pool, rig};
+use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
 use anyhow::Result;
 use gobby_agents::runs::completion::{
     CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult,
@@ -27,6 +27,8 @@ use uuid::Uuid;
 
 #[path = "completion_delivery_tests/late_reply.rs"]
 mod late_reply;
+#[path = "completion_delivery_tests/lost_lease.rs"]
+mod lost_lease;
 #[path = "completion_delivery_tests/native.rs"]
 mod native;
 #[path = "completion_delivery_tests/revoke.rs"]

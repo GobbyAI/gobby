@@ -96,11 +96,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerWake<C> {
         }
         #[cfg(unix)]
         {
-            let ops = if self.notice {
-                self.worker_ops.clone()
-            } else {
-                self.worker_ops.under_lease(&self.pool)
-            };
+            let ops = self.worker_ops.under_lease(&self.pool);
             dispatch_live_wakes(&ops, recipients, self.notice).await
         }
         #[cfg(not(unix))]

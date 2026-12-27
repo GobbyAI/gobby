@@ -24,7 +24,6 @@ pub(super) struct TerminalOwners {
     pub(super) turns: Arc<dyn TurnComposer>,
     pub(super) handoff: Arc<dyn WorkerHandoff>,
     pub(super) worker: Arc<WorkerOps>,
-    pub(super) pool: Arc<gobby_core::postgres_pool::Pool>,
 }
 
 /// The owners for one delivery's admitted binding, the only session they act on.
@@ -70,9 +69,9 @@ impl CompactionTerminal for BoundTerminal<'_> {
         session: &'a CompactionSession,
     ) -> CompactionEffect<'a> {
         Box::pin(async move {
-            let worker = self.owners.worker.under_lease(&self.owners.pool);
             let continuation = CompactContinuation {
-                worker: &worker,
+                pool: &self.owners.pool,
+                worker: &self.owners.worker,
                 deadline: Instant::now() + CONTINUATION,
             };
             PostCompactTerminal {

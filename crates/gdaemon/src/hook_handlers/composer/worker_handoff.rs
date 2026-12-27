@@ -39,7 +39,6 @@ const HOP_DEADLINE: Duration = Duration::from_secs(5);
 pub struct WorkerOpsHandoff<'a, C> {
     pub pool: &'a Pool,
     pub worker: &'a WorkerOps<C>,
-    pub pool: &'a Pool,
     pub deadline: Instant,
 }
 
@@ -132,7 +131,6 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerHandoff for WorkerOpsHandof
 pub struct OwnedWorkerHandoff<C> {
     pub pool: Arc<Pool>,
     pub worker: WorkerOps<C>,
-    pub pool: Arc<Pool>,
 }
 
 impl<C: WorkerChannel + Send + Sync + 'static> OwnedWorkerHandoff<C> {
@@ -140,7 +138,6 @@ impl<C: WorkerChannel + Send + Sync + 'static> OwnedWorkerHandoff<C> {
         WorkerOpsHandoff {
             pool: &self.pool,
             worker: &self.worker,
-            pool: &self.pool,
             deadline: Instant::now() + HOP_DEADLINE,
         }
     }

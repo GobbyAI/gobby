@@ -313,9 +313,9 @@ impl DoorHandlers<'_> {
             })
             .await?;
 
-        let worker = handles.worker_ops.under_lease(&handles.pool);
         let continuation = CompactContinuation {
-            worker: &worker,
+            pool: &handles.pool,
+            worker: &*handles.worker_ops,
             deadline: self.deadline.into(),
         };
         let runtime = StartRuntime {

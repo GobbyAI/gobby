@@ -602,7 +602,9 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
 
     /// Whether the lease this handle was taken under was lost, so that no retry can succeed.
     pub(crate) fn lease_lost(&self) -> bool {
-        lease_lost(self.lease.as_ref())
+        self.lease
+            .as_ref()
+            .is_some_and(FenceCapture::authority_lost)
     }
 
     /// The attached generation's client, if any.

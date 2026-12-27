@@ -11250,6 +11250,14 @@ and refusal.
 - `crates/gcore/src/write_fence.rs` carries one mark per lease acquisition. `crates/gdaemon/src/lease/mod.rs` sets it when the lease can no longer be verified, before it publishes Lost. Fenced transactions, terminal effects and typed keys check the mark. A deliberate stop leaves it unset, and its last writes work as before.
 - **Accepted remainder:** a session end that is cut after its status write stays unfinished. The planning label, the step instances, the epic binding, the summary and the automatic link are not completed, and a replay does not repair them. The cleanup sweep ends the agent run, and the dispatch lease expires. A stop at the same point has the same result. The repair stays open in #27242.
 - **Accepted remainder:** a landing checks its authority, then moves the ref. A lease that ends between the two does not undo the move. If only the final record is refused, repeating the landing finds the commit landed and writes the record.
+- Each daemon call that makes the Python worker act now carries its caller's lease through `WorkerOps::under_lease` in `crates/gdaemon/src/lifecycle/worker_ops.rs`. It is refused before the queue and again right before the frame. A refusal keeps the message, the marker, the handoff, the hold and the retry. A refused completion delivery is dropped: its stored subscriber rows stay, and the recovery of the next worker start delivers it.
+- **Accepted remainder:** work the worker accepted before the loss may go on for up to 28.5 seconds after the frames stop, which is near 60 seconds from the loss. It can type into a seat, start a process or send session text to a linked channel. It ends when the worker is stopped, and for good when the Python worker goes.
+- **Accepted remainder:** after a lost lease, a linked channel misses the assistant text from the first refused pass until the new daemon registers the session. Every restart already has that gap, and the refusal makes it at most about 31.5 seconds longer. The transcript stays complete. Within one processor nothing is lost: a refused pass advances nothing, and the same processor sends the text once when a lease is held again.
+- **Activation condition:** `crates/gdaemon/src/comms_send_ops.rs` has no production caller. It needs `under_lease` before it gets its first one. The native spawn host calls `crates/gdaemon/src/hub_launch.rs` under its caller's lease and stays off until `spawn_agent` is native.
+
+### Native Tailscale activation condition (#27353)
+
+Before native Tailscale use, when a Tailscale command fails or times out, probe and remove our own fresh route, with one test row and its control. A failed command currently returns before verification and cleanup, as Python does, and a Funnel route could be public without recorded intent.
 
 ### MCP discovery activation condition (#27425)
 

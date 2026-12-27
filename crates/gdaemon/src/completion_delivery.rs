@@ -134,10 +134,9 @@ pub type RevokeRun = Arc<dyn Fn(Uuid) -> BoxFut<'static, Result<(), RevokeFailur
 
 /// What the deliverer asks of the hub itself.
 pub struct HubPorts {
-    /// The pool whose lease each delivery attempt runs under.
-    pub pool: Arc<Pool>,
     pub pending: PendingRead,
     pub revoke: RevokeRun,
+    /// The pool whose lease a hand-off keeps from its admission. Only tests leave it out.
     pub(crate) pool: Option<Arc<Pool>>,
 }
 
@@ -145,7 +144,6 @@ pub struct HubPorts {
 /// delivery still starts.
 pub fn hub_ports(pool: &Arc<Pool>, home: &Path, database_url: Option<&str>) -> HubPorts {
     HubPorts {
-        pool: Arc::clone(pool),
         pending: hub_pending(Arc::clone(pool)),
         pool: Some(Arc::clone(pool)),
         revoke: hub_revoke(pool, home, database_url)
@@ -264,7 +262,7 @@ pub fn completion_delivery<C: WorkerChannel + Send + 'static>(
     let delivery_port = native.clone();
     let task = tokio::spawn(async move {
         tokio::select! {
-            () = deliver(ops, ports.pool, ports.pending, progress, received, halted.clone(), delivery_port) => {}
+            () = deliver(ops, ports.pending,progress, received, halted.clone(), delivery_port) => {}
             () = native::retry(scheduled, halted) => {}
         }
     });
@@ -411,7 +409,6 @@ fn keep(kept: &mut HashMap<Uuid, Kept>, admitted: &mut u64, delivery: AdmittedHa
 /// and before each call, and a call whose hand-off was replaced meanwhile settles nothing.
 async fn deliver<C: WorkerChannel + Send + 'static>(
     ops: WorkerOps<C>,
-    pool: Arc<Pool>,
     pending: PendingRead,
     progress: RecoveryProgress,
     mut received: mpsc::UnboundedReceiver<AdmittedHandoff>,
@@ -529,7 +526,6 @@ async fn deliver<C: WorkerChannel + Send + 'static>(
 
 async fn deliver_one<C: WorkerChannel + Send + 'static>(
     ops: &WorkerOps<C>,
-    pool: &Pool,
     pending: &PendingRead,
     native: &native::NativePort,
     admitted: &AdmittedHandoff,
@@ -619,7 +615,6 @@ async fn reread_late(
 
 async fn attempt<C: WorkerChannel + Send + 'static>(
     ops: &WorkerOps<C>,
-    pool: &Pool,
     pending: &PendingRead,
     handoff: &CompletionHandoff,
     retry_generation: Option<u64>,

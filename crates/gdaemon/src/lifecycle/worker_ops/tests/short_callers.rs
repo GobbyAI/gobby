@@ -87,7 +87,10 @@ impl Caller {
                 assert!(result.is_err(), "{self:?}: {result:?}");
             }
             Self::Compact => {
-                assert!(schedule_for_worker_test(ops).await.is_err(), "{self:?}");
+                assert!(
+                    schedule_for_worker_test(pool, ops).await.is_err(),
+                    "{self:?}"
+                );
             }
             Self::Finalize => {
                 assert!(

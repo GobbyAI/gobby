@@ -26,9 +26,11 @@ pub struct CompactContinuation<'a, C> {
 
 #[cfg(test)]
 pub(crate) async fn schedule_for_worker_test<C: WorkerChannel + Send + 'static>(
+    pool: &Pool,
     worker: &WorkerOps<C>,
 ) -> Result<(), HandlerError> {
     CompactContinuation {
+        pool,
         worker,
         deadline: Instant::now() + Duration::from_secs(5),
     }
@@ -57,6 +59,7 @@ impl<C: WorkerChannel + Send + 'static> CompactContinuation<'_, C> {
         };
         let result = self
             .worker
+            .under_lease(self.pool)
             .invoke_bounded(
                 "consume_and_schedule_handoff_compact_continuation",
                 json!({

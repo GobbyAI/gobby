@@ -1,14 +1,15 @@
-//! A completion whose lease is lost before its frame: nothing is sent, and the run waits for the
-//! next lease.
+//! A completion whose lease is lost before its frame: it is dropped for good, and only a hand-off
+//! admitted under the next lease is sent.
 
 use gobby_core::write_fence::WriteFence;
 
 use super::*;
 use crate::completion_delivery::RETRY;
-use crate::lifecycle::worker_ops::tests::{Loss, call_around_loss};
+use crate::lifecycle::worker_ops::tests::{Loss, call_around_loss, leased_pool};
 
 #[tokio::test(start_paused = true)]
-async fn a_completion_refused_for_a_lost_lease_is_sent_once_under_the_next_lease() {
+async fn a_completion_refused_for_a_lost_lease_is_sent_only_when_admitted_again() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused advances virtual retry time only
     for loss in Loss::ALL {
         let worker = rig([
             Answer::Held(Value::Null),
@@ -18,7 +19,7 @@ async fn a_completion_refused_for_a_lost_lease_is_sent_once_under_the_next_lease
         let rereads = Rereads::answering([Ok(0)]);
         let (pool, fence) = leased_pool();
         let ports = HubPorts {
-            pool: Arc::clone(&pool),
+            pool: Some(Arc::clone(&pool)),
             ..rereads.read()
         };
         let (delivery, _stop) = completion_delivery(attached(&worker), ports, recovered());
@@ -32,13 +33,17 @@ async fn a_completion_refused_for_a_lost_lease_is_sent_once_under_the_next_lease
 
         assert_eq!(accepted, Ok(()));
         assert_eq!(sent, Vec::<String>::new(), "{loss:?}");
-        assert_eq!(
-            rereads.calls(),
-            Vec::<uuid::Uuid>::new(),
-            "{loss:?}: the run stays kept"
-        );
 
         pool.rebind_fence(WriteFence::new("workeropsfixture", 2));
+        sleep(3 * RETRY).await;
+        assert_eq!(
+            worker.worker.frames().split_off(1),
+            Vec::<(String, Value)>::new(),
+            "{loss:?}: the old hand-off was sent under the next lease"
+        );
+        assert_eq!(rereads.calls(), Vec::<Uuid>::new(), "{loss:?}");
+
+        assert_eq!(delivery.deliver_completion(existing(RUN)).await, Ok(()));
         sleep(3 * RETRY).await;
         assert_eq!(
             worker.worker.frames().split_off(1),
