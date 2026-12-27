@@ -477,12 +477,12 @@ async fn document_store(pool: &Pool) -> Result<(i64, Vec<(String, String, i64)>)
 async fn invalid_stored_hook_timing_rejects_unrelated_save_and_allows_atomic_repair() -> Result<()>
 {
     use gobby_core::config::hook_inbox::{BUDGET_KEY, HARD_LIMIT_KEY, POLL_KEY};
-    use gobby_core::json;
+    use gobby_core::json::Json;
     use gobby_runtime::config_write::{ConfigWrite, ConfigWriteError, commit};
     use gobby_runtime::secrets::SecretStore;
     use gobby_runtime::validation::candidate::ConfigPatch;
 
-    database_case(async |db| {
+    super::common::database_case(async |db| {
         let home = tempfile::tempdir()?;
         let pool = config_document_write_fixture(db, home.path()).await?;
         let revision = super::common::CONFIG_REVISION;
@@ -497,7 +497,7 @@ async fn invalid_stored_hook_timing_rejects_unrelated_save_and_allows_atomic_rep
         let before = document_store(&pool).await?;
         let store = SecretStore::new(Arc::clone(&pool), home.path().to_owned());
         let unrelated = ConfigPatch {
-            values: vec![("logging.backup_count".into(), json::parse(b"8")?)],
+            values: vec![("logging.backup_count".into(), Json::parse("8")?)],
             unset: Default::default(),
             secrets: Vec::new(),
         };
@@ -516,7 +516,7 @@ async fn invalid_stored_hook_timing_rejects_unrelated_save_and_allows_atomic_rep
         let values = [(POLL_KEY, "80"), (BUDGET_KEY, "0.08"), (HARD_LIMIT_KEY, "0.1")];
         let repair = ConfigPatch {
             values: values.iter().map(|(key, value)| {
-                Ok(((*key).to_owned(), json::parse(value.as_bytes())?))
+                Ok(((*key).to_owned(), Json::parse(value)?))
             }).collect::<Result<_>>()?,
             unset: Default::default(),
             secrets: Vec::new(),
