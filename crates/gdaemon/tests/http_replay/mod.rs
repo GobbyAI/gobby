@@ -221,7 +221,7 @@ pub struct Transports {
     /// The backend an HTTP or MCP case is proxied to in place of the recording's stub, when set.
     pub http_backend: Option<std::net::SocketAddr>,
     /// Drive stdio MCP cases against the harness daemon. When unset, the standalone
-    /// gmcp driver handles the two recorded `gobby:list_tools` cases.
+    /// gmcp driver handles discovery and unbound mutation refusals.
     #[cfg(unix)]
     pub gmcp: Option<GmcpStdio>,
 }
@@ -1096,9 +1096,6 @@ async fn replay_v3_cases(#[cfg(unix)] gmcp: &GmcpStdio) {
         mcp_stdio::BOUND_CASE,
         "projects_stdio_init_project",
         "projects_stdio_init_project_named",
-        "mux_stdio_add_mcp_server_unbound",
-        "mux_stdio_remove_mcp_server_unbound",
-        "mux_stdio_import_mcp_server_unbound",
     ];
     let home = tempfile::tempdir().expect("home");
     let recorded = Transports::recorded();

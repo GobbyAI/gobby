@@ -50,42 +50,23 @@ const PYTHON_UNBOUND: &str = "no session credential is bound to this CLI process
 const RUST_UNBOUND: &str = "no session credential is bound to this CLI process; the session's SessionStart hook must run from this CLI before its MCP tools can act.";
 
 pub(super) fn admits(case: &Case) -> bool {
+    // gmcp can resolve the parent CLI for a session binding on these platforms.
+    let discovery = case.ledger_key.as_deref() == Some(LEDGER_KEY)
+        && (case.name != BOUND_CASE || cfg!(any(target_os = "linux", target_os = "macos")));
     case.kind == Kind::Mcp
         && transport(case) == Some("stdio")
-        && case.ledger_key.as_deref() == Some(LEDGER_KEY)
-        // gmcp can resolve the parent CLI for a session binding on these platforms.
-        && (case.name != BOUND_CASE || cfg!(any(target_os = "linux", target_os = "macos")))
+        && (discovery || UNBOUND_MUX_CASES.contains(&case.name.as_str()))
 }
 
-/// Adapt only the approved Python refusal text to the exact native text.
-/// Every other recorded field, including the JSON text block, is compared as recorded.
+/// Adapt an exact Python refusal from one of the approved recordings.
+/// The structured error and its text block omit the same final sentence.
 pub(super) fn comparison_recording(case: &Case, recording: &mut Value) {
-    if !admits(case) || case.name != UNBOUND_CASE {
-        return;
-    }
-    let python = json!({
-        "success": false,
-        "error_code": "session_credential_unbound",
-        "error": PYTHON_UNBOUND,
-    });
-    if recording.pointer("/result/structuredContent") != Some(&python) {
-        return;
-    }
-    if let Some(text) = recording.pointer_mut("/result/content/0/text")
-        && text.as_str()
-            == Some(
-                serde_json::to_string_pretty(&python)
-                    .expect("serializable error")
-                    .as_str(),
-            )
+    if admits(case)
+        && (case.name == UNBOUND_CASE || UNBOUND_MUX_CASES.contains(&case.name.as_str()))
+        && *recording == unbound_reply(PYTHON_UNBOUND)
     {
-        *text = json!(
-            text.as_str()
-                .expect("unbound text")
-                .replace(PYTHON_UNBOUND, RUST_UNBOUND)
-        );
+        *recording = unbound_reply(RUST_UNBOUND);
     }
-    recording["result"]["structuredContent"]["error"] = json!(RUST_UNBOUND);
 }
 
 fn candidate_binary() -> Result<PathBuf, DriverError> {
@@ -359,15 +340,13 @@ pub(super) async fn stub_target(
     Ok((target, trace))
 }
 
-#[tokio::test]
-async fn mux_stdio_unbound_mutations_refuse_locally() {
-    let window = super::open_window();
+fn unbound_reply(error: &str) -> Value {
     let structured = json!({
         "success": false,
         "error_code": "session_credential_unbound",
-        "error": RUST_UNBOUND,
+        "error": error,
     });
-    let expected = json!({
+    json!({
         "jsonrpc": "2.0",
         "id": CALL_ID,
         "result": {
@@ -378,7 +357,13 @@ async fn mux_stdio_unbound_mutations_refuse_locally() {
             "isError": false,
             "structuredContent": structured,
         },
-    });
+    })
+}
+
+#[tokio::test]
+async fn mux_stdio_unbound_mutations_refuse_locally() {
+    let window = super::open_window();
+    let expected = unbound_reply(RUST_UNBOUND);
     for name in UNBOUND_MUX_CASES {
         let (_, case) = super::v3_case(&format!("{name}.json"));
         let observation = observe_gmcp(&case, &window, None)
