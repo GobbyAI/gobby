@@ -689,3 +689,43 @@ fn a_point_without_a_write_stamp_is_kept_and_keeps_the_project_due() {
     assert!(selected(&mut fixture.conn, fixture.orphan));
     assert!(!outcome.completed.contains(&fixture.orphan.to_string()));
 }
+
+#[test]
+fn scheduled_prune_keeps_points_without_the_target_project_label() {
+    for confirm_delete in [true, false] {
+        let mut fixture = Fixture::new();
+        let local = point(fixture.orphan, Uuid::new_v4(), "write");
+        let mut foreign = point(fixture.orphan, Uuid::new_v4(), "write");
+        foreign["payload"]["project_id"] = json!(Uuid::new_v4());
+        let mut unowned = point(fixture.orphan, Uuid::new_v4(), "write");
+        unowned["payload"]
+            .as_object_mut()
+            .expect("payload")
+            .remove("project_id");
+        let store = Store::new(vec![local.clone(), foreign.clone(), unowned.clone()]);
+        let mut deletes = 0;
+
+        let outcome = store.prune(fixture.run.url(), |collection, filter| {
+            deletes += 1;
+            assert_eq!(
+                filter["must"][1]["match"]["value"],
+                local["payload"]["project_id"]
+            );
+            if confirm_delete {
+                store.delete(collection, filter);
+            }
+            confirm_delete
+        });
+
+        assert_eq!(deletes, 1, "only the target-owned point may be deleted");
+        let mut expected = vec![foreign, unowned];
+        if !confirm_delete {
+            expected.insert(0, local);
+        }
+        assert_eq!(store.points(), expected);
+        let rows = dirty_rows(&mut fixture.conn, fixture.orphan);
+        assert!(matches!(rows.as_slice(), [(_, reason)] if reason.starts_with(OBLIGATION)));
+        assert!(selected(&mut fixture.conn, fixture.orphan));
+        assert!(!outcome.completed.contains(&fixture.orphan.to_string()));
+    }
+}
