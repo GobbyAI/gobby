@@ -28,6 +28,7 @@ pub(crate) const PREFIX: &str = "/api/memories";
 const STATS: &str = "/api/memories/stats";
 const SEARCH: &str = "/api/memories/search";
 type StoreState = Arc<OnceLock<MemoryStore>>;
+pub(crate) type ReadyState = (StoreState, Arc<OnceLock<Gate>>);
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 /// Which of the 11 record rows a method and path name.
@@ -111,8 +112,8 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(
         .with_state(state)
 }
 
-async fn admit_ready(
-    State((store, gate)): State<(StoreState, Arc<OnceLock<Gate>>)>,
+pub(crate) async fn admit_ready(
+    State((store, gate)): State<ReadyState>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -123,12 +124,15 @@ async fn admit_ready(
     {
         next.run(request).await
     } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"code": "memory_unavailable", "detail": "Memory service unavailable"})),
-        )
-            .into_response()
+        not_ready().into_response()
     }
+}
+
+pub(crate) fn not_ready() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"code": "memory_unavailable", "detail": "Memory service unavailable"})),
+    )
 }
 
 /// The graph reads' project selector (`graph_reads.rs`).

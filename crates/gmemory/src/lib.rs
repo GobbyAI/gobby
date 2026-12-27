@@ -43,6 +43,7 @@ use store::MemoryStore;
 /// Memory's lifecycle supplies the store after the front door builds its router.
 pub struct MemoryFamily {
     state: OnceLock<Arc<OnceLock<MemoryStore>>>,
+    maintenance: OnceLock<graph::MaintenanceBinding>,
     dream: OnceLock<dream::service::DreamBinding>,
     backup_fixture: Option<mcp::backup_tools::Manager>,
     startup_directory: Option<std::path::PathBuf>,
@@ -176,6 +177,7 @@ impl MemoryFamily {
     const fn with_records(records: Records) -> Self {
         Self {
             state: OnceLock::new(),
+            maintenance: OnceLock::new(),
             dream: OnceLock::new(),
             backup_fixture: None,
             startup_directory: None,
@@ -407,6 +409,10 @@ impl MemoryFamily {
         self.state.get_or_init(|| Arc::new(OnceLock::new()))
     }
 
+    fn maintenance(&self) -> &graph::MaintenanceBinding {
+        self.maintenance.get_or_init(Arc::default)
+    }
+
     fn gate(&self) -> &Arc<OnceLock<Gate>> {
         self.gate.get_or_init(Arc::default)
     }
@@ -432,7 +438,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
     fn claims(&self, parts: &Parts) -> bool {
         if let Records::Serve { http_native } = self.records {
-            return http_native && http::record_request(&parts.method, &parts.uri);
+            return http_native
+                && (http::record_request(&parts.method, &parts.uri)
+                    || graph::invalidate_claims(&parts.method, parts.uri.path()));
         }
         if dream_http::claims(&parts.method, parts.uri.path()) {
             return self.admits_dreams();
@@ -451,10 +459,20 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
         match self.records {
             Records::Dormant => router,
             Records::Fixture => router.merge(http::router(Arc::clone(self.state()), None)),
-            Records::Serve { .. } => router.merge(http::router(
-                Arc::clone(self.state()),
-                Some(Arc::clone(self.gate())),
-            )),
+            Records::Serve { http_native } => {
+                let router = router.merge(http::router(
+                    Arc::clone(self.state()),
+                    Some(Arc::clone(self.gate())),
+                ));
+                if http_native {
+                    router.merge(graph::invalidate_router(
+                        Arc::clone(self.maintenance()),
+                        Some((Arc::clone(self.state()), Arc::clone(self.gate()))),
+                    ))
+                } else {
+                    router
+                }
+            }
         }
     }
 
@@ -468,6 +486,12 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
                 let dream = (self.records == Records::Fixture).then(|| self.dream_binding());
                 let gate = Gate::start(RouteFamily::<S>::name(self), context, dream)?;
                 let _ = self.gate().set(gate);
+            }
+            if let Records::Serve { http_native: true } = self.records
+                && self.maintenance().get().is_none()
+                && let Some(service) = graph::Maintenance::new(context)
+            {
+                let _ = self.maintenance().set(service);
             }
             if let Some(pool) = context.serve_pool() {
                 self.state()
