@@ -50,7 +50,7 @@ use tokio::{
     net::TcpListener,
     sync::{Notify, watch},
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::{interval, timeout},
 };
 use tower::ServiceExt;
 
@@ -558,12 +558,14 @@ async fn graph_rebuild_matches_python() {
 
     let job_uri = format!("{STATUS}?job_id={job_id}");
     let completed = timeout(BUDGET, async {
+        let mut poll = interval(Duration::from_millis(20));
         loop {
+            poll.tick().await;
             let (status, snapshot) = request(&fixture, Method::GET, &job_uri).await;
             assert_eq!(status, StatusCode::OK, "look up active job: {snapshot}");
             match snapshot["status"].as_str() {
                 Some("completed") => break snapshot,
-                Some("running") => sleep(Duration::from_millis(20)).await,
+                Some("running") => {}
                 _ => panic!("unexpected rebuild progress: {snapshot}"),
             }
         }
@@ -627,28 +629,82 @@ async fn graph_rebuild_matches_python() {
 }
 
 #[tokio::test]
-async fn graph_rebuild_selects_only_owned_memories_for_a_project() {
-    assert_rebuild_inputs(
-        &format!("{REBUILD}?project_id={PROJECT}"),
-        &["Newest private fixture", "Older private fixture"],
+async fn graph_rebuild_losing_its_lease_cannot_publish_extraction() {
+    let cases = cases();
+    let gate = Arc::new(GenerationGate::default());
+    let mut fixture = Fixture::new(
+        [cases["entities"].clone(), cases["relations"].clone()],
+        Some(Arc::clone(&gate)),
+        None,
     )
     .await;
+    fixture.seed(&cases, false).await;
+    let router = fixture.router.clone();
+    let run = tokio::spawn(async move {
+        graph_request(
+            &router,
+            Method::POST,
+            &format!("{REBUILD}?project_id={PROJECT}"),
+        )
+        .await
+    });
+    timeout(BUDGET, gate.entered.notified())
+        .await
+        .expect("rebuild enters extraction");
+    assert!(!fixture.processed(LIVE).await);
+    let graph_before = fixture
+        .graph
+        .query("MATCH (n) RETURN count(n) AS nodes", None)
+        .expect("read the graph before revoking the lease");
+    fixture.pool.revoke_fence();
+    gate.release.notify_one();
+
+    let (status, report) = timeout(BUDGET, run)
+        .await
+        .expect("rebuild finishes after lease loss")
+        .expect("join rebuild request");
+    assert!(
+        !status.is_success() || report["memories_marked_processed"] == 0,
+        "{status}: {report}"
+    );
+    assert!(!fixture.processed(LIVE).await);
+    assert!(fixture.processed(OTHER).await);
+    assert_eq!(fixture.mentions(), 0);
+    assert_eq!(
+        fixture
+            .graph
+            .query("MATCH (n) RETURN count(n) AS nodes", None)
+            .expect("read the graph after revoking the lease"),
+        graph_before
+    );
+}
+
+#[tokio::test]
+async fn graph_rebuild_selects_only_owned_memories_for_a_project() {
+    assert_eq!(
+        rebuild_inputs(&format!("{REBUILD}?project_id={PROJECT}")).await,
+        ["Newest private fixture", "Older private fixture"].map(extraction_prompt),
+    );
 }
 
 #[tokio::test]
 async fn graph_rebuild_orders_all_projects_like_python() {
-    assert_rebuild_inputs(
-        REBUILD,
-        &[
+    assert_eq!(
+        rebuild_inputs(REBUILD).await,
+        [
             "Newest private fixture",
             "Older private fixture",
             "Foreign global fixture",
-        ],
-    )
-    .await;
+        ]
+        .map(extraction_prompt),
+    );
 }
 
-async fn assert_rebuild_inputs(uri: &str, expected: &[&str]) {
+fn extraction_prompt(content: &str) -> String {
+    format!("Synthetic entities: {}", json!(content))
+}
+
+async fn rebuild_inputs(uri: &str) -> Vec<String> {
     let fixture = Fixture::new((0..3).map(|_| json!({"entities": []})), None, None).await;
     fixture.seed(&cases(), false).await;
     let db = fixture
@@ -687,7 +743,7 @@ async fn assert_rebuild_inputs(uri: &str, expected: &[&str]) {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["success"], true, "{body}");
     let calls = fixture.generator.requests.lock().expect("generation calls");
-    let prompts: Vec<_> = calls
+    calls
         .iter()
         .map(|call| {
             call["messages"]
@@ -698,13 +754,9 @@ async fn assert_rebuild_inputs(uri: &str, expected: &[&str]) {
                 .expect("user prompt")["content"]
                 .as_str()
                 .expect("rendered extraction prompt")
+                .to_owned()
         })
-        .collect();
-    let expected: Vec<_> = expected
-        .iter()
-        .map(|content| format!("Synthetic entities: {}", json!(content)))
-        .collect();
-    assert_eq!(prompts, expected);
+        .collect()
 }
 
 #[tokio::test]
@@ -1114,11 +1166,10 @@ async fn graph_densify_reads_stored_embedding_weights() {
 const NON_ACTIONABLE_REPLY: &str = "I’m ready to extract named entities from content you provide.";
 const MALFORMED_REPLY: &str = "{invalid synthetic model response";
 
-async fn assert_exhaustion_status<const N: usize>(
+async fn exhaustion_status<const N: usize>(
     replies: [Result<&str, TransportError>; N],
     expected_outcome: &str,
-    expected_row: (bool, &str, i32),
-) {
+) -> (bool, String, i32) {
     let mut fixture = Fixture::new([], None, None).await;
     fixture.seed(&cases(), false).await;
     fixture
@@ -1170,59 +1221,43 @@ async fn assert_exhaustion_status<const N: usize>(
         )
         .await
         .expect("read durable extraction outcome");
-    assert_eq!(
-        (
-            row.get::<_, bool>(0),
-            row.get::<_, String>(1).as_str(),
-            row.get::<_, i32>(2),
-        ),
-        expected_row,
-        "durable graph status and attempt count: {body}"
-    );
     assert_eq!(body["status_counts"][expected_outcome], 1, "{body}");
     assert!(!body.to_string().contains(MALFORMED_REPLY));
+    (row.get(0), row.get(1), row.get(2))
 }
 
 #[tokio::test]
 async fn graph_exhaustion_non_actionable_completes_without_attempt() {
-    assert_exhaustion_status(
-        [Ok(NON_ACTIONABLE_REPLY)],
-        "noop_no_entities",
-        (true, "completed", 0),
-    )
-    .await;
+    let row = exhaustion_status([Ok(NON_ACTIONABLE_REPLY)], "noop_no_entities").await;
+    assert_eq!(row, (true, "completed".to_owned(), 0));
 }
 
 #[tokio::test]
 async fn graph_exhaustion_malformed_consumes_attempt() {
-    assert_exhaustion_status(
-        [Ok(MALFORMED_REPLY)],
-        "deterministic_failure",
-        (false, "pending", 1),
-    )
-    .await;
+    let row = exhaustion_status([Ok(MALFORMED_REPLY)], "deterministic_failure").await;
+    assert_eq!(row, (false, "pending".to_owned(), 1));
 }
 
 #[tokio::test]
 async fn graph_exhaustion_aggregate_consumes_attempt_even_when_last_is_non_actionable() {
-    assert_exhaustion_status(
+    let row = exhaustion_status(
         [Ok(MALFORMED_REPLY), Ok(NON_ACTIONABLE_REPLY)],
         "deterministic_failure",
-        (false, "pending", 1),
     )
     .await;
+    assert_eq!(row, (false, "pending".to_owned(), 1));
 }
 
 #[tokio::test]
 async fn graph_exhaustion_transport_keeps_pending_without_attempt() {
-    assert_exhaustion_status(
+    let row = exhaustion_status(
         [Err(TransportError::Connect(
             "synthetic connect failure".into(),
         ))],
         "retryable_failure",
-        (false, "pending", 0),
     )
     .await;
+    assert_eq!(row, (false, "pending".to_owned(), 0));
 }
 
 #[tokio::test]

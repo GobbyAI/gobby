@@ -370,8 +370,8 @@ async fn maintenance_writes_require_operator_admission() {
         }));
     let repair_intent = has_repair_intent(&db).await;
     let prior_job = request(&router, Method::GET, JOB_STATUS).await;
-    // Use invalid queries for every authority row so an absent gate can be observed
-    // on all six routes without letting the first request start a competing job.
+    // Malformed queries exercise each handler without starting a competing job.
+    // Missing, well-formed project IDs have a separate Python parity test.
     let operator_controls = [
         (
             "/api/memories/reconcile?dry_run=invalid",
@@ -410,13 +410,17 @@ async fn maintenance_writes_require_operator_admission() {
             }
         }
     }
-    assert!(differences.is_empty(), "{}", differences.join("\n"));
-    assert_eq!(has_repair_intent(&db).await, repair_intent);
-    assert_eq!(request(&router, Method::GET, JOB_STATUS).await, prior_job);
+    if has_repair_intent(&db).await != repair_intent {
+        differences.push("a refused call changed SQL repair intent".into());
+    }
+    if request(&router, Method::GET, JOB_STATUS).await != prior_job {
+        differences.push("a refused call changed graph job status".into());
+    }
     {
         let effects = vectors.state.lock().expect("mock state");
-        assert_eq!(effects.embedding_calls, 0);
-        assert!(effects.mutations.is_empty());
+        if effects.embedding_calls != 0 || !effects.mutations.is_empty() {
+            differences.push("a refused call touched the embedding or vector service".into());
+        }
     }
 
     let api_key = Admission::Admitted(Caller::ApiKey {
@@ -426,11 +430,13 @@ async fn maintenance_writes_require_operator_admission() {
     });
     for (path, handler_status) in operator_controls {
         let (status, body) = request_as(&router, Method::POST, path, Some(api_key.clone())).await;
-        assert_eq!(status, handler_status, "ApiKey control {path}: {body:?}");
-        assert!(
-            body.expect("handler reply").get("detail").is_some(),
-            "{path}"
-        );
+        if status != handler_status
+            || !body
+                .as_ref()
+                .is_some_and(|body| body.get("detail").is_some())
+        {
+            differences.push(format!("ApiKey control {path}: {status} {body:?}"));
+        }
     }
     let (status, body) = request_as(
         &router,
@@ -441,9 +447,14 @@ async fn maintenance_writes_require_operator_admission() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "Browser control: {body:?}");
+    if status != StatusCode::OK {
+        differences.push(format!("Browser control: {status} {body:?}"));
+    }
     let (status, body) = post(&router, "/api/memories/reconcile?dry_run=true").await;
-    assert_eq!(status, StatusCode::OK, "operator control: {body:?}");
+    if status != StatusCode::OK {
+        differences.push(format!("BreakGlass control: {status} {body:?}"));
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
 #[derive(Default)]
@@ -803,6 +814,9 @@ async fn reconcile_and_reindex_match_python() {
     assert_eq!(interrupted["qdrant"]["missing_embedded"], 0);
     assert_eq!(interrupted["qdrant"]["errors"], 1);
     assert_eq!(interrupted["qdrant"]["orphans_deleted"], 1);
+    let public = interrupted.to_string();
+    assert!(!public.contains("fixture fault"), "{public}");
+    assert!(!public.contains(&vectors.base), "{public}");
     {
         let mut state = vectors.state.lock().expect("mock state");
         assert!(state.points.is_empty());
@@ -954,6 +968,44 @@ async fn successful_report(router: &Router, path: &str) -> Value {
     let (status, body) = post(router, path).await;
     assert_eq!(status, StatusCode::OK, "{path}: {body:?}");
     body.expect("maintenance report JSON")
+}
+
+#[tokio::test]
+async fn reindex_losing_its_lease_leaves_vectors_and_repair_intent_untouched() {
+    let db = Arc::new(database().await);
+    execute(&db, SEED).await;
+    execute(&db, "UPDATE memories SET vector_needs_reindex = true").await;
+    let vectors = Vectors::start(Arc::clone(&db), &[ORPHAN]).await;
+    let (router, context) = fixture(&db, Some(&vectors)).await;
+    let gate = Arc::new(EmbeddingGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    vectors.state.lock().expect("mock state").gate = Some(Arc::clone(&gate));
+
+    let run = tokio::spawn(async move {
+        post(
+            &router,
+            &format!("/api/memories/embeddings/reindex?project_id={PROJECT}"),
+        )
+        .await
+    });
+    gate.wait_for_embedding().await;
+    context.serve_pool().expect("fixture pool").revoke_fence();
+    gate.release.add_permits(1);
+
+    let (status, body) = timeout(BUDGET, run)
+        .await
+        .expect("reindex finishes after lease loss")
+        .expect("join reindex request");
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let report = body.expect("reindex failure report");
+    assert_eq!(report["success"], false, "{report}");
+    assert!(has_repair_intent(&db).await);
+    let state = vectors.state.lock().expect("mock state");
+    assert_eq!(state.embedding_calls, 1);
+    assert_eq!(state.points, BTreeSet::from([ORPHAN.to_owned()]));
+    assert!(state.mutations.is_empty(), "{:?}", state.mutations);
 }
 
 #[tokio::test]

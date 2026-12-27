@@ -1,11 +1,13 @@
 use std::fs;
 
+use gobby_test_support::full_daemon::SeedContext;
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
     GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_PROJECT_ID,
 };
-use crate::mcp_gw2_agent::CALL_PATH;
+use crate::mcp_gw2_agent::{CALL_PATH, assert_blocked, post};
+use crate::mcp_gw2_harness::create_rule;
 
 const STATS: &str = "memory_stats";
 const RECORDS: &str = "gobby-memory";
@@ -19,7 +21,90 @@ const MAINTENANCE_WRITES: [&str; 6] = [
     "/api/memories/graph/clear",
 ];
 
+#[test]
+fn native_mem2_writes_obey_gateway_policy_before_dispatch() {
+    const RULE: &str = "fixture-block-memory-maintenance";
+    let writes = [
+        "densify_knowledge_graph_cooccurrence",
+        "rebuild_crossrefs",
+        "rebuild_knowledge_graph",
+        "recluster_knowledge_graph_entities",
+        "reindex_embeddings",
+    ];
+    let keys = writes.map(|tool| format!("{RECORDS}:{tool}"));
+    let daemon = memory_serve(false, &keys.each_ref().map(String::as_str));
+    let agent = daemon.agent_session(SEED_PROJECT_ID);
+    create_rule(
+        &daemon,
+        RULE,
+        json!({
+            "event": "before_tool",
+            "when": format!(
+                "tool_input.get('server_name') == '{RECORDS}' and tool_input.get('tool_name') in {writes:?}"
+            ),
+            "effects": [{"type": "block", "reason": "Fixture denies memory maintenance"}],
+        }),
+    );
+    for name in writes {
+        let answer = post(
+            &daemon,
+            CALL_PATH,
+            &agent.headers(),
+            &json!({"server_name": RECORDS, "tool_name": name, "arguments": {}}),
+        );
+        assert_blocked(&answer, RULE);
+        assert!(!ran_in_python(&daemon, RECORDS, name), "{name} relayed");
+    }
+    daemon.teardown();
+}
+
+#[test]
+fn memory_maintenance_missing_project_matches_worker() {
+    let missing = uuid::Uuid::new_v4();
+    let paths = [
+        "/api/memories/embeddings/reindex",
+        "/api/memories/crossrefs/rebuild",
+        "/api/memories/invalidate",
+    ];
+    let exercise = |native| {
+        let daemon = memory_serve(native, &[]);
+        let results = paths.map(|path| {
+            daemon.request(
+                "POST",
+                &format!("{path}?project_id={missing}"),
+                operator(&daemon),
+                json!({}),
+            )
+        });
+        daemon.teardown();
+        results
+    };
+    let worker = exercise(false);
+    let native = exercise(true);
+    // The Python crossref query permits an absent UUID, and index invalidation
+    // allows an empty scoped clear. Embedding reindex uses project write admission
+    // when configured with a fenced vector store.
+    assert_eq!(worker[1].0, 200, "crossrefs: {:?}", worker[1]);
+    assert_eq!(worker[2].0, 200, "invalidate: {:?}", worker[2]);
+    let differences = paths
+        .into_iter()
+        .zip(worker.iter().zip(&native))
+        .filter_map(|(path, (worker, native))| {
+            (worker.0 != native.0).then(|| format!("{path}: worker {worker:?}, Native {native:?}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
 fn memory_serve(native: bool, tools: &[&str]) -> GatewayHarness {
+    memory_serve_seeded(native, tools, |_| Ok(()))
+}
+
+fn memory_serve_seeded(
+    native: bool,
+    tools: &[&str],
+    seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
+) -> GatewayHarness {
     GatewayHarness::start_with_native_tools(
         HarnessOptions {
             configure: Some(Box::new(move |context| {
@@ -34,7 +119,7 @@ fn memory_serve(native: bool, tools: &[&str]) -> GatewayHarness {
                     bootstrap["front_door"]["routes"]["memory"] = json!("native");
                     fs::write(path, bootstrap.to_string()).map_err(|error| error.to_string())?;
                 }
-                Ok(())
+                seed(context)
             })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
             native_mount: true,
@@ -42,6 +127,68 @@ fn memory_serve(native: bool, tools: &[&str]) -> GatewayHarness {
         },
         tools,
     )
+}
+
+#[test]
+fn memory_recovery_has_one_owner_for_each_serve_selection() {
+    let mut differences = Vec::new();
+    for (label, native_http, tools, expected_prefix) in [
+        ("Proxy", false, &[][..], "gobby-hub-"),
+        ("HTTP only", true, &[][..], "gobby-gdaemon"),
+        (
+            "MCP only",
+            false,
+            &["gobby-memory:memory_stats"][..],
+            "gobby-gdaemon",
+        ),
+        (
+            "both Native",
+            true,
+            &["gobby-memory:memory_stats"][..],
+            "gobby-gdaemon",
+        ),
+    ] {
+        let daemon = memory_serve_seeded(native_http, tools, |context| {
+            let mut connection = postgres::Client::connect(context.database_url, postgres::NoTls)
+                .map_err(|error| error.to_string())?;
+            connection
+                .batch_execute(
+                    "CREATE TABLE fixture_memory_recovery (writer text NOT NULL);
+                     CREATE FUNCTION fixture_record_memory_recovery() RETURNS trigger
+                     LANGUAGE plpgsql AS $$ BEGIN
+                         INSERT INTO fixture_memory_recovery (writer)
+                         VALUES (current_setting('application_name'));
+                         RETURN NEW;
+                     END; $$;
+                     CREATE TRIGGER fixture_record_memory_recovery
+                     AFTER UPDATE ON memory_dream_runs FOR EACH ROW
+                     WHEN (OLD.status = 'running' AND NEW.status = 'interrupted')
+                     EXECUTE FUNCTION fixture_record_memory_recovery();",
+                )
+                .map_err(|error| error.to_string())?;
+            connection
+                .execute(
+                    "INSERT INTO memory_dream_runs (id, project_id, status)
+                     VALUES (gen_random_uuid(), $1::text::uuid, 'running')",
+                    &[&SEED_PROJECT_ID],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        });
+        // The worker harness waits for its first post-recovery periodic call.
+        let writers: Vec<String> = daemon
+            .query("SELECT writer FROM fixture_memory_recovery", &[])
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        if !matches!(writers.as_slice(), [writer] if writer.starts_with(expected_prefix)) {
+            differences.push(format!(
+                "{label}: expected one {expected_prefix} writer, got {writers:?}"
+            ));
+        }
+        daemon.teardown();
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
 fn operator(daemon: &GatewayHarness) -> Value {
@@ -182,16 +329,21 @@ fn native_memory_backup_uses_the_verified_dispatch_project() {
         .join("backups")
         .join(SEED_PROJECT_ID)
         .join("memories.jsonl");
+    let foreign_target = home
+        .join("backups")
+        .join(&foreign_project)
+        .join("memories.jsonl");
     let caller_path = home.join("caller-chosen.jsonl");
-    let (_, refused) = tool(
-        &daemon,
-        RECORDS,
-        "backup_memories",
-        json!({"path": caller_path, "project_id": foreign_project}),
-    );
-    assert_ne!(refused["success"], true, "{refused}");
-    assert!(!caller_path.exists());
-    assert!(!target.exists());
+    for arguments in [
+        json!({"path": caller_path}),
+        json!({"project_id": foreign_project}),
+    ] {
+        let (_, refused) = tool(&daemon, RECORDS, "backup_memories", arguments.clone());
+        assert_ne!(refused["success"], true, "{arguments}: {refused}");
+        for path in [&caller_path, &target, &foreign_target] {
+            assert!(!path.exists(), "{arguments} created {}", path.display());
+        }
+    }
 
     let (status, body) = tool(&daemon, RECORDS, "backup_memories", json!({}));
     assert_eq!(status, 200, "{body}");

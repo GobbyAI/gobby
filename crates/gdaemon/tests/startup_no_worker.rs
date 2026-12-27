@@ -1121,25 +1121,28 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
             get_with_headers(port, "/api/memories?limit=invalid", &headers)
                 .context("the memory route did not answer")
         };
+        let mut differences = Vec::new();
         if native {
-            let (status, body) = request_with_headers(port, "POST", "/api/memories/reconcile", "")
-                .context("the unauthenticated maintenance route did not answer")?;
-            assert_eq!(status, 401, "{body}");
-            assert_ne!(body["code"], "memory_unavailable", "{body}");
+            let refused = request_with_headers(port, "POST", "/api/memories/reconcile", "");
+            if !matches!(&refused, Some((401, body)) if body["code"] != "memory_unavailable") {
+                differences.push(format!(
+                    "unauthenticated maintenance before readiness: {refused:?}"
+                ));
+            }
         }
         let (status, body) = records()?;
-        assert_eq!(status, 503, "{body}");
         if native {
-            assert_eq!(body["code"], "memory_unavailable", "{body}");
-            assert!(body.get("backend").is_none(), "{body}");
             let public = body.to_string();
-            assert!(!public.contains("127.0.0.1"), "{public}");
-            assert!(
-                !public.contains(root.path().to_string_lossy().as_ref()),
-                "{public}"
-            );
-        } else {
-            assert_eq!(body["backend"]["state"], "down", "{body}");
+            if status != 503
+                || body["code"] != "memory_unavailable"
+                || body.get("backend").is_some()
+                || public.contains("127.0.0.1")
+                || public.contains(root.path().to_string_lossy().as_ref())
+            {
+                differences.push(format!("Native records before readiness: {status} {body}"));
+            }
+        } else if status != 503 || body["backend"]["state"] != "down" {
+            differences.push(format!("Proxy records before readiness: {status} {body}"));
         }
         lock.commit()?;
         wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
@@ -1152,9 +1155,17 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                 &[&orphan],
             )?
             .get(0);
-        assert_eq!(status, if native { "interrupted" } else { "running" });
-        assert_eq!(records()?.0, if native { 422 } else { 503 });
+        if status != if native { "interrupted" } else { "running" } {
+            differences.push(format!("orphan after recovery (Native {native}): {status}"));
+        }
+        let (status, body) = records()?;
+        if status != if native { 422 } else { 503 } {
+            differences.push(format!(
+                "records after recovery (Native {native}): {status} {body}"
+            ));
+        }
         assert!(!root.path().join("backend-started").exists());
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
     }
     Ok(())
 }
@@ -1191,29 +1202,35 @@ fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
             &[&expired, &project],
         )?;
         let root = memory_fixture_root(run.url(), native)?;
+        let started = Instant::now();
         let mut served = boot(&root, "memory-retention-composition");
         let port = root.ports.http;
-        wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
-            row["restart_recovery_pending"] == false
-        })
-        .map_err(anyhow::Error::msg)?;
-
         let mut purged = || {
             database
                 .query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])
                 .expect("read the isolated retention fixture")
                 .is_none()
         };
-        let started = Instant::now();
-        let result = wait_for_row_matching(&mut served, port, window, |_| purged());
+        let mut recovered = false;
+        let result = wait_for_row_matching(
+            &mut served,
+            port,
+            window.saturating_sub(started.elapsed()),
+            |row| {
+                recovered |= row["restart_recovery_pending"] == false;
+                recovered && purged()
+            },
+        );
         if native {
             assert!(
                 result.is_ok(),
                 "Native did not purge the due row: {result:?}"
             );
-            window = started.elapsed() + Duration::from_millis(100);
+            let boot_to_purge = started.elapsed();
+            window = (boot_to_purge * 2).max(boot_to_purge + Duration::from_secs(2));
         } else {
             assert!(served.exited().is_none(), "{}", served.stderr());
+            assert!(recovered, "Proxy startup did not recover: {result:?}");
             assert!(result.is_err() && !purged(), "Proxy purged the due row");
         }
     }
