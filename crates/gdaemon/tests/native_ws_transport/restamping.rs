@@ -1,7 +1,8 @@
 use super::{
     AnyKey, AuthState, BTreeMap, BackendState, DIRECT, FAMILIES, FrontDoor, FrontDoorState,
-    Harness, LOOPBACK, Leg, Message, PUBLISH, RouteTable, SECRET, StatusCode, api_key_format,
-    private_request, ready_frame, serve_front_door, settings, stub_bridge, subscribe_op, within,
+    Harness, LOOPBACK, Leg, Message, PUBLISH, RouteTable, SECRET, StatusCode, StreamExt,
+    api_key_format, private_request, ready_frame, serve_front_door, settings, stub_bridge,
+    subscribe_op, within,
 };
 use crate::terminal_family_inventory::publish_inventory_state;
 use gobby_client::app::Workspace;
@@ -12,11 +13,13 @@ use gobby_daemon::websocket::registry::ClaimMatch;
 use gobby_terminals::ws::{TerminalHandle, TerminalLease};
 use gobby_terminals::ws_protocol::{
     TERMINAL_LIST_MAX_ENCODED_BYTES, TERMINAL_WS_FRAGMENT_MAX_REASSEMBLY_BYTES,
-    TERMINAL_WS_FRAGMENT_MAX_WRAPPED_BYTES, fragment_event,
+    TERMINAL_WS_FRAGMENT_MAX_WRAPPED_BYTES, TERMINAL_WS_FRAGMENT_REASSEMBLY_TIMEOUT,
+    fragment_event,
 };
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const FAMILY: &str = "terminal_ws";
@@ -847,5 +850,343 @@ async fn overbound_workspace_stream_resyncs_only_subscribers_and_drops_its_tail(
         .await
         .expect("gclient event"),
         DaemonEvent::Message(marker),
+    );
+}
+
+/// The agreed limit on unfinished fragment sets per worker binding.
+const OPEN_SETS: usize = 16;
+const OTHER_PROJECT: &str = "44444444-4444-4444-8444-444444444444";
+
+/// A fragmented event for one of many other workspaces in `OTHER_PROJECT`.
+fn other_workspace(index: usize) -> (String, Vec<Value>) {
+    let workspace = Uuid::from_u128(1_000 + index as u128).to_string();
+    let mut wire: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/terminal_ws_golden/workspace_event.json"
+    ))
+    .expect("workspace event fixture");
+    wire["daemon_epoch"] = json!(PYTHON_EPOCH);
+    wire["seq"] = json!(PYTHON_SEQ);
+    wire["workspace_id"] = json!(workspace);
+    wire["project_id"] = json!(OTHER_PROJECT);
+    let filter =
+        json!({"type": "workspace_event", "workspace_id": workspace, "project_id": OTHER_PROJECT});
+    let ops: Vec<_> = fragment_event(
+        "workspace_event",
+        &workspace,
+        &workspace,
+        PYTHON_SEQ,
+        wire.to_string().as_bytes(),
+    )
+    .expect("split the other workspace's event")
+    .into_iter()
+    .map(|frame| publication(&filter, frame.to_string()))
+    .collect();
+    assert_eq!(ops.len(), 2, "one opening and one closing fragment");
+    (workspace, ops)
+}
+
+/// One attached gclient, and one raw subscriber that wants only `agent_event`.
+async fn attached_with_bystander() -> (Fixture, Value, super::Public, Leg) {
+    let mut fixture = connect(RouteBackend::Native).await;
+    let stamp = inventory_stamp(&fixture.client).await;
+    attach_workspace(
+        &fixture.harness,
+        &fixture.door,
+        &fixture.client,
+        &mut fixture.leg,
+        &stamp,
+    )
+    .await;
+    let (bystander, leg) = super::admit_at(&mut fixture.harness, fixture.address, DIRECT).await;
+    publish(
+        &fixture.harness,
+        &fixture.door,
+        json!([subscribe_op(leg.id(), &["agent_event"])]),
+    )
+    .await;
+    (fixture, stamp, bystander, leg)
+}
+
+#[tokio::test]
+async fn misordered_or_undecodable_sets_disconnect_nobody() {
+    let (fixture, _, _bystander, _leg) = attached_with_bystander().await;
+    let (_, mut events) = fixture.client.subscribe();
+    let marker: Value = serde_json::from_str(MARKER).expect("marker JSON");
+
+    // The tail skips an index, which drops the set. The correct tail then has
+    // no open set, so it is dropped too. No set stays open to expire later.
+    let (_, ordered) = workspace_fragments(PYTHON_SEQ, 1);
+    let mut skipped = ordered[1].clone();
+    let mut frame: Value =
+        serde_json::from_str(skipped["frames"][0].as_str().expect("wire fragment"))
+            .expect("fragment envelope");
+    frame["fragment_index"] = json!(2);
+    skipped["frames"][0] = json!(frame.to_string());
+    publish(
+        &fixture.harness,
+        &fixture.door,
+        json!([ordered[0], skipped, ordered[1]]),
+    )
+    .await;
+    publish(
+        &fixture.harness,
+        &fixture.door,
+        json!([publication(&marker, MARKER.into())]),
+    )
+    .await;
+    assert_eq!(
+        within(
+            "a misordered set neither reaches nor closes gclient",
+            events.recv()
+        )
+        .await
+        .expect("gclient event"),
+        DaemonEvent::Message(marker.clone()),
+        "misordered set"
+    );
+
+    // Every envelope is valid, but the rebuilt event is not JSON.
+    let (_, valid) = workspace_fragments(PYTHON_SEQ + 1, 1);
+    let mut broken = serde_json::to_vec(&json!({"workspace_id": WORKSPACE})).expect("event");
+    broken.pop();
+    for frame in fragment_event(
+        "workspace_event",
+        WORKSPACE,
+        WORKSPACE,
+        PYTHON_SEQ + 1,
+        &broken,
+    )
+    .expect("split the truncated event")
+    {
+        publish(
+            &fixture.harness,
+            &fixture.door,
+            json!([publication(&valid[0]["filter"], frame.to_string())]),
+        )
+        .await;
+    }
+    publish(
+        &fixture.harness,
+        &fixture.door,
+        json!([publication(&marker, MARKER.into())]),
+    )
+    .await;
+    assert_eq!(
+        within(
+            "an undecodable event neither reaches nor closes gclient",
+            events.recv()
+        )
+        .await
+        .expect("gclient event"),
+        DaemonEvent::Message(marker),
+        "undecodable event"
+    );
+}
+
+#[tokio::test]
+async fn one_set_too_many_drops_only_the_oldest_and_the_open_sets_complete() {
+    let (mut fixture, stamp, mut bystander, _leg) = attached_with_bystander().await;
+    let (holder, mut holder_leg) = live_client(&mut fixture.harness, fixture.address).await;
+    attach_workspace_selected(
+        &fixture.harness,
+        &fixture.door,
+        &holder,
+        &mut holder_leg,
+        &stamp,
+        &format!("workspace_event:project_id={OTHER_PROJECT}"),
+    )
+    .await;
+    let (_, mut events) = fixture.client.subscribe();
+    let (_, mut held) = holder.subscribe();
+    let marker: Value = serde_json::from_str(MARKER).expect("marker JSON");
+    let (_, oldest) = workspace_fragments(PYTHON_SEQ, 1);
+    let others: Vec<_> = (0..OPEN_SETS).map(other_workspace).collect();
+    publish(&fixture.harness, &fixture.door, json!([oldest[0]])).await;
+    let opening = others.iter().map(|(_, ops)| ops[0].clone()).collect();
+    publish(&fixture.harness, &fixture.door, Value::Array(opening)).await;
+    publish(&fixture.harness, &fixture.door, json!([oldest[1]])).await;
+    let evicted = within("the evicted set's subscriber resyncs", events.recv())
+        .await
+        .expect("gclient event");
+    assert!(
+        matches!(evicted, DaemonEvent::Disconnected { .. }),
+        "the oldest of {} sets must be lost: {evicted:?}",
+        OPEN_SETS + 1
+    );
+
+    let closing = others.iter().map(|(_, ops)| ops[1].clone()).collect();
+    publish(&fixture.harness, &fixture.door, Value::Array(closing)).await;
+    let mut previous = stamp["seq"].as_u64().expect("inventory sequence");
+    for (workspace, _) in &others {
+        let event = match within("every set within the limit completes", held.recv())
+            .await
+            .expect("gclient event")
+        {
+            DaemonEvent::Workspace(event) => event,
+            other => panic!("the open set for {workspace} was disturbed: {other:?}"),
+        };
+        assert_eq!(&event.workspace_id, workspace);
+        assert_eq!(event.daemon_epoch, stamp["daemon_epoch"]);
+        assert!(previous < event.seq);
+        previous = event.seq;
+    }
+    publish(
+        &fixture.harness,
+        &fixture.door,
+        json!([publication(&marker, MARKER.into())]),
+    )
+    .await;
+    assert_eq!(
+        bystander.text("unrelated subscriber stays connected").await,
+        MARKER
+    );
+}
+
+#[tokio::test]
+async fn an_expired_set_resyncs_its_subscriber_and_never_completes() {
+    let (mut fixture, stamp, mut bystander, _leg) = attached_with_bystander().await;
+    let (status, mut events) = fixture.client.subscribe();
+    let marker: Value = serde_json::from_str(MARKER).expect("marker JSON");
+    let (_, late) = workspace_fragments(PYTHON_SEQ, 1);
+    let opened = Instant::now();
+    publish(&fixture.harness, &fixture.door, json!([late[0]])).await;
+
+    // Nothing else is published while the set ages, so only a timer can close
+    // the subscriber. `within` allows 5 s, which is the age limit itself.
+    let grace = TERMINAL_WS_FRAGMENT_REASSEMBLY_TIMEOUT + Duration::from_secs(5);
+    let first = match tokio::time::timeout(grace, events.recv()).await {
+        Ok(event) => event.expect("gclient event"),
+        Err(_) => {
+            // Without a close, the marker shows that the socket is still open.
+            publish(
+                &fixture.harness,
+                &fixture.door,
+                json!([publication(&marker, MARKER.into())]),
+            )
+            .await;
+            within("gclient still reads its socket", events.recv())
+                .await
+                .expect("gclient event")
+        }
+    };
+    assert!(
+        matches!(first, DaemonEvent::Disconnected { .. }),
+        "the age limit alone must close the subscriber, got {first:?}"
+    );
+    assert!(
+        opened.elapsed() >= TERMINAL_WS_FRAGMENT_REASSEMBLY_TIMEOUT,
+        "the subscriber must not lose its socket before the age limit"
+    );
+
+    reconnect(&mut fixture, status.generation).await;
+    attach_workspace(
+        &fixture.harness,
+        &fixture.door,
+        &fixture.client,
+        &mut fixture.leg,
+        &stamp,
+    )
+    .await;
+    let (_, mut recovered) = fixture.client.subscribe();
+    publish(
+        &fixture.harness,
+        &fixture.door,
+        json!([late[1], publication(&marker, MARKER.into())]),
+    )
+    .await;
+    assert_eq!(
+        within("the late fragment completes nothing", recovered.recv())
+            .await
+            .expect("gclient event"),
+        DaemonEvent::Message(marker),
+    );
+    assert_eq!(
+        bystander.text("unrelated subscriber stays connected").await,
+        MARKER
+    );
+}
+
+#[tokio::test]
+async fn several_overbound_events_close_each_affected_socket_once() {
+    let (mut fixture, stamp, mut bystander, _leg) = attached_with_bystander().await;
+    let (mut affected, affected_leg) =
+        super::admit_at(&mut fixture.harness, fixture.address, DIRECT).await;
+    let selector = format!("workspace_event:workspace_id={WORKSPACE}");
+    publish(
+        &fixture.harness,
+        &fixture.door,
+        json!([subscribe_op(affected_leg.id(), &[&selector])]),
+    )
+    .await;
+    let (status, mut events) = fixture.client.subscribe();
+    let marker: Value = serde_json::from_str(MARKER).expect("marker JSON");
+    let filter = json!({"type": "workspace_event", "workspace_id": WORKSPACE});
+    let mut crossing = Vec::new();
+    for sequence in [PYTHON_SEQ, PYTHON_SEQ + 1] {
+        let mut frames = oversized_fragments();
+        for frame in &mut frames {
+            frame["message_seq"] = json!(sequence);
+        }
+        frames.pop();
+        let over = frames.pop().expect("fragment that crosses the byte cap");
+        for frame in frames {
+            publish(
+                &fixture.harness,
+                &fixture.door,
+                json!([publication(&filter, frame.to_string())]),
+            )
+            .await;
+        }
+        crossing.push(publication(&filter, over.to_string()));
+    }
+    // Both events cross the byte cap in one request, before any reconnect.
+    publish(&fixture.harness, &fixture.door, Value::Array(crossing)).await;
+    let close = affected
+        .next("over-bound events close the raw subscriber")
+        .await;
+    assert!(
+        matches!(&close, Message::Close(Some(frame)) if frame.code == super::CloseCode::Restart),
+        "expected one retryable close before any fragment reached the socket"
+    );
+    let after = within("the raw stream ends after its close", affected.ws.next()).await;
+    assert!(
+        !matches!(after, Some(Ok(_))),
+        "nothing may follow the one close"
+    );
+    let lost = within("over-bound events disconnect gclient", events.recv())
+        .await
+        .expect("gclient event");
+    assert!(matches!(lost, DaemonEvent::Disconnected { .. }));
+
+    reconnect(&mut fixture, status.generation).await;
+    attach_workspace(
+        &fixture.harness,
+        &fixture.door,
+        &fixture.client,
+        &mut fixture.leg,
+        &stamp,
+    )
+    .await;
+    publish(
+        &fixture.harness,
+        &fixture.door,
+        json!([publication(&marker, MARKER.into())]),
+    )
+    .await;
+    // The same receiver saw the first disconnect, so a second would show here.
+    within("the recovered client reads up to the marker", async {
+        loop {
+            match events.recv().await.expect("gclient event") {
+                DaemonEvent::Message(message) if message == marker => break,
+                DaemonEvent::Disconnected { .. } => panic!("a second disconnect for one outage"),
+                DaemonEvent::Workspace(_) => panic!("a lost event was delivered"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        bystander.text("unrelated subscriber stays connected").await,
+        MARKER
     );
 }
