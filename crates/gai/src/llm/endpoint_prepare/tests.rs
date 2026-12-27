@@ -53,6 +53,8 @@ struct Server {
     fault: Option<(&'static str, Fault)>,
     log: Vec<String>,
     seen: Vec<(String, Option<String>)>,
+    /// How often a sealed secret was to be opened.
+    opened: usize,
 }
 
 #[derive(Default)]
@@ -200,8 +202,8 @@ impl AiHost for Fixture {
     }
 }
 
-/// Opens no sealed secret.
-struct Locked;
+/// Opens no sealed secret, and counts the tries.
+struct Locked(Arc<Fixture>);
 
 impl SecretSource for Locked {
     fn open_sealed<'a>(
@@ -209,6 +211,7 @@ impl SecretSource for Locked {
         _: &'a str,
         _: &'a [u8],
     ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
+        self.0.server().opened += 1;
         Box::pin(async { Err(SecretError::Undecryptable) })
     }
 
@@ -262,7 +265,7 @@ fn rig(protocol: &str, model: &str, extra: &[(&str, &str)]) -> Rig {
     let (config, receiver) = watch::channel(Some(snapshot(protocol, model, extra)));
     let host = Arc::new(Fixture::default());
     host.server().models = vec!["wanted", "other"];
-    let state = AiState::new(receiver, Arc::new(Locked), host.clone());
+    let state = AiState::new(receiver, Arc::new(Locked(host.clone())), host.clone());
     Rig {
         host,
         state,
@@ -582,7 +585,7 @@ async fn a_response_that_never_ends_is_cut_off() {
 #[tokio::test]
 async fn a_configured_key_that_cannot_be_read_sends_no_request() {
     for protocol in PROTOCOLS {
-        for key in [LOCKED, LOST] {
+        for (key, opened) in [(LOCKED, 1), (LOST, 0)] {
             let rig = rig(protocol, "wanted", &[("api_key", key)]);
             assert_eq!(
                 rig.model("endpoint:fixture").await,
@@ -590,6 +593,7 @@ async fn a_configured_key_that_cannot_be_read_sends_no_request() {
                 "{protocol} {key}"
             );
             assert!(rig.log().is_empty(), "{protocol} {key}");
+            assert_eq!(rig.host.server().opened, opened, "{protocol} {key}");
         }
     }
 }

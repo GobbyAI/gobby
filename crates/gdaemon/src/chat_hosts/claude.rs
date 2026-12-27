@@ -7,11 +7,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use gobby_ai::AiState;
+use gobby_ai::llm::endpoint_prepare;
 use gobby_chat::hosts::claude::ports::{
-    ClaudePort, ClaudeProcess, Paged, PreparedModel, StagedContext,
+    ClaudePort, ClaudeProcess, Paged, PreparedEndpoint, PreparedModel, StagedContext,
 };
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy};
 use gobby_chat::ws_turn::TurnIdentity;
+use gobby_core::acp::ChildEnvironment;
 use gobby_core::config::context_delivery::page_room;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -35,8 +37,6 @@ use crate::nodes::agents::provider_env::allowed_ambient;
 pub const NO_CLI: &str = "The Claude CLI was not found";
 pub const NO_GMCP: &str = "The managed gmcp helper was not found";
 pub const NO_FOLDER: &str = "The chat's working directory is not an existing absolute folder";
-pub const LOCAL_MODEL: &str = "Model 'local' has been removed; replace it with 'endpoint:<name>'";
-pub const ENDPOINT_MODEL: &str = "Claude chats cannot use a generation endpoint yet";
 /// Given to the CLI as the key of an endpoint without one, so that it does not use the user's
 /// own sign-in there. It is no secret.
 pub const NO_ENDPOINT_KEY: &str = "gobby-endpoint-without-key";
@@ -51,6 +51,9 @@ pub const NOT_PAGED: &str = "The chat's context could not be split into pages";
 const PROMPT: &str = "You are Gobby, a helpful AI coding assistant.";
 /// The label of every context part. Python names some of them.
 const PART: &str = "response.context";
+/// Where the session keeps the local endpoint its model runs on, and what was observed there.
+const LOCAL_ROUTE: &str = "_local_context_route";
+const LOCAL_OBSERVATION: &str = "_local_context_observation";
 
 pub struct ClaudeChatPort {
     pub pool: Arc<Pool>,
@@ -72,22 +75,10 @@ fn refused(text: &'static str) -> String {
     text.into()
 }
 
-fn model_refusal(model: &str) -> Option<&'static str> {
-    if model == "local" {
-        Some(LOCAL_MODEL)
-    } else {
-        model.starts_with("endpoint:").then_some(ENDPOINT_MODEL)
-    }
-}
-
-fn plain(model: &str) -> Result<PreparedModel, &'static str> {
-    match model_refusal(model) {
-        Some(refusal) => Err(refusal),
-        None => Ok(PreparedModel {
-            name: model.into(),
-            endpoint: None,
-        }),
-    }
+fn child(env: BTreeMap<String, String>) -> ChildEnvironment {
+    env.into_iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect()
 }
 
 /// The entries of a queue. Nothing if one of them is malformed.
@@ -202,32 +193,50 @@ impl ClaudeChatPort {
         Some((target.session_id.parse().ok()?, scope))
     }
 
-    fn inputs(
+    /// The CLI's variables from the daemon. On an endpoint it gets that endpoint's address and
+    /// key, and nothing of the daemon's own provider settings or sign-in.
+    fn environment(
         &self,
-        target: &TurnIdentity,
-        launch: &ProviderLaunch,
-    ) -> Result<ClaudeProcess, &'static str> {
-        let model = launch.model.as_deref().map(plain).transpose()?;
-        if !matches!(launch.sandbox.policy, SandboxPolicy::Disabled) {
-            return Err(SANDBOX);
-        }
-        if !launch.cwd.is_absolute() || !launch.cwd.is_dir() {
-            return Err(NO_FOLDER);
-        }
-        let mut env = allowed_ambient("claude", &self.ambient);
+        endpoint: Option<&endpoint_prepare::PreparedEndpoint>,
+    ) -> BTreeMap<String, String> {
+        let provider = if endpoint.is_some() { "" } else { "claude" };
+        let mut env = allowed_ambient(provider, &self.ambient);
         // A relative entry would be looked up in the chat's folder.
         let path = env.remove("PATH").unwrap_or_default();
         let path: Vec<&str> = path
             .split(':')
             .filter(|entry| Path::new(entry).is_absolute())
             .collect();
-        let path = path.join(":");
-        let cli_path = find_on_path(&path, "claude").ok_or(NO_CLI)?;
-        env.insert("PATH".into(), path);
-        let sign_in = "CLAUDE_CODE_OAUTH_TOKEN";
-        if let Some(token) = self.ambient.get(sign_in).filter(|token| !token.is_empty()) {
-            env.insert(sign_in.into(), token.clone());
+        env.insert("PATH".into(), path.join(":"));
+        let own = match endpoint {
+            Some(_) => "DISABLE_AUTOUPDATER",
+            None => "CLAUDE_CODE_OAUTH_TOKEN",
+        };
+        if let Some(value) = self.ambient.get(own).filter(|value| !value.is_empty()) {
+            env.insert(own.into(), value.clone());
         }
+        if let Some(endpoint) = endpoint {
+            let key = endpoint.key.as_deref().unwrap_or(NO_ENDPOINT_KEY);
+            env.insert("ANTHROPIC_BASE_URL".into(), endpoint.api_base.clone());
+            env.insert("ANTHROPIC_AUTH_TOKEN".into(), key.into());
+        }
+        env
+    }
+
+    /// Everything but the model. It refuses what it can before a model server is asked.
+    fn inputs(
+        &self,
+        target: &TurnIdentity,
+        launch: &ProviderLaunch,
+    ) -> Result<ClaudeProcess, &'static str> {
+        if !matches!(launch.sandbox.policy, SandboxPolicy::Disabled) {
+            return Err(SANDBOX);
+        }
+        if !launch.cwd.is_absolute() || !launch.cwd.is_dir() {
+            return Err(NO_FOLDER);
+        }
+        let env = self.environment(None);
+        let cli_path = find_on_path(&env["PATH"], "claude").ok_or(NO_CLI)?;
         let home = self.gobby_home.display().to_string();
         let gmcp = find_on_path(&format!("{home}/bin"), "gmcp").ok_or(NO_GMCP)?;
         let own = [
@@ -239,12 +248,9 @@ impl ClaudeChatPort {
         ];
         Ok(ClaudeProcess {
             cli_path,
-            model,
+            model: None,
             sandbox_prepare: None,
-            parent_env: env
-                .into_iter()
-                .map(|(name, value)| (name.into(), value.into()))
-                .collect(),
+            parent_env: child(env),
             env_overrides: Default::default(),
             required_env: own.map(|(name, value)| (name.into(), value.into())).into(),
             settings: None,
@@ -254,6 +260,94 @@ impl ClaudeChatPort {
             current_branch: None,
             worktree_path: None,
         })
+    }
+
+    async fn start(
+        &self,
+        target: &TurnIdentity,
+        launch: &ProviderLaunch,
+    ) -> Result<ClaudeProcess, &'static str> {
+        let mut inputs = self.inputs(target, launch)?;
+        let Some(model) = launch.model.as_deref() else {
+            self.store_route(target, None).await;
+            return Ok(inputs);
+        };
+        let (model, endpoint) = self.prepared(target, model).await?;
+        inputs.model = Some(model);
+        if endpoint.is_some() {
+            inputs.parent_env = child(self.environment(endpoint.as_ref()));
+        }
+        Ok(inputs)
+    }
+
+    /// Makes a model available and stores where it runs. A failure leaves the stored route
+    /// alone, because the old model goes on running.
+    async fn prepared(
+        &self,
+        target: &TurnIdentity,
+        model: &str,
+    ) -> Result<(PreparedModel, Option<endpoint_prepare::PreparedEndpoint>), &'static str> {
+        let Some(endpoint) = endpoint_prepare::prepare(&self.ai, model).await? else {
+            self.store_route(target, None).await;
+            let plain = PreparedModel {
+                name: model.into(),
+                endpoint: None,
+            };
+            return Ok((plain, None));
+        };
+        let mut observed = None;
+        if let (Some(route), Some(service)) = (&endpoint.route, self.ai.local_context()) {
+            service.refresh(route.clone()).await;
+            observed = service.get_observation(route).await;
+        }
+        let stored = endpoint.stored_route();
+        self.store_route(target, stored.map(|route| (route, json!(observed))))
+            .await;
+        let limit = observed.and_then(|observed| observed.effective_limit);
+        let prepared = PreparedModel {
+            name: endpoint.model.clone(),
+            endpoint: Some(PreparedEndpoint {
+                identity: endpoint.identity.value(),
+                is_local: endpoint.route.is_some(),
+                limit: limit.and_then(|limit| u64::try_from(limit).ok()),
+            }),
+        };
+        Ok((prepared, Some(endpoint)))
+    }
+
+    /// Stores the local route and its observation, or removes both. The chat runs without them,
+    /// so a failure is only logged.
+    async fn store_route(&self, target: &TurnIdentity, context: Option<(Value, Value)>) {
+        let lease = self.pool.capture_fence();
+        // The pool would run an unarmed transaction without its fence.
+        if !lease.is_armed_for(&self.pool) {
+            return;
+        }
+        let Some((session, scope)) = self.session(target) else {
+            return;
+        };
+        let change = self.pool.fenced_transaction(None, async |tx| {
+            if !owns(tx, session, scope).await? {
+                return Ok::<_, SessionVariableError>(());
+            }
+            let keys = [LOCAL_ROUTE, LOCAL_OBSERVATION];
+            mutate_in(tx, session, &keys, false, |variables| match &context {
+                Some((route, observation)) => {
+                    variables.insert(LOCAL_ROUTE.into(), route.clone());
+                    variables.insert(LOCAL_OBSERVATION.into(), observation.clone());
+                    ((), true)
+                }
+                None => {
+                    let route = variables.remove(LOCAL_ROUTE);
+                    let observation = variables.remove(LOCAL_OBSERVATION);
+                    ((), route.is_some() || observation.is_some())
+                }
+            })
+            .await
+        });
+        if lease.scope(change).await.is_err() {
+            tracing::warn!("The chat's local model route could not be stored");
+        }
     }
 
     /// The stored queue. Nothing if it cannot be read, is no list or is another chat's.
@@ -433,7 +527,7 @@ impl ClaudePort for ClaudeChatPort {
         target: &'a TurnIdentity,
         launch: &'a ProviderLaunch,
     ) -> BoxFut<'a, Result<ClaudeProcess, String>> {
-        Box::pin(async move { self.inputs(target, launch).map_err(refused) })
+        Box::pin(async move { self.start(target, launch).await.map_err(refused) })
     }
 
     /// The function that reads history does not exist yet. Until then the chat owes it.
@@ -491,20 +585,34 @@ impl ClaudePort for ClaudeChatPort {
 
     fn prepare<'a>(
         &'a self,
-        _target: &'a TurnIdentity,
+        target: &'a TurnIdentity,
         model: &'a str,
     ) -> BoxFut<'a, Result<PreparedModel, String>> {
-        Box::pin(async move { plain(model).map_err(refused) })
+        Box::pin(async move {
+            let (model, _) = self.prepared(target, model).await.map_err(refused)?;
+            Ok(model)
+        })
     }
 
+    /// An endpoint's model never gets the window of a Claude model with the same name. An
+    /// override only lowers what was observed on this machine.
     fn context_window<'a>(&'a self, model: &'a PreparedModel) -> BoxFut<'a, Option<u64>> {
         Box::pin(async move {
             let overrides = self.overrides.context_window_overrides().await.ok()?;
-            let window = match marked_override(&model.name, Some(&overrides)) {
-                Some(window) => window,
-                None => self.windows.context_window("claude", &model.name).await?,
+            let chosen = marked_override(&model.name, Some(&overrides));
+            let Some(endpoint) = &model.endpoint else {
+                let window = match chosen {
+                    Some(window) => window,
+                    None => self.windows.context_window("claude", &model.name).await?,
+                };
+                return u64::try_from(window).ok();
             };
-            u64::try_from(window).ok()
+            let chosen = chosen.and_then(|window| u64::try_from(window).ok());
+            if !endpoint.is_local {
+                return chosen;
+            }
+            let limit = endpoint.limit?;
+            Some(chosen.map_or(limit, |window| window.min(limit)))
         })
     }
 }
