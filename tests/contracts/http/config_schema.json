@@ -3317,6 +3317,16 @@
           "default": 120,
           "description": "Provider hook timeout in seconds emitted by supported installers."
         },
+        "hooks.terminal_probe_timeout_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 100,
+          "description": "Milliseconds a native hook may spend proving that its CLI runs in the pane it reports. Over it the stored pane stays as it is. Python does not read it."
+        },
         "http_body_drain_timeout_ms": {
           "type": "integer",
           "namespace": "http_body_drain_timeout_ms",

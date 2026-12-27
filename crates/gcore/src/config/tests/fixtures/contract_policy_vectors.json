@@ -2297,6 +2297,14 @@
       "removed": false
     },
     {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.terminal_probe_timeout_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": "restart_required",
       "export": "plain",
       "identityField": null,

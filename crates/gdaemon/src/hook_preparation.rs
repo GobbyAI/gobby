@@ -25,7 +25,7 @@ use gobby_ingress::{
 };
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::hook_rows::{CompactRecovery, HookMutationScope, HookRows};
-use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
+use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES};
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::ports::AutomaticTerminalRepair;
 use gobby_sessions::processor::Processor;
@@ -40,13 +40,14 @@ use gobby_workflows::{
     },
     event::{HookEvent, HookEventType, HookResponse, SessionSource},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::agent_workspaces::AgentWorkspaceBinding;
 use crate::front_door::hook_runtime::policy::SessionActivation;
 use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
+use crate::hook_handlers::session_start::terminal_owner::native::reported_pane::without_pane;
 use crate::hook_preparation_reads::read_preparation_selection;
 use crate::hook_receipt_settlement::settle_session_receipts;
 use crate::hook_startup_registration::HookStartupRegistration;
@@ -184,6 +185,7 @@ pub struct HookPreparationOwner<'a> {
     project: PassProject,
     processor: Option<&'a Processor>,
     transcript_folders: Option<&'a TranscriptFolders>,
+    proven_pane: Option<&'a ProvenPane>,
     /// This delivery's preparation brought its expired session back.
     revived: AtomicBool,
 }
@@ -205,8 +207,14 @@ impl<'a> HookPreparationOwner<'a> {
             project,
             processor: None,
             transcript_folders: None,
+            proven_pane: None,
             revived: AtomicBool::new(false),
         }
+    }
+
+    /// The proof a reported pane needs. Without it no reported pane is stored.
+    pub(crate) fn attach_proven_pane(&mut self, pane: &'a ProvenPane) {
+        self.proven_pane = Some(pane);
     }
 
     /// The configured transcript folders the transcript recheck discovers in.
@@ -632,9 +640,21 @@ impl PreparationOwner for HookPreparationOwner<'_> {
                     .data
                     .get("terminal_context")
                     .and_then(Value::as_object);
-                self.rows
-                    .backfill_terminal_context_in_scope(id, mutation_scope, context)
-                    .await
+                match (context, scope) {
+                    (Some(context), EpochScope::Local) => {
+                        return self
+                            .backfill_local(id, mutation_scope, context)
+                            .await?
+                            .map(|_| None)
+                            .ok_or(DispatchError::CallerScopeRefused);
+                    }
+                    // This host's kernel proves nothing about another machine's pane.
+                    _ => {
+                        self.rows
+                            .backfill_terminal_context_in_scope(id, mutation_scope, context)
+                            .await
+                    }
+                }
             } else {
                 let revived = self
                     .rows
@@ -664,6 +684,25 @@ impl PreparationOwner for HookPreparationOwner<'_> {
 }
 
 impl HookPreparationOwner<'_> {
+    /// Merges a local hook's terminal context, its pane only as far as the delivery proves it.
+    async fn backfill_local(
+        &self,
+        id: Uuid,
+        scope: HookMutationScope,
+        context: &Map<String, Value>,
+    ) -> Result<Option<SessionRow>, DispatchError> {
+        if let Some(pane) = self.proven_pane {
+            return pane
+                .backfill(self.rows, id, scope, context)
+                .await
+                .map_err(storage_unavailable);
+        }
+        self.rows
+            .backfill_terminal_context_in_scope(id, scope, Some(&without_pane(context)))
+            .await
+            .map_err(storage_unavailable)
+    }
+
     async fn recover_compact(
         &self,
         event: &mut HookEvent,

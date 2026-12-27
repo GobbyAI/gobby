@@ -299,7 +299,7 @@ impl NativeTerminalStore {
                 };
                 let previous = terminal.session_id.filter(|id| *id != row.id);
                 let held = if let Some(holder) = previous {
-                    held_by_other(tx, holder, row).await?
+                    held_by_other(tx, holder, row.project_id, row.machine_id).await?
                 } else {
                     false
                 };
@@ -393,13 +393,18 @@ async fn lock_admitted(
     .transpose()
 }
 
-async fn held_by_other(tx: &Transaction<'_>, holder: Uuid, row: &StartRow) -> anyhow::Result<bool> {
+async fn held_by_other(
+    tx: &Transaction<'_>,
+    holder: Uuid,
+    project: Uuid,
+    machine: Uuid,
+) -> anyhow::Result<bool> {
     let previous = tx
         .query_opt(
             "SELECT status, terminal_context FROM sessions
          WHERE id = $1 AND project_id = $2 AND machine_id = $3 AND session_type = 'terminal'
          FOR SHARE SKIP LOCKED",
-            &[&holder, &row.project_id, &row.machine_id],
+            &[&holder, &project, &machine],
         )
         .await?;
     let Some(previous) = previous else {
@@ -497,6 +502,7 @@ async fn clear_context(
         return Ok(());
     }
     context.remove("gobby_terminal_id");
+    context.remove("gobby_pane_ref");
     tx.execute(
         "UPDATE sessions SET terminal_context = $2, updated_at = now() WHERE id = $1",
         &[&row.id, &Value::Object(context)],

@@ -197,6 +197,15 @@ class HookTimeoutConfig(BaseModel):
             "code. Python does not read it."
         ),
     )
+    terminal_probe_timeout_ms: int = Field(
+        default=100,
+        ge=1,
+        le=1000,
+        description=(
+            "Milliseconds a native hook may spend proving that its CLI runs in the pane it "
+            "reports. Over it the stored pane stays as it is. Python does not read it."
+        ),
+    )
 
     @field_validator("additional_context_limit")
     @classmethod

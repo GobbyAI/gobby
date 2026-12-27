@@ -134,7 +134,7 @@ pub async fn run_expiry_step(
             Some(now),
         ),
         ExpiryStep::OrphanedHandoffs => (
-            expire_orphaned_handoffs(tx, terminals, due).await?,
+            expire_orphaned_handoffs(tx, terminals, settings, due).await?,
             "expired",
             "",
             None,
@@ -209,10 +209,12 @@ async fn idle_inactive(tx: &Transaction<'_>, minutes: f64) -> Result<Vec<Row>, T
 }
 
 /// Expires waiting sessions that name no tracked terminal, and those whose terminal its
-/// owner released.
+/// owner released. A terminal session without a terminal still waits while its recorded CLI
+/// runs: a CLI outside every tracked pane, such as a background session, names none.
 async fn expire_orphaned_handoffs(
     tx: &Transaction<'_>,
     terminals: &dyn ReleasedTerminals,
+    settings: &ExpirySettings,
     due: Option<DueSession<'_>>,
 ) -> Result<Vec<Row>, TransactionError> {
     let only = due.map(|due| due.id);
@@ -252,17 +254,20 @@ async fn expire_orphaned_handoffs(
             .iter()
             .any(|candidate| candidate.session_id == *id)
     });
+    let selected = due.map_or(&[][..], |due| due.selected);
+    let held = held_by_a_running_cli(tx, settings.machine_id, selected).await?;
     tx.query(
         &format!(
             "UPDATE sessions SET status = 'expired', updated_at = CURRENT_TIMESTAMP
              WHERE {WAITING}
                AND (session_type IS DISTINCT FROM 'terminal'
-                    OR NULLIF(terminal_context ->> 'gobby_terminal_id', '') IS NULL
+                    OR (NULLIF(terminal_context ->> 'gobby_terminal_id', '') IS NULL
+                        AND NOT (id = ANY($3)))
                     OR id = ANY($1))
                AND ($2::uuid IS NULL OR id = $2)
              {CHANGED}"
         ),
-        &[&released, &only],
+        &[&released, &only, &held],
     )
     .await
 }

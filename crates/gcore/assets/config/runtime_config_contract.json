@@ -3733,6 +3733,18 @@
       "visibility": "public"
     },
     {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 100,
+      "description": "Milliseconds a native hook may spend proving that its CLI runs in the pane it reports. Over it the stored pane stays as it is. Python does not read it.",
+      "key": "hooks.terminal_probe_timeout_ms",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
       "activation": "restart_required",
       "daemonKey": true,
       "default": 1000,
