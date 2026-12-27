@@ -4,7 +4,6 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
 use gobby_core::admission::AgentClaims;
@@ -42,15 +41,9 @@ const PROJECT: &str = "x-gobby-caller-project-id";
 const RUN: &str = "x-gobby-agent-run-id";
 const TERMINAL: &str = "x-gobby-terminal-context";
 
-struct WorkerReceipt {
-    session: Option<String>,
-    terminal: Option<String>,
-    body: Value,
-}
-
 struct ReadyWorker {
     address: SocketAddr,
-    requests: mpsc::UnboundedReceiver<WorkerReceipt>,
+    requests: mpsc::UnboundedReceiver<()>,
     task: JoinHandle<std::io::Result<()>>,
 }
 
@@ -77,23 +70,9 @@ impl Drop for ReadyWorker {
     }
 }
 
-async fn worker_ready(
-    State(receipts): State<mpsc::UnboundedSender<WorkerReceipt>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let header = |name: &'static str| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-    };
+async fn worker_ready(State(receipts): State<mpsc::UnboundedSender<()>>) -> Json<Value> {
     receipts
-        .send(WorkerReceipt {
-            session: header(SESSION),
-            terminal: header(TERMINAL),
-            body,
-        })
+        .send(())
         .unwrap_or_else(|_| panic!("worker receipt channel is closed"));
     Json(json!({"success": true, "session_id": "worker-resolved"}))
 }
@@ -567,8 +546,8 @@ async fn unresolved_wrapper_returns_session_required_and_writes_nothing() -> Res
 }
 
 #[tokio::test]
-async fn bridge_ready_delegates_only_legacy_operator_context_to_the_worker() -> Result<()> {
-    let mut worker = ReadyWorker::listen().await?;
+async fn bridge_ready_refuses_unbound_context_without_forwarding_to_the_worker() -> Result<()> {
+    let worker = ReadyWorker::listen().await?;
     let world = World::with_worker(Some(worker.address)).await?;
     let selector = world.own.to_string();
     let terminal = r#"{"parent_pid":12345}"#;
@@ -586,25 +565,51 @@ async fn bridge_ready_delegates_only_legacy_operator_context_to_the_worker() -> 
                 body.clone(),
             )
             .await?;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert_eq!(
-            json_body(response).await?,
-            json!({"success": true, "session_id": "worker-resolved"})
+            json_body(response).await?["code"],
+            "session_requires_bound_credential"
         );
-        let request = worker.requests.try_recv()?;
-        assert_eq!(
-            request.session.as_deref(),
-            (header == SESSION).then_some(value)
+        assert!(
+            worker.requests.is_empty(),
+            "key selector reached the worker"
         );
-        assert_eq!(
-            request.terminal.as_deref(),
-            (header == TERMINAL).then_some(value)
-        );
-        assert_eq!(request.body, body);
+        assert_eq!(world.ready(world.own).await?, None);
+        assert_eq!(world.ready(world.foreign).await?, None);
     }
+    let cookie = world
+        .send(
+            Method::POST,
+            READY,
+            &[
+                ("cookie", &world.cookie),
+                (WRAPPER, "1"),
+                (SESSION, &selector),
+            ],
+            body,
+        )
+        .await?;
+    assert_eq!(cookie.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json_body(cookie).await?["detail"]["error_code"],
+        "SESSION_REQUIRED"
+    );
+    assert!(
+        worker.requests.is_empty(),
+        "cookie selector reached the worker"
+    );
+    assert_eq!(world.ready(world.own).await?, None);
+    assert_eq!(world.ready(world.foreign).await?, None);
+
     let rejected = world
         .send_agent(Method::POST, READY, world.foreign, json!({}))
         .await?;
+    assert!(
+        worker.requests.is_empty(),
+        "foreign selector reached the worker"
+    );
+    assert_eq!(world.ready(world.own).await?, None);
+    assert_eq!(world.ready(world.foreign).await?, None);
     let now = chrono::Utc::now().timestamp();
     let expired = mint_agent_token(
         &SIGNING_KEY,
@@ -632,6 +637,12 @@ async fn bridge_ready_delegates_only_legacy_operator_context_to_the_worker() -> 
             json!({}),
         )
         .await?;
+    assert!(
+        worker.requests.is_empty(),
+        "expired credential reached the worker"
+    );
+    assert_eq!(world.ready(world.own).await?, None);
+    assert_eq!(world.ready(world.foreign).await?, None);
     let wrong_signature = mint_agent_token(
         &[64; 32],
         &AgentTokenClaims {
@@ -660,6 +671,10 @@ async fn bridge_ready_delegates_only_legacy_operator_context_to_the_worker() -> 
         headers.extend(credential);
         let denied = world.send(Method::POST, READY, &headers, json!({})).await?;
         statuses.push(denied.status());
+        assert!(
+            worker.requests.is_empty(),
+            "refused caller reached the worker"
+        );
         assert_eq!(world.ready(world.own).await?, None);
         assert_eq!(world.ready(world.foreign).await?, None);
     }
@@ -721,10 +736,9 @@ async fn bridge_ready_delegates_only_legacy_operator_context_to_the_worker() -> 
 }
 
 #[tokio::test]
-async fn bridge_ready_delegation_without_a_worker_is_session_required() -> Result<()> {
+async fn bridge_ready_refuses_key_selectors_without_a_worker() -> Result<()> {
     let world = World::open().await?;
     let selector = world.own.to_string();
-    let mut statuses = Vec::new();
     for (header, value) in [
         (SESSION, selector.as_str()),
         (TERMINAL, r#"{"parent_pid":12345}"#),
@@ -741,16 +755,61 @@ async fn bridge_ready_delegation_without_a_worker_is_session_required() -> Resul
                 json!({}),
             )
             .await?;
-        statuses.push(response.status());
-        if response.status() == StatusCode::CONFLICT {
-            assert_eq!(
-                json_body(response).await?["detail"]["error_code"],
-                "SESSION_REQUIRED"
-            );
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json_body(response).await?["code"],
+            "session_requires_bound_credential"
+        );
+        assert_eq!(world.ready(world.own).await?, None);
+        assert_eq!(world.ready(world.foreign).await?, None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_ready_waits_for_a_session_row_lock() -> Result<()> {
+    let world = World::open().await?;
+    let mut locker = world.pool.get().await?;
+    let held = locker.transaction().await?;
+    let blocker: i32 = held
+        .query_one(
+            "SELECT pg_backend_pid() FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
+            &[&world.own],
+        )
+        .await?
+        .get(0);
+    let observer = world.pool.get().await?;
+    let waiting = async {
+        loop {
+            let blocked: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&blocker],
+                )
+                .await?
+                .get(0);
+            if blocked {
+                return Ok::<(), anyhow::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let ready = world.send_agent(Method::POST, READY, world.own, json!({}));
+    tokio::pin!(ready);
+    tokio::select! {
+        response = &mut ready => anyhow::bail!("ready answered {} before the session lock was released", response?.status()),
+        observed = tokio::time::timeout(Duration::from_secs(3), waiting) => {
+            observed.context("readiness did not wait for the session lock")??;
         }
     }
-    assert_eq!(statuses, [StatusCode::CONFLICT; 2]);
+    drop(observer);
     assert_eq!(world.ready(world.own).await?, None);
+    held.rollback().await?;
+    let response = tokio::time::timeout(Duration::from_secs(3), ready).await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(world.ready(world.own).await?, Some(true));
+    assert_eq!(world.ready(world.foreign).await?, None);
     Ok(())
 }
 
