@@ -96,7 +96,7 @@ fn ownership_refuses_live_overlap_with_python_text() {
     let variables = owner_variables();
     // A directory entry covers its descendants; the refusal names the owned entries.
     let paths = set(&["src/shared/mod.rs", "docs/notes.md", "src/own.rs"]);
-    let (code, message) = refusal(commit_paths_available(
+    let (code, message) = overlap_refusal(commit_paths_available(
         &variables,
         "task-a",
         &paths,
@@ -123,12 +123,16 @@ fn ownership_refuses_live_overlap_with_python_text() {
     );
 }
 
+fn overlap_refusal(result: Result<(), LivePathConflict>) -> (&'static str, String) {
+    refusal(result.map_err(|conflict| commit_path_refusal(&conflict.to_string())))
+}
+
 #[test]
 fn ownership_scopes_live_paths_to_the_checkout() {
     let variables = owner_variables();
     let paths = set(&["elsewhere.rs"]);
     assert!(commit_paths_available(&variables, "task-a", &paths, Some(REPO), None).is_ok());
-    let (code, message) = refusal(commit_paths_available(
+    let (code, message) = overlap_refusal(commit_paths_available(
         &variables, "task-a", &paths, None, None,
     ));
     assert_eq!(code, COMMIT_PATHS);
@@ -143,7 +147,7 @@ fn ownership_scopes_live_paths_to_the_checkout() {
     }) else {
         unreachable!()
     };
-    let (_, message) = refusal(commit_paths_available(
+    let (_, message) = overlap_refusal(commit_paths_available(
         &root_edit,
         "task-a",
         &set(&["any/file.rs"]),
@@ -164,7 +168,7 @@ fn ownership_admits_an_edit_begun_a_full_second_after_the_commit() {
     assert!(commit_paths_available(&variables, "task-a", &paths, Some(REPO), Some(&after)).is_ok());
     // Same second: the order is unproven, so the overlap stands.
     let same: BTreeMap<String, f64> = [("docs/notes.md".to_owned(), 299.5)].into();
-    let (code, _) = refusal(commit_paths_available(
+    let (code, _) = overlap_refusal(commit_paths_available(
         &variables,
         "task-a",
         &paths,

@@ -424,7 +424,7 @@ pub(super) fn conflicts(
     task: Option<&str>,
     root: &str,
     paths: &[String],
-) -> Option<String> {
+) -> Option<gobby_tasks::git::LivePathConflict> {
     let claims = variables.get(CLAIMS)?.as_object()?;
     for (other, reference) in claims {
         if Some(other.as_str()) == task {
@@ -448,11 +448,11 @@ pub(super) fn conflicts(
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
         if !overlapping.is_empty() {
-            let reference = reference.as_str().unwrap_or(other);
-            return Some(format!(
-                "Paths {} are live-attributed to {reference}; select {reference} with claim_task or finish that task before editing them.",
-                overlapping.into_iter().collect::<Vec<_>>().join(", ")
-            ));
+            return Some(gobby_tasks::git::LivePathConflict {
+                task_id: other.clone(),
+                reference: reference.as_str().unwrap_or(other).to_owned(),
+                paths: overlapping.into_iter().collect::<Vec<_>>().join(", "),
+            });
         }
     }
     None
