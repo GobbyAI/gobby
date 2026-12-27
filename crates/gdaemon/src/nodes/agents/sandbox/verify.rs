@@ -358,6 +358,7 @@ fn check_node_version(node: &Path, timeout: Duration) -> Result<(), SandboxError
     let unverified = || lockout("Node.js version could not be verified");
     let mut child = Command::new(node)
         .arg("--version")
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -137,6 +137,7 @@ fn inputs_with_build_root(gobby_home: &Path, build_root: &Path, workspace: &Path
         operator_bootstrap: Some(gobby_home.join("home/.gobby/bootstrap.yaml")),
         credential_authority_roots: Vec::new(),
         env: BTreeMap::new(),
+        explicit_provider_controls: BTreeMap::new(),
         provider_executable: None,
         allow_run_unix_sockets: false,
         daemon_port: 1,

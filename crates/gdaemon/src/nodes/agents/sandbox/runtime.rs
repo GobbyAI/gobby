@@ -84,7 +84,7 @@ pub struct SandboxLaunch {
     pub provider_executable: PathBuf,
     /// Provider arguments the sandbox adds: codex only, `[]` for every other provider.
     pub provider_args: Vec<String>,
-    /// The complete run environment.
+    /// The environment values supplied by this sandbox run.
     pub env: BTreeMap<String, String>,
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
@@ -146,6 +146,20 @@ pub fn prepare_launch_with(
     prompt_file: &Path,
     installation: &SrtInstallation,
 ) -> Result<SandboxLaunch, SandboxError> {
+    let launch = prepare_launch_assets(inputs, prompt_file, installation)?;
+    let mut env = launch.env.clone();
+    super::super::provider_env::apply_ambient(&mut env, &inputs.provider, &inputs.env);
+    preflight(&launch, &inputs.workspace, &env)?;
+    Ok(launch)
+}
+
+/// Builds a launch's assets and sandbox additions before the caller composes its environment.
+#[cfg(unix)]
+pub(in crate::nodes::agents) fn prepare_launch_assets(
+    inputs: &PolicyInputs,
+    prompt_file: &Path,
+    installation: &SrtInstallation,
+) -> Result<SandboxLaunch, SandboxError> {
     require_managed_srt(&inputs.sandbox)?;
     if inputs.provider == "grok" && inputs.platform == "linux" {
         return Err(SandboxError::new(
@@ -196,7 +210,7 @@ pub fn prepare_launch_with(
     }
 
     let mut run_inputs = inputs.clone();
-    run_inputs.env.extend(run_env);
+    run_inputs.env.extend(run_env.clone());
     let compiled = compile_policy(&run_inputs, &home_writes, &home_denies).map_err(lift)?;
     caches::recheck_cache_grants(&layout, &compiled.resolved.write_paths).map_err(lift)?;
     let gobby = inputs.gobby_home.as_path();
@@ -248,7 +262,8 @@ pub fn prepare_launch_with(
     )
     .map_err(lift)?;
 
-    let mut env = compiled.env;
+    let mut env = run_env;
+    env.extend(compiled.launch_env);
     if let Some(dir) = &shim_dir {
         let existing = env.get("PATH").cloned().unwrap_or_default();
         let joined = if existing.is_empty() {
@@ -307,7 +322,7 @@ pub fn prepare_launch_with(
     };
     env.insert("GOBBY_SRT_TMPDIR".to_string(), paths::text(&mux_tmpdir));
 
-    let launch = SandboxLaunch {
+    Ok(SandboxLaunch {
         policy_hash: format!("{:x}", Sha256::digest(&settings_bytes)),
         node: installation.node.clone(),
         runner: installation.runner.clone(),
@@ -332,9 +347,7 @@ pub fn prepare_launch_with(
             .chain(&resolved.deny_write_paths)
             .map(PathBuf::from)
             .collect(),
-    };
-    preflight(&launch, &inputs.workspace)?;
-    Ok(launch)
+    })
 }
 
 /// Creates the run's directories, each private to the daemon user.
@@ -363,7 +376,11 @@ fn create_run_directories(layout: &caches::RunLayout, assets: &Path) -> Result<(
 
 /// `_preflight_srt`: the runner's `--preflight` must exit 0 within the bound.
 #[cfg(unix)]
-fn preflight(launch: &SandboxLaunch, workspace: &Path) -> Result<(), SandboxError> {
+pub(in crate::nodes::agents) fn preflight(
+    launch: &SandboxLaunch,
+    workspace: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(), SandboxError> {
     if !launch.node.is_absolute() {
         return Err(SandboxError::new(
             "Node.js executable must have an absolute PATH spelling",
@@ -372,7 +389,7 @@ fn preflight(launch: &SandboxLaunch, workspace: &Path) -> Result<(), SandboxErro
     let mut command = launch.wrap(&[]);
     command.pop();
     command.push("--preflight".to_string());
-    run_preflight(&command, workspace, &launch.env, PREFLIGHT_TIMEOUT)
+    run_preflight(&command, workspace, env, PREFLIGHT_TIMEOUT)
 }
 
 /// Stderr kept from a preflight run: enough for a diagnostic line, never unbounded.
@@ -422,6 +439,7 @@ fn run_preflight(
     let mut child = Command::new(&command[0])
         .args(&command[1..])
         .current_dir(workspace)
+        .env_clear()
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

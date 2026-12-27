@@ -374,11 +374,16 @@ fn provider_env_layers() -> Result<()> {
         let name = entry["name"].as_str().context("case name")?;
         let case = CommandCase::new(name)?;
         let actual = case.environment()?;
-        assert_eq!(
-            actual.env,
-            serde_json::from_value::<BTreeMap<String, String>>(case.expected["env"].clone())?,
-            "{name}: environment"
+        let mut expected: BTreeMap<String, String> =
+            serde_json::from_value(case.expected["env"].clone())?;
+        // The frozen corpus predates the host-owned terminal values in the launch map.
+        expected.extend(
+            ["TERM", "COLORTERM", "GTERM_ENV"]
+                .into_iter()
+                .zip(TERMINAL_ENVIRONMENT)
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
         );
+        assert_eq!(actual.env, expected, "{name}: environment");
         assert_eq!(
             actual.argv_prefix,
             serde_json::from_value::<Vec<String>>(case.expected["argv_prefix"].clone())?,

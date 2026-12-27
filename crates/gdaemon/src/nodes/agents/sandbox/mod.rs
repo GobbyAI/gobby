@@ -80,6 +80,8 @@ pub struct PolicyInputs {
     /// it whatever HOME or GOBBY_HOME name, so the environment never supplies it.
     pub operator_bootstrap: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
+    /// Explicit provider control paths that must be protected alongside ambient paths.
+    pub explicit_provider_controls: BTreeMap<String, String>,
     pub provider_executable: Option<PathBuf>,
     /// Whether the launch is granted its run tmp as a Unix socket root. Native spawns and
     /// resumes grant it, as the Python spawn path does.
@@ -149,6 +151,39 @@ pub(super) struct CompiledPolicy {
     resolved: paths::ResolvedPaths,
     sandbox: Sandbox,
     env: BTreeMap<String, String>,
+    /// Values this sandbox sets, even when they equal the operator's policy inputs.
+    launch_env: BTreeMap<String, String>,
+}
+
+#[cfg(unix)]
+pub(super) fn explicit_provider_controls(
+    env: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let names = tables::CONFIG_HOME_ENV
+        .iter()
+        .map(|(name, _)| *name)
+        .chain([
+            "GOBBY_HOOKS_DIR",
+            "GOBBY_DROID_HOOKS_FILE",
+            "GROK_AUTH_PATH",
+        ]);
+    let mut controls = BTreeMap::new();
+    for name in names {
+        if let Some(value) = env.get(name) {
+            let path = Path::new(value);
+            // The child can traverse a symlink before "..", unlike lexical policy normalization.
+            anyhow::ensure!(
+                path.is_absolute()
+                    && !value.contains('\0')
+                    && !path
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir),
+                "explicit {name} must name an absolute path without parent traversal"
+            );
+            controls.insert(name.to_owned(), value.clone());
+        }
+    }
+    Ok(controls)
 }
 
 /// The compile step both launch paths share. `home_writes` and `home_denies` are a
@@ -216,14 +251,18 @@ pub(super) fn compile_policy(
             .chain(home_denies.iter().cloned()),
     );
 
-    let mut policy_env = env;
-    policy_env.extend(layout.environment(&inputs.provider));
-    policy_env.extend(cargo_env);
-    let resolved = paths::compute(&effective, inputs, &policy_env, &workspace_scope)?;
+    let mut launch_env = layout.environment(&inputs.provider);
+    launch_env.extend(cargo_env);
+    if let Some(path) = env.get("PATH") {
+        launch_env.insert("PATH".to_owned(), path.clone());
+    }
+    env.extend(launch_env.clone());
+    let resolved = paths::compute(&effective, inputs, &env, &workspace_scope)?;
     Ok(CompiledPolicy {
         resolved,
         sandbox: effective,
-        env: policy_env,
+        env,
+        launch_env,
     })
 }
 

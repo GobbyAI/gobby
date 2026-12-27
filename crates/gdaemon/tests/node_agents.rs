@@ -1838,6 +1838,7 @@ fn srt_policy_inputs(tree: &SrtTree, inputs: &Value) -> Result<PolicyInputs> {
                 .join("bootstrap.yaml"),
         ),
         env: serde_json::from_value(filled["env"].clone())?,
+        explicit_provider_controls: Default::default(),
         provider_executable: Some(PathBuf::from(srt_text(&filled, "provider_executable")?)),
         // The corpus oracle runs without the socket grant, as the Python oracle does when it
         // passes no socket.

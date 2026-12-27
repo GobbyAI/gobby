@@ -283,12 +283,16 @@ fn toolchain_credential_paths(home: &Path) -> Vec<String> {
 fn provider_control_write_paths(
     workspace: &Path,
     env: &BTreeMap<String, String>,
+    explicit: &BTreeMap<String, String>,
     extra_roots: &[PathBuf],
     home: &Path,
 ) -> Vec<String> {
     let mut paths = vec![text(&home.join(".claude.json"))];
     let mut auth_files: Vec<PathBuf> = Vec::new();
-    if let Some(configured) = non_empty(env, "GROK_AUTH_PATH") {
+    for configured in [env, explicit]
+        .into_iter()
+        .filter_map(|values| non_empty(values, "GROK_AUTH_PATH"))
+    {
         let auth = resolve_nonstrict(&expand_user(configured, home));
         auth_files.push(auth.with_file_name("auth.json.lock"));
         auth_files.push(auth);
@@ -332,22 +336,24 @@ fn provider_control_write_paths(
         }
     }
 
-    for (variable, directory) in tables::CONFIG_HOME_ENV {
-        if let Some(configured) = non_empty(env, variable) {
-            let root = expand_user(configured, home);
-            for name in tables::lookup(tables::PROVIDER_CONTROLS, directory) {
-                paths.push(text(&root.join(name)));
-            }
-            if *variable == "CLAUDE_CONFIG_DIR" {
-                paths.push(text(&root.join(".claude.json")));
+    for values in [env, explicit] {
+        for (variable, directory) in tables::CONFIG_HOME_ENV {
+            if let Some(configured) = non_empty(values, variable) {
+                let root = expand_user(configured, home);
+                for name in tables::lookup(tables::PROVIDER_CONTROLS, directory) {
+                    paths.push(text(&root.join(name)));
+                }
+                if *variable == "CLAUDE_CONFIG_DIR" {
+                    paths.push(text(&root.join(".claude.json")));
+                }
             }
         }
-    }
-    if let Some(configured) = non_empty(env, "GOBBY_DROID_HOOKS_FILE") {
-        paths.push(configured.to_string());
-    }
-    if let Some(configured) = non_empty(env, "GOBBY_HOOKS_DIR") {
-        paths.push(text(&expand_user(configured, home).join("hooks.json")));
+        if let Some(configured) = non_empty(values, "GOBBY_DROID_HOOKS_FILE") {
+            paths.push(configured.to_string());
+        }
+        if let Some(configured) = non_empty(values, "GOBBY_HOOKS_DIR") {
+            paths.push(text(&expand_user(configured, home).join("hooks.json")));
+        }
     }
     dedupe(paths)
 }
@@ -694,6 +700,7 @@ pub(in crate::nodes::agents::sandbox) fn compute(
             .chain(provider_control_write_paths(
                 &workspace,
                 env,
+                &inputs.explicit_provider_controls,
                 &control_roots,
                 home,
             ))

@@ -446,6 +446,95 @@ fn sandboxed_claude_preserves_explicit_config_home() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn sandboxed_codex_denies_missing_config_through_a_symlink() -> Result<()> {
+    let mut fixture = provider_fixture_with_ambient_env("codex")?;
+    let target = fixture.workspace.join("config-target");
+    let link = fixture.workspace.join("config-link");
+    fs::create_dir(&target)?;
+    std::os::unix::fs::symlink(&target, &link)?;
+    fixture.payload.extra_env.insert(
+        "CODEX_HOME".into(),
+        link.to_str().context("linked config home")?.into(),
+    );
+    fixture
+        .payload
+        .sandbox
+        .extra_write_paths
+        .push(fixture.workspace.to_str().context("workspace path")?.into());
+    prepared_sandbox_env(&fixture)?;
+    let settings = fixture.settings_path().with_file_name("settings.json");
+    let policy: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    let denied = policy["filesystem"]["denyWrite"]
+        .as_array()
+        .context("SRT write deny list")?;
+    for directory in [&link, &target] {
+        let config = directory.join("config.toml");
+        assert!(
+            !config.exists(),
+            "the launch must leave the fixture config absent"
+        );
+        assert!(
+            denied
+                .iter()
+                .any(|entry| entry.as_str().map(Path::new) == Some(config.as_path())),
+            "the config deny must cover both the symlink and its target"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sandboxed_codex_refuses_an_ambiguous_explicit_config_home() -> Result<()> {
+    for value in [
+        "relative-config",
+        "~/relative-config",
+        "",
+        "/link/../ambiguous",
+    ] {
+        let mut fixture = provider_fixture_with_ambient_env("codex")?;
+        fixture
+            .payload
+            .extra_env
+            .insert("CODEX_HOME".into(), value.into());
+        let failure = prepared_sandbox_env(&fixture).expect_err("config home must be absolute");
+        assert!(
+            failure
+                .to_string()
+                .contains("explicit CODEX_HOME must name an absolute path")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sandboxed_codex_warns_by_name_when_ambient_config_home_is_dropped() -> Result<()> {
+    let mut fixture = provider_fixture_with_ambient_env("codex")?;
+    let marker = "synthetic-ambient-codex-home-value";
+    let configured = fixture.workspace.join(marker);
+    fixture.context.ambient.insert(
+        "CODEX_HOME".into(),
+        configured.to_str().context("ambient config home")?.into(),
+    );
+    let log = fixture.gobby_home.join("fixture.log");
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(fs::File::create_new(&log)?))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || prepared_sandbox_env(&fixture))?;
+    let trace = fs::read_to_string(log)?;
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| line.contains("Ambient CODEX_HOME"))
+            .count(),
+        1
+    );
+    assert!(!trace.contains(marker));
+    Ok(())
+}
+
 fn explicit_config_home_fixture(
     provider: &str,
     name: &str,
@@ -509,6 +598,10 @@ fn managed_sandboxed_spawn_keeps_only_launch_environment() -> Result<()> {
         .context
         .cache_env
         .insert("GOBBY_MANAGED_EXECUTION_BOOTSTRAP".into(), bootstrap.into());
+    fixture.payload.extra_env.insert(
+        "GOBBY_MANAGED_EXECUTION_BOOTSTRAP".into(),
+        "foreign-bootstrap-fixture".into(),
+    );
     let env = prepared_sandbox_env(&fixture)?;
     for (key, expected) in [
         ("GOBBY_SESSION_ID", fixture.payload.session_id.as_str()),

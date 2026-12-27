@@ -16,10 +16,10 @@ use super::{
     agy_gate::ensure_agy_support,
     executable::find_on_path,
     provider_command::build_command,
-    provider_env::{EnvInputs, build_env},
+    provider_env::{EnvInputs, build_env, insert_identity, merge_spawn_path},
     sandbox::{
-        PolicyInputs, operator_bootstrap_path,
-        runtime::{SandboxLaunch, prepare_launch_with},
+        PolicyInputs, explicit_provider_controls, operator_bootstrap_path,
+        runtime::{SandboxLaunch, preflight, prepare_launch_assets},
     },
     state::{AgentState, ExitRecord, RunPhase, WorkspaceRecord},
     trust::seed_trust,
@@ -277,6 +277,11 @@ fn prepare_plan(
         },
     )
     .map_err(prepare_error)?;
+    if payload.provider == "codex" && context.ambient.contains_key("CODEX_HOME") {
+        tracing::warn!(target: "gobby.nodes.agents", "Ambient CODEX_HOME is used only for sandbox policy");
+    }
+    preflight(&sandbox, cwd, &provider_env.env)
+        .map_err(|error| LaunchFailure::new(ExitReason::PrepareFailed, error.to_string()))?;
     let mut command = build_command(payload, cwd, gobby_home, &sandbox, &provider_env.env)
         .map_err(prepare_error)?;
     if private_prompt
@@ -340,7 +345,7 @@ fn prepare_sandbox(
     cwd: &Path,
     prompt_file: &Path,
 ) -> Result<SandboxLaunch, LaunchFailure> {
-    let inputs = policy_inputs(gobby_home, context, run_id, payload, cwd);
+    let inputs = policy_inputs(gobby_home, context, run_id, payload, cwd, prompt_file);
     sandbox_from_inputs(inputs, prompt_file, &context.installation)
 }
 
@@ -354,7 +359,7 @@ fn sandbox_from_inputs(
     installation: &SrtInstallation,
 ) -> Result<SandboxLaunch, LaunchFailure> {
     let prepared = inputs.map_err(prepare_error).and_then(|inputs| {
-        prepare_launch_with(&inputs, prompt_file, installation)
+        prepare_launch_assets(&inputs, prompt_file, installation)
             .map_err(|error| LaunchFailure::new(ExitReason::PrepareFailed, error.to_string()))
     });
     let removed =
@@ -376,10 +381,23 @@ fn policy_inputs(
     run_id: &str,
     payload: &SpawnPayload,
     cwd: &Path,
+    prompt_file: &Path,
 ) -> anyhow::Result<PolicyInputs> {
-    // The cache variables name this run's caches, so they win over the ambient values.
+    // Keep ambient inputs available to policy resolution so it can protect configured paths.
     let mut env = context.ambient.clone();
     env.extend(context.cache_env.clone());
+    insert_identity(&mut env, payload, &context.front_door_url, prompt_file);
+    let extra_path = payload.extra_env.get("PATH");
+    anyhow::ensure!(
+        extra_path
+            .into_iter()
+            .chain(env.get("PATH"))
+            .any(|path| path.split(':').any(|entry| !entry.is_empty())),
+        "sandboxed spawn requires PATH"
+    );
+    if let Some(path) = extra_path {
+        merge_spawn_path(&mut env, path, gobby_home, &context.ambient);
+    }
     Ok(PolicyInputs {
         project_name: payload.project_name.clone(),
         provider: payload.provider.clone(),
@@ -397,6 +415,7 @@ fn policy_inputs(
             .map(PathBuf::from)
             .collect(),
         env,
+        explicit_provider_controls: explicit_provider_controls(&payload.extra_env)?,
         provider_executable: find_on_path(&context.path_env, &payload.provider),
         // Native launches are spawns and resumes, which the Python spawn path grants.
         allow_run_unix_sockets: true,
