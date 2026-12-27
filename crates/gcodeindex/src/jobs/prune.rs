@@ -13,6 +13,8 @@ use gobby_core::write_fence::WriteFence;
 use super::JobSlot;
 use crate::family::prepare_prune;
 
+pub const STEP: &str = "code-index-prune";
+
 pub fn prune_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     let family = context
         .family

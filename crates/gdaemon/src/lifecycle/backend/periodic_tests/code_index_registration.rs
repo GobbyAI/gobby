@@ -15,6 +15,7 @@ use gobby_core::family::{
     ConfigEpoch, ContextParts, Extensions, FamilyContext, LeaseState, config_channel,
 };
 use gobby_core::write_fence::WriteFence;
+use gobby_cron::jobs::CODE_INDEX_PRUNE_HANDLER;
 
 use super::{
     BackendConfig, BackendSupervisor, HUB_BOOTSTRAP, LEASE_DATABASE_URL, NODE_BOOTSTRAP,
@@ -25,6 +26,9 @@ use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot};
 use crate::periodic::natives::{self, NativeEntry};
 use crate::periodic::registry::{BindRefused, GroupOrigin, Registry, SegmentSpec};
 use crate::periodic::steps::groups;
+
+#[path = "code_index_registration/prune_handoff.rs"]
+mod prune_handoff;
 
 fn registration(step: &str) -> &'static NativeEntry {
     let entries: Vec<_> = natives::registered()
@@ -215,20 +219,16 @@ fn prune_worker_handoff_matches_the_bound_generation_step() {
                 .expect("worker ownership");
         supervisor.fence = authority.cloned();
         let registry = supervisor.production_lease(cron == Native).0;
-        let handlers = supervisor
-            .owners
-            .as_ref()
-            .expect("resolved ownership")
-            .native_cron_handlers();
-        let suppress = handlers.contains(&"code-index:prune");
+        let owners = supervisor.owners.as_ref().expect("resolved ownership");
+        assert!(
+            !owners
+                .native_cron_handlers()
+                .contains(&CODE_INDEX_PRUNE_HANDLER)
+        );
         let bound = registry
             .bound_natives()
             .iter()
             .any(|step| step == "code-index-prune");
-        assert_eq!(
-            suppress, bound,
-            "worker handshake and R4 disagree in {mode:?}"
-        );
         assert_eq!(
             bound, expected,
             "wrong owner for {mode:?}, {index:?}, {cron:?}, armed={armed}"

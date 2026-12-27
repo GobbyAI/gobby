@@ -11308,3 +11308,9 @@ Before publishing discovered tool inventory, verify that the connection spec gen
 - Before activating dormant hub launch, put its worker call under a bounded exchange and reconcile `InDoubt` without respawning. A written launch can outlive the caller deadline.
 
 The agents cut binds the native completion port once during startup, before families, listeners or workers serve. It keeps that binding for the lifetime of the daemon. Before activation, verify a handoff whose old worker call was still in flight when the new daemon delivered the same run, asserting one delivery and no second wake.
+
+### CIX-2 hourly prune (#27219)
+
+- R4 owns a separate hourly prune group on the hub or standalone daemon. The first tick waits one hour. The group binds behind `CP-WAVE3-CUT` with both code-index and Cron Native, an admitted native Cron lease, and the matching serve-pool fence. Both routes default to Proxy.
+- After the replacement binds, a fenced Cron write retires the old system schedule by exact name and handler. It preserves the job ID and run history. Only then does startup publish the worker exclusion and start the periodic driver. A same-handler user job uses the bound prune step through native Cron. If a prune pass already holds the slot, the user run records `skipped` and the active pass continues.
+- At RED pin `839107eb740f16aa6fd33d9229444e4d3d8ca163`, the two registration tests compiled and reached the expected missing-owner assertions. CIX-2 activation still requires the named cut and its live verification.

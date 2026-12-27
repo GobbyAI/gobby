@@ -1,6 +1,7 @@
 //! The native steps bound before admission at each lease's start.
 
 mod agent_cleanup;
+mod code_index_prune;
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
@@ -762,6 +763,7 @@ pub static GENERATION_STEPS: &[NativeEntry] = &[
         code_index::trigger_step,
     )
     .cut(code_index::CUT, code_index::cut_active),
+    code_index_prune::ENTRY,
 ];
 
 /// Every registered native step: [`NATIVE_STEPS`], then [`GENERATION_STEPS`].
