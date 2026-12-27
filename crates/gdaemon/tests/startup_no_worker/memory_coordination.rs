@@ -1,0 +1,179 @@
+use std::{
+    fs,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use gobby_core::{config::FalkorConfig, falkor::GraphClient};
+use gobby_test_support::falkor_store::{isolated_falkor, unique_graph_name};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{
+    BOOT_WAIT, FixtureRoot, boot_with, client, fixture_path, memory_fixture_epoch,
+    memory_fixture_root, persist_fixture_epoch, ready_database, request_with_headers, seed,
+    wait_for_row_matching,
+};
+
+struct FixtureGraph(GraphClient);
+
+impl Drop for FixtureGraph {
+    fn drop(&mut self) {
+        let _ = self.0.delete_graph();
+    }
+}
+
+fn observe_file(root: &FixtureRoot, name: &str) -> Result<Option<Value>> {
+    if let Ok(error) = fs::read_to_string(root.path().join("memory-coordination-error")) {
+        anyhow::bail!("memory coordination observer failed: {error}");
+    }
+    match fs::read(root.path().join(name)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn queue_waiting(observer: &mut postgres::Client, blocker: i32) -> Result<bool> {
+    Ok(observer
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+               WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))
+                 AND query LIKE '%graph_status = ''pending'' FOR UPDATE%')",
+            &[&blocker],
+        )?
+        .get(0))
+}
+
+fn wait_for_queue(root: &FixtureRoot, observer: &mut postgres::Client, blocker: i32) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    // PostgreSQL exposes lock waiters as a snapshot, without a notification channel.
+    while !queue_waiting(observer, blocker)? {
+        anyhow::ensure!(
+            observe_file(root, "memory-queue-result")?.is_none() && Instant::now() < deadline,
+            "real queue pass never reached the held memory row"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[test]
+fn no_worker_native_invalidate_shares_maintenance_coordination() -> Result<()> {
+    let run = ready_database().context("memory coordination requires an isolated test hub")?;
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let queue_project = Uuid::new_v4();
+    let clear_project = Uuid::new_v4();
+    let memory = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'queue project'), ($2, 'clear project')",
+        &[&queue_project, &clear_project],
+    )?;
+    database.execute(
+        "INSERT INTO memories (id, project_id, content, graph_processed, graph_status)
+         VALUES ($1, $2, 'Queue coordination fixture', false, 'pending')",
+        &[&memory, &queue_project],
+    )?;
+    database.batch_execute(
+        "INSERT INTO prompts (id, name, content, variables, scope) VALUES
+         (gen_random_uuid(), 'memory/extract_entities', '{{ content }}', '{}', 'global'),
+         (gen_random_uuid(), 'memory/extract_relations', '{{ content }} {{ entities }}', '{}', 'global'),
+         (gen_random_uuid(), 'memory/delete_relations', '{{ existing_relations }} {{ new_relations }}', '{}', 'global');",
+    )?;
+
+    let graph = isolated_falkor()?.context("set the isolated Falkor fixture credential")?;
+    let config = FalkorConfig {
+        host: graph.host,
+        port: graph.port,
+        password: Some(graph.password),
+    };
+    let graph_name = unique_graph_name("serve_maintenance");
+    let mut graph = FixtureGraph(GraphClient::from_config(&config, &graph_name)?);
+    graph.0.query("RETURN 1 AS value", None)?;
+    let root = memory_fixture_root(run.url(), true)?;
+    let mut epoch = memory_fixture_epoch();
+    epoch["active_values"] = json!({
+        "databases.falkordb.host": config.host,
+        "databases.falkordb.port": config.port,
+        "databases.falkordb.password": config.password,
+        "databases.falkordb.graph_name": graph_name,
+    });
+    persist_fixture_epoch(&mut database, &root, &epoch)?;
+    let port = root.ports.http;
+    let mut served = boot_with(&root, "memory-coordination", &fixture_path(), |command| {
+        command.arg("--memory-coordination");
+    });
+    wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+        row["restart_recovery_pending"] == false
+    })
+    .map_err(anyhow::Error::msg)?;
+    let credential = fs::read_to_string(root.path().join("break_glass"))?;
+    let headers = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
+
+    // A row lock in project A stops actual queue work after it acquires graph exclusion.
+    // Invalidate targets project B, so its completion cannot depend on the held row lock.
+    let mut observer = client(run.url())?;
+    let mut hold = database.transaction()?;
+    let blocker: i32 = hold.query_one("SELECT pg_backend_pid()", &[])?.get(0);
+    hold.query_one(
+        "SELECT id FROM memories WHERE id = $1 FOR UPDATE",
+        &[&memory],
+    )?;
+    fs::write(root.path().join("memory-queue-start"), [])?;
+    wait_for_queue(&root, &mut observer, blocker)?;
+
+    let path = format!("/api/memories/invalidate?project_id={clear_project}");
+    let (send, receive) = mpsc::sync_channel(1);
+    let request = thread::spawn(move || {
+        let _ = send.send(request_with_headers(port, "POST", &path, &headers));
+    });
+    let mut early_reply = None;
+    let mut job_visible = false;
+    let observe_until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < observe_until {
+        match receive.recv_timeout(Duration::from_millis(20)) {
+            Ok(reply) => {
+                early_reply = Some(reply);
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(error) => return Err(error.into()),
+        }
+        if let Some(job) = observe_file(&root, "memory-job-status")?
+            && job["status"] == "running"
+            && job["project_id"] == json!(clear_project)
+            && job["job_id"].as_str().is_some()
+        {
+            job_visible = true;
+        }
+    }
+    if early_reply.is_none() {
+        early_reply = receive.try_recv().ok();
+    }
+    let finished_while_held = early_reply.is_some();
+    anyhow::ensure!(
+        observe_file(&root, "memory-queue-result")?.is_none()
+            && queue_waiting(&mut observer, blocker)?,
+        "queue released early"
+    );
+    hold.rollback()?;
+    let reply = match early_reply {
+        Some(reply) => reply,
+        None => receive.recv_timeout(Duration::from_secs(5))?,
+    };
+    request
+        .join()
+        .map_err(|_| anyhow::anyhow!("invalidate thread panicked"))?;
+    fs::write(root.path().join("memory-observer-stop"), [])?;
+    assert!(!root.path().join("backend-started").exists());
+    assert_eq!(reply.context("operator invalidate response")?.0, 200);
+    assert_eq!(
+        (finished_while_held, job_visible),
+        (false, true),
+        "served invalidate must reserve a visible job and wait for the other surface's queue pass"
+    );
+    Ok(())
+}

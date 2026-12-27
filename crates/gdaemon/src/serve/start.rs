@@ -99,6 +99,8 @@ pub(super) enum ServeFixture {
     PublishTemplates(TemplateFixture),
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
+    #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+    ObserveMemoryContext(fn(FamilyContext)),
 }
 
 #[cfg(all(unix, feature = "memory-recovery-fixture"))]
@@ -737,6 +739,10 @@ where
         });
         let hook_door = started.as_ref().ok().and_then(|started| hook_door::bind(&started.ctx));
         if let Ok(started) = started.as_ref() {
+            #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+            if let Some(ServeFixture::ObserveMemoryContext(observe)) = fixture {
+                observe(started.ctx.clone());
+            }
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
             #[cfg(unix)]
             if writer.is_some() {

@@ -1,5 +1,9 @@
 //! Isolated no-worker `gdaemon serve` for the start-sequence tests; never a production entry
 //! point. Its readiness probes contact nothing and always fail.
+#[cfg(all(unix, feature = "memory-recovery-fixture"))]
+#[path = "no_worker_serve_fixture/memory_coordination.rs"]
+mod memory_coordination;
+
 #[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     use gobby_daemon::{logging, serve, startup::StartForm};
@@ -30,6 +34,14 @@ fn main() -> anyhow::Result<()> {
         Some("--memory-recovery") => serve::run_memory_recovery_fixture(probes).map(|_| ()),
         #[cfg(not(feature = "memory-recovery-fixture"))]
         Some("--memory-recovery") => anyhow::bail!("build with --features memory-recovery-fixture"),
+        #[cfg(feature = "memory-recovery-fixture")]
+        Some("--memory-coordination") => {
+            serve::run_memory_coordination_fixture(probes, memory_coordination::observe).map(|_| ())
+        }
+        #[cfg(not(feature = "memory-recovery-fixture"))]
+        Some("--memory-coordination") => {
+            anyhow::bail!("build with --features memory-recovery-fixture")
+        }
         _ => serve::run_form(StartForm::NoWorker, probes).map(|_| ()),
     }
 }

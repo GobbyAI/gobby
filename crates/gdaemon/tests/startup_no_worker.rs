@@ -39,6 +39,10 @@ use gobby_workflows::condition::regex_specs::cap_patterns;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[cfg(feature = "memory-recovery-fixture")]
+#[path = "startup_no_worker/memory_coordination.rs"]
+mod memory_coordination;
+
 use super::common::fixture_isolation::{
     ALLOWLIST, FixtureRoot, MACHINE_ID, assert_fixture_isolation, fixture_command,
 };
