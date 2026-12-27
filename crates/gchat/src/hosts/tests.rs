@@ -121,7 +121,12 @@ struct Fake {
     hold_start: AtomicBool,
     hold_next_read: AtomicBool,
     record_preparation_modes: AtomicBool,
+    refuse_mode_sync: AtomicBool,
     refuse_mode_persist: AtomicBool,
+    hold_mode_persist: AtomicBool,
+    mode_persisting: Notify,
+    resume_mode_persist: Notify,
+    refuse_next_start: AtomicBool,
     persisted_mode: Mutex<Option<ChatMode>>,
     launch_modes: Mutex<Vec<ChatMode>>,
     prompt_modes: Mutex<Vec<(String, ChatMode)>>,
@@ -370,6 +375,9 @@ impl ProviderHost for Provider {
                 let _ended = PreparationEnded(&self.1.preparation_ended);
                 self.1.starting.notify_one();
                 self.1.resume_start.notified().await;
+            }
+            if self.1.refuse_next_start.swap(false, Ordering::SeqCst) {
+                return Err("fixture launch refused".into());
             }
             Ok(TurnSession {
                 config: LiveConfig {

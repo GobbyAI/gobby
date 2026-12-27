@@ -500,11 +500,23 @@ impl crate::ws_config::ConfigHost for Fake {
             match effect {
                 ConfigEffect::CancelTurn { .. } => self.record("cancel"),
                 ConfigEffect::PersistIdle { .. } => self.record("store"),
-                ConfigEffect::SyncLiveMode { .. } => self.record("sync mode"),
+                ConfigEffect::SyncLiveMode { .. } => {
+                    self.record("sync mode");
+                    if self.refuse_mode_sync.load(Ordering::SeqCst) {
+                        return Err(ConfigError {
+                            code: "ERROR",
+                            message: "fixture mode sync refused".into(),
+                        });
+                    }
+                }
                 ConfigEffect::ReleasePlanAsRequestChanges { .. } => self.record("release plan"),
                 ConfigEffect::PersistModeVariables { mode, .. } => {
                     self.record("persist mode");
                     if self.record_preparation_modes.load(Ordering::SeqCst) {
+                        if self.hold_mode_persist.swap(false, Ordering::SeqCst) {
+                            self.mode_persisting.notify_one();
+                            self.resume_mode_persist.notified().await;
+                        }
                         if self.refuse_mode_persist.load(Ordering::SeqCst) {
                             return Err(ConfigError {
                                 code: "ERROR",

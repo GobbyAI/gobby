@@ -421,8 +421,25 @@ fn stream_calls(rig: &Rig) -> Vec<String> {
 
 #[tokio::test]
 async fn live_preparation_relaunches_in_the_new_narrower_mode() -> Result<()> {
-    let rig = held_mode_change(Some(ChatMode::Bypass), ChatMode::Plan).await?;
+    let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
+    rig.fake.refuse_mode_sync.store(true, Ordering::SeqCst);
+    set_mode(&rig, ChatMode::Plan).await?;
+    rig.fake.resume_read.notify_one();
     assert_prompt_mode(&rig, TURN, ChatMode::Plan).await?;
+    let calls = rig.fake.calls();
+    assert!(!calls.iter().any(|call| call == "sync mode"));
+    let retired = calls
+        .iter()
+        .position(|call| call == "stop")
+        .context("retire the old provider")?;
+    let relaunched = calls
+        .iter()
+        .rposition(|call| call == "start claude")
+        .context("start the replacement provider")?;
+    assert!(
+        retired < relaunched,
+        "provider must retire before relaunch: {calls:?}"
+    );
     assert_eq!(
         *rig.fake.persisted_mode.lock().unwrap(),
         Some(ChatMode::Plan)
@@ -446,6 +463,11 @@ async fn live_preparation_relaunches_in_the_new_wider_mode() -> Result<()> {
 async fn fresh_preparation_relaunches_in_the_new_mode() -> Result<()> {
     let rig = held_mode_change(None, ChatMode::Plan).await?;
     assert_prompt_mode(&rig, TURN, ChatMode::Plan).await?;
+    assert!(!rig.fake.calls().iter().any(|call| call == "sync mode"));
+    assert_eq!(
+        *rig.fake.persisted_mode.lock().unwrap(),
+        Some(ChatMode::Plan)
+    );
     Ok(())
 }
 
@@ -478,13 +500,77 @@ async fn refused_mode_persist_never_prompts_under_the_previous_permissions() -> 
     .await
     .context("the unsettled mode must refuse the held turn")?;
     assert_eq!(stream_calls(&rig), ["stream warm-mode"]);
-    assert!(
-        rig.frames()
-            .iter()
-            .any(|frame| frame["message"] == "fixture mode persist refused")
-    );
+    let frames = rig.frames();
+    assert!(frames.iter().any(
+        |frame| frame["type"] == "error" && frame["message"] == "fixture mode persist refused"
+    ));
+    assert_one_preparation_error(&frames);
     assert_eq!(*rig.fake.persisted_mode.lock().unwrap(), None);
     Ok(())
+}
+
+#[tokio::test]
+async fn preparation_refuses_the_turn_during_mode_persistence() -> Result<()> {
+    let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
+    rig.fake.hold_mode_persist.store(true, Ordering::SeqCst);
+    let drive_preparation = async {
+        tokio::time::timeout(WAIT, rig.fake.mode_persisting.notified())
+            .await
+            .context("set_mode must enter persistence during preparation")?;
+        rig.fake.resume_read.notify_one();
+        let mut frames = Vec::new();
+        let result = rig.receive_frames(&mut frames, is_preparation_error).await;
+        rig.fake.resume_mode_persist.notify_one();
+        result.context("the held turn must be refused while the mode is unsettled")?;
+        assert_one_preparation_error(&frames);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(set_mode(&rig, ChatMode::Plan), drive_preparation)?;
+    assert_eq!(stream_calls(&rig), ["stream warm-mode"]);
+    assert_eq!(
+        *rig.fake.persisted_mode.lock().unwrap(),
+        Some(ChatMode::Plan)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_mode_relaunch_preserves_the_stored_mode_for_the_next_turn() -> Result<()> {
+    let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
+    rig.fake.refuse_next_start.store(true, Ordering::SeqCst);
+    set_mode(&rig, ChatMode::Plan).await?;
+    rig.fake.resume_read.notify_one();
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, is_preparation_error)
+        .await
+        .context("a failed replacement in the new mode must refuse the held turn")?;
+    assert_one_preparation_error(&frames);
+    assert_eq!(stream_calls(&rig), ["stream warm-mode"]);
+    assert_eq!(
+        *rig.fake.launch_modes.lock().unwrap(),
+        [ChatMode::Bypass, ChatMode::Plan]
+    );
+    assert_eq!(
+        *rig.fake.persisted_mode.lock().unwrap(),
+        Some(ChatMode::Plan)
+    );
+    rig.send("chat_message", SECOND).await;
+    assert_prompt_mode(&rig, SECOND, ChatMode::Plan).await?;
+    Ok(())
+}
+
+fn is_preparation_error(frame: &Value) -> bool {
+    frame["type"] == "chat_error" && frame["request_id"] == TURN
+}
+
+fn assert_one_preparation_error(frames: &[Value]) {
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| is_preparation_error(frame))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
