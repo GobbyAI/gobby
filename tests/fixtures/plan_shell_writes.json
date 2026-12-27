@@ -1,7 +1,7 @@
 {
   "about": "Shell calls in plan mode under two synthetic rules. 'writes' judges every write Gobby recognizes; 'unproven' is the stricter setting and refuses every shell call that is not proven read-only. 'default' is the answer with 'writes' alone, 'strict' with both. {workspace} is a directory the rule admits. No command is run.",
   "writes": {
-    "when": "variables.get('plan_mode') and (event.data.get('tool_name') != 'Bash' or event.data.get('canonical_tool_kind') == 'write') and (event.data.get('canonical_repo_mutation_scope_unknown') or (not plan_write_paths_allowed({'file_paths': event.data.get('canonical_file_paths')} if event.data.get('tool_name') == 'Bash' else tool_input, source, plan_files={'claude': ['~/.claude/plans/*.md']}) and not write_paths_within(event.data, tool_input, ['{workspace}'])))",
+    "when": "variables.get('plan_mode') and (event.data.get('tool_name') != 'Bash' or event.data.get('canonical_tool_kind') == 'write') and ((event.data.get('tool_name') == 'Bash' and event.data.get('canonical_repo_mutation_scope_unknown')) or (not plan_write_paths_allowed({'file_paths': event.data.get('canonical_file_paths')} if event.data.get('tool_name') == 'Bash' else tool_input, source, plan_files={'claude': ['~/.claude/plans/*.md']}) and not write_paths_within(event.data, tool_input, ['{workspace}'])))",
     "tools": ["Edit", "Write", "NotebookEdit", "Bash"]
   },
   "unproven": {
@@ -24,6 +24,7 @@
     {"case": "read-only", "command": "ls", "default": true, "strict": true},
     {"case": "read-only", "command": "git status", "default": true, "strict": true},
     {"case": "read-only", "command": "grep -n plan src/a.py", "default": true, "strict": true},
+    {"case": "read-only", "command": "gcode outline src/a.py", "default": true, "strict": true},
 
     {"case": "unjudged", "command": "./build.sh", "default": true, "strict": false},
     {"case": "unjudged", "command": "python3 make.py", "default": true, "strict": false},
@@ -37,6 +38,7 @@
     {"case": "project plan", "command": "echo x > .gobby/plans/a.md", "default": true, "strict": false},
     {"case": "two plans", "command": "echo x > ~/.claude/plans/a.md; echo y > .gobby/plans/b.md", "default": true, "strict": false},
     {"case": "workspace", "command": "cargo test > {workspace}/log.txt 2>&1", "default": true, "strict": false},
+    {"case": "OS temp", "command": "cargo test > /tmp/plan-shell-writes.log 2>&1", "default": true, "strict": false},
     {"case": "plan, then a script", "command": "echo x > ~/.claude/plans/a.md && ./script.sh", "default": true, "strict": false},
     {"case": "a script, then plan", "command": "./script.sh && echo x > ~/.claude/plans/a.md", "default": true, "strict": false},
 

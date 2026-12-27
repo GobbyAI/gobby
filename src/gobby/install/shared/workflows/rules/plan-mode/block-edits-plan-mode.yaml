@@ -1,4 +1,4 @@
-version: "2.2.0"
+version: "3.0.0"
 tags: [plan-mode, enforcement, gobby, default]
 
 # plan_files lists where each provider keeps its plan files. Edit it to allow other places.
@@ -22,7 +22,8 @@ rules:
       variables.get('plan_mode')
       and (event.data.get('tool_name') != 'Bash'
       or event.data.get('canonical_tool_kind') == 'write')
-      and (event.data.get('canonical_repo_mutation_scope_unknown')
+      and ((event.data.get('tool_name') == 'Bash'
+      and event.data.get('canonical_repo_mutation_scope_unknown'))
       or (not plan_write_paths_allowed(
       {'file_paths': event.data.get('canonical_file_paths')}
       if event.data.get('tool_name') == 'Bash' else tool_input, source, plan_files={
