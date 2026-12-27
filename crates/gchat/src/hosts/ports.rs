@@ -34,6 +34,10 @@ pub trait HostPorts: Send + Sync {
         Box::pin(async { Err(crate::turn_output::STREAM_UNAVAILABLE.into()) })
     }
     fn activate<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>>;
+    /// Persist Clear after teardown. `Ok(false)` means the target row is ineligible.
+    fn clear<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async { Err(crate::turn_output::STREAM_UNAVAILABLE.into()) })
+    }
     /// Store only the approved key in one transaction. Dropping before commit
     /// leaves no write; dropping during commit leaves its outcome uncertain.
     fn persist_approval<'a>(
