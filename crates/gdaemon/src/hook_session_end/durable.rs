@@ -469,6 +469,9 @@ impl CommitEnd<'_> {
         result
     }
 
+    /// Only serial inbox replay rechecks host presence under the row locks. The
+    /// 2.5-second host deadline covers the listing after a separate, nonlocking
+    /// pool read. The five-second replay barrier bounds the whole attempt.
     async fn write_once(&self, pool: &Pool) -> Result<CommittedEnd, EndError> {
         let owner = self.owner;
         let run_id = self.previous.run.as_ref().map(|run| run.id);
@@ -495,8 +498,10 @@ impl CommitEnd<'_> {
                 if !proof.ready() {
                     return Err(EndError::Changed);
                 }
-                if proof.presence(run, owner).await != Presence::Absent {
-                    return Err(EndError::Superseded);
+                match proof.presence(run, owner).await {
+                    Presence::Absent => {}
+                    Presence::Live => return Err(EndError::Changed),
+                    Presence::Unknown => return Err(EndError::Superseded),
                 }
             }
             let written = end_session_status_locked_in(

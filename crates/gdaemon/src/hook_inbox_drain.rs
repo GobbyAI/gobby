@@ -582,7 +582,7 @@ impl Core {
                     if settled > 0
                         || disposition == "unlink" && matches!(spool_gone(path)(), Ok(true))
                     {
-                        unrun::log_unrun(&decision, map, age);
+                        unrun::log_unrun(&decision, map, age, binding.session);
                     }
                     return Ok(settled);
                 }

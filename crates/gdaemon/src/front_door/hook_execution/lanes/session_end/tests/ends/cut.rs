@@ -2473,6 +2473,38 @@ fn a_retained_live_end_does_not_block_the_sessions_next_hook() -> anyhow::Result
 
 #[cfg(unix)]
 #[test]
+fn the_drain_archives_a_retained_live_end_below_the_response_floor() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_end_with_claim(&fixture).await?;
+        with_spawn_worker(&fixture, async |handles| {
+            let progress = Arc::new(StartupProgress::new());
+            progress.mark_recovery_ready();
+            let drain = with_terminal_proof(&fixture, handles, Presence::Live, progress, None)?;
+            assert_eq!(drain.pass().await?, (0, 1));
+            let retained = rows(&fixture).await?;
+            let mut below_floor: Value = serde_json::from_slice(&std::fs::read(&queued)?)?;
+            below_floor["response_capability"] = Value::Null;
+            std::fs::write(&queued, serde_json::to_vec(&below_floor)?)?;
+
+            assert_eq!(drain.pass().await?, (1, 0));
+            assert!(!queued.exists());
+            assert_eq!(
+                quarantined(&fixture)?,
+                [json!("below_floor_response_capability")]
+            );
+            assert_eq!(rows(&fixture).await?, retained);
+            assert!(drain.deliveries.runs().is_empty());
+            assert_eq!(drain.end.count("EnqueueAutoLink"), 0);
+            assert_eq!(drain.end.count("DispatchSummary"), 0);
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
 fn the_drain_archives_an_unmarked_end_if_its_terminal_remains_unknown() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_end_with_claim(&fixture).await?;

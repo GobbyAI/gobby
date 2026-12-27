@@ -60,7 +60,7 @@ pub(super) async fn end(
     }
     let run_id = services.run_id.and_then(|id| Uuid::try_parse(id).ok());
     let Some(_admission) = services.admissions.acquire(owner.session) else {
-        return if replay_key.is_some() {
+        return if replay_key.is_some() || live_key.is_some() {
             Err(unbound("the live SessionEnd"))
         } else {
             Ok(allow())
@@ -96,12 +96,21 @@ pub(super) async fn end(
             return Ok(allow());
         }
     }
-    if previous.spool_key().is_some() {
-        if replay_key.is_none()
-            && run_id.is_none()
-            && live_key.is_some()
-            && live_key != previous.spool_key()
-        {
+    if let Some(old_key) = previous.spool_key() {
+        if replay_key.is_none() && run_id.is_none() && live_key.is_some_and(|key| key != old_key) {
+            if !previous.owns_debt(owner, old_key) {
+                return Err(unbound("the superseded SessionEnd"));
+            }
+            let cleanup = END_DEBT
+                .scope(
+                    DebtFence::new(owner, old_key, None),
+                    effects.apply(owner, None, None, false),
+                )
+                .await;
+            if cleanup.is_err() {
+                // The old file still owns these effects. A later drain can retry them.
+                return Ok(allow());
+            }
             durable::supersede_unmanaged(ports.pool, owner, &previous)
                 .await
                 .map_err(|_| unbound("the superseded SessionEnd"))?;
@@ -123,9 +132,13 @@ pub(super) async fn end(
     let key = if replay_key.is_some() {
         replay_key
     } else if let Some(key) = live_key {
-        confirms_live_spool(services, event, owner, key)
-            .await
-            .then_some(key)
+        if confirms_live_spool(services, event, owner, key).await {
+            Some(key)
+        } else if run_id.is_some() {
+            return Err(unbound("the managed SessionEnd spool"));
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -158,7 +171,7 @@ pub(super) async fn end(
         }
         presence = proof.presence(run, owner).await;
         if presence == Presence::Live {
-            return archive(SUPERSEDED);
+            return Err(unbound("the live SessionEnd terminal"));
         }
     }
     let mut verdict = None;
@@ -349,14 +362,7 @@ impl EndEffects<'_> {
         let admitted = fresh.as_ref().and_then(|end| end.admitted);
         if let Some(fresh) = &fresh {
             // A finished run's durable completion is independent of the end's cleanup.
-            if let (
-                Some(run),
-                Some(
-                    EndedRunOutcome::Terminated { status }
-                    | EndedRunOutcome::AlreadyTerminal { status },
-                ),
-            ) = (admitted, outcome)
-            {
+            if let (Some(run), Some(EndedRunOutcome::Terminated { status })) = (admitted, outcome) {
                 hand_off(run.delivery, run.admission.run_id(), status).await;
             }
             if outcome == Some(EndedRunOutcome::OwnedByTerminator) {
