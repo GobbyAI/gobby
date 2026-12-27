@@ -76,7 +76,7 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::pass::Outcome;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::event::{HookDecision, HookEventType, HookResponse};
+use gobby_workflows::event::{HookDecision, HookEventType, HookLifecycle, HookResponse};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -316,6 +316,8 @@ type Reply = fn() -> Result<DriverOutcome, DriverError>;
 /// A rule pass that records its input and answers a fixed reply.
 struct Recorder {
     seen: Mutex<Option<Seen>>,
+    /// The turn and wait marks of the event the pass saw last.
+    marks: Mutex<Option<HookLifecycle>>,
     reply: Reply,
     release: bool,
 }
@@ -324,6 +326,7 @@ impl Recorder {
     fn new(reply: Reply) -> Arc<Self> {
         Arc::new(Self {
             seen: Mutex::new(None),
+            marks: Mutex::new(None),
             reply,
             release: false,
         })
@@ -332,6 +335,7 @@ impl Recorder {
     fn releasing(reply: Reply) -> Arc<Self> {
         Arc::new(Self {
             seen: Mutex::new(None),
+            marks: Mutex::new(None),
             reply,
             release: true,
         })
@@ -339,6 +343,10 @@ impl Recorder {
 
     fn seen(&self) -> Option<Seen> {
         self.seen.lock().ok().and_then(|seen| seen.clone())
+    }
+
+    fn marks(&self) -> Option<HookLifecycle> {
+        self.marks.lock().ok().and_then(|marks| marks.clone())
     }
 }
 
@@ -349,6 +357,9 @@ impl RuleDriver for Recorder {
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         if self.release {
             input.admission.release();
+        }
+        if let Ok(mut marks) = self.marks.lock() {
+            *marks = Some(input.event.lifecycle.clone());
         }
         if let Ok(mut seen) = self.seen.lock() {
             *seen = Some(Seen {
