@@ -74,7 +74,12 @@ fn initial_and_resume_prompts_stay_out_of_native_launch_arguments() -> Result<()
     assert!(!cases.is_empty(), "the launch corpus has test cases");
     let (cwd, home) = (Path::new("/fixture/seat"), Path::new("/fixture/home"));
     let sandbox = sandbox_fixture();
-    let env = BTreeMap::new();
+    let env = BTreeMap::from([
+        ("GOBBY_IS_SPAWNED_AGENT".into(), "1".into()),
+        ("GOBBY_AGENT_RUN_ID".into(), "fixture-run".into()),
+        ("GOBBY_SESSION_ID".into(), "fixture-session".into()),
+        ("GOBBY_PROJECT_ID".into(), "fixture-project".into()),
+    ]);
     let mut leaking = Vec::new();
     for case in cases {
         let name = case["name"].as_str().context("a launch case name")?;

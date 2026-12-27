@@ -434,7 +434,10 @@ async fn door_start(
             tools: handles.tools.clone(),
             activation: Arc::new(UnboundActivation),
         });
-        extensions.insert(receipt_store(Arc::clone(&rig.pane.pool)));
+        // The oversized reply can page successfully while it has a carrier.
+        if caller != StartCaller::ReplyFailure {
+            extensions.insert(receipt_store(Arc::clone(&rig.pane.pool)));
+        }
         extensions.insert(handles);
         if with_launch_attention {
             let published = rig.published.as_ref().context("published host")?;
@@ -580,7 +583,8 @@ async fn door_start(
                         submit_hook, input, "n-1767225600001-launch-door",
                     )).await;
                     if caller == StartCaller::ReplyFailure {
-                        assert!(result.is_err(), "the final CLI reply must fail after the handler");
+                        let error = result.err().context("the final CLI reply must fail after the handler")?;
+                        assert!(error.to_string().contains("additionalContext queue unavailable"), "{error}");
                     } else if blocked_submit {
                         assert_eq!(result?.response.get("decision"), Some(&json!("block")));
                     } else {

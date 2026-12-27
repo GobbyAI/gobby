@@ -211,17 +211,7 @@ macro_rules! command_case {
             )?;
             let expected = serde_json::from_value::<Vec<String>>(case.expected["command"].clone())?;
             if case.payload.provider == "claude" {
-                let at = expected
-                    .iter()
-                    .position(|arg| arg == "--settings")
-                    .context("oracle settings argument")?
-                    + 1;
-                let mut settings: Value = serde_json::from_str(&expected[at])?;
-                settings["disableAllHooks"] = json!(false);
-                settings["env"] = expected_claude_settings_env(&case.home, &environment.env)?;
-                let actual_settings = actual.get_mut(at).context("native settings payload")?;
-                assert_eq!(serde_json::from_str::<Value>(actual_settings)?, settings);
-                actual_settings.clone_from(&expected[at]);
+                check_claude_settings(&mut actual, &expected, &case.home, &environment.env)?;
             }
             assert_eq!(
                 actual, expected,
@@ -295,13 +285,17 @@ fn unmarked_python_remote_launch_matches_the_legacy_argv_for_each_mode() -> Resu
                     .context("frozen AGY prompt flag")?;
                 *flag = "--prompt-interactive".to_owned();
             }
-            let actual = build_command(
+            let environment = case.environment()?;
+            let mut actual = build_command(
                 &case.payload,
                 &case.cwd,
                 &case.home,
                 &case.sandbox,
-                &case.environment()?.env,
+                &environment.env,
             )?;
+            if provider == "claude" {
+                check_claude_settings(&mut actual, &expected, &case.home, &environment.env)?;
+            }
             if actual != expected {
                 mismatches.push((provider, mode, name, expected, actual));
             }
@@ -622,6 +616,28 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_claude_settings(
+    actual: &mut [String],
+    expected: &[String],
+    home: &Path,
+    launch: &BTreeMap<String, String>,
+) -> Result<()> {
+    let at = expected
+        .iter()
+        .position(|arg| arg == "--settings")
+        .context("oracle settings argument")?
+        + 1;
+    let expected_settings = expected.get(at).context("oracle settings payload")?;
+    let mut settings: Value = serde_json::from_str(expected_settings)?;
+    settings["disableAllHooks"] = json!(false);
+    settings["env"] = expected_claude_settings_env(home, launch)?;
+    let actual_settings = actual.get_mut(at).context("native settings payload")?;
+    assert_eq!(serde_json::from_str::<Value>(actual_settings)?, settings);
+    actual_settings.clone_from(expected_settings);
     Ok(())
 }
 
