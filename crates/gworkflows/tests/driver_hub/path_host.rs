@@ -15,6 +15,10 @@ use gobby_workflows::engine::driver::{
 use gobby_workflows::engine::native_driver::CheckoutRoots;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use gobby_workflows::event::{HookDecision, HookEventType, HookResponse, SessionSource};
+use gobby_workflows::seams::{
+    CheckoutFacts, CheckoutReadCode, NodeCheckoutBackend, NodeGitResult, NodeReadError, NodeReply,
+    NodeRequest, PathFact, PathKind,
+};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -761,6 +765,18 @@ async fn shell_decision(
     strict: bool,
     planning: bool,
 ) -> HookDecision {
+    shell_decision_from(EpochScope::Local, table, tool, tool_input, strict, planning).await
+}
+
+/// As `shell_decision`, for a session on the hub or on [`NODE`].
+async fn shell_decision_from(
+    origin: EpochScope,
+    table: &Value,
+    tool: &str,
+    tool_input: Value,
+    strict: bool,
+    planning: bool,
+) -> HookDecision {
     let shared = |id: u128, name: &str| {
         let when = table[name]["when"].as_str().expect("shared condition");
         let block = json!({"type": "block", "tools": table[name]["tools"], "reason": DENIED});
@@ -782,9 +798,11 @@ async fn shell_decision(
         probe.clone(),
         Arc::new(lifecycle(Seams::default())),
         CheckoutStore(ProbeStore(probe)),
-    );
+    )
+    .with_node_checkout(|| Box::new(NodeDisk));
     let mut hook = event(SessionSource::Claude);
     hook.event_type = HookEventType::BeforeTool;
+    hook.cwd = matches!(origin, EpochScope::Remote(_)).then(|| CHECKOUT.into());
     hook.data = Map::from_iter([
         ("tool_name".to_owned(), json!(tool)),
         ("tool_input".to_owned(), tool_input),
@@ -794,6 +812,7 @@ async fn shell_decision(
     let mut admission = Admission::default();
     let input = DriverInput {
         project: PassProject::Project(PROJECT),
+        checkout_origin: origin,
         ownership: Some(DeliveryOwnership {
             reads: &reads,
             project_path: CHECKOUT.to_owned(),
@@ -806,6 +825,125 @@ async fn shell_decision(
         .expect("complete the admitted fixture delivery")
         .response
         .decision
+}
+
+const NODE: Uuid = Uuid::from_u128(903);
+const NODE_HOME: &str = "/fixture/node-home";
+
+/// The disk of [`NODE`]: another home than the hub's, two links and one link loop.
+struct NodeDisk;
+
+impl NodeCheckoutBackend for NodeDisk {
+    fn read(&mut self, machine: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError> {
+        assert_eq!(machine, NODE);
+        let NodeRequest::Files { cwd, paths, .. } = request else {
+            return Ok(NodeReply::Git(NodeGitResult {
+                exit_code: Some(128),
+                timed_out: false,
+                stdout: Vec::new(),
+                stderr: "fatal: not a git repository".into(),
+                truncated: false,
+            }));
+        };
+        let settings = format!("{NODE_HOME}/.claude/settings.json");
+        let plan = format!("{NODE_HOME}/.claude/plans/a.md");
+        let files = paths
+            .into_iter()
+            .map(|path| {
+                let absolute = match path.strip_prefix('~') {
+                    Some(rest) => format!("{NODE_HOME}{rest}"),
+                    None if path.starts_with('/') => path.clone(),
+                    None => format!("{cwd}/{path}"),
+                };
+                let resolved = match absolute.strip_prefix(NODE_HOME) {
+                    Some("/.claude/plans/to-settings.md") => settings.clone(),
+                    Some("/.claude/plans/loop.md") => {
+                        return Err(NodeReadError::Command(CheckoutReadCode::LinkLoop));
+                    }
+                    None if absolute == format!("{CHECKOUT}/src/to-plan.md") => plan.clone(),
+                    _ => absolute,
+                };
+                let kind = if resolved == CHECKOUT {
+                    PathKind::Dir
+                } else if resolved.starts_with(CHECKOUT) {
+                    PathKind::Missing
+                } else {
+                    PathKind::Outside
+                };
+                Ok(PathFact {
+                    path,
+                    resolved,
+                    kind,
+                    checkout_root: None,
+                    git_common_dir: None,
+                    project_root: None,
+                    project_id: None,
+                    data: None,
+                    truncated: false,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(NodeReply::Files(CheckoutFacts {
+            root: CHECKOUT.into(),
+            project_id: PROJECT.to_string(),
+            home: NODE_HOME.into(),
+            temp_dir: "/fixture/node-temp".into(),
+            files,
+        }))
+    }
+}
+
+/// A node session's shell call is classified on the hub and its targets resolve on the node.
+/// The last four rows are paths for which the two machines give different answers.
+#[tokio::test]
+async fn plan_mode_judges_a_node_sessions_shell_call_on_the_nodes_paths() {
+    let table = shell_table();
+    let mut wrong = Vec::new();
+    for (command, on_hub, on_node, on_node_strict) in [
+        ("ls", true, true, true),
+        ("./build.sh", true, true, false),
+        ("cargo test", true, true, false),
+        ("echo x > ~/.claude/plans/a.md", true, true, false),
+        ("echo x > .gobby/plans/a.md", true, true, false),
+        ("echo x > src/a.py", false, false, false),
+        ("echo x > ~/.claude/settings.json", false, false, false),
+        ("echo x > $TARGET", false, false, false),
+        ("git apply a.patch", false, false, false),
+        (
+            "echo x > ~/.claude/plans/to-settings.md",
+            true,
+            false,
+            false,
+        ),
+        ("echo x > ~/.claude/plans/loop.md", true, false, false),
+        ("echo x > src/to-plan.md", false, true, false),
+        (
+            "echo x > /fixture/node-home/.claude/plans/a.md",
+            false,
+            true,
+            false,
+        ),
+    ] {
+        let node = EpochScope::Remote(NODE);
+        for (place, origin, strict, planning, allowed) in [
+            ("hub", EpochScope::Local, false, true, on_hub),
+            ("node", node, false, true, on_node),
+            ("node, strict", node, true, true, on_node_strict),
+            ("node, not planning", node, true, false, true),
+        ] {
+            let call = json!({"command": command});
+            let actual = shell_decision_from(origin, &table, "Bash", call, strict, planning).await;
+            let expected = if allowed {
+                HookDecision::Allow
+            } else {
+                HookDecision::Block
+            };
+            if actual != expected {
+                wrong.push(format!("{place}, {command}: {actual:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[tokio::test]
