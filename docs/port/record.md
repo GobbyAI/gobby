@@ -11264,6 +11264,19 @@ and refusal.
 - **Accepted remainder:** after a lost lease, a linked channel misses the assistant text from the first refused pass until the new daemon registers the session. Every restart already has that gap, and the refusal makes it at most about 31.5 seconds longer. The transcript stays complete. Within one processor nothing is lost: a refused pass advances nothing, and the same processor sends the text once when a lease is held again.
 - A composer release that meets a full worker queue waits for a place, up to `INVOKE_DEADLINE` (300 seconds), and then answers 503. It keeps one worker and one lease and sends at most one frame. A stop, a lost lease or a replaced worker ends the wait at the next try, at most 50 milliseconds later. Python's route waits for a database thread in the same way, but has no time limit and no refusal for a full queue.
 - **Activation condition:** `crates/gdaemon/src/comms_send_ops.rs` has no production caller. It needs `under_lease` before it gets its first one. The native spawn host calls `crates/gdaemon/src/hub_launch.rs` under its caller's lease and stays off until `spawn_agent` is native. Before that, one test row shows that this launch is refused after a lost lease, with nothing dispatched.
+- In `crates/gdaemon/tests/full_daemon/lease_loss.rs`, the call sent after the loss is noticed proves the front door's standby gate only.
+
+### #27474 Calls that meet a full worker queue
+
+- The worker's queue holds four calls. A full queue refuses the next one with class `queue_full`, and nothing is sent. `call_with_place` in `crates/gdaemon/src/lifecycle/worker_ops.rs` asks again every 50 milliseconds until the caller's own deadline. No deadline changed. Each try keeps the same worker and lease, only `queue_full` is tried again, and at most one frame is sent. A call that finds no place logs one warning with its class and op.
+- These calls wait: the composer release (#27242), the handoff hops, the continuation after a compact, and the live wakes with their result poll. The live wakes include DAEMON BACK and the wake after a provider error.
+- The poll for a wake's result has no lease check. It only reads a result.
+- A call that gets its place with less than `MIN_WRITE_BUDGET` (100 milliseconds) left sends nothing and ends with class `caller_gone`. No test row covers this.
+- **Accepted remainder:** four callers still give up at once on a full queue:
+  - Resume finalization (`crates/gdaemon/src/hook_resume_finalize.rs`): the hook is answered as retryable and sent again. The loss is a delay.
+  - Transcript mirror (`crates/gdaemon/src/transcript_mirror_ops.rs`): a block that fails at session end is held through the same queue. If both calls are refused, a linked channel misses the last text. The transcript stays complete.
+  - Managed restart admission (`crates/gdaemon/src/admin_lifecycle/bindings.rs`): the caller gets "unavailable" and nothing is started. The caller has to ask again.
+  - Terminal inventory (`crates/gdaemon/src/state_services/terminal_ws.rs`): a row has no process data until the next read.
 
 ### Native Tailscale activation condition (#27353)
 
