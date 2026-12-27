@@ -538,13 +538,22 @@ fn a_landing_marks_the_tasks_worktree() -> Result<()> {
             };
             world
                 .client
+                .batch_execute(
+                    "ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS base_commit_sha text",
+                )
+                .await?;
+            let base = (scenario == "stale_branch").then_some(world.base.as_str());
+            world
+                .client
                 .execute(
                     "INSERT INTO worktrees
                         (id, project_id, machine_id, task_id, branch_name, worktree_path,
-                         base_branch, status)
+                         base_branch, status, base_commit_sha)
                      VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4::text::uuid, $5,
-                             $6, 'trunk', $7)",
-                    &[&id, &PROJECT, &machine, &task.id, &branch, &path, &stored],
+                             $6, 'trunk', $7, $8)",
+                    &[
+                        &id, &PROJECT, &machine, &task.id, &branch, &path, &stored, &base,
+                    ],
                 )
                 .await?;
             world
@@ -587,15 +596,17 @@ fn a_landing_marks_the_tasks_worktree() -> Result<()> {
             // The branch comes from Git, not the registry's stale label.
             assert_eq!((after.0.as_str(), after.1.as_str()), ("merged", "lane"));
             assert_eq!(after.3, Some(true), "{scenario}");
-            let cleanup_target: Option<String> = world
+            let proof = world
                 .client
                 .query_one(
-                    "SELECT cleanup_target_branch FROM worktrees WHERE id = $1::text::uuid",
+                    "SELECT cleanup_target_branch, base_commit_sha
+                     FROM worktrees WHERE id = $1::text::uuid",
                     &[&id],
                 )
-                .await?
-                .get(0);
+                .await?;
+            let cleanup_target: Option<String> = proof.get(0);
             assert_eq!(cleanup_target.as_deref(), Some("trunk"), "{scenario}");
+            assert_eq!(proof.get::<_, Option<String>>(1), None, "{scenario}");
             let replay = world.land_as(OTHER, &task, &sha).await?;
             assert_eq!(replay["worktree_merged"], true, "{scenario}");
             ensure!(row().await? == after, "{scenario}: a replay marks nothing");
@@ -919,18 +930,19 @@ fn landing_checks_the_recorded_worktree_base_and_artifact_identity() -> Result<(
                     )
                     .await?;
             }
-            rows.push((id, name, expected));
+            rows.push((id, name, expected, stored_base));
         }
 
         let answer = world.land(&train, &tip).await?;
         assert_eq!(answer["landed"], true, "{answer}");
         let mut actual = Vec::new();
         let mut expected = Vec::new();
-        for (id, name, status) in rows {
+        for (id, name, status, base) in rows {
             let row = world
                 .client
                 .query_one(
-                    "SELECT status, cleanup_target_branch FROM worktrees WHERE id=$1",
+                    "SELECT status, cleanup_target_branch, base_commit_sha
+                     FROM worktrees WHERE id=$1",
                     &[&id],
                 )
                 .await?;
@@ -938,9 +950,10 @@ fn landing_checks_the_recorded_worktree_base_and_artifact_identity() -> Result<(
                 name,
                 row.get::<_, String>(0),
                 row.get::<_, Option<String>>(1),
+                row.get::<_, Option<String>>(2),
             ));
             let target = (status == "merged").then(|| "trunk".to_owned());
-            expected.push((name, status.to_owned(), target));
+            expected.push((name, status.to_owned(), target, base.map(str::to_owned)));
         }
         assert_eq!(actual, expected);
         Ok(())
