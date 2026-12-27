@@ -20,7 +20,10 @@ use crate::front_door::hook_execution::lanes::WorkerHandoff;
 use crate::hook_handlers::{composer::provider_recovery::WakeBinding, test_support::event};
 use crate::lifecycle::worker_ops::{
     ComposerOp, HANDOFF_DELIVERY_OP, OpError, WorkerOpClient, WorkerOps,
-    tests::{Answer, FakeWorker, Loss, Rig, call_around_loss, leased_pool, rig, rig_at},
+    tests::{
+        Answer, FakeWorker, Loss, Rig, behind_a_full_queue, call_around_loss,
+        call_behind_a_full_queue, call_ops, fill_queue, leased_pool, rig, rig_at, settle,
+    },
 };
 
 const SESSION: Uuid = Uuid::from_u128(26905);
@@ -669,4 +672,89 @@ async fn a_hop_sends_no_frame_after_the_lease_is_lost() {
         };
         assert_eq!(sent, expected, "{loss:?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_hop_waits_for_a_place_and_sends_one_frame() {
+    for entry in [
+        "after_tool",
+        "stop",
+        "compact_boundary",
+        "codex_compact_watch",
+    ] {
+        let h = harness(behind_a_full_queue([Answer::Reply(json!(true))]));
+        let port = h.hop();
+        let delivery = after_tool_event(json!({}), None);
+        let call = async {
+            match entry {
+                "after_tool" => port.after_tool(binding(), &delivery).await,
+                "stop" => port.stop(binding()).await,
+                "compact_boundary" => port.compact_boundary(binding()).await,
+                _ => port.codex_compact_watch(binding()).await,
+            }
+        };
+
+        let ((), sent) = call_behind_a_full_queue(&h.rig, || {}, call).await;
+
+        assert_eq!(sent, [HANDOFF_DELIVERY_OP], "{entry}");
+        let (_, params) = h.worker.frames().pop().expect("the hop's frame");
+        assert_eq!(params["entry"], entry);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hop_whose_lease_or_worker_ends_while_it_waits_sends_no_frame() {
+    for stop in [false, true] {
+        let h = harness(behind_a_full_queue([]));
+        let end = || {
+            if stop {
+                h.rig.stop.set();
+            } else {
+                h.fence.mark_lost();
+            }
+        };
+
+        let ((), sent) = call_behind_a_full_queue(&h.rig, end, h.hop().stop(binding())).await;
+
+        assert_eq!(sent, Vec::<String>::new(), "stop {stop}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hop_that_waited_and_then_misses_its_deadline_sends_no_second_frame() {
+    let h = harness(behind_a_full_queue([Answer::Held(json!(true))]));
+    let start = Instant::now();
+
+    let call = async {
+        h.hop().stop(binding()).await;
+        start.elapsed()
+    };
+    let (elapsed, sent) = call_behind_a_full_queue(&h.rig, || {}, call).await;
+
+    assert_eq!(elapsed, HOP_DEADLINE);
+    assert_eq!(sent, [HANDOFF_DELIVERY_OP]);
+}
+
+/// The hook answer waits no longer than before, and the log names what was given up.
+#[tokio::test(start_paused = true)]
+async fn a_hop_without_a_place_ends_at_its_deadline_with_one_warning() {
+    let h = harness([Answer::Held(Value::Null)]);
+    let records = Records::default();
+    let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
+    fill_queue(&h.rig).await;
+    let start = Instant::now();
+
+    h.hop().stop(binding()).await;
+
+    assert_eq!(start.elapsed(), HOP_DEADLINE);
+    h.worker.release();
+    settle().await;
+    assert_eq!(call_ops(&h.rig), Vec::<String>::new());
+    let mut given_up = records.all();
+    given_up.retain(|(level, fields)| {
+        *level == Level::WARN && fields.contains(&"class=\"queue_full\"".to_owned())
+    });
+    assert_eq!(given_up.len(), 1, "{given_up:?}");
+    let op = format!("op={HANDOFF_DELIVERY_OP:?}");
+    assert!(given_up[0].1.contains(&op), "{given_up:?}");
 }

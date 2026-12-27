@@ -993,10 +993,11 @@ pub(crate) async fn call_around_loss<T>(
     (answer, rig.worker.ops().split_off(1))
 }
 
-/// Takes every place in the queue behind one frame in flight. The rig's first answer must be held.
+/// Takes every place in the queue behind one frame in flight. The rig's next answer must be held.
 pub(crate) async fn fill_queue(rig: &Rig) {
+    let sent = rig.worker.ops().len();
     drop(spawn_invoke(&rig.ops, PROBE_OP, FAR));
-    assert!(turns_until(|| rig.worker.ops().len() == 1).await);
+    assert!(turns_until(|| rig.worker.ops().len() == sent + 1).await);
     for _ in 0..QUEUE_DEPTH {
         queue_one(rig).await;
     }
@@ -1013,6 +1014,40 @@ pub(crate) async fn queue_one(rig: &Rig) {
 pub(crate) fn refuses_a_place(rig: &Rig) -> bool {
     let call = rig.ops.invoke(PROBE_OP, json!({}), Instant::now() + FAR);
     futures_util::FutureExt::now_or_never(call) == Some(Err(OpError::Unwritten))
+}
+
+/// Answers for the calls [`fill_queue`] makes, then `rest` for the call under test.
+pub(crate) fn behind_a_full_queue(rest: impl IntoIterator<Item = Answer>) -> Vec<Answer> {
+    let mut answers = vec![Answer::Held(Value::Null)];
+    answers.extend(vec![Answer::Reply(Value::Null); QUEUE_DEPTH]);
+    answers.extend(rest);
+    answers
+}
+
+/// The ops the worker was sent, without the calls that filled the queue.
+pub(crate) fn call_ops(rig: &Rig) -> Vec<String> {
+    let mut ops = rig.worker.ops();
+    ops.retain(|op| op != PROBE_OP);
+    ops
+}
+
+/// Runs `call` on a full queue, checks that it waits for a place, then runs `then` and frees the
+/// worker. Returns the call's answer and the ops the worker was sent for it.
+pub(crate) async fn call_behind_a_full_queue<T>(
+    rig: &Rig,
+    then: impl FnOnce(),
+    call: impl Future<Output = T>,
+) -> (T, Vec<String>) {
+    fill_queue(rig).await;
+    let mut call = std::pin::pin!(call);
+    let early = tokio::time::timeout(Duration::from_millis(200), call.as_mut()).await;
+    assert!(early.is_err(), "a full queue refused the call");
+    then();
+    rig.worker.release();
+    let answer = call.await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    settle().await;
+    (answer, call_ops(rig))
 }
 
 /// Runs `call` until it waits for `table`, then `lose`s the lease and lets it go on.
