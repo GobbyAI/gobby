@@ -168,6 +168,13 @@ impl Fixture {
         )?;
         match kind {
             Kind::Worktree => {
+                anyhow::ensure!(
+                    database.name().is_some(),
+                    "expected a disposable AG-4 database"
+                );
+                db.batch_execute(
+                    "ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS cleanup_target_branch text",
+                )?;
                 db.execute(
                     "INSERT INTO worktrees(id, project_id, machine_id, branch_name, worktree_path) VALUES ($1, $2, $3, $4, $5)",
                     &[&id, &project, &machine, &kind.branch(), &checkout_text],

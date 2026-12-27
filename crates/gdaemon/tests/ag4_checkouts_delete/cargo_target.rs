@@ -27,8 +27,6 @@ fn arguments(fixture: &Fixture) -> Value {
 
 async fn mark_expired(fixture: &Fixture) -> Result<()> {
     let conn = fixture.pool.get().await?;
-    conn.batch_execute("ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS cleanup_target_branch text")
-        .await?;
     conn.execute(
         "UPDATE worktrees SET status='merged', base_branch='main', task_id=$2,
                 cleanup_target_branch='main', merged_at=now(),
@@ -131,14 +129,23 @@ async fn expired_worktree_cleanup_uses_landing_branch_instead_of_original_base()
 
 #[tokio::test]
 async fn expired_worktree_cleanup_keeps_a_row_without_a_landing_branch() -> Result<()> {
+    check_unavailable_landing_branch(None).await
+}
+
+#[tokio::test]
+async fn expired_worktree_cleanup_keeps_a_row_with_a_missing_landing_branch() -> Result<()> {
+    check_unavailable_landing_branch(Some("missing-landing")).await
+}
+
+async fn check_unavailable_landing_branch(target: Option<&str>) -> Result<()> {
     let fixture = Fixture::open(Kind::Worktree).await?;
     mark_expired(&fixture).await?;
     close_fixture_task(&fixture).await?;
     {
         let conn = fixture.pool.get().await?;
         conn.execute(
-            "UPDATE worktrees SET cleanup_target_branch=NULL WHERE id=$1",
-            &[&fixture.id],
+            "UPDATE worktrees SET cleanup_target_branch=$2 WHERE id=$1",
+            &[&fixture.id, &target],
         )
         .await?;
     }
@@ -151,6 +158,35 @@ async fn expired_worktree_cleanup_keeps_a_row_without_a_landing_branch() -> Resu
     );
     assert_eq!(fixture.row_status().await?.as_deref(), Some("merged"));
     assert!(fixture.checkout.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_worktree_cleanup_accepts_containment_only_in_landing_branch() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    mark_expired(&fixture).await?;
+    close_fixture_task(&fixture).await?;
+    git(&fixture.source, &["branch", "original-base", "main"])?;
+    git(
+        &fixture.checkout,
+        &["commit", "--allow-empty", "-m", "landed work"],
+    )?;
+    git(
+        &fixture.source,
+        &["merge", "--ff-only", fixture.kind.branch()],
+    )?;
+    {
+        let conn = fixture.pool.get().await?;
+        conn.execute(
+            "UPDATE worktrees SET base_branch='original-base' WHERE id=$1",
+            &[&fixture.id],
+        )
+        .await?;
+    }
+
+    let reply = cleanup_expired(&fixture, false).await?;
+    assert_eq!(reply["count"], 1, "{reply}");
+    fixture.assert_deleted().await?;
     Ok(())
 }
 

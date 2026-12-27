@@ -486,6 +486,12 @@ fn a_recorded_version_bump_is_verified() -> Result<()> {
 #[test]
 fn a_landing_marks_the_tasks_worktree() -> Result<()> {
     with_world(async |mut world| {
+        world
+            .client
+            .batch_execute(
+                "ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS cleanup_target_branch text",
+            )
+            .await?;
         for (scenario, stored, marked) in [
             ("ff", "active", true),
             ("stale_branch", "stale", true),
@@ -547,6 +553,15 @@ fn a_landing_marks_the_tasks_worktree() -> Result<()> {
                     &[&id, &PROJECT, &machine, &task.id, &branch, &path, &stored],
                 )
                 .await?;
+            world
+                .client
+                .execute(
+                    "INSERT INTO task_artifacts
+                        (task_id, worktree_id, worktree_path, base_commit_sha)
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4)",
+                    &[&task.id, &id, &path, &world.base],
+                )
+                .await?;
 
             let answer = world.land(&task, &sha).await?;
             assert_eq!(answer["landed"], true, "{scenario}: {answer}");
@@ -578,6 +593,15 @@ fn a_landing_marks_the_tasks_worktree() -> Result<()> {
             // The branch comes from Git, not the registry's stale label.
             assert_eq!((after.0.as_str(), after.1.as_str()), ("merged", "lane"));
             assert_eq!(after.3, Some(true), "{scenario}");
+            let cleanup_target: Option<String> = world
+                .client
+                .query_one(
+                    "SELECT cleanup_target_branch FROM worktrees WHERE id = $1::text::uuid",
+                    &[&id],
+                )
+                .await?
+                .get(0);
+            assert_eq!(cleanup_target.as_deref(), Some("trunk"), "{scenario}");
             let replay = world.land_as(OTHER, &task, &sha).await?;
             assert_eq!(replay["worktree_merged"], true, "{scenario}");
             ensure!(row().await? == after, "{scenario}: a replay marks nothing");
