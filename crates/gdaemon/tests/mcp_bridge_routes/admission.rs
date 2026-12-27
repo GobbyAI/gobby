@@ -93,7 +93,7 @@ impl World {
             database.url(),
             PoolSettings {
                 max_size: 4,
-                application_name: "gobby-bridge-admission-test".into(),
+                application_name: "gobby-gdaemon-bridge-admission-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
         )?);
