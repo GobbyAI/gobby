@@ -55,11 +55,8 @@ async fn a_chat_is_given_its_own_stored_messages_only() -> Result<()> {
     let cleared = hub.port.history(&target, None).await;
     assert!(matches!(cleared, LaunchHistory::None));
 
-    hub.store(&target, json!({})).await?;
-    client
-        .batch_execute("ALTER TABLE chat_messages RENAME TO fixture_unreadable")
-        .await?;
-    let unreadable = hub.port.history(&target, None).await;
+    let port = port(hub.root.path(), no_database()?, hub.port.machine_id);
+    let unreadable = port.history(&target, None).await;
     assert!(matches!(unreadable, LaunchHistory::Unreadable));
     Ok(())
 }
