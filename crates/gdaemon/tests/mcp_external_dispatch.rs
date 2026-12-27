@@ -313,6 +313,12 @@ async fn dispatch_refuses_a_replaced_policy_row_or_lost_preparation_lease() -> R
         let (reply, changed) = tokio::join!(invoke, change);
         changed?;
         assert!(!matches!(reply.form, RestForm::ToolResult), "{mutation}");
+        let code = if mutation == "lose lease" {
+            "BACKEND_UNAVAILABLE"
+        } else {
+            "SERVER_UNAVAILABLE"
+        };
+        assert_eq!(reply.result["error_code"], code, "{mutation}");
         assert!(!world.home.path().join("launches").exists(), "{mutation}");
         world.backend.shutdown().await;
     }

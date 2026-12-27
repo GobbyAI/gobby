@@ -11,6 +11,7 @@ mod stdio;
 pub mod wire;
 
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -154,6 +155,17 @@ enum ConnectError {
     Failed,
     /// The server refused the credentials, with its challenge when present.
     Unauthorized(Option<String>),
+}
+
+enum CheckedError<E> {
+    Transport(Box<McpError>),
+    Policy(E),
+}
+
+impl<E> From<Box<McpError>> for CheckedError<E> {
+    fn from(error: Box<McpError>) -> Self {
+        Self::Transport(error)
+    }
 }
 
 async fn launch(spec: &ServerSpec, config: &PoolConfig) -> Result<Launched, ConnectError> {
@@ -372,27 +384,38 @@ impl Pool {
 
     /// Runs one request under its `call_id` and budget.
     pub async fn request(&self, request: McpRequest) -> McpReply {
-        self.request_checked(&request, async || true).await
+        match self
+            .request_checked(&request, || async { Ok::<(), Infallible>(()) })
+            .await
+        {
+            Ok(reply) => reply,
+            Err(never) => match never {},
+        }
     }
 
     /// Revalidates live registry authority before a connection and before submission.
-    pub(crate) async fn request_checked(
+    pub(crate) async fn request_checked<E, F>(
         &self,
         request: &McpRequest,
-        current: impl AsyncFn() -> bool,
-    ) -> McpReply {
+        current: impl Fn() -> F + Sync,
+    ) -> Result<McpReply, E>
+    where
+        F: Future<Output = Result<(), E>> + Send,
+    {
         let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
         let signal = match self.register(&request.call_id) {
             Ok(signal) => signal,
-            Err(failure) => return McpReply::Err(*failure),
+            Err(failure) => return Ok(McpReply::Err(*failure)),
         };
         let _registered = Registered {
             state: &self.state,
             call_id: &request.call_id,
         };
-        self.run(request, deadline, &signal, current)
-            .await
-            .unwrap_or_else(|failure| McpReply::Err(*failure))
+        match self.run(request, deadline, &signal, current).await {
+            Ok(reply) => Ok(reply),
+            Err(CheckedError::Transport(error)) => Ok(McpReply::Err(*error)),
+            Err(CheckedError::Policy(error)) => Err(error),
+        }
     }
 
     /// Cancels `call_id`. True when it reached a registered call; otherwise it leaves a
@@ -510,17 +533,20 @@ impl Pool {
         Ok(signal)
     }
 
-    async fn run(
+    async fn run<E, F>(
         &self,
         request: &McpRequest,
         deadline: Instant,
         signal: &CancelSignal,
-        current: impl AsyncFn() -> bool,
-    ) -> Result<McpReply, Box<McpError>> {
+        current: impl Fn() -> F + Sync,
+    ) -> Result<McpReply, CheckedError<E>>
+    where
+        F: Future<Output = Result<(), E>> + Send,
+    {
         let upstream = upstream(request)?;
         let spec = &request.server;
         if request.timeout_ms == 0 {
-            return Err(timed_out());
+            return Err(timed_out().into());
         }
         let fingerprint = fingerprint(spec);
         let mut retired: Option<Arc<Connection>> = None;
@@ -536,15 +562,15 @@ impl Pool {
                 )
                 .await?;
             // The last checks before the upstream write.
-            if !unless_ended(current(), signal, deadline).await? {
+            if let Err(refusal) = unless_ended(current(), signal, deadline).await? {
                 self.retire(&spec.id, connection);
-                return Err(cancelled());
+                return Err(CheckedError::Policy(refusal));
             }
             if signal.is_fired() {
-                return Err(cancelled());
+                return Err(cancelled().into());
             }
             if Instant::now() >= deadline {
-                return Err(timed_out());
+                return Err(timed_out().into());
             }
             let _in_flight = InFlight::enter(&self.state, &spec.id);
             let options = PeerRequestOptions::no_options();
@@ -567,7 +593,8 @@ impl Pool {
                     return Err(error(
                         McpErrorCode::TransportClosed,
                         "the server closed before the request was sent",
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -576,15 +603,18 @@ impl Pool {
     /// The pooled connection for `spec`, connecting under the retry and circuit policy. A
     /// pooled connection that is `retired`, closed or of another fingerprint is closed and
     /// replaced. Every connect and close runs under the server's gate, which `disconnect` takes.
-    async fn connection(
+    async fn connection<E, F>(
         &self,
         spec: &ServerSpec,
         fingerprint: [u8; 32],
         retired: Option<&Arc<Connection>>,
         deadline: Instant,
         signal: &CancelSignal,
-        current: &impl AsyncFn() -> bool,
-    ) -> Result<Arc<Connection>, Box<McpError>> {
+        current: &(impl Fn() -> F + Sync),
+    ) -> Result<Arc<Connection>, CheckedError<E>>
+    where
+        F: Future<Output = Result<(), E>> + Send,
+    {
         let gate = {
             let mut state = lock(&self.state);
             let server = state
@@ -596,20 +626,20 @@ impl Pool {
         let (_turn, now, circuit) = loop {
             let turn = tokio::select! {
                 turn = Arc::clone(&gate).lock_owned() => turn,
-                () = signal.fired() => return Err(cancelled()),
-                () = sleep_until(deadline) => return Err(timed_out()),
+                () = signal.fired() => return Err(cancelled().into()),
+                () = sleep_until(deadline) => return Err(timed_out().into()),
             };
-            if !unless_ended(current(), signal, deadline).await? {
-                return Err(cancelled());
-            }
+            unless_ended(current(), signal, deadline)
+                .await?
+                .map_err(CheckedError::Policy)?;
             let now = Instant::now();
             let (stale, circuit) = {
                 let mut state = lock(&self.state);
                 if state.shut_down {
-                    return Err(shut_down());
+                    return Err(shut_down().into());
                 }
                 let Some(server) = state.servers.get_mut(&spec.id) else {
-                    return Err(error(McpErrorCode::ConnectFailed, "the server was removed"));
+                    return Err(error(McpErrorCode::ConnectFailed, "the server was removed").into());
                 };
                 server.transport = spec.transport;
                 if let Some(pooled) = &server.connection
@@ -647,7 +677,7 @@ impl Pool {
             Circuit::Open { recovery } => {
                 let mut refusal = error(McpErrorCode::CircuitOpen, "the server's circuit is open");
                 refusal.recovery_in_ms = Some(whole_millis(recovery));
-                return Err(refusal);
+                return Err(refusal.into());
             }
         };
         let connect_deadline = deadline.min(now + Duration::from_millis(spec.connect_timeout_ms));
@@ -659,20 +689,22 @@ impl Pool {
             }
         };
         for attempt in 0..attempts {
-            if attempt > 0 && !unless_ended(current(), signal, connect_deadline).await? {
-                return Err(cancelled());
+            if attempt > 0 {
+                unless_ended(current(), signal, connect_deadline)
+                    .await?
+                    .map_err(CheckedError::Policy)?;
             }
             if signal.is_fired() {
-                return Err(cancelled());
+                return Err(cancelled().into());
             }
             // No server starts once the budget is spent; the select below may poll either branch
             // first.
             if Instant::now() >= connect_deadline {
-                return Err(expired());
+                return Err(expired().into());
             }
             let launched = tokio::select! {
                 launched = launch(spec, &self.config) => Some(launched),
-                () = signal.fired() => return Err(cancelled()),
+                () = signal.fired() => return Err(cancelled().into()),
                 () = sleep_until(connect_deadline) => None,
             };
             match launched {
@@ -680,12 +712,12 @@ impl Pool {
                 // The same credentials would be refused again, and new ones must not find the
                 // circuit open, so a refusal is neither retried nor counted.
                 Some(Err(ConnectError::Unauthorized(challenge))) => {
-                    return Err(unauthorized(challenge));
+                    return Err(unauthorized(challenge).into());
                 }
                 Some(Err(ConnectError::Failed)) => self.record_failure(&spec.id),
                 None => {
                     self.record_failure(&spec.id);
-                    return Err(expired());
+                    return Err(expired().into());
                 }
             }
             if let Some(delay) = self.config.connect_retry_delays.get(attempt)
@@ -693,15 +725,16 @@ impl Pool {
             {
                 tokio::select! {
                     () = sleep(*delay) => {}
-                    () = signal.fired() => return Err(cancelled()),
-                    () = sleep_until(connect_deadline) => return Err(expired()),
+                    () = signal.fired() => return Err(cancelled().into()),
+                    () = sleep_until(connect_deadline) => return Err(expired().into()),
                 }
             }
         }
         Err(error(
             McpErrorCode::ConnectFailed,
             "the server could not be connected",
-        ))
+        )
+        .into())
     }
 
     /// Counts a failed connect; at the threshold, and on a failed probe, the circuit opens.

@@ -124,7 +124,7 @@ impl ExternalBackend {
             timeout_ms: remaining_ms(deadline),
         };
         self.remember(row.project_id, &row.name, row.id);
-        let mut reply = match self.request(&request, row, &context.fence).await {
+        let mut reply = match self.request(&request, row, &context.fence, deadline).await {
             Ok(reply) => reply,
             Err(Failure {
                 auth_command: Some(command),

@@ -459,7 +459,7 @@ async fn a_late_connection_cannot_submit_to_the_old_endpoint_after_switch() -> R
         0,
         "late connection submitted to the retired endpoint"
     );
-    assert!(!matches!(old_reply.form, RestForm::ToolResult));
+    assert_eq!(old_reply.result["error_code"], "SERVER_UNAVAILABLE");
     echo(next, "new");
     assert_eq!(new.calls.load(Ordering::Relaxed), 1);
     Ok(())

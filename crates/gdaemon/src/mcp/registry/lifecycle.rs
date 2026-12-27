@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use gobby_ai::llm::{TextGenerationRequest, TextGenerationService};
+use gobby_core::config::exact_key_default;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::Transaction;
 use gobby_workflows::templates::{TemplateMode, Templates};
@@ -123,11 +124,25 @@ pub struct DescriptionLimits {
     output_bytes: usize,
 }
 
+const PROMPT_BYTES_KEY: &str = "mcp_client_proxy.description_prompt_bytes";
+const OUTPUT_BYTES_KEY: &str = "mcp_client_proxy.description_output_bytes";
+
+fn positive_bytes(value: &Value) -> Option<usize> {
+    usize::try_from(value.as_u64()?)
+        .ok()
+        .filter(|size| *size > 0)
+}
+
 impl Default for DescriptionLimits {
     fn default() -> Self {
+        let size = |key| {
+            exact_key_default(key)
+                .and_then(positive_bytes)
+                .expect("the config registry contains a positive description limit")
+        };
         Self {
-            prompt_bytes: 8192,
-            output_bytes: 1024,
+            prompt_bytes: size(PROMPT_BYTES_KEY),
+            output_bytes: size(OUTPUT_BYTES_KEY),
         }
     }
 }
@@ -139,20 +154,12 @@ impl DescriptionLimits {
             epoch
                 .active_values
                 .get(key)
-                .and_then(Value::as_u64)
-                .and_then(|value| usize::try_from(value).ok())
-                .filter(|value| *value > 0)
+                .and_then(positive_bytes)
                 .unwrap_or(default)
         };
         Self {
-            prompt_bytes: size(
-                "mcp_client_proxy.description_prompt_bytes",
-                defaults.prompt_bytes,
-            ),
-            output_bytes: size(
-                "mcp_client_proxy.description_output_bytes",
-                defaults.output_bytes,
-            ),
+            prompt_bytes: size(PROMPT_BYTES_KEY, defaults.prompt_bytes),
+            output_bytes: size(OUTPUT_BYTES_KEY, defaults.output_bytes),
         }
     }
 }

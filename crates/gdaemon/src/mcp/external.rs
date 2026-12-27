@@ -333,7 +333,9 @@ impl ExternalBackend {
             timeout_ms: remaining_ms(attempt.deadline),
         };
         self.remember(attempt.project, &call.server, row.id);
-        let reply = self.request(&request, &row, &attempt.fence).await;
+        let reply = self
+            .request(&request, &row, &attempt.fence, attempt.deadline)
+            .await;
         if !cancel.accept_reply() {
             return Err(CANCELLED);
         }
@@ -364,7 +366,7 @@ impl ExternalBackend {
             timeout_ms: remaining_ms(deadline),
         };
         self.remember(project, server, row.id);
-        let mut result = self.request(&request, &row, &fence).await?;
+        let mut result = self.request(&request, &row, &fence, deadline).await?;
         redact(&mut result, &resolved.redactions);
         let inventory = inventory(result)?;
         fence
@@ -557,16 +559,14 @@ impl ExternalBackend {
         request: &McpRequest,
         row: &ServerRow,
         fence: &FenceCapture,
+        deadline: Instant,
     ) -> Result<Value, Failure> {
-        let deadline = Instant::now() + Duration::from_millis(request.timeout_ms);
         let reply = self
             .clients
-            .request_checked(request, async || {
+            .request_checked(request, || {
                 self.check_current(row, fence, Some(&request.server))
-                    .await
-                    .is_ok()
             })
-            .await;
+            .await?;
         let reply = match (request.op, request.tool.as_deref()) {
             (McpOp::CallTool, Some(tool)) => self.repair_output(row, tool, reply, deadline).await,
             _ => reply,

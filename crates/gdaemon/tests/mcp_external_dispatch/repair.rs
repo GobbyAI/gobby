@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use super::*;
 
 const SPEC: &str = include_str!("../../../../tests/contracts/fixtures/mcp/openapi_spec.json");
@@ -22,8 +24,20 @@ async fn the_gateway_repairs_only_declared_successful_replies() -> Result<()> {
     let world = World::new().await?;
     let peer = Arc::new(Peer::default());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}/rpc", listener.local_addr()?);
-    let app = Router::new().fallback(handle).with_state(peer);
+    let origin = format!("http://{}", listener.local_addr()?);
+    let url = format!("{origin}/rpc");
+    let slow_seen = Arc::new(AtomicBool::new(false));
+    let slow = axum::routing::get({
+        let slow_seen = slow_seen.clone();
+        move || {
+            slow_seen.store(true, Ordering::Relaxed);
+            std::future::pending::<StatusCode>()
+        }
+    });
+    let app = Router::new()
+        .route("/slow-spec", slow)
+        .fallback(handle)
+        .with_state(peer);
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let spec = world.home.path().join("response-spec.json");
     tokio::fs::write(&spec, SPEC).await?;
@@ -83,6 +97,28 @@ async fn the_gateway_repairs_only_declared_successful_replies() -> Result<()> {
         assert!(matches!(answer.form, RestForm::ToolResult));
         replies.push(answer.result);
     }
+    let slow_values = json!({
+        "output_validation": "repair",
+        "repair_null_policy": "drop",
+        "spec_url": format!("{origin}/slow-spec"),
+    });
+    world
+        .db
+        .get()
+        .await?
+        .execute(
+            "UPDATE mcp_servers SET template_values = $1 WHERE id = $2",
+            &[&slow_values, &id],
+        )
+        .await?;
+    let slow_reply = tokio::time::timeout(
+        WAIT * 2,
+        call(&entry, PROJECT, SERVER, "get_item", json!({}), None, 2.0),
+    )
+    .await?;
+    assert!(slow_seen.load(Ordering::Relaxed));
+    assert!(matches!(slow_reply.form, RestForm::ToolResult));
+    assert_eq!(slow_reply.result, replies[0]);
     world.backend.shutdown().await;
     server.abort();
     let [off, strict, dropped, empty, error, fall_open] = replies.as_slice() else {
@@ -107,6 +143,7 @@ async fn the_gateway_repairs_only_declared_successful_replies() -> Result<()> {
         dropped["structuredContent"]["schema_deviations"][0]["path"],
         "$.label"
     );
+    replies.push(slow_reply.result);
     assert_eq!(*after.0.lock().unwrap(), replies);
     Ok(())
 }
