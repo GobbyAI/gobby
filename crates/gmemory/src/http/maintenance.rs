@@ -36,6 +36,7 @@ pub(super) fn router(service: Arc<Maintenance>) -> Router {
         .route("/api/memories/embeddings/reindex", post(reindex))
         .route("/api/memories/crossrefs/rebuild", post(rebuild_crossrefs))
         .route("/api/memories/invalidate", post(invalidate))
+        .route_layer(middleware::from_fn(admission::admit_operator))
         // Status reads the job as every caller sees it, as Python serves it, behind
         // Python's caller gate, which also admits an agent.
         .merge(

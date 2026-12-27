@@ -4,6 +4,7 @@ use axum::{
     Json, Router,
     extract::{Query, State},
     http::StatusCode,
+    middleware,
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -12,7 +13,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{GraphClearMode, Maintenance, jobs::Reservation, rebuild::GraphRun};
-use crate::{graph::prompts::PromptError, store::StoreError};
+use crate::{graph::prompts::PromptError, http::admission::admit_operator, store::StoreError};
 
 #[derive(Deserialize)]
 struct RebuildQuery {
@@ -30,6 +31,7 @@ pub(super) fn router(service: Arc<Maintenance>) -> Router {
     Router::new()
         .route("/api/memories/graph/rebuild", post(rebuild))
         .route("/api/memories/graph/clear", post(clear))
+        .route_layer(middleware::from_fn(admit_operator))
         .with_state(service)
 }
 

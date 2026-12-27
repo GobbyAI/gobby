@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodFilter, on, post},
 };
-use gobby_core::admission::{Admission, Caller, Refusal};
+use gobby_core::admission::{Admission, Caller};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -19,6 +19,8 @@ use crate::dream::{
     Admission as RunAdmission, DreamApplyError, DreamRunRequest, DreamServiceError,
     service::{DreamBinding, DreamService, UNAVAILABLE, status_payload, trigger_payload},
 };
+
+use crate::http::admission::admit_operator;
 
 pub(crate) const PREFIX: &str = "/memory/dream";
 const STATUS: &str = "/memory/dream/{run_id}";
@@ -59,32 +61,15 @@ pub(crate) fn claims(method: &Method, path: &str) -> bool {
 }
 
 async fn authorize(request: Request, next: Next) -> Response {
-    let refusal = match request.extensions().get::<Admission>() {
-        Some(Admission::Rejected(refusal)) => Some(refusal.clone()),
-        None | Some(Admission::Unauthenticated) => {
-            Some(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
-        }
-        Some(Admission::Admitted(
-            Caller::BreakGlass | Caller::ApiKey { .. } | Caller::Browser { .. },
-        )) => None,
-        Some(Admission::Admitted(Caller::BrowserConfined(_)))
-            if status_request(request.method(), request.uri().path()) =>
-        {
-            None
-        }
-        Some(Admission::Admitted(Caller::BrowserConfined(_))) => Some(Refusal::new(
-            StatusCode::FORBIDDEN,
-            Some("browser_authority_refused"),
-        )),
-        Some(Admission::Admitted(_)) => Some(Refusal::new(
-            StatusCode::UNAUTHORIZED,
-            Some("route_not_permitted"),
-        )),
-    };
-    match refusal {
-        Some(refusal) => refusal.into_response(),
-        None => next.run(request).await,
+    if status_request(request.method(), request.uri().path())
+        && matches!(
+            request.extensions().get::<Admission>(),
+            Some(Admission::Admitted(Caller::BrowserConfined(_)))
+        )
+    {
+        return next.run(request).await;
     }
+    admit_operator(request, next).await
 }
 
 fn bound(state: &DreamBinding) -> Result<&Arc<dyn DreamService>, Reply> {
