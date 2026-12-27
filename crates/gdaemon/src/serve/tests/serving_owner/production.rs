@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    path::Path as FsPath,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -8,18 +9,23 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Request, State},
+    http::{StatusCode, header::AUTHORIZATION},
+    middleware::{Next, from_fn_with_state},
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use gobby_core::{
-    embedding_generation::{EmbeddingServingSlot, ProjectionSourceKind},
+    bootstrap::RouteBackend,
+    deployment::deployment_token,
+    embedding_generation::{EmbeddingGenerationError, EmbeddingServingSlot, ProjectionSourceKind},
     family::{
         ConfigEpoch, ConfigEpochPublisher, ContextParts, Extensions, FamilyContext, config_channel,
     },
     mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer},
     postgres_pool::Pool,
 };
+use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Notify};
 use uuid::Uuid;
@@ -29,6 +35,7 @@ use super::{
     arm_fence, await_serving, periodic, with_hub,
 };
 use crate::{
+    front_door::registry::activation_plan,
     mcp::{
         caller_sessions::HubCallerSessions, intercept::NativeTools, registry_hook::NativeToolsSlot,
         routing::BackendTable,
@@ -43,6 +50,11 @@ const NATIVE_TOOL: &str = "fixture_native_lookup";
 const EXTERNAL_TOOL: &str = "fixture_external_lookup";
 const MODEL: &str = "fixture-joint-embedding";
 const REVISION: i64 = 19;
+const EMBEDDING_KEY: &str = "ai.embeddings.api_key";
+const QDRANT_KEY: &str = "databases.qdrant.api_key";
+const SECRET_NAME: &str = "fixture-serving-token";
+const SECRET_REFERENCE: &str = "$secret:fixture-serving-token";
+const PUBLISHED_KEY: &str = "fixture-published-key";
 
 struct Catalog;
 
@@ -67,6 +79,7 @@ async fn fixture_tool(_: ToolContext, _: Value) -> Result<Value, ToolError> {
 
 #[derive(Clone, Copy)]
 enum Scenario {
+    DefaultProxy,
     Success,
     ToolWriteFails,
     CaptureChanges,
@@ -95,6 +108,32 @@ async fn embeddings(Json(body): Json<Value>) -> Json<Value> {
         .map(|index| json!({"index": index, "embedding": [1.0, 0.0, 0.0]}))
         .collect();
     Json(json!({"data": data}))
+}
+
+async fn require_published_credentials(
+    State(fixture): State<Arc<VectorFixture>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if matches!(fixture.scenario, Scenario::Success) {
+        let has_published_key = if request.uri().path() == "/v1/embeddings" {
+            request.headers().get(AUTHORIZATION).is_some_and(|key| {
+                key.to_str()
+                    .ok()
+                    .and_then(|key| key.strip_prefix("Bearer "))
+                    == Some(PUBLISHED_KEY)
+            })
+        } else {
+            request
+                .headers()
+                .get("api-key")
+                .is_some_and(|key| key == PUBLISHED_KEY)
+        };
+        if !has_published_key {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    next.run(request).await
 }
 
 async fn aliases(State(fixture): State<Arc<VectorFixture>>) -> Json<Value> {
@@ -332,16 +371,75 @@ fn point_id(server: &str, tool: &str) -> String {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("{server}/{tool}").as_bytes()).to_string()
 }
 
+async fn publish_credentials(pool: &Arc<Pool>, home: &FsPath, values: &Value) -> String {
+    let token = deployment_token(home);
+    let store = SecretStore::new(Arc::clone(pool), home.to_path_buf());
+    store
+        .set_in(SECRET_NAME, PUBLISHED_KEY, "general", None, None)
+        .await
+        .unwrap();
+    let mut bindings = serde_json::Map::new();
+    for key in [EMBEDDING_KEY, QDRANT_KEY] {
+        let aad = format!("config-binding:{token}:{key}:fixture-fingerprint");
+        let sealed = store
+            .seal(PUBLISHED_KEY.as_bytes(), aad.as_bytes())
+            .await
+            .unwrap();
+        bindings.insert(
+            key.to_owned(),
+            json!({
+                "reference": SECRET_REFERENCE,
+                "fingerprint": "fixture-fingerprint",
+                "sealed": sealed,
+            }),
+        );
+    }
+    let state = json!({
+        "desired_values": {},
+        "active_values": values,
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+        "desired_bindings": {},
+        "active_bindings": bindings,
+    });
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO config_active_state (deployment_token, revision, state, published_at)
+             VALUES ($1, $2, $3, now())",
+            &[&token, &REVISION, &state],
+        )
+        .await
+        .unwrap();
+    store
+        .set_in(SECRET_NAME, "fixture-rotated-key", "general", None, None)
+        .await
+        .unwrap();
+    token
+}
+
 async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let values = json!({
+    let mut values = json!({
         "ai.embeddings.api_base": format!("{base}/v1"),
         "ai.embeddings.model": MODEL,
         "ai.embeddings.dim": 3,
         "databases.qdrant.url": base,
         "databases.falkordb.graph_search": false,
     });
+    let home = tempfile::tempdir().unwrap();
+    let mut extensions = Extensions::new();
+    let credential_token = if matches!(scenario, Scenario::Success) {
+        values[EMBEDDING_KEY] = json!(SECRET_REFERENCE);
+        values[QDRANT_KEY] = json!(SECRET_REFERENCE);
+        extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home.path()));
+        Some(publish_credentials(&pool, home.path(), &values).await)
+    } else {
+        None
+    };
     let (rows, watermark) = Rows::seed(&pool, &values).await;
     let (config_publisher, config) = config_channel(ConfigEpoch {
         revision: REVISION,
@@ -401,35 +499,61 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
             "/collections/{collection}/points/delete",
             post(delete_points),
         )
+        .layer(from_fn_with_state(
+            Arc::clone(&fixture),
+            require_published_credentials,
+        ))
         .with_state(Arc::clone(&fixture));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let fence = arm_fence(&pool, 1).await;
-    let home = tempfile::tempdir().unwrap();
-    let mut extensions = Extensions::new();
     extensions.insert(NativeToolsSlot::default());
     extensions.insert(NativeTools::new(
         ToolRegistry::new(vec![Box::new(Catalog)]).unwrap(),
         BackendTable::new([], None).unwrap(),
         Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
     ));
+    let routes = if matches!(scenario, Scenario::DefaultProxy) {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([("memory".to_owned(), RouteBackend::Native)])
+    };
+    let activation = activation_plan(&[&gobby_memory::MEMORY], &routes);
     let context = FamilyContext::new(
-        install_mcp_runtime(ContextParts {
-            publisher: FamilyContext::unconfigured().publisher(),
-            backend: None,
-            lease: None,
-            budget: None,
-            serve_pool: Some(Arc::clone(&pool)),
-            config,
-            home: home.path().to_path_buf(),
-            degraded: Default::default(),
-            config_publisher,
-            startup: None,
-            extensions,
-        })
+        install_mcp_runtime(
+            ContextParts {
+                publisher: FamilyContext::unconfigured().publisher(),
+                backend: None,
+                lease: None,
+                budget: None,
+                serve_pool: Some(Arc::clone(&pool)),
+                config,
+                home: home.path().to_path_buf(),
+                degraded: Default::default(),
+                config_publisher,
+                startup: None,
+                extensions,
+            },
+            &activation,
+        )
         .await,
     );
     let consumer = context.extension::<ServingConsumer>();
     let slot = context.extension::<EmbeddingServingSlot>();
+    if matches!(scenario, Scenario::DefaultProxy) {
+        server.abort();
+        assert_eq!(activation[0].backend, RouteBackend::Proxy);
+        assert!(
+            consumer.is_none(),
+            "default memory must preserve Python ownership"
+        );
+        assert!(
+            slot.is_none(),
+            "default memory must not install a native serving slot"
+        );
+        assert_eq!(fixture.writes.load(Ordering::Relaxed), 0);
+        assert!(acknowledgements(&pool, id).await.is_empty());
+        return;
+    }
     assert!(slot.as_ref().and_then(|slot| slot.current()).is_none());
     assert!(acknowledgements(&pool, id).await.is_empty());
     let registry = Arc::new(Registry::new(vec![ServingRegistration::group()]));
@@ -464,6 +588,21 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
         let serving = await_serving(|| consumer.current()).await;
         let observed = slot.and_then(|slot| slot.current());
         let acks = acknowledgements(&pool, id).await;
+        let writes = fixture.writes.load(Ordering::Relaxed);
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE config_active_state SET state = state #- ARRAY['active_bindings', $2]
+                 WHERE deployment_token = $1",
+                &[
+                    &credential_token.expect("published serving credentials"),
+                    &EMBEDDING_KEY,
+                ],
+            )
+            .await
+            .unwrap();
+        let missing_binding = tokio::time::timeout(FAMILY_STOP_BUDGET, consumer.retarget()).await;
         driver.lease_lost().await;
         server.abort();
         tombstone.expect("the captured bound includes the raw tool UUID tombstone");
@@ -501,6 +640,11 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
             acks,
             vec![(serving.binding.generation.clone(), REVISION, true)]
         );
+        assert!(matches!(
+            missing_binding,
+            Ok(Err(EmbeddingGenerationError::Unavailable))
+        ));
+        assert_eq!(fixture.writes.load(Ordering::Relaxed), writes);
 
         let points = fixture.points.lock().unwrap();
         assert_eq!(
@@ -558,6 +702,11 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
             assert!(fixture.config.current().revision > REVISION);
         }
     }
+}
+
+#[test]
+fn cold_r4_leaves_default_proxy_memory_dormant() {
+    with_hub(async |pool, id| cold_start(pool, id, Scenario::DefaultProxy).await);
 }
 
 #[test]

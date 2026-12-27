@@ -15,7 +15,7 @@ use gobby_core::{
     qdrant::{self, VectorCollectionSchema},
 };
 use gobby_memory::rebuild_seam::MemoryCollectionRebuild;
-use gobby_runtime::secrets::SecretStore;
+use gobby_runtime::active_credentials::ActiveCredentials;
 use serde_json::Value;
 
 use super::{
@@ -43,7 +43,7 @@ pub(in crate::serve) fn install(context: &FamilyContext, extensions: &mut Extens
     };
     let source = JointServingSource {
         state: EmbeddingGenerationState::new(Arc::clone(&pool)),
-        secrets: SecretStore::new(Arc::clone(&pool), context.home().to_owned()),
+        credentials: context.extension::<ActiveCredentials>(),
         pool,
         config: context.config_publisher(),
         catalog,
@@ -57,7 +57,7 @@ struct JointServingSource {
     pool: Arc<Pool>,
     state: EmbeddingGenerationState,
     config: Arc<ConfigEpochPublisher>,
-    secrets: SecretStore,
+    credentials: Option<Arc<ActiveCredentials>>,
     catalog: Arc<NativeToolsSlot>,
 }
 
@@ -71,16 +71,22 @@ impl JointServingSource {
             return Ok(None);
         };
         let value = value.as_str().ok_or(Error::InvalidSnapshot)?;
-        if let Some(name) = value.strip_prefix("$secret:") {
-            return self
-                .secrets
-                .secret(name)
-                .await
-                .map_err(|_| Error::Unavailable)?
-                .map(Some)
-                .ok_or(Error::Unavailable);
+        if value.is_empty() {
+            return Ok(None);
         }
-        Ok((!value.is_empty()).then(|| value.to_owned()))
+        let mut credentials = self
+            .credentials
+            .as_ref()
+            .ok_or(Error::Unavailable)?
+            .resolve(epoch.revision, &[key])
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        credentials
+            .remove(key)
+            .flatten()
+            .filter(|value| !value.is_empty())
+            .map(Some)
+            .ok_or(Error::Unavailable)
     }
 
     async fn capture_binding(&self) -> Result<EmbeddingServingBinding, Error> {
@@ -91,9 +97,7 @@ impl JointServingSource {
         }
         let mut source = config_values(&epoch);
         let mut config = resolve_embedding_config(&mut source).ok_or(Error::Unavailable)?;
-        if epoch.active_values.contains_key(embedding_keys::AI_API_KEY) {
-            config.api_key = self.key(&epoch, embedding_keys::AI_API_KEY).await?;
-        }
+        config.api_key = self.key(&epoch, embedding_keys::AI_API_KEY).await?;
         if let Some(prefix) = epoch.active_values.get(embedding_keys::AI_QUERY_PREFIX) {
             config.query_prefix = prefix.as_str().map(str::to_owned);
         }

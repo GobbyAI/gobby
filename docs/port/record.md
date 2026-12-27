@@ -5463,7 +5463,7 @@ Before switching `wait_for_output` to its native route, recheck the caller's aut
 #### Debt not to port
 
 <!-- gport:kept debt:MCP-FLIP -->
-Before activating native memory serving, finish or abort any pending embedding switch. After activation, keep switch start and resume paused in both Python and Rust until native serving first acknowledges the joint memory and tool projection. Legacy fill checks the durable switch state and bare collection aliases before each write. If a switch starts anyway and the first bare-to-alias flip overlaps a write already in flight, that batch can leave old-model vectors in the new collection. The source rows remain intact. Rebuild the affected projection to repair it.
+Before setting the memory family to Native, finish or abort any pending embedding switch. After the memory activation, keep switch start and resume paused in both Python and Rust until native serving first acknowledges the joint memory and tool projection. Legacy fill checks the durable switch state and bare collection aliases before each write. If a switch starts anyway and the first bare-to-alias flip overlaps a write already in flight, that batch can leave old-model vectors in the new collection. The source rows remain intact. Rebuild the affected projection to repair it.
 <!-- gport:end debt:MCP-FLIP -->
 
 ### CP-WAVE5-REVIEW: Checkpoint review: Stage 2 wave 5 (single-owner switches and the MCP flip)

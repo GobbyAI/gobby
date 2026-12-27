@@ -10,7 +10,7 @@ use super::{
     routed::{RoutedActivation, routed_backend_command},
 };
 use crate::front_door::{
-    FrontDoor,
+    FrontDoor, FrontDoorState,
     admission::{agent::HubAgentAuthority, cookie::SessionCookieVerifier},
     auth::{AuthState, KeyResolver, PostgresKeyResolver},
     compare::CompareLog,
@@ -38,7 +38,7 @@ use crate::websocket::{broker::BroadcastBrokerPublisher, transport::NativeWs};
 use anyhow::{Context, Result};
 use gobby_core::{
     bootstrap::{RouteBackend, RunMode, backend_ports, bootstrap_path},
-    family::FamilyContext,
+    family::{FamilyContext, lifecycle::ActivationEntry},
     recovery_step::{RecoveryProgress, RecoveryRegistry},
 };
 use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
@@ -837,6 +837,7 @@ struct McpBindHost(String, GatewayMount);
 
 pub(crate) async fn install_mcp_runtime(
     mut parts: gobby_core::family::ContextParts,
+    activation: &[ActivationEntry<FrontDoorState>],
 ) -> gobby_core::family::ContextParts {
     // Start with the prepared handles. The final context also owns the runtime itself.
     let ctx = FamilyContext::new(gobby_core::family::ContextParts {
@@ -860,7 +861,12 @@ pub(crate) async fn install_mcp_runtime(
     }
     gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
-    super::embedding_generation::production::install(&ctx, &mut parts.extensions);
+    if activation
+        .iter()
+        .any(|entry| entry.family.name() == "memory" && entry.backend == RouteBackend::Native)
+    {
+        super::embedding_generation::production::install(&ctx, &mut parts.extensions);
+    }
     hook_door::install(&ctx, &mut parts).await;
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native
