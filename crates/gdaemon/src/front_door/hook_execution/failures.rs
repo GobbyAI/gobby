@@ -180,12 +180,9 @@ mod tests {
     #[test]
     fn an_unreadable_input_is_denied_with_a_fixed_text_for_its_class() {
         let parse = ShellError::Parse(ShellParseError::UnclosedQuoteOrEscape);
-        for (error, cause) in [
-            (io::Error::other(parse), UnreadableInput::Parse),
-            (io::Error::other("the input"), UnreadableInput::Other),
-        ] {
-            assert_eq!(UnreadableInput::of(&error), cause);
-        }
+        assert_eq!(UnreadableInput::of(&parse), UnreadableInput::Parse);
+        let other = io::Error::other("the input");
+        assert_eq!(UnreadableInput::of(&other), UnreadableInput::Other);
         let denial = UnreadableInput::Other.denial();
         assert_eq!(denial.decision, HookDecision::Deny);
         assert_eq!(
