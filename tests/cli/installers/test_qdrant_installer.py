@@ -55,7 +55,7 @@ class TestDockerComposeServices:
         data = yaml.safe_load(_COMPOSE_SRC.read_text())
         falkordb = data["services"]["falkordb"]
 
-        assert falkordb["image"] == "falkordb/falkordb:latest"
+        assert falkordb["image"].startswith("falkordb/falkordb:6.4.0-redis@sha256:")
         assert (
             "${GOBBY_SERVICES_BIND_ADDRESS:-127.0.0.1}:${GOBBY_FALKORDB_PORT:-16379}:6379"
         ) in falkordb["ports"]

@@ -51,6 +51,8 @@ use crate::wake_host::NativeWebChatWake;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
 #[cfg(unix)]
+mod lost_lease;
+#[cfg(unix)]
 mod mirror_targets;
 
 const HUB: Uuid = Uuid::from_u128(0x5709_0000_0000_4000_8000_0000_0000_0001);

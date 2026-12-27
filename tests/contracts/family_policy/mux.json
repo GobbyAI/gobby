@@ -16,7 +16,6 @@
   "routes": {
     "pool": [
       {"method": "GET", "route": "/api/mcp/templates"},
-      {"method": "GET", "route": "/api/mcp/servers"},
       {"method": "POST", "route": "/api/mcp/servers"},
       {"method": "POST", "route": "/api/mcp/servers/import"},
       {"method": "PUT", "route": "/api/mcp/servers/{name}"},
@@ -27,7 +26,6 @@
   },
   "tools": {
     "registry": [
-      {"server": "gobby", "tool": "list_mcp_servers"},
       {"server": "gobby", "tool": "add_mcp_server"},
       {"server": "gobby", "tool": "remove_mcp_server"},
       {"server": "gobby", "tool": "import_mcp_server"}

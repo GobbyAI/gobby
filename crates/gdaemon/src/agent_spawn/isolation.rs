@@ -155,11 +155,7 @@ pub(super) async fn compensate(pool: &Pool, machine: Uuid, run: Uuid) -> anyhow:
     let Some(record) = reserve_removal(pool, machine, run).await? else {
         return Ok(());
     };
-    let mut client = pool.get().await?;
-    let check = client.transaction().await?;
-    pool.check_external_authority(&check).await?;
-    check.rollback().await?;
-    drop(client);
+    check_removal_authority(pool).await?;
     workspace::remove(&record)
         .await
         .map_err(|_| anyhow::anyhow!("agent isolation removal failed"))?;
@@ -188,6 +184,14 @@ pub(super) async fn compensate(pool: &Pool, machine: Uuid, run: Uuid) -> anyhow:
         Ok::<_, anyhow::Error>(())
     })
     .await
+}
+
+async fn check_removal_authority(pool: &Pool) -> anyhow::Result<()> {
+    let mut client = pool.get().await?;
+    let check = client.transaction().await?;
+    pool.check_external_authority(&check).await?;
+    check.rollback().await?;
+    Ok(())
 }
 
 async fn reserve_removal(
