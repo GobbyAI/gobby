@@ -892,6 +892,18 @@ fn add_launch_fixture_acl(path: &Path, entry: &str) {
 
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ancestor_deny_delete_acl_allows_a_private_stdio_launch() {
+    let dir = fixture_dir();
+    add_launch_fixture_acl(dir.path(), "group:everyone deny delete");
+    let log = dir.path().join("logs/mcp-servers.log");
+
+    assert_eq!(call_with_log(&log).await, (true, true));
+    assert_eq!(mode_of(&log), 0o600);
+    assert!(fs::read_to_string(&log).is_ok_and(|text| text.contains(LOG_MARKER)));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_acl_exposed_log_directory_is_refused_before_creation() {
     let dir = fixture_dir();
     add_launch_fixture_acl(dir.path(), "group:everyone allow list,search");
