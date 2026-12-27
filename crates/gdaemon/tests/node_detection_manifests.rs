@@ -2,12 +2,13 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use axum::body::{Body, to_bytes};
-use axum::http::header::{ETAG, IF_NONE_MATCH};
+use axum::http::header::{COOKIE, ETAG, IF_NONE_MATCH};
 use axum::http::{Request, StatusCode, request::Parts};
 use axum::response::Response;
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
 use gobby_daemon::front_door::auth::{AuthState, PostgresKeyResolver};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
@@ -30,13 +31,26 @@ const ETAG_V2: &str = "\"01f1113634435991a203c30710b590c7b2f644196fffc655437b555
 #[tokio::test]
 async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Result<()> {
     channel_database(async |db| {
+        let operator_cookie = "fixture-operator-session";
         db.admin
             .batch_execute(&format!(
                 "CREATE TABLE {schema}.detection_manifests (provider_id text PRIMARY KEY, content text NOT NULL); \
                  GRANT SELECT ON {schema}.detection_manifests TO gobby_daemon_runtime; \
-                 INSERT INTO {schema}.detection_manifests VALUES ('fixture', 'manifest content')",
+                 INSERT INTO {schema}.detection_manifests VALUES ('fixture', 'manifest content'); \
+                 CREATE TABLE {schema}.auth_sessions (token_hash text PRIMARY KEY, user_id uuid NOT NULL, expires_at timestamptz NOT NULL); \
+                 GRANT SELECT ON {schema}.auth_sessions TO gobby_daemon_runtime",
                 schema = db.schema,
             ))
+            .await?;
+        db.admin
+            .execute(
+                &format!(
+                    "INSERT INTO {schema}.auth_sessions (token_hash, user_id, expires_at) \
+                     SELECT $1, user_id, CURRENT_TIMESTAMP + INTERVAL '1 hour' FROM {schema}.api_keys WHERE id = $2",
+                    schema = db.schema,
+                ),
+                &[&token_hash(operator_cookie), &db.key_id],
+            )
             .await?;
         let pool = db.pool()?;
         let home = tempfile::tempdir()?;
@@ -50,7 +64,8 @@ async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Re
                 Default::default(),
             )?),
         )
-        .with_credential_home(home.path().to_owned());
+        .with_credential_home(home.path().to_owned())
+        .with_session_cookies(Arc::new(SessionCookieVerifier::new(Arc::clone(&pool))));
         state.native = NativeRoutes::Hub(Arc::new(HubNodes {
             db: pool,
             registry: Default::default(),
@@ -87,7 +102,16 @@ async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Re
                 .method(method)
                 .uri(path)
                 .body(Body::empty())?;
-            refused.push(native_door.handle(anonymous, peer, false).await);
+            let anonymous = native_door.handle(anonymous, peer, false).await;
+            assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(json_body(anonymous).await?["code"], "missing_auth", "{path}");
+
+            let operator = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(COOKIE, format!("gobby_session={operator_cookie}"))
+                .body(Body::empty())?;
+            refused.push(native_door.handle(operator, peer, false).await);
         }
         assert_eq!(
             admitted.iter().map(Response::status).collect::<Vec<_>>(),
