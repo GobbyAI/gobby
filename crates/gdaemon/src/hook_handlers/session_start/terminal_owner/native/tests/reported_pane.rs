@@ -259,8 +259,8 @@ fn a_proven_pane_releases_the_sessions_other_open_pane() -> anyhow::Result<()> {
             .get()
             .await?
             .batch_execute(&format!(
-                "INSERT INTO agent_runs (id, machine_id, status)
-                 VALUES ('{RUN}', '{MACHINE}', 'pending');
+                "INSERT INTO agent_runs (id, parent_session_id, machine_id, provider, prompt)
+                 VALUES ('{RUN}', '{SESSION}', '{MACHINE}', 'claude', 'fixture');
                  INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
                                         project_id, locator, locator_key, host_epoch)
                  VALUES ('{OLDER}', 'native', 'gobby', 'live', 'older', '{MACHINE}',
