@@ -17,6 +17,7 @@ use gobby_workflows::engine::native_driver::DefinitionReads;
 use serde_json::json;
 
 use super::admission::restart_intent_target;
+use super::bindings::MANAGED_BUDGET_MS;
 use super::bodies::MANAGED_ACTIVATION_REFUSED;
 use super::ports::{
     ActivationCapabilityPort, CapabilityDecision, ManagedActivationPort, ManagedRequest,
@@ -24,9 +25,6 @@ use super::ports::{
 };
 use crate::front_door::admission::agent::{AgentAuthority, agent_claims, identity_matches_checked};
 use crate::front_door::admission::matrix::capability_allows;
-
-// Match the previous worker admission budget for the installed-definition lookup.
-const DEFINITION_READ_TIMEOUT: Duration = Duration::from_millis(4500);
 
 /// What a native signed proof reads: the store the runtime-signed family issues from, whether
 /// that family owns it, the Gobby home holding the capability signing key, and the liveness
@@ -242,7 +240,7 @@ impl ActivationCapabilityPort for DefinitionActivationCapability {
             {
                 let mut reads = (self.0)();
                 let definition = tokio::time::timeout(
-                    DEFINITION_READ_TIMEOUT,
+                    Duration::from_millis(MANAGED_BUDGET_MS),
                     reads.session_definition(&claims.session_id),
                 )
                 .await
