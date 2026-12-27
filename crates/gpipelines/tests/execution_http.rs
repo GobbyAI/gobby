@@ -636,6 +636,7 @@ fn assert_http_decision_uses_run_project(decision: &str) {
         );
 
         let reply = surface.request(Method::POST, &path, Body::empty());
+        assert_eq!(reply.0, StatusCode::OK, "{decision} in project {project}");
         replay(reply, &expected["decision"]);
         let row = surface.fx.run(store.get_execution(id)).unwrap().unwrap();
         assert_eq!(row.project_id, project);

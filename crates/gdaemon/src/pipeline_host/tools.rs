@@ -49,6 +49,7 @@ pub struct PipelineToolHost {
     pool: Arc<Pool>,
     launchers: Arc<dyn RunLaunchers>,
     machine_owner_user_id: Option<String>,
+    compat: Option<Arc<crate::mcp::compat_client::CompatClient>>,
 }
 
 impl PipelineToolHost {
@@ -66,7 +67,13 @@ impl PipelineToolHost {
             pool,
             launchers,
             machine_owner_user_id,
+            compat: None,
         }
+    }
+
+    pub fn with_compat(mut self, compat: Arc<crate::mcp::compat_client::CompatClient>) -> Self {
+        self.compat = Some(compat);
+        self
     }
 
     async fn checked_call(&self, call: ToolCall) -> Result<ToolReply, ToolCallFailure> {
