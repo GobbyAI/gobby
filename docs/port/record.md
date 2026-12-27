@@ -10330,6 +10330,22 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
     - No hook reaches the two transactions whose deferred constraints wait at COMMIT (the mailbox write and the spawn preparation).
     - `prompt_delivered` has no caller yet. The limit and a retry are a condition of wiring it.
     - Open gap: after a COMMIT with an unknown outcome the plan archive moves the plan file back although the row may say archived.
+  - **Tool decisions end before the client gives up.** Every step of a live before-tool or permission hook stops at the cutoff: the delivery deadline less `hooks.blocking_call_reserve`. A decision still open then refuses the tool. This covers waiting in the session's queue, database reads and writes, claiming the task, reserving files, the Git operation and the receipt.
+    - For these two hooks the cutoff replaces two points of the write limit above. Several blocked transactions share the one cutoff. A tool start that is held until the cutoff refuses the tool; one that fails earlier is still only logged.
+    - Difference from Python: Python answers a late decision with an adapter timeout, and the client then runs the tool in a session nobody spawned. Rust refuses. Other hooks keep the adapter timeout.
+    - An allow can become a refusal. When a step after the decision fails or is cut off, the tool is refused, because it would run without its receipt. A denial stands and goes out without its extra context.
+    - When only the context cannot be put into the client's format, an allow or ask goes out without it. The context stays owed. Python shows a non-fatal error text there.
+    - A failed read and the cutoff give the client the same text, "The database did not answer in time. Try again."
+    - A `hooks.blocking_call_reserve` at or above `hooks.adapter_timeout` refuses every tool decision, also with nothing queued. The way out is a reserve below the timeout.
+    - A binding that a refused call leaves behind can refuse the same session a task change until its next turn boundary.
+    - No audit row names these refusals. They are one `gobby.hooks` warning each.
+    - Measured on a busy machine (load 33 to 56): ordinary work of the two hooks of one tool call took up to 3.3 seconds each, against 24 seconds allowed at the defaults.
+  - **Failed cancel.** The connection of a cut-off statement is never used again, and the daemon cancels the statement on the server. When the cancel fails, that server process waits on until its lock is released. Each failed cancel is logged and counted; nothing caps how many can wait.
+  - **Session start on a blocked database.** A start makes at least ten limited waits in a row, so at the defaults it can take 44 seconds or more. The client has its answer at 26 seconds. The session's slot stays taken to the end, and its tool calls are refused meanwhile. Stopping the start at the client's answer is open; a replay would then repeat the steps already done.
+  - **Lost session start.** A start that runs out of time is not run later; Python does not run it later either. It skips the start rules, the agent's instructions and the claim at startup. A rule that is strict only through a variable set at the start is not in force for that session. #27483 closes this and is a condition of switching on the native session start.
+  - **Variable defaults.** The rule engine adds the enabled variable defaults, global and of the session's project, at every read, as Python does. Reading stores nothing. Defaults that cannot be read are an error, and a tool decision is then refused.
+  - **Agent definition never stored.** A session whose named definition was never stored runs only with the general rules until a repair succeeds. A failed repair is logged as a warning with the session. #27483 covers this too.
+  - **What the tests leave unproven.** The full selection on `803ddfd2` failed 4 of 1202 rows and stays recorded as failed; `f69acde4` passed all 1202, and `bf00893e` passed all 138 limit and hook ingress rows. A measured round on `803ddfd2` was refused at the 2-second cutoff its test set. It proves that slowness can cause such a refusal, and leaves the cause of the earlier failure open. That the busy machine caused the failures of the cleanup row, the absent-session row and the command allowance row is not proven.
 <!-- gport:end found:HOOK-3 -->
 
 ### PIPE-1
