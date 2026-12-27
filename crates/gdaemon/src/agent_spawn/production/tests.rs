@@ -401,8 +401,9 @@ async fn seed_pending_run(
                 VALUES ('{child}', 'fixture-seat', '{machine}', 'claude', '{project}', 1, 'active'),
                        ('{parent}', 'fixture-parent', '{machine}', 'claude', '{project}', 2, 'active');
              INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
-                                    provider, prompt, status)
-                VALUES ('{run}', '{machine}', '{parent}', '{child}', 'claude', 'Synthetic', 'pending');
+                                    provider, prompt, status, resume_metadata_json)
+                VALUES ('{run}', '{machine}', '{parent}', '{child}',
+                        'claude', 'Synthetic', 'pending', '{{}}'::jsonb);
              UPDATE sessions SET agent_run_id = '{run}' WHERE id = '{child}';
              INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
                 VALUES ('{DEPLOYMENT}', 1, 'synthetic');"
