@@ -644,6 +644,9 @@ mod fence_tests {
 
     #[tokio::test]
     async fn clear_graph() {
+        use gobby_core::{postgres_pool::TransactionError, write_fence::StaleAuthority};
+        use std::cell::RefCell;
+
         let fixture = Fixture::new().await;
         // Exercise the best-effort path against a private endpoint that closes every connection.
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -663,20 +666,42 @@ mod fence_tests {
             },
         ))
         .unwrap();
+        let outcomes = RefCell::new(Vec::new());
         let processed = fixture
             .check(
                 "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
                 async || {
                     let graph = service.store.settings().graph_store().unwrap();
-                    let (cleared, _) = service
+                    let outcome = service
                         .clear_graph(graph, Some(PROJECT), GraphClearMode::BestEffort)
-                        .await
-                        .unwrap();
-                    assert!(cleared.is_none());
+                        .await;
+                    outcomes.borrow_mut().push(outcome);
                 },
             )
             .await;
         server.abort();
+        let outcomes = outcomes.into_inner();
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [
+                    Err(StoreError::Transaction(TransactionError::Stale(
+                        StaleAuthority {
+                            expected: Some(1),
+                            found: Some(2),
+                        }
+                    ))),
+                    Err(StoreError::Transaction(TransactionError::Stale(
+                        StaleAuthority {
+                            expected: None,
+                            found: None,
+                        }
+                    ))),
+                    Ok((None, _)),
+                ]
+            ),
+            "expected stale refusal, revoked refusal, then best-effort clear: {outcomes:?}"
+        );
         assert_eq!(processed, "false");
     }
 }
