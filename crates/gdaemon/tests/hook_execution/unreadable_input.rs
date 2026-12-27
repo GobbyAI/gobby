@@ -22,7 +22,7 @@ const UNPARSABLE: &str = "cat <(( )";
 const CONTINUED: &str = "f() ( echo a$$'..\\..'\\\n ); f > out";
 
 const PARSE_REASON: &str = "Gobby cannot read this shell command, so the call was blocked. \
-     Use a simpler form, or put the commands in a script file and run that file.";
+     Use a simpler form or split it into separate commands.";
 const READ_REASON: &str = "Gobby could not read the checkout of this shell command, so the call \
      was blocked. Trying again may help.";
 
@@ -87,6 +87,18 @@ fn before_tool(hub: &Hub, provider: &'static str, command: &str) -> Delivery {
         .header(SESSION)
 }
 
+/// The permission request `provider` sends for the same call.
+fn permission_request(hub: &Hub, provider: &'static str, command: &str) -> Delivery {
+    let mut delivery = before_tool(hub, provider, command);
+    delivery.hook_type = if provider == "claude" {
+        "permission-request"
+    } else {
+        "PermissionRequest"
+    };
+    delivery.input["hook_event_name"] = json!("PermissionRequest");
+    delivery
+}
+
 fn hub_of(provider: &str) -> Result<Hub> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, HUB, provider, PROJECT)?;
@@ -100,14 +112,23 @@ struct Answer {
     log: Vec<String>,
 }
 
-fn answer(hub: &Hub, provider: &'static str, command: &str, reply: Reply) -> Result<Answer> {
+/// Builds the hook a row sends for a command.
+type Hook = fn(&Hub, &'static str, &str) -> Delivery;
+
+fn answer(
+    hub: &Hub,
+    hook: Hook,
+    provider: &'static str,
+    command: &str,
+    reply: Reply,
+) -> Result<Answer> {
     let pass = Recorder::new(reply);
     let parts = Parts {
         codex: Some(codex_port(&Built::default())),
         ..Parts::with(&pass)
     };
     let door = binding(hub, parts);
-    let delivery = before_tool(hub, provider, command);
+    let delivery = hook(hub, provider, command);
     let logs = Logs::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -129,19 +150,19 @@ fn answer(hub: &Hub, provider: &'static str, command: &str, reply: Reply) -> Res
 /// one warning names the failure's `class`. No `private` text leaves the door.
 fn assert_denied(
     hub: &Hub,
+    hook: Hook,
     provider: &'static str,
     command: &str,
-    denial: Reply,
-    class: &str,
+    (denial, class): (Reply, &str),
     private: &[&str],
 ) -> Result<()> {
-    let ruled = answer(hub, provider, ORDINARY, denial)?;
+    let ruled = answer(hub, hook, provider, ORDINARY, denial)?;
     assert!(
         ruled.ruled,
         "{provider}: an ordinary call reaches the rules"
     );
 
-    let denied = answer(hub, provider, command, allow)?;
+    let denied = answer(hub, hook, provider, command, allow)?;
     assert_eq!(
         denied.outcome.response, ruled.outcome.response,
         "{provider}"
@@ -176,10 +197,27 @@ fn an_unparsable_command_is_denied_on_every_provider() -> Result<()> {
         let hub = hub_of(provider)?;
         assert_denied(
             &hub,
+            before_tool,
             provider,
             UNPARSABLE,
-            parse_denial,
-            "parse",
+            (parse_denial, "parse"),
+            &["cat <", "<(("],
+        )?;
+    }
+    Ok(())
+}
+
+/// Claude and Codex also ask through a permission request, which must not allow the call.
+#[test]
+fn an_unparsable_command_is_denied_its_permission() -> Result<()> {
+    for provider in ["claude", "codex"] {
+        let hub = hub_of(provider)?;
+        assert_denied(
+            &hub,
+            permission_request,
+            provider,
+            UNPARSABLE,
+            (parse_denial, "parse"),
             &["cat <", "<(("],
         )?;
     }
@@ -191,9 +229,9 @@ fn an_unparsable_command_is_denied_on_every_provider() -> Result<()> {
 fn a_continued_command_reaches_the_rules_on_every_provider() -> Result<()> {
     for provider in PROVIDERS {
         let hub = hub_of(provider)?;
-        let answered = answer(&hub, provider, CONTINUED, allow)?;
+        let answered = answer(&hub, before_tool, provider, CONTINUED, allow)?;
         assert!(answered.ruled, "{provider}: {:?}", answered.outcome);
-        let ordinary = answer(&hub, provider, ORDINARY, allow)?;
+        let ordinary = answer(&hub, before_tool, provider, ORDINARY, allow)?;
         assert_eq!(
             answered.outcome.response, ordinary.outcome.response,
             "{provider}"
@@ -212,16 +250,16 @@ fn a_command_whose_checkout_read_fails_is_denied_until_it_reads() -> Result<()> 
         let command = format!("git -C {} merge x", link.display());
         assert_denied(
             &hub,
+            before_tool,
             provider,
             &command,
-            read_denial,
-            "read",
+            (read_denial, "read"),
             &["looping", "merge x"],
         )?;
 
         std::fs::remove_file(&link)?;
         std::os::unix::fs::symlink(&hub.project_dir, &link)?;
-        let answered = answer(&hub, provider, &command, allow)?;
+        let answered = answer(&hub, before_tool, provider, &command, allow)?;
         assert!(
             answered.ruled,
             "{provider}: the same command reaches the rules once its checkout reads"

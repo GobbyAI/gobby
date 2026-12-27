@@ -154,6 +154,36 @@ fn a_continued_command_has_the_facts_of_its_one_line_form() {
     }
 }
 
+/// Bash joins no line after a comment, inside single quotes, in a here-document with a quoted
+/// delimiter, or after an even number of backslashes, so the write on the next line runs.
+#[test]
+fn a_backslash_that_joins_no_line_hides_no_later_write() {
+    let root = tempfile::tempdir().expect("temporary project");
+    let root_text = root.path().to_str().expect("UTF-8 temporary path");
+    for command in [
+        "echo a # note \\\ntouch b.py",
+        "# note \\\ntouch b.py",
+        "echo 'a\\'\ntouch b.py",
+        "echo 'a\\\n'\ntouch b.py",
+        "cat <<'EOF'\na\\\nEOF\ntouch b.py",
+        "cat <<\\EOF\na\\\nEOF\ntouch b.py",
+        "echo a\\\\\ntouch b.py",
+        "echo a\\\\\\\\\ntouch b.py",
+    ] {
+        let mut data = object(&json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": command, "cwd": root_text},
+            "project_path": root_text,
+        }));
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root_text, &local, &mut backend);
+        normalize_tool_fields(&mut reads, &mut data, false).expect("hub-local read");
+        assert_eq!(data["canonical_file_paths"], json!(["b.py"]), "{command}");
+        assert_eq!(data["canonical_repo_mutation"], true, "{command}");
+    }
+}
+
 /// A head bound times its stdin repeats past `u64` stays broad, as Python's big int does.
 #[test]
 fn overflowing_head_bound_stays_broad() {
