@@ -121,13 +121,15 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(&vip_path[..nul])))
 }
 
+/// Lists the session that `child_pid` leads. Empty when it leads none: a child
+/// that has not called `setsid` yet is still in this process's session.
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
     if child_pid == 0 {
         return Vec::new();
     }
 
-    let target_session = unsafe { libc::getsid(child_pid as libc::c_int) };
-    if target_session <= 0 {
+    let target_session = child_pid as libc::pid_t;
+    if unsafe { libc::getsid(target_session) } != target_session {
         return Vec::new();
     }
 

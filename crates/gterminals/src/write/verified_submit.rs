@@ -195,6 +195,9 @@ impl VerifiedSubmitLease<'_> {
         {
             return None;
         }
+        if let Err(failure) = self.coordinator.get().check_authority(Stage::None) {
+            return Some(Err(failure));
+        }
         let composer = guard.and_then(|(guard, _)| guard.composer_ledger());
         let admitted = match self.action_hold {
             Some(hold) => Some(hold.begin_verified().ok()?),

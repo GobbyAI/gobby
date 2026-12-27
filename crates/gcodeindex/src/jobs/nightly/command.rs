@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gobby_code::node::hub::job_reconcile::ReconcileGateway;
 use gobby_core::child::{
-    BASE_ENV_ALLOW, CancelSignal, Capture, ChildSpec, Cleanup, EnvPolicy, LeaderExit,
+    BASE_ENV_ALLOW, CancelSignal, Capture, Captured, ChildSpec, Cleanup, EnvPolicy, LeaderExit,
     ProviderEnvironment, RunOutcome, RunSpec, run,
 };
 use serde_json::Value;
@@ -22,7 +22,9 @@ pub(super) struct ScopedGcode<'a> {
     root: &'a Path,
     env: &'a ProviderEnvironment,
     timeout: Duration,
+    report_limit_bytes: usize,
     cancel: &'a CancelSignal,
+    admission: Option<&'a dyn Fn() -> Result<(), String>>,
     cleanup_unconfirmed: bool,
 }
 
@@ -33,6 +35,7 @@ impl<'a> ScopedGcode<'a> {
         root: &'a Path,
         env: &'a ProviderEnvironment,
         timeout: Duration,
+        report_limit_bytes: usize,
         cancel: &'a CancelSignal,
     ) -> Self {
         Self {
@@ -41,9 +44,16 @@ impl<'a> ScopedGcode<'a> {
             root,
             env,
             timeout,
+            report_limit_bytes,
             cancel,
+            admission: None,
             cleanup_unconfirmed: false,
         }
+    }
+
+    pub(super) fn with_admission(mut self, admission: &'a dyn Fn() -> Result<(), String>) -> Self {
+        self.admission = Some(admission);
+        self
     }
 
     pub(super) fn repair(&mut self) -> Result<(), ProjectionFailure> {
@@ -59,12 +69,15 @@ impl<'a> ScopedGcode<'a> {
         &mut self,
         args: Vec<OsString>,
         stdout: Capture,
-    ) -> Result<Vec<u8>, ProjectionFailure> {
+    ) -> Result<Captured, ProjectionFailure> {
         if self.cleanup_unconfirmed {
             return Err(ProjectionFailure::new(
                 FailureKind::Command,
                 UNCONFIRMED_CHILD,
             ));
+        }
+        if let Some(admit) = self.admission {
+            admit().map_err(|error| ProjectionFailure::new(FailureKind::Command, error))?;
         }
         let outcome = self.runtime.block_on(run_command(
             self.binary,
@@ -78,7 +91,7 @@ impl<'a> ScopedGcode<'a> {
         self.result(outcome)
     }
 
-    fn result(&mut self, outcome: RunOutcome) -> Result<Vec<u8>, ProjectionFailure> {
+    fn result(&mut self, outcome: RunOutcome) -> Result<Captured, ProjectionFailure> {
         self.cleanup_unconfirmed |= unconfirmed(&outcome);
         command_result(outcome, self.timeout)
     }
@@ -89,10 +102,16 @@ impl<'a> ScopedGcode<'a> {
 
     fn projection(&mut self, command: &[&str], flags: Vec<OsString>) -> Result<Value, String> {
         let args = project_args(command, self.root, flags);
-        let stdout = self
-            .execute(args, Capture::Uncapped)
+        let capture = self
+            .execute(args, Capture::Head(self.report_limit_bytes))
             .map_err(|error| error.to_string())?;
-        serde_json::from_slice(&stdout)
+        if capture.stdout_total > self.report_limit_bytes as u64 {
+            return Err(format!(
+                "gcode reconciliation report exceeded {} bytes",
+                self.report_limit_bytes
+            ));
+        }
+        serde_json::from_slice(&capture.stdout)
             .map_err(|error| format!("invalid gcode JSON response: {error}"))
     }
 }
@@ -220,7 +239,7 @@ fn scoped_env(overlay: &ProviderEnvironment) -> EnvPolicy<'static> {
     }
 }
 
-fn command_result(outcome: RunOutcome, timeout: Duration) -> Result<Vec<u8>, ProjectionFailure> {
+fn command_result(outcome: RunOutcome, timeout: Duration) -> Result<Captured, ProjectionFailure> {
     if unconfirmed(&outcome) {
         let kind = if matches!(outcome, RunOutcome::TimedOut { .. }) {
             FailureKind::Timeout
@@ -270,7 +289,7 @@ fn command_result(outcome: RunOutcome, timeout: Duration) -> Result<Vec<u8>, Pro
             redact(&format!("gcode output was lost: {error}")),
         ));
     }
-    Ok(capture.stdout)
+    Ok(capture)
 }
 
 fn unconfirmed(outcome: &RunOutcome) -> bool {
@@ -393,6 +412,7 @@ mod tests {
                 root.path(),
                 &env,
                 Duration::from_secs(1),
+                super::super::DEFAULT_REPORT_LIMIT_BYTES,
                 &cancel,
             );
             let first = gcode

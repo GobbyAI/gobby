@@ -57,6 +57,15 @@ fn char_count(text: &str) -> usize {
     text.chars().count()
 }
 
+/// Whether a quote ends at the same place read plainly and read as ANSI-C, `quoted` being the text
+/// after its opening `'`: an odd run of backslashes before the first `'` escapes it in ANSI-C only.
+fn closes_alike(quoted: &[char]) -> bool {
+    quoted.iter().position(|&ch| ch == '\'').is_some_and(|end| {
+        let run = quoted[..end].iter().rev().take_while(|&&ch| ch == '\\');
+        run.count() % 2 == 0
+    })
+}
+
 /// The command with function headers blanked, and each body's opening position mapped
 /// to its function name.
 pub(crate) type FunctionBodies = (String, BTreeMap<usize, String>);
@@ -139,7 +148,11 @@ pub(crate) fn shell_function_bodies(
         } else if matches!(ch, '"' | '\'') {
             ansi_c = ch == '\''
                 && match index.checked_sub(1) {
-                    Some(prior) => opens_ansi_c_quote(chars, prior)?,
+                    // Shells differ on a quote after `$$`. This view needs only its end.
+                    Some(prior) => match opens_ansi_c_quote(chars, prior) {
+                        Err(_) if closes_alike(&chars[index + 1..]) => false,
+                        opens => opens?,
+                    },
                     None => false,
                 };
             quote = Some(ch);

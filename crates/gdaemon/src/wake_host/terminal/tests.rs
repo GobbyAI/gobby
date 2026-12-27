@@ -10,6 +10,10 @@ mod restart_handover;
 #[path = "tests/composer_feed.rs"]
 mod composer_feed;
 
+#[cfg(test)]
+#[path = "tests/lost_lease.rs"]
+mod lost_lease;
+
 use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::pin::{Pin, pin};

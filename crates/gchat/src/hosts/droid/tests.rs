@@ -405,7 +405,10 @@ async fn partial_prompt_write_does_not_acknowledge_or_consume_owed_context() {
     let fixture = Fixture::new("", ChatMode::Bypass);
     let retry = prompt(
         2,
-        &fixture.expected_prompt(&format!("{OWED}\n\nnew message"), true),
+        &fixture.expected_prompt(
+            &format!("<gobby-context>\n{OWED}\n</gobby-context>\n\nnew message"),
+            true,
+        ),
     );
     let next = prompt(3, &fixture.expected_prompt("following message", false));
     let mut resume_reply = initialized();

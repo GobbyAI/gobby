@@ -152,6 +152,11 @@ fn production_families_with_broker(
         family: Box::new(sessions::hub_tools(&deps.pool)),
     });
     let mut families = compose(fragments);
+    families.push(Box::new(
+        super::registry::management::tools::ManagementTools(
+            super::registry::management::Service::for_tools(Arc::clone(&deps.pool), deps.services),
+        ),
+    ));
     let mut tools = sessions::tools(&deps.pool);
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);

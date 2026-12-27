@@ -60,6 +60,7 @@ pub(super) fn part(
             config: handles.config.clone(),
         },
         terminal: terminal::TerminalOwners {
+            pool: Arc::clone(&handles.pool),
             turns,
             handoff: worker_handoff,
             worker: Arc::clone(&handles.worker_ops),

@@ -525,6 +525,15 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
             .map_err(failed)
     }
 
+    async fn mark_credit_owed(&self, event: &HookEvent, session: &str) -> Result<(), HandlerError> {
+        // The settlement cutoff may have passed, so the delivery's own deadline bounds it.
+        let owner = self.shell_owner(session, self.deadline).await?;
+        self.receipts
+            .mark_credit_owed(owner.session, &self.correlated(event), self.deadline)
+            .await
+            .map_err(failed)
+    }
+
     async fn release_worktree_edit_calls(
         &self,
         event: &HookEvent,

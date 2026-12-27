@@ -4,7 +4,9 @@
 
 services:
   falkordb:
-    image: falkordb/falkordb:latest
+    # Pinned: 6.0.4 left background saves spinning forever. Keep a -redis tag: `latest` ships
+    # Valkey, which refuses a data volume written by Redis.
+    image: falkordb/falkordb:6.4.0-redis@sha256:1b91c60c377b91a444e7b9dbc6c43afe5fb00134b5f007dd415b3f1010ebbc29
     ports:
       - "${GOBBY_SERVICES_BIND_ADDRESS:-127.0.0.1}:${GOBBY_FALKORDB_PORT:-16379}:6379"
       - "127.0.0.1:${GOBBY_FALKORDB_BROWSER_PORT:-13000}:3000"

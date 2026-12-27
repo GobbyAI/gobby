@@ -73,7 +73,7 @@ impl<C> EndProcessorHost<C> {
                 Some(Arc::clone(&handles.status)),
                 Some(Arc::clone(&handles.activity)),
             ),
-            mirror: WorkerTranscriptMirror::new(ops),
+            mirror: WorkerTranscriptMirror::new(Arc::clone(&handles.pool), ops),
             started: Instant::now(),
         }
     }

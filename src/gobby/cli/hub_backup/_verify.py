@@ -48,7 +48,11 @@ from gobby.cli.installers.docker_guard import ensure_docker_allowed
 from gobby.cli.postgres_backup import _process_output, _raise_for_subprocess_error
 
 POSTGRES_VERIFY_IMAGE = "gobby-postgres-local:18-pgsearch"
-FALKORDB_VERIFY_IMAGE = "falkordb/falkordb:latest"
+# Same image as the managed falkordb service, so verification reads what the live server writes.
+FALKORDB_VERIFY_IMAGE = (
+    "falkordb/falkordb:6.4.0-redis"
+    "@sha256:1b91c60c377b91a444e7b9dbc6c43afe5fb00134b5f007dd415b3f1010ebbc29"
+)
 
 _PG_METHOD = "scratch-pg-restore+roles+rows+schema-counts"
 _QDRANT_METHOD = "qdrant-scratch-recover+point-content-digest"
