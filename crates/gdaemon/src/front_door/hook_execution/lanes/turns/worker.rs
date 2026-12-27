@@ -521,7 +521,9 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
                 }
             }
             let attempt = Attempt::new();
-            let recorded = self.op(binding, ComposerOp::RecordSubmit, None, attempt);
+            // The worker refuses a request that lacks a declared parameter, so "now" is a null.
+            let now = Some(("submitted_at", Value::Null));
+            let recorded = self.op(binding, ComposerOp::RecordSubmit, now, attempt);
             // A recorded submit closes the wait in the ledger itself. A false one may not have.
             if recorded.await.is_some() {
                 lock(&self.closes).owed.remove(&binding.session);

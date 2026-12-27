@@ -215,7 +215,8 @@ fn evidence(key: &str, second: u32) -> TurnEvidence {
     }
 }
 
-/// One composer op as the worker reads it: the admitted session's five facts and `extra`.
+/// One composer op as the worker reads it: the admitted session's five facts and `extra`. A submit
+/// record always carries `submitted_at`, null when it is of the present.
 fn op(name: &str, extra: &[(&str, &str)]) -> (String, Value) {
     let mut params = json!({
         "session_id": SESSION,
@@ -224,6 +225,9 @@ fn op(name: &str, extra: &[(&str, &str)]) -> (String, Value) {
         "source": "claude",
         "external_id": EXTERNAL,
     });
+    if name == "composer.record_submit" {
+        params["submitted_at"] = Value::Null;
+    }
     for (key, value) in extra {
         params[*key] = json!(value);
     }

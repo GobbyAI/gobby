@@ -108,7 +108,7 @@ def _identity() -> dict[str, object]:
 # op name, its extra params, the ledger call it must make.
 OPS: dict[str, tuple[dict[str, object], tuple[str, tuple[Any, ...], dict[str, Any]]]] = {
     "composer.record_submit": (
-        {},
+        {"submitted_at": None},
         ("record_submit", (TERMINAL,), {"adopt": True, "input_timeout": 1.0}),
     ),
     "composer.record_queued_submit": (
@@ -151,7 +151,9 @@ async def test_record_submit_adopts_only_a_native_terminal_as_the_hook_path_does
     owner, _, terminal, ledger = composer_worker
     terminal.backend = backend
 
-    response = await invoke_op(owner, "composer.record_submit", _identity())
+    response = await invoke_op(
+        owner, "composer.record_submit", _identity() | {"submitted_at": None}
+    )
 
     assert response.error is None, response
     assert ledger.calls == [
