@@ -23,12 +23,19 @@ use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_
 use gobby_test_support::signed_bash::{LaunchDir, launch_dir, link_signed_bash};
 use gobby_workflows::engine::driver::AdmissionRelease;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::runtime::Runtime;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::*;
 use crate::front_door::hook_execution::lanes::{Lanes, fixture_handles};
+use crate::lifecycle::worker_channel::{WorkerLink, read_frame};
+use crate::lifecycle::worker_exchange::ExchangeDriver;
+use crate::lifecycle::worker_handshake::{WorkerChannel, WorkerSession};
+use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker};
+use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 
 const MACHINE: Uuid = Uuid::from_u128(101);
 const PROJECT: Uuid = Uuid::from_u128(102);
@@ -97,17 +104,17 @@ impl Cli {
     }
 }
 
-struct CodexSeat {
+struct FixtureCli {
     child: Child,
     _dir: LaunchDir,
 }
 
-impl CodexSeat {
-    fn launch(project: &Path) -> Result<Self> {
+impl FixtureCli {
+    fn launch(project: &Path, name: &str) -> Result<Self> {
         let dir = launch_dir()?;
-        let codex = dir.path().join("codex");
-        link_signed_bash(&codex)?;
-        let child = Command::new(codex)
+        let executable = dir.path().join(name);
+        link_signed_bash(&executable)?;
+        let child = Command::new(executable)
             .args(["-c", "read -r line"])
             .current_dir(project)
             .stdin(Stdio::piped())
@@ -116,7 +123,7 @@ impl CodexSeat {
     }
 }
 
-impl Drop for CodexSeat {
+impl Drop for FixtureCli {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
         let _ = self.child.wait();
@@ -131,6 +138,48 @@ struct Fixture {
     parts: ContextParts,
     served: ServedDoor,
     processor: Arc<Processor>,
+    mirror: MirrorWorker,
+}
+
+struct MirrorWorker {
+    driver: ExchangeDriver,
+    replies: JoinHandle<Result<()>>,
+}
+
+impl MirrorWorker {
+    fn start() -> Result<(Self, WorkerOps)> {
+        let (link, mut peer) = WorkerLink::test_pair()?;
+        let (retire, _retires) = mpsc::unbounded_channel();
+        let session = WorkerSession::new(1).expect("the fixture worker generation is nonzero");
+        let (driver, client) = ExchangeDriver::spawn(link, session, retire.clone());
+        let ops = WorkerOpClient::new(client, driver.generation(), StopFlag::new(), retire);
+        let replies = tokio::spawn(async move {
+            while let Ok(request) = read_frame(&mut peer, 64 * 1024).await {
+                let frame: Value = serde_json::from_slice(&request)?;
+                let value = match frame["body"]["op"].as_str() {
+                    Some("communications.transcript_mirror_start_offset") => json!(0),
+                    Some("communications.get_transcript_delivery") => json!(false),
+                    Some(
+                        "communications.retry_transcript_deliveries"
+                        | "communications.mirror_session_message"
+                        | "communications.hold_transcript_message",
+                    ) => Value::Null,
+                    op => anyhow::bail!("unexpected processor worker request: {op:?}"),
+                };
+                let response = FakeWorker::answering([Answer::Reply(value)])
+                    .exchange(&request, 64 * 1024)
+                    .await
+                    .map_err(|_| anyhow!("encode processor worker reply"))?;
+                peer.write_u32(u32::try_from(response.len())?).await?;
+                peer.write_all(&response).await?;
+            }
+            Ok(())
+        });
+        Ok((
+            Self { driver, replies },
+            WorkerOps::new(watch::channel(Some(ops)).1),
+        ))
+    }
 }
 
 pub(super) fn registration_database() -> Result<RunDatabase> {
@@ -215,7 +264,7 @@ impl Fixture {
         };
         let coordinator = Arc::new(SessionCoordinator::default());
         let tools = NativeToolsSlot::default();
-        let transcripts = TranscriptHost::new(Arc::clone(&pool), parts.home.clone());
+        let transcripts = Arc::new(TranscriptHost::new(Arc::clone(&pool), parts.home.clone()));
         let inputs = HookExtensionInputs {
             pool: Arc::clone(&pool),
             hub: MACHINE,
@@ -241,6 +290,11 @@ impl Fixture {
             RouteBackend::Native,
         ));
         let served = bind_drain_consumers(&ctx, &mut parts, door, |_, _, _| {});
+        parts.extensions.insert_shared(Arc::clone(&transcripts));
+        let (mirror, worker_ops) = {
+            let _entered = runtime.enter();
+            MirrorWorker::start()?
+        };
         let handles = LaneHandles {
             home: parts.home.clone(),
             user_home: parts.home.clone(),
@@ -248,7 +302,8 @@ impl Fixture {
             config: parts.config.clone(),
             coordinator,
             tools: Arc::new(tools),
-            transcripts: Arc::new(transcripts),
+            transcripts,
+            worker_ops: Arc::new(worker_ops),
             ..fixture_handles(pool, Arc::clone(&parts.publisher))
         };
         let lanes = Lanes::build(handles, None);
@@ -282,6 +337,7 @@ impl Fixture {
             parts,
             served,
             processor,
+            mirror,
         })
     }
 
@@ -473,6 +529,9 @@ impl Fixture {
         self.runtime.block_on(shutdown(Some(self.served)));
         drop(self.processor);
         drop(self.parts);
+        drop(self.mirror.driver);
+        self.runtime
+            .block_on(async { tokio::time::timeout(DEADLINE, self.mirror.replies).await?? })?;
         self.database.teardown()?;
         Ok(())
     }
@@ -508,7 +567,10 @@ fn assert_registered(fixture: &Fixture, external: Uuid, path: &Path, floor: u64)
 
 #[test]
 fn startup_registration_precedes_every_pass() -> Result<()> {
+    let prepare = Instant::now();
     let mut fixture = Fixture::new()?;
+    let fixture_time = prepare.elapsed();
+    let seed = Instant::now();
     let first = Uuid::from_u128(201);
     let transcript = fixture.transcript("initial");
     append_message(&transcript, "initial")?;
@@ -531,7 +593,13 @@ fn startup_registration_precedes_every_pass() -> Result<()> {
         sessions.push((Uuid::from_u128(n), path));
     }
     fixture.seed_sessions(sessions.iter().map(|(id, path)| (*id, path.as_path())))?;
+    let seed_time = seed.elapsed();
+    let install = Instant::now();
     fixture.install()?;
+    eprintln!(
+        "processor startup phases: fixture {fixture_time:?}, seed {seed_time:?}, registration {:?}",
+        install.elapsed(),
+    );
     assert_registered(&fixture, first, &transcript, size)?;
     for n in 202..=1201 {
         let state = fixture
@@ -565,7 +633,8 @@ fn start_during_snapshot_registers_once() -> Result<()> {
     let external = Uuid::new_v4();
     let path = fixture.transcript(&external.to_string());
     let floor = append_message(&path, "initial")?;
-    let cli = Cli::of(std::process::id())?;
+    let child = FixtureCli::launch(fixture.project.path(), "claude")?;
+    let cli = Cli::of(child.child.id())?;
     let delivery = fixture.start(external, "startup", &path, &cli)?;
     fixture.during_snapshot(delivery, &path)?;
     assert_registered(&fixture, external, &path, floor)?;
@@ -586,7 +655,8 @@ fn resume_during_snapshot_replaces_stale_registration() -> Result<()> {
     fixture.seat(id, &old_cli, "claude")?;
     let path = fixture.transcript(&id.to_string());
     let floor = append_message(&path, "resumed")?;
-    let cli = Cli::of(std::process::id())?;
+    let child = FixtureCli::launch(fixture.project.path(), "claude")?;
+    let cli = Cli::of(child.child.id())?;
     let delivery = fixture.start(id, "resume", &path, &cli)?;
     fixture.during_snapshot(delivery, &path)?;
     assert_eq!(fixture.row(id)?.0, id);
@@ -597,7 +667,7 @@ fn resume_during_snapshot_replaces_stale_registration() -> Result<()> {
 #[test]
 fn clear_during_snapshot_registers_only_the_successor() -> Result<()> {
     let mut fixture = Fixture::new()?;
-    let seat = CodexSeat::launch(fixture.project.path())?;
+    let seat = FixtureCli::launch(fixture.project.path(), "codex")?;
     let cli = Cli::of(seat.child.id())?;
     let old = Uuid::new_v4();
     let directory = fixture.home.path().join(".codex/sessions/2026/12/19");
@@ -637,6 +707,9 @@ fn end_during_snapshot_is_not_reregistered() -> Result<()> {
     let path = fixture.transcript(&id.to_string());
     append_message(&path, "initial")?;
     fixture.seed(id, &path)?;
+    let child = FixtureCli::launch(fixture.project.path(), "claude")?;
+    let cli = Cli::of(child.child.id())?;
+    fixture.seat(id, &cli, "claude")?;
     fixture
         .runtime
         .block_on(fixture.processor.register(id, &path, "claude"))?;
@@ -646,13 +719,14 @@ fn end_during_snapshot_is_not_reregistered() -> Result<()> {
          VALUES (gen_random_uuid(), $1, 'end-fixture', '{}')",
         &[&id],
     )?;
-    let end = fixture.delivery(
+    let mut end = fixture.delivery(
         id,
         "session-end",
         json!({
             "hook_event_name": "SessionEnd", "reason": "exit",
         }),
     )?;
+    end.peer = Some(cli.peer());
     fixture.during_snapshot(end, &path)?;
     assert_eq!(fixture.row(id)?.1, "expired");
     assert!(fixture.processor.state(id).is_none());
