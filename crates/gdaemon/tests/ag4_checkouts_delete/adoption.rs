@@ -21,7 +21,7 @@ impl Fixture {
         Ok(())
     }
 
-    async fn records(&self) -> Result<Vec<Uuid>> {
+    pub(super) async fn records(&self) -> Result<Vec<Uuid>> {
         let conn = self.pool.get().await?;
         let query = match self.kind {
             Kind::Worktree => "SELECT id FROM worktrees WHERE machine_id=$1 AND worktree_path=$2",
