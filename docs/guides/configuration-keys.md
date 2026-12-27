@@ -567,6 +567,12 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `provider_capabilities.refresh_enabled` | `boolean` | `true` | — | restart_required | public | Refresh provider capability catalogs at daemon start and every 24 hours. Each refresh launches the installed provider CLIs. |
 
+### python_worker
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `python_worker.queue_capacity` | `integer` | `4` | ≥ `1`, ≤ `64` | restart_required | public | Calls that can wait for the Python worker, from 1 to 64. The worker serves one call at a time, so a longer queue adds waiting. |
+
 ### recommend_tools
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |

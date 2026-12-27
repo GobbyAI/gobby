@@ -425,6 +425,8 @@ def _schema_metadata(spec: RegistrySpec) -> dict[str, object]:
 
 def _json_type(annotation: object) -> str | list[str]:
     origin = get_origin(annotation)
+    if origin is Annotated:
+        return _json_type(get_args(annotation)[0])
     if origin is Literal:
         values = get_args(annotation)
         return _json_type(type(values[0])) if values else "string"

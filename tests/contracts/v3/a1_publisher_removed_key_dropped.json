@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:c0e5f3c658da2f4987f3f822613db4130d3fe918"
+    "head:8afa5686f4998a639bb1e2214723b250d7de4b97"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -862,6 +862,9 @@
         },
         "provider_capabilities": {
           "refresh_enabled": false
+        },
+        "python_worker": {
+          "queue_capacity": 4
         },
         "recommend_tools": {
           "candidates": [
@@ -2057,6 +2060,9 @@
         },
         "provider_capabilities": {
           "refresh_enabled": false
+        },
+        "python_worker": {
+          "queue_capacity": 4
         },
         "recommend_tools": {
           "candidates": [

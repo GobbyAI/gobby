@@ -856,6 +856,9 @@
         "provider_capabilities": {
           "refresh_enabled": false
         },
+        "python_worker": {
+          "queue_capacity": 4
+        },
         "recommend_tools": {
           "candidates": [
             {
@@ -2050,6 +2053,9 @@
         },
         "provider_capabilities": {
           "refresh_enabled": false
+        },
+        "python_worker": {
+          "queue_capacity": 4
         },
         "recommend_tools": {
           "candidates": [

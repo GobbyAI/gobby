@@ -3265,6 +3265,14 @@
       "removed": false
     },
     {
+      "activation": "restart_required",
+      "export": "skip",
+      "identityField": null,
+      "key": "python_worker.queue_capacity",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": "live",
       "export": "plain",
       "identityField": null,
