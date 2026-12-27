@@ -13,6 +13,9 @@ struct Relaunch {
     fail_start: AtomicBool,
     fail_cleanup: AtomicBool,
     clear_reply: Mutex<Option<Result<bool, &'static str>>>,
+    cleared_external_id: Mutex<Option<String>>,
+    activated_external_ids: Mutex<Vec<Option<String>>>,
+    refuse_activation: AtomicBool,
     launches: Mutex<Vec<LaunchInput>>,
 }
 
@@ -53,6 +56,7 @@ impl HostPorts for Relaunch {
                 if row.target.conversation_id == ID {
                     row.target.conversation_id = conversation.into();
                 }
+                row.cleared_external_id = self.cleared_external_id.lock().unwrap().clone();
                 row
             }))
         })
@@ -86,7 +90,17 @@ impl HostPorts for Relaunch {
         target: &'a TurnIdentity,
         cleared_external_id: Option<&'a str>,
     ) -> BoxFut<'a, Result<bool, String>> {
-        self.fake.activate(target, cleared_external_id)
+        Box::pin(async move {
+            self.activated_external_ids
+                .lock()
+                .unwrap()
+                .push(cleared_external_id.map(str::to_owned));
+            if self.refuse_activation.load(Ordering::SeqCst) {
+                self.fake.record("activate");
+                return Ok(false);
+            }
+            self.fake.activate(target, cleared_external_id).await
+        })
     }
 
     fn clear<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
@@ -255,14 +269,56 @@ async fn clear_storage_error_or_refusal_emits_one_error_frame() {
 }
 
 #[tokio::test]
-async fn clear_refuses_when_storage_is_unwired() {
-    let rig = Rig::new();
+async fn active_cleared_chat_activates_with_the_prepared_id_before_streaming() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    let cleared_id = "stored-provider-id";
+    *provider.cleared_external_id.lock().unwrap() = Some(cleared_id.into());
+    let started = rig.hosts.prepare(&request).await.unwrap();
 
-    rig.send("clear_chat", TURN).await;
+    assert!(stream_prepared(&rig, &request, &started).await.is_ok());
 
-    let frames = rig.frames();
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0]["type"], "error");
+    assert_eq!(
+        provider.activated_external_ids.lock().unwrap().as_slice(),
+        &[Some(cleared_id.to_owned())]
+    );
+    assert!(
+        rig.fake
+            .calls()
+            .ends_with(&["activate".into(), "stream first".into()])
+    );
+}
+
+#[tokio::test]
+async fn refused_cleared_activation_stops_and_discards_the_provider_without_streaming() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    let cleared_id = "stored-provider-id";
+    *provider.cleared_external_id.lock().unwrap() = Some(cleared_id.into());
+    provider.refuse_activation.store(true, Ordering::SeqCst);
+    let started = rig.hosts.prepare(&request).await.unwrap();
+
+    let refused = stream_prepared(&rig, &request, &started).await;
+
+    assert!(matches!(refused, Err(TurnStreamError::Internal)));
+    assert_eq!(
+        provider.activated_external_ids.lock().unwrap().as_slice(),
+        &[Some(cleared_id.to_owned())]
+    );
+    assert_eq!(provider.calls_to("stream first"), 0);
+    assert_eq!(provider.calls_to("stop"), 1);
+    assert!(rig.hosts.session(&request.target).is_none());
+}
+
+#[tokio::test]
+async fn active_uncleared_chat_streams_without_activation() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    let started = rig.hosts.prepare(&request).await.unwrap();
+
+    assert!(stream_prepared(&rig, &request, &started).await.is_ok());
+    assert!(provider.activated_external_ids.lock().unwrap().is_empty());
+    assert_eq!(provider.calls_to("stream first"), 1);
 }
 
 async fn stream_prepared(

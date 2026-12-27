@@ -43,10 +43,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
               '32000000-0000-4000-8000-000000000006', 'claude', '32000000-0000-4000-8000-000000000003', 'web_chat', 'active');",
         )
         .await?;
-    assert!(matches!(
-        load_launch_history(&pool, &target, None).await,
-        LaunchHistory::None
-    ));
+    let empty = load_launch_history(&pool, &target, None).await;
 
     client
         .execute(
@@ -65,17 +62,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
             &[&source],
         )
         .await?;
-    let LaunchHistory::Loaded(messages) = load_launch_history(&pool, &target, None).await else {
-        anyhow::bail!("own history should load");
-    };
-    assert_eq!(messages.len(), 513);
-    for (index, message) in messages.iter().enumerate() {
-        assert_eq!(message.role, "user");
-        assert_eq!(message.content, format!("line {}", index + 1));
-        assert!(message.optional.tool_calls.is_none());
-        assert!(message.optional.content_blocks.is_none());
-        assert!(message.optional.metadata.is_none());
-    }
+    let own_history = load_launch_history(&pool, &target, None).await;
 
     // Both conversations have readable history. A guarded source request
     // must also finish while PostgreSQL would block any history read.
@@ -90,6 +77,23 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
     assert!(matches!(source_result, LaunchHistory::Unreadable));
     lock.rollback().await?;
 
+    let mut foreign = target.clone();
+    foreign.project_id = "32000000-0000-4000-8000-000000000099".into();
+    assert!(!matches!(
+        load_launch_history(&pool, &foreign, None).await,
+        LaunchHistory::Loaded(_)
+    ));
+    client
+        .batch_execute("ALTER TABLE session_variables RENAME TO fixture_unreadable_variables")
+        .await?;
+    assert!(matches!(
+        load_launch_history(&pool, &target, None).await,
+        LaunchHistory::Unreadable
+    ));
+    client
+        .batch_execute("ALTER TABLE fixture_unreadable_variables RENAME TO session_variables")
+        .await?;
+
     client
         .execute(
             "INSERT INTO session_variables (session_id, variables)
@@ -97,10 +101,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
             &[&target.session_id],
         )
         .await?;
-    assert!(matches!(
-        load_launch_history(&pool, &target, None).await,
-        LaunchHistory::None
-    ));
+    let cleared = load_launch_history(&pool, &target, None).await;
     client
         .execute(
             "DELETE FROM session_variables WHERE session_id = $1::text::uuid",
@@ -117,17 +118,25 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
     drop(client);
     drop(pool);
     database.teardown()?;
+
+    let LaunchHistory::Loaded(messages) = own_history else {
+        anyhow::bail!("own history should load");
+    };
+    assert_eq!(messages.len(), 513);
+    for (index, message) in messages.iter().enumerate() {
+        assert_eq!(message.role, "user");
+        assert_eq!(message.content, format!("line {}", index + 1));
+        assert!(message.optional.tool_calls.is_none());
+        assert!(message.optional.content_blocks.is_none());
+        assert!(message.optional.metadata.is_none());
+    }
+    assert!(matches!(empty, LaunchHistory::None));
+    assert!(matches!(cleared, LaunchHistory::None));
     Ok(())
 }
 
 #[test]
 fn chat_launch_sandbox_policy_requires_an_explicit_and_readable_snapshot() {
-    let disabled = json!({"enabled": false});
-    let snapshot = resolve_sandbox_snapshot("fixture-policy-hash", Ok(Some(&disabled)))
-        .expect("explicitly disabled policy");
-    assert!(matches!(snapshot.policy, SandboxPolicy::Disabled));
-    assert_eq!(snapshot.policy_hash, "fixture-policy-hash");
-
     let malformed = json!({"enabled": "fixture-private-value"});
     let cases: [Result<Option<&Value>, &str>; 3] =
         [Ok(None), Ok(Some(&malformed)), Err("fixture-private-value")];
@@ -137,4 +146,10 @@ fn chat_launch_sandbox_policy_requires_an_explicit_and_readable_snapshot() {
             Some("Chat sandbox policy is unavailable")
         );
     }
+
+    let disabled = json!({"enabled": false});
+    let snapshot = resolve_sandbox_snapshot("fixture-policy-hash", Ok(Some(&disabled)))
+        .expect("explicitly disabled policy");
+    assert!(matches!(snapshot.policy, SandboxPolicy::Disabled));
+    assert_eq!(snapshot.policy_hash, "fixture-policy-hash");
 }
