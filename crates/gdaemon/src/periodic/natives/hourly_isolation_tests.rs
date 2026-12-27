@@ -951,6 +951,45 @@ async fn hourly_expiry_keeps_a_worktree_when_its_branch_is_the_landing_target() 
 
 #[cfg(unix)]
 #[tokio::test]
+async fn hourly_expiry_keeps_a_worktree_when_the_landing_target_is_already_symbolic() -> Result<()>
+{
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.checkout(Kind::Worktree, "member-before-symbolic")?;
+    let id = fixture
+        .register_expired(Kind::Worktree, "member-before-symbolic", &checkout)
+        .await?;
+    git(
+        &fixture.source,
+        &[
+            "symbolic-ref",
+            "refs/heads/symbolic-train",
+            "refs/heads/main",
+        ],
+    )?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE worktrees SET cleanup_target_branch='symbolic-train' WHERE id=$1",
+            &[&id],
+        )
+        .await?;
+
+    fixture.run(EXPIRED_WORKTREES).await?;
+
+    assert!(checkout.exists());
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    git(
+        &fixture.source,
+        &["symbolic-ref", "refs/heads/symbolic-train"],
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn hourly_expiry_keeps_a_worktree_with_a_live_process_in_its_descendant() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
@@ -1345,6 +1384,65 @@ async fn missing_cleanup_keeps_worktree_without_a_recorded_branch() -> Result<()
         .await?;
     fixture.run(MISSING_RECORDS).await?;
     assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_cleanup_keeps_rows_with_an_ambiguous_qualified_branch_name() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.home.join("qualified-branch");
+    let target = fixture
+        .home
+        .join("cache/sandbox/cargo-target")
+        .join(crate::nodes::agents::sandbox::checkout_component(&checkout));
+    fs::create_dir_all(&target)?;
+    git(&fixture.source, &["branch", "qualified-branch"])?;
+    let id = fixture
+        .register_expired(Kind::Worktree, "refs/heads/qualified-branch", &checkout)
+        .await?;
+
+    fixture.run(MISSING_RECORDS).await?;
+
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    assert!(target.is_dir());
+    git(
+        &fixture.source,
+        &["show-ref", "--verify", "refs/heads/qualified-branch"],
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_cleanup_keeps_a_dangling_symbolic_branch() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let checkout = fixture.home.join("dangling-branch");
+    let target = fixture
+        .home
+        .join("cache/sandbox/cargo-target")
+        .join(crate::nodes::agents::sandbox::checkout_component(&checkout));
+    fs::create_dir_all(&target)?;
+    git(
+        &fixture.source,
+        &[
+            "symbolic-ref",
+            "refs/heads/dangling-branch",
+            "refs/heads/unborn",
+        ],
+    )?;
+    let id = fixture
+        .register_expired(Kind::Worktree, "dangling-branch", &checkout)
+        .await?;
+
+    fixture.run(MISSING_RECORDS).await?;
+
+    assert_eq!(fixture.rows(Kind::Worktree).await?, BTreeSet::from([id]));
+    assert!(target.is_dir());
+    git(
+        &fixture.source,
+        &["symbolic-ref", "refs/heads/dangling-branch"],
+    )?;
     Ok(())
 }
 

@@ -90,6 +90,44 @@ fn compare_delete_keeps_source_when_landing_is_deleted() -> Result<()> {
 }
 
 #[test]
+fn compare_delete_keeps_the_landed_commit_reachable_after_a_symbolic_ref_change() -> Result<()> {
+    let (tmp, mut proof) = fixture()?;
+    let repo = tmp.path();
+    git(repo, &["switch", "member"])?;
+    git(repo, &["commit", "--allow-empty", "-m", "landed work"])?;
+    git(repo, &["switch", "main"])?;
+    proof.source_oid = git(repo, &["rev-parse", SOURCE])?;
+    git(repo, &["update-ref", LANDING, &proof.source_oid])?;
+    proof.target_oid = git(repo, &["rev-parse", LANDING])?;
+    assert_ne!(git(repo, &["rev-parse", "HEAD"])?, proof.target_oid);
+    git(repo, &["symbolic-ref", LANDING, SOURCE])?;
+    assert_eq!(
+        git(repo, &["rev-parse", "--verify", LANDING])?,
+        proof.target_oid
+    );
+
+    let removal = proof.remove(repo, deadline());
+
+    let landing_after = git(repo, &["rev-parse", "--verify", LANDING]);
+    assert!(
+        landing_after.is_ok(),
+        "landing ref became dangling: {landing_after:?}"
+    );
+    assert_eq!(landing_after?, proof.target_oid);
+    assert!(removal.is_ok(), "{removal:?}");
+    let symbolic = super::super::removal_git(
+        repo,
+        &["symbolic-ref", "--quiet", LANDING],
+        None,
+        deadline(),
+    )
+    .context("check landing ref type")?;
+    assert_eq!(symbolic.status, GitExit::Code(1));
+    assert_eq!(git(repo, &["for-each-ref", SOURCE])?, "");
+    Ok(())
+}
+
+#[test]
 fn compare_delete_preserves_a_branch_reattached_in_the_main_checkout() -> Result<()> {
     let (tmp, proof) = fixture()?;
     let repo = tmp.path();
