@@ -25,6 +25,7 @@ pub(super) fn observe(context: FamilyContext) {
 
 async fn supervise(context: &FamilyContext) -> Result<()> {
     let queue = GraphQueue::from_context(context).context("start the graph queue fixture")?;
+    let pool = context.serve_pool().context("observe the serve pool")?;
     let mut status_router = maintenance_fixture(context);
     let queue_pass = async {
         while !tokio::fs::try_exists("memory-queue-start").await? {
@@ -35,6 +36,7 @@ async fn supervise(context: &FamilyContext) -> Result<()> {
     };
     let observe_status = async {
         let mut previous = Value::Null;
+        let mut previous_pool = Value::Null;
         while !tokio::fs::try_exists("memory-observer-stop").await? {
             let request = Request::get("/api/memories/graph/rebuild/status")
                 .extension(Admission::Admitted(Caller::BreakGlass))
@@ -49,6 +51,18 @@ async fn supervise(context: &FamilyContext) -> Result<()> {
             if snapshot != previous {
                 publish("memory-job-status", &snapshot).await?;
                 previous = snapshot;
+            }
+            let status = pool.status();
+            let checked_out = status.size.saturating_sub(status.available);
+            let snapshot = json!({
+                "max_size": status.max_size,
+                "checked_out": checked_out,
+                "spare": status.max_size.saturating_sub(checked_out),
+                "waiting": status.waiting,
+            });
+            if snapshot != previous_pool {
+                publish("memory-pool-status", &snapshot).await?;
+                previous_pool = snapshot;
             }
             tokio::time::sleep(CHECK_INTERVAL).await;
         }

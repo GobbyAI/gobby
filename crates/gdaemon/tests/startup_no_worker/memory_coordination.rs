@@ -6,7 +6,10 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use gobby_core::{config::FalkorConfig, falkor::GraphClient};
+use gobby_core::{
+    config::FalkorConfig, database_concurrency::pool_budget::NATIVE_POOL_SHARE_KEY,
+    falkor::GraphClient,
+};
 use gobby_test_support::falkor_store::{isolated_falkor, unique_graph_name};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -50,14 +53,23 @@ fn queue_waiting(observer: &mut postgres::Client, blocker: i32) -> Result<bool> 
 fn wait_for_queue(root: &FixtureRoot, observer: &mut postgres::Client, blocker: i32) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(4);
     // PostgreSQL exposes lock waiters as a snapshot, without a notification channel.
-    while !queue_waiting(observer, blocker)? {
+    loop {
+        // The queue holds two serve checkouts. The HTTP request needs a third.
+        if queue_waiting(observer, blocker)?
+            && let Some(pool) = observe_file(root, "memory-pool-status")?
+            && pool["max_size"] == 3
+            && pool["checked_out"].as_u64().is_some_and(|count| count >= 2)
+            && pool["spare"].as_u64().is_some_and(|count| count > 0)
+            && pool["waiting"] == 0
+        {
+            return Ok(());
+        }
         anyhow::ensure!(
             observe_file(root, "memory-queue-result")?.is_none() && Instant::now() < deadline,
-            "real queue pass never reached the held memory row"
+            "real queue pass never reached the held row with spare serve capacity"
         );
         thread::sleep(Duration::from_millis(20));
     }
-    Ok(())
 }
 
 fn observe_invalidation(
@@ -98,10 +110,6 @@ fn observe_invalidation(
             sample_until = Some(Instant::now() + Duration::from_millis(500));
         }
     }
-    anyhow::ensure!(
-        sample_until.is_some(),
-        "invalidate produced no signal within 3 seconds"
-    );
     Ok((reply, job_visible))
 }
 
@@ -110,6 +118,12 @@ fn no_worker_native_invalidate_shares_maintenance_coordination() -> Result<()> {
     let run = ready_database().context("memory coordination requires an isolated test hub")?;
     let mut database = client(run.url())?;
     seed(&mut database, true)?;
+    // Keep the HTTP request independent of the queue's two held pool checkouts.
+    database.execute(
+        "INSERT INTO config_store (key, value) VALUES ($1, '3')
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        &[&NATIVE_POOL_SHARE_KEY],
+    )?;
     let queue_project = Uuid::new_v4();
     let clear_project = Uuid::new_v4();
     let memory = Uuid::new_v4();
@@ -169,6 +183,10 @@ fn no_worker_native_invalidate_shares_maintenance_coordination() -> Result<()> {
     )?;
     fs::write(root.path().join("memory-queue-start"), [])?;
     wait_for_queue(&root, &mut observer, blocker)?;
+    anyhow::ensure!(
+        observe_file(&root, "memory-job-status")?.is_some_and(|job| job["status"] == "idle"),
+        "job observer did not report idle before invalidate"
+    );
 
     let path = format!("/api/memories/invalidate?project_id={clear_project}");
     let (send, receive) = mpsc::sync_channel(1);
@@ -177,6 +195,7 @@ fn no_worker_native_invalidate_shares_maintenance_coordination() -> Result<()> {
     });
     let (early_reply, job_visible) = observe_invalidation(&root, clear_project, &receive)?;
     let finished_while_held = early_reply.is_some();
+    let held_pool = observe_file(&root, "memory-pool-status")?;
     anyhow::ensure!(
         observe_file(&root, "memory-queue-result")?.is_none()
             && queue_waiting(&mut observer, blocker)?,
@@ -186,14 +205,25 @@ fn no_worker_native_invalidate_shares_maintenance_coordination() -> Result<()> {
     let reply = match early_reply {
         Some(reply) => reply,
         None => receive
-            .recv_timeout(Duration::from_secs(5))?
-            .context("operator invalidate response")?,
+            .recv_timeout(Duration::from_secs(5))
+            .with_context(|| format!("operator invalidate reply missing, held pool={held_pool:?}"))?
+            .with_context(|| {
+                format!("operator invalidate response missing, held pool={held_pool:?}")
+            })?,
     };
     request
         .join()
         .map_err(|_| anyhow::anyhow!("invalidate thread panicked"))?;
     fs::write(root.path().join("memory-observer-stop"), [])?;
     assert!(!root.path().join("backend-started").exists());
+    anyhow::ensure!(
+        finished_while_held || job_visible,
+        "invalidate produced no signal within 3 seconds: held pool={held_pool:?}, \
+         late status={}, graph clear reported={}, vector failure reported={}",
+        reply.0,
+        reply.1.get("graph_cleared").is_some(),
+        reply.1.get("vectors_error").is_some(),
+    );
     assert_eq!(reply.0, 200);
     assert_eq!(
         (finished_while_held, job_visible),
