@@ -198,6 +198,28 @@ fn unconfigured_close_branch_preserves_attached_and_detached_behavior() -> Resul
             .await?;
         let attached = prepare_close_envelope(&pool, &request).await?;
         assert_eq!(attached.snapshot.facts["integration_ancestry"], true);
+        client
+            .execute(
+                "INSERT INTO rule_definitions
+                   (id, project_id, name, enabled, priority, definition_json, source)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'synthetic-other-policy',
+                         true, 10, $2, 'installed')",
+                &[
+                    &PROJECT,
+                    &json!({"effects": [{
+                        "type": "set_variable",
+                        "variable": "project_policy",
+                        "value": {"security_paths": []}
+                    }]}),
+                ],
+            )
+            .await?;
+        let missing_key = prepare_close_envelope(&pool, &request).await?;
+        assert_eq!(
+            missing_key.snapshot.facts["project_policy"],
+            json!({"security_paths": []})
+        );
+        assert_eq!(missing_key.snapshot.facts["integration_ancestry"], true);
         git(repo, &["checkout", "--detach", &linked])?;
         let detached = prepare_close_envelope(&pool, &request).await?;
         assert_eq!(detached.snapshot.facts["integration_ancestry"], false);

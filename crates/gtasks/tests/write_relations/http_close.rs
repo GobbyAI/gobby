@@ -433,6 +433,22 @@ fn closing_the_last_child_closes_its_ancestor() -> Result<()> {
 fn a_commit_is_linked_with_the_close_and_hidden_from_the_policy_facts() -> Result<()> {
     with_hub(async |client, pool, url| {
         seed_sessions(&client).await?;
+        client
+            .execute(
+                "INSERT INTO rule_definitions
+                   (id, project_id, name, enabled, priority, definition_json, source)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'synthetic-http-policy',
+                         true, 10, $2, 'installed')",
+                &[
+                    &PROJECT,
+                    &json!({"effects": [{
+                        "type": "set_variable",
+                        "variable": "project_policy",
+                        "value": {"integration_branch": false}
+                    }]}),
+                ],
+            )
+            .await?;
         let (home, _) = Home::with_history(&client).await?;
         let publisher = probe(&url, CLOSED);
         let policy = Scripted::new(Policy::Allow);
@@ -463,9 +479,14 @@ fn a_commit_is_linked_with_the_close_and_hidden_from_the_policy_facts() -> Resul
         ensure!(
             seen[0]["task"]["commits"] == recorded["commits"]
                 && seen[0]["facts"]["closure_intent"] == "explicit"
-                && ["candidate_commit_sha", "commit_shas"]
-                    .iter()
-                    .all(|fact| seen[0]["facts"].get(fact).is_none()),
+                && seen[0]["facts"]["project_policy"]["integration_branch"] == false
+                && [
+                    "candidate_commit_sha",
+                    "commit_shas",
+                    "integration_ancestry"
+                ]
+                .iter()
+                .all(|fact| seen[0]["facts"].get(fact).is_none()),
             "policy saw {}",
             seen[0]
         );

@@ -8314,6 +8314,7 @@ The exception covers the deletions and the rewrites they required, with no other
 ### CP-TEMPLATE-CLOSE-CUT
 
 <!-- gport:kept found:CP-TEMPLATE-CLOSE-CUT -->
+- **Configured task close branch (#27468).** This supersedes the detached-main refusal in tasks-family criterion 3.7.9 for projects that configure `project_policy.integration_branch`. Git-backed preview and final close resolve that exact local branch in the registered repository and check all linked commits and candidate paths against the same tip. Close rejects stale decisions when the configured tip changes. An unset key retains the attached-main behavior. The plain HTTP close retains its Git-evidence-free contract.
 <!-- gport:end found:CP-TEMPLATE-CLOSE-CUT -->
 
 ### TERM-1

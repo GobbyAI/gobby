@@ -1,6 +1,7 @@
 //! The explicit close entry point shared by preview and finalization.
 
 mod effects;
+mod integration;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -25,6 +26,7 @@ use crate::detail::{CLOSE_RECEIPTS, close_receipt_rows};
 use crate::git::{CheckoutScope, lexical_normal, require_root, resolve_task_repo_path};
 use crate::mcp::notify_parent;
 use crate::write::claims::ParentNotice;
+use integration::Integration;
 
 /// Close input after the front door resolves the task and authenticated caller.
 pub struct CloseEnvelope<'a> {
@@ -470,8 +472,6 @@ async fn hydrate(
         },
         (None, None) => None,
     };
-    let mut scope = None;
-    let mut landed = false;
     let mut delivered = false;
     let mut resolved = Vec::new();
     let main_root = if let Some(root) = &input.integration_checkout {
@@ -494,29 +494,9 @@ async fn hydrate(
                 resolved.push(sha);
             }
         }
-        let tip = if let Some(main) = &main {
-            match main.text(&["symbolic-ref", "--quiet", "HEAD"]).await {
-                Some(branch) if branch.starts_with("refs/heads/") => main.commit(&branch).await,
-                _ => None,
-            }
-        } else {
-            None
-        };
         let complete = resolved.len() == linked.len() && !linked.is_empty();
         if let Some(candidate) = candidate.as_deref() {
             delivered = complete && all_ancestors(repo, &resolved, candidate).await;
-            if complete {
-                let (scope_repo, scope_tip) = match (&main, &tip) {
-                    (Some(main), Some(tip)) => (main, tip.as_str()),
-                    _ => (repo, candidate),
-                };
-                scope =
-                    candidate_paths(scope_repo, scope_tip, &resolved, candidate, &input.receipts)
-                        .await;
-            }
-        }
-        if let Some((main, tip)) = main.as_ref().zip(tip.as_deref()) {
-            landed = complete && all_ancestors(main, &resolved, tip).await;
         }
     }
     let attribution = inspect_attribution(
@@ -540,14 +520,18 @@ async fn hydrate(
         "dirty_checkouts": attribution.dirty,
         "unavailable_checkouts": attribution.unavailable,
         "uncredited_calls": attribution.uncredited,
-        "integration_ancestry": landed,
-        "candidate_paths_available": scope.is_some(),
-        "candidate_paths": scope.unwrap_or_default(),
     }).as_object().cloned().expect("literal object");
+    let admitted = super::version_receipts::admitted(main.as_ref(), &input.receipts).await;
+    let integration = Integration {
+        repo: repo.as_ref().map(|git| git.root.to_path_buf()),
+        main: main_root,
+        linked_count: linked.len(),
+        resolved,
+        candidate,
+    };
     if envelope.commit_sha.is_some() {
         request.prospective_commits = Some(linked);
     }
-    let admitted = super::version_receipts::admitted(main.as_ref(), &input.receipts).await;
     Ok(Observation {
         request,
         evidence: Some(GitEvidence {
@@ -561,6 +545,7 @@ async fn hydrate(
             attribution_checkouts: input.attribution_checkouts,
             raw_receipts: input.receipts,
             admitted,
+            integration,
         }),
     })
 }
@@ -902,8 +887,9 @@ pub(super) struct GitEvidence {
     attribution_owner: Option<Uuid>,
     attribution_variables: Value,
     attribution_checkouts: BTreeMap<String, AttributedCheckout>,
-    raw_receipts: Value,
+    pub(super) raw_receipts: Value,
     admitted: Vec<Value>,
+    pub(super) integration: Integration,
 }
 
 impl GitEvidence {
