@@ -3317,6 +3317,16 @@
           "default": 120,
           "description": "Provider hook timeout in seconds emitted by supported installers."
         },
+        "hooks.terminal_probe_max_threads": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 4,
+          "description": "Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it."
+        },
         "hooks.terminal_probe_timeout_ms": {
           "type": "integer",
           "namespace": "hooks",

@@ -213,6 +213,48 @@ fn the_configured_limit_is_the_one_in_force() -> anyhow::Result<()> {
     })
 }
 
+/// While as many probes hang as `hooks.terminal_probe_max_threads` allows, the next one starts no
+/// thread. The number is fixed once per process, and nextest runs every test in its own.
+#[test]
+fn hanging_probes_start_no_more_threads_than_configured() -> anyhow::Result<()> {
+    with_binding(State::Pending, None, false, async |store, _, _| {
+        let (shell, background) = (PaneCli::spawn()?, PaneCli::spawn()?);
+        run_in_pane(&store, &shell, 0.0).await?;
+        let mut values = limit(50);
+        values.insert("hooks.terminal_probe_max_threads".to_owned(), json!(2));
+        let (release, gate) = channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        for (probe_number, started) in [(1, true), (2, true), (3, false)] {
+            let gate = Arc::clone(&gate);
+            let hanging = StagedProbe::new(move || {
+                let _ = gate
+                    .lock()
+                    .expect("no reader panics")
+                    .recv_timeout(Duration::from_secs(5));
+            });
+
+            let probed = store
+                .probe_pane(
+                    &PaneProbe::configured(Arc::clone(&hanging) as Arc<dyn SeatProbe>, &values),
+                    SESSION,
+                    TERMINAL,
+                    Some(background.proof()?),
+                )
+                .await?
+                .expect("an unbound pane is probed");
+
+            assert_eq!(probed.proof, PaneProof::Unreadable, "probe {probe_number}");
+            assert_eq!(
+                hanging.reads.load(Ordering::SeqCst) > 0,
+                started,
+                "probe {probe_number}"
+            );
+        }
+        drop(release);
+        Ok(())
+    })
+}
+
 /// Row 11. A session bound to the pane it reports costs no probe, and any other pane does.
 #[test]
 fn a_bound_pane_is_not_probed() -> anyhow::Result<()> {

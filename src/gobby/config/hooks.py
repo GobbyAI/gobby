@@ -206,6 +206,16 @@ class HookTimeoutConfig(BaseModel):
             "reports. Over it the stored pane stays as it is. Python does not read it."
         ),
     )
+    terminal_probe_max_threads: int = Field(
+        default=4,
+        ge=1,
+        le=16,
+        description=(
+            "Threads that all pane proofs of native hooks may hold together. While each of them "
+            "hangs, a further proof starts none and the stored pane stays as it is. A change "
+            "needs a daemon restart. Python does not read it."
+        ),
+    )
 
     @field_validator("additional_context_limit")
     @classmethod

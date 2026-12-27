@@ -1,7 +1,7 @@
 //! The pane a hook reports is stored only when the hook's own attested CLI is proven to sit in
 //! it. A CLI may inherit the pane variables of another seat, as a background session does.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gobby_core::config::exact_key_default;
@@ -22,34 +22,46 @@ use super::{
 };
 
 const LIMIT_KEY: &str = "hooks.terminal_probe_timeout_ms";
+const THREADS_KEY: &str = "hooks.terminal_probe_max_threads";
 const TERMINAL_KEY: &str = "gobby_terminal_id";
 /// The keys that name a pane. Neither is stored without a proof.
 const PANE_KEYS: [&str; 2] = [TERMINAL_KEY, "gobby_pane_ref"];
 
 /// Bounds the blocking threads all probes of this process hold together. A probe that ran over
 /// its limit keeps its permit until its kernel read returns. Once every permit is held, a further
-/// probe spends its limit waiting for one and starts no thread.
-static PROBE_THREADS: Semaphore = Semaphore::const_new(4);
+/// probe spends its limit waiting for one and starts no thread. The first probe configured sets
+/// the number for the life of the process.
+static PROBE_THREADS: OnceLock<Semaphore> = OnceLock::new();
 
 /// The kernel reads behind a pane proof, and the time all of them together may take.
 #[derive(Clone)]
 pub struct PaneProbe {
     seat: Arc<dyn SeatProbe>,
     limit: Duration,
+    threads: &'static Semaphore,
 }
 
 impl PaneProbe {
-    /// `probe` under the configured `hooks.terminal_probe_timeout_ms`.
+    /// `probe` under the configured `hooks.terminal_probe_timeout_ms` and
+    /// `hooks.terminal_probe_max_threads`.
     pub fn configured(probe: Arc<dyn SeatProbe>, active_values: &Map<String, Value>) -> Self {
-        let bounded = |value: &Value| value.as_u64().filter(|limit| (1..=1000).contains(limit));
-        let limit = active_values
-            .get(LIMIT_KEY)
-            .and_then(bounded)
-            .or_else(|| exact_key_default(LIMIT_KEY).and_then(bounded))
-            .unwrap_or(100);
+        let setting = |key: &str, most: u32, fallback: u32| {
+            let bounded = |value: &Value| {
+                let value = u32::try_from(value.as_u64()?).ok()?;
+                (1..=most).contains(&value).then_some(value)
+            };
+            active_values
+                .get(key)
+                .and_then(bounded)
+                .or_else(|| exact_key_default(key).and_then(bounded))
+                .unwrap_or(fallback)
+        };
+        let limit = setting(LIMIT_KEY, 1000, 100);
         Self {
             seat: probe,
-            limit: Duration::from_millis(limit),
+            limit: Duration::from_millis(limit.into()),
+            threads: PROBE_THREADS
+                .get_or_init(|| Semaphore::new(setting(THREADS_KEY, 16, 4) as usize)),
         }
     }
 
@@ -57,7 +69,7 @@ impl PaneProbe {
     async fn prove(&self, cli: &LocalCliProof, shell: PaneShell) -> PaneProof {
         let cli = (cli.pid, cli.birth.created_at);
         let compare = async {
-            let permit = PROBE_THREADS.acquire().await.ok()?;
+            let permit = self.threads.acquire().await.ok()?;
             let seat = Arc::clone(&self.seat);
             let (birth, same) = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
