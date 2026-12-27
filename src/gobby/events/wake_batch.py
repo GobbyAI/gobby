@@ -45,6 +45,8 @@ _NOTICE: ContextVar[_NoticeMarker | None] = ContextVar("wake_batch_notice", defa
 class _DispatchAttempt:
     recipients: Collection[str]
     started: set[str] = field(default_factory=set)
+    terminal_acks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    except_retry: asyncio.Task[Any] | None = None
 
 
 _ATTEMPT: ContextVar[_DispatchAttempt | None] = ContextVar("wake_dispatch_attempt", default=None)
@@ -98,6 +100,34 @@ def _cancel_pending_retries(
         task = retries.get(session_id)
         if task is not None and task is not except_task:
             task.cancel()
+
+
+def accept_terminal_wake(dispatcher: WakeDispatcher, result: dict[str, Any]) -> None:
+    """Retire the retries covered by a positive ACK before awaiting bookkeeping."""
+    session_id = str(result["session_id"])
+    attempt = _ATTEMPT.get()
+    if attempt is not None:
+        attempt.terminal_acks[session_id] = result
+    except_task = attempt.except_retry if attempt is not None else asyncio.current_task()
+    for retries in (dispatcher._composer_retries, dispatcher._deferred_refreshes):
+        task = retries.pop(session_id, None)
+        if task is not None and task is not except_task:
+            task.cancel()
+
+
+async def record_terminal_wake(
+    dispatcher: WakeDispatcher, session_id: str, submitted_at: datetime | str
+) -> None:
+    """Persist the debounce and recovery timestamp for an acknowledged write."""
+    try:
+        timestamp = (
+            datetime.fromisoformat(submitted_at) if isinstance(submitted_at, str) else submitted_at
+        )
+        await dispatcher._record_live_wake(session_id, timestamp)
+    except Exception:
+        logger.warning(
+            "Could not record acknowledged terminal wake for session %s", session_id, exc_info=True
+        )
 
 
 def _finish_owned_work(task: asyncio.Task[Any]) -> None:
@@ -332,6 +362,9 @@ async def dispatch_live_wakes(
                 fallback_ready.set_result({})
     for session_id in unique_sessions:
         if session_id not in results:
+            if acknowledged := attempt.terminal_acks.get(session_id):
+                results[session_id] = acknowledged
+                continue
             started = session_id in attempt.started
             results[session_id] = _deadline_result(session_id, started=started)
             if started:
@@ -468,7 +501,7 @@ async def dispatch_bounded_wake(
     """Bound a singleton attempt without interrupting a write that may have started."""
     if deadline is None:
         deadline = asyncio.get_running_loop().time() + wake_dispatch_timeout_seconds(dispatcher)
-    attempt = _DispatchAttempt((session_id,))
+    attempt = _DispatchAttempt((session_id,), except_retry=except_retry)
 
     async def dispatch() -> dict[str, Any]:
         try:
@@ -494,6 +527,8 @@ async def dispatch_bounded_wake(
     result = await _await_dispatch(dispatch(), attempt, deadline)
     if result is not None:
         return result
+    if acknowledged := attempt.terminal_acks.get(session_id):
+        return acknowledged
     if attempt.started:
         _cancel_pending_retries(dispatcher, session_id, except_task=except_retry)
     return _deadline_result(session_id, started=bool(attempt.started))
@@ -549,12 +584,15 @@ async def _send_batch(
                 error_message="Native wake batch returned no result for the recipient",
             )
         if result.get("delivered") is True:
-            submitted_at = result.get("submit_dispatched_at")
-            await dispatcher._record_live_wake(
-                target.session_id,
-                datetime.fromisoformat(submitted_at)
-                if isinstance(submitted_at, str)
-                else completed_at,
-            )
+            accept_terminal_wake(dispatcher, result)
         normalized.append(result)
+    # The host acknowledged the whole batch before any record call can suspend.
+    for result in normalized:
+        if result.get("delivered") is True:
+            submitted_at = result.get("submit_dispatched_at")
+            await record_terminal_wake(
+                dispatcher,
+                str(result["session_id"]),
+                submitted_at if isinstance(submitted_at, str) else completed_at,
+            )
     return normalized
