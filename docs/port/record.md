@@ -5312,6 +5312,8 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 
 ### TERM-HOST: Terminal host: Rust becomes the single owner
 
+Both daemons declare all `terminal_host` keys live and read them when the terminal host starts.
+
 - kind: `switch`
 - depends on: `AG-1`, `AG-3`, `PIPE-2`, `CRON`, `RULE-2`, `HOOK-3`, `AG-5`, `CHAT-2`, `R6`, `NODEHUB`
 - python edits: None. TERM-1's helper already makes Python follow gdaemon's latched terminal route. The terminal worker ops stay registered until S3-DELETE.
