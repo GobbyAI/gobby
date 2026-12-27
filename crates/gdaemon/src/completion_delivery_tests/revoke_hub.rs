@@ -28,6 +28,10 @@ use crate::completion_delivery::{
 };
 use crate::lifecycle::worker_ops::tests::{Answer, rig};
 
+#[cfg(unix)]
+#[path = "revoke_hub/lease_recovery.rs"]
+mod lease_recovery;
+
 const MACHINE: Uuid = Uuid::from_u128(0x7201);
 const PROJECT: Uuid = Uuid::from_u128(0x7202);
 
