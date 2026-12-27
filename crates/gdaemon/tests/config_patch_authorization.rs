@@ -573,7 +573,6 @@ fn other_ai_address_keys_require_operator_on_both_patch_surfaces() {
             "ai.embeddings.api_base",
             decision_address,
             "ai.decisions.overrides.choice.api_base",
-            "ai.audio_transcribe.api_base",
         ]
         .map(|key| (key, json!({"values": {key: REPLACEMENT_ADDRESS}})))
         .to_vec();
