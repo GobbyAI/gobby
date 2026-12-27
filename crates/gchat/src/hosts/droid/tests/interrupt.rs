@@ -13,19 +13,34 @@ use crate::ws_config::ChatMode;
 #[cfg(unix)]
 #[tokio::test]
 async fn cancelled_droid_start_retains_its_watchdog_until_reap() -> anyhow::Result<()> {
-    assert!(held_droid_connect(false).await?);
+    assert!(held_droid_connect(HeldConnect::Start).await?);
     Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn cancelled_droid_stream_connect_retains_its_watchdog_until_reap() -> anyhow::Result<()> {
-    assert!(held_droid_connect(true).await?);
+    assert!(held_droid_connect(HeldConnect::Stream).await?);
     Ok(())
 }
 
 #[cfg(unix)]
-async fn held_droid_connect(reconnect: bool) -> anyhow::Result<bool> {
+#[tokio::test]
+async fn stop_during_reconnect_allows_the_next_droid_turn() -> anyhow::Result<()> {
+    assert!(held_droid_connect(HeldConnect::RuntimeStop).await?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum HeldConnect {
+    Start,
+    Stream,
+    RuntimeStop,
+}
+
+#[cfg(unix)]
+async fn held_droid_connect(phase: HeldConnect) -> anyhow::Result<bool> {
     use crate::hosts::tests::watchdog_fixture::{
         CHECK_PENDING, HeldWatchdog, WATCHDOG_LIMIT, process_exists,
     };
@@ -43,22 +58,49 @@ async fn held_droid_connect(reconnect: bool) -> anyhow::Result<bool> {
         None,
         Some(watchdog.executable()),
     );
+    let reconnect = !matches!(phase, HeldConnect::Start);
     if reconnect {
         watchdog.release()?;
-        assert!(fixture.prepare("warm-start").await.is_ok());
+        if matches!(phase, HeldConnect::RuntimeStop) {
+            assert_eq!(
+                fixture.turn("warm-start", PROMPT).await,
+                CallerTurnEnd::Finished
+            );
+        } else {
+            assert!(fixture.prepare("warm-start").await.is_ok());
+        }
         fixture.close_connection().await;
         watchdog.hold_next()?;
     }
+    let drive_connect = async {
+        if reconnect {
+            Some(fixture.turn("held-stream", PROMPT).await)
+        } else {
+            let _ = fixture.prepare("held-start").await;
+            None
+        }
+    };
+    let mut drive_connect = Box::pin(drive_connect);
     let pid = tokio::select! {
         pid = watchdog.entered() => pid?,
-        () = async {
-            if reconnect {
-                fixture.turn("held-stream", PROMPT).await;
-            } else {
-                let _ = fixture.prepare("held-start").await;
-            }
-        } => anyhow::bail!("Droid connect finished before the watchdog acknowledgement"),
+        _ = &mut drive_connect => anyhow::bail!("Droid connect finished before the watchdog acknowledgement"),
     };
+    if matches!(phase, HeldConnect::RuntimeStop) {
+        fixture.interrupt().await;
+        assert_eq!(drive_connect.await, Some(CallerTurnEnd::Interrupted));
+        watchdog.require_reap_before_next_spawn(pid)?;
+        watchdog.release()?;
+        assert_eq!(
+            fixture.turn("after-reconnect-stop", PROMPT).await,
+            CallerTurnEnd::Finished
+        );
+        assert!(fixture.frames().iter().any(|frame| {
+            frame["request_id"] == "after-reconnect-stop" && frame["content"] == "fixture answer"
+        }));
+        fixture.stop().await;
+        return Ok(!process_exists(pid));
+    }
+    drop(drive_connect);
     if reconnect {
         fixture.settle_cancelled_turn().await;
     }

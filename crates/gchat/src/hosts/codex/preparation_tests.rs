@@ -15,11 +15,15 @@ enum ConnectPhase {
     Resume,
     StreamReconnect,
     SwitchReconnect,
+    RuntimeStopReconnect,
 }
 
 impl ConnectPhase {
     fn reconnect(self) -> bool {
-        matches!(self, Self::StreamReconnect | Self::SwitchReconnect)
+        matches!(
+            self,
+            Self::StreamReconnect | Self::SwitchReconnect | Self::RuntimeStopReconnect
+        )
     }
 }
 
@@ -53,6 +57,16 @@ async fn cancelled_model_switch_reconnect_keeps_the_child_until_checked_stop() -
     assert!(receipt.child_reaped_before_replacement);
     assert_eq!(receipt.cleanup_count, 2);
     assert_eq!(receipt.model_after_cancel.as_deref(), Some("fixture-model"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_during_reconnect_allows_the_next_codex_turn() -> Result<()> {
+    assert!(
+        cancellation_receipt(ConnectPhase::RuntimeStopReconnect)
+            .await?
+            .child_reaped_before_replacement
+    );
     Ok(())
 }
 
@@ -143,6 +157,8 @@ async fn cancellation_receipt(phase: ConnectPhase) -> Result<CancelReceipt> {
                 trap 'while [ ! -f "$root/allow-reap" ]; do /bin/sleep 0.01; done; exit 0' TERM
                 printf '%s\n' "$$" > "$root/held-pid"
                 while [ ! -f "$root/allow-reap" ]; do /bin/sleep 0.01; done
+            elif [ -f "$root/held-pid" ] && kill -0 "$(cat "$root/held-pid")" 2>/dev/null; then
+                printf 'overlapping child\n' >> "$wire"
             fi
         "#
     );
@@ -170,25 +186,27 @@ async fn cancellation_receipt(phase: ConnectPhase) -> Result<CancelReceipt> {
     }
     let held_pid = fixture.root.join("held-pid");
     let release = ReleaseReap(fixture.root.join("allow-reap"));
-    let drive_connect = async {
+    let mut drive_connect = Box::pin(async {
         match phase {
             ConnectPhase::Start | ConnectPhase::Resume => {
                 let _ = fixture.provider.start(&request, launch).await;
+                None
             }
-            ConnectPhase::StreamReconnect => {
-                fixture.turn().await;
+            ConnectPhase::StreamReconnect | ConnectPhase::RuntimeStopReconnect => {
+                Some(fixture.turn().await)
             }
             ConnectPhase::SwitchReconnect => {
                 let _ = fixture
                     .provider
                     .switch_model(&identity, "fixture-next-model")
                     .await;
+                None
             }
         }
-    };
+    });
     let pid = tokio::time::timeout(WAIT_FOR_FIXTURE, async {
         tokio::select! {
-            () = drive_connect => anyhow::bail!("connect completed before its held thread response"),
+            _ = &mut drive_connect => anyhow::bail!("connect completed before its held thread response"),
             pid = async {
                 loop {
                     if let Ok(value) = fs::read_to_string(&held_pid)
@@ -201,6 +219,43 @@ async fn cancellation_receipt(phase: ConnectPhase) -> Result<CancelReceipt> {
             } => Ok(pid),
         }
     }).await.context("the local provider did not hold thread creation")??;
+    if matches!(phase, ConnectPhase::RuntimeStopReconnect) {
+        let connection = gobby_core::family::websocket::WsConnection {
+            id: WsConnectionId::new(1),
+            caller: Caller::BreakGlass,
+            sender: fixture.output.clone(),
+        };
+        let frame = json!({"conversation_id": ID, "request_id": "stop-reconnect"});
+        tokio::time::timeout(
+            WAIT_FOR_FIXTURE,
+            fixture
+                .runtime
+                .handle_turn(&connection, "stop_chat", &frame),
+        )
+        .await?
+        .context("runtime must handle Stop")?
+        .map_err(|_| anyhow::anyhow!("fixture Stop must accept frames"))?;
+        assert_eq!(drive_connect.await, Some(CallerTurnEnd::Interrupted));
+        drop(release);
+        assert_eq!(
+            tokio::time::timeout(WAIT_FOR_FIXTURE, fixture.turn()).await?,
+            CallerTurnEnd::Finished
+        );
+        let wire = fixture.wire();
+        let reaped = !process_exists(pid) && !wire.contains("overlapping child");
+        assert_eq!(wire.lines().filter(|line| *line == "start").count(), 3);
+        fixture
+            .provider
+            .stop(&identity)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        return Ok(CancelReceipt {
+            child_reaped_before_replacement: reaped,
+            cleanup_count: cleanup_count.load(Ordering::SeqCst),
+            model_after_cancel: None,
+        });
+    }
+    drop(drive_connect);
     let (_, launch) = launch_request(&fixture).await?;
     assert!(
         !matches!(

@@ -19,6 +19,10 @@ impl HeldWatchdog {
             &wrapper,
             r#"#!/bin/sh
 dir="${0%/*}"
+if [ -f "$dir/reap-first" ]; then
+    IFS= read -r previous < "$dir/reap-first"
+    if kill -0 "$previous" 2>/dev/null; then exit 1; fi
+fi
 if [ ! -e "$dir/entered" ]; then
     printf '%s\n' "$$" > "$dir/entered"
     while [ -d "$dir" ] && [ ! -f "$dir/release" ]; do /bin/sleep 0.01; done
@@ -36,6 +40,11 @@ exec "$dir/real-watchdog" "$@"
 
     pub(in crate::hosts) fn release(&self) -> Result<()> {
         Ok(fs::write(self.0.path().join("release"), "")?)
+    }
+
+    pub(in crate::hosts) fn require_reap_before_next_spawn(&self, pid: u32) -> Result<()> {
+        fs::write(self.0.path().join("reap-first"), format!("{pid}\n"))?;
+        Ok(())
     }
 
     pub(in crate::hosts) fn hold_next(&self) -> Result<()> {

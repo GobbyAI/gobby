@@ -521,6 +521,61 @@ async fn refused_mode_persist_never_prompts_under_the_previous_permissions() -> 
     ));
     assert_one_preparation_error(&frames);
     assert_eq!(*rig.fake.persisted_mode.lock().unwrap(), None);
+
+    rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+    set_mode(&rig, ChatMode::Plan).await?;
+    rig.send("chat_message", SECOND).await;
+    assert_prompt_mode(&rig, SECOND, ChatMode::Plan).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn caller_reset_allows_a_new_turn_after_an_unsettled_mode() -> Result<()> {
+    let rig = hold_mode_preparation(Some(ChatMode::Bypass)).await?;
+    rig.fake.refuse_mode_persist.store(true, Ordering::SeqCst);
+    set_mode(&rig, ChatMode::Plan).await?;
+    rig.fake.resume_read.notify_one();
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, is_preparation_error)
+        .await?;
+    wait_for_preparation_end(&rig).await?;
+    assert_one_preparation_error(&frames);
+
+    let caller = &rig.connection.caller;
+    assert!(
+        rig.runtime
+            .reset_caller_conversation(caller, ID)
+            .await
+            .map_err(anyhow::Error::msg)?
+    );
+    rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+    rig.runtime
+        .configure_caller_conversation(caller, ID, "plan", "default", PROJECT)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let call = rig.runtime.run_caller_turn(
+        caller,
+        CallerTurn {
+            conversation_id: ID.into(),
+            request_id: SECOND.into(),
+            content: "caller Plan prompt after reset".into(),
+            project_id: Some(PROJECT.into()),
+            ..Default::default()
+        },
+        Arc::new(Output::default()),
+    );
+    let finish = async {
+        rig.fake.started.notified().await;
+        rig.fake.finish.notify_one();
+    };
+    let (call, ()) = tokio::time::timeout(WAIT, async { tokio::join!(call, finish) })
+        .await
+        .context("the caller must start again after reset")?;
+    assert!(matches!(call, Ok(CallerTurnEnd::Finished)));
+    assert_eq!(
+        rig.fake.prompt_modes.lock().unwrap().last(),
+        Some(&(SECOND.into(), ChatMode::Plan))
+    );
     Ok(())
 }
 
