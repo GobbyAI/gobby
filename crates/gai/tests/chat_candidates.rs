@@ -47,7 +47,12 @@ fn an_unusable_candidate_is_skipped() {
     ]);
     let expected = [candidate("claude", "haiku", None)];
     assert_eq!(chat_candidates(&configured), expected);
-    for none in [json!([]), json!(["endpoint:lab/m"]), json!("claude/opus"), Value::Null] {
+    for none in [
+        json!([]),
+        json!(["endpoint:lab/m"]),
+        json!("claude/opus"),
+        Value::Null,
+    ] {
         assert_eq!(chat_candidates(&none), [], "{none}");
     }
 }
