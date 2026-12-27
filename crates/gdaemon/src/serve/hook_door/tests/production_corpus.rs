@@ -379,10 +379,15 @@ async fn stored_barrier_epoch(pool: &Pool, poll_ms: i32, revision: i64) -> Resul
         "active_bindings": {},
     })
     .to_string();
-    pool.get().await?.execute(
-        "INSERT INTO config_active_state (deployment_token, revision, state)\n+         VALUES ($1, $2, $3::text::jsonb) ON CONFLICT (deployment_token) DO UPDATE\n+         SET revision = EXCLUDED.revision, state = EXCLUDED.state",
-        &[&DEPLOYMENT, &revision, &active],
-    ).await?;
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO config_active_state (deployment_token, revision, state)
+         VALUES ($1, $2, $3::text::jsonb) ON CONFLICT (deployment_token) DO UPDATE
+         SET revision = EXCLUDED.revision, state = EXCLUDED.state",
+            &[&DEPLOYMENT, &revision, &active],
+        )
+        .await?;
     let stored = gobby_runtime::config::active_state(pool, DEPLOYMENT)
         .await
         .map_err(|error| anyhow::anyhow!(error))?
@@ -413,10 +418,14 @@ fn stored_invalid_barrier_refuses_native_before_tool_and_gateway_until_restart()
             let external = row["payload"]["session_id"]
                 .as_str()
                 .context("recorded session")?;
-            pool.get().await?.execute(
-                "INSERT INTO sessions (id, external_id, machine_id, source, project_id)\n+                 VALUES ($1, $2, $3, 'claude', $4)",
-                &[&session, &external, &hub, &PROJECT],
-            ).await?;
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+                 VALUES ($1, $2, $3, 'claude', $4)",
+                    &[&session, &external, &hub, &PROJECT],
+                )
+                .await?;
 
             let caller = CallContext::new(session.to_string(), Some(PROJECT.to_string()));
             let call = CanonicalCall {
