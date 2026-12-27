@@ -10,9 +10,7 @@ use serde_json::{json, Map, Value};
 use super::backpressure::PushResult;
 #[cfg(any(test, not(feature = "vt-engine")))]
 use super::state::Attachment;
-#[cfg(feature = "vt-engine")]
-use super::state::TerminalSlot;
-use super::state::{CommitState, Inner, ObserverBind};
+use super::state::{CommitState, Inner, ObserverBind, TerminalSlot};
 #[cfg(feature = "vt-engine")]
 use crate::protocol::TITLE_MAX_BYTES;
 #[cfg(any(test, not(feature = "vt-engine")))]
@@ -91,8 +89,10 @@ pub(crate) fn spawn_fingerprint(
     hasher.finish()
 }
 
-#[cfg(feature = "vt-engine")]
-pub(super) fn prepared_spawn_replay(slot: &TerminalSlot, _fingerprint: u64) -> Value {
+pub(super) fn prepared_spawn_replay(slot: &TerminalSlot, fingerprint: u64) -> Value {
+    if slot.fingerprint != fingerprint {
+        return err("spawn_conflict");
+    }
     json!({
         "ok": true,
         "method": "spawn_prepared",
@@ -104,6 +104,10 @@ pub(super) fn prepared_spawn_replay(slot: &TerminalSlot, _fingerprint: u64) -> V
         "reservation_id": slot.reservation_id,
         "reserve_key": slot.reserve_key,
         "reserve_generation": slot.reserve_generation,
+        "commit_state": match slot.commit_state {
+            CommitState::Prepared => "prepared",
+            CommitState::Committed => "committed",
+        },
     })
 }
 

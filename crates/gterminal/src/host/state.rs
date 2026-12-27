@@ -13,9 +13,9 @@ use tokio::sync::{watch, Mutex, RwLock};
 use super::backpressure::FrameMailbox;
 use super::config::HostConfig;
 use super::events::{EventReceiver, HostEvents};
-#[cfg(feature = "vt-engine")]
-use super::helpers::prepared_spawn_replay;
-use super::helpers::{err, list_rows, resolved_spawn_cwd, s, spawn_fingerprint};
+use super::helpers::{
+    err, list_rows, prepared_spawn_replay, resolved_spawn_cwd, s, spawn_fingerprint,
+};
 use super::image::PinnedImage;
 #[cfg(feature = "vt-engine")]
 use super::spawn::{spawn_prepared, PreparedChild};
@@ -464,25 +464,7 @@ impl HostState {
         let spawn_theme = {
             let inner = self.inner.lock().await;
             if let Some(existing) = inner.terminals.get(&identity) {
-                if existing.fingerprint == fingerprint {
-                    return json!({
-                        "ok": true,
-                        "method": "spawn_prepared",
-                        "terminal_id": terminal_id,
-                        "spawn_key": spawn_key,
-                        "host_terminal_id": existing.host_terminal_id,
-                        "pgid": existing.pgid,
-                        "start_time": existing.start_time,
-                        "reservation_id": existing.reservation_id,
-                        "reserve_key": existing.reserve_key,
-                        "reserve_generation": existing.reserve_generation,
-                        "commit_state": match existing.commit_state {
-                            CommitState::Prepared => "prepared",
-                            CommitState::Committed => "committed",
-                        },
-                    });
-                }
-                return err("spawn_conflict");
+                return prepared_spawn_replay(existing, fingerprint);
             }
             let res = inner.reservations.get(&reservation_id);
             let Some(res) = res else {
