@@ -333,7 +333,12 @@ async fn stream_prepared(
         request.target.clone(),
         "agy".into(),
         Default::default(),
-        TurnNotifications::new(rig.output.clone(), request, started.message_id.clone()),
+        TurnNotifications::new(
+            Some(rig.output.clone()),
+            request,
+            started.message_id.clone(),
+            Arc::new(()),
+        ),
     );
     let mut output = TurnOutput::new(Some(rig.output.as_ref()), request, started, &hooks);
     rig.fake.finish.notify_one();
