@@ -270,9 +270,7 @@ impl SpawnHost {
         if !self.io.node_connected(selection.machine) {
             return Some(routed_refusal("node_offline", "Launch node is offline"));
         }
-        if (!args.prompt.is_empty() || selection.execution_mode(args) == "interactive")
-            && !self.io.node_private_prompt_supported(selection.machine)
-        {
+        if !self.io.node_private_prompt_supported(selection.machine) {
             return Some(routed_refusal(
                 "remote_prompt_transport_unavailable",
                 "Launch node has not proved private prompt transport support",
@@ -491,8 +489,7 @@ impl SpawnHost {
                 &selection.root,
             );
         }
-        payload.prompt_transport = (!payload.prompt.is_empty())
-            .then_some(crate::node_commands::PromptTransport::PrivateV1);
+        payload.prompt_transport = Some(crate::node_commands::PromptTransport::PrivateV1);
         let run = id.run_id;
         let terminal = id.terminal_id;
         let wait_for_prompt = !remote && launch_prompt_source(&payload).is_some();

@@ -340,6 +340,7 @@ pub struct SpawnPayload {
     #[serde(deserialize_with = "Option::deserialize")]
     pub model: Option<String>,
     pub prompt: String,
+    /// Native producers set this even for an empty prompt. Legacy Python launches omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_transport: Option<PromptTransport>,
     pub provider_args: Vec<String>,
