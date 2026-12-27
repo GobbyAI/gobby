@@ -73,6 +73,18 @@ fn config() -> ConfigEpoch {
     }
 }
 
+/// The defaults of `hooks.adapter_timeout` and `hooks.blocking_call_reserve`, which
+/// `default_config` leaves in force.
+const DEFAULT_LIMIT: Duration = Duration::from_secs(26);
+const DEFAULT_RESERVE: Duration = Duration::from_secs(2);
+
+fn default_config() -> ConfigEpoch {
+    ConfigEpoch {
+        revision: 1,
+        active_values: Arc::default(),
+    }
+}
+
 fn parts<D>(driver: &Arc<D>) -> Parts<D> {
     Parts {
         config: config(),
@@ -844,16 +856,12 @@ fn a_decision_queued_behind_a_held_pass_refuses() -> Result<()> {
 /// spawned and in a spawned one.
 #[test]
 fn a_held_read_refuses_at_the_default_limits() -> Result<()> {
-    const DEFAULT_LIMIT: Duration = Duration::from_secs(26);
     let claimed = Claimed::new("claude")?;
     let driver = Recorder::new(allow);
     let door = binding(
         &claimed.hub,
         Parts {
-            config: ConfigEpoch {
-                revision: 1,
-                active_values: Arc::default(),
-            },
+            config: default_config(),
             ..Parts::with(&driver)
         },
     );
@@ -890,7 +898,7 @@ fn a_held_read_refuses_at_the_default_limits() -> Result<()> {
     let took = started.elapsed();
     held.release()?;
     ensure!(
-        took + SLACK > DEFAULT_LIMIT - Duration::from_secs(2),
+        took + SLACK > DEFAULT_LIMIT - DEFAULT_RESERVE,
         "guard: a hook never reached the held read: {took:?}"
     );
     assert_eq!(ran, (false, false, false, false));
@@ -1033,11 +1041,33 @@ fn runs_elsewhere(hint: &str, broken: bool) -> Result<Vec<(&'static str, bool)>>
         call["session_id"] = json!("claude-external-unknown");
         call["cwd"] = json!(root);
         call["terminal_context"] = json!({"gobby_session_id": hint});
-        let door = binding(&claimed.hub, parts(&Arc::new(ProjectRule)));
+        // Nothing holds this call up, so it runs at the default limits: at `LIMIT` a slow machine
+        // refuses it for another reason.
+        let door = binding(
+            &claimed.hub,
+            Parts {
+                config: default_config(),
+                ..Parts::with(&Arc::new(ProjectRule))
+            },
+        );
+        let started = Instant::now();
         let delivery = Delivery::claude(hook.0, EpochScope::Local, call)
             .envelope("n-1766200000200-gate")
-            .deadline(Instant::now() + LIMIT);
-        block_on(async { Ok(lets_run(&door, &delivery).await) })
+            .deadline(started + DEFAULT_LIMIT);
+        let answer = block_on(async { Ok(answered(&door, &delivery).await) })?;
+        let took = started.elapsed();
+        ensure!(
+            took < DEFAULT_LIMIT - DEFAULT_RESERVE,
+            "{}: the cutoff may have answered: {took:?}, {answer:?}",
+            hook.1
+        );
+        let unavailable = matches!(answer, Some(Err(AdapterExecutionError::Unavailable { .. })));
+        ensure!(
+            unavailable == broken,
+            "{}: only a failed read answers unavailable: {answer:?}",
+            hook.1
+        );
+        Ok(runs(answer.as_ref()))
     })
 }
 
