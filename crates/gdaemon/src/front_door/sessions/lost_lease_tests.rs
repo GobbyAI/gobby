@@ -155,7 +155,7 @@ async fn a_composer_release_without_a_place_is_refused_at_its_deadline() {
 /// `end` runs while the release waits. With the queue still full the wait ends at the next try,
 /// and with a place free at that try no frame is sent.
 async fn assert_ends_the_wait(case: &str, end: impl Fn(&Rig, &Pool, &WriteFence)) {
-    for place_free in [false, true] {
+    for place_free in [true, false] {
         let rig = rig([Answer::Held(Value::Null)]);
         let (pool, fence) = leased_pool();
         let composer = composer_on(&pool, watch::channel(Some(rig.ops.clone())).1);
