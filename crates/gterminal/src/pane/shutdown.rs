@@ -167,10 +167,51 @@ mod tests {
         assert!(ended, "descendant {descendant} outlived its pane");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_ends_a_stubborn_descendant_after_its_leader_is_reaped() {
+        use std::io::BufRead;
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut leader = session_leader(
+            "trap '' HUP TERM; sleep 60 & pid=$!; trap - HUP TERM; echo $pid; exec sleep 60",
+        );
+        let leader_pid = leader.id();
+        let mut line = String::new();
+        std::io::BufReader::new(leader.stdout.take().expect("leader stdout"))
+            .read_line(&mut line)
+            .expect("read descendant pid");
+        let descendant: u32 = line.trim().parse().expect("descendant pid");
+
+        let reaped = AtomicBool::new(false);
+        let status = std::thread::scope(|scope| {
+            let reaper = scope.spawn(|| {
+                let status = leader.wait().expect("reap leader");
+                reaped.store(true, Ordering::Release);
+                status
+            });
+            shutdown_pane_processes(PaneId::from_raw(1), leader_pid, Some(&reaped));
+            reaper.join().expect("join reaper")
+        });
+
+        assert_eq!(status.signal(), Some(libc::SIGHUP), "leader: {status}");
+        assert!(
+            wait_for_processes_to_exit(
+                &[descendant],
+                leader_pid,
+                None,
+                std::time::Duration::from_secs(5),
+            ),
+            "descendant {descendant} outlived its pane"
+        );
+    }
+
     /// The live process stands in for one that took over a reaped child's pid.
     #[cfg(unix)]
     #[test]
     fn shutdown_leaves_the_pid_of_a_reaped_child_alone() {
+        use std::os::unix::process::ExitStatusExt;
+
         let mut stranger = session_leader("exec sleep 60");
 
         shutdown_pane_processes(
@@ -179,9 +220,14 @@ mod tests {
             Some(&AtomicBool::new(true)),
         );
 
-        let status = stranger.try_wait().expect("poll stranger");
-        let _ = stranger.kill();
-        let _ = stranger.wait();
-        assert_eq!(status, None, "shutdown signalled a reaped child's pid");
+        // A hangup sent by the shutdown is already pending and is taken before
+        // this signal, so the exit status names the first one sent.
+        crate::platform::signal_processes(&[stranger.id()], crate::platform::Signal::Terminate);
+        let status = stranger.wait().expect("reap stranger");
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "shutdown signalled a reaped child's pid"
+        );
     }
 }
