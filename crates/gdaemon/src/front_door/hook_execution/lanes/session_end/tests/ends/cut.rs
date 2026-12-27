@@ -35,6 +35,8 @@ use crate::hook_handlers::session_end::SessionEndTerminal;
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::hook_receipt_ack::HubReceiptAck;
 use crate::lifecycle::stop::control::StopControl;
+#[cfg(unix)]
+use crate::lifecycle::worker_ops::tests::Answer;
 use crate::periodic::unhealthy_agents::SweepHost;
 use crate::startup::progress::StartupProgress;
 use crate::unhealthy_ports;
@@ -501,6 +503,8 @@ fn quarantined(fixture: &Fixture) -> anyhow::Result<Vec<Value>> {
 }
 
 const PLAN_LABEL: &str = "interactive:planning-in-progress:";
+#[cfg(unix)]
+const ORIGINAL_RUN: &str = "5e5d0000-0000-4000-8000-000000000009";
 
 async fn seed_queued_run(fixture: &Fixture) -> anyhow::Result<PathBuf> {
     seed_dead_run(fixture).await?;
@@ -754,17 +758,31 @@ async fn with_spawn_worker<T>(
     fixture: &Fixture,
     check: impl AsyncFnOnce(LaneHandles) -> anyhow::Result<T>,
 ) -> anyhow::Result<(T, Vec<(String, Value)>)> {
+    with_end_worker(fixture, 4, check, async |op, params| {
+        assert_eq!(op, "terminal_spawns_in_doubt");
+        assert_eq!(params, &json!({"terminal_ids": [PANE]}));
+        Ok(Answer::Reply(json!([])))
+    })
+    .await
+}
+
+#[cfg(unix)]
+async fn with_end_worker<T>(
+    fixture: &Fixture,
+    max_requests: usize,
+    check: impl AsyncFnOnce(LaneHandles) -> anyhow::Result<T>,
+    mut answer: impl AsyncFnMut(&str, &Value) -> anyhow::Result<Answer>,
+) -> anyhow::Result<(T, Vec<(String, Value)>)> {
     use tokio::io::AsyncWriteExt;
     use tokio::sync::{mpsc, watch};
 
     use crate::lifecycle::worker_channel::{WorkerLink, read_frame};
     use crate::lifecycle::worker_exchange::ExchangeDriver;
     use crate::lifecycle::worker_handshake::{WorkerChannel, WorkerSession};
-    use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker};
+    use crate::lifecycle::worker_ops::tests::FakeWorker;
     use crate::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 
     let (link, mut peer) = WorkerLink::test_pair()?;
-    let worker = FakeWorker::answering((0..4).map(|_| Answer::Reply(json!([]))));
     let (retire, _retires) = mpsc::unbounded_channel();
     let session = WorkerSession::new(1).expect("the fixture worker generation is nonzero");
     let (driver, client) = ExchangeDriver::spawn(link, session, retire.clone());
@@ -773,28 +791,29 @@ async fn with_spawn_worker<T>(
     handles.worker_ops = Arc::new(WorkerOps::new(watch::channel(Some(ops)).1));
     let operation = check(handles);
     tokio::pin!(operation);
-    let mut responder = worker.clone();
+    let mut frames = Vec::new();
     let result = loop {
         tokio::select! {
             result = &mut operation => break result?,
             request = read_frame(&mut peer, 64 * 1024) => {
-                let request = request.map_err(|_| anyhow::anyhow!("read the spawn check request"))?;
-                let response = responder
+                let request = request.map_err(|_| anyhow::anyhow!("read the end worker request"))?;
+                let frame: Value = serde_json::from_slice(&request)?;
+                let body = &frame["body"];
+                let op = body["op"].as_str().context("end worker operation")?;
+                let params = &body["params"];
+                assert!(frames.len() < max_requests, "unexpected repeated worker requests: {frames:?}");
+                let reply = answer(op, params).await?;
+                let response = FakeWorker::answering([reply])
                     .exchange(&request, 64 * 1024)
                     .await
-                    .map_err(|_| anyhow::anyhow!("answer the spawn check request"))?;
-                let frames = worker.frames();
-                assert!(frames.len() <= 4, "unexpected repeated spawn checks: {frames:?}");
-                assert_eq!(
-                    frames.last(),
-                    Some(&("terminal_spawns_in_doubt".into(), json!({"terminal_ids": [PANE]})))
-                );
+                    .map_err(|_| anyhow::anyhow!("answer the end worker request"))?;
+                frames.push((op.to_owned(), params.clone()));
                 peer.write_u32(u32::try_from(response.len())?).await?;
                 peer.write_all(&response).await?;
             }
         }
     };
-    Ok((result, worker.frames()))
+    Ok((result, frames))
 }
 
 async fn seed_end_with_claim(fixture: &Fixture) -> anyhow::Result<PathBuf> {
@@ -868,8 +887,9 @@ async fn observe_end_lock_order(
     tokio::time::timeout(PROMPT, lifetime.end.reached.notified())
         .await
         .context("end reached the fixture's pause")?;
-    let observer = fixture.pool.get().await?;
-    fixture
+    let (observer, connection) =
+        tokio_postgres::connect(&fixture.database_url, tokio_postgres::NoTls).await?;
+    let observe = fixture
         .pool
         .transaction(None, async |holder| {
             if wait_on_task {
@@ -900,7 +920,7 @@ async fn observe_end_lock_order(
             lifetime.end.proceed.notify_one();
 
             let observed = async {
-                let wait_event: String = tokio::time::timeout(Duration::from_secs(3), async {
+                let wait = tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
                         if let Some(row) = observer
                             .query_opt(
@@ -916,8 +936,38 @@ async fn observe_end_lock_order(
                         tokio::task::yield_now().await;
                     }
                 })
-                .await
-                .context("end did not wait on the controlled transaction")??;
+                .await;
+                let wait_event: String = match wait {
+                    Ok(event) => event?,
+                    Err(error) => {
+                        let pool = fixture.pool.status();
+                        let backends = observer
+                            .query(
+                                "SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid)
+                                 FROM pg_stat_activity WHERE datname = current_database()
+                                   AND pid <> pg_backend_pid() ORDER BY pid",
+                                &[],
+                            )
+                            .await?
+                            .into_iter()
+                            .map(|row| {
+                                (
+                                    row.get::<_, i32>(0),
+                                    row.get::<_, Option<String>>(1),
+                                    row.get::<_, Option<String>>(2),
+                                    row.get::<_, Option<String>>(3),
+                                    row.get::<_, Vec<i32>>(4),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        return Err(error).with_context(|| {
+                            format!(
+                                "end did not wait on holder {blocker_pid}; pool {pool:?}; \
+                                 backends (pid, state, wait type, wait event, blockers) {backends:?}"
+                            )
+                        });
+                    }
+                };
                 let rows = [
                     ("agent_runs", RUN),
                     ("terminals", PANE),
@@ -945,8 +995,14 @@ async fn observe_end_lock_order(
             }
             .await;
             Ok::<_, anyhow::Error>(observed)
-        })
-        .await?
+        });
+    tokio::select! {
+        observed = observe => observed?,
+        closed = connection => {
+            closed.context("lock observer connection failed")?;
+            anyhow::bail!("lock observer connection closed before the probe");
+        }
+    }
 }
 
 #[test]
@@ -2188,6 +2244,46 @@ async fn archive_without_settling(
 }
 
 #[cfg(unix)]
+async fn seed_parked_resume_original(fixture: &Fixture) -> anyhow::Result<()> {
+    fixture
+        .sql(&format!(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt,
+                 status, terminal_reason, completed_at)
+             VALUES ('{ORIGINAL_RUN}', '{HUB}', '{OTHER}', 'claude', '',
+                 'cancelled', 'daemon_stop', now())"
+        ))
+        .await
+}
+
+#[cfg(unix)]
+async fn assert_end_retained(
+    fixture: &Fixture,
+    drain: &Lifetime,
+    queued: &std::path::Path,
+    before: &Value,
+) -> anyhow::Result<()> {
+    let pass = drain.pass().await?;
+    let after = rows(fixture).await?;
+    anyhow::ensure!(
+        pass == (0, 1) && queued.exists(),
+        "expected retention, got {pass:?}"
+    );
+    anyhow::ensure!(
+        after["session"] == before["session"],
+        "the end changed the session"
+    );
+    anyhow::ensure!(after["run"] == before["run"], "the end changed the run");
+    anyhow::ensure!(after["task"] == before["task"], "the end changed the task");
+    anyhow::ensure!(
+        drain.deliveries.runs().is_empty()
+            && drain.end.count("EnqueueAutoLink") == 0
+            && drain.end.count("DispatchSummary") == 0,
+        "the end executed release effects"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn an_unmarked_end_waits_for_terminal_recovery_and_run_resume() -> anyhow::Result<()> {
     let mut failures = Vec::new();
@@ -2198,19 +2294,27 @@ fn an_unmarked_end_waits_for_terminal_recovery_and_run_resume() -> anyhow::Resul
             json!({"reconciliation_pending": true}),
         ),
         (
-            "daemon_stop_resume_phase",
+            "launch_requested without original run",
             json!({"daemon_stop_resume_phase": "launch_requested"}),
+        ),
+        (
+            "prepared with original run",
+            json!({"daemon_stop_resume_phase": "prepared", "resumed_from_run_id": ORIGINAL_RUN}),
         ),
     ] {
         let result = run(async |fixture| {
             let queued = seed_end_with_claim(&fixture).await?;
+            if metadata["resumed_from_run_id"] == ORIGINAL_RUN {
+                seed_parked_resume_original(&fixture).await?;
+            }
+            let stored_metadata = (!metadata.is_null()).then_some(&metadata);
             fixture
                 .pool
                 .get()
                 .await?
                 .execute(
                     "UPDATE agent_runs SET resume_metadata_json = $2 WHERE id = $1",
-                    &[&uuid(RUN), &metadata],
+                    &[&uuid(RUN), &stored_metadata],
                 )
                 .await?;
             let before = rows(&fixture).await?;
@@ -2228,24 +2332,7 @@ fn an_unmarked_end_waits_for_terminal_recovery_and_run_resume() -> anyhow::Resul
                     Arc::clone(&progress),
                     None,
                 )?;
-                let pass = drain.pass().await?;
-                let after = rows(&fixture).await?;
-                anyhow::ensure!(
-                    pass == (0, 1) && queued.exists(),
-                    "expected retention, got {pass:?}"
-                );
-                anyhow::ensure!(
-                    after["session"]["status"] == "active",
-                    "the end expired the session"
-                );
-                anyhow::ensure!(after["run"] == before["run"], "the end changed the run");
-                anyhow::ensure!(after["task"] == before["task"], "the end changed the task");
-                anyhow::ensure!(
-                    drain.deliveries.runs().is_empty()
-                        && drain.end.count("EnqueueAutoLink") == 0
-                        && drain.end.count("DispatchSummary") == 0,
-                    "the end executed release effects"
-                );
+                assert_end_retained(&fixture, &drain, &queued, &before).await?;
 
                 progress.mark_recovery_ready();
                 fixture
@@ -2267,6 +2354,99 @@ fn an_unmarked_end_waits_for_terminal_recovery_and_run_resume() -> anyhow::Resul
     }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unmarked_end_waits_for_the_resume_finalizer_to_succeed() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let queued = seed_end_with_claim(&fixture).await?;
+        seed_parked_resume_original(&fixture).await?;
+        let metadata = json!({
+            "daemon_stop_resume_phase": "launch_requested",
+            "resumed_from_run_id": ORIGINAL_RUN,
+        });
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE agent_runs SET resume_metadata_json = $2 WHERE id = $1",
+                &[&uuid(RUN), &metadata],
+            )
+            .await?;
+        let before = rows(&fixture).await?;
+        let mut finalize_requests = 0;
+        with_end_worker(
+            &fixture,
+            6,
+            async |handles| {
+                let progress = Arc::new(StartupProgress::new());
+                progress.mark_recovery_ready();
+                let drain =
+                    with_terminal_proof(&fixture, handles, Presence::Absent, progress, None)?;
+                assert_end_retained(&fixture, &drain, &queued, &before).await?;
+                assert_managed_end_settled(&fixture, &drain).await?;
+                assert!(!queued.exists());
+                Ok(())
+            },
+            async |op, params| {
+                if op == "terminal_spawns_in_doubt" {
+                    assert_eq!(params, &json!({"terminal_ids": [PANE]}));
+                    return Ok(Answer::Reply(json!([])));
+                }
+                assert_eq!(op, "finalize_resume_handoff");
+                assert_eq!(
+                    params,
+                    &json!({
+                        "original_run_id": ORIGINAL_RUN,
+                        "successor_run_id": RUN,
+                        "child_session_id": SESSION,
+                    })
+                );
+                finalize_requests += 1;
+                if finalize_requests == 1 {
+                    return Ok(Answer::Error("op_failed", "isolated finalizer refusal"));
+                }
+                assert_eq!(finalize_requests, 2);
+                // This parked original owns neither a spawn lease nor subscribers.
+                // Persist the consumption and finalization together before acknowledging.
+                fixture
+                    .sql(&format!(
+                        "UPDATE agent_runs SET resume_metadata_json = jsonb_build_object(
+                            'daemon_stop_resume_consumed_at', now(),
+                            'daemon_stop_resume_consumed_by_run_id', '{RUN}'
+                         ), updated_at = now() WHERE id = '{ORIGINAL_RUN}';
+                         UPDATE sessions SET updated_at = now() WHERE id = '{SESSION}'
+                            AND agent_run_id = '{RUN}';
+                         UPDATE agent_runs SET resume_metadata_json = resume_metadata_json
+                            || jsonb_build_object(
+                                'daemon_stop_resume_phase', 'finalized',
+                                'daemon_stop_resume_finalized_at', now()
+                            ), updated_at = now()
+                         WHERE id = '{RUN}'"
+                    ))
+                    .await?;
+                assert_eq!(
+                    rows(&fixture).await?["run"]["resume_metadata_json"]["daemon_stop_resume_phase"],
+                    "finalized"
+                );
+                assert_eq!(
+                    fixture
+                        .json(
+                            "SELECT resume_metadata_json FROM agent_runs WHERE id = $1",
+                            ORIGINAL_RUN,
+                        )
+                        .await?["daemon_stop_resume_consumed_by_run_id"],
+                    RUN
+                );
+                Ok(Answer::Reply(Value::Null))
+            },
+        )
+        .await?;
+        assert_eq!(finalize_requests, 2);
+        Ok(())
+    })
 }
 
 /// An end cut before its status write leaves its session live, so the replay fence admits it.
