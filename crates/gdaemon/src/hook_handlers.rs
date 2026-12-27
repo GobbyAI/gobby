@@ -18,8 +18,9 @@ pub mod tool;
 pub mod worktree;
 
 /// When the CLI raised `event`, which is earlier than its delivery for a replayed hook.
-pub(crate) fn event_time(_event: &gobby_workflows::event::HookEvent) -> DateTime<Utc> {
-    Utc::now()
+pub(crate) fn event_time(event: &gobby_workflows::event::HookEvent) -> DateTime<Utc> {
+    let raised = event.timestamp;
+    DateTime::from_timestamp(raised.unix_timestamp(), raised.nanosecond()).unwrap_or_else(Utc::now)
 }
 
 #[cfg(test)]

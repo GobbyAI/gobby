@@ -25,8 +25,13 @@
 //!   within its deadline, except a close, which the next tool event sends again.
 //! - COORD-26902-N1: a provider-limit hold still unwritten at its deadline is dropped, and one
 //!   warning names its seat. It also waits for a worker when none is attached. While a worker is
-//!   stopping it is still attached and refuses the hold, which is then dropped at once with the
-//!   generic warning. The next provider limit sets the hold again.
+//!   stopping it is still attached and refuses the hold, which is then dropped at once with an
+//!   op's usual warning. The next provider limit sets the hold again.
+//! - Python's hooks and ledger share one process. Here a submit can arrive while no worker serves,
+//!   as during a restart. Its record then waits outside the hook for at most
+//!   `hooks.composer_submit_wait_seconds` and carries the time of the submit, so the ledger
+//!   settles nothing typed after it. At the limit it is dropped with one warning. A submit that
+//!   fails in any other way is not kept.
 //! - The worker's link carries one frame at a time. Once an op has used up its limit behind a
 //!   frame, a resume's close, a queued submit and an open are skipped while that same frame is in
 //!   flight, so a hung worker costs tool calls one limit. A prompt's submit, a provider-limit hold
@@ -59,12 +64,15 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use self::waiting::Waiting;
 use super::super::TurnComposer;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{
     ComposerOp, MIN_WRITE_BUDGET, OpError, WorkerOpClient, WorkerOps,
 };
+
+mod waiting;
 
 /// How long one composer op may take; it covers the ledger's 1 s input wait.
 const OP_DEADLINE: Duration = Duration::from_secs(5);
@@ -197,47 +205,29 @@ fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The turn composer over the serve pool, the worker's op client and the session status sink.
-pub(super) struct WorkerTurnComposer<C> {
+/// The one warning of an op that was not applied.
+fn op_failed(op: ComposerOp, session: Uuid, kind: &str) {
+    tracing::warn!(op = op.name(), %session, kind, "Turn composer op failed");
+}
+
+/// The pool and the worker's op client, shared with the submits that wait for a worker.
+struct Sender<C> {
     pool: Arc<Pool>,
     ops: WorkerOps<C>,
-    status: StatusSink,
-    transcripts: HubTranscriptsSource,
-    closes: Mutex<Closes>,
     /// The worker generation and frame that held the link when an op last ran out of time.
     hung: Mutex<Option<(u64, u64)>>,
 }
 
-impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
-    pub(super) fn new(
-        pool: Arc<Pool>,
-        ops: WorkerOps<C>,
-        status: StatusSink,
-        transcripts: HubTranscriptsSource,
-    ) -> Self {
-        Self {
-            pool,
-            ops,
-            status,
-            transcripts,
-            closes: Mutex::default(),
-            hung: Mutex::default(),
-        }
-    }
-
-    /// Keeps a submit that finds no worker for as long as `wait` says.
-    pub(super) fn waiting(self, _wait: SubmitWait) -> Self {
-        self
-    }
-
-    /// Sends `op` with the binding's five facts and `extra`, and returns the generation of the
-    /// worker that answered it true or false. Anything but a true reply logs one warning with the
-    /// op, the session and the failure's fixed class, and succeeds, except a false
-    /// `composer.close_wait`: no dialog was open.
+impl<C: WorkerChannel + Send + Sync + 'static> Sender<C> {
+    /// Sends `op` with the binding's five facts and `extra` under the lease of `ops`, and returns
+    /// the generation of the worker that answered it true or false. Anything but a true reply logs
+    /// one warning with the op, the session and the failure's fixed class, and succeeds, except a
+    /// false `composer.close_wait`: no dialog was open.
     ///
     /// Only an op that was never written is tried again, all before the attempt's deadline.
-    async fn op(
+    async fn send(
         &self,
+        ops: &WorkerOps<C>,
         binding: WakeBinding<'_>,
         op: ComposerOp,
         extra: Option<(&str, Value)>,
@@ -253,7 +243,6 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
         if let Some((key, value)) = extra {
             params[key] = value;
         }
-        let ops = self.ops.under_lease(&self.pool);
         let (reply, client) = loop {
             let client = ops.current();
             let reply = match &client {
@@ -305,12 +294,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
             // The class only: a worker's own message may quote what it was given.
             Err((_, class)) => class,
         };
-        tracing::warn!(
-            op = op.name(),
-            session = %binding.session,
-            kind,
-            "Turn composer op failed"
-        );
+        op_failed(op, binding.session, kind);
         None
     }
 
@@ -318,6 +302,58 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
     fn is_hung(&self, client: &WorkerOpClient<C>) -> bool {
         let frame = client.frame_in_flight();
         frame.is_some_and(|frame| *lock(&self.hung) == Some((client.generation(), frame)))
+    }
+}
+
+/// The turn composer over the serve pool, the worker's op client and the session status sink.
+pub(super) struct WorkerTurnComposer<C> {
+    pool: Arc<Pool>,
+    sender: Arc<Sender<C>>,
+    status: StatusSink,
+    transcripts: HubTranscriptsSource,
+    closes: Mutex<Closes>,
+    wait: SubmitWait,
+    waiting: Arc<Mutex<Waiting>>,
+}
+
+impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
+    /// A composer whose submits do not wait for a worker.
+    pub(super) fn new(
+        pool: Arc<Pool>,
+        ops: WorkerOps<C>,
+        status: StatusSink,
+        transcripts: HubTranscriptsSource,
+    ) -> Self {
+        Self {
+            sender: Arc::new(Sender {
+                pool: Arc::clone(&pool),
+                ops,
+                hung: Mutex::default(),
+            }),
+            pool,
+            status,
+            transcripts,
+            closes: Mutex::default(),
+            wait: Arc::new(|| Duration::ZERO),
+            waiting: Arc::default(),
+        }
+    }
+
+    /// Keeps a submit that finds no worker for as long as `wait` says.
+    pub(super) fn waiting(self, wait: SubmitWait) -> Self {
+        Self { wait, ..self }
+    }
+
+    /// [`Sender::send`] under the lease in force now.
+    async fn op(
+        &self,
+        binding: WakeBinding<'_>,
+        op: ComposerOp,
+        extra: Option<(&str, Value)>,
+        attempt: Attempt,
+    ) -> Option<u64> {
+        let ops = self.sender.ops.under_lease(&self.pool);
+        self.sender.send(&ops, binding, op, extra, attempt).await
     }
 
     /// Opens the seat's wait, so its next resume owes a close whatever this op's outcome.
@@ -342,7 +378,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
     /// Closes the seat's wait, unless the current worker answered a close with no open since.
     async fn close_resumed(&self, binding: WakeBinding<'_>, attempt: Attempt) {
         let seat = binding.session;
-        let current = self.ops.current().map(|client| client.generation());
+        let current = self.sender.ops.current().map(|client| client.generation());
         let token = {
             let mut closes = lock(&self.closes);
             if let Some(generation) = current
@@ -470,9 +506,20 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
     fn submitted<'a>(
         &'a self,
         binding: WakeBinding<'a>,
-        _at: DateTime<Utc>,
+        at: DateTime<Utc>,
     ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
+            let ops = self.sender.ops.under_lease(&self.pool);
+            if !waiting::serving(&ops) && !ops.lease_lost() {
+                let wait = (self.wait)();
+                if !wait.is_zero() {
+                    // A hook dated in the future would settle a draft typed after the submit.
+                    let at = at.min(Utc::now());
+                    let limit = Instant::now() + wait;
+                    waiting::keep(&self.sender, &self.waiting, ops, binding, at, limit);
+                    return Ok(());
+                }
+            }
             let attempt = Attempt::new();
             let recorded = self.op(binding, ComposerOp::RecordSubmit, None, attempt);
             // A recorded submit closes the wait in the ledger itself. A false one may not have.

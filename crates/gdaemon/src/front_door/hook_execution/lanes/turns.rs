@@ -43,8 +43,16 @@ pub(super) fn composer(handles: &LaneHandles) -> Arc<dyn TurnComposer> {
 }
 
 /// The live `hooks.composer_submit_wait_seconds`, or its default for a value out of range.
-fn submit_wait(_config: watch::Receiver<ConfigEpoch>) -> worker::SubmitWait {
-    Arc::new(|| Duration::ZERO)
+fn submit_wait(config: watch::Receiver<ConfigEpoch>) -> worker::SubmitWait {
+    Arc::new(move || {
+        let seconds = config
+            .borrow()
+            .active_values
+            .get("hooks.composer_submit_wait_seconds")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|seconds| *seconds > 0.0 && *seconds <= 600.0);
+        Duration::from_secs_f64(seconds.unwrap_or(120.0))
+    })
 }
 
 /// The real composer with no worker, for the recorded replay: the reducer runs, and each

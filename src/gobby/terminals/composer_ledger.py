@@ -22,7 +22,7 @@ import os
 import re
 import tempfile
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -81,6 +81,9 @@ _INTERRUPT_KEYS = frozenset({"escape", "ctrl_c"})
 # The reason a composer read gives when its only human input moved the cursor or sent control
 # keys: the draft holds no typed text, so an idle empty pane frame can confirm it empty.
 CURSOR_DRAFT_REASON = "cursor"
+# The reason a composer read gives when daemon text is held although its Enter was pressed longer
+# ago than a submit record may wait for a worker: nothing is left that would settle it.
+UNRECORDED_SUBMIT_REASON = "unrecorded_submit"
 # Terminal replies are answers the viewer gives to the program's own queries (cursor
 # position, device attributes, DSR, DECRPM, kitty flags, DCS, OSC). They edit nothing,
 # so a composer holding only replies stays empty.
@@ -166,6 +169,8 @@ class _Entry:
     interrupt_prior_human_seq: int | None = None
     interrupt_at: float | None = None
     flagged_at: float | None = None
+    # When the daemon last pressed Enter, unless a person pressed it since.
+    daemon_enter_at: float | None = None
     edit_count: int | None = None
     edit_anchor: int = 0
     edit_source: str | None = None
@@ -197,6 +202,8 @@ class ComposerLedger:
         # sequence. Zero means delivery can use the ledger again.
         self._replay_until: int | None = 0
         self.version = 0
+        # Seconds a submit record may wait for a worker; terminal wiring binds the live value.
+        self.submit_wait: Callable[[], float] = _default_submit_wait
 
     @property
     def host_cursor(self) -> tuple[str, int] | None:
@@ -225,7 +232,15 @@ class ComposerLedger:
                 return ComposerRead("unknown", reason=read.reason)
             if read.state == "draft" and _cursor_only(entry):
                 return ComposerRead("draft", reason=CURSOR_DRAFT_REASON)
-            return ComposerRead(read.state, read.pending, unsubmitted=read.unsubmitted)
+            entered_at = (
+                _unsettled_enter_at(entry)
+                if read.state == "held" and not read.unsubmitted
+                else None
+            )
+        reason = None
+        if entered_at is not None and utc_now().timestamp() - entered_at >= self.submit_wait():
+            reason = UNRECORDED_SUBMIT_REASON
+        return ComposerRead(read.state, read.pending, reason, read.unsubmitted)
 
     def release(self, terminal_id: str) -> None:
         """Start ``terminal_id`` clean now: an operator vouching for its composer."""
@@ -367,6 +382,7 @@ class ComposerLedger:
             if kind == "key":
                 if payload == "enter":
                     entry.flagged_seq = seq
+                    entry.daemon_enter_at = utc_now().timestamp()
                 elif payload in COMPOSER_CLEAR_KEYS:
                     # A clear key removes an unknown amount (one Codex backspace is one
                     # character), so only a sized drain's record empties the entry.
@@ -382,6 +398,7 @@ class ComposerLedger:
             entry.pending_text = f"{prior}{payload}" if known else None
             if submit or (kind == "input" and "\r" in payload):
                 entry.flagged_seq = seq
+                entry.daemon_enter_at = utc_now().timestamp()
         return None
 
     def confirm_write(self, receipt: WriteReceipt | None) -> None:
@@ -459,7 +476,24 @@ class ComposerLedger:
                 entry.clean_seq = entry.flagged_seq
 
     def record_late_submit(self, terminal_id: str, *, submitted_at: datetime) -> None:
-        """A submit record that waited for a worker settles an Enter no newer than itself."""
+        """A submit record that waited for a worker settles an Enter no newer than itself.
+
+        Input typed after that Enter stays a draft, and a later interrupt or gap still
+        blocks. The record is not of the present, so it adopts no untracked terminal, waits
+        for no input and leaves an open dialog wait open. An Enter without a known time
+        stays unsettled.
+        """
+        with self._lock:
+            entry = self._entries.get(terminal_id)
+            entered_at = None if entry is None else _unsettled_enter_at(entry)
+            if (
+                entry is None
+                or entered_at is None
+                or to_aware_utc(submitted_at).timestamp() < entered_at
+            ):
+                return
+            entry.clean_seq = entry.flagged_seq
+            self._next()
 
     def record_queued_submit(self, terminal_id: str, *, consumed_at: datetime) -> None:
         """A consumed queued prompt settles its flagged submit and any live interrupt.
@@ -692,6 +726,7 @@ class ComposerLedger:
         elif submit:
             entry.flagged_seq = seq
             entry.flagged_at = utc_now().timestamp()
+            entry.daemon_enter_at = None
 
     def _mark_gap(self, changed: frozenset[str] | None = None) -> None:
         seq = self._next()
@@ -738,6 +773,21 @@ def _read(entry: _Entry) -> LedgerRead:
             unsubmitted=entry.pending_text is not None and entry.pending_seq > entry.flagged_seq,
         )
     return LedgerRead("empty")
+
+
+def _default_submit_wait() -> float:
+    from gobby.config.hooks import HookTimeoutConfig
+
+    return HookTimeoutConfig().composer_submit_wait_seconds
+
+
+def _unsettled_enter_at(entry: _Entry) -> float | None:
+    """When the Enter no submit record has settled was pressed, or ``None`` when unknown."""
+    if entry.flagged_seq <= entry.clean_seq:
+        return None
+    if entry.human_seq == entry.flagged_seq:
+        return entry.flagged_at
+    return entry.daemon_enter_at
 
 
 def _unconsumed_flagged_at(entry: _Entry) -> float | None:

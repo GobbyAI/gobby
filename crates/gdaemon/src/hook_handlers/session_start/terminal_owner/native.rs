@@ -58,7 +58,8 @@ impl NativeTerminalStore {
 
     /// Serve the one start the CLI raised `at`. A clear submit without it counts as raised when
     /// it is recorded.
-    pub fn raised_at(self, _at: DateTime<Utc>) -> Self {
+    pub fn raised_at(mut self, at: DateTime<Utc>) -> Self {
+        self.raised_at = Some(at);
         self
     }
 
