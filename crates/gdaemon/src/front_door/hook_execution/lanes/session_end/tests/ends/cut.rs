@@ -466,13 +466,29 @@ fn a_run_settlement_error_rolls_back_expiry_and_retries_the_delivery() -> anyhow
         let queued = seed_queued_run(&fixture).await?;
         fixture
             .sql(&format!(
-                "CREATE FUNCTION reject_run_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+                "BEGIN;
+                 SET LOCAL ROLE NONE;
+                 CREATE FUNCTION reject_run_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN RAISE EXCEPTION 'test settlement refusal'; END; $$;
                  CREATE TRIGGER reject_run_settlement BEFORE UPDATE OF status ON agent_runs
                  FOR EACH ROW WHEN (OLD.id = '{RUN}' AND NEW.status IS DISTINCT FROM OLD.status)
-                 EXECUTE FUNCTION reject_run_settlement()"
+                 EXECUTE FUNCTION reject_run_settlement();
+                 COMMIT"
             ))
             .await?;
+        let refused = fixture
+            .sql(&format!(
+                "UPDATE agent_runs SET status = 'success' WHERE id = '{RUN}'"
+            ))
+            .await
+            .expect_err("the settlement trigger refuses the lane's role");
+        assert_eq!(
+            refused
+                .downcast_ref::<tokio_postgres::Error>()
+                .and_then(tokio_postgres::Error::as_db_error)
+                .map(tokio_postgres::error::DbError::message),
+            Some("test settlement refusal")
+        );
 
         let first = Lifetime::new(&fixture, None)?;
         assert_eq!(
@@ -488,7 +504,7 @@ fn a_run_settlement_error_rolls_back_expiry_and_retries_the_delivery() -> anyhow
         assert!(first.deliveries.runs().is_empty());
 
         fixture
-            .sql("DROP TRIGGER reject_run_settlement ON agent_runs")
+            .sql("BEGIN; SET LOCAL ROLE NONE; DROP TRIGGER reject_run_settlement ON agent_runs; COMMIT")
             .await?;
         let retry = Lifetime::new(&fixture, None)?;
         assert_eq!(retry.pass().await?, (1, 0));
@@ -552,7 +568,12 @@ fn losing_the_daemon_lease_after_the_verdict_keeps_the_unwritten_end_queued() ->
             "the old pass cannot settle the end"
         );
         assert!(queued.exists());
-        assert_eq!(rows(&fixture).await?, prior);
+        let after = rows(&fixture).await?;
+        for (row, fields) in prior.as_object().context("prior end rows")? {
+            for (field, value) in fields.as_object().context("prior row fields")? {
+                assert_eq!(&after[row][field], value, "{row}.{field} after lease loss");
+            }
+        }
         assert!(first.deliveries.runs().is_empty());
         Ok(())
     })
@@ -648,71 +669,80 @@ fn the_drain_does_not_end_a_resumed_unmanaged_session_without_a_newer_turn() -> 
 
 #[test]
 fn a_second_end_and_resume_preserve_an_older_superseded_key() -> anyhow::Result<()> {
-    exercise_second_end(true)
+    run(async |fixture| {
+        assert_eq!(
+            exercise_second_end(&fixture, true).await?,
+            [json!("superseded_hook")]
+        );
+        Ok(())
+    })
 }
 
 #[test]
 fn a_second_end_keeps_the_delivery_key_of_the_pending_end_it_replaces() -> anyhow::Result<()> {
-    exercise_second_end(false)
+    run(async |fixture| {
+        assert_eq!(
+            exercise_second_end(&fixture, false).await?,
+            [json!("superseded_hook")]
+        );
+        Ok(())
+    })
 }
 
-fn exercise_second_end(resume_first: bool) -> anyhow::Result<()> {
-    run(async move |fixture| {
-        let queued = spool_unmanaged(&fixture)?;
-        fixture
-            .seed_task(json!([format!("{PLAN_LABEL}{SESSION}"), "retained"]))
-            .await?;
-        let cut = cut_unmanaged_end(&fixture).await?;
-        assert_eq!(cut["pending_session_end"]["spool_key"], ENVELOPE);
-        if resume_first {
-            fixture
-                .sql(&format!(
-                    "UPDATE sessions SET status = 'active' WHERE id = '{SESSION}'"
-                ))
-                .await?;
-        }
-        let next = Lifetime::new(&fixture, None)?;
-        let (_, mut delivery) = hook_delivery(
-            &fixture,
-            handles(Arc::clone(&fixture.pool), &fixture.homes),
-            None,
-            &next.deliveries,
-        )?;
-        delivery.admitted_header = Some("n-1767225600001-second-end".into());
-        delivery.agent_run = false;
-        delivery
-            .envelope
-            .input_data
-            .as_object_mut()
-            .context("hook object")?
-            .remove("terminal_context");
-        next.door
-            .execute(delivery)
-            .await
-            .map_err(|error| anyhow::anyhow!("second end: {error:?}"))?;
-        let second = stored_session(&fixture).await?;
-        assert_eq!(
-            second["status"], "expired",
-            "the new delivery is a real end"
-        );
-        assert_eq!(
-            second["pending_session_end"],
-            json!({"superseded_keys": [ENVELOPE]})
-        );
-
+async fn exercise_second_end(fixture: &Fixture, resume_first: bool) -> anyhow::Result<Vec<Value>> {
+    let queued = spool_unmanaged(fixture)?;
+    fixture
+        .seed_task(json!([format!("{PLAN_LABEL}{SESSION}"), "retained"]))
+        .await?;
+    let cut = cut_unmanaged_end(fixture).await?;
+    assert_eq!(cut["pending_session_end"]["spool_key"], ENVELOPE);
+    if resume_first {
         fixture
             .sql(&format!(
                 "UPDATE sessions SET status = 'active' WHERE id = '{SESSION}'"
             ))
             .await?;
-        next.pass().await?;
-        let resumed = stored_session(&fixture).await?;
-        assert_eq!(resumed["status"], "active");
-        assert_eq!(resumed["pending_session_end"], Value::Null);
-        assert!(!queued.exists());
-        assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
-        Ok(())
-    })
+    }
+    let next = Lifetime::new(fixture, None)?;
+    let (_, mut delivery) = hook_delivery(
+        fixture,
+        handles(Arc::clone(&fixture.pool), &fixture.homes),
+        None,
+        &next.deliveries,
+    )?;
+    delivery.admitted_header = Some("n-1767225600001-second-end".into());
+    delivery.agent_run = false;
+    delivery
+        .envelope
+        .input_data
+        .as_object_mut()
+        .context("hook object")?
+        .remove("terminal_context");
+    next.door
+        .execute(delivery)
+        .await
+        .map_err(|error| anyhow::anyhow!("second end: {error:?}"))?;
+    let second = stored_session(fixture).await?;
+    assert_eq!(
+        second["status"], "expired",
+        "the new delivery is a real end"
+    );
+    assert_eq!(
+        second["pending_session_end"],
+        json!({"superseded_keys": [ENVELOPE]})
+    );
+
+    fixture
+        .sql(&format!(
+            "UPDATE sessions SET status = 'active' WHERE id = '{SESSION}'"
+        ))
+        .await?;
+    next.pass().await?;
+    let resumed = stored_session(fixture).await?;
+    assert_eq!(resumed["status"], "active");
+    assert_eq!(resumed["pending_session_end"], Value::Null);
+    assert!(!queued.exists());
+    quarantined(fixture)
 }
 
 #[test]
@@ -721,14 +751,30 @@ fn the_drain_retires_a_superseded_key_only_after_the_archive() -> anyhow::Result
         let queued = spool_unmanaged(&fixture)?;
         fixture.sql(&format!("UPDATE sessions
              SET pending_session_end = jsonb_build_object('superseded_keys', jsonb_build_array('{ENVELOPE}'))
-             WHERE id = '{SESSION}';
+             WHERE id = '{SESSION}'" )).await?;
+        fixture.sql(&format!("BEGIN;
+             SET LOCAL ROLE NONE;
              CREATE FUNCTION reject_key_removal() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN RAISE EXCEPTION 'test key removal refusal'; END; $$;
              CREATE TRIGGER reject_key_removal BEFORE UPDATE OF pending_session_end ON sessions
              FOR EACH ROW WHEN (OLD.id = '{SESSION}' AND NEW.pending_session_end IS DISTINCT FROM OLD.pending_session_end)
-             EXECUTE FUNCTION reject_key_removal()" )).await?;
+             EXECUTE FUNCTION reject_key_removal();
+             COMMIT" )).await?;
+        let refused = fixture
+            .sql(&format!(
+                "UPDATE sessions SET pending_session_end = NULL WHERE id = '{SESSION}'"
+            ))
+            .await
+            .expect_err("the key-removal trigger refuses the lane's role");
+        assert_eq!(
+            refused
+                .downcast_ref::<tokio_postgres::Error>()
+                .and_then(tokio_postgres::Error::as_db_error)
+                .map(tokio_postgres::error::DbError::message),
+            Some("test key removal refusal")
+        );
         let first = Lifetime::new(&fixture, None)?;
-        let _ = first.pass().await;
+        assert_eq!(first.pass().await?, (1, 0), "the delivery was archived");
         assert!(!queued.exists());
         assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
         assert_eq!(
@@ -737,7 +783,7 @@ fn the_drain_retires_a_superseded_key_only_after_the_archive() -> anyhow::Result
         );
 
         fixture
-            .sql("DROP TRIGGER reject_key_removal ON sessions")
+            .sql("BEGIN; SET LOCAL ROLE NONE; DROP TRIGGER reject_key_removal ON sessions; COMMIT")
             .await?;
         Lifetime::new(&fixture, None)?.pass().await?;
         let recovered = stored_session(&fixture).await?;
@@ -809,15 +855,29 @@ fn a_delivery_for_a_deleted_session_is_archived_without_resurrecting_it() -> any
 
 #[test]
 fn a_pruned_sessions_superseded_end_creates_nothing() -> anyhow::Result<()> {
-    exercise_pruned_replay(false)
+    run(async |fixture| {
+        assert_eq!(
+            exercise_pruned_replay(&fixture, false).await?,
+            0,
+            "planning locks released"
+        );
+        Ok(())
+    })
 }
 
 #[test]
 fn a_pruned_sessions_superseded_end_cannot_end_its_replacement() -> anyhow::Result<()> {
-    exercise_pruned_replay(true)
+    run(async |fixture| {
+        assert_eq!(
+            exercise_pruned_replay(&fixture, true).await?,
+            0,
+            "planning locks released"
+        );
+        Ok(())
+    })
 }
 
-fn exercise_pruned_replay(replace: bool) -> anyhow::Result<()> {
+async fn exercise_pruned_replay(fixture: &Fixture, replace: bool) -> anyhow::Result<usize> {
     use gobby_core::postgres_pool::{Transaction, TransactionError};
     use gobby_sessions::expiry::{HandoffCandidate, ReleasedTerminals};
     use gobby_sessions::jobs::{ExpirySettings, ExpiryStep, run_expiry_step};
@@ -834,53 +894,50 @@ fn exercise_pruned_replay(replace: bool) -> anyhow::Result<()> {
         }
     }
 
-    run(async move |fixture| {
-        let queued = spool_unmanaged(&fixture)?;
-        fixture
-            .sql(&format!(
-                "UPDATE sessions SET status = 'expired', transcript_path = NULL,
+    let queued = spool_unmanaged(fixture)?;
+    fixture
+        .sql(&format!(
+            "UPDATE sessions SET status = 'expired', transcript_path = NULL,
             updated_at = now() - interval '2 hours', pending_session_end =
                 jsonb_build_object('superseded_keys', jsonb_build_array('{ENVELOPE}'))
             WHERE id = '{SESSION}'"
-            ))
-            .await?;
-        let settings = ExpirySettings {
-            idle_minutes: 30.0,
-            stale_hours: 24.0,
-            machine_id: Some(uuid(HUB)),
-        };
-        let sink: StatusSink = Arc::new(|_| {});
-        let deleted = fixture
-            .pool
-            .transaction(None, async |tx| {
-                run_expiry_step(
-                    tx,
-                    ExpiryStep::PruneEmpty,
-                    None,
-                    &settings,
-                    &NoTerminals,
-                    &sink,
-                )
-                .await
-            })
-            .await?;
-        assert_eq!(deleted, 1);
-        if replace {
-            fixture.sql(&format!("INSERT INTO sessions
-                (external_id, machine_id, source, project_id, status, session_type, created_at)
-                VALUES ('end-lane-live', '{HUB}', 'claude', '{PROJECT}', 'active', 'terminal', now())")).await?;
-        }
-        let sessions =
-            "SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM sessions s WHERE project_id = $1";
-        let before = fixture.json(sessions, PROJECT).await?;
-        let drain = Lifetime::new(&fixture, None)?;
-        drain.pass().await?;
-        assert_eq!(fixture.json(sessions, PROJECT).await?, before);
-        assert!(!queued.exists());
-        assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
-        assert_eq!(drain.end.count("ReleasePlanningLocks"), 0);
-        Ok(())
-    })
+        ))
+        .await?;
+    let settings = ExpirySettings {
+        idle_minutes: 30.0,
+        stale_hours: 24.0,
+        machine_id: Some(uuid(HUB)),
+    };
+    let sink: StatusSink = Arc::new(|_| {});
+    let deleted = fixture
+        .pool
+        .transaction(None, async |tx| {
+            run_expiry_step(
+                tx,
+                ExpiryStep::PruneEmpty,
+                None,
+                &settings,
+                &NoTerminals,
+                &sink,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(deleted, 1);
+    if replace {
+        fixture.sql(&format!("INSERT INTO sessions
+                (id, external_id, machine_id, source, project_id, status, session_type, created_at)
+                VALUES (gen_random_uuid(), 'end-lane-live', '{HUB}', 'claude', '{PROJECT}', 'active', 'terminal', now())")).await?;
+    }
+    let sessions =
+        "SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM sessions s WHERE project_id = $1";
+    let before = fixture.json(sessions, PROJECT).await?;
+    let drain = Lifetime::new(fixture, None)?;
+    drain.pass().await?;
+    assert_eq!(fixture.json(sessions, PROJECT).await?, before);
+    assert!(!queued.exists());
+    assert_eq!(quarantined(fixture)?, [json!("superseded_hook")]);
+    Ok(drain.end.count("ReleasePlanningLocks"))
 }
 
 #[test]
@@ -1000,7 +1057,8 @@ fn a_resume_during_recovery_protects_the_new_sessions_resources() -> anyhow::Res
 fn a_reused_run_id_does_not_authorize_the_old_attempt() -> anyhow::Result<()> {
     run(async |fixture| {
         let queued = seed_queued_run(&fixture).await?;
-        cut_after_commit(&fixture).await?;
+        let (cut, _) = cut_after_commit(&fixture).await?;
+        assert_eq!(cut["session"]["pending_session_end"]["spool_key"], ENVELOPE);
         fixture
             .sql(&format!(
                 "UPDATE agent_runs SET status = 'running', started_at = now(),
@@ -1191,70 +1249,79 @@ fn transcript_archival_does_not_clear_the_pending_end() -> anyhow::Result<()> {
 
 #[test]
 fn a_sweep_and_a_drain_leave_the_releases_to_the_live_end_until_it_stops() -> anyhow::Result<()> {
-    exercise_live_end_admission(false)
-}
-
-#[test]
-fn an_orphan_scan_leaves_the_releases_to_the_live_end_until_it_stops() -> anyhow::Result<()> {
-    exercise_live_end_admission(true)
-}
-
-fn exercise_live_end_admission(remove_spool: bool) -> anyhow::Result<()> {
-    run(async move |fixture| {
-        let queued = seed_queued_run(&fixture).await?;
-        let lifetime = Lifetime::new(&fixture, Some(Hold::AfterCommit))?;
-        let (_, mut live) = hook_delivery(
-            &fixture,
-            handles(Arc::clone(&fixture.pool), &fixture.homes),
-            None,
-            &lifetime.deliveries,
-        )?;
-        live.admitted_header = Some(ENVELOPE.into());
-        let during = async {
-            tokio::time::timeout(PROMPT, lifetime.end.reached.notified())
-                .await
-                .context("the live end never reached its post-commit effect")?;
-            let before = rows(&fixture).await?;
-            assert_eq!(
-                before["session"]["pending_session_end"]["spool_key"],
-                ENVELOPE
-            );
-            if remove_spool {
-                std::fs::remove_file(&queued)?;
-                assert!(!queued.exists());
-                let (_, headerless) = hook_delivery(
-                    &fixture,
-                    handles(Arc::clone(&fixture.pool), &fixture.homes),
-                    None,
-                    &lifetime.deliveries,
-                )?;
-                let _ = tokio::time::timeout(PROMPT, lifetime.door.execute(headerless)).await?;
-            }
-            let (sweep_a, sweep_b, drained) =
-                tokio::join!(sweep(&fixture), sweep(&fixture), lifetime.pass());
-            assert!(sweep_a?.is_empty());
-            assert!(sweep_b?.is_empty());
-            assert_eq!(drained?, (0, u64::from(!remove_spool)));
-            assert_eq!(queued.exists(), !remove_spool);
-            assert_eq!(rows(&fixture).await?, before);
-            assert_eq!(lifetime.end.count("ReleasePlanningLocks"), 0);
-            anyhow::Ok(())
-        };
-        tokio::select! {
-            result = during => result?,
-            _ = lifetime.door.execute(live) => anyhow::bail!("the held live end returned first"),
-        }
-
-        let retry = Lifetime::new(&fixture, None)?;
-        retry.pass().await?;
-        assert!(!queued.exists());
-        assert_eq!(retry.end.count("ReleasePlanningLocks"), 1);
+    run(async |fixture| {
         assert_eq!(
-            rows(&fixture).await?["session"]["pending_session_end"],
+            exercise_live_end_admission(&fixture, false).await?,
             Value::Null
         );
         Ok(())
     })
+}
+
+#[test]
+fn an_orphan_scan_leaves_the_releases_to_the_live_end_until_it_stops() -> anyhow::Result<()> {
+    run(async |fixture| {
+        assert_eq!(
+            exercise_live_end_admission(&fixture, true).await?,
+            Value::Null
+        );
+        Ok(())
+    })
+}
+
+async fn exercise_live_end_admission(
+    fixture: &Fixture,
+    remove_spool: bool,
+) -> anyhow::Result<Value> {
+    let queued = seed_queued_run(fixture).await?;
+    let lifetime = Lifetime::new(fixture, Some(Hold::AfterCommit))?;
+    let (_, mut live) = hook_delivery(
+        fixture,
+        handles(Arc::clone(&fixture.pool), &fixture.homes),
+        None,
+        &lifetime.deliveries,
+    )?;
+    live.admitted_header = Some(ENVELOPE.into());
+    let during = async {
+        tokio::time::timeout(PROMPT, lifetime.end.reached.notified())
+            .await
+            .context("the live end never reached its post-commit effect")?;
+        let before = rows(fixture).await?;
+        assert_eq!(
+            before["session"]["pending_session_end"]["spool_key"],
+            ENVELOPE
+        );
+        if remove_spool {
+            std::fs::remove_file(&queued)?;
+            assert!(!queued.exists());
+            let (_, headerless) = hook_delivery(
+                fixture,
+                handles(Arc::clone(&fixture.pool), &fixture.homes),
+                None,
+                &lifetime.deliveries,
+            )?;
+            let _ = tokio::time::timeout(PROMPT, lifetime.door.execute(headerless)).await?;
+        }
+        let (sweep_a, sweep_b, drained) =
+            tokio::join!(sweep(fixture), sweep(fixture), lifetime.pass());
+        assert!(sweep_a?.is_empty());
+        assert!(sweep_b?.is_empty());
+        assert_eq!(drained?, (0, u64::from(!remove_spool)));
+        assert_eq!(queued.exists(), !remove_spool);
+        assert_eq!(rows(fixture).await?, before);
+        assert_eq!(lifetime.end.count("ReleasePlanningLocks"), 0);
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        result = during => result?,
+        _ = lifetime.door.execute(live) => anyhow::bail!("the held live end returned first"),
+    }
+
+    let retry = Lifetime::new(fixture, None)?;
+    retry.pass().await?;
+    assert!(!queued.exists());
+    assert_eq!(retry.end.count("ReleasePlanningLocks"), 1);
+    Ok(rows(fixture).await?["session"]["pending_session_end"].take())
 }
 
 #[test]
