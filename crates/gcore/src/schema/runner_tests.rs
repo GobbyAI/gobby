@@ -52,6 +52,149 @@ static COPY_THEN_DESTRUCTIVE: &[EmbeddedMigration] = &[COPY_THEN_FENCE, DESTRUCT
 pub(super) static DATABASE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
+fn worktree_cleanup_target_preserves_legacy_rows_and_python_writes() -> anyhow::Result<()> {
+    use crate::schema::catalog_manifest;
+    use uuid::Uuid;
+
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((database, mut owner)) = scratch_database()? else {
+        return Ok(());
+    };
+    let next = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 518)
+        .expect("embedded worktree cleanup target migration");
+    let mut previous =
+        SchemaRunner::with_migrations_for_test(&mut owner, "public", &MIGRATIONS[..next])?;
+    previous.apply()?;
+    assert_eq!(previous.current_version()?, 517);
+    let before = catalog_manifest(&mut owner, "public")?;
+
+    let (user, project, machine, worktree) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    owner.execute(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1, 'worktree-upgrade@example.invalid', 'Worktree upgrade', 'fixture')",
+        &[&user],
+    )?;
+    owner.execute(
+        "INSERT INTO machines (id, hostname, owner_user_id)
+         VALUES ($1, 'worktree-upgrade', $2)",
+        &[&machine, &user],
+    )?;
+    owner.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'Worktree upgrade')",
+        &[&project],
+    )?;
+    let home = tempfile::tempdir()?;
+    let checkout = home.path().join("checkout");
+    let path = checkout.to_str().expect("UTF-8 fixture path");
+    owner.execute(
+        "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path, base_branch)
+         VALUES ($1, $2, $3, 'legacy', $4, 'original-base')",
+        &[&worktree, &project, &machine, &path],
+    )?;
+
+    let mut upgrade = database.connect()?;
+    let mut upgraded =
+        SchemaRunner::with_migrations_for_test(&mut upgrade, "public", &MIGRATIONS[..=next])?;
+    let report = upgraded.apply()?;
+    assert!(!report.baseline_applied);
+    assert_eq!(report.migrations_applied, 1);
+    assert_eq!(upgraded.current_version()?, 518);
+    let mut after = catalog_manifest(&mut owner, "public")?;
+    let index = after
+        .columns
+        .iter()
+        .position(|column| column.name == "worktrees.cleanup_target_branch")
+        .expect("the upgrade creates the cleanup target column");
+    assert_eq!(
+        after.columns.remove(index).definition,
+        "text|text|YES||NEVER"
+    );
+    assert_eq!(
+        after, before,
+        "the upgrade adds only the cleanup target column"
+    );
+    let row = owner.query_one(
+        "SELECT base_branch, cleanup_target_branch FROM worktrees WHERE id=$1",
+        &[&worktree],
+    )?;
+    assert_eq!(row.get::<_, String>(0), "original-base");
+    assert_eq!(row.get::<_, Option<String>>(1), None);
+
+    owner.execute(
+        "UPDATE worktrees SET cleanup_target_branch='landed' WHERE id=$1",
+        &[&worktree],
+    )?;
+    python_updates_worktree(&database, home.path(), machine, worktree)?;
+    let row = owner.query_one(
+        "SELECT branch_name, base_branch, cleanup_target_branch FROM worktrees WHERE id=$1",
+        &[&worktree],
+    )?;
+    assert_eq!(row.get::<_, String>(0), "python-update");
+    assert_eq!(row.get::<_, String>(1), "original-base");
+    assert_eq!(row.get::<_, String>(2), "landed");
+    Ok(())
+}
+
+fn python_updates_worktree(
+    database: &ScratchDatabase,
+    home: &std::path::Path,
+    machine: uuid::Uuid,
+    worktree: uuid::Uuid,
+) -> anyhow::Result<()> {
+    std::fs::write(home.join("machine_id"), machine.to_string())?;
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = std::process::Command::new("uv")
+        .current_dir(repository)
+        .env("GOBBY_HOME", home)
+        .args([
+            "run",
+            "--no-sync",
+            "--offline",
+            "python",
+            "-c",
+            r"
+import os
+import sys
+
+from psycopg.conninfo import make_conninfo
+
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.worktrees import LocalWorktreeManager
+
+dsn = make_conninfo(os.environ['DATABASE_URL'], dbname=sys.argv[1])
+db = PostgresHubDatabase(dsn, runtime_role='gobby_daemon_runtime')
+try:
+    db.open()
+    manager = LocalWorktreeManager(db)
+    row = manager.get(sys.argv[2])
+    assert row is not None and row.branch_name == 'legacy' and row.base_branch == 'original-base'
+    updated = manager.update(sys.argv[2], branch_name='python-update')
+    assert updated is not None and updated.branch_name == 'python-update'
+finally:
+    db.close()
+",
+        ])
+        .arg(&database.name)
+        .arg(worktree.to_string())
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Python worktree read/write probe {}",
+        output.status
+    );
+    Ok(())
+}
+
+#[test]
 fn code_index_write_fence_survives_upgrade_and_role_reuse() -> anyhow::Result<()> {
     let _serial = DATABASE_TEST_LOCK
         .lock()

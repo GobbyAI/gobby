@@ -5821,6 +5821,10 @@
       "definition": "timestamp with time zone|timestamptz|YES||NEVER"
     },
     {
+      "name": "worktrees.cleanup_target_branch",
+      "definition": "text|text|YES||NEVER"
+    },
+    {
       "name": "worktrees.created_at",
       "definition": "timestamp with time zone|timestamptz|NO|now()|NEVER"
     },

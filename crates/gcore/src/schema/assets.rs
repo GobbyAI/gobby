@@ -654,6 +654,12 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
         checksum: "a98781c7c20bd705f24ee3249bbcd8b9b2ab906bbc9cf7c3b14bade5441889d5",
         sql: include_str!("../../assets/schema/migrations/517_loop_progress_call_index.sql"),
     },
+    EmbeddedMigration {
+        version: 518,
+        filename: "518_worktree_cleanup_target.sql",
+        checksum: "b5890755dd14f9d96c683534c980f4693753120bcee537c1f991983ba610403b",
+        sql: include_str!("../../assets/schema/migrations/518_worktree_cleanup_target.sql"),
+    },
 ];
 // Numbered migrations after canonical baseline@420 land here.
 const _: &str = include_str!("../../assets/schema/migrations/.gitkeep");

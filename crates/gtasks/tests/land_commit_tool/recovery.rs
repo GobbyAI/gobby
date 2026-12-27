@@ -486,12 +486,6 @@ fn a_recorded_version_bump_is_verified() -> Result<()> {
 #[test]
 fn a_landing_marks_the_tasks_worktree() -> Result<()> {
     with_world(async |mut world| {
-        world
-            .client
-            .batch_execute(
-                "ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS cleanup_target_branch text",
-            )
-            .await?;
         for (scenario, stored, marked) in [
             ("ff", "active", true),
             ("stale_branch", "stale", true),
@@ -631,8 +625,7 @@ fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Re
         world
             .client
             .batch_execute(
-                "ALTER TABLE worktrees ADD COLUMN IF NOT EXISTS cleanup_target_branch text;
-                 ALTER TABLE worktrees ADD CONSTRAINT fixture_refuses_mark
+                "ALTER TABLE worktrees ADD CONSTRAINT fixture_refuses_mark
                  CHECK (branch_name <> 'update-fails' OR status <> 'merged')",
             )
             .await?;
