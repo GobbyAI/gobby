@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -18,6 +18,19 @@ const LOG_TARGET: &str = "gobby.terminals.composer";
 pub(super) struct ComposerOwner {
     pub(super) saver: Arc<ComposerSaver>,
     job: JoinHandle<()>,
+    pending_status: Arc<PendingStatus>,
+}
+
+struct PendingStatus(Mutex<Option<FamilyContext>>);
+
+impl PendingStatus {
+    fn clear(&self) {
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Finish clearing under the lock so Drop cannot leave a delayed clear behind.
+        if let Some(ctx) = pending.take() {
+            ctx.degraded().clear(SERVICE);
+        }
+    }
 }
 
 impl ComposerOwner {
@@ -51,14 +64,15 @@ impl ComposerOwner {
             }
         };
         let worker = Arc::clone(&saver);
-        let ctx = ctx.clone();
+        let pending_status = Arc::new(PendingStatus(Mutex::new(pending.then(|| ctx.clone()))));
+        let worker_status = Arc::clone(&pending_status);
         let options = options.clone();
         let job = tokio::spawn(async move {
             if pending {
                 loop {
                     tokio::time::sleep(options.health_interval).await;
                     if worker.try_acquire().await.is_ok() {
-                        ctx.degraded().clear(SERVICE);
+                        worker_status.clear();
                         tracing::info!(target: LOG_TARGET, "Composer snapshot ownership acquired");
                         break;
                     }
@@ -69,21 +83,29 @@ impl ComposerOwner {
                 worker.run_periodic(interval)
             );
         });
-        Ok(Self { saver, job })
+        Ok(Self {
+            saver,
+            job,
+            pending_status,
+        })
     }
 
     pub(super) async fn stop(mut self) {
-        self.saver.close();
-        self.job.abort();
+        self.close();
         let _ = (&mut self.job).await;
         self.saver.drained().await;
+    }
+
+    fn close(&self) {
+        self.saver.close();
+        self.job.abort();
+        self.pending_status.clear();
     }
 }
 
 impl Drop for ComposerOwner {
     fn drop(&mut self) {
-        self.saver.close();
-        self.job.abort();
+        self.close();
     }
 }
 
