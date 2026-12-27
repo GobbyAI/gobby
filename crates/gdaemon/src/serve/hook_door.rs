@@ -544,6 +544,9 @@ async fn stop_recovery(drain: Option<Arc<HubInboxDrain>>) {
 mod tests;
 
 #[cfg(all(test, unix))]
+mod processor_registration_tests;
+
+#[cfg(all(test, unix))]
 mod processor_tests;
 
 fn processor_requested(parts: &ContextParts, backend: RouteBackend, requested: bool) -> bool {
