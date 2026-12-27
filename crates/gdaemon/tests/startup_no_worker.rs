@@ -1313,6 +1313,7 @@ fn no_worker_native_memory_accepts_published_omitted_settings() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "memory-recovery-fixture")]
 #[test]
 fn no_worker_native_invalidate_reports_unresolved_graph_binding() -> Result<()> {
     let run = ready_database().context("graph binding control requires an isolated test hub")?;
@@ -1339,19 +1340,35 @@ fn no_worker_native_invalidate_reports_unresolved_graph_binding() -> Result<()> 
     graph.set_nonblocking(true)?;
     let root = memory_fixture_root(run.url(), true)?;
     let mut epoch = memory_fixture_epoch();
-    // The published reference has no active binding. No test credential is stored.
+    persist_fixture_epoch(&mut database, &root, &epoch)?;
+    let port = root.ports.http;
+    let mut served = boot_with(&root, "memory-graph-binding", &fixture_path(), |command| {
+        command.arg("--memory-coordination");
+    });
+    wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+        row["done"] == true && row["restart_recovery_pending"] == false
+    })
+    .map_err(anyhow::Error::msg)?;
+    memory_coordination::wait_for_config_revision(&root, 1)?;
+
+    // Publish the unbound reference after startup has repaired the initial configuration.
+    // The production poller must load it before the invalidate request.
     epoch["active_values"] = json!({
         "databases.falkordb.host": "127.0.0.1",
         "databases.falkordb.port": graph.local_addr()?.port(),
         "databases.falkordb.password": format!("$secret:{}", Uuid::new_v4()),
     });
-    persist_fixture_epoch(&mut database, &root, &epoch)?;
-    let port = root.ports.http;
-    let mut served = boot(&root, "memory-graph-binding");
-    wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
-        row["restart_recovery_pending"] == false
-    })
-    .map_err(anyhow::Error::msg)?;
+    let token = gobby_core::grant::deployment_token(root.path());
+    let published = database.execute(
+        "UPDATE config_active_state SET revision = 2, state = $2::text::jsonb
+         WHERE deployment_token = $1 AND revision = 1",
+        &[&token, &epoch.to_string()],
+    )?;
+    anyhow::ensure!(
+        published == 1,
+        "missing initial graph binding fixture epoch"
+    );
+    memory_coordination::wait_for_config_revision(&root, 2)?;
 
     let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
     let headers = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
@@ -1370,6 +1387,7 @@ fn no_worker_native_invalidate_reports_unresolved_graph_binding() -> Result<()> 
         report["graph_error"] == "Graph clear failed",
         "invalidate must report a safe error for an unresolved graph binding"
     );
+    std::fs::write(root.path().join("memory-observer-stop"), [])?;
     Ok(())
 }
 

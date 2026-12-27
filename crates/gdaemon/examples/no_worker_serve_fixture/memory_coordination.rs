@@ -59,6 +59,7 @@ async fn supervise(context: &FamilyContext) -> Result<()> {
                 "checked_out": checked_out,
                 "spare": status.max_size.saturating_sub(checked_out),
                 "waiting": status.waiting,
+                "config_revision": context.config_epoch().revision,
             });
             if snapshot != previous_pool {
                 publish("memory-pool-status", &snapshot).await?;

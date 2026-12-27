@@ -39,6 +39,22 @@ fn observe_file(root: &FixtureRoot, name: &str) -> Result<Option<Value>> {
     }
 }
 
+pub(super) fn wait_for_config_revision(root: &FixtureRoot, revision: i64) -> Result<()> {
+    let deadline = Instant::now() + BOOT_WAIT;
+    loop {
+        if observe_file(root, "memory-pool-status")?
+            .is_some_and(|status| status["config_revision"] == revision)
+        {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "serve did not observe config revision {revision}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn queue_waiting(observer: &mut postgres::Client, blocker: i32) -> Result<bool> {
     Ok(observer
         .query_one(
