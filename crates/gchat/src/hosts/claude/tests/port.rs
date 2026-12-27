@@ -232,12 +232,12 @@ async fn injected_overflow_of_an_unproven_prompt_is_kept() {
 async fn a_failed_page_ends_the_turn_and_leaves_what_is_owed() {
     let rig = Rig::new(TURNS);
     rig.turn("first").await;
-    let sent = rig.contexts("UserPromptSubmit");
     rig.host.chat(&target()).unwrap().state().owed = vec!["kept".into()];
     rig.fake.state().page_fails = true;
     rig.turn("second").await;
     assert_eq!(rig.results(), [None, Some(TurnStreamError::Internal)]);
-    assert_eq!(rig.contexts("UserPromptSubmit"), sent);
+    // The failed hook is answered without context.
+    assert_eq!(rig.contexts("UserPromptSubmit")[1..], [""]);
     assert_eq!(owed(&rig), ["kept"]);
 }
 

@@ -273,20 +273,28 @@ async fn a_first_commit_needs_no_row_and_leaves_other_sessions_and_receipts_alon
 }
 
 #[tokio::test]
-async fn a_session_of_another_project_is_refused() -> Result<()> {
-    let hub = Hub::open().await?;
+async fn a_session_of_another_project_or_machine_is_refused() -> Result<()> {
+    let mut hub = Hub::open().await?;
     hub.store(&hub.target, json!({QUEUE: [entry("a")]})).await?;
     let before = hub.stored(&hub.target).await?;
-    let target = TurnIdentity {
+    let foreign = TurnIdentity {
         conversation_id: hub.target.conversation_id.clone(),
         project_id: hub.other.project_id.clone(),
         session_id: hub.target.session_id.clone(),
     };
     let lease = hub.port.lease().map_err(anyhow::Error::msg)?;
     let changed = staged(&[entry("a")], &[]);
-    let error = hub.port.commit(&target, &lease, &changed).await.err();
-    assert_eq!(error.as_deref(), Some(QUEUE_NOT_STORED));
-    assert_eq!(hub.stored(&hub.target).await?, before);
+    for (target, machine) in [
+        (foreign, hub.port.machine_id),
+        (hub.target.clone(), Uuid::new_v4()),
+    ] {
+        hub.port.machine_id = machine;
+        let page = hub.port.page(&target, None, &[], vec!["part".into()]).await;
+        assert_eq!(page.err().as_deref(), Some(QUEUE_UNREADABLE));
+        let error = hub.port.commit(&target, &lease, &changed).await.err();
+        assert_eq!(error.as_deref(), Some(QUEUE_NOT_STORED));
+        assert_eq!(hub.stored(&hub.target).await?, before);
+    }
     Ok(())
 }
 

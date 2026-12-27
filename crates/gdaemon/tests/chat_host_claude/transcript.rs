@@ -168,3 +168,17 @@ async fn a_foreign_row_is_unchanged() -> Result<()> {
     hub.port.machine_id = machine;
     hub.accepts(&path).await
 }
+
+#[tokio::test]
+async fn a_daemon_without_its_lease_stores_nothing() -> Result<()> {
+    let mut hub = Hub::open().await?;
+    fs::create_dir_all(hub.projects())?;
+    let path = hub.projects().join(FILE);
+    hub.lose_lease(2).await?;
+    hub.refuses(&path).await?;
+    // Never armed, so a write would not be fenced at all.
+    hub.port.pool = pool(hub._database.url())?;
+    hub.refuses(&path).await?;
+    hub.take_lease(2).await?;
+    hub.accepts(&path).await
+}
