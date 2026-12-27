@@ -166,6 +166,16 @@ fn memory_serve(native: bool, tools: &[&str]) -> GatewayHarness {
     memory_serve_seeded(native, tools, |_| Ok(()))
 }
 
+fn select_native_fixture_route(context: &SeedContext<'_>, family: &str) -> Result<(), String> {
+    let path = context.home.join("bootstrap.yaml");
+    let contents = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let yaml = gobby_runtime::yaml::load(&contents).map_err(|error| error.to_string())?;
+    let mut bootstrap: Value = serde_json::from_str(&gobby_runtime::json::dumps(&yaml))
+        .map_err(|error| error.to_string())?;
+    bootstrap["front_door"]["routes"][family] = json!("native");
+    fs::write(path, bootstrap.to_string()).map_err(|error| error.to_string())
+}
+
 fn memory_serve_seeded(
     native: bool,
     tools: &[&str],
@@ -175,15 +185,7 @@ fn memory_serve_seeded(
         HarnessOptions {
             configure: Some(Box::new(move |context| {
                 if native {
-                    let path = context.home.join("bootstrap.yaml");
-                    let contents = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-                    let yaml =
-                        gobby_runtime::yaml::load(&contents).map_err(|error| error.to_string())?;
-                    let mut bootstrap: Value =
-                        serde_json::from_str(&gobby_runtime::json::dumps(&yaml))
-                            .map_err(|error| error.to_string())?;
-                    bootstrap["front_door"]["routes"]["memory"] = json!("native");
-                    fs::write(path, bootstrap.to_string()).map_err(|error| error.to_string())?;
+                    select_native_fixture_route(context, "memory")?;
                 }
                 seed(context)
             })),
@@ -539,29 +541,59 @@ fn write_restore_source(path: &Path, records: &[Value]) {
     fs::write(path, jsonl).expect("seed the restore input");
 }
 
-fn seed_backup_config(context: &SeedContext<'_>, key: &str, value: Value) -> Result<(), String> {
-    let mut admin = gobby_core::postgres::connect_readwrite_without_grant(context.database_url)
-        .map_err(|_| "open the isolated config store".to_owned())?;
-    admin
-        .execute(
-            "INSERT INTO config_store (key, value) VALUES ($1, $2)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            &[&key, &value.to_string()],
-        )
-        .map_err(|_| "seed the isolated backup setting".to_owned())?;
-    Ok(())
-}
-
 const BACKUP_TOOLS: [&str; 2] = [
     "gobby-memory:backup_memories",
     "gobby-memory:restore_memories",
 ];
 
+fn memory_backup_configurable_serve() -> GatewayHarness {
+    memory_serve_seeded(true, &BACKUP_TOOLS, |context| {
+        select_native_fixture_route(context, "runtime")
+    })
+}
+
+fn apply_backup_setting(daemon: &GatewayHarness, setting: &str, expected: Value) {
+    let path = gobby_runtime::PUBLIC_CONFIG_VALUES_PATH;
+    let (status, current) = daemon.request("GET", path, operator(daemon), Value::Null);
+    assert_eq!(status, 200, "initial runtime config read");
+    let revision = current["revision"]
+        .as_i64()
+        .expect("initial config revision");
+
+    // The native patch waits for the Worker to publish the revision, then loads
+    // it into the same FamilyContext that serves Memory tools.
+    let (status, applied) = daemon.request(
+        "PATCH",
+        path,
+        operator(daemon),
+        json!({
+            "expected_revision": revision,
+            "values": {(format!("memory_backup.{setting}")): expected},
+        }),
+    );
+    assert_eq!(status, 200, "runtime config patch");
+    let updated = applied["revision"]
+        .as_i64()
+        .expect("patched config revision");
+    assert!(updated > revision);
+    assert!(
+        applied["apply_status"] == "applied",
+        "backup setting did not reach the native config epoch"
+    );
+
+    let (status, active) = daemon.request("GET", path, operator(daemon), Value::Null);
+    assert_eq!(status, 200, "active runtime config read");
+    assert_eq!(active["revision"].as_i64(), Some(updated));
+    assert!(
+        active["active"]["memory_backup"][setting] == expected,
+        "active Memory backup setting differs from the applied patch"
+    );
+}
+
 #[test]
 fn native_memory_backup_tools_report_disabled_manager() {
-    let daemon = memory_serve_seeded(true, &BACKUP_TOOLS, |context| {
-        seed_backup_config(context, "memory_backup.enabled", json!(false))
-    });
+    let daemon = memory_backup_configurable_serve();
+    apply_backup_setting(&daemon, "enabled", json!(false));
     let (_, _, home, checkout, _) = daemon.replay_target();
     let id = uuid::Uuid::new_v4().to_string();
     let existing = uuid::Uuid::new_v4().to_string();
@@ -581,7 +613,14 @@ fn native_memory_backup_tools_report_disabled_manager() {
             ran_in_python(&daemon, RECORDS, name),
         )
     });
-    assert!(memory_snapshot(&daemon, &[id, existing]) == before);
+    assert!(
+        memory_snapshot(&daemon, &[id]).is_empty(),
+        "disabled restore imported the fixture row"
+    );
+    assert!(
+        memory_snapshot(&daemon, &[existing]) == before,
+        "disabled backup or restore changed the existing row"
+    );
     assert!(
         !home
             .join("backups")
@@ -595,15 +634,10 @@ fn native_memory_backup_tools_report_disabled_manager() {
 
 #[test]
 fn native_memory_backup_custom_absolute_path_round_trips_own_global_row() {
-    let daemon = memory_serve_seeded(true, &BACKUP_TOOLS, |context| {
-        seed_backup_config(
-            context,
-            "memory_backup.backup_path",
-            json!(context.home.join("custom-memory.jsonl")),
-        )
-    });
+    let daemon = memory_backup_configurable_serve();
     let home = daemon.gobby_home();
     let custom = home.join("custom-memory.jsonl");
+    apply_backup_setting(&daemon, "backup_path", json!(custom));
     let managed = home
         .join("backups")
         .join(SEED_PROJECT_ID)
@@ -639,9 +673,8 @@ fn native_memory_backup_custom_absolute_path_round_trips_own_global_row() {
 #[test]
 fn native_memory_backup_custom_relative_path_uses_daemon_checkout() {
     let relative = "custom-memory.jsonl";
-    let daemon = memory_serve_seeded(true, &BACKUP_TOOLS, move |context| {
-        seed_backup_config(context, "memory_backup.backup_path", json!(relative))
-    });
+    let daemon = memory_backup_configurable_serve();
+    apply_backup_setting(&daemon, "backup_path", json!(relative));
     let (_, _, home, checkout, _) = daemon.replay_target();
     let registered = home.join("registered-checkout");
     fs::create_dir(&registered).expect("make the registered fixture checkout");
