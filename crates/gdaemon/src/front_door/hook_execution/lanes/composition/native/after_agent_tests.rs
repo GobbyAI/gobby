@@ -168,6 +168,7 @@ impl Fixture {
             delivery: &AdmittedHookDelivery::in_process(),
             completion: None,
             skipped_begin: &OnceLock::new(),
+            launch_submission: &OnceLock::new(),
             lanes: &self.lanes,
             rows: &rows,
             bound,

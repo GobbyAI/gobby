@@ -2,7 +2,7 @@
 #[cfg(unix)]
 use super::*;
 #[cfg(unix)]
-use gobby_daemon::node_commands::{CONTRACT_VERSION, DroidMode, SpawnPayload};
+use gobby_daemon::node_commands::{CONTRACT_VERSION, DroidMode, PromptTransport, SpawnPayload};
 #[cfg(unix)]
 use gobby_daemon::nodes::agents::{
     agy_gate::ensure_agy_support_within,
@@ -266,6 +266,109 @@ command_case!(provider_commands_match_python_agy_resume, "agy-resume");
 
 #[cfg(unix)]
 #[test]
+fn unmarked_python_remote_launch_matches_the_legacy_argv_for_each_mode() -> Result<()> {
+    let cases = [
+        ("claude", "interactive", "claude-fresh", "claude-resume"),
+        ("claude", "one_shot", "claude-fresh", "claude-resume"),
+        ("codex", "interactive", "codex-fresh", "codex-resume"),
+        ("codex", "one_shot", "codex-fresh", "codex-resume"),
+        ("droid", "interactive", "droid-exec", "droid-exec-resume"),
+        ("droid", "one_shot", "droid-exec", "droid-exec-resume"),
+        ("grok", "interactive", "grok-terminal", "grok-resume"),
+        ("grok", "one_shot", "grok-agent", "grok-resume"),
+        ("agy", "interactive", "agy-fresh", "agy-resume"),
+        ("agy", "one_shot", "agy-fresh", "agy-resume"),
+    ];
+    let mut mismatches = Vec::new();
+    for (provider, mode, fresh, resume) in cases {
+        for name in [fresh, resume] {
+            let mut case = CommandCase::new(name)?;
+            case.payload.execution_mode = Some(mode.to_owned());
+            let mut expected: Vec<String> =
+                serde_json::from_value(case.expected["command"].clone())?;
+            // The frozen resume fixture is one-shot. The legacy interactive form omits --single.
+            if name == "grok-resume" && mode == "interactive" {
+                expected.retain(|arg| arg != "--single");
+            }
+            if provider == "agy" && mode == "interactive" {
+                let flag = expected
+                    .iter_mut()
+                    .find(|arg| arg.as_str() == "--print")
+                    .context("frozen AGY prompt flag")?;
+                *flag = "--prompt-interactive".to_owned();
+            }
+            let actual = build_command(
+                &case.payload,
+                &case.cwd,
+                &case.home,
+                &case.sandbox,
+                &case.environment()?.env,
+            )?;
+            if actual != expected {
+                mismatches.push((provider, mode, name, expected, actual));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "legacy argv differs: {mismatches:#?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn marked_remote_launch_uses_prompt_free_provider_arguments() -> Result<()> {
+    for (mode, fresh, resume) in [
+        ("interactive", "claude-fresh", "claude-resume"),
+        ("one_shot", "claude-fresh", "claude-resume"),
+        ("interactive", "codex-fresh", "codex-resume"),
+        ("one_shot", "codex-fresh", "codex-resume"),
+        (
+            "interactive",
+            "droid-interactive",
+            "droid-interactive-resume",
+        ),
+        ("one_shot", "droid-exec", "droid-exec-resume"),
+        ("interactive", "grok-terminal", "grok-resume"),
+        ("one_shot", "grok-agent", "grok-resume"),
+        ("interactive", "agy-fresh", "agy-resume"),
+        ("one_shot", "agy-fresh", "agy-resume"),
+    ] {
+        for name in [fresh, resume] {
+            let mut case = CommandCase::new(name)?;
+            let mut wire = serde_json::to_value(&case.payload)?;
+            wire["prompt_transport"] = json!("private_v1");
+            wire["execution_mode"] = json!(mode);
+            case.payload = serde_json::from_value(wire).with_context(|| {
+                format!("decode the native private transport for {name} ({mode})")
+            })?;
+            let environment = case.environment()?;
+            let argv = build_command(
+                &case.payload,
+                &case.cwd,
+                &case.home,
+                &case.sandbox,
+                &environment.env,
+            )?;
+            assert!(
+                argv.iter().all(|arg| !arg.contains(&case.payload.prompt)),
+                "marked {name} ({mode}) exposed its prompt in argv"
+            );
+            assert!(
+                environment
+                    .env
+                    .values()
+                    .all(|value| !value.contains(&case.payload.prompt)),
+                "marked {name} ({mode}) exposed its prompt in the environment"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn provider_env_layers() -> Result<()> {
     for entry in corpus()?["cases"].as_array().context("corpus cases")? {
         let name = entry["name"].as_str().context("case name")?;
@@ -300,6 +403,7 @@ fn provider_launch_environment_does_not_embed_the_prompt() -> Result<()> {
         let name = entry["name"].as_str().context("case name")?;
         let mut case = CommandCase::new(name)?;
         case.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+        case.payload.prompt_transport = Some(PromptTransport::PrivateV1);
         let actual = case.environment()?;
         assert!(
             actual
@@ -800,6 +904,49 @@ async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Resul
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn node_refuses_an_unknown_prompt_transport_before_accepting() -> Result<()> {
+    let reply = dispatch_refused_prompt_transport("future_transport").await?;
+    assert_eq!(reply["error"]["code"], "invalid_payload");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_refuses_a_private_composer_prompt_before_accepting() -> Result<()> {
+    let reply = dispatch_refused_prompt_transport("private_v1").await?;
+    assert_eq!(reply["error"]["code"], "remote_composer_ledger_unavailable");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn dispatch_refused_prompt_transport(transport: &str) -> Result<Value> {
+    let case = LaunchFixture::build(false).await?;
+    let mut payload = serde_json::to_value(&case.payload)?;
+    let run = "refused-prompt-transport";
+    payload["run_id"] = json!(run);
+    payload["prompt_transport"] = json!(transport);
+    let frame = json!({
+        "type": "command",
+        "v": CONTRACT_VERSION,
+        "request_id": run,
+        "command": "agent.spawn",
+        "payload": payload,
+    });
+    let reply = commands::dispatch(case.agents.clone(), Arc::new(case.context), frame).await;
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["stage"], "none");
+    assert!(!case.agents.state.lock().await.runs.contains_key(run));
+    assert!(
+        case.host
+            .requests()
+            .iter()
+            .all(|request| request["method"] != "spawn")
+    );
+    Ok(reply)
+}
+
+#[cfg(unix)]
 struct LaunchFixture {
     tree: SrtTree,
     context: LaunchContext,
@@ -815,6 +962,11 @@ struct LaunchFixture {
 
 #[cfg(unix)]
 impl LaunchFixture {
+    fn set_private_prompt(&mut self) {
+        self.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+        self.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+    }
+
     async fn new() -> Result<Self> {
         Self::build(false).await
     }
@@ -1186,8 +1338,8 @@ async fn droid_startup_sweep_removes_orphan_settings_and_preserves_owned_setting
 #[cfg(unix)]
 #[tokio::test]
 async fn launch_keeps_the_prompt_out_of_spawn_requests_and_durable_state() -> Result<()> {
-    let mut fixture = LaunchFixture::new().await?;
-    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    fixture.set_private_prompt();
     fixture.launch().await?;
 
     let requests = fixture.host.requests();
@@ -1273,7 +1425,7 @@ async fn startup_removes_an_orphan_prompt_and_preserves_a_live_grok_prompt() -> 
     const ORPHAN_RUN: &str = "2b1c6a79-781c-4e2e-8edf-101925f27112";
     const NON_UUID_RUN: &str = "interrupted_run-9";
     let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
-    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.set_private_prompt();
     fixture.launch().await?;
     let live_root = fixture.tree.path("run_root");
     let live_prompt = live_root.join("assets/prompt.md");
@@ -1328,7 +1480,7 @@ async fn startup_removes_an_orphan_prompt_and_preserves_a_live_grok_prompt() -> 
 #[tokio::test]
 async fn startup_preserves_the_prompt_of_an_uncertain_grok_run_with_a_live_child() -> Result<()> {
     let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
-    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.set_private_prompt();
     fixture.host.lose_next_commit_reply();
     assert!(fixture.launch().await.is_err(), "the commit reply was lost");
     let state = persisted_state(&fixture.agents.home)?;
@@ -1398,7 +1550,7 @@ async fn startup_prompt_sweep_does_not_follow_a_run_or_assets_directory_link() -
 #[tokio::test]
 async fn grok_refuses_spawn_if_the_sandbox_prompt_disappears() -> Result<()> {
     let mut fixture = LaunchFixture::build_case(true, "grok-agent").await?;
-    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.set_private_prompt();
     let (entered, release) = fixture.policy.as_ref().context("preflight barrier")?;
     let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
     let remove_during_preflight = async {
@@ -1435,7 +1587,7 @@ async fn grok_refuses_spawn_if_the_sandbox_prompt_disappears() -> Result<()> {
 #[tokio::test]
 async fn grok_exit_cleanup_preserves_a_prompt_symlink_target_outside_the_run() -> Result<()> {
     let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
-    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.set_private_prompt();
     fixture.launch().await?;
     let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
     let external = fixture.tree.path("workspace").join("outside-prompt.md");
@@ -1455,7 +1607,7 @@ async fn grok_exit_cleanup_preserves_a_prompt_symlink_target_outside_the_run() -
 #[tokio::test]
 async fn grok_prompt_cleanup_failure_logs_a_fixed_reason_and_settles_the_exit() -> Result<()> {
     let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
-    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.set_private_prompt();
     fixture.launch().await?;
     let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
     fs::remove_file(&prompt)?;
@@ -1499,7 +1651,7 @@ async fn grok_private_prompt_launch(case: &str, end: GrokEnd) -> Result<(bool, O
     use std::os::unix::fs::PermissionsExt;
 
     let mut fixture = LaunchFixture::build_case(false, case).await?;
-    fixture.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+    fixture.set_private_prompt();
     match end {
         GrokEnd::CommitRefused => fixture.host.reject_next_commit(),
         GrokEnd::CommitUncertain => fixture.host.lose_next_commit_reply(),

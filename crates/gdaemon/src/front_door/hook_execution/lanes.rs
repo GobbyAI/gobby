@@ -489,7 +489,7 @@ pub struct Lanes {
     terminal_repair: TerminalRepair,
     worktree: WorktreeLane,
     start: StartLane,
-    launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
+    pub(super) launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
 }
 
 impl Lanes {

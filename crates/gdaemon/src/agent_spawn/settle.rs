@@ -1,22 +1,113 @@
 use gobby_agents::capture::TerminalIncarnation;
 use gobby_core::degradation::redact_terminal_output;
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{PoolError, Transaction, TransactionError};
 use gobby_core::session_variables::SessionVariableTransfer;
 use gobby_tasks::write::claims::record_successful_claim;
 use gobby_tasks::write::dispatch_mutex::clear_dispatch_mutex_by_run_in;
 use gobby_tasks::write::run_claim_release::{
     ClaimKind, RunClaim, lock_run_claim_in, release_run_claim_in,
 };
-use gobby_terminals::repository;
+use gobby_terminals::repository::{self, RepositoryError};
 use gobby_terminals::workspace_placement::{bind_owned, rollback_owned};
+use gobby_terminals::write::Refusal as WriteRefusal;
 use gobby_terminals::write::verified_submit::{
     LaunchPromptMarker, launch_prompt_marker, reserve_launch_prompt_in,
 };
 use serde_json::json;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::admission::{Attempt, Seat};
 use crate::wake_host::LaunchProof;
+
+#[derive(Debug, thiserror::Error)]
+#[error("launch prompt settlement binding changed")]
+struct PromptBindingChanged;
+
+pub(super) fn retry_prompt_settlement(error: &anyhow::Error) -> bool {
+    let transaction = error.downcast_ref::<TransactionError>().or_else(|| {
+        let repository = error.downcast_ref::<RepositoryError>().or_else(|| {
+            match error.downcast_ref::<WriteRefusal>() {
+                Some(WriteRefusal::Repository(error)) => Some(error),
+                _ => None,
+            }
+        });
+        match repository {
+            Some(RepositoryError::Database(error)) => Some(error),
+            _ => None,
+        }
+    });
+    match transaction {
+        Some(
+            TransactionError::DeadlinePassed
+            | TransactionError::IndeterminateCommit(_)
+            | TransactionError::IndeterminateCommitTimeout
+            | TransactionError::RollbackUnconfirmed(_),
+        )
+        | Some(TransactionError::Pool(PoolError::AcquireTimeout | PoolError::Unavailable { .. })) => {
+            true
+        }
+        Some(TransactionError::Server(error)) => {
+            error.is_closed()
+                || error.code().is_some_and(|code| {
+                    [
+                        SqlState::LOCK_NOT_AVAILABLE,
+                        SqlState::T_R_SERIALIZATION_FAILURE,
+                        SqlState::T_R_DEADLOCK_DETECTED,
+                        SqlState::ADMIN_SHUTDOWN,
+                        SqlState::CRASH_SHUTDOWN,
+                        SqlState::CANNOT_CONNECT_NOW,
+                    ]
+                    .contains(code)
+                })
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn prompt_settlement_retries_only_recognized_database_outcomes() -> anyhow::Result<()> {
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+    let connection = tokio::spawn(connection);
+    let lock = client
+        .batch_execute("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '55P03'; END $$")
+        .await
+        .expect_err("the fixture raises lock_not_available");
+    let stopped = client
+        .batch_execute("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '57P01'; END $$")
+        .await
+        .expect_err("the fixture raises admin_shutdown");
+    let unobserved = client
+        .batch_execute("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '40003'; END $$")
+        .await
+        .expect_err("the fixture raises statement_completion_unknown");
+    drop(client);
+    connection.await??;
+
+    let wrapped =
+        WriteRefusal::Repository(RepositoryError::Database(TransactionError::Server(lock)));
+    for error in [
+        anyhow::Error::from(wrapped),
+        TransactionError::Server(stopped).into(),
+        TransactionError::IndeterminateCommit(unobserved).into(),
+        TransactionError::IndeterminateCommitTimeout.into(),
+        TransactionError::RollbackUnconfirmed(Box::new(TransactionError::Aborted)).into(),
+        TransactionError::DeadlinePassed.into(),
+    ] {
+        assert!(retry_prompt_settlement(&error), "{error:#}");
+    }
+    for error in [
+        anyhow::Error::from(PromptBindingChanged),
+        TransactionError::Unfenced.into(),
+        TransactionError::Aborted.into(),
+        WriteRefusal::StaleLease.into(),
+    ] {
+        assert!(!retry_prompt_settlement(&error), "{error:#}");
+    }
+    Ok(())
+}
 
 /// Commit the launch receipt, state and claim together. Only the admission's
 /// owner can transfer a claim, and a task changed since admission is left alone.
@@ -172,25 +263,22 @@ pub(super) async fn finish_prompt(
     }
     anyhow::ensure!(
         id.terminal_id == Some(bound.terminal_id),
-        "launch terminal changed owner"
+        PromptBindingChanged
     );
     if let Some(proof) = proof {
-        anyhow::ensure!(
-            proof.confirm_in(tx).await?,
-            "authenticated launch prompt receipt no longer matches"
-        );
+        anyhow::ensure!(proof.confirm_in(tx).await?, PromptBindingChanged);
     } else {
         anyhow::ensure!(
             lock_recovered_terminal(tx, attempt, bound, Some(repository::State::Live)).await?,
-            "draft terminal changed owner"
+            PromptBindingChanged
         );
         let row = repository::get_for_update(tx, bound.terminal_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("draft terminal disappeared"))?;
+            .ok_or(PromptBindingChanged)?;
         anyhow::ensure!(
             launch_prompt_marker(&row, &format!("launch:{}", id.attempt_id))
                 == Some(LaunchPromptMarker::Reserved),
-            "draft launch reservation no longer matches"
+            PromptBindingChanged
         );
     }
     report_started(tx, attempt, claim, reason).await?;

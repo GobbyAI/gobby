@@ -578,13 +578,14 @@ impl SpawnHost {
                         OR (r.resume_metadata_json ->> 'native_spawn_phase' IN ('prepare', 'requested')
                             AND r.resume_metadata_json ->> 'spawn_host_generation' <> $3)
                         OR (r.resume_metadata_json ->> 'native_spawn_phase' = 'prompt'
-                            AND r.resume_metadata_json ->> 'spawn_host_generation' IS DISTINCT FROM $3))))))
+                            AND (r.resume_metadata_json ->> 'spawn_host_generation' IS DISTINCT FROM $3
+                                OR r.updated_at < now() - make_interval(secs => $4))))))))
                  ORDER BY CASE
                      WHEN jsonb_typeof(r.resume_metadata_json -> 'native_spawn_last_probe') = 'number'
                      THEN (r.resume_metadata_json ->> 'native_spawn_last_probe')::numeric
                      ELSE EXTRACT(EPOCH FROM r.updated_at)
                  END, r.id LIMIT 8",
-                &[&self.machine, &stopping, &self.generation.to_string()],
+                &[&self.machine, &stopping, &self.generation.to_string(), &super::PROMPT_WINDOW.as_secs_f64()],
             ).await
         }).await.unwrap_or_default()
     }
@@ -603,6 +604,14 @@ impl SpawnHost {
                 continue;
             }
             if phase == "prompt" {
+                if !stopping
+                    && self
+                        .launch_attention
+                        .as_ref()
+                        .is_some_and(|host| host.has_active_launch_prompt(&attempt.identity))
+                {
+                    continue;
+                }
                 let clean = metadata["native_spawn_cleanup"].as_bool().unwrap_or(false);
                 self.retire_prompt_launch(
                     &attempt,

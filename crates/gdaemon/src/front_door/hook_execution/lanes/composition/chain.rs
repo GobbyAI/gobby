@@ -32,7 +32,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::super::super::{
-    RulePass,
+    LaunchSubmission, RulePass,
     replay_evidence::{AdmittedHookDelivery, receipt_session},
     row_binding,
 };
@@ -162,6 +162,7 @@ impl HookHandlers for UnboundHandlers {
 pub(in crate::front_door::hook_execution) struct DoorPass<'a> {
     pub delivery: &'a AdmittedHookDelivery,
     pub skipped_begin: &'a OnceLock<()>,
+    pub launch_submission: &'a OnceLock<LaunchSubmission>,
     pub manager: &'a HookManager,
     pub pass: &'a RulePass,
     pub rows: &'a HookRows<'a>,
@@ -505,6 +506,7 @@ impl Lanes {
         let DoorPass {
             delivery,
             skipped_begin,
+            launch_submission,
             manager,
             pass,
             rows,
@@ -570,6 +572,7 @@ impl Lanes {
         let native = DoorHandlers {
             delivery,
             skipped_begin,
+            launch_submission,
             lanes: self,
             rows,
             bound: row,
