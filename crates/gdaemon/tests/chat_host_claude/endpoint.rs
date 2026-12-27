@@ -17,6 +17,9 @@ use super::*;
 
 pub(super) const BASE: &str = "http://127.0.0.1:9123/v1";
 pub(super) const KEY: &str = "synthetic-endpoint-key";
+/// A key whose stored secret does not open, and one that has no stored secret.
+pub(super) const LOCKED: &str = "$secret:locked";
+pub(super) const LOST: &str = "$secret:lost";
 
 #[derive(Default)]
 pub(super) struct Answers {
@@ -61,19 +64,20 @@ impl AiHost for Models {
     }
 }
 
-struct NoSecrets;
+/// Opens no sealed secret.
+struct Locked;
 
-impl SecretSource for NoSecrets {
+impl SecretSource for Locked {
     fn open_sealed<'a>(
         &'a self,
         _: &'a str,
         _: &'a [u8],
     ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
-        panic!("the fixture has no sealed secret")
+        Box::pin(async { Err(SecretError::Undecryptable) })
     }
 
     fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
-        panic!("the fixture has no secret")
+        panic!("a key is read from its own snapshot's binding")
     }
 }
 
@@ -99,7 +103,11 @@ fn snapshot(base: &str, key: Option<&str>) -> Snapshot {
         "pending_restart_keys": [],
         "failed_live_keys": {},
         "desired_bindings": {},
-        "active_bindings": {},
+        "active_bindings": {format!("{prefix}.fixture.api_key"): {
+            "reference": LOCKED,
+            "fingerprint": "synthetic-fingerprint",
+            "sealed": "synthetic-sealed",
+        }},
     }))
     .expect("a configuration document");
     let active = ActiveState {
@@ -120,7 +128,7 @@ impl Endpoints {
     pub fn new(key: Option<&str>, store: Option<LocalStore>) -> (Self, Arc<AiState>) {
         let (config, receiver) = watch::channel(snapshot(BASE, key));
         let models = Arc::new(Models::default());
-        let ai = AiState::with_serve_pool(receiver, Arc::new(NoSecrets), models.clone(), store);
+        let ai = AiState::with_serve_pool(receiver, Arc::new(Locked), models.clone(), store);
         (Self { models, config }, ai)
     }
 

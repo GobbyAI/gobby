@@ -2,7 +2,7 @@
 use gobby_chat::hosts::claude::ports::{ClaudePort, PreparedModel};
 use serde_json::json;
 
-use super::endpoint::{BASE, Endpoints, KEY};
+use super::endpoint::{BASE, Endpoints, KEY, LOCKED};
 use super::*;
 
 const ROUTE: &str = "_local_context_route";
@@ -187,6 +187,24 @@ async fn the_stored_route_follows_the_model() -> Result<()> {
     let stored = hub.stored(&hub.target).await?.context("variables")?.0;
     assert_eq!(stored, json!({"kept": true}));
     assert!(hub.stored(&hub.other).await?.is_none());
+    Ok(())
+}
+
+/// The old model goes on running, so what is stored about it stays.
+#[tokio::test]
+async fn a_failed_preparation_keeps_the_stored_route() -> Result<()> {
+    let (hub, endpoints) = Hub::with_endpoints().await?;
+    hub.prepare("endpoint:fixture").await?;
+    let before = hub.stored(&hub.target).await?;
+    let (route, observation) = hub.context().await?;
+    assert_eq!(route["model_id"], "served");
+    assert_eq!(observation["effective_limit"], 4_096);
+
+    assert!(hub.prepare("endpoint:absent").await.is_err());
+    assert_eq!(hub.stored(&hub.target).await?, before);
+    endpoints.configure(BASE, Some(LOCKED));
+    assert!(hub.prepare("endpoint:fixture/other").await.is_err());
+    assert_eq!(hub.stored(&hub.target).await?, before);
     Ok(())
 }
 

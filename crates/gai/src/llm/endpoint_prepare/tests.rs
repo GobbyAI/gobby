@@ -19,7 +19,12 @@ use crate::host::{
 };
 
 const ORIGIN: &str = "http://127.0.0.1:9123";
+const MOVED: &str = "http://127.0.0.1:9124";
 const KEY: &str = "synthetic-endpoint-key";
+const OTHER_KEY: &str = "another-synthetic-key";
+/// A key whose stored secret does not open, and one that has no stored secret.
+const LOCKED: &str = "$secret:locked";
+const LOST: &str = "$secret:lost";
 const PRIVATE: &str = "private provider text";
 const PROTOCOLS: [&str; 4] = ["openai-compatible", "vllm", "lmstudio", "ollama"];
 
@@ -39,6 +44,10 @@ enum Fault {
 struct Server {
     models: Vec<&'static str>,
     loaded: Vec<String>,
+    /// The LM Studio list, in place of one made from `models` and `loaded`.
+    catalogue: Option<Value>,
+    /// Runs once, while the first request is answered.
+    during: Option<Box<dyn FnOnce() + Send>>,
     ungranted: bool,
     /// The request whose log line contains this text fails.
     fault: Option<(&'static str, Fault)>,
@@ -82,6 +91,9 @@ impl Fixture {
             .get(AUTHORIZATION)
             .map(|value| value.to_str().unwrap().to_owned());
         server.seen.push((request.url.clone(), auth));
+        if let Some(during) = server.during.take() {
+            during();
+        }
         let mut headers = HeaderMap::new();
         if let Some((part, fault)) = server.fault
             && line.contains(part)
@@ -105,6 +117,7 @@ impl Fixture {
             "/v1/models" | "/team/v1/models" => {
                 json!({"data": server.models.iter().map(|id| json!({"id": id})).collect::<Vec<_>>()})
             }
+            "/api/v1/models" if server.catalogue.is_some() => json!(server.catalogue),
             "/api/v1/models" => {
                 let loaded = server.loaded.clone();
                 json!({"models": server.models.iter().map(|key| {
@@ -187,30 +200,31 @@ impl AiHost for Fixture {
     }
 }
 
-struct NoSecrets;
+/// Opens no sealed secret.
+struct Locked;
 
-impl SecretSource for NoSecrets {
+impl SecretSource for Locked {
     fn open_sealed<'a>(
         &'a self,
         _: &'a str,
         _: &'a [u8],
     ) -> BoxFut<'a, Result<Vec<u8>, SecretError>> {
-        panic!("the fixture has no sealed secret")
+        Box::pin(async { Err(SecretError::Undecryptable) })
     }
 
     fn secret<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Option<String>, SecretError>> {
-        panic!("the fixture has no secret")
+        panic!("a key is read from its own snapshot's binding")
     }
 }
 
 struct Rig {
     host: Arc<Fixture>,
     state: Arc<AiState>,
-    _config: watch::Sender<Option<Arc<AiConfigSnapshot>>>,
+    config: watch::Sender<Option<Arc<AiConfigSnapshot>>>,
 }
 
 /// One endpoint named `fixture`. `extra` adds or replaces its settings.
-fn rig(protocol: &str, model: &str, extra: &[(&str, &str)]) -> Rig {
+fn snapshot(protocol: &str, model: &str, extra: &[(&str, &str)]) -> Arc<AiConfigSnapshot> {
     let mut values = serde_json::Map::new();
     let own = [
         ("api_base", ORIGIN),
@@ -230,22 +244,29 @@ fn rig(protocol: &str, model: &str, extra: &[(&str, &str)]) -> Rig {
         "pending_restart_keys": [],
         "failed_live_keys": {},
         "desired_bindings": {},
-        "active_bindings": {},
+        "active_bindings": {"ai.generation.endpoints.fixture.api_key": {
+            "reference": LOCKED,
+            "fingerprint": "synthetic-fingerprint",
+            "sealed": "synthetic-sealed",
+        }},
     }))
     .unwrap();
     let active = ActiveState {
         revision: 1,
         document,
     };
-    let snapshot = AiConfigSnapshot::from_active(active, "endpoint-prepare-fixture").unwrap();
-    let (config, receiver) = watch::channel(Some(Arc::new(snapshot)));
+    Arc::new(AiConfigSnapshot::from_active(active, "endpoint-prepare-fixture").unwrap())
+}
+
+fn rig(protocol: &str, model: &str, extra: &[(&str, &str)]) -> Rig {
+    let (config, receiver) = watch::channel(Some(snapshot(protocol, model, extra)));
     let host = Arc::new(Fixture::default());
     host.server().models = vec!["wanted", "other"];
-    let state = AiState::new(receiver, Arc::new(NoSecrets), host.clone());
+    let state = AiState::new(receiver, Arc::new(Locked), host.clone());
     Rig {
         host,
         state,
-        _config: config,
+        config,
     }
 }
 
@@ -425,6 +446,58 @@ async fn a_refused_unload_goes_on_and_a_refused_load_fails() {
     }
 }
 
+/// Python goes on after a refused unload only. Without an answer it ends the preparation.
+#[tokio::test]
+async fn an_unload_without_an_answer_loads_nothing() {
+    for protocol in ["lmstudio", "ollama"] {
+        let [list, unload, _] = swap(protocol);
+        for fault in [Fault::Connect, Fault::Timeout, Fault::Retired] {
+            let rig = rig(protocol, "wanted", &[])
+                .loaded(&["other"])
+                .fault(unload, fault);
+            assert_eq!(rig.model("endpoint:fixture").await, Err(UNREACHABLE));
+            assert_eq!(rig.log(), [list, unload]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn lm_studio_knows_a_model_by_each_of_its_names() {
+    let catalogue = |instances: Value| {
+        json!({"models": [
+            {"key": "other", "loaded_instances": [{"id": "other:1"}, {"id": "other:2"}]},
+            {
+                "key": "org/model",
+                "display_name": "The Model",
+                "selected_variant": "org/model@q4",
+                "variants": ["org/model@q6", "org/model@q8"],
+                "loaded_instances": instances,
+            },
+        ]})
+    };
+    let names = ["org/model", "The Model", "org/model@q4", "org/model@q8"];
+    let list = "GET /api/v1/models";
+    for name in names.into_iter().chain(["org/model:2"]) {
+        let rig = rig("lmstudio", name, &[]);
+        rig.host.server().catalogue = Some(catalogue(json!([{"id": "org/model:2"}])));
+        assert_eq!(rig.model("endpoint:fixture").await.as_deref(), Ok(name));
+        assert_eq!(rig.log(), [list], "{name} is loaded");
+    }
+    for name in names {
+        let rig = rig("lmstudio", name, &[]);
+        rig.host.server().catalogue = Some(catalogue(json!([])));
+        assert_eq!(rig.model("endpoint:fixture").await.as_deref(), Ok(name));
+        // An unload names the instance, a load the model's key.
+        let requests = [
+            list,
+            "POST /api/v1/models/unload other:1",
+            "POST /api/v1/models/unload other:2",
+            "POST /api/v1/models/load org/model",
+        ];
+        assert_eq!(rig.log(), requests, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn auto_takes_the_first_loaded_model_and_loads_none() {
     for protocol in ["lmstudio", "ollama"] {
@@ -480,12 +553,16 @@ async fn a_response_that_never_ends_is_cut_off() {
     let cases = [
         ("vllm", "GET", 10),
         ("lmstudio", "GET", 15),
+        ("lmstudio", "/unload", 30),
         ("lmstudio", "/load", 300),
         ("ollama", "GET", 10),
+        ("ollama", " 0", 300),
         ("ollama", " -1", 300),
     ];
     for (protocol, part, seconds) in cases {
-        let rig = rig(protocol, "wanted", &[]).fault(part, Fault::Hang);
+        let rig = rig(protocol, "wanted", &[])
+            .loaded(&["other"])
+            .fault(part, Fault::Hang);
         let started = Instant::now();
         let call = tokio::time::timeout(
             Duration::from_secs(seconds + 1),
@@ -497,6 +574,48 @@ async fn a_response_that_never_ends_is_cut_off() {
             "{protocol} {part}"
         );
         assert_eq!(started.elapsed().as_secs(), seconds, "{protocol} {part}");
+        assert!(rig.log().last().unwrap().contains(part), "nothing follows");
+    }
+}
+
+/// Only an endpoint without a configured key may go on without one.
+#[tokio::test]
+async fn a_configured_key_that_cannot_be_read_sends_no_request() {
+    for protocol in PROTOCOLS {
+        for key in [LOCKED, LOST] {
+            let rig = rig(protocol, "wanted", &[("api_key", key)]);
+            assert_eq!(
+                rig.model("endpoint:fixture").await,
+                Err(CREDENTIAL),
+                "{protocol} {key}"
+            );
+            assert!(rig.log().is_empty(), "{protocol} {key}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_change_during_a_request_never_mixes_two_configurations() {
+    let own = [("api_key", KEY)];
+    for protocol in ["vllm", "lmstudio", "ollama"] {
+        let unchanged = rig(protocol, "wanted", &own);
+        let expected = unchanged.prepare("endpoint:fixture").await.unwrap();
+
+        let rig = rig(protocol, "wanted", &own).loaded(&["other"]);
+        let config = rig.config.clone();
+        let other = [("api_base", MOVED), ("api_key", OTHER_KEY)];
+        let next = snapshot(protocol, "wanted", &other);
+        rig.host.server().during = Some(Box::new(move || {
+            config.send_replace(Some(next));
+        }));
+        let prepared = rig.prepare("endpoint:fixture").await.unwrap();
+        assert_eq!(prepared.api_base, expected.api_base);
+        assert_eq!(prepared.key.as_deref(), Some(KEY));
+        assert!(prepared.identity == expected.identity, "{protocol}");
+        for (url, auth) in &rig.host.server().seen {
+            assert!(url.starts_with(ORIGIN));
+            assert!(!auth.as_deref().unwrap_or_default().contains(OTHER_KEY));
+        }
     }
 }
 
@@ -528,12 +647,11 @@ async fn debug_shows_no_address_key_or_identity() {
 
 #[tokio::test]
 async fn the_identity_follows_the_address_and_the_key() {
-    let moved = "http://127.0.0.1:9124";
     let cases: [&[(&str, &str)]; 4] = [
         &[],
-        &[("api_base", moved)],
+        &[("api_base", MOVED)],
         &[("api_key", KEY)],
-        &[("api_key", "another-synthetic-key")],
+        &[("api_key", OTHER_KEY)],
     ];
     let mut seen = Vec::new();
     for extra in cases {

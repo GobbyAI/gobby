@@ -2,7 +2,7 @@
 use std::ffi::OsString;
 use std::os::unix::fs::symlink;
 
-use gobby_ai::llm::endpoint_prepare::{REMOVED, SELECTOR, UNKNOWN};
+use gobby_ai::llm::endpoint_prepare::{CREDENTIAL, REMOVED, SELECTOR, UNKNOWN};
 use gobby_chat::hosts::claude::ports::{ClaudePort, ClaudeProcess};
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use gobby_chat::ws_config::ChatMode;
@@ -10,7 +10,7 @@ use gobby_core::acp::ChildEnvironment;
 use gobby_daemon::chat_hosts::claude::{NO_CLI, NO_ENDPOINT_KEY, NO_FOLDER, NO_GMCP, SANDBOX};
 use serde_json::json;
 
-use super::endpoint::{BASE, Endpoints, KEY};
+use super::endpoint::{BASE, Endpoints, KEY, LOCKED, LOST};
 use super::*;
 
 /// A daemon folder with a CLI, the managed helper and a workspace.
@@ -345,6 +345,20 @@ async fn an_endpoint_chat_gets_the_endpoints_credential_and_no_other() -> Result
             model.name
         );
         assert!(!elsewhere.contains(token), "only the environment has it");
+    }
+    Ok(())
+}
+
+/// The placeholder is only for an endpoint without a configured key.
+#[tokio::test]
+async fn a_key_that_cannot_be_read_starts_no_process() -> Result<()> {
+    let mut files = with_provider_variables()?;
+    for key in [LOCKED, LOST] {
+        let _endpoints = Endpoints::serve(&mut files.port, Some(key), false);
+        let refusal = files.refusal(&files.launch_on("endpoint:fixture")).await;
+        assert_eq!(refusal.as_deref(), Some(CREDENTIAL), "{key}");
+        let switch = files.port.prepare(&files.target, "endpoint:fixture").await;
+        assert_eq!(switch.err().as_deref(), Some(CREDENTIAL), "{key}");
     }
     Ok(())
 }
