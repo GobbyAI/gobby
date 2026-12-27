@@ -60,6 +60,9 @@ pub const MIN_WRITE_BUDGET: Duration = Duration::from_millis(100);
 /// answer [`OpError::Unwritten`] have their own class.
 pub(crate) const QUEUE_FULL: &str = "queue_full";
 
+/// How long a call that waits for a place pauses before it asks the full queue again.
+const PLACE_WAIT: Duration = Duration::from_millis(50);
+
 pub(crate) enum NoticeWakeOp {
     Submit,
     Poll,
@@ -169,6 +172,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         self.call(op, params, deadline, Admission::Admitted).await
     }
 
+    /// Submits or polls a notice wake, waiting for a place in a full queue until `deadline`.
     pub(crate) async fn invoke_notice_wake(
         &self,
         op: NoticeWakeOp,
@@ -179,7 +183,9 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             NoticeWakeOp::Submit => "submit_notice_wakes",
             NoticeWakeOp::Poll => "poll_live_wakes",
         };
-        self.call(op, params, deadline, Admission::NoticeWake).await
+        self.call_with_place(op, params, deadline, Admission::NoticeWake)
+            .await
+            .map_err(|(error, _)| error)
     }
 
     /// Invokes a composer op, answering by `deadline`. A call whose frame was written and that
@@ -197,15 +203,16 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             .await
     }
 
-    /// Delivers a handoff using the composer exchange bound. Identical pending requests
-    /// are refused without writing a second frame.
+    /// Delivers a handoff using the composer exchange bound, waiting for a place in a full queue
+    /// until `deadline`. Identical pending requests are refused without writing a second frame.
     pub(crate) async fn invoke_handoff_delivery(
         &self,
         params: Value,
         deadline: Instant,
     ) -> Result<Value, OpError> {
-        self.call(HANDOFF_DELIVERY_OP, params, deadline, Admission::Composer)
+        self.call_with_place(HANDOFF_DELIVERY_OP, params, deadline, Admission::Composer)
             .await
+            .map_err(|(error, _)| error)
     }
 
     /// Holds a dispatched write to the exchange bound and checks the caller's captured authority.
@@ -216,6 +223,18 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         deadline: Instant,
     ) -> Result<Value, OpError> {
         self.call(op, params, deadline, Admission::Bounded).await
+    }
+
+    /// [`Self::invoke_bounded`], waiting for a place in a full queue until `deadline`.
+    pub(crate) async fn invoke_bounded_with_place(
+        &self,
+        op: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, OpError> {
+        self.call_with_place(op, params, deadline, Admission::Bounded)
+            .await
+            .map_err(|(error, _)| error)
     }
 
     /// Only completion delivery observes the exchange after a written caller deadline.
@@ -239,27 +258,29 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         (result, observed)
     }
 
-    /// Holds a poll of worker-local results to the exchange bound.
+    /// Holds a poll of worker-local results to the exchange bound, waiting for a place in a full
+    /// queue until `deadline`.
     pub(crate) async fn poll_bounded(
         &self,
         op: &str,
         params: Value,
         deadline: Instant,
     ) -> Result<Value, OpError> {
-        self.call(op, params, deadline, Admission::BoundedPoll)
+        self.call_with_place(op, params, deadline, Admission::BoundedPoll)
             .await
+            .map_err(|(error, _)| error)
     }
 
-    /// [`Self::invoke`], with the fixed class name of the check that refused the call: for a
-    /// caller whose own answer hides the reason and who logs it instead, or who tries again on
-    /// [`QUEUE_FULL`] alone.
+    /// [`Self::invoke`], waiting for a place in a full queue until `deadline`, with the fixed
+    /// class name of the check that refused the call: for a caller whose own answer hides the
+    /// reason and who logs it instead. [`QUEUE_FULL`] is already logged.
     pub(crate) async fn invoke_classed(
         &self,
         op: &str,
         params: Value,
         deadline: Instant,
     ) -> Result<Value, (OpError, &'static str)> {
-        self.call_observing(op, params, deadline, Admission::Admitted, None)
+        self.call_with_place(op, params, deadline, Admission::Admitted)
             .await
     }
 
@@ -304,6 +325,39 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         self.call_observing(op, params, deadline, admission, None)
             .await
             .map_err(|(error, _)| error)
+    }
+
+    /// Calls `op`, asking a full queue for a place again until `deadline`.
+    ///
+    /// Only [`QUEUE_FULL`] is tried again: nothing was sent then. Every try runs on this
+    /// generation and under this caller's lease and repeats their checks, so a stop, a lost lease
+    /// or a replaced worker ends the wait. A caller that goes away drops it.
+    async fn call_with_place(
+        &self,
+        op: &str,
+        params: Value,
+        deadline: Instant,
+        admission: Admission,
+    ) -> Result<Value, (OpError, &'static str)> {
+        loop {
+            let answer = self
+                .call_observing(op, params.clone(), deadline, admission, None)
+                .await;
+            if !matches!(answer, Err((_, QUEUE_FULL))) {
+                return answer;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                tracing::warn!(
+                    target: "gobby.daemon",
+                    class = QUEUE_FULL,
+                    op,
+                    "worker call found no place in the queue"
+                );
+                return answer;
+            }
+            tokio::time::sleep_until(deadline.min(now + PLACE_WAIT)).await;
+        }
     }
 
     /// [`Self::call`], with the fixed class name of the check that refused the call.

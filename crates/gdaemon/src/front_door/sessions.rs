@@ -3,8 +3,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(unix)]
-use std::time::Duration;
 
 use axum::Router;
 use axum::http::request::Parts;
@@ -488,14 +486,13 @@ impl TaskRead for PoolTaskRead {
     }
 }
 
-/// How long a composer release waits before it asks a full worker queue for a place again.
-#[cfg(unix)]
-const PLACE_WAIT: Duration = Duration::from_millis(50);
-
-/// The caller's answer is the same for every cause, so the log names it.
+/// The caller's answer is the same for every cause, so the log names it. The worker call has
+/// already logged a full queue.
 #[cfg(unix)]
 fn release_refused(class: &'static str) -> DomainError {
-    tracing::warn!(target: "gobby.daemon", class, "composer release refused");
+    if class != QUEUE_FULL {
+        tracing::warn!(target: "gobby.daemon", class, "composer release refused");
+    }
     DomainError::new(
         DomainErrorClass::Unavailable,
         "Terminal manager not available",
@@ -526,22 +523,13 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerComposer<C> {
     ) -> Result<String, DomainError> {
         let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
         let deadline = Instant::now() + INVOKE_DEADLINE;
-        // Every try runs on this worker and under this lease, so neither can change in the wait.
+        // A full queue is waited out on this worker and under this lease.
         let answer = match self.worker.under_lease(&self.pool).current() {
             None => Err("no_worker_attached"),
-            Some(client) => loop {
-                let tried = client
-                    .invoke_classed("release_composer", params.clone(), deadline)
-                    .await;
-                let now = Instant::now();
-                match tried {
-                    // Nothing was sent, so the release may ask again for a place.
-                    Err((_, QUEUE_FULL)) if now < deadline => {
-                        tokio::time::sleep_until(deadline.min(now + PLACE_WAIT)).await;
-                    }
-                    answer => break answer.map_err(|(_, class)| class),
-                }
-            },
+            Some(client) => client
+                .invoke_classed("release_composer", params, deadline)
+                .await
+                .map_err(|(_, class)| class),
         };
         let reply = answer.map_err(release_refused)?;
         match serde_json::from_value(reply).map_err(DomainError::internal)? {
