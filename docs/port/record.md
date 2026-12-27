@@ -11254,3 +11254,8 @@ and refusal.
 ### MCP discovery activation condition (#27425)
 
 Before publishing discovered tool inventory, verify that the connection spec generation used for discovery still matches the current row, even when a same-row config edit preserves its ID, project, name and enabled state.
+
+### #27464 Late worker replies during handoff delivery
+
+- The handoff caller waits at most five seconds. When a written request outlasts that wait, the worker can still answer within 60 seconds of the write. If the worker never answers, the daemon retires that worker generation at the exchange deadline.
+- An unanswered `stop`, `compact_boundary` or `codex_compact_watch` request can suppress an identical later trigger until the current exchange ends. These requests carry no handoff attempt ID, so staging a new attempt can still produce the same request and the existing delivery warning. `after_tool` includes attempt facts, so a later trigger with a different request body can still deliver.
