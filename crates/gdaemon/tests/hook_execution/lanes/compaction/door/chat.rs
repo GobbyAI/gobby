@@ -266,10 +266,11 @@ fn a_terminals_hook_that_names_itself_a_chat_stays_a_terminals() -> Result<()> {
     Ok(())
 }
 
-/// A chat's PostCompact runs its handler at once and only once. No chat host sends one today.
-/// RED: it is held, so the usage stays and no boundary is reported.
+/// A chat's PostCompact clears the usage at once. It reports no boundary, which could release the
+/// handoff of a terminal that shares the session. No chat host sends one today. RED: it is held,
+/// so the usage stays.
 #[test]
-fn a_chats_post_compact_clears_the_usage_and_reports_one_boundary() -> Result<()> {
+fn a_chats_post_compact_clears_the_usage_and_reports_no_boundary() -> Result<()> {
     let door = Door::new("claude")?;
     let post = compact_input(&door.hub, "PostCompact", "auto");
     chat(&door.door, HookEventType::PostCompact, post)?;
@@ -277,6 +278,6 @@ fn a_chats_post_compact_clears_the_usage_and_reports_one_boundary() -> Result<()
     let call = hub_tool_call(&door.hub.project_dir);
     chat(&door.door, HookEventType::BeforeTool, call)?;
     let later = (door.usage()?, door.boundaries());
-    assert_eq!((at_once, later), ((cleared(), 1), (cleared(), 1)));
+    assert_eq!((at_once, later), ((cleared(), 0), (cleared(), 0)));
     Ok(())
 }
