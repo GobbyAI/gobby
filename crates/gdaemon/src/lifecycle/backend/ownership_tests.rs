@@ -791,7 +791,7 @@ fn duplicate_memory_recovery_owner_is_refused_before_worker_start() {
     };
     let duplicate = OwnerRow { ..row };
     let home = tempfile::tempdir().expect("isolated supervisor home");
-    let refused = rust_mode_supervisor(home.path()).with_owner_table(
+    let refused = rust_mode_supervisor(&home).with_owner_table(
         &[row, duplicate],
         &memory_activation(RouteBackend::Native),
         &FamilyContext::unconfigured(),
