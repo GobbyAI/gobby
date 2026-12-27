@@ -25,6 +25,150 @@ fn arguments(fixture: &Fixture) -> Value {
     }
 }
 
+async fn mark_expired(fixture: &Fixture) -> Result<()> {
+    let conn = fixture.pool.get().await?;
+    conn.execute(
+        "UPDATE worktrees SET status='merged', base_branch='main', task_id=$2,
+                merged_at=now(), cleanup_after=now()-interval '1 minute' WHERE id=$1",
+        &[&fixture.id, &fixture.task],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn close_fixture_task(fixture: &Fixture) -> Result<()> {
+    let conn = fixture.pool.get().await?;
+    conn.execute(
+        "UPDATE tasks SET closed_at=now(), closed_reason='done' WHERE id=$1",
+        &[&fixture.task],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn cleanup_expired(fixture: &Fixture, force_delete_branch: bool) -> Result<Value> {
+    let caller = Caller::ApiKey {
+        user_id: fixture.owner.to_string(),
+        machine_id: fixture.machine.to_string(),
+        key_id: Uuid::nil().to_string(),
+    };
+    gobby_agents::mcp::call(
+        &fixture.context,
+        fixture.project,
+        &caller,
+        "gobby-worktrees",
+        "cleanup_stale_worktrees",
+        &json!({"dry_run": false, "force_delete_branch": force_delete_branch}),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("cleanup failed: {error:?}"))
+}
+
+#[tokio::test]
+async fn expired_worktree_removes_checkout_and_cargo_targets_only_after_task_close() -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    mark_expired(&fixture).await?;
+    let targets = targets(&fixture)?;
+    for target in &targets {
+        std::fs::create_dir_all(target)?;
+    }
+
+    let open = cleanup_expired(&fixture, false).await?;
+    assert_eq!(open["count"], 0, "{open}");
+    assert_eq!(fixture.row_status().await?.as_deref(), Some("merged"));
+    assert!(fixture.checkout.is_dir());
+    assert!(targets.iter().all(|path| path.is_dir()));
+
+    close_fixture_task(&fixture).await?;
+    let closed = cleanup_expired(&fixture, false).await?;
+    assert_eq!(closed["success"], true, "{closed}");
+    fixture.assert_deleted().await?;
+    assert!(targets.iter().all(|path| !path.exists()));
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn check_protected_checkout(scenario: &str) -> Result<()> {
+    let fixture = Fixture::open(Kind::Worktree).await?;
+    mark_expired(&fixture).await?;
+    close_fixture_task(&fixture).await?;
+    let target = &targets(&fixture)?[0];
+    std::fs::create_dir_all(target)?;
+
+    let mut child = match scenario {
+        "dirty" => {
+            std::fs::write(fixture.checkout.join("tracked.txt"), "pending edit\n")?;
+            None
+        }
+        "locked" => {
+            git(
+                &fixture.source,
+                &[
+                    "worktree",
+                    "lock",
+                    fixture.checkout.to_str().context("checkout path")?,
+                ],
+            )?;
+            None
+        }
+        "ahead" => {
+            git(
+                &fixture.checkout,
+                &["commit", "--allow-empty", "-m", "later work"],
+            )?;
+            None
+        }
+        "live process" => Some(
+            tokio::process::Command::new("sh")
+                .args(["-c", "read -r line"])
+                .current_dir(&fixture.checkout)
+                .stdin(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?,
+        ),
+        _ => anyhow::bail!("unknown checkout scenario: {scenario}"),
+    };
+
+    let result = cleanup_expired(&fixture, scenario == "ahead").await;
+    if let Some(child) = &mut child {
+        drop(child.stdin.take());
+        child.wait().await?;
+    }
+    let reply = result?;
+    assert_eq!(
+        fixture.row_status().await?.as_deref(),
+        Some("merged"),
+        "{scenario}: {reply}"
+    );
+    assert!(fixture.checkout.is_dir(), "{scenario}: {reply}");
+    assert!(target.is_dir(), "{scenario}: {reply}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn expired_worktree_cleanup_keeps_dirty_checkout() -> Result<()> {
+    check_protected_checkout("dirty").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn expired_worktree_cleanup_keeps_checkout_ahead_of_landing() -> Result<()> {
+    check_protected_checkout("ahead").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn expired_worktree_cleanup_keeps_locked_checkout() -> Result<()> {
+    check_protected_checkout("locked").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn expired_worktree_cleanup_keeps_live_process_checkout() -> Result<()> {
+    check_protected_checkout("live process").await
+}
+
 async fn removes_targets(kind: Kind) -> Result<()> {
     let fixture = Fixture::open(kind).await?;
     let targets = targets(&fixture)?;

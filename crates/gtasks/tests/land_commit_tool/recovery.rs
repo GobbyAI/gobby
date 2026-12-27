@@ -585,3 +585,146 @@ fn a_landing_marks_the_tasks_worktree() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn a_landing_marks_contained_member_worktrees_despite_one_update_failure() -> Result<()> {
+    with_world(async |mut world| {
+        world.fresh().await?;
+        let first = world.candidate("first", &[("docs/first.md", "first\n")], &world.base)?;
+        let second = world.candidate("second", &[("docs/second.md", "second\n")], &first)?;
+        let third = world.candidate("third", &[("docs/third.md", "third\n")], &second)?;
+        let tip = world.candidate("train", &[("docs/train.md", "train\n")], &third)?;
+        let outside = world.candidate("outside", &[("docs/outside.md", "no\n")], &world.base)?;
+        let train_task = world.task(&[&tip]).await?;
+        let other_project = Uuid::new_v4();
+        world
+            .client
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, 'other-worktree-project')",
+                &[&other_project],
+            )
+            .await?;
+        world
+            .client
+            .batch_execute(
+                "ALTER TABLE worktrees ADD CONSTRAINT fixture_refuses_mark
+                 CHECK (branch_name <> 'update-fails' OR status <> 'merged')",
+            )
+            .await?;
+
+        let project = Uuid::parse_str(PROJECT)?;
+        let mut rows = Vec::new();
+        for (branch, head, base, project, machine, status, expected) in [
+            (
+                "update-fails",
+                &first,
+                &world.base,
+                project,
+                MACHINE,
+                "active",
+                "active",
+            ),
+            (
+                "first",
+                &first,
+                &world.base,
+                project,
+                MACHINE,
+                "active",
+                "merged",
+            ),
+            (
+                "second", &second, &first, project, MACHINE, "stale", "merged",
+            ),
+            (
+                "third", &third, &second, project, MACHINE, "active", "merged",
+            ),
+            (
+                "fresh", &second, &second, project, MACHINE, "active", "active",
+            ),
+            (
+                "outside",
+                &outside,
+                &world.base,
+                project,
+                MACHINE,
+                "active",
+                "active",
+            ),
+            (
+                "other-project",
+                &first,
+                &world.base,
+                other_project,
+                MACHINE,
+                "active",
+                "active",
+            ),
+            (
+                "other-machine",
+                &first,
+                &world.base,
+                project,
+                AWAY_MACHINE,
+                "active",
+                "active",
+            ),
+        ] {
+            let tree = world.temp.0.join(branch);
+            let path = tree.to_str().context("UTF-8")?;
+            if matches!(branch, "first" | "second" | "third" | "outside") {
+                world.git(&["worktree", "add", "-q", path, branch])?;
+            } else {
+                world.git(&["worktree", "add", "-q", "-b", branch, path, head])?;
+            }
+            let id = Uuid::new_v4();
+            let task = if project == other_project {
+                None
+            } else {
+                Some(Uuid::parse_str(&world.task(&[head]).await?.id)?)
+            };
+            world
+                .client
+                .execute(
+                    "INSERT INTO worktrees
+                        (id, project_id, machine_id, task_id, branch_name, worktree_path,
+                         base_branch, status)
+                     VALUES ($1, $2, $3::text::uuid, $4, $5, $6, 'trunk', $7)",
+                    &[&id, &project, &machine, &task, &branch, &path, &status],
+                )
+                .await?;
+            if let Some(task) = task {
+                world
+                    .client
+                    .execute(
+                        "INSERT INTO task_artifacts
+                            (task_id, worktree_id, worktree_path, base_commit_sha)
+                         VALUES ($1, $2, $3, $4)",
+                        &[&task, &id, &path, &base],
+                    )
+                    .await?;
+            }
+            rows.push((id, branch, expected));
+        }
+
+        let answer = world.land(&train_task, &tip).await?;
+        assert_eq!(answer["landed"], true, "{answer}");
+        for (id, branch, expected) in rows {
+            let row = world
+                .client
+                .query_one(
+                    "SELECT status, merged_at IS NOT NULL, cleanup_after IS NOT NULL
+                     FROM worktrees WHERE id = $1",
+                    &[&id],
+                )
+                .await?;
+            let status: String = row.get(0);
+            let merged: bool = row.get(1);
+            let due: bool = row.get(2);
+            assert_eq!(status, expected, "{branch}");
+            assert_eq!(merged, expected == "merged", "{branch}");
+            assert_eq!(due, expected == "merged", "{branch}");
+        }
+        Ok(())
+    })
+}
