@@ -390,6 +390,13 @@ fn configured_close_branch_move_during_decision_stales_close() -> Result<()> {
 fn configured_close_branch_policy_change_during_decision_stales_close() -> Result<()> {
     with_close_database(async |client, pool| {
         let (checkout, _, linked) = close_branch_fixture(&client).await?;
+        // Let Git rehydration see the changed setting before an ancestor can replay the leaf.
+        client
+            .execute(
+                "UPDATE tasks SET parent_task_id = NULL WHERE id = $1::text::uuid",
+                &[&CHILD],
+            )
+            .await?;
         let repo = &checkout.0;
         git(repo, &["branch", "delivery", &linked])?;
         git(repo, &["branch", "new-delivery", &linked])?;
