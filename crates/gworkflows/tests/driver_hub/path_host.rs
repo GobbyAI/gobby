@@ -745,6 +745,125 @@ async fn an_admitted_plan_write_is_noted_with_its_resolved_target() {
     }
 }
 
+/// The rules and cases that the Python engine shares. No command runs.
+fn shell_table() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/plan_shell_writes.json"
+    ))
+    .expect("shared shell cases")
+}
+
+/// One terminal call under the rule for recognized writes, and the stricter one when it is on.
+async fn shell_decision(
+    table: &Value,
+    tool: &str,
+    tool_input: Value,
+    strict: bool,
+    planning: bool,
+) -> HookDecision {
+    let shared = |id: u128, name: &str| {
+        let when = table[name]["when"].as_str().expect("shared condition");
+        let block = json!({"type": "block", "tools": table[name]["tools"], "reason": DENIED});
+        other(id, &when.replace("{workspace}", WORKSPACE), block)
+    };
+    let mut rules = vec![shared(941, "writes")];
+    if strict {
+        rules.push(shared(942, "unproven"));
+    }
+    let reads = fixture_fact_reads(None, false);
+    let probe = Arc::new(Probe::default());
+    probe
+        .persisted
+        .lock()
+        .expect("fixture variables")
+        .insert("plan_mode".into(), json!(planning));
+    let driver = subject_with_store(
+        rules,
+        probe.clone(),
+        Arc::new(lifecycle(Seams::default())),
+        CheckoutStore(ProbeStore(probe)),
+    );
+    let mut hook = event(SessionSource::Claude);
+    hook.event_type = HookEventType::BeforeTool;
+    hook.data = Map::from_iter([
+        ("tool_name".to_owned(), json!(tool)),
+        ("tool_input".to_owned(), tool_input),
+        ("cwd".to_owned(), json!(CHECKOUT)),
+    ]);
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut admission = Admission::default();
+    let input = DriverInput {
+        project: PassProject::Project(PROJECT),
+        ownership: Some(DeliveryOwnership {
+            reads: &reads,
+            project_path: CHECKOUT.to_owned(),
+        }),
+        ..input(&mut hook, Some(SESSION), &classes, &mut admission)
+    };
+    driver
+        .evaluate_with_path_host(input, &plan_host(), None)
+        .await
+        .expect("complete the admitted fixture delivery")
+        .response
+        .decision
+}
+
+#[tokio::test]
+async fn plan_mode_judges_a_shell_call_by_the_setting() {
+    let table = shell_table();
+    let mut wrong = Vec::new();
+    for (group, tool) in [
+        ("commands", "Bash"),
+        ("monitor_commands", "Monitor"),
+        ("structured_writes", "Write"),
+    ] {
+        for row in table[group].as_array().expect("shared rows") {
+            let tool_input = match row["command"].as_str() {
+                Some(command) => json!({"command": command.replace("{workspace}", WORKSPACE)}),
+                None => json!({"file_path": row["file"], "content": "x"}),
+            };
+            for (setting, strict) in [("default", false), ("strict", true)] {
+                let expected = if row[setting].as_bool().expect("shared answer") {
+                    HookDecision::Allow
+                } else {
+                    HookDecision::Block
+                };
+                for (planning, expected) in [(true, expected), (false, HookDecision::Allow)] {
+                    let actual =
+                        shell_decision(&table, tool, tool_input.clone(), strict, planning).await;
+                    if actual != expected {
+                        wrong.push(format!(
+                            "{setting}, planning {planning}, {tool} {tool_input}: {actual:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn every_shell_tool_name_reaches_both_rules() {
+    let table = shell_table();
+    for tool in table["shell_tools"].as_array().expect("shared names") {
+        let tool = tool.as_str().expect("shared name");
+        for (command, strict, expected) in [
+            (
+                "echo x > ~/.claude/settings.json",
+                false,
+                HookDecision::Block,
+            ),
+            ("./build.sh", false, HookDecision::Allow),
+            ("./build.sh", true, HookDecision::Block),
+        ] {
+            let call = json!({"command": command});
+            let actual = shell_decision(&table, tool, call, strict, true).await;
+            assert_eq!(actual, expected, "{tool}, strict {strict}: {command}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_write_is_a_plan_only_when_every_check_that_ran_said_yes() {
     let block = json!({"type": "block", "reason": "Fixture refusal"});

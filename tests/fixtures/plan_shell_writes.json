@@ -1,0 +1,63 @@
+{
+  "about": "Shell calls in plan mode under two synthetic rules. 'writes' judges every write Gobby recognizes; 'unproven' is the stricter setting and refuses every shell call that is not proven read-only. 'default' is the answer with 'writes' alone, 'strict' with both. {workspace} is a directory the rule admits. No command is run.",
+  "writes": {
+    "when": "variables.get('plan_mode') and (event.data.get('tool_name') != 'Bash' or event.data.get('canonical_tool_kind') == 'write') and (event.data.get('canonical_repo_mutation_scope_unknown') or (not plan_write_paths_allowed({'file_paths': event.data.get('canonical_file_paths')} if event.data.get('tool_name') == 'Bash' else tool_input, source, plan_files={'claude': ['~/.claude/plans/*.md']}) and not write_paths_within(event.data, tool_input, ['{workspace}'])))",
+    "tools": ["Edit", "Write", "NotebookEdit", "Bash"]
+  },
+  "unproven": {
+    "when": "variables.get('plan_mode') and not event.data.get('canonical_read_only', False)",
+    "tools": ["Bash", "Monitor"]
+  },
+  "shell_tools": [
+    "Bash",
+    "bash",
+    "shell",
+    "run_command",
+    "run_shell_command",
+    "RunShellCommand",
+    "ShellTool",
+    "commandExecution",
+    "exec_command",
+    "functions.exec_command"
+  ],
+  "commands": [
+    {"case": "read-only", "command": "ls", "default": true, "strict": true},
+    {"case": "read-only", "command": "git status", "default": true, "strict": true},
+    {"case": "read-only", "command": "grep -n plan src/a.py", "default": true, "strict": true},
+
+    {"case": "unjudged", "command": "./build.sh", "default": true, "strict": false},
+    {"case": "unjudged", "command": "python3 make.py", "default": true, "strict": false},
+    {"case": "unjudged", "command": "cargo test", "default": true, "strict": false},
+    {"case": "unjudged", "command": "git commit -m x", "default": true, "strict": false},
+    {"case": "/dev/null is no write", "command": "cargo test 2>/dev/null", "default": true, "strict": false},
+    {"case": "a descriptor is no write", "command": "cargo test 2>&1", "default": true, "strict": false},
+
+    {"case": "provider plan", "command": "echo x > ~/.claude/plans/a.md", "default": true, "strict": false},
+    {"case": "provider plan", "command": "cp src/a.py ~/.claude/plans/a.md", "default": true, "strict": false},
+    {"case": "project plan", "command": "echo x > .gobby/plans/a.md", "default": true, "strict": false},
+    {"case": "two plans", "command": "echo x > ~/.claude/plans/a.md; echo y > .gobby/plans/b.md", "default": true, "strict": false},
+    {"case": "workspace", "command": "cargo test > {workspace}/log.txt 2>&1", "default": true, "strict": false},
+    {"case": "plan, then a script", "command": "echo x > ~/.claude/plans/a.md && ./script.sh", "default": true, "strict": false},
+    {"case": "a script, then plan", "command": "./script.sh && echo x > ~/.claude/plans/a.md", "default": true, "strict": false},
+
+    {"case": "settings", "command": "echo x > ~/.claude/settings.json", "default": false, "strict": false},
+    {"case": "settings after cd", "command": "cd ~/.claude && echo x > settings.json", "default": false, "strict": false},
+    {"case": "source", "command": "echo x > src/a.py", "default": false, "strict": false},
+    {"case": "source", "command": "rm src/a.py", "default": false, "strict": false},
+    {"case": "plan and another file", "command": "echo x > ~/.claude/plans/a.md; echo y > ~/.claude/settings.json", "default": false, "strict": false},
+    {"case": "another file and plan", "command": "echo y > ~/.claude/settings.json; echo x > ~/.claude/plans/a.md", "default": false, "strict": false},
+    {"case": "settings moved to a plan", "command": "mv ~/.claude/settings.json ~/.claude/plans/a.md", "default": false, "strict": false},
+    {"case": "unproven target", "command": "echo x > $TARGET", "default": false, "strict": false},
+    {"case": "plan and an unproven target", "command": "echo x > ~/.claude/plans/a.md; echo y > $TARGET", "default": false, "strict": false},
+    {"case": "unproven target", "command": "git apply a.patch", "default": false, "strict": false},
+    {"case": "limit: a file read into a plan counts as a target", "command": "cat src/a.py > ~/.claude/plans/a.md", "default": false, "strict": false}
+  ],
+  "monitor_commands": [
+    {"case": "limit: a monitored command is not judged", "command": "echo x > ~/.claude/settings.json", "default": true, "strict": false},
+    {"case": "limit: a monitored read is not proven", "command": "ls", "default": true, "strict": false}
+  ],
+  "structured_writes": [
+    {"case": "provider plan", "file": "~/.claude/plans/a.md", "default": true, "strict": true},
+    {"case": "settings", "file": "~/.claude/settings.json", "default": false, "strict": false}
+  ]
+}
