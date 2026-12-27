@@ -7,7 +7,6 @@ use gobby_core::checkout_admission::{self, Error as CheckoutError};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
 use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
-use gobby_core::process_identity::recorded_process_is_alive;
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_core::session_variables::SessionVariableMutation;
 use serde_json::{Map, Value, json};
@@ -16,13 +15,13 @@ use uuid::Uuid;
 use crate::events::StatusEffects;
 use crate::hook_rows::HookMutationScope;
 use crate::hook_rows::run_hook::{RunConversation, VerifiedRun, may_register};
-use crate::http::truthy;
 use crate::model::{SessionRow, terminal_context};
 use crate::mutate::{
     CONTESTED_TERMINAL_EXPIRY, SessionLock, StatusSink, allocate_sequence, move_to_project,
     status_transition,
 };
 use crate::ports::TerminalBinding;
+use crate::recorded_process::{recorded_process_runs, same_process};
 use crate::store::{SELECT_SESSIONS, session_row};
 
 /// The session type for terminal registration.
@@ -971,44 +970,4 @@ async fn refuses_revival(
         }
     }
     Ok(recorded_process_runs(&context) == Some(false))
-}
-
-/// Python's `terminal_process_contexts_match`.
-pub(crate) fn same_process(first: &Map<String, Value>, second: &Map<String, Value>) -> bool {
-    let same_terminal = ["gobby_terminal_id", "tty", "parent_pid"]
-        .into_iter()
-        .any(|field| truthy(first.get(field)) && first.get(field) == second.get(field));
-    let same_number = |field: &str| {
-        let number = first.get(field).and_then(number_or_text);
-        number.is_some_and(|number| number > 0.0)
-            && number == second.get(field).and_then(number_or_text)
-    };
-    same_terminal && same_number("parent_pid") && same_number("parent_create_time")
-}
-
-/// Whether the CLI process that the context names still runs. A context without a full
-/// process identity proves nothing.
-pub(crate) fn recorded_process_runs(context: &Map<String, Value>) -> Option<bool> {
-    let pid = match context.get("parent_pid") {
-        Some(Value::Number(pid)) => pid.as_u64(),
-        Some(Value::String(pid)) if pid.bytes().all(|byte| byte.is_ascii_digit()) => {
-            pid.parse().ok()
-        }
-        _ => None,
-    };
-    let started = context
-        .get("parent_create_time")
-        .and_then(number_or_text)
-        .filter(|started| started.is_finite() && *started > 0.0);
-    let (pid, started) = (pid.filter(|&pid| pid > 0)?, started?);
-    Some(u32::try_from(pid).is_ok_and(|pid| recorded_process_is_alive(pid, started)))
-}
-
-/// A recorded number, or a string holding one.
-fn number_or_text(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse().ok(),
-        _ => None,
-    }
 }

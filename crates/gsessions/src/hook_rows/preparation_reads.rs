@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use super::{HookExternalSession, HookRows, Row, cacheable, recovery_score};
 use crate::model::{SessionRow, terminal_context};
-use crate::register::{past_revival_horizon, same_process};
+use crate::recorded_process::same_process;
+use crate::register::past_revival_horizon;
 use crate::store::session_row;
 
 const MAX_COMPACT_CONTINUATION_CANDIDATES: i64 = 250;
