@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::*;
-use crate::config::{AiConfigSnapshot, SecretSource};
+use crate::config::{AiConfigSnapshot, ConfigError, ConfigViolation, SecretSource};
 use crate::host::{
     AiHost, CommandError, CommandOutput, GenerationTransportError, HostRequest, HostResponse,
     TransportError,
@@ -236,8 +236,17 @@ fn sealed_snapshot(
     protocol: &str,
     model: &str,
     extra: &[(&str, &str)],
-    [fingerprint, sealed]: [&str; 2],
+    key: [&str; 2],
 ) -> Arc<AiConfigSnapshot> {
+    Arc::new(configured(protocol, model, extra, key).unwrap())
+}
+
+fn configured(
+    protocol: &str,
+    model: &str,
+    extra: &[(&str, &str)],
+    [fingerprint, sealed]: [&str; 2],
+) -> Result<AiConfigSnapshot, ConfigError> {
     let mut values = serde_json::Map::new();
     let own = [
         ("api_base", ORIGIN),
@@ -268,7 +277,7 @@ fn sealed_snapshot(
         revision: 1,
         document,
     };
-    Arc::new(AiConfigSnapshot::from_active(active, "endpoint-prepare-fixture").unwrap())
+    AiConfigSnapshot::from_active(active, "endpoint-prepare-fixture")
 }
 
 fn rig(protocol: &str, model: &str, extra: &[(&str, &str)]) -> Rig {
@@ -323,33 +332,41 @@ async fn a_plain_model_is_no_endpoint() {
 
 #[tokio::test]
 async fn a_refused_selection_sends_no_request() {
-    let responses = [("wire_api", "responses")];
-    let signed = [("api_base", "http://user:password@127.0.0.1:9123")];
-    let named = [("api_base", "http://user@127.0.0.1:9123")];
-    let cases: [(&str, &str, &[(&str, &str)], &str); 9] = [
-        ("local", "wanted", &[], REMOVED),
-        ("local:fixture", "wanted", &[], REMOVED),
-        ("endpoint:", "wanted", &[], SELECTOR),
-        ("endpoint:fixture/", "wanted", &[], SELECTOR),
-        ("endpoint:absent", "wanted", &[], UNKNOWN),
-        ("endpoint:fixture", "wanted", &responses, RESPONSES),
-        ("endpoint:fixture", "auto", &[], GENERIC_AUTO),
-        ("endpoint:fixture", "wanted", &signed, ADDRESS),
-        ("endpoint:fixture", "wanted", &named, ADDRESS),
+    let chat = "chat-completions";
+    let cases = [
+        ("local", "wanted", chat, REMOVED),
+        ("local:fixture", "wanted", chat, REMOVED),
+        ("endpoint:", "wanted", chat, SELECTOR),
+        ("endpoint:fixture/", "wanted", chat, SELECTOR),
+        ("endpoint:absent", "wanted", chat, UNKNOWN),
+        ("endpoint:fixture", "wanted", "responses", RESPONSES),
+        ("endpoint:fixture", "auto", chat, GENERIC_AUTO),
     ];
-    for (selector, model, extra, text) in cases {
-        let rig = rig("openai-compatible", model, extra);
+    for (selector, model, wire_api, text) in cases {
+        let rig = rig("openai-compatible", model, &[("wire_api", wire_api)]);
         assert_eq!(rig.model(selector).await, Err(text), "{selector} {model}");
         assert!(rig.log().is_empty(), "{selector}");
     }
     for protocol in PROTOCOLS {
-        let signed = self::rig(protocol, "wanted", &signed);
-        assert_eq!(
-            signed.model("endpoint:fixture").await,
-            Err(ADDRESS),
-            "{protocol}"
-        );
-        assert!(signed.log().is_empty());
+        // The configuration refuses these addresses before any chat can select them.
+        for address in [
+            "http://user:password@127.0.0.1:9123",
+            "http://user@127.0.0.1:9123",
+        ] {
+            let extra = [("api_base", address)];
+            let refused = configured(protocol, "wanted", &extra, ["", ""]);
+            let Err(ConfigError::Invalid(violations)) = refused else {
+                panic!("{protocol} accepts an address with credentials");
+            };
+            assert_eq!(
+                violations,
+                [ConfigViolation {
+                    key: "ai.generation.endpoints.fixture.api_base".into(),
+                    message: "api_base must not embed credentials; use api_key or $secret:NAME"
+                        .into(),
+                }]
+            );
+        }
         let ungranted = self::rig(protocol, "wanted", &[]);
         ungranted.host.server().ungranted = true;
         assert_eq!(
@@ -739,11 +756,10 @@ async fn the_current_identity_shows_every_change_of_an_endpoint() {
     let now = || current_identity(&rig.state, CHAT);
     assert!(now().as_ref() == Some(&prepared));
 
-    let changes: [(&str, &[(&str, &str)]); 5] = [
+    let changes: [(&str, &[(&str, &str)]); 4] = [
         ("vllm", &[("api_key", KEY), ("api_base", MOVED)]),
         ("vllm", &[("api_key", OTHER_KEY)]),
         ("vllm", &[]),
-        ("vllm", &[("api_key", KEY), ("wire_api", "responses")]),
         ("lmstudio", &own),
     ];
     for (protocol, extra) in changes {
@@ -752,6 +768,15 @@ async fn the_current_identity_shows_every_change_of_an_endpoint() {
         let changed = now().expect("still configured");
         assert!(changed != prepared, "{protocol} {}", extra.len());
     }
+
+    // Only this protocol has a second wire API.
+    let [chat, responses] = ["chat-completions", "responses"].map(|wire_api| {
+        let extra = [("api_key", KEY), ("wire_api", wire_api)];
+        let next = snapshot("openai-compatible", "wanted", &extra);
+        rig.config.send_replace(Some(next));
+        now().expect("still configured")
+    });
+    assert!(chat != responses, "wire_api");
 
     // Another model as the endpoint's default is no change for a running chat.
     rig.config

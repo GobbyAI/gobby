@@ -324,6 +324,8 @@ async fn a_stop_ends_a_start_that_loads_a_model() {
     assert!(rig.logged("start").is_empty());
 }
 
+/// The provider host's own stop, called without the registry gate that a turn's preparation
+/// holds.
 #[tokio::test]
 async fn a_stop_ends_a_switch_that_loads_a_model() {
     let rig = Rig::new(TURNS);
@@ -333,7 +335,7 @@ async fn a_stop_ends_a_switch_that_loads_a_model() {
     let switch = tokio::time::timeout(PROMPT, rig.host.switch_model(&target, "endpoint:one/a"));
     let stop = async {
         assert!(rig.prepares("endpoint:one/a").await);
-        let end = rig.recorder.hosts.end(&target, TurnEnd::Stop);
+        let end = rig.recorder.hosts.end(&target, TurnEnd::Reset);
         tokio::time::timeout(PROMPT, end).await
     };
     let (switched, stopped) = tokio::join!(switch, stop);
