@@ -15,8 +15,8 @@ use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
 use super::{
-    ADMISSION_WAIT, GDAEMON, REPO_ROOT, SEED_PATH, admission_open, grant_headers, python_seed,
-    rust_serve, test_hub, wait_for,
+    ADMISSION_WAIT, GDAEMON, MACHINE_ID, PROJECT_ID, REPO_ROOT, SEED_PATH, admission_open,
+    grant_headers, python_seed, rust_serve, test_hub, wait_for,
 };
 
 const BEFORE: &str = "27242000-0000-4000-8000-000000000001";
@@ -218,12 +218,15 @@ const BODY_CLASSES: [&str; 6] = [
     "ledger_unavailable",
     "self_release",
 ];
-const LOG_CLASSES: [&str; 30] = [
+const LOG_CLASSES: [&str; 34] = [
     "composer release refused",
+    "terminal_lookup_failed",
     "no_worker_attached",
     "not_sendable",
     "stop_begun_at_queue",
     "lease_lost_at_queue",
+    "lease_replaced_at_queue",
+    "handoff_in_flight",
     "queue_full",
     "exchange_not_open",
     "deadline_in_queue",
@@ -232,6 +235,7 @@ const LOG_CLASSES: [&str; 30] = [
     "unknown_command",
     "worker_not_ready",
     "lease_lost_at_dispatch",
+    "lease_replaced_at_dispatch",
     "caller_gone",
     "stop_begun_at_dispatch",
     "refused_by_worker",
@@ -257,6 +261,22 @@ fn classes(text: &str, known: &[&'static str]) -> Vec<&'static str> {
         .copied()
         .filter(|class| text.contains(class))
         .collect()
+}
+
+/// The release reaches the worker only for a session with a terminal.
+fn seed_terminals(db: &mut postgres::Client) {
+    for session in [BEFORE, ACCEPTED, QUEUED, AFTER_CUT, AFTER_NOTICE] {
+        db.batch_execute(&format!(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ('{session}', 'lease-loss-{session}', '{MACHINE_ID}', 'claude',
+                     '{PROJECT_ID}', 'active');
+             INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                    project_id, session_id)
+             VALUES (gen_random_uuid(), 'native', 'gobby', 'pending', 'lease-loss-{session}',
+                     '{MACHINE_ID}', '{PROJECT_ID}', '{session}')"
+        ))
+        .expect("seed a session with its terminal");
+    }
 }
 
 fn lease_sessions(db: &mut postgres::Client) -> Vec<i32> {
@@ -312,6 +332,7 @@ fn a_lost_lease_refuses_unsent_calls_and_leaves_no_worker() {
     let home = root.join("home");
     let url = fs::read_to_string(home.join("lease-loss-dsn")).expect("the run database");
     let mut db = connect_readwrite_without_grant(&url).expect("connect to the run database");
+    seed_terminals(&mut db);
     let headers = grant_headers(&daemon);
     let daemon_pid = daemon.daemon_pid();
     let worker = daemon.current_worker_pid().expect("the running worker");
