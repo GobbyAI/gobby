@@ -1,0 +1,504 @@
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post, put},
+};
+use gobby_core::{
+    embedding_generation::{EmbeddingServingSlot, ProjectionSourceKind},
+    family::{
+        ConfigEpoch, ConfigEpochPublisher, ContextParts, Extensions, FamilyContext, config_channel,
+    },
+    mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer},
+    postgres_pool::Pool,
+};
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, sync::Notify};
+use uuid::Uuid;
+
+use super::{
+    AdmissionDeps, FAMILY_STOP_BUDGET, Registry, RunnerMode, ServingConsumer, ServingRegistration,
+    arm_fence, await_serving, periodic, with_hub,
+};
+use crate::{
+    mcp::{
+        caller_sessions::HubCallerSessions, intercept::NativeTools, registry_hook::NativeToolsSlot,
+        routing::BackendTable,
+    },
+    serve::install_mcp_runtime,
+};
+
+const MEMORY_COLLECTION: &str = "memories";
+const TOOL_COLLECTION: &str = "tool_embeddings";
+const NATIVE_SERVER: &str = "fixture-native-catalog";
+const NATIVE_TOOL: &str = "fixture_native_lookup";
+const EXTERNAL_TOOL: &str = "fixture_external_lookup";
+const MODEL: &str = "fixture-joint-embedding";
+const REVISION: i64 = 19;
+
+struct Catalog;
+
+impl ToolFamily for Catalog {
+    fn server(&self) -> ToolServer {
+        ToolServer::new(
+            NATIVE_SERVER,
+            "Fixture catalog",
+            vec![ToolDefinition::from_input_schema(
+                NATIVE_TOOL,
+                "Find an item in the native catalog",
+                json!({"type": "object"}),
+                fixture_tool,
+            )],
+        )
+    }
+}
+
+async fn fixture_tool(_: ToolContext, _: Value) -> Result<Value, ToolError> {
+    panic!("embedding catalog metadata must not call the tool")
+}
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Success,
+    ToolWriteFails,
+    CaptureChanges,
+}
+
+type Points = BTreeMap<String, BTreeMap<String, Value>>;
+
+struct VectorFixture {
+    scenario: Scenario,
+    pool: Arc<Pool>,
+    config: Arc<ConfigEpochPublisher>,
+    tool_attempt: Notify,
+    raw_tombstone: String,
+    tombstone_received: Notify,
+    finish_tombstone: Notify,
+    points: Mutex<Points>,
+}
+
+async fn embeddings(Json(body): Json<Value>) -> Json<Value> {
+    let count = body["input"].as_array().map_or(1, Vec::len);
+    let data: Vec<_> = (0..count)
+        .map(|index| json!({"index": index, "embedding": [1.0, 0.0, 0.0]}))
+        .collect();
+    Json(json!({"data": data}))
+}
+
+async fn write_points(
+    Path(collection): Path<String>,
+    State(fixture): State<Arc<VectorFixture>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    if collection == TOOL_COLLECTION {
+        if matches!(fixture.scenario, Scenario::ToolWriteFails) {
+            fixture.tool_attempt.notify_one();
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"status": "fixture rejected tool upsert"})),
+            );
+        }
+        if matches!(fixture.scenario, Scenario::CaptureChanges) {
+            let revision: i64 = fixture
+                .pool
+                .get()
+                .await
+                .unwrap()
+                .query_one(
+                    "UPDATE config_state SET revision = revision + 1 WHERE id IS TRUE RETURNING revision",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            fixture
+                .config
+                .reload(|| async {
+                    Ok::<_, std::convert::Infallible>(ConfigEpoch {
+                        revision,
+                        active_values: fixture.config.current().active_values,
+                    })
+                })
+                .await
+                .unwrap();
+        }
+        fixture.tool_attempt.notify_one();
+    }
+    let mut points = fixture.points.lock().unwrap();
+    let collection = points.entry(collection).or_default();
+    for point in body["points"].as_array().expect("fixture point batch") {
+        collection.insert(point["id"].as_str().unwrap().to_owned(), point.clone());
+    }
+    (StatusCode::OK, qdrant_ok())
+}
+
+async fn delete_points(
+    Path(collection): Path<String>,
+    State(fixture): State<Arc<VectorFixture>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if matches!(fixture.scenario, Scenario::Success)
+        && collection == TOOL_COLLECTION
+        && body["points"] == json!([fixture.raw_tombstone])
+    {
+        fixture.tombstone_received.notify_one();
+        fixture.finish_tombstone.notified().await;
+    }
+    let mut points = fixture.points.lock().unwrap();
+    let collection = points.entry(collection).or_default();
+    if let Some(ids) = body["points"].as_array() {
+        for id in ids {
+            collection.remove(id.as_str().unwrap());
+        }
+    }
+    if let Some(conditions) = body["filter"]["must"].as_array() {
+        for condition in conditions {
+            if condition["key"] == "source_id" {
+                collection.retain(|_, point| {
+                    point["payload"]["source_id"] != condition["match"]["value"]
+                });
+            }
+        }
+    }
+    qdrant_ok()
+}
+
+fn qdrant_ok() -> Json<Value> {
+    Json(json!({"status": "ok", "result": {"status": "completed"}}))
+}
+
+struct Rows {
+    memory: Uuid,
+    deleted_memory: Uuid,
+    project: Uuid,
+    server: Uuid,
+    tool: Uuid,
+    deleted_tool: Uuid,
+}
+
+impl Rows {
+    async fn seed(pool: &Pool, values: &Value) -> (Self, i64) {
+        let rows = Self {
+            memory: Uuid::new_v4(),
+            deleted_memory: Uuid::new_v4(),
+            project: Uuid::new_v4(),
+            server: Uuid::new_v4(),
+            tool: Uuid::new_v4(),
+            deleted_tool: Uuid::new_v4(),
+        };
+        let connection = pool.get().await.unwrap();
+        connection
+            .execute(
+                "UPDATE config_state SET revision = $1 WHERE id IS TRUE",
+                &[&REVISION],
+            )
+            .await
+            .unwrap();
+        for (key, value) in values.as_object().unwrap() {
+            connection
+                .execute(
+                    "INSERT INTO config_store (key, value, revision) VALUES ($1, $2, $3)
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, revision = EXCLUDED.revision",
+                    &[&key, &value.to_string(), &REVISION],
+                )
+                .await
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, 'vector-fixture')",
+                &[&rows.project],
+            )
+            .await
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memories (id, project_id, content, memory_type, source_type)
+                 VALUES ($1, $2, 'joint serving memory fixture', 'fact', 'manual')",
+                &[&rows.memory, &rows.project],
+            )
+            .await
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO mcp_servers (id, project_id, name, transport, command)
+                 VALUES ($1, $2, 'fixture-external-cache', 'stdio', 'unused-fixture-command')",
+                &[&rows.server, &rows.project],
+            )
+            .await
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO tools (id, mcp_server_id, name, description, input_schema)
+                 VALUES ($1, $2, $3, 'Find an item in the external cache', '{\"type\": \"object\"}')",
+                &[&rows.tool, &rows.server, &EXTERNAL_TOOL],
+            )
+            .await
+            .unwrap();
+        let watermark: i64 = connection
+            .query_one(
+                "WITH fixture_changes AS (
+                     INSERT INTO embedding_projection_changes (source_kind, source_id, is_tombstone)
+                     VALUES ('memory', $1, false), ('tool', $2, false), ('memory', $3, true), ('tool', $4, true)
+                     RETURNING sequence
+                 ) SELECT max(sequence) FROM fixture_changes",
+                &[
+                    &rows.memory.to_string(),
+                    &rows.tool.to_string(),
+                    &rows.deleted_memory.to_string(),
+                    &rows.deleted_tool.to_string(),
+                ],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        (rows, watermark)
+    }
+}
+
+async fn acknowledgements(pool: &Pool, id: Uuid) -> Vec<(String, i64, bool)> {
+    pool.get()
+        .await
+        .unwrap()
+        .query(
+            "SELECT generation, committed_revision, acknowledged
+             FROM embedding_generation_acks WHERE daemon_instance_id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+fn point_id(server: &str, tool: &str) -> String {
+    Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("{server}/{tool}").as_bytes()).to_string()
+}
+
+async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let values = json!({
+        "ai.embeddings.api_base": format!("{base}/v1"),
+        "ai.embeddings.model": MODEL,
+        "ai.embeddings.dim": 3,
+        "databases.qdrant.url": base,
+        "databases.falkordb.graph_search": false,
+    });
+    let (rows, watermark) = Rows::seed(&pool, &values).await;
+    let (config_publisher, config) = config_channel(ConfigEpoch {
+        revision: REVISION,
+        active_values: Arc::new(values.as_object().unwrap().clone()),
+    });
+    let stale_tool = point_id(&rows.server.to_string(), "deleted_tool");
+    let fixture = Arc::new(VectorFixture {
+        scenario,
+        pool: Arc::clone(&pool),
+        config: Arc::clone(&config_publisher),
+        tool_attempt: Notify::new(),
+        raw_tombstone: rows.deleted_tool.to_string(),
+        tombstone_received: Notify::new(),
+        finish_tombstone: Notify::new(),
+        points: Mutex::new(BTreeMap::from([
+            (
+                MEMORY_COLLECTION.to_owned(),
+                BTreeMap::from([(
+                    rows.deleted_memory.to_string(),
+                    json!({"id": rows.deleted_memory}),
+                )]),
+            ),
+            (
+                TOOL_COLLECTION.to_owned(),
+                BTreeMap::from([
+                    (
+                        stale_tool.clone(),
+                        json!({"id": stale_tool, "payload": {"source_id": rows.deleted_tool}}),
+                    ),
+                    (
+                        rows.deleted_tool.to_string(),
+                        json!({"id": rows.deleted_tool}),
+                    ),
+                ]),
+            ),
+        ])),
+    });
+    let app = Router::new()
+        .route("/v1/embeddings", post(embeddings))
+        .route(
+            "/collections/{collection}",
+            get(|| async {
+                Json(json!({"status": "ok", "result": {"config": {"params": {
+                    "vectors": {"size": 3, "distance": "Cosine"}
+                }}}}))
+            })
+            .put(|| async { qdrant_ok() }),
+        )
+        .route("/collections/{collection}/points", put(write_points))
+        .route(
+            "/collections/{collection}/points/delete",
+            post(delete_points),
+        )
+        .with_state(Arc::clone(&fixture));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let fence = arm_fence(&pool, 1).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut extensions = Extensions::new();
+    extensions.insert(NativeToolsSlot::default());
+    extensions.insert(NativeTools::new(
+        ToolRegistry::new(vec![Box::new(Catalog)]).unwrap(),
+        BackendTable::new([], None).unwrap(),
+        Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
+    ));
+    let context = FamilyContext::new(
+        install_mcp_runtime(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(Arc::clone(&pool)),
+            config,
+            home: home.path().to_path_buf(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        })
+        .await,
+    );
+    let consumer = context.extension::<ServingConsumer>();
+    let slot = context.extension::<EmbeddingServingSlot>();
+    assert!(slot.as_ref().and_then(|slot| slot.current()).is_none());
+    assert!(acknowledgements(&pool, id).await.is_empty());
+    let registry = Arc::new(Registry::new(vec![ServingRegistration::group()]));
+    if let Some(consumer) = &consumer {
+        ServingRegistration::new(Arc::clone(&pool), Arc::clone(consumer), id)
+            .bind(&registry, &fence)
+            .unwrap();
+    }
+    let driver = periodic::start(RunnerMode::Rust, registry, AdmissionDeps { hub: true })
+        .expect("start R4 for the composed daemon");
+
+    let attempted = tokio::time::timeout(FAMILY_STOP_BUDGET, fixture.tool_attempt.notified()).await;
+    if attempted.is_err() {
+        driver.lease_lost().await;
+        server.abort();
+        panic!("cold R4 serving must attempt to write the tool collection");
+    }
+    let consumer = consumer.expect("cold composition must install its own serving consumer");
+    if matches!(scenario, Scenario::Success) {
+        let tombstone =
+            tokio::time::timeout(FAMILY_STOP_BUDGET, fixture.tombstone_received.notified()).await;
+        let early_slot = slot.as_ref().and_then(|slot| slot.current());
+        let early_acks = acknowledgements(&pool, id).await;
+        fixture.finish_tombstone.notify_one();
+        let serving = await_serving(|| consumer.current()).await;
+        let observed = slot.and_then(|slot| slot.current());
+        let acks = acknowledgements(&pool, id).await;
+        driver.lease_lost().await;
+        server.abort();
+        tombstone.expect("the captured bound includes the raw tool UUID tombstone");
+        assert!(
+            early_slot.is_none(),
+            "tool replay still has an outstanding write"
+        );
+        assert!(
+            early_acks.is_empty(),
+            "tool replay still has an outstanding write"
+        );
+        let serving = serving.expect("both projections must publish one serving generation");
+        assert!(Arc::ptr_eq(
+            &serving,
+            &observed.expect("composed serving slot")
+        ));
+        assert_eq!(serving.binding.config.model, MODEL);
+        assert_eq!(serving.binding.revision, REVISION);
+        assert_eq!(serving.binding.caught_up_watermark, watermark);
+        assert_eq!(
+            serving
+                .binding
+                .collection(ProjectionSourceKind::Memory, MEMORY_COLLECTION)
+                .unwrap(),
+            MEMORY_COLLECTION
+        );
+        assert_eq!(
+            serving
+                .binding
+                .collection(ProjectionSourceKind::Tool, TOOL_COLLECTION)
+                .unwrap(),
+            TOOL_COLLECTION
+        );
+        assert_eq!(
+            acks,
+            vec![(serving.binding.generation.clone(), REVISION, true)]
+        );
+
+        let points = fixture.points.lock().unwrap();
+        assert_eq!(
+            points[MEMORY_COLLECTION].len(),
+            1,
+            "memory tombstone must replay"
+        );
+        assert_eq!(
+            points[MEMORY_COLLECTION][&rows.memory.to_string()]["vector"],
+            json!([1.0, 0.0, 0.0])
+        );
+        let tools = &points[TOOL_COLLECTION];
+        let external = &tools[&point_id(&rows.server.to_string(), EXTERNAL_TOOL)];
+        assert_eq!(external["payload"]["source_id"], json!(rows.tool));
+        assert_eq!(external["payload"]["project_id"], json!(rows.project));
+        assert_eq!(external["vector"], json!([1.0, 0.0, 0.0]));
+        let internal = &tools[&point_id(NATIVE_SERVER, NATIVE_TOOL)];
+        assert_eq!(internal["payload"]["server_id"], NATIVE_SERVER);
+        assert_eq!(internal["payload"]["tool_name"], NATIVE_TOOL);
+        assert!(
+            !tools.contains_key(&stale_tool),
+            "tombstone must remove the point by source ID"
+        );
+        assert!(
+            !tools.contains_key(&rows.deleted_tool.to_string()),
+            "tombstone must remove the legacy raw UUID"
+        );
+    } else {
+        // Retarget takes the same transition lock as R4, so the first attempt has
+        // resolved before we inspect the slot and acknowledgement. Keep the
+        // fault active for the additional attempt.
+        let retarget = tokio::time::timeout(FAMILY_STOP_BUDGET, consumer.retarget()).await;
+        let observed = slot.and_then(|slot| slot.current());
+        let acks = acknowledgements(&pool, id).await;
+        driver.lease_lost().await;
+        server.abort();
+        assert!(retarget.expect("failed retarget must resolve").is_err());
+        assert!(
+            observed.is_none(),
+            "a failed joint projection must not publish a slot"
+        );
+        assert!(
+            acks.is_empty(),
+            "a failed joint projection must not create an acknowledgement"
+        );
+        if matches!(scenario, Scenario::CaptureChanges) {
+            assert!(fixture.config.current().revision > REVISION);
+        }
+    }
+}
+
+#[test]
+fn cold_r4_fills_and_replays_memory_and_tools_before_acknowledging() {
+    with_hub(async |pool, id| cold_start(pool, id, Scenario::Success).await);
+}
+
+#[test]
+fn cold_r4_withholds_slot_and_ack_when_tool_write_fails() {
+    with_hub(async |pool, id| cold_start(pool, id, Scenario::ToolWriteFails).await);
+}
+
+#[test]
+fn cold_r4_withholds_slot_and_ack_when_capture_changes() {
+    with_hub(async |pool, id| cold_start(pool, id, Scenario::CaptureChanges).await);
+}
