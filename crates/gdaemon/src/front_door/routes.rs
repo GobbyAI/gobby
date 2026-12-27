@@ -215,7 +215,8 @@ impl RouteTable {
         }
         // The class B step runs before any forward, so under the native owner a failing
         // candidate is refused even where no entry, or a Proxy entry, would proxy it.
-        // Under the Python owner the step declines every candidate, which is forwarded.
+        // Under the Python owner the step declines a candidate it does not refuse itself,
+        // and a declined one is forwarded.
         let mut request = match browser_testing::step(state, request).await {
             Step::Proceed(request) => request,
             Step::Decline(request) => return unclaimed(state, request, false).await,

@@ -295,7 +295,7 @@ impl SpawnIo for HostIo {
         deadline: Instant,
     ) -> BoxFut<'a, LaunchReceipt> {
         Box::pin(async move {
-            let Some(worker) = self.worker.current() else {
+            let Some(worker) = self.worker.under_lease(&self.pool).current() else {
                 return LaunchReceipt {
                     identity: launch.identity,
                     outcome: LaunchOutcome::NotDispatched,

@@ -137,6 +137,13 @@ impl AdmittedDispatch {
 }
 
 impl ReplayDispatch for AdmittedDispatch {
+    fn recover_end(
+        &self,
+        pending: crate::hook_inbox_drain::session_end::PendingEnd,
+    ) -> BoxFut<'_, DispatchOutcome> {
+        self.inner.recover_end(pending)
+    }
+
     fn dispatch<'a>(
         &'a self,
         envelope_id: &'a str,
@@ -149,6 +156,20 @@ impl ReplayDispatch for AdmittedDispatch {
             } else {
                 DispatchOutcome::BindingChanged
             }
+        })
+    }
+
+    fn close_archived<'a>(
+        &'a self,
+        envelope: &'a Value,
+        binding: ReplayBinding,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            anyhow::ensure!(
+                self.admits(envelope, binding).await,
+                "the archived hook's binding changed"
+            );
+            self.inner.close_archived(envelope, binding).await
         })
     }
 }

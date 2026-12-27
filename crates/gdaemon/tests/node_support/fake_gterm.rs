@@ -137,6 +137,8 @@ impl FakeGterm {
             inventory,
             pending: BTreeMap::new(),
             seq: 0,
+            generation: 0,
+            kill_outcome: KillOutcome::Stopped,
             pane: String::new(),
             refuse_write: false,
             refuse_snapshot: false,
@@ -418,8 +420,16 @@ impl FakeGterm {
             .clear();
     }
 
-    pub fn set_inventory(&self, inventory: Vec<Value>) {
-        self.script.lock().expect("fixture script").inventory = inventory;
+    pub fn set_inventory(&self, terminals: Vec<Value>) {
+        self.script.lock().expect("fixture script").inventory = terminals;
+    }
+
+    pub fn advance_generation(&self) {
+        self.script.lock().expect("fixture script").generation += 1;
+    }
+
+    pub fn set_kill_outcome(&self, outcome: KillOutcome) {
+        self.script.lock().expect("fixture script").kill_outcome = outcome;
     }
 
     pub fn refuse_writes(&self) {
@@ -492,6 +502,12 @@ impl FakeGterm {
     }
 }
 
+pub enum KillOutcome {
+    Stopped,
+    StillListed,
+    AbsentWithoutProof,
+}
+
 struct HostScript {
     pane: String,
     refuse_write: bool,
@@ -499,12 +515,15 @@ struct HostScript {
     inventory: Vec<Value>,
     pending: BTreeMap<String, Value>,
     seq: u64,
+    generation: u64,
+    kill_outcome: KillOutcome,
 }
 
 impl HostScript {
     fn reply(&mut self, request: &Value, pid: u32) -> Value {
         match request["method"].as_str().unwrap_or("") {
-            "ping" => json!({"ok":true,"host_epoch":EPOCH,"version":"fixture","host_pid":pid}),
+            "ping" => json!({"ok":true,"host_epoch":EPOCH,"version":"fixture","host_pid":pid,
+                "generation":self.generation}),
             "list" => json!({"ok":true,"epoch":EPOCH,"seq":self.seq,"terminals":self.inventory}),
             "subscribe_events" => json!({"ok":true,"epoch":EPOCH,"seq":self.seq,"gap":false}),
             "spawn" => {
@@ -533,11 +552,22 @@ impl HostScript {
                 }
             }
             "kill" => {
-                self.inventory
-                    .retain(|item| item["host_terminal_id"] != request["host_terminal_id"]);
-                self.pending
-                    .retain(|_, item| item["host_terminal_id"] != request["host_terminal_id"]);
-                self.ack()
+                let killed = match self.kill_outcome {
+                    KillOutcome::StillListed => true,
+                    KillOutcome::Stopped | KillOutcome::AbsentWithoutProof => {
+                        let before = self.inventory.len() + self.pending.len();
+                        self.inventory
+                            .retain(|item| item["host_terminal_id"] != request["host_terminal_id"]);
+                        self.pending.retain(|_, item| {
+                            item["host_terminal_id"] != request["host_terminal_id"]
+                        });
+                        matches!(self.kill_outcome, KillOutcome::Stopped)
+                            && self.inventory.len() + self.pending.len() < before
+                    }
+                };
+                let mut reply = self.ack();
+                reply["killed"] = json!(killed);
+                reply
             }
             "snapshot" if self.refuse_snapshot => json!({"ok":false,"error":"snapshot_refused"}),
             "snapshot" => json!({"ok":true,"mode":"text","text":self.pane,

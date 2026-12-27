@@ -49,7 +49,6 @@ use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
-use crate::hook_edit_owners::IndexNotification;
 use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget, pre_compact_with_proof};
 use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::end_ports::EndServices;
@@ -85,6 +84,9 @@ mod tool;
 mod tool_attribution;
 mod turns;
 mod webhooks;
+
+#[cfg(test)]
+pub(crate) mod replay_observation;
 mod worker_handoff;
 mod worktree;
 
@@ -102,7 +104,9 @@ pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) use session_end::complete_dead_run;
-pub(super) use session_start::{ClearRollout, StartLane, ThreadHook};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use session_start::LiveWindows;
+pub(super) use session_start::{ClearRollout, ClearScan, StartLane, ThreadHook};
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 #[cfg(test)]
@@ -376,7 +380,6 @@ pub trait ToolAttribution: SkillMetadataSource + Sync {
 pub struct AttributionBundle<'a> {
     pub services: &'a dyn ToolAttribution,
     pub receipts: ShellReceiptOwner<LaneShellLedger>,
-    pub notify_index: Option<IndexNotification<'a>>,
     pub skills: &'a dyn SkillMetadataSource,
 }
 
@@ -483,6 +486,7 @@ pub struct Lanes {
     remaining_preparation: Arc<dyn PreparationOwner + Send + Sync>,
     observation: ObservationLane,
     end_services: Arc<dyn EndServices + Send + Sync>,
+    end_admissions: crate::hook_session_end::durable::Admissions,
     compaction: Arc<dyn CompactionPart>,
     stop_runtime: Option<Arc<StopRuntime>>,
     receipt_inbox: Option<PathBuf>,
@@ -559,6 +563,7 @@ impl Lanes {
             end_services: swap
                 .and_then(LaneOverrides::end_services)
                 .unwrap_or_else(|| session_end::end_services(&handles)),
+            end_admissions: Default::default(),
             compaction: swap.and_then(LaneOverrides::compaction).unwrap_or_else(|| {
                 compaction::part(&handles, Arc::clone(&turns), Arc::clone(&worker_handoff))
             }),

@@ -208,7 +208,6 @@ impl SpawnHost {
         };
         let reserved = self.pool.fenced_transaction(None, async |tx| {
             tx.acquire_lock(&SessionVariableTransfer::new([id.child_session_id])).await?;
-            tx.query_opt("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&id.child_session_id]).await?;
             let Some(run) = tx.query_opt(
                 "SELECT resume_metadata_json -> 'native_spawn_prompt_terminal_generation'
                  FROM agent_runs WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
@@ -239,6 +238,7 @@ impl SpawnHost {
                  WHERE id = $1",
                 &[&id.run_id, &reason, &stop, &preserve],
             ).await?;
+            tx.query_opt("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&id.child_session_id]).await?;
             settle::release_failed_seat(tx, attempt, true).await?;
             if !stop {
                 settle::report_start(tx, id.run_id, id.child_session_id, id.parent_session_id, false, Some(reason)).await?;
@@ -733,10 +733,10 @@ impl SpawnHost {
         let id = &attempt.identity;
         self.pool.transaction(None, async |tx| {
             tx.acquire_lock(&SessionVariableTransfer::new([id.child_session_id])).await?;
-            tx.query_opt("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&id.child_session_id]).await?;
             if !settle::lock_recovered_terminal(tx, attempt, bound, None).await? {
                 return Ok(false);
             }
+            tx.query_opt("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&id.child_session_id]).await?;
             let changed = tx.query_opt(
                 "UPDATE agent_runs SET status = 'error', completed_at = now(), updated_at = now(),
                        error = 'Live agent launch could not be finalized',

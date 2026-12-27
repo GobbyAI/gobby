@@ -17,7 +17,7 @@ use serde_json::json;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
-use super::admission::{Attempt, Seat};
+use super::admission::{Attempt, Seat, TASK_ACTIONABLE};
 use crate::wake_host::LaunchProof;
 
 #[derive(Debug)]
@@ -138,11 +138,6 @@ pub(super) async fn started(
     }
     let seats = SessionVariableTransfer::new([attempt.actor, parent, child]);
     tx.acquire_lock(&seats).await?;
-    tx.query(
-        "SELECT id FROM sessions WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-        &[&seats.session_ids()],
-    )
-    .await?;
     if tx
         .query_opt(
             "SELECT id FROM inter_session_messages WHERE id = $1",
@@ -184,18 +179,6 @@ pub(super) async fn started(
             "launch placement is no longer owned"
         );
     }
-    let updated = tx
-        .execute(
-            "UPDATE sessions SET status = 'active', updated_at = now()
-         WHERE id = $1 AND agent_run_id = $2",
-            &[&child, &run],
-        )
-        .await?;
-    anyhow::ensure!(updated == 1, "launch seat is no longer owned");
-    if let Some(task) = attempt.claimed_task {
-        transfer_claim(tx, attempt, task).await?;
-    }
-    clear_dispatch_mutex_by_run_in(tx, run).await?;
     if prompt_pending {
         let terminal_id = id
             .terminal_id
@@ -219,7 +202,26 @@ pub(super) async fn started(
             &[&run, &phase],
         )
         .await?;
-    } else {
+    }
+    // Match SessionEnd: the run and any terminal lock precede the seat rows.
+    tx.query(
+        "SELECT id FROM sessions WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        &[&seats.session_ids()],
+    )
+    .await?;
+    let updated = tx
+        .execute(
+            "UPDATE sessions SET status = 'active', updated_at = now()
+         WHERE id = $1 AND agent_run_id = $2",
+            &[&child, &run],
+        )
+        .await?;
+    anyhow::ensure!(updated == 1, "launch seat is no longer owned");
+    if let Some(task) = attempt.claimed_task {
+        transfer_claim(tx, attempt, task).await?;
+    }
+    clear_dispatch_mutex_by_run_in(tx, run).await?;
+    if !prompt_pending {
         report_started(tx, attempt, claim, None).await?;
     }
     Ok(true)
@@ -351,27 +353,26 @@ pub(super) async fn report_start(
 async fn transfer_claim(tx: &Transaction<'_>, attempt: &Attempt, task: Uuid) -> anyhow::Result<()> {
     let run = attempt.identity.run_id;
     let child = attempt.identity.child_session_id;
-    let row = tx
-        .query_opt(
-            "SELECT claimed_by_session_id FROM tasks
-             WHERE id = $1 AND state_bucket IN ('ready', 'in_progress')
+    let query = format!(
+        "SELECT claimed_by_session_id FROM tasks
+             WHERE id = $1 AND ({TASK_ACTIONABLE})
                AND (claimed_by_session_id IS NULL OR claimed_by_session_id = $2)
                AND EXISTS (SELECT 1 FROM task_dispatch_mutex WHERE task_id = $1 AND run_id = $3)
-             FOR UPDATE",
-            &[&task, &attempt.actor, &run],
-        )
-        .await?;
+             FOR UPDATE"
+    );
+    let row = tx.query_opt(&query, &[&task, &attempt.actor, &run]).await?;
     let Some(row) = row else {
         tx.execute(
             "UPDATE agent_runs SET claimed_session_id = NULL WHERE id = $1",
             &[&run],
         )
         .await?;
+        tracing::info!(run_id = %run, task_id = %task, "Skipped task claim transfer at agent startup");
         return Ok(());
     };
     let prior: Option<Uuid> = row.try_get(0)?;
     tx.execute(
-        "UPDATE tasks SET claimed_by_session_id = $1, state_bucket = 'in_progress', updated_at = now()
+        "UPDATE tasks SET claimed_by_session_id = $1, updated_at = now()
          WHERE id = $2",
         &[&child, &task],
     )
@@ -393,11 +394,6 @@ pub(super) async fn failed(
     let child = id.child_session_id;
     tx.acquire_lock(&SessionVariableTransfer::new([child]))
         .await?;
-    tx.query_opt(
-        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
-        &[&child],
-    )
-    .await?;
     if let Some(recovered) = recovered_terminal
         && !lock_recovered_terminal(tx, attempt, recovered, None).await?
     {
@@ -427,6 +423,11 @@ pub(super) async fn failed(
             rollback_owned(tx, placement, &terminal).await?;
         }
     }
+    tx.query_opt(
+        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+        &[&child],
+    )
+    .await?;
     release_failed_seat(tx, attempt, started).await?;
     if !retire_grant {
         clear_dispatch_mutex_by_run_in(tx, run).await?;

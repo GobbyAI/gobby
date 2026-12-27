@@ -126,11 +126,10 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             }
             Err(error) => (Some(format!("{error:?}")), false),
         };
-        if let Some(failure) = failure {
+        if failure.is_some() {
             tracing::warn!(
                 server = %input.fin.server,
                 tool = %input.fin.tool,
-                failure = %failure,
                 "the after phase did not complete; the result stands"
             );
         }
@@ -191,15 +190,15 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
         let (server, tool) = (input.fin.server.as_str(), input.fin.tool.as_str());
         let client = match self.pool.get().await {
             Ok(client) => client,
-            Err(error) => {
-                tracing::warn!(%server, %tool, %error, "offload store unreachable; result inline");
+            Err(_) => {
+                tracing::warn!(%server, %tool, "offload store unreachable; result inline");
                 return None;
             }
         };
         let cfg = match read_config(&**client).await {
             Ok(mut source) => resolve(&mut source).ok()?,
-            Err(error) => {
-                tracing::warn!(%server, %tool, %error, "offload config unreadable; result inline");
+            Err(_) => {
+                tracing::warn!(%server, %tool, "offload config unreadable; result inline");
                 return None;
             }
         };
@@ -236,8 +235,8 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
                             Some(intent) => self
                                 .matches(&stored.result_id, &intent, cfg.intent_match_limit)
                                 .await
-                                .inspect_err(|error| {
-                                    tracing::warn!(%server, %tool, %error, "intent search failed");
+                                .inspect_err(|_| {
+                                    tracing::warn!(%server, %tool, "intent search failed");
                                 })
                                 .ok(),
                             None => None,
@@ -253,8 +252,8 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
                             matches.as_deref(),
                         )
                     }
-                    Err(error) => {
-                        tracing::warn!(%server, %tool, %error, "result store failed");
+                    Err(_) => {
+                        tracing::warn!(%server, %tool, "result store failed");
                         build_envelope(&cfg, server, tool, &serialized, total, 0, None, None)
                     }
                 }
@@ -264,8 +263,8 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             .map_err(|error| format!("{error:?}"))
             .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()));
         decoded
-            .inspect_err(|error| {
-                tracing::warn!(%server, %tool, %error, "offload envelope not encodable; result inline");
+            .inspect_err(|_| {
+                tracing::warn!(%server, %tool, "offload envelope not encodable; result inline");
             })
             .ok()
     }

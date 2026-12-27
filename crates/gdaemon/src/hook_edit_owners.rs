@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::hook_fact_reads::HookFactReads;
-use crate::hook_handlers::shell_receipts::{lock_checkout, overlaps};
+use crate::hook_handlers::shell_receipts::{CheckoutTries, lock_checkout, overlaps};
 use ledger::{CALLS, EDIT_KEYS};
 
 pub(crate) use claim::ClaimSpent;
@@ -231,9 +231,9 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             return Ok(());
         }
         let now = ledger::epoch(OffsetDateTime::now_utc());
-        let refusal = self
-            .pool
-            .transaction(None, async |tx| -> anyhow::Result<_> {
+        let tries = CheckoutTries::new(&self.pool, Some(scope.deadline));
+        let refusal = loop {
+            let tried = tries.run(async |tx| {
                 let roots = match id {
                     Some(_) => registered_roots(tx, scope, reservation_targets).await?,
                     None => BTreeSet::new(),
@@ -258,8 +258,11 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     .await?;
                 }
                 Ok(None)
-            })
-            .await?;
+            });
+            if let Some(refusal) = tried.await? {
+                break refusal;
+            }
+        };
         if let Some(reason) = refusal {
             return Err(EditReservationError::Refused(reason));
         }
@@ -283,8 +286,9 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             return Ok(());
         };
         let now = ledger::epoch(OffsetDateTime::now_utc());
-        self.pool
-            .transaction(None, async |tx| {
+        let tries = CheckoutTries::new(&self.pool, Some(scope.deadline));
+        loop {
+            let tried = tries.run(async |tx| {
                 // This read only names the checkouts to lock. The one under the locks decides.
                 let locked = release_roots(tx, scope, id).await?;
                 let peers = lock_calls(tx, scope, &locked, now).await?;
@@ -299,8 +303,11 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     .await?;
                 }
                 Ok(())
-            })
-            .await
+            });
+            if tried.await?.is_some() {
+                return Ok(());
+            }
+        }
     }
 
     pub async fn record_file_mutation(

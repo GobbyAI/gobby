@@ -6,7 +6,7 @@ use std::sync::{
 use chrono::{DateTime, Duration, Utc};
 use gobby_core::{
     embedding_generation::EmbeddingGenerationError,
-    family::FamilyContext,
+    family::{FamilyContext, LeaseState},
     postgres_pool::{Pool, PoolError, TransactionError},
     search::sanitize_pg_search_query,
     session_variables::SessionVariableError,
@@ -141,6 +141,10 @@ impl MemoryStore {
 
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    pub(crate) fn lease_state(&self) -> Option<LeaseState> {
+        self.context.lease_state()
     }
 
     pub(crate) fn shared_pool(&self) -> Arc<Pool> {

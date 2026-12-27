@@ -587,19 +587,35 @@ fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Gobby home for this host, honouring `GOBBY_HOME` exactly as the daemon does.
+/// The daemon passes its resolved Gobby home to the host in `GOBBY_HOME`.
 ///
-/// An isolated daemon sets `GOBBY_HOME` and writes its bootstrap API key there. Falling
+/// An isolated daemon writes its bootstrap API key in that directory. Falling
 /// straight through to `~/.gobby` would make the host expect the machine-wide operator
 /// key and reject the credential its own daemon sends.
 fn gobby_home() -> Option<PathBuf> {
-    if let Some(configured) = std::env::var_os("GOBBY_HOME") {
-        let path = PathBuf::from(configured);
-        if !path.as_os_str().is_empty() {
-            return Some(path);
-        }
+    let configured = std::env::var_os("GOBBY_HOME");
+    resolve_gobby_home(configured.as_deref(), std::env::home_dir)
+}
+
+/// Direct host invocations also accept a blank override or a current-user tilde.
+fn resolve_gobby_home(
+    configured: Option<&std::ffi::OsStr>,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let Some(configured) = configured.filter(|value| {
+        !value
+            .to_string_lossy()
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+    }) else {
+        return home().map(|home| home.join(".gobby"));
+    };
+    let path = Path::new(configured);
+    match path.strip_prefix("~") {
+        Ok(tail) if tail.as_os_str().is_empty() => home(),
+        Ok(tail) => home().map(|home| home.join(tail)),
+        Err(_) => Some(path.to_owned()),
     }
-    dirs_home().map(|home| home.join(".gobby"))
 }
 
 /// Returns the pin this host runs from. A host launched from any other path

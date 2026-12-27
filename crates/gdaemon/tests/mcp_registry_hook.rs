@@ -33,8 +33,14 @@ use crate::mcp_runtime::ContextHandles;
 mod mcp_apply_agent_definition;
 #[path = "mcp_apply_persona.rs"]
 mod mcp_apply_persona;
+#[cfg(unix)]
+#[path = "mcp_merge.rs"]
+mod mcp_merge;
+
+#[path = "mcp_agent_waits.rs"]
+mod mcp_agent_waits;
 #[path = "mcp_spawn_agent.rs"]
-mod mcp_spawn_agent;
+pub(crate) mod mcp_spawn_agent;
 
 fn lazy_pool() -> Arc<Pool> {
     Arc::new(
@@ -139,12 +145,23 @@ const SESSION_WRITES: [&str; 13] = [
     "restore_session_transcript",
 ];
 
-/// The session fragments `production_families` composes after the task reads.
-fn session_fragments() -> Vec<(String, Vec<String>)> {
+/// The registry and session fragments composed after the task reads.
+fn registry_and_session_fragments() -> Vec<(String, Vec<String>)> {
     vec![
         (
             "gobby-hub".to_owned(),
             vec!["list_cross_project_sessions".to_owned()],
+        ),
+        (
+            "gobby".to_owned(),
+            [
+                "list_mcp_servers",
+                "add_mcp_server",
+                "import_mcp_server",
+                "remove_mcp_server",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         ),
         (
             "gobby-sessions".to_owned(),
@@ -173,6 +190,24 @@ const RULE_WORKFLOW_TOOLS: [&str; 13] = [
     "delete_variable",
 ];
 const SESSION_VARIABLE_TOOLS: [&str; 2] = ["get_variable", "set_variable"];
+
+const METRICS_TOOLS: [&str; 15] = [
+    "get_tool_metrics",
+    "get_provider_capacity",
+    "get_top_tools",
+    "get_failing_tools",
+    "get_tool_success_rate",
+    "reset_metrics",
+    "reset_tool_metrics",
+    "cleanup_old_metrics",
+    "get_retention_stats",
+    "get_usage_report",
+    "get_usage_ledger",
+    "get_session_tools",
+    "get_rule_metrics",
+    "get_skill_metrics",
+    "get_metrics_timeseries",
+];
 
 /// The templates agent-definition tools, in the order their existing descriptors list them.
 fn agent_definition_tools() -> Vec<String> {
@@ -240,7 +275,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         })
         .collect();
     let mut expected = task_and_project_fragments();
-    expected.extend(session_fragments());
+    expected.extend(registry_and_session_fragments());
     #[cfg(unix)]
     expected.push((
         "gobby-sessions".to_owned(),
@@ -263,7 +298,19 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-workflows".to_owned(),
         RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec(),
     ));
-    // Python lists the agent-definition tools right after the rule and variable tools.
+    // Python lists pipeline definitions between rule and variable tools and agent definitions.
+    let pipeline_tools = [
+        "list_pipelines",
+        "get_pipeline",
+        "create_pipeline",
+        "update_pipeline",
+        "delete_pipeline",
+        "export_pipeline",
+    ];
+    expected.push((
+        "gobby-workflows".to_owned(),
+        pipeline_tools.map(str::to_owned).to_vec(),
+    ));
     expected.push(("gobby-workflows".to_owned(), agent_definition_tools()));
     expected.push((
         "gobby".to_owned(),
@@ -276,8 +323,13 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "apply_agent_definition".to_owned(),
             "send_attachment".to_owned(),
             "get_attachment".to_owned(),
+            "send_message".to_owned(),
+            "get_inter_session_message".to_owned(),
+            "get_inter_session_messages".to_owned(),
             "can_spawn_agent".to_owned(),
             "evaluate_spawn".to_owned(),
+            "wait_for_agent".to_owned(),
+            "wait_for_output".to_owned(),
             "spawn_agent".to_owned(),
         ],
     ));
@@ -296,8 +348,44 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-config".to_owned(),
         vec!["patch_config_values".to_owned()],
     ));
+    expected.push((
+        "gobby-metrics".to_owned(),
+        METRICS_TOOLS.map(str::to_owned).to_vec(),
+    ));
+    #[cfg(unix)]
+    expected.push((
+        "gobby-merge".to_owned(),
+        MERGE_TOOLS
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect(),
+    ));
     expected.push((REVIEW_LEARNING.to_owned(), review_learning_tools()));
     expected.push((MEMORY_SERVER.to_owned(), memory_tools()));
+    #[cfg(unix)]
+    expected.push((
+        "gobby-plans".to_owned(),
+        [
+            "create_plan",
+            "get_plan",
+            "list_plans",
+            "archive_plan",
+            "update_plan_hash",
+            "regenerate_coverage_manifest",
+            "delete_plan",
+            "validate_plan",
+            "prepare_plan_review_round",
+            "get_plan_review_snapshot",
+            "bind_static_review_seats",
+            "expire_plan_review_evidence",
+            "verify_plan_unchanged",
+            "validate_plan_review_coverage",
+            "finalize_plan_review_evidence",
+            "checkpoint_plan_review_lesson_mint",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
@@ -320,6 +408,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .map(|tool| tool.name().to_owned())
         .collect();
     let mut listed = RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec();
+    listed.extend(pipeline_tools.map(str::to_owned));
     listed.extend(agent_definition_tools());
     assert_eq!(workflows, listed);
     let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
@@ -333,6 +422,74 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         }
     }
     assert_eq!(routed, proxied);
+}
+
+#[test]
+fn metrics_tools_keep_the_recorded_schema_and_default_route() -> anyhow::Result<()> {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services))?;
+    let routing = BackendTable::compiled_default(&registry);
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/contracts/v3");
+    for suffix in [
+        "tool_metrics_unknown_argument",
+        "provider_capacity_missing_provider",
+        "top_tools_unknown_argument",
+        "failing_tools_unknown_argument",
+        "success_rate_unknown_argument",
+        "retention_stats_unknown_argument",
+        "usage_report_unknown_argument",
+        "session_tools_missing_session",
+        "rule_metrics_unknown_argument",
+        "skill_metrics_unknown_argument",
+        "timeseries_bad_argument",
+    ] {
+        let fixture: Value = serde_json::from_slice(&std::fs::read(
+            corpus.join(format!("obs_mcp_metrics_{suffix}.json")),
+        )?)?;
+        let name = fixture["invocation"]["tool"]
+            .as_str()
+            .expect("recorded tool name");
+        let tool = registry
+            .tool("gobby-metrics", name)
+            .unwrap_or_else(|| panic!("metrics tool {name} is missing"));
+        let expected = &fixture["response"]["schema"];
+        let actual = tool.input_schema();
+        for field in ["type", "properties", "required"] {
+            assert_eq!(actual[field], expected[field], "{name} schema {field}");
+        }
+        assert_eq!(routing.backend("gobby-metrics", name), Backend::Proxy);
+    }
+    // No validation response was captured for these four tools. Their Python
+    // descriptors derive these properties from the handlers in tools/metrics.py.
+    let optional_string = json!({"type": "string"});
+    let filters = json!({"server_name": optional_string, "tool_name": optional_string});
+    for (name, properties) in [
+        ("reset_metrics", filters.clone()),
+        ("reset_tool_metrics", filters),
+        (
+            "cleanup_old_metrics",
+            json!({"retention_days": {"type": "integer", "default": 7}}),
+        ),
+        (
+            "get_usage_ledger",
+            json!({
+                "session_id": optional_string,
+                "task_id": optional_string,
+                "cursor": optional_string,
+                "limit": {"type": "integer", "default": 200}
+            }),
+        ),
+    ] {
+        let tool = registry
+            .tool("gobby-metrics", name)
+            .unwrap_or_else(|| panic!("metrics tool {name} is missing"));
+        let schema = tool.input_schema();
+        assert_eq!(schema["type"], "object", "{name}");
+        assert_eq!(schema["properties"], properties, "{name}");
+        assert_eq!(schema["required"], json!([]), "{name}");
+        assert_eq!(routing.backend("gobby-metrics", name), Backend::Proxy);
+    }
+    Ok(())
 }
 
 #[test]
@@ -394,6 +551,63 @@ fn the_production_hook_registers_review_learning_on_proxy_with_only_the_six_tool
             .expect("the harness selects the six review-learning tools");
         for (key, backend) in table.entries() {
             let expected = if key.server == REVIEW_LEARNING {
+                Backend::Native
+            } else {
+                Backend::Proxy
+            };
+            assert_eq!(backend, expected, "{}:{}", key.server, key.tool);
+        }
+    }
+}
+
+#[cfg(unix)]
+const MERGE_TOOLS: [(&str, bool); 12] = [
+    ("merge_start", false),
+    ("merge_status", false),
+    ("merge_resolve", false),
+    ("merge_apply", false),
+    ("merge_abort", false),
+    ("probe_branch_protection", true),
+    ("analyze_merge_landscape", true),
+    ("predict_conflicts", true),
+    ("cherry_pick_into_worktree", false),
+    ("merge_subset", false),
+    ("verify_in_worktree", false),
+    ("inspect_merge_state", true),
+];
+
+#[cfg(unix)]
+#[test]
+fn the_production_gateway_registers_the_source_merge_catalog_on_proxy() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    let server = "gobby-merge";
+    let catalog: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/family_policy/catalog_src.json"
+    ))
+    .expect("source catalog");
+    let rows = catalog["tools"][server].as_array().expect("merge rows");
+    assert_eq!(rows.len(), MERGE_TOOLS.len());
+    assert_eq!(registry.tools(server).count(), rows.len());
+    let defaults = BackendTable::compiled_default(&registry);
+    let mut keys = Vec::new();
+    for (name, read_only) in MERGE_TOOLS {
+        assert!(
+            rows.iter()
+                .any(|row| row["server"] == server && row["tool"] == name)
+        );
+        let tool = registry.tool(server, name).expect("registered merge tool");
+        assert_eq!(tool.read_only(), read_only, "{name}");
+        assert_eq!(defaults.backend(server, name), Backend::Proxy);
+        keys.push(ToolKey::new(server, name));
+    }
+    #[cfg(unix)]
+    {
+        let policy: Arc<dyn PreDispatch> = Arc::new(AllowAll);
+        let selected = gobby_daemon::serve::backend_table(&registry, &keys, Some(policy))
+            .expect("select the merge tools");
+        for (key, backend) in selected.entries() {
+            let expected = if key.server == server {
                 Backend::Native
             } else {
                 Backend::Proxy
@@ -528,14 +742,24 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         "apply_agent_definition",
         "send_attachment",
         "get_attachment",
+        "send_message",
+        "get_inter_session_message",
+        "get_inter_session_messages",
         "can_spawn_agent",
         "evaluate_spawn",
+        "wait_for_agent",
+        "wait_for_output",
         "spawn_agent",
     ]));
     let backends = BackendTable::compiled_default(&registry);
     for (name, read_only) in [
         ("send_attachment", false),
         ("get_attachment", true),
+        ("send_message", false),
+        ("get_inter_session_message", true),
+        ("get_inter_session_messages", true),
+        ("wait_for_agent", false),
+        ("wait_for_output", true),
         ("spawn_agent", false),
     ] {
         let tool = registry.tool("gobby-agents", name).expect("agent tool");

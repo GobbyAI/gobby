@@ -15,7 +15,44 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(super) struct BarrierClassifier(pub(super) Arc<Pool>);
+#[derive(Default)]
+pub(crate) struct HookRecoveryPool(std::sync::RwLock<Option<Arc<Pool>>>);
+
+impl HookRecoveryPool {
+    pub(crate) fn publish(&self, pool: Option<Arc<Pool>>) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pool;
+    }
+
+    pub(crate) fn bind(self: &Arc<Self>, pool: Arc<Pool>) -> HookRecoveryPoolBinding {
+        self.publish(Some(pool));
+        HookRecoveryPoolBinding(Arc::clone(self))
+    }
+
+    fn get(&self) -> Option<Arc<Pool>> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Owned by `ActiveServices` for the lifetime of the published recovery pool.
+pub(crate) struct HookRecoveryPoolBinding(Arc<HookRecoveryPool>);
+
+impl Drop for HookRecoveryPoolBinding {
+    fn drop(&mut self) {
+        self.0.publish(None);
+    }
+}
+
+pub(super) struct BarrierClassifier(pub(super) Arc<HookRecoveryPool>);
+
+#[cfg(test)]
+#[path = "classification/lease_pool_tests.rs"]
+mod lease_pool_tests;
 
 impl NativeRecoveryStep for BarrierClassifier {
     fn run<'a>(
@@ -27,7 +64,11 @@ impl NativeRecoveryStep for BarrierClassifier {
             let drain = input
                 .drain
                 .ok_or_else(|| classification_error("missing drain fields"))?;
-            classify(&self.0, drain).await.map(StepOutput::Outcome)
+            let pool = self
+                .0
+                .get()
+                .ok_or_else(|| classification_error("recovery pool is unavailable"))?;
+            classify(&pool, drain).await.map(StepOutput::Outcome)
         })
     }
 }

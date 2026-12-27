@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::LiveConfig;
 use gobby_chat::ws_handoff::{
     FinishedHandoff, HandoffCompaction, HandoffCompactor, WebChatHandoffDispatcher,
@@ -237,19 +238,25 @@ struct ControlledTurn {
 }
 
 impl TurnHost for ControlledTurn {
-    fn resolve(&self, _conversation: &str, _session_hint: Option<&str>) -> Option<TurnIdentity> {
-        None
+    fn resolve<'a>(
+        &'a self,
+        _conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move { Ok(None) })
     }
 
-    fn prepare(&self, _request: &TurnRequest) -> Result<TurnSession, String> {
-        Ok(TurnSession {
-            config: LiveConfig::default(),
-            message_id: "fixture-message".into(),
-            session_ref: "fixture-project#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, _request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            Ok(TurnSession {
+                config: LiveConfig::default(),
+                message_id: "fixture-message".into(),
+                session_ref: "fixture-project#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -257,7 +264,7 @@ impl TurnHost for ControlledTurn {
         &'a self,
         _request: &'a TurnRequest,
         _output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async {
             self.started.notify_one();
             self.release.notified().await;
@@ -265,26 +272,30 @@ impl TurnHost for ControlledTurn {
                 sdk_session_id: "fixture-sdk-session".into(),
                 tool_calls_count: 0,
                 usage: None,
+                context_window: None,
+                duration_ms: None,
             })
         })
     }
 
-    fn end(&self, _target: &TurnIdentity, _reason: TurnEnd) -> Result<(), String> {
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move { Ok(()) })
     }
 }
 
 impl WsSender for ControlledTurn {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let frame: Value = serde_json::from_str(&text).expect("JSON reply");
-                if frame["type"] == "chat_stream" && frame["done"] == true {
-                    self.done.notify_one();
-                }
+        if let WsFrame::Text(text) = frame {
+            let frame: Value = serde_json::from_str(&text).expect("JSON reply");
+            if frame["type"] == "chat_stream" && frame["done"] == true {
+                self.done.notify_one();
             }
-            Ok(())
-        })
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {

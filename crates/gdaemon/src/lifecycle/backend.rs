@@ -1,12 +1,12 @@
 //! Native backend supervision for the runtime owner.
 
+#[cfg(unix)]
+use super::shutdown_intent::ExitReadHold;
 use super::{
     pid_file::PidFileClaim,
     stop::control::{StopControl, StopRequests},
-    worker_handshake::RunnerMode,
+    worker_handshake::{GenerationSource, RunnerMode},
 };
-#[cfg(unix)]
-use super::{shutdown_intent::ExitReadHold, worker_handshake::GenerationSource};
 use crate::lease::{ActiveDaemonLease, LeaseLoss, NamedGuard, NamedLock};
 use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot, OwnerTableError};
 use crate::lifecycle::recovery::driver::RecoveryDriver;
@@ -165,8 +165,7 @@ pub struct BackendSupervisor {
     wait: watch::Sender<Option<String>>,
     /// Which runner the spawned workers serve. Only Rust mode runs the handshake.
     mode: RunnerMode,
-    /// Assigns the generation of each worker session this supervisor spawns.
-    #[cfg(unix)]
+    /// Assigns generations to worker sessions and no-worker recovery rounds.
     generations: GenerationSource,
     /// A test's hold on the marker read after each exit; production sets none.
     #[cfg(unix)]
@@ -250,7 +249,6 @@ impl BackendSupervisor {
             state,
             wait,
             mode,
-            #[cfg(unix)]
             generations: GenerationSource::default(),
             #[cfg(unix)]
             exit_read_hold: None,
@@ -318,7 +316,6 @@ impl BackendSupervisor {
     }
 
     pub(crate) fn configure_epoch_retirement(&self, lease: &mut ActiveDaemonLease) {
-        // A no-worker runtime has no recovery progress to retire.
         if let Some(driver) = self.recovery_handle() {
             lease.require_retirement();
             driver.install_epoch_retirement(lease);
@@ -395,9 +392,15 @@ impl BackendSupervisor {
         self.mode
     }
 
+    pub(crate) fn native_cron_handlers(&self) -> Vec<&'static str> {
+        self.owners
+            .as_ref()
+            .map_or_else(Vec::new, |owners| owners.native_cron_handlers())
+    }
+
     /// The installed recovery driver, in Rust mode only. Every supervisor use of the driver goes
     /// through here, so a Python-mode supervisor never reaches it.
-    fn recovery_driver(&self) -> Option<&RecoveryDriver> {
+    pub(crate) fn recovery_driver(&self) -> Option<&RecoveryDriver> {
         self.recovery_handle().map(Arc::as_ref)
     }
 

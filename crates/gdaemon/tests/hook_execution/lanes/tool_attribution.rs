@@ -5,17 +5,19 @@
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, TurnComposer};
 use gobby_daemon::hook_handlers::composer::provider_recovery::WakeBinding;
+use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_workflows::engine::driver::{
     DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
@@ -27,8 +29,9 @@ use tokio::time::timeout;
 
 use super::super::claims;
 use super::super::{
-    Built, Delivery, EXTERNAL, HUB, Hub, Logs, NODE, NODE_PROJECT, PROJECT, Parts, Recorder,
-    SESSION, allow, binding, codex_port, node, run,
+    Built, Delivery, ENVELOPE, EXTERNAL, HUB, Hub, Logs, NODE, NODE_PROJECT, PROJECT, Parts,
+    Receipts, Recorder, Reply, SESSION, allow, binding, codex_port, node, prepared, run, staging,
+    with_receipts,
 };
 use super::tool::{CALL, Claimed, TASK, bash, denied, edit, git};
 
@@ -384,6 +387,63 @@ fn a_shell_call_without_its_receipt_records_nothing() -> Result<()> {
     Ok(())
 }
 
+/// RED (#27453). A live shell call whose file credit fails answers like every failed after-tool
+/// hook: the door is unavailable, so the hook client keeps the hook queued. That holds with a
+/// message waiting in the rule pass too, and no receipt takes the message. The same hook then
+/// credits the file and delivers the message once.
+#[test]
+fn a_failed_live_credit_keeps_its_hook_queued() -> Result<()> {
+    let mut seen = Vec::new();
+    for reply in [allow as Reply, staging as Reply] {
+        let claimed = Claimed::new("claude")?;
+        let input = bash("touch notes.txt");
+        let pre = claimed.claude("PreToolUse", "Bash", input.clone(), Some(CALL));
+        claimed.answer_with(allow, "pre-tool-use", pre)?;
+        claimed.write("notes.txt")?;
+        let mut admin = connect_readwrite_without_grant(claimed.hub.database.url())?;
+        admin.batch_execute(
+            "CREATE FUNCTION credit_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'credit refused'; END $$;
+             CREATE TRIGGER credit_fault BEFORE UPDATE ON session_variables FOR EACH ROW
+             WHEN (NEW.variables -> 'session_edited_files'
+                   IS DISTINCT FROM OLD.variables -> 'session_edited_files')
+             EXECUTE FUNCTION credit_fault()",
+        )?;
+        let receipts = Receipts::new(prepared);
+        let door = binding(
+            &claimed.hub,
+            with_receipts(&Recorder::new(reply), &receipts),
+        );
+        let post = claimed.claude("PostToolUse", "Bash", input, Some(CALL));
+        let delivery = Delivery::claude("post-tool-use", EpochScope::Local, post)
+            .header(SESSION)
+            .envelope(ENVELOPE);
+
+        let queued = matches!(
+            run(&door, &delivery)?,
+            Err(AdapterExecutionError::Unavailable { .. })
+        );
+        let taken = receipts.seen().len();
+        assert_eq!(claimed.edited()?, Value::Null, "the credit was refused");
+
+        admin.batch_execute("DROP TRIGGER credit_fault ON session_variables")?;
+        let answered = run(&door, &delivery)?.is_ok();
+        let messages = receipts
+            .seen()
+            .iter()
+            .filter(|receipt| receipt.staged_effects["pending_message_ids"] == json!(["m-1"]))
+            .count();
+        seen.push((queued, taken, answered, messages, claimed.edited()?));
+    }
+    assert_eq!(
+        seen,
+        [0, 1].map(|messages| (true, 0, true, messages, json!(["notes.txt"]))),
+        "kept queued, receipts of the failed try, answered later, deliveries of the message, \
+         credited files"
+    );
+    Ok(())
+}
+
 /// Admission keys a sender presets in its payload; only admitted processing sets them.
 fn preset(call: &mut Value, root: &str) {
     if let Some(call) = call.as_object_mut() {
@@ -544,6 +604,68 @@ fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn agy_current_write_attributes_only_an_admitted_path() -> Result<()> {
+    for (name, held) in [("held.rs", true), ("free.rs", false)] {
+        let claimed = Claimed::new("agy")?;
+        connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+            "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+             VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
+            &[&OTHER_TASK, &PROJECT, &SESSION],
+        )?;
+        claimed.hub.variables(
+            SESSION,
+            &json!({
+                "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
+                "task_selection_history": [
+                    {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
+                ],
+                "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {"held.rs": 100.0}}},
+            }),
+        )?;
+        let answer = |hook, envelope| -> Result<Map<String, Value>> {
+            let input = json!({
+                "conversationId": EXTERNAL,
+                "workspacePaths": [claimed.root],
+                "machine_id": HUB,
+                "tool_use_id": CALL,
+                "toolCall": {"name": "write_file", "args": {"Path": name, "Content": "fixture"}},
+            });
+            let delivery = Delivery::claude(hook, EpochScope::Local, input)
+                .source("agy")
+                .header(SESSION)
+                .envelope(envelope);
+            Ok(run(
+                &binding(&claimed.hub, Parts::with(&Recorder::new(allow))),
+                &delivery,
+            )?
+            .map_err(|error| anyhow::anyhow!("AGY delivery failed: {error:?}"))?
+            .response)
+        };
+
+        let pre = answer("PreToolUse", "n-1767225600000-agy-edit-pre")?;
+        assert_eq!(
+            pre.get("decision").and_then(Value::as_str) == Some("deny"),
+            held,
+            "{pre:?}"
+        );
+        if held {
+            assert!(
+                pre["reason"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("are live-attributed to #2")),
+                "{pre:?}"
+            );
+            assert_eq!(claimed.edited()?, Value::Null);
+        } else {
+            claimed.write(name)?;
+            answer("PostToolUse", "n-1767225600000-agy-edit-post")?;
+            assert_eq!(claimed.edited()?, json!([name]));
+        }
+    }
+    Ok(())
+}
+
 /// A native Codex shell write on the node, at `hook`.
 fn node_shell_call(hook: &str) -> Value {
     let mut call = json!({
@@ -566,6 +688,7 @@ fn node_shell_call(hook: &str) -> Value {
 #[test]
 fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
+    let trigger = Arc::new(EditTrigger::new());
     hub.session(SESSION, EXTERNAL, NODE, "codex", NODE_PROJECT)?;
     connect_readwrite_without_grant(hub.database.url())?.execute(
         "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
@@ -586,6 +709,7 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
         &hub,
         Parts {
             codex: Some(codex_port(&built)),
+            edit_trigger: Some(Arc::clone(&trigger)),
             ..Parts::with(&Recorder::new(allow))
         },
     );
@@ -633,6 +757,7 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
             .try_get::<_, String>(0)?,
     )?;
     assert_eq!(variables["task_edited_files"][TASK], Value::Null);
+    assert!(!trigger.is_ready(Instant::now()));
     let lines = logs.lines();
     assert!(
         lines.iter().any(|line| line.contains("WARN")

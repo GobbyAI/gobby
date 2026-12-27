@@ -674,6 +674,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         [
             "ai",
             "ai-embedding-switch",
+            "attention",
             "auth",
             "admin_lifecycle",
             "chat",
@@ -814,12 +815,14 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
     assert_eq!(
         scoped,
         [
+            "attention",
             "auth",
             "cron",
             "code_index",
             "health",
             "memory",
             "obs",
+            "pipelines",
             "projects",
             "providers",
             "rules",
@@ -844,6 +847,7 @@ fn families_list_holds_no_surface() {
         [
             "ai",
             "ai-embedding-switch",
+            "attention",
             "auth",
             "admin_lifecycle",
             "chat",
@@ -869,6 +873,7 @@ fn families_list_holds_no_surface() {
             "ui",
             "voice",
             "webhooks",
+            "mcp-registry",
         ]
     );
 }
@@ -1358,6 +1363,7 @@ fn activation_plan_excludes_surfaces() {
         [
             "ai",
             "ai-embedding-switch",
+            "attention",
             "auth",
             "admin_lifecycle",
             "chat",
@@ -1417,6 +1423,7 @@ async fn composition_preserves_startup() {
         [
             "ai",
             "ai-embedding-switch",
+            "attention",
             "auth",
             "admin_lifecycle",
             "chat",
@@ -1464,6 +1471,7 @@ async fn composition_preserves_startup() {
             [
                 "ai",
                 "ai-embedding-switch",
+                "attention",
                 "auth",
                 "admin_lifecycle",
                 "chat",

@@ -47,6 +47,17 @@ pub trait AdmissionPolicy: Send + Sync {
         task: &Value,
         evidence: &Evidence<'_>,
     ) -> Option<String>;
+
+    /// The installed agent definition name that should receive the claim for fresh evidence.
+    fn claim_handoff(
+        &self,
+        _definition: &Value,
+        _rules: &[Value],
+        _task: &Value,
+        _evidence: &Evidence<'_>,
+    ) -> Result<Option<String>, PolicyError> {
+        Ok(None)
+    }
 }
 
 /// The fields of a submitted attestation a closure rule's shape reads.

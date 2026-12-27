@@ -95,7 +95,7 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
     }
     let started = std::time::Instant::now();
     let deadline = Instant::now() + BUDGET;
-    let hook = hook_runtime::read(state.ctx.home());
+    let hook = hook_runtime::snapshot(&state.ctx);
     let internal = state.ctx.extension::<Arc<dyn InternalCall>>();
     let (python, hub) = join(
         python_reply(internal.as_deref().map(|call| &**call), parts, deadline),
@@ -118,7 +118,8 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
         }
     };
 
-    let verification = match state.ctx.extension::<Arc<dyn CodeIndexVerification>>() {
+    let verification_port = state.ctx.extension::<Arc<dyn CodeIndexVerification>>();
+    let verification = match &verification_port {
         Some(port) => port.verification().unwrap_or(Value::Null),
         None => body
             .get("postgres")
@@ -133,6 +134,20 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
     } else {
         Value::Null
     };
+    if verification_port.is_some() && verification["healthy"] == Value::Bool(false) {
+        let mut services = body
+            .remove("degraded_services")
+            .and_then(|value| match value {
+                Value::Array(services) => Some(services),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let service = json!("code_index_bm25");
+        if !services.contains(&service) {
+            services.push(service);
+        }
+        body.insert("degraded_services".to_owned(), Value::Array(services));
+    }
     let reply_postgres = body.get("postgres").and_then(Value::as_object);
     let dsn_host = reply_postgres
         .and_then(|postgres| postgres.get("dsn_host"))

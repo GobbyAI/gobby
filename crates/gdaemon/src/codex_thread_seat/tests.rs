@@ -46,6 +46,8 @@ struct Facts {
     table: Option<Vec<CodexProcess>>,
     /// `None` when the owner read fails.
     owner: Option<SeatOwner>,
+    /// The panes that show a TUI, by its pid. `None` when the read fails.
+    panes: Option<Vec<(u32, PaneBinding)>>,
     clear: Option<Seat>,
     scans: AtomicUsize,
 }
@@ -55,6 +57,7 @@ impl Facts {
         Self {
             table,
             owner: Some(SeatOwner::None),
+            panes: Some(Vec::new()),
             clear: None,
             scans: AtomicUsize::new(0),
         }
@@ -69,6 +72,20 @@ impl Facts {
 
     fn owned(self, owner: Option<SeatOwner>) -> Self {
         Self { owner, ..self }
+    }
+
+    /// The pane of `TUI` has this record, its times counted in seconds from the TUI's start.
+    fn bound(self, last: LastBound, created: f64, changed: f64) -> Self {
+        let start = seat(TUI).create_time;
+        let binding = PaneBinding {
+            last,
+            created: start + created,
+            changed: start + changed,
+        };
+        Self {
+            panes: Some(vec![(TUI, binding)]),
+            ..self
+        }
     }
 
     fn cleared(self, seat: Seat) -> Self {
@@ -98,6 +115,20 @@ impl ThreadSeatFacts for Facts {
         _seat: Seat,
     ) -> BoxFut<'a, Result<SeatOwner, DispatchError>> {
         Box::pin(async { self.owner.ok_or(DispatchError::SeamUnavailable) })
+    }
+
+    fn pane_binding<'a>(
+        &'a self,
+        _thread_id: &'a str,
+        seat: Seat,
+    ) -> BoxFut<'a, Result<Option<PaneBinding>, DispatchError>> {
+        Box::pin(async move {
+            let panes = self.panes.as_ref().ok_or(DispatchError::SeamUnavailable)?;
+            Ok(panes
+                .iter()
+                .find(|(pid, _)| *pid == seat.pid)
+                .map(|(_, binding)| *binding))
+        })
     }
 
     fn proves_clear<'a>(
@@ -351,5 +382,79 @@ async fn a_clear_takes_only_a_tui_on_the_threads_host() {
         let facts = Facts::of([process(TUI, argv)]).cleared(seat(TUI));
         let decision = decide(&facts, SeatHook::Clear, None).await;
         assert_eq!(decision, UNPROVEN, "{argv:?}");
+    }
+}
+
+/// R1 (PASS at RED, guard through the owner). The TUI resumed the thread, moved to another one
+/// with `/new` and was bound to it. The command line still names the first thread.
+#[tokio::test]
+async fn a_tui_that_moved_to_another_thread_is_no_seat_of_its_first() {
+    let facts = Facts::of([resumes(TUI)])
+        .owned(Some(SeatOwner::Recorded))
+        .bound(LastBound::Another, -60.0, 5.0);
+    for hook in [SeatHook::Start, SeatHook::Prompt] {
+        assert_eq!(decide(&facts, hook, None).await, UNPROVEN, "{hook:?}");
+    }
+}
+
+/// R2 (FAIL at RED: proven). The other thread has ended or records another TUI, so no row owns
+/// this one. The pane's own record still says that the TUI moved on after it started. A change at
+/// the very start time is unclear and refuses too.
+#[tokio::test]
+async fn a_pane_bound_elsewhere_since_the_tui_started_is_no_seat() {
+    for changed in [5.0, 0.0] {
+        let facts = Facts::of([resumes(TUI)]).bound(LastBound::Another, -60.0, changed);
+        let decision = decide(&facts, SeatHook::Prompt, None).await;
+        assert_eq!(decision, UNPROVEN, "changed {changed} s after the start");
+    }
+}
+
+/// R3 (PASS at RED, guard). Two TUIs that name the thread prove neither, whatever their panes say.
+#[tokio::test]
+async fn two_tuis_that_resume_one_thread_are_both_refused() {
+    let facts = Facts::of([resumes(TUI), resumes(SECOND)]).bound(LastBound::ThisThread, -60.0, 5.0);
+    let decision = decide(&facts, SeatHook::Prompt, None).await;
+    assert_eq!(decision, UNPROVEN);
+}
+
+/// R4 (PASS at RED, guard). The pane was last bound to the thread itself, or to another session
+/// only before the TUI started, or never while it existed before the TUI. A TUI outside every
+/// pane has no record that could speak against it.
+#[tokio::test]
+async fn a_pane_record_that_fits_the_command_line_keeps_the_seat() {
+    let fitting = [
+        (LastBound::ThisThread, -60.0, 5.0),
+        (LastBound::Another, -60.0, -5.0),
+        (LastBound::Nobody, -60.0, 5.0),
+    ];
+    for (last, created, changed) in fitting {
+        let facts = Facts::of([resumes(TUI)]).bound(last, created, changed);
+        let decision = decide(&facts, SeatHook::Prompt, None).await;
+        assert_eq!(decision, proven(TUI), "{last:?}");
+    }
+    let outside = Facts::of([resumes(TUI)]);
+    let decision = decide(&outside, SeatHook::Prompt, None).await;
+    assert_eq!(decision, proven(TUI), "outside every pane");
+}
+
+/// R5 (FAIL at RED: proven). A record that cannot be read may name another session.
+#[tokio::test]
+async fn an_unreadable_pane_record_refuses() {
+    let facts = Facts {
+        panes: None,
+        ..Facts::of([resumes(TUI)])
+    };
+    let decision = decide(&facts, SeatHook::Prompt, None).await;
+    assert_eq!(decision, UNPROVEN);
+}
+
+/// R7 (FAIL at RED: proven). A pane row made after the TUI started and never bound since cannot
+/// say what the TUI did before. The same start time is unclear and refuses too.
+#[tokio::test]
+async fn a_pane_record_younger_than_its_tui_refuses() {
+    for created in [5.0, 0.0] {
+        let facts = Facts::of([resumes(TUI)]).bound(LastBound::Nobody, created, created);
+        let decision = decide(&facts, SeatHook::Prompt, None).await;
+        assert_eq!(decision, UNPROVEN, "created {created} s after the start");
     }
 }

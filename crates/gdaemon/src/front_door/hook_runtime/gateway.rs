@@ -428,11 +428,8 @@ impl GatewayPolicy {
             .await;
         match rows {
             Ok(rows) => rows.into_iter().next(),
-            Err(error) => {
-                tracing::warn!(
-                    "Failed to load session {session_id} for tool event; source will remain \
-                     unknown: {error}"
-                );
+            Err(_) => {
+                tracing::warn!(%session_id, "Failed to load session for tool event; source will remain unknown");
                 None
             }
         }

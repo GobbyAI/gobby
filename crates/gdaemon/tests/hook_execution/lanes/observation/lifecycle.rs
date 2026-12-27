@@ -25,6 +25,7 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
     UnboundAdapterExecution,
 };
+use gobby_sessions::approval_policy::AdmittedWrite;
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::HookResponse;
@@ -148,6 +149,7 @@ fn outcome(response: Map<String, Value>) -> AdapterOutcome {
         evaluated: true,
         credential: None,
         hold: None,
+        notice: None,
     }
 }
 
@@ -651,6 +653,56 @@ fn the_door_admits_the_trusted_lifecycle_identity_over_payload_fields() -> Resul
         Some(PROJECT),
         "the rules read the trusted project"
     );
+    Ok(())
+}
+
+const PLAN_FILE: &str = "/fixture/project/.gobby/plans/a.md";
+
+fn plan_write() -> AdmittedWrite {
+    AdmittedWrite {
+        targets: vec![PLAN_FILE.into()],
+        is_plan: true,
+    }
+}
+
+fn admitting() -> Result<DriverOutcome, DriverError> {
+    Ok(decided(HookResponse {
+        plan_write: Some(plan_write()),
+        ..HookResponse::default()
+    }))
+}
+
+/// The rules judge a tool call in the chat's own mode, and what the rule pass noted about a
+/// plan write reaches the chat beside the answer. The payload names neither.
+#[test]
+fn a_tool_call_carries_the_chats_mode_in_and_the_plan_write_note_out() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    for (reply, noted) in [(admitting as fn() -> _, Some(plan_write())), (allow, None)] {
+        let pass = Recorder::new(reply);
+        let door: Arc<dyn AdapterExecution> = Arc::new(binding(&hub, Parts::with(&pass)));
+        let mut session = chat_session("claude")?;
+        session.chat_mode = Some("plan".to_owned());
+        let mut data = tool_data();
+        data.insert("chat_mode".to_owned(), json!("bypass"));
+        data.insert("plan_write".to_owned(), json!(["/fixture/forged.md"]));
+        let answered = evaluate(
+            &port(&hub, door)?,
+            &session,
+            LifecycleEvent::BeforeTool,
+            data,
+            soon(),
+        )?;
+        let seen = pass
+            .seen()
+            .ok_or_else(|| anyhow!("the door's rule pass ran"))?;
+        assert_eq!(seen.chat, [Some(json!("web_chat")), Some(json!("plan"))]);
+        assert_eq!(answered.plan_write, noted);
+        let LifecycleDecision::Response(response) = &answered.decision else {
+            return Err(anyhow!("the pass answers: {:?}", answered.decision));
+        };
+        assert!(!response.contains_key("plan_write"), "{response:?}");
+    }
     Ok(())
 }
 

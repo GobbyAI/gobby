@@ -2,7 +2,7 @@
 //! no run, so it is never recorded as a completion.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
@@ -15,13 +15,14 @@ use gobby_core::postgres_pool::Pool;
 use gobby_sessions::stop::count_active_waits;
 use gobby_sessions::transcript_service::{TranscriptHost, activity_counts};
 use gobby_terminals::SpawnOwners;
+use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::incomplete_step::{IncompleteStepWorkflow, incomplete_step};
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use crate::hook_handlers::composer::end_ports::EndDecision;
+use crate::hook_handlers::composer::end_ports::{EndDecision, EndDecisionError};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 
 /// Where the facts outside the hub come from.
@@ -32,6 +33,8 @@ pub(super) struct FactSources<'a, S> {
     pub(super) config: &'a ConfigEpoch,
     pub(super) spawns: &'a S,
     pub(super) tool_classes: &'a ToolClassPolicy,
+    /// When a queued end stops waiting for the transcript's count.
+    pub(super) cutoff: Option<Instant>,
 }
 
 /// Python's bound on counting the transcript (`session_coordinator.py:603`).
@@ -95,9 +98,16 @@ pub(super) async fn decide<S: SpawnOwners>(
     let run_counters = [row.try_get("run_tools")?, row.try_get("run_turns")?];
     let session_counters = [row.try_get("session_tools")?, row.try_get("session_turns")?];
     // The transcript can only raise the counters. Without it a run whose rows show no activity
-    // fails, as in Python, so one that cannot be read never completes a run.
+    // fails, as in Python, so one that cannot be read never completes a run. A count that the
+    // replay's own cutoff ended says nothing about the activity.
     let counts = activity_counts(sources.transcripts, Some(sources.config), owner.session);
-    let transcript_counters = match tokio::time::timeout(TRANSCRIPT_WAIT, counts).await {
+    let left = sources
+        .cutoff
+        .map(|cutoff| cutoff.saturating_duration_since(Instant::now()))
+        .filter(|left| *left < TRANSCRIPT_WAIT);
+    let counted = tokio::time::timeout(left.unwrap_or(TRANSCRIPT_WAIT), counts).await;
+    let transcript_cut = left.is_some() && counted.is_err();
+    let transcript_counters = match counted {
         Ok(Ok(counts)) => counts,
         Ok(Err(_)) | Err(_) => {
             tracing::warn!(session = %owner.session, "SessionEnd could not count the transcript");
@@ -114,6 +124,7 @@ pub(super) async fn decide<S: SpawnOwners>(
         run_counters,
         session_counters,
         transcript_counters,
+        transcript_cut,
         attested_turns,
         closed_task,
         incomplete_step: step.as_ref().map(|step| IncompleteStep {
@@ -164,7 +175,10 @@ async fn unfinished_step<S: SpawnOwners>(
         .transaction(None, async |txn| {
             incomplete_step(txn, session, &variables, sources.tool_classes)
                 .await
-                .map_err(|_| anyhow::anyhow!("the step workflow could not be read"))
+                .map_err(|error| match error {
+                    DriverError::InputUnavailable => EndDecisionError::InvalidStepSnapshot.into(),
+                    _ => anyhow::anyhow!("the step workflow could not be read"),
+                })
         })
         .await
 }

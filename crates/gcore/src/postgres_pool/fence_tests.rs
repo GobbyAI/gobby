@@ -3,12 +3,15 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio_postgres::NoTls;
 
 use super::*;
 use crate::postgres_pool::{DedicatedSession, PoolSettings, TransactionError};
 use crate::write_fence::{StaleAuthority, WriteFence};
+
+#[path = "fence_tests/lost_mark.rs"]
+mod lost_mark;
 
 fn database_url() -> Option<String> {
     match gobby_test_support::hub_guard::database_url_with_env(&|name| std::env::var(name).ok()) {
@@ -371,11 +374,21 @@ async fn captured_binding_survives_a_rebind() -> Result<()> {
     let scratch = Scratch::open(&url, true).await?;
     let pool = scratch.pool()?.with_fence(scratch.fence(1));
     let admitted = pool.capture_fence();
+    pool.rebind_fence(scratch.fence(1));
+    assert!(admitted.is_current_for(&pool), "the same fence, bound anew");
 
     scratch.rotate(2).await?;
     pool.rebind_fence(scratch.fence(2));
-    let old = admitted.scope(insert(&pool, "old-request")).await;
+    assert!(!admitted.is_current_for(&pool), "bound to a later epoch");
+    let old = admitted.clone().scope(insert(&pool, "old-request")).await;
     let new = insert(&pool, "new-request").await;
+    pool.rebind_fence(scratch.fence(1));
+    pool.revoke_fence();
+    assert!(!admitted.is_current_for(&pool), "revoked");
+    assert!(
+        !pool.capture_fence().is_current_for(&pool),
+        "a capture of a revoked binding is never current"
+    );
 
     assert_eq!(
         stale(old),
@@ -718,6 +731,84 @@ async fn fenced_transaction_refuses_an_unarmed_pool_before_its_checkout() -> Res
     );
     assert_eq!(connections, 0, "no connection was opened");
     assert!(written.is_empty(), "nothing was written: {written:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fenced_transaction_bounded_refuses_an_unarmed_pool_before_its_checkout() -> Result<()> {
+    let url = database_url().context("requires isolated test hub")?;
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = scratch.pool()?;
+    let deadline = tokio::time::Instant::now() + BOUNDED;
+
+    let refused = pool
+        .fenced_transaction_bounded(deadline, None, async |txn| {
+            txn.execute("INSERT INTO writes (id) VALUES ('unarmed')", &[])
+                .await
+        })
+        .await;
+
+    let connections = pool.status().size;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+    assert!(
+        matches!(refused, Err(TransactionError::Unfenced)),
+        "an unarmed pool is refused: {refused:?}"
+    );
+    assert_eq!(connections, 0, "no connection was opened");
+    assert!(written.is_empty(), "nothing was written: {written:?}");
+    Ok(())
+}
+
+/// The body spends 1.5 of its 2 s on the server, then waits for a lock nobody releases: the
+/// wait gets the 0.5 s left, not a fresh limit.
+#[tokio::test]
+async fn fenced_transaction_bounded_ends_a_later_wait_at_the_same_deadline() -> Result<()> {
+    let url = database_url().context("requires isolated test hub")?;
+    let scratch = Scratch::open(&url, true).await?;
+    let pool = named_pool(&scratch, "gobby-gdaemon-fence-body-deadline")?;
+    let (holder, connection) = tokio_postgres::connect(&scratch.pool_url, NoTls).await?;
+    tokio::spawn(connection);
+    let key = i64::from_str_radix(&scratch.token[..15], 16)?;
+    holder.batch_execute("BEGIN").await?;
+    holder
+        .query_one("SELECT pg_advisory_xact_lock($1)", &[&key])
+        .await?;
+
+    let mut waited = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        pool.fenced_transaction_bounded(deadline, None, async |txn| {
+            txn.execute("INSERT INTO writes (id) VALUES ('late')", &[])
+                .await?;
+            txn.execute("SELECT pg_sleep(1.5)", &[]).await?;
+            let started = Instant::now();
+            let ended = txn
+                .execute("SELECT pg_advisory_xact_lock($1)", &[&key])
+                .await;
+            waited = Some(started.elapsed());
+            ended
+        }),
+    )
+    .await;
+    holder.batch_execute("ROLLBACK").await?;
+    let written = scratch.written().await?;
+    scratch.close().await?;
+
+    let refused = match &outcome {
+        Ok(Err(TransactionError::Server(error))) => error
+            .code()
+            .is_some_and(|code| ["55P03", "57014"].contains(&code.code())),
+        Ok(Err(TransactionError::DeadlinePassed)) => true,
+        _ => false,
+    };
+    assert!(refused, "{outcome:?}");
+    assert!(
+        waited.is_none_or(|waited| waited < Duration::from_millis(1_500)),
+        "{waited:?}"
+    );
+    assert!(written.is_empty(), "{written:?}");
     Ok(())
 }
 

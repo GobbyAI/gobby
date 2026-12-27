@@ -1,5 +1,47 @@
 use super::*;
 
+#[test]
+fn agy_argv_preserves_requested_terminal_lifetime() -> Result<()> {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/node_launch/corpus.json"
+    ))?;
+    let cases = corpus["cases"].as_array().context("the launch corpus")?;
+    let case = cases
+        .iter()
+        .find(|case| case["name"] == "agy-fresh")
+        .context("an AGY launch case")?;
+    let mut payload: SpawnPayload = serde_json::from_value(case["inputs"]["payload"].clone())?;
+    payload.prompt = "--literal prompt".into();
+    payload.model = Some("gemini-2.5-flash".into());
+    payload.reasoning_effort = Some("high".into());
+    for (mode, prompt_flag) in [
+        (None, "--print"),
+        (Some("one_shot"), "--print"),
+        (Some("unknown"), "--print"),
+        (Some("interactive"), "--prompt-interactive"),
+    ] {
+        payload.execution_mode = mode.map(str::to_owned);
+        assert_eq!(
+            agy_argv(&payload, Path::new("/fixture/seat")),
+            [
+                "agy",
+                "--dangerously-skip-permissions",
+                "--add-dir",
+                "/fixture/seat",
+                "--model",
+                "gemini-2.5-flash",
+                "--effort",
+                "high",
+                prompt_flag,
+                "--literal prompt",
+                "--sandbox=false",
+            ],
+            "{mode:?}"
+        );
+    }
+    Ok(())
+}
+
 /// R7 of plan 27203 (PASS at RED, guard). A Codex seat Gobby launches, fresh or resumed, runs its
 /// own app-server, so its hooks never come from a shared host. #27206 changes this on purpose.
 #[test]

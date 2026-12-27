@@ -9,7 +9,7 @@ use minijinja::machinery::{Span, parse};
 use minijinja::syntax::SyntaxConfig;
 
 use super::sandbox::{self, py_type_name};
-use super::{CompileError, LiteralPattern, RegexFilter, TemplateMode};
+use super::{CompileError, LiteralPattern, RegexFilter, RenderError, TemplateMode};
 
 fn parse_source(source: &str) -> Result<Stmt<'_>, CompileError> {
     parse(source, "<template>", SyntaxConfig::default())
@@ -203,6 +203,45 @@ pub(super) fn check_names(source: &str, mode: TemplateMode) -> Result<(), Compil
         }
     });
     unknown.map_or(Ok(()), |detail| Err(CompileError::UnknownName(detail)))
+}
+
+pub(super) fn check_untrusted_output(source: &str, fields: &[&str]) -> Result<(), RenderError> {
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let root = parse_source(source).map_err(|error| RenderError::Template(error.to_string()))?;
+    let Stmt::Template(template) = root else {
+        return Err(RenderError::Template(
+            "Expected a prompt template".to_owned(),
+        ));
+    };
+    for statement in &template.children {
+        // Only top-level emission leaves the protected output outside any capture
+        // or transformation. The filter must be the last operation on the value.
+        if let Stmt::EmitExpr(output) = statement
+            && let Expr::Filter(filter) = &output.expr
+            && filter.name == "untrusted"
+            && filter.expr.is_some()
+            && filter.args.is_empty()
+        {
+            continue;
+        }
+        let mut unguarded = None;
+        walk_stmt(statement, &mut |expression| {
+            if unguarded.is_none()
+                && let Expr::Var(variable) = expression
+                && fields.contains(&variable.id)
+            {
+                unguarded = Some(variable.id);
+            }
+        });
+        if let Some(field) = unguarded {
+            return Err(RenderError::Security(format!(
+                "Prompt field {field:?} must be emitted through the outermost untrusted filter"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The bare names a template calls, and the names its macros define.

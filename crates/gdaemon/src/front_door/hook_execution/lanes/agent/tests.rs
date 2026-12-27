@@ -83,7 +83,7 @@ fn pool(url: &str) -> Result<Arc<Pool>> {
     )?))
 }
 
-async fn database() -> Result<(RunDatabase, Arc<Pool>)> {
+pub(super) async fn database() -> Result<(RunDatabase, Arc<Pool>)> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     anyhow::ensure!(

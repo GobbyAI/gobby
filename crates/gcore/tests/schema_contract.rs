@@ -18,18 +18,18 @@ fn embedded_assets_publish_a_complete_schema_identity() {
     assert_eq!(identity.runner_protocol_version, RUNNER_PROTOCOL_VERSION);
     assert_eq!(identity.baseline.version, BASELINE_VERSION);
     assert_eq!(identity.baseline.checksum, BASELINE_CHECKSUM);
-    assert_eq!(identity.latest_asset.version, 514);
+    assert_eq!(identity.latest_asset.version, 518);
     assert_eq!(
         identity.latest_asset.filename,
-        "514_cron_run_output_metadata.sql"
+        "518_pending_session_end.sql"
     );
     assert_eq!(
         identity.latest_asset.checksum,
-        "f9f9a8a58bc0a3d3f2853326a6b52ebc64815aa1cb96385b6bd2c1046a7b5fee"
+        "17a13817a3c16a8841c724f570071e15a1a6f6e50e254335cf0fa602921cff5d"
     );
     assert_eq!(
         identity.root_hash,
-        "af0039914692bbf2312b9b13bae8f6ceec865479321e4c025cf48f06ddb40d57"
+        "a43e8eed2b57f970cf51386b4d3e1f9a2ddcbd894102545269ed04e07f45036d"
     );
 
     let _public_runner_type = std::any::type_name::<SchemaRunner<'static>>();

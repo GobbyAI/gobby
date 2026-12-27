@@ -1089,9 +1089,7 @@ async fn get_tool_schema_of_a_native_tool_answers_the_registry_schema_and_record
     assert_eq!(
         messages,
         [
-            format!(
-                "fixture-native:second_tool not recorded for session {CALLER_SESSION}: the caller session id is not a session UUID"
-            ),
+            format!("was not recorded session_id={CALLER_SESSION}"),
             "fixture-native:first_tool not recorded: the session went stale".to_owned(),
         ]
     );

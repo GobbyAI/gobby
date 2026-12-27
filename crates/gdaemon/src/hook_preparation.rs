@@ -414,8 +414,8 @@ impl<'a> HookPreparationOwner<'a> {
         let task = match result {
             Ok(Some(task)) => task,
             Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(%error, "Failed to resolve active task");
+            Err(_) => {
+                tracing::warn!("Failed to resolve active task");
                 return;
             }
         };

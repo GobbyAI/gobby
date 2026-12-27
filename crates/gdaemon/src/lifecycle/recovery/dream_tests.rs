@@ -132,6 +132,14 @@ impl Process {
     }
 
     async fn prepare(db: &RunDatabase) -> Self {
+        Self::prepare_with_recovery(db, ORDER, |_| {}).await
+    }
+
+    async fn prepare_with_recovery(
+        db: &RunDatabase,
+        order: &'static [SlotSpec],
+        register: impl FnOnce(&RecoveryRegistry),
+    ) -> Self {
         let pool = Arc::new(
             Pool::build(
                 db.url(),
@@ -144,6 +152,7 @@ impl Process {
             .expect("build private pool"),
         );
         let registry = RecoveryRegistry::default();
+        register(&registry);
         let progress = RecoveryProgress::new();
         let mut extensions = Extensions::new();
         extensions.insert(registry.clone());
@@ -178,7 +187,7 @@ impl Process {
         ));
         assert!(family.bind_dream_http(Arc::clone(&service)));
         let driver = Arc::new(RecoveryDriver::new(
-            ORDER,
+            order,
             registry.freeze(),
             Vec::new(),
             context.clone(),
@@ -634,3 +643,6 @@ async fn a_respawn_keeps_a_live_dream_run_and_a_new_process_interrupts_it() {
     assert_eq!(second.status(live).await, "interrupted");
     assert!(second.claims_dreams(), "the new process reconciled");
 }
+
+#[path = "no_worker_memory_tests.rs"]
+mod no_worker_memory_tests;

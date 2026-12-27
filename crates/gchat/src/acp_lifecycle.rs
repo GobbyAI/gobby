@@ -49,10 +49,10 @@ pub struct WorkspacePaths {
     pub registered_roots: Vec<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteOutcome {
     Deleted,
-    Referenced,
+    Expired(Map<String, Value>),
     Missing,
 }
 
@@ -105,7 +105,8 @@ pub trait AcpLifecycleHost: Send + Sync {
     ) -> BoxFut<'a, Result<(), LifecycleError>>;
     /// Use the canonical expiry transition, including its existing event publication.
     fn expire<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<AcpSession>, LifecycleError>>;
-    /// Use the canonical delete transition. Only a referencing FK maps to `Referenced`.
+    /// Delete or expire a referenced session in one transaction. `Expired` contains the
+    /// wire row read after expiry in that transaction.
     fn delete<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<DeleteOutcome, LifecycleError>>;
 }
 
@@ -167,9 +168,7 @@ async fn apply(
             DeleteOutcome::Deleted => {
                 Ok(json!({"session": session.wire, "disposition": "deleted"}))
             }
-            DeleteOutcome::Referenced => {
-                Ok(json!({"session": expire(host, session).await?, "disposition": "expired"}))
-            }
+            DeleteOutcome::Expired(wire) => Ok(json!({"session": wire, "disposition": "expired"})),
             DeleteOutcome::Missing => Err(LifecycleError::SessionNotFound(id.into())),
         },
     }

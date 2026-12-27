@@ -18,9 +18,12 @@
 mod acks;
 mod barrier;
 mod classification;
+pub(crate) use classification::{HookRecoveryPool, HookRecoveryPoolBinding};
 pub(crate) mod periodic;
 mod registration;
 mod replay_binding;
+pub mod session_end;
+mod unrun;
 
 pub use acks::AckWait;
 pub(crate) use periodic::record_dispatch_settled;
@@ -28,7 +31,9 @@ pub(crate) use replay_binding::replay_target;
 
 use crate::{
     hook_receipt_ack::{ReceiptAck, ReceiptAckOutcome},
-    hook_spool::{self, DrainClaim, SpoolIdentity, hook_paths, prepare_drain, read_bytes},
+    hook_spool::{
+        self, DrainClaim, SpoolIdentity, hook_paths, prepare_drain, read_bytes, spool_gone,
+    },
 };
 use anyhow::{Context, Result};
 use gobby_core::{
@@ -126,6 +131,8 @@ pub enum DispatchOutcome {
     Duplicate,
     /// 401.
     AuthRejected,
+    /// A conclusively stale or permanently invalid end was refused before any end effect.
+    Archived(&'static str),
     /// 403 `hook_machine_mismatch`.
     MachineMismatch,
     /// The session's admission timed out; its later envelopes wait for the next pass.
@@ -175,12 +182,26 @@ impl ReplayBinding {
 /// the dispatcher finalized the envelope's marker, so a pass that fails after it never
 /// dispatches the hook again.
 pub trait ReplayDispatch: Send + Sync {
+    fn recover_end(&self, _end: session_end::PendingEnd) -> BoxFut<'_, DispatchOutcome> {
+        Box::pin(async { DispatchOutcome::Failed })
+    }
     fn dispatch<'a>(
         &'a self,
         envelope_id: &'a str,
         envelope: &'a Value,
         binding: ReplayBinding,
     ) -> BoxFut<'a, DispatchOutcome>;
+
+    /// Closes the call that a superseded after-tool hook proves ended, under the same mutation
+    /// scope, without running the hook. `Ok` also covers a hook that closes nothing; an error
+    /// keeps the envelope queued.
+    fn close_archived<'a>(
+        &'a self,
+        _envelope: &'a Value,
+        _binding: ReplayBinding,
+    ) -> BoxFut<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// The native step for `RecoverySlot::HookInboxDrain`. Its passes run in tasks it owns, so
@@ -373,6 +394,7 @@ impl Core {
                 ),
             }
         }
+        self.recover_orphaned_ends(attempt, hub.id).await?;
         if let Some(attempt) = attempt {
             if self.stopping() {
                 return Err(ordinary("the drain is stopping"));
@@ -520,8 +542,18 @@ impl Core {
                 return Ok(0);
             }
         };
-        let outcome = match binding {
-            Ok(binding) => {
+        let marked = match binding {
+            Ok(binding)
+                if unrun::event_type(map) == "session_end"
+                    && text(map.get("response_capability")) == Some("hook-response.v1") =>
+            {
+                self.marked_end(id, binding, live, attempt).await?
+            }
+            _ => None,
+        };
+        let outcome = match (binding, marked) {
+            (_, Some(outcome)) => outcome,
+            (Ok(binding), None) => {
                 let request = ReplayRequest {
                     envelope_id: id,
                     envelope: map,
@@ -529,12 +561,30 @@ impl Core {
                     processed,
                     live,
                 };
-                let disposition =
+                let decision =
                     decide_admitted_replay(&self.pool, hub.id, request, binding.mutation_scope())
-                        .await
-                        .disposition;
+                        .await;
+                let disposition = decision.disposition;
                 if disposition != "execute" {
-                    return self.apply(id, path, disposition, &identity, attempt).await;
+                    // The call closes before the file moves, so a crash between them retries.
+                    if disposition == "archived" && unrun::event_type(map) == "after_tool" {
+                        self.check_periodic(attempt)?;
+                        let closed = self.dispatch.close_archived(&envelope, binding).await;
+                        if closed.is_err() {
+                            unrun::log_unclosed(map, age);
+                            return Ok(0);
+                        }
+                    }
+                    let settled = self
+                        .apply(id, path, disposition, &identity, attempt)
+                        .await?;
+                    // An unlink settles nothing, so its file tells whether it went.
+                    if settled > 0
+                        || disposition == "unlink" && matches!(spool_gone(path)(), Ok(true))
+                    {
+                        unrun::log_unrun(&decision, map, age, binding.session);
+                    }
+                    return Ok(settled);
                 }
                 if hub.admits(text(
                     map.get("input_data")
@@ -548,10 +598,12 @@ impl Core {
                     DispatchOutcome::MachineMismatch
                 }
             }
-            Err(DispatchOutcome::AuthRejected | DispatchOutcome::MachineMismatch) if processed => {
+            (Err(DispatchOutcome::AuthRejected | DispatchOutcome::MachineMismatch), None)
+                if processed =>
+            {
                 return self.apply(id, path, "unlink", &identity, attempt).await;
             }
-            Err(outcome) => outcome,
+            (Err(outcome), None) => outcome,
         };
         self.check_periodic(attempt)?;
         match outcome {
@@ -600,12 +652,16 @@ impl Core {
                 }
                 Ok(0)
             }
-            DispatchOutcome::AuthRejected => {
+            disposition @ (DispatchOutcome::AuthRejected | DispatchOutcome::Archived(_)) => {
                 // Python order: quarantine, then release the processing claim by id once the
                 // file has moved; a file the dispatcher replaced keeps both.
                 let expected = self.ledger.marker(id).await.fatal()?;
                 self.check_periodic(attempt)?;
-                if !quarantine(path, "replay_auth_rejected", &identity).await? {
+                let reason = match disposition {
+                    DispatchOutcome::Archived(reason) => reason,
+                    _ => "replay_auth_rejected",
+                };
+                if !quarantine(path, reason, &identity).await? {
                     return Ok(0);
                 }
                 self.check_periodic(attempt)?;
@@ -927,16 +983,6 @@ fn restore_python_claim(inbox: &Path, path: &Path) -> io::Result<bool> {
 
 /// No test races the hub drain's spool boundaries.
 fn boundary(_path: &Path, _boundary: &'static str) {}
-
-/// A marker guard that holds only once the spool file at `path` is gone.
-fn spool_gone(path: &Path) -> impl FnOnce() -> io::Result<bool> + Send + 'static {
-    let path = path.to_owned();
-    move || match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Ok(_) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
 
 async fn unlink(path: &Path, identity: &SpoolIdentity) -> Result<bool> {
     hook_spool::unlink(path, identity, boundary).await

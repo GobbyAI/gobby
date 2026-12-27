@@ -18,6 +18,7 @@ mod activity;
 mod authority;
 mod delegation;
 mod escalation;
+mod pipeline_recovery;
 mod session_claim;
 
 pub use activity::SessionActivity;
@@ -29,6 +30,7 @@ pub(crate) use escalation::{
     EscalationOutcome, ParentNotice, TaskEscalation, de_escalate_claimed, escalate_claimed,
     escalate_landing,
 };
+pub use pipeline_recovery::{pipeline_session_is_live, release_stale_pipeline_claim};
 pub(crate) use session_claim::{SessionClaim, claim_for_session};
 
 /// How the claim treats a current owner.
@@ -742,7 +744,7 @@ pub(crate) async fn reopen_claimed(
 /// too, so it takes this lock as well.
 /// The absent row cannot be held by the session's advisory lock instead, because not every first
 /// insert takes it (src/gobby/sessions/handoff.py:429-469 inserts under the sessions row lock).
-pub(super) struct ClaimedTransition;
+pub(crate) struct ClaimedTransition;
 
 impl LockTarget for ClaimedTransition {
     /// Below every other target, so it is always the first a transition takes.
