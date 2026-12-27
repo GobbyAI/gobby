@@ -201,7 +201,7 @@ async fn turns_until(ready: impl Fn() -> bool) -> bool {
     ready()
 }
 
-async fn settle() {
+pub(crate) async fn settle() {
     for _ in 0..TURNS {
         yield_now().await;
     }
@@ -975,6 +975,28 @@ pub(crate) async fn call_around_loss<T>(
     };
     assert_eq!(busy.await.expect("the busy call ends"), Ok(Value::Null));
     (answer, rig.worker.ops().split_off(1))
+}
+
+/// Takes every place in the queue behind one frame in flight. The rig's first answer must be held.
+pub(crate) async fn fill_queue(rig: &Rig) {
+    drop(spawn_invoke(&rig.ops, PROBE_OP, FAR));
+    assert!(turns_until(|| rig.worker.ops().len() == 1).await);
+    for _ in 0..QUEUE_DEPTH {
+        queue_one(rig).await;
+    }
+    assert!(refuses_a_place(rig), "every place is taken");
+}
+
+/// Queues one more call and leaves it there.
+pub(crate) async fn queue_one(rig: &Rig) {
+    drop(spawn_invoke(&rig.ops, PROBE_OP, FAR));
+    settle().await;
+}
+
+/// Whether the exchange refuses a call at once because no place is free.
+pub(crate) fn refuses_a_place(rig: &Rig) -> bool {
+    let call = rig.ops.invoke(PROBE_OP, json!({}), Instant::now() + FAR);
+    futures_util::FutureExt::now_or_never(call) == Some(Err(OpError::Unwritten))
 }
 
 /// Runs `call` until it waits for `table`, then `lose`s the lease and lets it go on.
