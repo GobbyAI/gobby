@@ -23,6 +23,15 @@ pub async fn read(
     tx.query_opt_as(&sql, &[&session, &project]).await
 }
 
+/// Read the chat row for preparation. The marker bit is inert until Clear is wired.
+pub async fn read_for_prepare(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    project: Uuid,
+) -> Result<Option<(SessionRow, bool)>, TransactionError> {
+    Ok(read(tx, session, project).await?.map(|row| (row, false)))
+}
+
 /// Lock the current web-chat row for a turn's storage operation.
 /// The caller must also verify that the live session and turn still own the write.
 pub async fn lock_turn_row(
@@ -83,10 +92,21 @@ pub async fn approve(
     Ok(true)
 }
 
+/// Storage entry point for Clear. It refuses until marker writes are implemented.
+pub async fn clear(
+    _tx: &Transaction<'_>,
+    _session: Uuid,
+    _project: Uuid,
+    _sink: StatusSink,
+) -> Result<bool, TransactionError> {
+    Ok(false)
+}
+
 pub async fn activate(
     tx: &Transaction<'_>,
     session: Uuid,
     project: Uuid,
+    _cleared_external_id: Option<&str>,
     sink: StatusSink,
 ) -> Result<bool, TransactionError> {
     tx.acquire_lock(&SessionVariableMutation {
