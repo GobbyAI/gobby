@@ -23,6 +23,8 @@ const COUNT_CUT: &str = "SessionEnd could not count the transcript";
 const NO_ACTIVITY: &str = "Agent completed with no activity";
 /// The replay's own time limit, in seconds.
 const WHOLE_BUDGET: f64 = 5.0;
+/// For the rows that check only the outcome: a loaded host can need over 2 s to record it.
+const OUTCOME_RESERVE: f64 = 4.0;
 
 /// Which waits of the end never finish.
 #[derive(Clone, Copy, Default)]
@@ -251,7 +253,7 @@ fn a_reserve_of_the_whole_budget_leaves_the_end_its_time() -> anyhow::Result<()>
 fn a_cut_count_completes_a_run_that_left_a_result() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, false, Some("done")).await?;
-        let run = settles_in_one_pass(&fixture, COUNT, None).await?;
+        let run = settles_in_one_pass(&fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
         assert_eq!(run["status"], "success", "{run}");
         assert_eq!(run["result"], "done", "{run}");
         assert_eq!(run["tool_calls_count"], 0, "{run}");
@@ -262,7 +264,7 @@ fn a_cut_count_completes_a_run_that_left_a_result() -> anyhow::Result<()> {
 
 async fn fails_with_activity_unknown(fixture: &Fixture, text: Option<&str>) -> anyhow::Result<()> {
     seed(fixture, false, text).await?;
-    let run = settles_in_one_pass(fixture, COUNT, None).await?;
+    let run = settles_in_one_pass(fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
     assert_eq!(run["status"], "error", "{run}");
     let error = error(&run);
     assert!(error.contains("could not be counted in time"), "{error}");
