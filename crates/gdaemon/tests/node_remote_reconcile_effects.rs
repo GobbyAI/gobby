@@ -30,6 +30,9 @@ use uuid::{Uuid, uuid};
 
 use super::fixture_database::ready_database;
 
+#[path = "node_remote_reconcile_effects/job.rs"]
+mod job;
+
 const HUB: Uuid = uuid!("26769000-0000-4000-8000-000000000001");
 const NODE: Uuid = uuid!("26769000-0000-4000-8000-000000000002");
 const OWNER: Uuid = uuid!("26769000-0000-4000-8000-000000000003");
@@ -52,8 +55,8 @@ const PID: i32 = 4242;
 /// One run of `NODE` with child session `CHILD` and terminal `TERM`, plus an active
 /// sibling run `OTHER_RUN` that no effect may touch.
 struct Fixture {
-    pool: Pool,
-    _database: RunDatabase,
+    pool: Arc<Pool>,
+    database: RunDatabase,
 }
 
 impl Fixture {
@@ -112,8 +115,8 @@ impl Fixture {
             .await?;
         drop(client);
         Ok(Some(Self {
-            pool,
-            _database: database,
+            pool: Arc::new(pool),
+            database,
         }))
     }
 
