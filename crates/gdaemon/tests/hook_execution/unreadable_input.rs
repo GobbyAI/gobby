@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::adapter_execution::AdapterOutcome;
+use gobby_ingress::encodes_denial;
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome};
 use gobby_workflows::event::{HookDecision, HookResponse};
 use serde_json::{Value, json};
@@ -220,6 +221,30 @@ fn an_unparsable_command_is_denied_its_permission() -> Result<()> {
             (parse_denial, "parse"),
             &["cat <", "<(("],
         )?;
+    }
+    Ok(())
+}
+
+/// Control: a command Gobby can read reaches the rules, and their answer stands.
+#[test]
+fn a_readable_command_is_left_to_the_rules_on_every_provider() -> Result<()> {
+    for provider in PROVIDERS {
+        let hub = hub_of(provider)?;
+        let answered = answer(&hub, before_tool, provider, ORDINARY, allow)?;
+        assert!(answered.ruled, "{provider}: {:?}", answered.outcome);
+        assert!(
+            !encodes_denial(&answered.outcome.response),
+            "{provider}: {:?}",
+            answered.outcome
+        );
+        assert!(
+            !answered
+                .log
+                .iter()
+                .any(|line| line.contains("unreadable tool input denied")),
+            "{provider}: {:?}",
+            answered.log
+        );
     }
     Ok(())
 }

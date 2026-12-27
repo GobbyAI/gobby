@@ -384,12 +384,26 @@ impl HookExecution {
             hold: None,
         };
         let translated = adapter
-            .translate(overflow_permit.or(transcript_permit), closes_archived)
+            .translate(
+                overflow_permit.or(transcript_permit),
+                tool_decision && !replayed,
+                closes_archived,
+            )
             .await?;
-        let Ok(translated) = translated else {
-            let session = replay.and_then(|archived| archived.binding().session);
-            archived_call::log_unparsable(session.map(|session| session.id));
-            return Ok(empty);
+        let translated = match translated {
+            Ok(translated) => translated,
+            Err(_) if closes_archived => {
+                let session = replay.and_then(|archived| archived.binding().session);
+                archived_call::log_unparsable(session.map(|session| session.id));
+                return Ok(empty);
+            }
+            Err(cause) => {
+                // The door sends a denial as final although no rule pass evaluated it.
+                let response = adapter
+                    .render_answer(cause.denial())
+                    .map_err(|_| unavailable("the denial could not be rendered"))?;
+                return Ok(AdapterOutcome { response, ..empty });
+            }
         };
         let Some(event) = translated else {
             if closes_archived {
