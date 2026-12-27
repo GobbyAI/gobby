@@ -1042,18 +1042,17 @@ async fn misordered_or_undecodable_sets_disconnect_nobody() {
 #[tokio::test]
 async fn one_set_too_many_drops_only_the_oldest_and_the_open_sets_complete() {
     let (mut fixture, stamp, mut bystander, _leg) = attached_with_bystander().await;
-    let (holder, mut holder_leg) = live_client(&mut fixture.harness, fixture.address).await;
-    attach_workspace_selected(
+    // A raw subscriber: gclient drops events of a workspace it is not attached to.
+    let (mut holder, holder_leg) =
+        super::admit_at(&mut fixture.harness, fixture.address, DIRECT).await;
+    let selector = format!("workspace_event:project_id={OTHER_PROJECT}");
+    publish(
         &fixture.harness,
         &fixture.door,
-        &holder,
-        &mut holder_leg,
-        &stamp,
-        &format!("workspace_event:project_id={OTHER_PROJECT}"),
+        json!([subscribe_op(holder_leg.id(), &[selector.as_str()])]),
     )
     .await;
     let (_, mut events) = fixture.client.subscribe();
-    let (_, mut held) = holder.subscribe();
     let marker: Value = serde_json::from_str(MARKER).expect("marker JSON");
     let (_, oldest) = workspace_fragments(PYTHON_SEQ, 1);
     let others: Vec<_> = (0..OPEN_SETS).map(other_workspace).collect();
@@ -1073,18 +1072,16 @@ async fn one_set_too_many_drops_only_the_oldest_and_the_open_sets_complete() {
     let closing = others.iter().map(|(_, ops)| ops[1].clone()).collect();
     publish(&fixture.harness, &fixture.door, Value::Array(closing)).await;
     let mut previous = stamp["seq"].as_u64().expect("inventory sequence");
-    for (workspace, _) in &others {
-        let event = match within("every set within the limit completes", held.recv())
-            .await
-            .expect("gclient event")
-        {
-            DaemonEvent::Workspace(event) => event,
-            other => panic!("the open set for {workspace} was disturbed: {other:?}"),
-        };
-        assert_eq!(&event.workspace_id, workspace);
-        assert_eq!(event.daemon_epoch, stamp["daemon_epoch"]);
-        assert!(previous < event.seq);
-        previous = event.seq;
+    for (index, (workspace, _)) in others.iter().enumerate() {
+        let context = format!("open set {index} of {OPEN_SETS} completes");
+        let event: Value =
+            serde_json::from_str(&holder.text(&context).await).expect("workspace event JSON");
+        assert_eq!(event["type"], "workspace_event", "{context}");
+        assert_eq!(event["workspace_id"], json!(workspace), "{context}");
+        assert_eq!(event["daemon_epoch"], stamp["daemon_epoch"], "{context}");
+        let seq = event["seq"].as_u64().expect("event sequence");
+        assert!(previous < seq, "{context}");
+        previous = seq;
     }
     publish(
         &fixture.harness,
