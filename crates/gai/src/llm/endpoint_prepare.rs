@@ -36,7 +36,7 @@ pub const UNKNOWN: &str = "The generation endpoint is not configured";
 pub const RESPONSES: &str = "Responses generation endpoints require provider='codex'";
 pub const GENERIC_AUTO: &str = "model: auto requires an endpoint that lists its loaded models";
 pub const ADDRESS: &str = "The generation endpoint's address is refused";
-pub const MODEL_NAME: &str = "The generation endpoint's model name is refused";
+pub const MODEL_NAME: &str = "The model's name is refused";
 pub const CREDENTIAL: &str = "The generation endpoint's credential is unavailable";
 pub const UNREACHABLE: &str = "The generation endpoint did not answer";
 pub const REJECTED: &str = "The generation endpoint refused the request";
@@ -207,8 +207,9 @@ fn identity(
     EndpointIdentity(KEYS.hash_one((name, api_base, protocol, wire_api, key)))
 }
 
-/// The model's name, if a CLI cannot take it for an option.
-fn named(model: String) -> Result<String, &'static str> {
+/// The model's name, if a CLI cannot take it for an option. For a plain model, the caller of
+/// `prepare` asks.
+pub fn named(model: String) -> Result<String, &'static str> {
     if model.starts_with('-') || model.contains(char::is_control) {
         return Err(MODEL_NAME);
     }

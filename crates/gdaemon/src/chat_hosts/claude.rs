@@ -288,9 +288,10 @@ impl ClaudeChatPort {
         model: &str,
     ) -> Result<(PreparedModel, Option<endpoint_prepare::PreparedEndpoint>), &'static str> {
         let Some(endpoint) = endpoint_prepare::prepare(&self.ai, model).await? else {
+            let name = endpoint_prepare::named(model.into())?;
             self.store_route(target, None).await;
             let plain = PreparedModel {
-                name: model.into(),
+                name,
                 endpoint: None,
             };
             return Ok((plain, None));
