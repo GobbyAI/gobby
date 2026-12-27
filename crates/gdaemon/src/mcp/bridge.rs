@@ -11,7 +11,6 @@ use axum::{Json, Router};
 use gobby_core::admission::{Admission, Caller, Refusal};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::config::decode_dynamic_segment;
-use gobby_core::grant::SESSION_HEADER;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
@@ -21,13 +20,13 @@ use gobby_core::session_variables::{
     SessionVariableError, SessionVariableMutation, merge_variables_in,
 };
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 use tower_service::Service as _;
 use uuid::Uuid;
 
 use super::rest::WRAPPER_HEADER;
-use super::surface::{TERMINAL_CONTEXT_HEADER, session_required};
+use super::surface::session_required;
 use crate::front_door::FrontDoorState;
-use crate::front_door::proxy::{ForwardError, try_forward};
 
 const READY: &str = "/api/mcp/bridge/ready";
 const TIMEOUTS: &str = "/api/mcp/bridge/tool-timeouts";
@@ -126,24 +125,11 @@ async fn ready(State(state): State<FrontDoorState>, request: Request<Body>) -> R
         Ok(caller) => caller,
         Err(refusal) => return refusal.into_response(),
     };
-    let operator = matches!(
+    if matches!(
         caller,
         Caller::ApiKey { .. } | Caller::Browser { .. } | Caller::BreakGlass
-    );
-    let headers = request.headers();
-    let legacy_context = headers
-        .get(SESSION_HEADER)
-        .is_some_and(|selector| !selector.is_empty())
-        || headers.contains_key(TERMINAL_CONTEXT_HEADER);
-    if operator && legacy_context {
-        let unresolved = session_required(headers);
-        return match try_forward(&state, request).await {
-            Ok(response) => response,
-            Err(ForwardError::Unavailable) => unresolved,
-            Err(error) => error.into_response(&state),
-        };
-    }
-    if operator {
+    ) {
+        let headers = request.headers();
         return if headers.contains_key(WRAPPER_HEADER) {
             session_required(headers)
         } else {
@@ -186,7 +172,8 @@ async fn mark_ready(
     machine_id: Uuid,
     run_id: Option<Uuid>,
 ) -> Result<Option<Uuid>, SessionVariableError> {
-    pool.fenced_transaction(None, async |tx| {
+    let deadline = Instant::now() + pool.acquire_timeout();
+    pool.fenced_transaction_bounded(deadline, None, async |tx| {
         let target = if let Some(run) = run_id {
             verified_run_session_for_variable_write(tx, run, session_id, project_id, machine_id)
                 .await?
@@ -195,7 +182,7 @@ async fn mark_ready(
                 .await?;
             tx.query_opt(
                 "SELECT id FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3
-                 FOR SHARE NOWAIT",
+                 FOR SHARE",
                 &[&session_id, &project_id, &machine_id],
             )
             .await?

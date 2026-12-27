@@ -86,25 +86,36 @@ pub async fn verified_run_session_for_variable_write(
     ))
     .await?;
 
-    // Keep both sides of the binding stable through the write. If a concurrent writer owns a
-    // conflicting row lock, propagate the database error apart from any identity refusal.
+    // Lock the verified run before locking either session. A moved pointer cannot authorize
+    // a write with the old set of advisory locks.
+    let lock_run = format!(
+        "SELECT run.id FROM agent_runs run
+         WHERE run.id = $1 AND {LIVE_RUN} AND run.machine_id = $2
+           AND run.child_session_id IS NOT DISTINCT FROM $3
+         FOR SHARE"
+    );
+    if tx
+        .query_opt(&lock_run, &[&run_id, &machine_id, &child_id])
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+
+    // Lock the sessions in the same order as their variable locks and hold the binding
+    // stable through the write. The caller's transaction bounds concurrent row lock waits.
     let query = format!(
-        "WITH locked_run AS MATERIALIZED (
-             SELECT run.id, run.child_session_id, run.machine_id FROM agent_runs run
-             WHERE run.id = $1 AND {LIVE_RUN} AND run.machine_id = $3
-               AND run.child_session_id IS NOT DISTINCT FROM $5
-             FOR SHARE NOWAIT
-         ), locked_sessions AS MATERIALIZED (
+        "WITH locked_sessions AS MATERIALIZED (
              SELECT id, agent_run_id, project_id, machine_id FROM sessions
              WHERE id = $4 OR id = $5
-             FOR SHARE NOWAIT
+             ORDER BY id FOR SHARE
          )
          SELECT CASE WHEN {LIVE_CHILD_SCOPE} THEN child.id END AS live_child,
                 COALESCE(signed.agent_run_id = run.id, FALSE) AS own_backlink
-         FROM locked_run run
+         FROM agent_runs run
          JOIN locked_sessions signed ON signed.id = $4
          LEFT JOIN locked_sessions child ON child.id = run.child_session_id
-         WHERE signed.project_id = $2 AND signed.machine_id = $3
+         WHERE run.id = $1 AND signed.project_id = $2 AND signed.machine_id = $3
            AND (signed.agent_run_id IS NULL OR signed.agent_run_id = run.id)
            AND (run.child_session_id IS NULL
                 OR (child.project_id = $2 AND child.machine_id = $3
