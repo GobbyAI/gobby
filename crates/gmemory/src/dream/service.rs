@@ -6,6 +6,7 @@ use std::{
 };
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use gobby_ai::llm::{FeatureRoutingError, validate_feature_routing};
 use gobby_core::{
     family::{FamilyContext, LeaseState},
     postgres_pool::{FenceCapture, Pool, TransactionError},
@@ -17,9 +18,10 @@ use tokio::{sync::Mutex, task::JoinSet};
 use uuid::Uuid;
 
 use super::{
-    ActiveRun, Admission, DreamApplyError, DreamPlanner, DreamRun, DreamScope, DreamStore,
-    DreamStoreError, DreamStoredVectors, DreamSweep, DreamSweepConfig, DreamSweepError,
-    DreamSweepMode, DreamSweepOptions, DreamSweepResult, RunEnding, aggregate, report,
+    ActiveRun, Admission, DreamApplyError, DreamPlanner, DreamPlannerSettings, DreamRun,
+    DreamScope, DreamStore, DreamStoreError, DreamStoredVectors, DreamSweep, DreamSweepConfig,
+    DreamSweepError, DreamSweepMode, DreamSweepOptions, DreamSweepResult, RunEnding, aggregate,
+    report,
 };
 use crate::graph::{GraphQueue, dream_vectors};
 
@@ -107,6 +109,9 @@ pub(crate) fn trigger_payload(result: Result<Admission, DreamServiceError>) -> V
             "success": false, "error": "a memory dream run is already active with incompatible options",
             "error_code": "dream_run_conflict", "conflict": active_payload(active),
         }),
+        Err(error @ DreamServiceError::InvalidPlannerRouting(_)) => {
+            json!({"success": false, "error_code": "unavailable", "error": error.to_string()})
+        }
         Err(
             error @ (DreamServiceError::Disabled
             | DreamServiceError::ConflictingScope
@@ -237,6 +242,8 @@ impl Default for DreamServiceConfig {
 pub enum DreamServiceError {
     #[error(transparent)]
     Store(#[from] DreamStoreError),
+    #[error("memory.dream.{0}")]
+    InvalidPlannerRouting(FeatureRoutingError),
     #[error("memory dream is disabled")]
     Disabled,
     #[error("global_only and project_id are mutually exclusive")]
@@ -388,8 +395,14 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         if all_due && (request.project_id.is_some() || request.global_only) {
             return Err(DreamServiceError::InvalidAggregateScope);
         }
+        let planner = &config.sweep.planner;
+        if let Err(error) = validate_feature_routing(&planner.profile, &planner.candidates) {
+            let error = DreamServiceError::InvalidPlannerRouting(error);
+            log::warn!(target: "gobby.memory", "{error}");
+            return Err(error);
+        }
         let mut options = json!(request);
-        options[ADMITTED_PLANNER] = json!(config.sweep.planner);
+        options[ADMITTED_PLANNER] = json!(planner);
         if request.project_id.is_some() {
             options["include_global"] = json!(
                 request
@@ -477,11 +490,20 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         let mut config = service.sweep.clone();
         // Older runs have no saved planner settings and use the current settings.
         if let Some(planner) = run.options.get(ADMITTED_PLANNER) {
-            config.planner = match serde_json::from_value(planner.clone()) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    return fail_scope(&self.store, id, &DreamSweepError::Store(error.into()))
-                        .await;
+            config.planner = match serde_json::from_value::<DreamPlannerSettings>(planner.clone()) {
+                Ok(settings)
+                    if validate_feature_routing(&settings.profile, &settings.candidates)
+                        .is_ok() =>
+                {
+                    settings
+                }
+                _ => {
+                    return fail_scope(
+                        &self.store,
+                        id,
+                        &DreamSweepError::Store(DreamStoreError::InvalidPlannerSettings),
+                    )
+                    .await;
                 }
             };
         }

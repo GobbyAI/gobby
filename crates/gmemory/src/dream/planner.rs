@@ -23,6 +23,7 @@ const DEADLINE: Duration = Duration::from_secs(1200);
 
 /// Model routing selected when a dream run is admitted.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DreamPlannerSettings {
     pub profile: String,
     pub candidates: Vec<Value>,

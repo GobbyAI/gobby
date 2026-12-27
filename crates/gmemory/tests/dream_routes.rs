@@ -280,6 +280,11 @@ async fn setup() -> (RunDatabase, Arc<MemoryDreamService<Planner>>) {
     })
     .await
     .expect("prepare dream route database");
+    let service = dream_service(&db, DreamServiceConfig::default());
+    (db, service)
+}
+
+fn dream_service(db: &RunDatabase, config: DreamServiceConfig) -> Arc<MemoryDreamService<Planner>> {
     let pool = Pool::build(
         db.url(),
         PoolSettings {
@@ -289,8 +294,7 @@ async fn setup() -> (RunDatabase, Arc<MemoryDreamService<Planner>>) {
         },
     )
     .expect("build private pool");
-    let service = MemoryDreamService::new(Arc::new(pool), Planner, DreamServiceConfig::default());
-    (db, Arc::new(service))
+    Arc::new(MemoryDreamService::new(Arc::new(pool), Planner, config))
 }
 
 async fn request(router: &Router, method: Method, path: &str, input: Value) -> (StatusCode, Value) {
@@ -399,9 +403,10 @@ async fn dream_fails_a_run_with_malformed_admitted_planner_settings() {
     else {
         panic!("isolated run must be admitted");
     };
-    let _database = tokio::task::spawn_blocking(move || {
-        let rows = connect_readwrite_without_grant(database.url())
-            .expect("open private database")
+    let (database, before) = tokio::task::spawn_blocking(move || {
+        let mut connection = connect_readwrite_without_grant(database.url())
+            .expect("open private database");
+        let rows = connection
             .execute(
                 "UPDATE memory_dream_runs SET options = jsonb_set(options, '{_admitted_planner}', 'false')
                  WHERE id = $1",
@@ -409,7 +414,11 @@ async fn dream_fails_a_run_with_malformed_admitted_planner_settings() {
             )
             .expect("replace the saved planner pair with malformed data");
         assert_eq!(rows, 1);
-        database
+        let runs: i64 = connection
+            .query_one("SELECT count(*) FROM memory_dream_runs", &[])
+            .expect("count seeded runs")
+            .get(0);
+        (database, runs)
     })
     .await
     .expect("corrupt the private fixture row");
@@ -417,6 +426,36 @@ async fn dream_fails_a_run_with_malformed_admitted_planner_settings() {
     assert_eq!(run.status, "failed");
     assert_eq!(run.error.as_deref(), Some("dream storage request failed"));
     assert!(run.plan.is_none());
+
+    let mut config = DreamServiceConfig::default();
+    config.sweep.planner.candidates = vec![
+        json!("endpoint:fixture-first/first-model"),
+        json!({"candidate": "endpoint:fixture-second/second-model", "extra": "private fixture"}),
+    ];
+    let service = dream_service(&database, config);
+    let router = MemoryFamily::dream_http_fixture(Some(Arc::clone(&service)));
+    let (status, body) = request(&router, Method::POST, ROOT, json!({"project_id": PROJECT})).await;
+    let reason = "memory.dream.candidates entry 2 is invalid";
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body,
+        json!({"success": false, "error_code": "unavailable", "error": reason})
+    );
+    let error = service
+        .run_nightly()
+        .await
+        .expect_err("refuse the nightly run");
+    assert_eq!(error.to_string(), reason);
+    let after: i64 = tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(database.url())
+            .expect("open private database")
+            .query_one("SELECT count(*) FROM memory_dream_runs", &[])
+            .expect("count runs after both refusals")
+            .get(0)
+    })
+    .await
+    .expect("read refused admissions");
+    assert_eq!(after, before);
 }
 
 #[tokio::test]

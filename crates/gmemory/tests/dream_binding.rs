@@ -333,7 +333,11 @@ async fn admitted_dream_keeps_its_planner_profile_and_candidates() {
             json!("feature_mid"),
             json!("feature_low"),
         ),
-        ("memory.dream.candidates", json!([FIRST]), json!([SECOND])),
+        (
+            "memory.dream.candidates",
+            json!([FIRST, {"candidate": SECOND, "reasoning_effort": "low"}]),
+            json!([SECOND]),
+        ),
     ];
     let mut observed = Vec::new();
     for (key, initial, changed) in cases {

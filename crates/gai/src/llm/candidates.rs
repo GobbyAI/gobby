@@ -143,6 +143,32 @@ fn candidate_request(
     })
 }
 
+/// A feature routing error that does not include the supplied value.
+#[derive(Debug, thiserror::Error)]
+pub enum FeatureRoutingError {
+    #[error("profile is invalid")]
+    Profile,
+    #[error("candidates entry {0} is invalid")]
+    Candidate(usize),
+}
+
+/// Check feature routing before a caller stores it for later generation.
+pub fn validate_feature_routing(
+    profile: &str,
+    candidates: &[Value],
+) -> Result<(), FeatureRoutingError> {
+    if !PROFILES.contains(&profile) {
+        return Err(FeatureRoutingError::Profile);
+    }
+    if let Some(index) = candidates
+        .iter()
+        .position(|candidate| feature_candidate(candidate).is_err())
+    {
+        return Err(FeatureRoutingError::Candidate(index + 1));
+    }
+    Ok(())
+}
+
 /// `default_reasoning_for_profile`, which also validates the profile name.
 fn profile_reasoning(profile: &str) -> Result<&'static str, GenerationError> {
     if PROFILES.contains(&profile) {

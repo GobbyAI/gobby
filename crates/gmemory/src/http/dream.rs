@@ -125,6 +125,7 @@ async fn trigger(
             | DreamServiceError::ConflictingScope
             | DreamServiceError::InvalidAggregateScope,
         ) => StatusCode::BAD_REQUEST,
+        Err(DreamServiceError::InvalidPlannerRouting(_)) => StatusCode::SERVICE_UNAVAILABLE,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(trigger_payload(result)))
