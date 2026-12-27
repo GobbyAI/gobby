@@ -1552,6 +1552,14 @@ fn a_refused_release_keeps_the_mark_and_the_delivery() -> anyhow::Result<()> {
         let queued = seed_queued_run(&fixture).await?;
         bind_replay_pane(&fixture).await?;
         fixture.seed_steps().await?;
+        fixture
+            .sql(&format!(
+                "UPDATE agent_step_instances
+                 SET snapshot_json = '{{\"steps\":[{{\"name\":\"finish\"}}]}}'::jsonb,
+                     variables = '{{\"step_workflow_complete\":true}}'::jsonb
+                 WHERE session_id = '{SESSION}'"
+            ))
+            .await?;
 
         let failed = dead_replay(&fixture, Some(Hold::RejectCleanup))?;
         assert_eq!(failed.pass().await?, (0, 1));
