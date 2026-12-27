@@ -12,6 +12,7 @@ struct Relaunch {
     fail_launch: AtomicBool,
     fail_start: AtomicBool,
     fail_cleanup: AtomicBool,
+    clear_reply: Mutex<Option<Result<bool, &'static str>>>,
     launches: Mutex<Vec<LaunchInput>>,
 }
 
@@ -49,7 +50,9 @@ impl HostPorts for Relaunch {
     ) -> BoxFut<'a, Result<Option<StoredChat>, String>> {
         Box::pin(async move {
             Ok(self.fake.read(ID, hint).await?.map(|mut row| {
-                row.target.conversation_id = conversation.into();
+                if row.target.conversation_id == ID {
+                    row.target.conversation_id = conversation.into();
+                }
                 row
             }))
         })
@@ -80,6 +83,18 @@ impl HostPorts for Relaunch {
 
     fn activate<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
         self.fake.activate(target)
+    }
+
+    fn clear<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async move {
+            assert_eq!(*target, super::target());
+            self.fake.record("clear stored");
+            self.clear_reply
+                .lock()
+                .unwrap()
+                .unwrap_or(Ok(true))
+                .map_err(str::to_owned)
+        })
     }
 
     fn persist_approval<'a>(
@@ -181,6 +196,71 @@ async fn prepare(rig: &Rig, provider: &str) -> Arc<Session> {
     rig.hosts.session(&request.target).unwrap()
 }
 
+#[tokio::test]
+async fn clear_persists_even_without_a_live_provider() {
+    let (provider, rig) = rig();
+    assert!(rig.hosts.session(&target()).is_none());
+
+    rig.send("clear_chat", TURN).await;
+
+    assert_eq!(provider.calls_to("clear stored"), 1);
+    assert_eq!(provider.calls_to("stop"), 0);
+    let frames = rig.frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], "chat_cleared");
+}
+
+#[tokio::test]
+async fn clear_writes_storage_only_after_a_confirmed_stop() {
+    for stop_failed in [false, true] {
+        let (provider, rig) = rig();
+        prepare(&rig, "agy").await;
+        rig.fake.stop_failed.store(stop_failed, Ordering::SeqCst);
+
+        rig.send("clear_chat", TURN).await;
+
+        let calls = rig.fake.calls();
+        let stop = calls.iter().position(|call| call == "stop").unwrap();
+        let clear = calls.iter().position(|call| call == "clear stored");
+        let frames = rig.frames();
+        assert_eq!(frames.len(), 1);
+        if stop_failed {
+            assert_eq!(clear, None);
+            assert_eq!(frames[0]["type"], "error");
+        } else {
+            assert!(clear.is_some_and(|index| index > stop));
+            assert_eq!(provider.calls_to("clear stored"), 1);
+            assert_eq!(frames[0]["type"], "chat_cleared");
+        }
+    }
+}
+
+#[tokio::test]
+async fn clear_storage_error_or_refusal_emits_one_error_frame() {
+    for reply in [Ok(false), Err(UNAVAILABLE)] {
+        let (provider, rig) = rig();
+        *provider.clear_reply.lock().unwrap() = Some(reply);
+
+        rig.send("clear_chat", TURN).await;
+
+        assert_eq!(provider.calls_to("clear stored"), 1);
+        let frames = rig.frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["type"], "error");
+    }
+}
+
+#[tokio::test]
+async fn clear_refuses_when_storage_is_unwired() {
+    let rig = Rig::new();
+
+    rig.send("clear_chat", TURN).await;
+
+    let frames = rig.frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], "error");
+}
+
 async fn stream_prepared(
     rig: &Rig,
     request: &TurnRequest,
@@ -195,7 +275,7 @@ async fn stream_prepared(
         Default::default(),
         TurnNotifications::new(rig.output.clone(), request, started.message_id.clone()),
     );
-    let mut output = TurnOutput::new(rig.output.as_ref(), request, started, &hooks);
+    let mut output = TurnOutput::new(Some(rig.output.as_ref()), request, started, &hooks);
     rig.fake.finish.notify_one();
     tokio::time::timeout(WAIT, rig.hosts.stream(request, &mut output))
         .await
@@ -210,20 +290,29 @@ fn change_project(rig: &Rig) {
 
 #[tokio::test]
 async fn changed_identity_before_stream_stops_the_old_provider_before_any_turn_effect() {
-    let (provider, rig) = rig();
-    let request = request("agy");
-    rig.fake.ended.store(true, Ordering::SeqCst);
-    let started = rig.hosts.prepare(&request).await.unwrap();
-    let session = rig.hosts.session(&request.target).unwrap();
-    change_project(&rig);
-    let before = rig.fake.calls().len();
+    let mut project = target();
+    project.project_id = "33333333-0000-4000-8000-000000000002".into();
+    let mut session_id = target();
+    session_id.session_id = "33333333-0000-4000-8000-000000000003".into();
+    let mut conversation = target();
+    conversation.conversation_id = "different-chat".into();
+    for changed in [project, session_id, conversation] {
+        let (provider, rig) = rig();
+        let request = request("agy");
+        rig.fake.ended.store(true, Ordering::SeqCst);
+        let started = rig.hosts.prepare(&request).await.unwrap();
+        let session = rig.hosts.session(&request.target).unwrap();
+        *rig.fake.row.lock().unwrap() = Some(changed);
+        let before = rig.fake.calls().len();
 
-    let refused = stream_prepared(&rig, &request, &started).await;
+        let refused = stream_prepared(&rig, &request, &started).await;
 
-    assert!(matches!(refused, Err(TurnStreamError::Internal)));
-    assert_eq!(&rig.fake.calls()[before..], &["read", "stop"]);
-    assert!(session.state().active_token().is_none());
-    assert_eq!(provider.launch_count(), 1);
+        assert!(matches!(refused, Err(TurnStreamError::Internal)));
+        assert_eq!(&rig.fake.calls()[before..], &["read", "stop"]);
+        assert!(session.state().active_token().is_none());
+        assert!(rig.hosts.session(&request.target).is_none());
+        assert_eq!(provider.launch_count(), 1);
+    }
 }
 
 #[tokio::test]
@@ -239,6 +328,7 @@ async fn changed_identity_before_prepare_stops_the_old_provider_without_launchin
     assert_eq!(refused.as_deref(), Some(UNAVAILABLE));
     assert_eq!(&rig.fake.calls()[before..], &["read", "stop"]);
     assert!(session.state().active_token().is_none());
+    assert!(rig.hosts.session(&request.target).is_none());
     assert_eq!(provider.launch_count(), 1);
 }
 
@@ -257,6 +347,7 @@ async fn missing_row_before_stream_stops_the_previous_provider() {
     assert!(matches!(refused, Err(TurnStreamError::Internal)));
     assert_eq!(&rig.fake.calls()[before..], &["read", "stop"]);
     assert!(session.state().active_token().is_none());
+    assert!(rig.hosts.session(&request.target).is_none());
     assert_eq!(provider.launch_count(), 1);
 }
 
@@ -332,7 +423,7 @@ async fn changed_workspace_before_stream_is_used_by_the_next_launch_and_tool_pol
         .canonicalize()
         .unwrap();
     let new_root = old_root.join("tests").canonicalize().unwrap();
-    *rig.fake.root.lock().unwrap() = Some(old_root);
+    *rig.fake.root.lock().unwrap() = Some(old_root.clone());
     rig.fake.ended.store(true, Ordering::SeqCst);
     let started = rig.hosts.prepare(&request).await.unwrap();
     let session = rig.hosts.session(&request.target).unwrap();
@@ -344,6 +435,10 @@ async fn changed_workspace_before_stream_is_used_by_the_next_launch_and_tool_pol
     assert!(matches!(refused, Err(TurnStreamError::Internal)));
     assert_eq!(&rig.fake.calls()[before..], &["read"]);
     assert!(session.state().active_token().is_none());
+    assert_ne!(
+        rig.hosts.tool_policy(&request.target).project_root,
+        Some(old_root)
+    );
 
     let start_after_move = rig.hosts.prepare(&request).await.unwrap();
     assert_eq!(provider.launch_count(), 2);
@@ -366,6 +461,32 @@ async fn changed_workspace_before_stream_is_used_by_the_next_launch_and_tool_pol
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn prepare_relaunches_when_workspace_moves_or_disappears_between_turns() {
+    let old_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    for new_root in [Some(old_root.join("tests").canonicalize().unwrap()), None] {
+        let (provider, rig) = rig();
+        let request = request("agy");
+        *rig.fake.root.lock().unwrap() = Some(old_root.clone());
+        let first = rig.hosts.prepare(&request).await.unwrap();
+        assert!(stream_prepared(&rig, &request, &first).await.is_ok());
+        *rig.fake.root.lock().unwrap() = new_root.clone();
+
+        let next = rig.hosts.prepare(&request).await.unwrap();
+
+        assert_eq!(provider.calls_to("stop"), 1);
+        assert_eq!(provider.launch_count(), 2);
+        assert_eq!(provider.launches.lock().unwrap()[1].row_root, new_root);
+        assert_eq!(
+            rig.hosts.tool_policy(&request.target).project_root,
+            new_root
+        );
+        assert!(stream_prepared(&rig, &request, &next).await.is_ok());
+    }
 }
 
 async fn prepare_with_feedback(rig: &Rig) -> Arc<Session> {

@@ -6,8 +6,9 @@ use std::time::Duration;
 use anyhow::Result;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::session_variables::SessionVariableMutation;
-use gobby_sessions::chat_rows::{activate, approve, lock_turn_row, read};
+use gobby_sessions::chat_rows::{activate, approve, clear, lock_turn_row, read, read_for_prepare};
 use gobby_sessions::events::StatusEffects;
+use gobby_sessions::model::SessionRow;
 use gobby_sessions::mutate::{StatusSink, status_effect_sink};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -17,6 +18,9 @@ use support::{PROJECT, SESSION, with_fixture, with_session};
 
 const LIMIT: Duration = Duration::from_secs(10);
 const KEY: &str = "Read";
+
+#[path = "chat_rows/clear.rs"]
+mod clear_cases;
 
 #[test]
 fn turn_row_accepts_every_live_owner_status_for_the_current_provider() -> Result<()> {
