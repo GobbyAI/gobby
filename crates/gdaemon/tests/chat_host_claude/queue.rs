@@ -1,7 +1,7 @@
 //! Waiting context: what fits one answer, what waits, and how the rest is stored.
 use gobby_chat::hosts::claude::ports::{ClaudePort, Paged, StagedContext};
 use gobby_daemon::chat_hosts::claude::{
-    NO_LEASE, QUEUE_CHANGED, QUEUE_NOT_STORED, QUEUE_UNREADABLE,
+    NO_LEASE, NOT_PAGED, QUEUE_CHANGED, QUEUE_NOT_STORED, QUEUE_UNREADABLE,
 };
 use serde_json::json;
 
@@ -200,6 +200,37 @@ async fn an_unreadable_queue_is_an_error() -> Result<()> {
     let paged = port.page(&hub.target, Some(&before), &[], vec![]).await;
     let paged = paged.map_err(anyhow::Error::msg)?;
     assert_eq!(paged.text.as_deref(), Some("waits"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_part_that_cannot_be_split_never_waits() -> Result<()> {
+    let hub = Hub::open().await?;
+    let queue = json!([entry("stored")]);
+    hub.store(&hub.target, json!({QUEUE: queue})).await?;
+    let run = "x".repeat(ANSWER + 50);
+    let run = run.as_str();
+    for parts in [vec!["short", run], vec!["short", run, "later"]] {
+        let error = hub.page(None, &[], &parts).await.err();
+        assert_eq!(error.as_deref(), Some(NOT_PAGED));
+        assert_eq!(hub.queue(&hub.target).await?, queue);
+    }
+    let next = hub.paged(&[], &["next"]).await?;
+    assert_eq!(next.text.as_deref(), Some("stored\n\nnext"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_that_fits_only_an_answer_of_its_own_never_waits() -> Result<()> {
+    let hub = Hub::open().await?;
+    let run = "x".repeat(ANSWER - 10);
+    let error = hub.page(None, &[], &["short", &run, "later"]).await.err();
+    assert_eq!(error.as_deref(), Some(NOT_PAGED));
+    assert_eq!(hub.stored(&hub.target).await?, None);
+
+    let alone = hub.paged(&[], &[&run]).await?;
+    assert_eq!(alone.text, Some(run));
+    assert_eq!(alone.waiting, [0]);
     Ok(())
 }
 

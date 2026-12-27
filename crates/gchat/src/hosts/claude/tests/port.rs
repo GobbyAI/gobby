@@ -239,6 +239,12 @@ async fn a_failed_page_ends_the_turn_and_leaves_what_is_owed() {
     // The failed hook is answered without context.
     assert_eq!(rig.contexts("UserPromptSubmit")[1..], [""]);
     assert_eq!(owed(&rig), ["kept"]);
+
+    rig.fake.state().page_fails = false;
+    rig.turn("third").await;
+    assert_eq!(rig.results()[2..], [None]);
+    assert!(rig.contexts("UserPromptSubmit")[2].contains("kept"));
+    assert_eq!(owed(&rig), Vec::<Value>::new());
 }
 
 // Models, the window and the transcript

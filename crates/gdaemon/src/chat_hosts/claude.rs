@@ -9,6 +9,7 @@ use std::sync::Arc;
 use gobby_chat::hosts::claude::ports::{ClaudePort, ClaudeProcess, Paged, StagedContext};
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy};
 use gobby_chat::ws_turn::TurnIdentity;
+use gobby_core::config::context_delivery::page_room;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, mutate_in};
@@ -39,7 +40,7 @@ pub const QUEUE_UNREADABLE: &str = "The chat's waiting context could not be read
 pub const QUEUE_CHANGED: &str = "The chat's waiting context changed meanwhile";
 pub const QUEUE_NOT_STORED: &str = "The chat's waiting context could not be stored";
 pub const TRANSCRIPT_REFUSED: &str = "The transcript path was refused";
-const NOT_PAGED: &str = "The chat's context could not be split into pages";
+pub const NOT_PAGED: &str = "The chat's context could not be split into pages";
 
 const PROMPT: &str = "You are Gobby, a helpful AI coding assistant.";
 /// The label of every context part. Python names some of them.
@@ -104,6 +105,24 @@ fn waiting_entries(parts: &[String], pending: &[ContextPiece], mut left: usize) 
         left -= *entries;
     }
     waiting
+}
+
+/// Whether an entry can still be delivered when it reaches the front of the queue, whatever
+/// waits behind it.
+fn deliverable(body: &str) -> bool {
+    let limit = ADDITIONAL_CONTEXT_LIMIT;
+    if body.chars().count() <= page_room(limit) {
+        return true;
+    }
+    // The blanks fill one answer, so the paging code has to split the body.
+    let filled = format!("{}\n\n{body}", " ".repeat(limit));
+    page_context(
+        &[(PART.to_owned(), filled)],
+        Some(Vec::new()),
+        limit,
+        |_| Ok(()),
+    )
+    .is_ok()
 }
 
 /// The queue after a commit, or `None` when nothing is to be written: the commit was applied
@@ -269,9 +288,15 @@ impl ClaudeChatPort {
             Ok(())
         })
         .map_err(|_| NOT_PAGED)?;
+        let waiting = waiting_entries(&parts, &pending, rest.len());
+        // Once queued, a part that cannot be split would end every later turn.
+        let mut queued = parts.iter().zip(&waiting).filter(|(_, left)| **left > 0);
+        if !queued.all(|(body, _)| deliverable(body)) {
+            return Err(NOT_PAGED);
+        }
         Ok(Paged {
             text: (!text.is_empty()).then_some(text),
-            waiting: waiting_entries(&parts, &pending, rest.len()),
+            waiting,
             context: StagedContext { stored, rest },
         })
     }
