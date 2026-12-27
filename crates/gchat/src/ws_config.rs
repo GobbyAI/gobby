@@ -429,12 +429,16 @@ impl ChatRuntime {
                     .unwrap_or_default(),
             )
         };
+        let preparing = self.pending_turn_target(id);
         let caller = &connection.caller;
         let old_project = live.as_ref().map(|(live, _)| live.project_id.as_str());
-        let project = old_project.or(pending.project_id.as_deref());
+        let project = old_project
+            .or(preparing.as_ref().map(|turn| turn.project_id.as_str()))
+            .or(pending.project_id.as_deref());
         let session = live
             .as_ref()
             .map(|(live, _)| live.session_id.as_str())
+            .or(preparing.as_ref().map(|turn| turn.session_id.as_str()))
             .or(pending.session_id.as_deref());
         if !caller_permits(caller, project, session) {
             return Err(ConfigError::denied());
@@ -442,7 +446,9 @@ impl ChatRuntime {
 
         let change = match request {
             Request::Mode(mode) => {
-                if let Some((live, config)) = &live {
+                if preparing.is_none()
+                    && let Some((live, config)) = &live
+                {
                     self.change_live_mode(caller, id, live, config, mode)
                         .await?;
                 } else {
@@ -536,6 +542,9 @@ impl ChatRuntime {
         let task = tokio::spawn(async move {
             let id = conversation;
             let result = async {
+                if let Some(target) = &preparing {
+                    runtime.interrupt_preparation(target).await;
+                }
                 if let Some((live, _)) = &live {
                     let host = runtime.config_host()?;
                     host.apply(

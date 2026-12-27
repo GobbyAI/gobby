@@ -62,6 +62,7 @@ pub(crate) struct ChatState {
     pub(crate) unsettled_modes: HashSet<String>,
     pub(crate) provider_modes: HashMap<String, ChatMode>,
     pub(crate) active_turns: HashMap<String, ActiveTurn>,
+    pub(crate) pending_turns: HashMap<String, crate::ws_turn::PendingTurn>,
     /// The tool context a live conversation owes its next prompt, for one whole identity.
     pub(crate) tool_contexts: HashMap<String, (TurnIdentity, ContextQueue)>,
 }
@@ -151,6 +152,28 @@ impl ChatRuntime {
             config_host: self.config_host.clone(),
             speech: self.speech.clone(),
             ..Self::default()
+        }
+    }
+
+    /// A provider load must not keep the state that owns its cancellation alive.
+    pub(crate) fn preparation_handle(&self) -> impl Fn() -> Option<Self> + use<> {
+        let state = Arc::downgrade(&self.state);
+        let lifecycle = self.lifecycle.clone();
+        let config_host = self.config_host.clone();
+        let speech = self.speech.clone();
+        let turn_store = self.turn_store.clone();
+        move || {
+            Some(Self {
+                state: state.upgrade()?,
+                lifecycle: lifecycle.clone(),
+                config_host: config_host.clone(),
+                speech: speech.clone(),
+                turn_store: turn_store.clone(),
+                decision_host: None,
+                reconnect_host: None,
+                turn_host: None,
+                observation: ObserveRuntime::default(),
+            })
         }
     }
 

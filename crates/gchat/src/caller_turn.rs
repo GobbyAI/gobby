@@ -58,7 +58,7 @@ impl ChatRuntime {
         }
         let id = turn.conversation_id.clone();
         let lock = self.configuration_lock(&ConfigTarget::Conversation(id.clone()));
-        let guard = lock.lock().await;
+        let guard = lock.clone().lock_owned().await;
         let target = match self.live_target(&id) {
             Some(target) => Some(target),
             None => match host.resolve(&id, None).await {
@@ -92,13 +92,9 @@ impl ChatRuntime {
             live_config: self.live_configuration(&id),
             injected_context: None,
         };
-        let launched = self
-            .launch_turn(&host, id, request, Arc::clone(&sink), None)
+        let finished = self
+            .admit_preparation(&host, request, Arc::clone(&sink), None, None, lock)
             .await;
-        let finished = match launched {
-            Ok(finished) => finished,
-            Err(message) => return refuse(&message).await,
-        };
         drop(guard);
         // Dropping `finished` with this future makes the turn's own task stop it.
         match finished.await {

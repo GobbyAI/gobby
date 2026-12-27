@@ -286,6 +286,39 @@ async fn second_message_supersedes_a_pending_preparation_without_blocking_anothe
 }
 
 #[tokio::test]
+async fn superseding_unchanged_preparation_keeps_the_live_provider() -> Result<()> {
+    let rig = Rig::new();
+    rig.send("chat_message", "warm").await;
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+    rig.send("stop_chat", "stop-warm").await;
+    rig.frames();
+
+    rig.fake.hold_next_read.store(true, Ordering::SeqCst);
+    tokio::time::timeout(WAIT, async {
+        rig.send("chat_message", TURN).await;
+        rig.fake.reading.notified().await;
+        rig.send("chat_message", SECOND).await;
+        rig.fake.started.notified().await;
+    })
+    .await
+    .context("the successor must run while the live provider's preparation is held")?;
+
+    let calls = rig.fake.calls();
+    assert_eq!(
+        calls.iter().filter(|call| *call == "start claude").count(),
+        1
+    );
+    assert!(!calls.iter().any(|call| call == "stop"));
+    assert_eq!(
+        stream_calls(&rig),
+        ["stream warm".into(), format!("stream {SECOND}")]
+    );
+    assert_interrupted(&rig.frames());
+    rig.send("stop_chat", "stop-second").await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn delete_interrupts_an_in_process_call_during_preparation() -> Result<()> {
     let rig = Rig::new();
     let caller_output = Arc::new(Output::default());

@@ -319,16 +319,29 @@ impl ChatHosts {
         model: &str,
         defer_relaunch: bool,
     ) -> Result<(), String> {
-        let _gate = self.registry.lock(target).await;
+        let gate = self.registry.lock(target).await;
         let session = self.registry.ready(target).await?.ok_or(UNAVAILABLE)?;
+        if defer_relaunch {
+            let mut switching = Starting {
+                registry: self.registry.clone(),
+                session: session.clone(),
+                gate: Some(gate),
+                retain_session: true,
+            };
+            let result = session.provider.switch_model(target, model).await;
+            // Keep the registry locked through publication on normal completion.
+            let _gate = switching.gate.take();
+            result.map_err(|_| UNAVAILABLE)?;
+            if !session.needs_relaunch() {
+                session.state().model = Some(model.into());
+            }
+            return Ok(());
+        }
         session
             .provider
             .switch_model(target, model)
             .await
             .map_err(|_| UNAVAILABLE)?;
-        if defer_relaunch && session.needs_relaunch() {
-            return Ok(());
-        }
         self.ports.set_context_route(target, model);
         session.state().model = Some(model.into());
         Ok(())
@@ -420,9 +433,6 @@ impl ChatHosts {
                 }
                 state.started = Some(started.clone());
                 state.relaunch_pending = false;
-            }
-            if let Some(model) = selection.model {
-                self.ports.set_context_route(&request.target, model);
             }
             starting.gate.take();
             return Ok(started);
@@ -539,9 +549,6 @@ impl ChatHosts {
             if web && let Some(model) = &request.model {
                 state.model = Some(model.clone());
             }
-        }
-        if web && let Some(model) = &request.model {
-            self.ports.set_context_route(target, model);
         }
         starting.gate.take();
         Ok((started, true))
@@ -676,6 +683,62 @@ impl TurnHost for ChatHosts {
     fn live_model(&self, target: &TurnIdentity) -> Option<String> {
         self.session(target)
             .and_then(|session| session.state().model.clone())
+    }
+
+    fn preparation_selection(
+        &self,
+        target: &TurnIdentity,
+    ) -> Option<crate::ws_turn::PreparationSelection> {
+        let session = self.session(target)?;
+        let needs_relaunch = session.needs_relaunch();
+        let state = session.state();
+        Some(crate::ws_turn::PreparationSelection {
+            model: state.model.clone(),
+            reasoning_effort: state.reasoning_effort.clone(),
+            needs_relaunch,
+        })
+    }
+
+    fn cancel_preparation<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        selection: Option<&'a crate::ws_turn::PreparationSelection>,
+        configuration_changed: bool,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            // Starting's cleanup owns this gate until it confirms the process stopped.
+            let _gate = self.registry.lock(target).await;
+            let Some(session) = self.session(target) else {
+                return Ok(());
+            };
+            let Some(selection) = selection else {
+                return self.registry.stop(&session).await;
+            };
+            let needs_relaunch = session.needs_relaunch();
+            let already_stopped = {
+                let mut state = session.state();
+                if state.model == selection.model
+                    && state.reasoning_effort == selection.reasoning_effort
+                    && !state.must_stop
+                    && !needs_relaunch
+                    && !selection.needs_relaunch
+                    && !configuration_changed
+                {
+                    return Ok(());
+                }
+                state.model = selection.model.clone();
+                state.reasoning_effort = selection.reasoning_effort.clone();
+                state.relaunch_pending && !state.must_stop
+            };
+            if !already_stopped {
+                Registry::retire(&session).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn publish_preparation_model(&self, target: &TurnIdentity, model: &str) {
+        self.ports.set_context_route(target, model);
     }
 
     fn tool_policy(&self, target: &TurnIdentity) -> TurnPolicy {

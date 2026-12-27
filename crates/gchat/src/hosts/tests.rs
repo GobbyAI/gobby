@@ -117,10 +117,12 @@ struct Fake {
     hold_interrupt: AtomicBool,
     hold_persist: AtomicBool,
     hold_start: AtomicBool,
+    hold_next_read: AtomicBool,
     hold_switch: AtomicBool,
     wrong_provider: AtomicBool,
     stopped_provider: Mutex<Option<&'static str>>,
     starting: Notify,
+    reading: Notify,
     resume_start: Notify,
     switching: Notify,
     resume_switch: Notify,
@@ -198,6 +200,10 @@ impl HostPorts for Fake {
     ) -> BoxFut<'a, Result<Option<StoredChat>, String>> {
         Box::pin(async move {
             self.record("read");
+            if self.hold_next_read.swap(false, Ordering::SeqCst) {
+                self.reading.notify_one();
+                std::future::pending::<()>().await;
+            }
             if self.read_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
             }
