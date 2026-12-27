@@ -122,12 +122,13 @@ mod tests {
     }
 
     /// Runs `script` in a session of its own, so a shutdown here can reach
-    /// nothing but the script's processes.
+    /// nothing but the script's processes. Bash, because dash refuses `set -m`
+    /// without a terminal.
     #[cfg(unix)]
     fn session_leader(script: &str) -> std::process::Child {
         use std::os::unix::process::CommandExt;
 
-        let mut command = std::process::Command::new("/bin/sh");
+        let mut command = std::process::Command::new("/bin/bash");
         command
             .args(["-c", script])
             .stdin(std::process::Stdio::null())
