@@ -32,7 +32,10 @@ use crate::hook_inbox_drain::{DispatchOutcome, ReplayBinding};
 use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::registry::{BoundStep, Registry};
 
+mod classification;
+mod production_corpus;
 mod replay;
+mod run_first_hook;
 
 async fn inbox_registration_fixture(
     inputs: HookExtensionInputs,
@@ -55,7 +58,7 @@ async fn inbox_registration_fixture(
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: Some(pool),
+        serve_pool: Some(Arc::clone(&pool)),
         config,
         home,
         degraded: Default::default(),
@@ -64,6 +67,9 @@ async fn inbox_registration_fixture(
         extensions,
     };
     parts.extensions.insert(registry.clone());
+    let recovery_pool = crate::hook_inbox_drain::HookRecoveryPool::default();
+    recovery_pool.publish(Some(pool));
+    parts.extensions.insert(recovery_pool);
     let mut lane_drain = None;
     let served = bind_drain_consumers(&ctx, &mut parts, door, |_, _, drain| {
         lane_drain = drain;
@@ -76,9 +82,9 @@ async fn native_hook_door_registers_its_shared_recovery_drain() -> Result<()> {
     let home = tempfile::tempdir()?;
     let (served, registry, lane, parts) =
         inbox_registration_fixture(test_inputs(home.path()), RouteBackend::Native).await;
-    let registration = registry
-        .freeze()
-        .into_iter()
+    let registrations = registry.freeze();
+    let registration = registrations
+        .iter()
         .find(|entry| entry.slot == RecoverySlot::HookInboxDrain)
         .context("the native hook door must register its recovery drain")?;
     ensure!(registration.family == "hooks");
@@ -91,6 +97,12 @@ async fn native_hook_door_registers_its_shared_recovery_drain() -> Result<()> {
     ensure!(std::ptr::eq(periodic.as_ref(), lane.as_ref()));
     let recovery: Arc<dyn NativeRecoveryStep> = lane;
     ensure!(Arc::ptr_eq(&recovery, &registration.step));
+    let classification = registrations
+        .iter()
+        .find(|entry| entry.slot == RecoverySlot::HookBarrierClassification)
+        .context("the native hook door must register its barrier classification")?;
+    ensure!(classification.family == "hooks");
+    ensure!(classification.timing == StepTiming::EveryStart);
     shutdown(Some(served)).await;
     Ok(())
 }
@@ -848,6 +860,7 @@ fn replay_already_answered_and_exception_paths_keep_settled_outcomes() -> Result
                         evaluated: true,
                         credential: None,
                         hold: None,
+                        notice: None,
                     })
                 })
             }),
@@ -938,6 +951,8 @@ async fn served(home: &Path) -> ServedDoor {
     ServedDoor {
         door: Some(door),
         drain: None,
+        processor: None,
+        replay: None,
         dropped: false,
     }
 }
@@ -1002,6 +1017,72 @@ async fn proxy_hook_door_builds_no_drain() {
     door.shutdown(AUDIT_DRAIN_BOUND).await;
 }
 
+/// The hook lanes and the attention routes read and write one store, and the routes answer
+/// through the wake host.
+#[tokio::test]
+async fn the_hook_door_shares_its_attention_store_with_the_routes() -> Result<()> {
+    use crate::front_door::hook_execution::lanes::fixture_handles;
+    use crate::lifecycle::worker_handshake::RunnerMode;
+    use crate::serve::admin_ports::tests::built;
+
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("machine_id"),
+        Uuid::from_u128(1).to_string(),
+    )?;
+    let pool = test_inputs(home.path()).pool;
+    let publisher = FamilyContext::unconfigured().publisher();
+    let parts = |extensions| {
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        ContextParts {
+            publisher: Arc::clone(&publisher),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(Arc::clone(&pool)),
+            config,
+            home: home.path().to_owned(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        }
+    };
+    let lanes = fixture_handles(Arc::clone(&pool), Arc::clone(&publisher));
+    let mut published = Extensions::default();
+    published.insert_shared(lanes.worker_ops);
+    published.insert_shared(lanes.activity);
+    published.insert_shared(lanes.transcripts);
+    published.insert_shared(lanes.tools);
+    published.insert_shared(lanes.status);
+    published.insert(lanes.broker);
+    published.insert(built(RunnerMode::Rust, home.path()).context("the admin ports")?);
+    published.insert(RwLock::new(None::<Arc<Route>>));
+    let ctx = FamilyContext::new(parts(published));
+    let mut served = parts(Extensions::default());
+    install(&ctx, &mut served).await;
+
+    let lanes = served
+        .extensions
+        .get::<LaneHandles>()
+        .context("the hook lanes are bound")?;
+    let store = served
+        .extensions
+        .get::<AttentionStore>()
+        .context("the attention routes have a store")?;
+    assert!(Arc::ptr_eq(&lanes.attention, &store));
+    let wake = served
+        .extensions
+        .get::<NativeAttentionHost>()
+        .context("the wake host is bound")?;
+    let host = served
+        .extensions
+        .get::<gobby_agents::host::SharedAttentionHost>()
+        .context("the attention routes have a host")?;
+    assert!(std::ptr::addr_eq(Arc::as_ptr(&host.0), Arc::as_ptr(&wake)));
+    Ok(())
+}
+
 /// A stopped runtime drops the spawned shutdown unrun, with the door still inside it. Without
 /// the guard each drop would spawn the next until the stack ran out.
 #[test]
@@ -1027,6 +1108,10 @@ fn inbox_family_with_lanes(
         .serve_pool
         .clone()
         .context("fixture has a serve pool")?;
+    // Serve binds both; a Codex hook is refused without the first.
+    parts
+        .extensions
+        .insert(TranscriptHost::new(Arc::clone(&pool), parts.home.clone()));
     parts.extensions.insert(LaneHandles {
         transcripts: Arc::new(TranscriptHost::new(Arc::clone(&pool), parts.home.clone())),
         home: parts.home.clone(),

@@ -30,6 +30,8 @@ mod observer_host;
 mod proxy_block_audit;
 #[path = "hooks_policy/queued_calls.rs"]
 mod queued_calls;
+#[path = "hooks_policy/run_successor.rs"]
+mod run_successor;
 #[path = "hooks_policy/runtime_state.rs"]
 mod runtime_state;
 #[path = "hooks_policy/step_helper_reads.rs"]
@@ -1189,6 +1191,143 @@ fn fifo_delivery(
     } else {
         delivery
     }
+}
+
+#[test]
+fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
+    let task = "27270000-0000-4000-8000-000000000001";
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+         VALUES ($1::text::uuid, $2::text::uuid, 1, 'Claimed', $3::text::uuid)",
+        &[&task, &PROJECT, &SESSION],
+    )?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[
+            &SESSION,
+            &json!({"claimed_tasks": {task: "#1"}}).to_string(),
+        ],
+    )?;
+    let guard = "fixture-write-policy";
+    seed_rule(
+        &hub,
+        guard,
+        15,
+        json!({
+            "event": "before_tool",
+            "when": "event.data.get('canonical_tool_kind') == 'write' and (not event.data.get('canonical_file_paths') or touches_docker_policy_path(event.data, tool_input))",
+            "effects": [{"type": "block", "reason": "fixture write has a protected or unresolved target"}],
+        }),
+    )?;
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            hub_paths: Some(HubPathFacts {
+                home: hub.home.clone(),
+                gobby_home: hub.home.join(".gobby"),
+                claude_config_home: hub.home.join(".claude"),
+                temp_dir: hub.home.join("scratch"),
+                cwd: PathBuf::from(&hub.project_dir),
+                environment: HostEnvironment::new([]),
+            }),
+            ..seams(&hub)
+        },
+    );
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+
+    for (label, tool_name, mut args, refused) in [
+        ("ordinary", "write_file", json!({"Path": "notes.rs"}), false),
+        (
+            "policy",
+            "write_file",
+            json!({"Path": format!("{}/Dockerfile", hub.project_dir)}),
+            true,
+        ),
+        (
+            "relative",
+            "write_file",
+            json!({"Path": "./Dockerfile"}),
+            true,
+        ),
+        ("missing", "write_file", json!({}), true),
+        ("empty", "write_file", json!({"Path": ""}), true),
+        ("number", "write_file", json!({"Path": 3}), true),
+        (
+            "conflict",
+            "write_file",
+            json!({"Path": "Dockerfile", "TargetFile": "notes.rs"}),
+            true,
+        ),
+        (
+            "reverse-conflict",
+            "write_file",
+            json!({"Path": "notes.rs", "TargetFile": "Dockerfile"}),
+            true,
+        ),
+        (
+            "canonical-conflict",
+            "write_file",
+            json!({"Path": "Dockerfile", "file_path": "notes.rs"}),
+            true,
+        ),
+        (
+            "canonical-reverse-conflict",
+            "write_file",
+            json!({"Path": "notes.rs", "file_path": "Dockerfile"}),
+            true,
+        ),
+        (
+            "multi",
+            "write_file",
+            json!({"Path": "notes.rs", "file_paths": ["Dockerfile", "other.rs"]}),
+            true,
+        ),
+        (
+            "legacy",
+            "write_to_file",
+            json!({"TargetFile": "notes.rs"}),
+            false,
+        ),
+    ] {
+        args["Content"] = json!("fixture");
+        let input = json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [hub.project_dir],
+            "machine_id": HUB,
+            "toolCall": {"name": tool_name, "args": args},
+        });
+        let delivery = Delivery::claude("PreToolUse", EpochScope::Local, input)
+            .source("agy")
+            .header(SESSION)
+            .envelope(&format!("{AGY_ENVELOPE}-{label}"));
+        let outcome = run(&port, &delivery)?
+            .map_err(|error| anyhow::anyhow!("{label} delivery failed: {error:?}"))?;
+        assert!(outcome.evaluated, "{label} reached the rule pass");
+        assert_eq!(
+            outcome.response.get("decision").and_then(Value::as_str) == Some("deny"),
+            refused,
+            "{label}: {:?}",
+            outcome.response
+        );
+        assert_eq!(
+            outcome
+                .response
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains(guard)),
+            refused,
+            "{label}: {:?}",
+            outcome.response,
+        );
+    }
+    Ok(())
 }
 
 /// Two project rules on every before-tool call: one writes the project name the pass read into

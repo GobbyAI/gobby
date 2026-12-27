@@ -5,8 +5,7 @@
 //!
 //! Python's manager owns every live connection until COMMS-2 activates, so nothing starts
 //! this runtime yet. `is_polling` reads the [`PollingManager`], which a deactivation or stop
-//! halts for the channel, as Python's does; starting a channel's poll on activation, rate
-//! limits and Telegram target restore come with their own pairs.
+//! halts for the channel, as Python's does. Adapter rate limits feed the shared send limiter.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -25,6 +24,7 @@ use uuid::Uuid;
 use crate::adapter::{AdapterError, ChannelAdapter, SecretLookup};
 use crate::model::{ChannelConfig, python_isoformat};
 use crate::polling::{InboundSink, PollingManager};
+use crate::rate_limiter::TokenBucketRateLimiter;
 use crate::store::{self, StoreError};
 
 mod retire;
@@ -197,6 +197,7 @@ impl State {
 
 struct Inner {
     pool: Arc<Pool>,
+    limiter: Arc<TokenBucketRateLimiter>,
     factory: Arc<dyn AdapterFactory>,
     secrets: Arc<dyn SecretLookup>,
     policy: RetryPolicy,
@@ -328,9 +329,22 @@ impl ChannelRuntime {
         policy: RetryPolicy,
         polling: Arc<PollingManager>,
     ) -> Self {
+        Self::new_with_limiter(pool, factory, secrets, policy, polling, Arc::default())
+    }
+
+    /// Use the same channel limiter as the composed sender.
+    pub fn new_with_limiter(
+        pool: Arc<Pool>,
+        factory: Arc<dyn AdapterFactory>,
+        secrets: Arc<dyn SecretLookup>,
+        policy: RetryPolicy,
+        polling: Arc<PollingManager>,
+        limiter: Arc<TokenBucketRateLimiter>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 pool,
+                limiter,
                 factory,
                 secrets,
                 policy,
@@ -346,6 +360,26 @@ impl ChannelRuntime {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn bind_rate_limit(&self, channel: &ChannelConfig, adapter: &Arc<dyn ChannelAdapter>) {
+        let runtime = Arc::downgrade(&self.inner);
+        let reporting_adapter = Arc::downgrade(adapter);
+        let name = channel.name.clone();
+        let channel_id = channel.id;
+        adapter.bind_rate_limit(Arc::new(move |wait| {
+            let (Some(runtime), Some(reporting_adapter)) =
+                (runtime.upgrade(), reporting_adapter.upgrade())
+            else {
+                return;
+            };
+            let state = runtime.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.active.get(&name).is_some_and(|active| {
+                active.channel.id == channel_id && Arc::ptr_eq(&active.adapter, &reporting_adapter)
+            }) {
+                runtime.limiter.set_backoff(channel_id, wait);
+            }
+        }));
     }
 
     fn generation(&self, channel_id: Uuid) -> u64 {
@@ -449,6 +483,7 @@ impl ChannelRuntime {
             .factory
             .adapter(&channel.channel_type)
             .ok_or_else(|| ActivationError::NoAdapter(channel.channel_type.clone()))?;
+        self.bind_rate_limit(channel, &adapter);
         let webhook_base_url = self.inner.factory.webhook_base_url();
         let selected = crate::inbound_access::channel_for_adapter(
             channel,
@@ -681,6 +716,9 @@ impl ChannelRuntime {
             state.connecting.remove(name);
             state.init_errors.remove(name);
             let active = state.active.remove(name);
+            if let Some(channel) = channel.or(active.as_ref().map(|active| &active.channel)) {
+                self.inner.limiter.remove_channel(channel.id);
+            }
             (
                 retry,
                 active.map(|active| retire(&mut state, &handle, name, active)),

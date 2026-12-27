@@ -4,8 +4,13 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
-use gobby_core::grant::{GrantCapabilities, PostgresCapability};
-use gobby_runtime::capabilities::capabilities_from_snapshot;
+use gobby_core::grant::{
+    FalkorCapability, GrantCapabilities, PostgresCapability, QdrantCapability,
+};
+use gobby_runtime::capabilities::{
+    ProjectionGrantPolicy, capabilities_from_snapshot,
+    capabilities_from_snapshot_with_projection_policy,
+};
 use serde_json::{Map, Value, json};
 
 const VECTORS: &str = include_str!("fixtures/capability_vectors.json");
@@ -27,6 +32,38 @@ fn capabilities_match_python_vectors() -> Result<()> {
         let expected: GrantCapabilities = serde_json::from_value(case["expected"].clone())?;
         let actual = capabilities_from_snapshot(&values, &secrets, postgres.clone());
         assert_eq!(actual, expected, "capability vector {name}");
+        let brokered = capabilities_from_snapshot_with_projection_policy(
+            &values,
+            &secrets,
+            postgres.clone(),
+            ProjectionGrantPolicy::Brokered,
+        );
+        assert_eq!(
+            brokered, expected,
+            "explicit brokered capability vector {name}"
+        );
+
+        let mut native_expected = expected;
+        let keep = |operation: &gobby_core::grant::BrokerOperation| {
+            !matches!(
+                operation.name.as_str(),
+                "clear_projection" | "rebuild_projection" | "invalidate_projection"
+            )
+        };
+        if let FalkorCapability::Brokered { operations } = &mut native_expected.falkordb {
+            operations.retain(keep);
+        }
+        if let QdrantCapability::Brokered { operations } = &mut native_expected.qdrant {
+            operations.retain(keep);
+        }
+        native_expected.broker_operations.retain(keep);
+        let native = capabilities_from_snapshot_with_projection_policy(
+            &values,
+            &secrets,
+            postgres.clone(),
+            ProjectionGrantPolicy::Native,
+        );
+        assert_eq!(native, native_expected, "native capability vector {name}");
     }
     Ok(())
 }

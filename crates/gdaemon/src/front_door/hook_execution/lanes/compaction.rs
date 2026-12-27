@@ -132,17 +132,23 @@ impl CompactionPart for Compaction {
     }
 }
 
+/// Attention is display state. Python stops at a failed write and leaves the status unwritten
+/// (_agent.py:682); here the hook goes on, because an interrupted seat gets no continuation.
 impl CompactionAttention for Compaction {
     fn publish<'a>(&'a self, _: CompactionTarget, bound: &'a BoundSession) -> CompactionEffect<'a> {
         Box::pin(async move {
             let hub = self.hub.to_string();
-            publish_pre_compact_attention(
+            let published = publish_pre_compact_attention(
                 HookEventType::PreCompact,
                 Some(bound),
                 &hub,
                 Some(&self.attention),
             )
-            .await
+            .await;
+            if published.is_err() {
+                tracing::warn!("PreCompact could not publish its attention");
+            }
+            Ok(())
         })
     }
 }

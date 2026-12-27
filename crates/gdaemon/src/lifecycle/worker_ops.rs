@@ -7,12 +7,14 @@
 //! is the stop's in-flight call; the stop drains it. A call's own deadline never cancels a write
 //! in progress: a call that began and missed its deadline asks the supervisor to replace the
 //! worker. The exchange alone bounds unadmitted calls, read-only calls, notice wakes and
-//! composer ops.
+//! composer ops. A call that carries its caller's lease ([`WorkerOps::under_lease`]) is refused
+//! at the same two points once that lease was lost.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout_at};
@@ -86,6 +88,8 @@ pub struct WorkerOpClient<C = WorkerLink> {
     stop: StopFlag,
     retire: mpsc::UnboundedSender<Retire>,
     generation: u64,
+    /// The caller's lease, for calls that must not begin once it was lost.
+    lease: Option<FenceCapture>,
 }
 
 impl<C> Clone for WorkerOpClient<C> {
@@ -95,6 +99,7 @@ impl<C> Clone for WorkerOpClient<C> {
             stop: self.stop.clone(),
             retire: self.retire.clone(),
             generation: self.generation,
+            lease: self.lease.clone(),
         }
     }
 }
@@ -113,6 +118,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             stop,
             retire,
             generation,
+            lease: None,
         }
     }
 
@@ -215,12 +221,16 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         if self.stop.is_set() {
             return Err(OpError::Channel);
         }
+        if lease_lost(self.lease.as_ref()) {
+            return Err(OpError::NotServing);
+        }
         let phase = Phase::default();
         let guard = AbandonOnDrop(phase.clone());
         let dispatch = Dispatch {
             phase,
             stop: self.stop.clone(),
             deadline,
+            lease: self.lease.clone(),
         };
         let request = if admission == Admission::ReadOnly {
             self.client
@@ -267,7 +277,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             Err(ExchangeError::OpFailed(body)) => Err(OpError::OpFailed(body.message)),
             Err(ExchangeError::Refused(body)) => Err(match body.code.as_str() {
                 "unknown_command" => OpError::UnknownCommand,
-                "not_ready" => OpError::NotServing,
+                "not_ready" | LEASE_LOST => OpError::NotServing,
                 // A call abandoned in the queue, by its deadline or its caller.
                 CALLER_GONE => OpError::Unwritten,
                 _ => OpError::Channel,
@@ -291,13 +301,18 @@ pub(super) struct Dispatch {
     phase: Phase,
     stop: StopFlag,
     deadline: Instant,
+    lease: Option<FenceCapture>,
 }
 
 impl Dispatch {
     pub(super) fn begin(self) -> Result<(), WorkerCallError> {
-        // Check stop and the minimum budget, claim the frame, then write in the same poll.
+        // Check stop, the lease and the minimum budget, claim the frame, then write in the same
+        // poll.
         if self.stop.is_set() {
             return Err(local_refusal(STOP_BEGUN));
+        }
+        if lease_lost(self.lease.as_ref()) {
+            return Err(local_refusal(LEASE_LOST));
         }
         if self.deadline.saturating_duration_since(Instant::now()) < MIN_WRITE_BUDGET {
             self.phase.abandon();
@@ -323,9 +338,16 @@ impl<C> Unadmitted<C> {
 /// The local refusal code of a call dispatched after its generation's stop. It never reaches
 /// the wire.
 const STOP_BEGUN: &str = "local_stop_begun";
+/// The local refusal code of a call dispatched after its caller's lease was lost. It never
+/// reaches the wire.
+const LEASE_LOST: &str = "local_lease_lost";
 /// The local refusal code of a call dispatched after its deadline passed or its caller went
 /// away. It never reaches the wire.
 const CALLER_GONE: &str = "local_caller_gone";
+
+fn lease_lost(lease: Option<&FenceCapture>) -> bool {
+    lease.is_some_and(FenceCapture::authority_lost)
+}
 
 /// A refusal raised before any frame is written; the exchange keeps refusals non-retiring.
 fn local_refusal(code: &str) -> WorkerCallError {
@@ -369,22 +391,52 @@ impl Drop for AbandonOnDrop {
 }
 
 /// The handle handlers and DAEMON BACK hold: the attached generation's client, if any.
-pub struct WorkerOps<C = WorkerLink>(watch::Receiver<Option<WorkerOpClient<C>>>);
+pub struct WorkerOps<C = WorkerLink> {
+    attached: watch::Receiver<Option<WorkerOpClient<C>>>,
+    lease: Option<FenceCapture>,
+}
 
 impl<C> Clone for WorkerOps<C> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            attached: self.attached.clone(),
+            lease: self.lease.clone(),
+        }
     }
 }
 
 impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
     pub fn new(current: watch::Receiver<Option<WorkerOpClient<C>>>) -> Self {
-        Self(current)
+        Self {
+            attached: current,
+            lease: None,
+        }
+    }
+
+    /// The same handle for one caller's effects: its calls are refused, with nothing written,
+    /// once the lease `pool` holds for that caller now was lost.
+    #[must_use]
+    pub(crate) fn under_lease(&self, pool: &Pool) -> Self {
+        Self {
+            attached: self.attached.clone(),
+            lease: Some(pool.effective_capture()),
+        }
     }
 
     /// The attached generation's client, if any.
     pub fn current(&self) -> Option<WorkerOpClient<C>> {
-        self.0.borrow().clone()
+        let mut client = self.attached.borrow().clone()?;
+        client.lease.clone_from(&self.lease);
+        Some(client)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_attachment(&self) -> Result<(), watch::error::RecvError> {
+        self.attached
+            .clone()
+            .wait_for(Option::is_some)
+            .await
+            .map(|_| ())
     }
 
     /// Invokes `op` on the attached generation; with none attached, answers

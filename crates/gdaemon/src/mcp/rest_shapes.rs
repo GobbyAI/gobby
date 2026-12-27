@@ -24,8 +24,26 @@ pub(super) use crate::admin_lifecycle::bodies::shutdown_in_progress;
 use super::compat_client::ServerResolution;
 use super::discovery::brief;
 use super::intercept::NativeTools;
+use super::proxy_backend::{RestAnswer, RestForm};
+use super::request_budget::{tag_deadline, tag_reply};
 use super::routing::Backend;
 use serde_json::{Value, json};
+
+/// Render the gateway's reply without importing transport response headers.
+pub(super) fn dispatch_reply(
+    state: &crate::front_door::FrontDoorState,
+    answer: RestAnswer,
+) -> Response<Body> {
+    match answer.form {
+        RestForm::BackendUnavailable => state.backend_unavailable(),
+        RestForm::RequestTooLarge => tag_reply(&answer.result),
+        RestForm::InternalError => internal_error(),
+        RestForm::ShutdownRefusal => shutdown_in_progress(),
+        RestForm::DeadlineElapsed => tag_deadline(&answer.result),
+        RestForm::ToolResult => tag_reply(&shape(answer.result, true)),
+        RestForm::Plain | RestForm::Answered => tag_reply(&shape(answer.result, false)),
+    }
+}
 
 /// The wrapper contract gmcp and Python share.
 const WRAPPER_CONTRACT: &str = include_str!(concat!(

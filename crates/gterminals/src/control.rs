@@ -10,6 +10,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+#[path = "control/composer.rs"]
+mod composer;
+pub use composer::ComposerInput;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_CONTROL_LINE: usize = 2 * 1024 * 1024;
 pub const EVENT_QUEUE_ENTRIES: usize = 256;
@@ -194,6 +198,8 @@ pub struct Subscription {
     pub epoch: String,
     pub seq: u64,
     pub gap: bool,
+    pub composer_floor: Option<u64>,
+    pub composer_gap: Option<Vec<String>>,
 }
 
 impl Subscription {
@@ -202,6 +208,8 @@ impl Subscription {
             epoch: epoch.into(),
             seq,
             gap,
+            composer_floor: None,
+            composer_gap: None,
         }
     }
 }
@@ -230,6 +238,7 @@ pub enum HostEventKind {
         host_terminal_id: String,
         exit_code: Option<i32>,
     },
+    HostUpgradeFailed,
     InputActivity {
         terminal_id: String,
         host_terminal_id: String,
@@ -239,6 +248,7 @@ pub enum HostEventKind {
         interrupt: Option<Interrupt>,
         /// The write reached the child as Enter, submitting its composer.
         submit: bool,
+        composer: ComposerInput,
     },
 }
 
@@ -271,6 +281,7 @@ impl HostEvent {
                     ),
                 },
             },
+            "host_upgrade_failed" => HostEventKind::HostUpgradeFailed,
             "input_activity" => HostEventKind::InputActivity {
                 terminal_id: event_str(value, "terminal_id")?,
                 host_terminal_id: event_str(value, "host_terminal_id")?,
@@ -291,6 +302,7 @@ impl HostEvent {
                     .get("submit")
                     .and_then(Value::as_bool)
                     .ok_or_else(|| EventError::Malformed("submit".into()))?,
+                composer: ComposerInput::decode(value),
             },
             _ => return Err(EventError::UnknownEvent(event)),
         };
@@ -425,6 +437,7 @@ pub struct ControlClient<S> {
     next_id: u64,
     next_seq: u64,
     host_epoch: Option<String>,
+    connection_id: Option<String>,
     capabilities: Vec<String>,
     events: VecDeque<Value>,
     event_bytes: usize,
@@ -437,10 +450,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
             next_id: 1,
             next_seq: 1,
             host_epoch: None,
+            connection_id: None,
             capabilities: Vec::new(),
             events: VecDeque::new(),
             event_bytes: 0,
         }
+    }
+
+    pub fn host_epoch(&self) -> Option<&str> {
+        self.host_epoch.as_deref()
+    }
+
+    pub fn connection_id(&self) -> Option<&str> {
+        self.connection_id.as_deref()
     }
 
     /// What the host offered in its hello reply; empty before one.
@@ -517,6 +539,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
                 .unwrap_or_default(),
         };
         self.host_epoch = Some(hello.host_epoch.clone());
+        self.connection_id = reply
+            .get("connection_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         self.capabilities.clone_from(&hello.capabilities);
         Ok(hello)
     }
@@ -740,10 +767,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         let reply = self.request("subscribe_events", fields).await?;
         let epoch = reply_str(&reply, "epoch")?;
         self.require_epoch(&epoch)?;
+        let seq = reply_u64(&reply, "seq")?;
+        let gap = reply.get("gap").and_then(Value::as_bool);
         Ok(Subscription {
             epoch,
-            seq: reply_u64(&reply, "seq")?,
-            gap: reply.get("gap").and_then(Value::as_bool).unwrap_or(false),
+            seq,
+            gap: gap.unwrap_or(true),
+            composer_floor: reply.get("composer_floor").and_then(Value::as_u64),
+            composer_gap: if gap == Some(true) {
+                composer::decode_gap(reply.get("composer_gap"), since, seq)
+            } else {
+                None
+            },
         })
     }
 

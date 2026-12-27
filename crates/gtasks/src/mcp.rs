@@ -19,10 +19,12 @@ mod descriptors;
 mod evidence;
 mod isoformat;
 mod labels;
+mod land_commit;
 mod landing;
 mod listing;
 mod observed_files;
 mod ops;
+mod ops_expansion;
 mod ops_plan;
 mod ops_reindex;
 mod ops_write;
@@ -53,6 +55,7 @@ use crate::write::WriteError;
 use crate::write::claim_transfer::CheckoutProbe;
 use crate::write::claims::SessionActivity;
 
+pub use crate::landing::LandCandidateServices;
 pub use closure::CloseCandidateServices;
 pub use listing::compact_page;
 pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
@@ -482,6 +485,20 @@ pub fn plan_file_candidate_fragments(
     vec![ops_plan::fragment(pool, current_machine, connect, config)]
 }
 
+/// Dormant expansion-run tools for explicit candidate composition. Contribute them
+/// before the plan-file candidate to preserve their order in the shared expansion slot.
+pub fn expansion_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
+    vec![Fragment {
+        slot: Slot::OpsExpansion,
+        family: Box::new(Reads {
+            server: OPS_SERVER,
+            description: OPS_DESCRIPTION,
+            pool,
+            build: ops_expansion::tools,
+        }),
+    }]
+}
+
 /// The dormant `set_landing_freeze` candidate on `gobby-tasks-ops`, separate from the production
 /// registry until activation.
 pub fn landing_freeze_candidate_fragments(
@@ -492,10 +509,29 @@ pub fn landing_freeze_candidate_fragments(
     vec![landing::fragment(pool, git, current_machine)]
 }
 
+/// The dormant `land_commit` candidate on `gobby-tasks-ops`. Contributed after
+/// [`landing_freeze_candidate_fragments`], it lists in Python's order.
+pub fn land_commit_candidate_fragments(
+    pool: Arc<Pool>,
+    services: LandCandidateServices,
+) -> Vec<Fragment> {
+    vec![land_commit::fragment(pool, services)]
+}
+
 /// Dormant close and evidence writes for explicit candidate composition.
 pub fn close_candidate_fragments(
     pool: Arc<Pool>,
     services: CloseCandidateServices,
+) -> Vec<Fragment> {
+    close_candidate_fragments_with_probe(pool, services, None)
+}
+
+/// Bind a local checkout probe for the opt-in attestation rule. This keeps the
+/// ordinary close candidate usable without authorizing a checkout-less transfer.
+pub fn close_candidate_fragments_with_probe(
+    pool: Arc<Pool>,
+    services: CloseCandidateServices,
+    probe: Option<Arc<dyn CheckoutProbe>>,
 ) -> Vec<Fragment> {
     let services = Arc::new(services);
     vec![
@@ -511,6 +547,7 @@ pub fn close_candidate_fragments(
             family: Box::new(closure::Attestations {
                 pool,
                 policy: Arc::clone(&services.admission),
+                checkout: probe.map(|probe| (services.machine, probe)),
             }),
         },
     ]
@@ -573,7 +610,7 @@ fn pool_failure(_error: PoolError) -> ToolError {
     raised("Task storage is temporarily unavailable.")
 }
 
-fn write_failure(error: WriteError) -> ToolError {
+pub(crate) fn write_failure(error: WriteError) -> ToolError {
     match error {
         WriteError::Transaction(TransactionError::Pool(error)) => pool_failure(error),
         other => raised(other),

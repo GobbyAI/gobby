@@ -218,10 +218,12 @@ fn an_armed_drain_settles_a_committed_receipt() {
     }
 }
 
-/// E: a refused receipt, one minted for another delivery or machine, stays in place unmarked.
+/// E (#27167): a refused receipt, one minted for another delivery or machine, stays unmarked
+/// (ruling 682211bb). It moves to quarantine with one named log event that carries no receipt
+/// id or path, so a later settlement does not retry it.
 #[test]
 #[cfg(unix)]
-fn an_armed_drain_retains_a_refused_receipt() {
+fn an_armed_drain_quarantines_a_refused_receipt_once() {
     let Some(hub) = hub() else { return };
     let runtime = runtime();
     for wait in [AckWait::Live, AckWait::Replay] {
@@ -231,15 +233,56 @@ fn an_armed_drain_retains_a_refused_receipt() {
         arm(&runtime, &drain);
         let ack = live_id("refused");
         let path = inbox.put(&ack, &receipt("n-1-original"));
-        let before = inode(&path);
-        assert_eq!(settle(&runtime, &drain, wait), 0, "{wait:?}");
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        let settled =
+            tracing::subscriber::with_default(subscriber, || settle(&runtime, &drain, wait));
+        assert_eq!(settled, 0, "{wait:?}: a refusal consumes nothing");
         assert_eq!(
             acks.calls.lock().unwrap().len(),
             1,
             "{wait:?}: the refusal came from the ack"
         );
-        assert_eq!(inode(&path), before, "{wait:?}: restored in place");
-        assert!(!processed(&runtime, &inbox, &ack), "{wait:?}");
+        assert!(
+            !path.exists(),
+            "{wait:?}: the refused receipt left the inbox"
+        );
+        assert!(!processed(&runtime, &inbox, &ack), "{wait:?}: never marked");
+        assert_eq!(
+            quarantined_copies(&inbox, &ack),
+            ["receipt_refused"],
+            "{wait:?}"
+        );
+        let refusals: Vec<String> = logs
+            .lines()
+            .into_iter()
+            .filter(|line| line.contains("hook_receipt_refused"))
+            .collect();
+        assert_eq!(
+            refusals.len(),
+            1,
+            "{wait:?}: one refusal event: {refusals:?}"
+        );
+        let line = &refusals[0];
+        assert!(
+            line.contains("WARN") && line.contains(&ack),
+            "{wait:?}: {line}"
+        );
+        assert!(!line.contains(RECEIPT), "{wait:?}: no receipt id: {line}");
+        let inbox_path = inbox.path().display().to_string();
+        assert!(!line.contains(&inbox_path), "{wait:?}: no path: {line}");
+        assert_eq!(settle(&runtime, &drain, wait), 0, "{wait:?}");
+        assert_eq!(
+            acks.calls.lock().unwrap().len(),
+            1,
+            "{wait:?}: a later settlement does not retry it"
+        );
     }
 }
 

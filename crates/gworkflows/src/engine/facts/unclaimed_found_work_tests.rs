@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::Mutex;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,10 +28,7 @@ async fn unclaimed_found_work_matches_python() {
     let mut compared = 0;
     for line in fixture.lines() {
         let case: Case = serde_json::from_str(line).expect("valid unclaimed found-work row");
-        let reads = FakeReads {
-            name: &case.name,
-            steps: Mutex::new(case.steps),
-        };
+        let reads = FakeReads::scripted(&case.name, case.steps);
         let input = &case.input;
         let refs = unclaimed_found_work(
             &reads,

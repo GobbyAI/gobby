@@ -16,7 +16,9 @@ use super::launch::PROVIDER_GRACE;
 use super::launch::{env_get, plan_launch, provider_cwd};
 use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_idle_timeout};
 use super::session::accepted_directories;
-use super::transport::{LineReader, ShutdownStep, StderrDrain, Writer, stop_ladder};
+use super::transport::{
+    LineReader, SHUTDOWN_STEPS, ShutdownStep, StderrDrain, Writer, next_shutdown_step,
+};
 use super::{
     AcpCallbacks, AcpClient, AcpLaunchOptions, AcpPrompt, ClientError, PreToolCallback,
     PromptInput, SessionId,
@@ -137,10 +139,10 @@ impl AcpClient {
         }
     }
 
-    async fn handshake(
-        &mut self,
-        options: &AcpLaunchOptions,
-        callbacks: &AcpCallbacks,
+    async fn handshake<'a>(
+        &'a mut self,
+        options: &'a AcpLaunchOptions,
+        callbacks: &'a AcpCallbacks,
     ) -> Result<(), ClientError> {
         if let Some(after) = &callbacks.after_process_spawned {
             after()
@@ -286,6 +288,14 @@ impl AcpClient {
         self.enter_session(load.map(|id| id.0.as_str()), cwd, requested, &result)
             .await?;
         Ok(result)
+    }
+
+    /// Opens one ACP session for discovery and releases the provider before returning.
+    pub async fn discover_session(options: AcpLaunchOptions) -> Result<Value, ClientError> {
+        let mut client = Self::start(options, AcpCallbacks::default()).await?;
+        let result = client.create_session(None).await;
+        client.stop().await;
+        result
     }
 
     pub async fn create_session(&mut self, cwd: Option<PathBuf>) -> Result<Value, ClientError> {
@@ -446,32 +456,35 @@ impl AcpClient {
             if matches!(process.try_wait(), Ok(None)) {
                 // Each stop step settles the whole tree before the next wait observes the
                 // provider's exit; a cancelled stop resumes its own exchange.
-                stop_ladder(async |step| match step {
-                    ShutdownStep::CloseStdin => {
-                        conn.writer.close().await;
-                        false
-                    }
-                    ShutdownStep::Wait(Some(limit)) => {
-                        tokio::time::timeout(limit, process.wait()).await.is_ok()
-                    }
-                    ShutdownStep::Wait(None) => {
-                        let _ = process.wait().await;
-                        true
-                    }
-                    ShutdownStep::Terminate => {
-                        let _ = process
-                            .stop(StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE))
-                            .await;
-                        false
-                    }
-                    ShutdownStep::Kill => {
-                        let _ = process
-                            .stop(StopLadder::immediate_force(PROVIDER_GRACE))
-                            .await;
-                        false
-                    }
-                })
-                .await;
+                let mut steps = SHUTDOWN_STEPS.into_iter();
+                let mut exited = false;
+                while let Some(step) = next_shutdown_step(&mut steps, exited) {
+                    exited = match step {
+                        ShutdownStep::CloseStdin => {
+                            conn.writer.close().await;
+                            false
+                        }
+                        ShutdownStep::Wait(Some(limit)) => {
+                            tokio::time::timeout(limit, process.wait()).await.is_ok()
+                        }
+                        ShutdownStep::Wait(None) => {
+                            let _ = process.wait().await;
+                            true
+                        }
+                        ShutdownStep::Terminate => {
+                            let _ = process
+                                .stop(StopLadder::graceful(PROVIDER_GRACE, PROVIDER_GRACE))
+                                .await;
+                            false
+                        }
+                        ShutdownStep::Kill => {
+                            let _ = process
+                                .stop(StopLadder::immediate_force(PROVIDER_GRACE))
+                                .await;
+                            false
+                        }
+                    };
+                }
             }
         }
         conn.stderr.stop();

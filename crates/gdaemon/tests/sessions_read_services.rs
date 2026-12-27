@@ -137,6 +137,80 @@ INSERT INTO config_store (key, value) VALUES ('context_window_overrides.syntheti
     Ok(())
 }
 
+#[test]
+fn sessions_resumability_filters_active_pipeline_executions() -> anyhow::Result<()> {
+    let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = migrated_database(&guard)?;
+    let idle = Uuid::new_v4();
+    let terminal = Uuid::new_v4();
+    let pending = Uuid::new_v4();
+    let running = Uuid::new_v4();
+    let approval = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let foreign_idle = Uuid::new_v4();
+    {
+        let mut client = connect_readwrite_without_grant(database.url())?;
+        client.batch_execute(&format!(
+            r"
+INSERT INTO users (id, email, name, password_hash)
+VALUES ('{USER}', 'sessions-resumability@example.test', 'Synthetic', 'synthetic');
+INSERT INTO machines (id, hostname, owner_user_id)
+VALUES ('{MACHINE}', 'sessions-resumability', '{USER}');
+INSERT INTO projects (id, name) VALUES ('{HOME}', 'home'), ('{AWAY}', 'away');
+INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num)
+SELECT id::uuid, id, '{MACHINE}', 'codex', project_id::uuid, seq
+FROM (VALUES ('{idle}', '{HOME}', 1), ('{terminal}', '{HOME}', 2),
+             ('{pending}', '{HOME}', 3), ('{running}', '{HOME}', 4),
+             ('{approval}', '{HOME}', 5), ('{foreign}', '{AWAY}', 1),
+             ('{foreign_idle}', '{AWAY}', 2)) AS rows(id, project_id, seq);
+INSERT INTO pipeline_executions (id, pipeline_name, project_id, status, session_id)
+SELECT gen_random_uuid(), 'synthetic-flow', project_id::uuid, status, session_id::uuid
+FROM (VALUES ('{HOME}', 'completed', '{terminal}'), ('{HOME}', 'pending', '{pending}'),
+             ('{HOME}', 'running', '{running}'), ('{HOME}', 'running', '{running}'),
+             ('{HOME}', 'completed', '{running}'), ('{HOME}', 'waiting_approval', '{approval}'),
+             ('{AWAY}', 'running', '{foreign}')) AS rows(project_id, status, session_id);
+"
+        ))?;
+    }
+
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-sessions-resumability".into(),
+            acquire_timeout: Duration::from_secs(1),
+        },
+    )?);
+    let router = read_router(Arc::new(read_services_with_chat(
+        &pool,
+        MACHINE,
+        Arc::new(ChatRuntime::default()),
+        Arc::new(|| "current".into()),
+        Arc::new(|_| ChatResumeObservations::default()),
+    )));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (status, list) = runtime.block_on(get(&router, "/api/sessions?include_resumability=true"));
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let mut ids: Vec<_> = list["sessions"]
+        .as_array()
+        .expect("resume rows")
+        .iter()
+        .map(|row| row["id"].as_str().expect("session id"))
+        .collect();
+    ids.sort_unstable();
+    let mut expected = [idle.to_string(), terminal.to_string()];
+    expected.sort_unstable();
+    assert_eq!(ids, expected, "only resumable home sessions");
+
+    drop(router);
+    drop(pool);
+    database.teardown()?;
+    Ok(())
+}
+
 async fn get(router: &Router, uri: &str) -> (StatusCode, Value) {
     let caller = Caller::BrowserConfined(Confinement {
         user_id: USER.to_string(),

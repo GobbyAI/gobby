@@ -72,6 +72,7 @@ impl Fixture {
 }
 
 struct InspectionEffects {
+    rotate_at_removal: Mutex<Option<tokio_postgres::Client>>,
     inspected: Mutex<Vec<LocalCheckoutInspection>>,
     removed: Mutex<Vec<LocalWorkspaceRemove>>,
     refusal: Option<&'static str>,
@@ -81,6 +82,7 @@ struct InspectionEffects {
 impl InspectionEffects {
     fn new(refusal: Option<&'static str>, keep_row: bool) -> Self {
         Self {
+            rotate_at_removal: Mutex::new(None),
             inspected: Mutex::new(Vec::new()),
             removed: Mutex::new(Vec::new()),
             refusal,
@@ -147,6 +149,12 @@ impl MachineEffects for InspectionEffects {
         Box::pin(async move {
             assert!(self.refusal.is_none(), "refused inspection must not remove");
             self.removed.lock().unwrap().push(request);
+            let owner = self.rotate_at_removal.lock().unwrap().take();
+            if let Some(owner) = owner {
+                crate::ag4_checkouts_fence::rotate(&owner)
+                    .await
+                    .expect("rotate after reservation");
+            }
             if self.keep_row {
                 LocalRemoveOutcome::Refused {
                     error: "fixture removal refusal".into(),
@@ -158,6 +166,62 @@ impl MachineEffects for InspectionEffects {
             }
         })
     }
+}
+
+#[tokio::test]
+async fn stale_lease_refuses_path_adoption() -> Result<()> {
+    use crate::ag4_checkouts_fence::{arm, rotate};
+    let effects = Arc::new(InspectionEffects::new(None, true));
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    fixture.unregister().await?;
+    let owner = arm(&fixture._database, &fixture.pool).await?;
+    rotate(&owner).await?;
+    let reply = fixture.delete_path().await;
+    assert_eq!(effects.inspected.lock().unwrap().len(), 1);
+    assert!(fixture.records().await?.is_empty(), "{reply}");
+    assert!(effects.removed.lock().unwrap().is_empty());
+    assert_eq!(reply["isError"], true, "{reply}");
+    Ok(())
+}
+
+async fn rotate_during_removal(refuse: bool) -> Result<()> {
+    let effects = Arc::new(InspectionEffects::new(None, refuse));
+    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let owner = crate::ag4_checkouts_fence::arm(&fixture._database, &fixture.pool).await?;
+    *effects.rotate_at_removal.lock().unwrap() = Some(owner);
+    let (status, reply) = fixture.http_delete().await?;
+    assert_eq!(effects.removed.lock().unwrap().len(), 1);
+    assert_eq!(
+        fixture.row_status().await?.as_deref(),
+        Some("deleting"),
+        "{reply}"
+    );
+    let path = fixture.checkout.to_str().context("checkout path")?;
+    let row = fixture
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT a.worktree_id, a.worktree_path, s.workspace_path FROM task_artifacts a
+         CROSS JOIN sessions s WHERE a.task_id=$1 AND s.id=$2",
+            &[&fixture.task, &fixture.session],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Option<Uuid>>(0), Some(fixture.id));
+    assert_eq!(row.get::<_, Option<&str>>(1), Some(path));
+    assert_eq!(row.get::<_, Option<&str>>(2), Some(path));
+    assert!(status >= 400, "{reply}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_lease_refuses_delete_restore() -> Result<()> {
+    rotate_during_removal(true).await
+}
+
+#[tokio::test]
+async fn stale_lease_refuses_final_delete() -> Result<()> {
+    rotate_during_removal(false).await
 }
 
 async fn assert_unregistered_adoption(kind: Kind) -> Result<()> {

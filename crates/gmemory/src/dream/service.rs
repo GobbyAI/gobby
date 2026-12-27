@@ -6,7 +6,11 @@ use std::{
 };
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{
+    family::{FamilyContext, LeaseState},
+    postgres_pool::{FenceCapture, Pool, TransactionError},
+    route_family::BoxFut,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::Mutex, task::JoinSet};
@@ -14,15 +18,18 @@ use uuid::Uuid;
 
 use super::{
     ActiveRun, Admission, DreamApplyError, DreamPlanner, DreamRun, DreamScope, DreamStore,
-    DreamStoreError, DreamSweep, DreamSweepConfig, DreamSweepError, DreamSweepMode,
-    DreamSweepOptions, DreamSweepResult, RunEnding, aggregate, report,
+    DreamStoreError, DreamStoredVectors, DreamSweep, DreamSweepConfig, DreamSweepError,
+    DreamSweepMode, DreamSweepOptions, DreamSweepResult, RunEnding, aggregate, report,
 };
+use crate::graph::{GraphQueue, dream_vectors};
 
 pub(crate) const UNAVAILABLE: &str = "memory dream coordinator is unavailable";
 
 pub(crate) type DreamBinding = Arc<OnceLock<Arc<dyn DreamService>>>;
 
 pub(crate) trait DreamService: Send + Sync {
+    fn suspend(&self) -> BoxFut<'_, ()>;
+    fn recover(&self, store: DreamStore) -> BoxFut<'_, Result<(), DreamStoreError>>;
     fn trigger(
         self: Arc<Self>,
         request: DreamRunRequest,
@@ -38,6 +45,23 @@ pub(crate) trait DreamService: Send + Sync {
 }
 
 impl<P: DreamPlanner + Send + 'static> DreamService for MemoryDreamService<P> {
+    fn suspend(&self) -> BoxFut<'_, ()> {
+        Box::pin(async { self.background.lock().await.suspend().await })
+    }
+
+    fn recover(&self, store: DreamStore) -> BoxFut<'_, Result<(), DreamStoreError>> {
+        Box::pin(async move {
+            let mut background = self.background.lock().await;
+            background.suspend().await;
+            let _execution = self.execution.lock().await;
+            store.reconcile_orphaned_runs().await?;
+            if matches!(background.state, BackgroundState::Suspended) {
+                background.state = BackgroundState::Open;
+            }
+            Ok(())
+        })
+    }
+
     fn trigger(
         self: Arc<Self>,
         request: DreamRunRequest,
@@ -176,9 +200,11 @@ impl DreamRunRequest {
     }
 }
 
+#[derive(Clone)]
 pub struct DreamServiceConfig {
     pub enabled: bool,
     pub include_global_memories: bool,
+    pub reconcile_after_revert: bool,
     pub sweep: DreamSweepConfig,
     pub report_roots: BTreeMap<Uuid, PathBuf>,
     pub current_project_id: Option<Uuid>,
@@ -190,6 +216,7 @@ impl Default for DreamServiceConfig {
         Self {
             enabled: true,
             include_global_memories: true,
+            reconcile_after_revert: true,
             sweep: DreamSweepConfig::default(),
             report_roots: BTreeMap::new(),
             current_project_id: None,
@@ -216,27 +243,75 @@ pub enum DreamServiceError {
 
 #[derive(Default)]
 struct Background {
-    closing: bool,
+    state: BackgroundState,
     jobs: JoinSet<()>,
+}
+
+#[derive(Default)]
+enum BackgroundState {
+    #[default]
+    Open,
+    Suspended,
+    // A cancelled or failed shutdown can retry reconciliation under its original fence.
+    Stopping(FenceCapture),
+    Stopped,
+}
+
+impl Background {
+    async fn suspend(&mut self) {
+        self.state = match self.state {
+            BackgroundState::Open | BackgroundState::Suspended => BackgroundState::Suspended,
+            BackgroundState::Stopping(_) | BackgroundState::Stopped => BackgroundState::Stopped,
+        };
+        self.jobs.shutdown().await;
+    }
 }
 
 pub struct MemoryDreamService<P> {
     store: DreamStore,
     planner: P,
     config: DreamServiceConfig,
+    context: Option<FamilyContext>,
     execution: Mutex<()>,
     background: Mutex<Background>,
 }
 
 impl<P: DreamPlanner> MemoryDreamService<P> {
+    /// The settings in force now: a bound context's live values, with this service's own scope.
+    fn settings(&self) -> DreamServiceConfig {
+        let config = self.config.clone();
+        let Some(context) = &self.context else {
+            return config;
+        };
+        let mut live = DreamServiceConfig::from_epoch(&context.config_epoch());
+        live.report_roots = config.report_roots;
+        live.current_project_id = config.current_project_id;
+        live.platform_truth_digest_hash = config.platform_truth_digest_hash;
+        live.sweep.truth_digest = config.sweep.truth_digest;
+        live
+    }
+
+    /// The vector store one run searches. A run that needs one fails without it.
+    fn vectors(&self, config: &DreamSweepConfig) -> Option<DreamStoredVectors> {
+        let context = self.context.as_ref()?;
+        if !config.related_evidence_enabled {
+            return None;
+        }
+        // Store errors can name the database endpoint, so the log keeps only the class.
+        dream_vectors(context, config.evidence_channel_timeout).unwrap_or_else(|_| {
+            log::warn!(target: "gobby.memory", "Memory dream vector store unavailable");
+            None
+        })
+    }
+
     /// Return the restart-protected action settings for the configured sweep.
     pub fn nightly_action_config(&self) -> Result<Value, super::NightlyDreamError> {
-        super::nightly::action_config(&self.config.sweep)
+        super::nightly::action_config(&self.settings().sweep)
     }
 
     /// Run the nightly aggregate inline, or report the run that already owns admission.
     pub async fn run_nightly(&self) -> Result<String, super::NightlyDreamError> {
-        self.config
+        self.settings()
             .sweep
             .max_runtime
             .ok_or(super::NightlyDreamError::Unbounded)?;
@@ -267,9 +342,16 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
             store: DreamStore::new(pool),
             planner,
             config,
+            context: None,
             execution: Mutex::new(()),
             background: Mutex::new(Background::default()),
         }
+    }
+
+    /// Binds runs and reverts to the family's live settings, vector store and reconciliation.
+    pub fn with_context(mut self, context: FamilyContext) -> Self {
+        self.context = Some(context);
+        self
     }
 
     pub async fn admit(&self, request: &DreamRunRequest) -> Result<Admission, DreamServiceError> {
@@ -288,7 +370,8 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         request: &DreamRunRequest,
         all_due: bool,
     ) -> Result<Admission, DreamServiceError> {
-        if !self.config.enabled {
+        let config = self.settings();
+        if !config.enabled {
             return Err(DreamServiceError::Disabled);
         }
         if request.global_only && request.project_id.is_some() {
@@ -302,7 +385,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
             options["include_global"] = json!(
                 request
                     .include_global
-                    .unwrap_or(self.config.include_global_memories)
+                    .unwrap_or(config.include_global_memories)
             );
         }
         if all_due || (request.project_id.is_none() && !request.global_only) {
@@ -325,7 +408,25 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
 
     pub async fn revert(&self, id: Uuid) -> Result<Value, DreamApplyError> {
         let _execution = self.execution.lock().await;
-        self.store.revert_run(id, SystemTime::now()).await
+        let mut result = self.store.revert_run(id, SystemTime::now()).await?;
+        let restored = ["restored", "deleted_created_memories"]
+            .iter()
+            .any(|count| result[*count].as_u64().is_some_and(|count| count > 0));
+        // The revert has committed, so a failed reconcile is reported beside its result.
+        if let Some(context) = &self.context
+            && result["success"] == true
+            && restored
+            && self.settings().reconcile_after_revert
+        {
+            match GraphQueue::reconcile_applied(context).await {
+                Ok(report) => result["reconcile"] = report,
+                Err(_) => {
+                    log::warn!(target: "gobby.memory", "Memory dream revert reconcile failed");
+                    result["reconcile_error"] = json!("Memory reconciliation failed");
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub async fn run(&self, request: &DreamRunRequest) -> Result<DreamRun, DreamServiceError> {
@@ -363,29 +464,29 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         let mut request: DreamRunRequest = serde_json::from_value(run.options.clone())?;
         request.project_id = run.project_id;
         request.dry_run = run.dry_run;
-        let sweep = DreamSweep::new(&self.store, &self.planner);
-        let mut config = self.config.sweep.clone();
+        let service = self.settings();
+        let mut config = service.sweep.clone();
+        let vectors = self.vectors(&config);
+        let mut sweep = DreamSweep::new(&self.store, &self.planner);
+        if let Some(context) = &self.context {
+            sweep = sweep.with_reconcile_context(context);
+        }
+        if let Some(vectors) = &vectors {
+            sweep = sweep.with_vectors(vectors);
+        }
         if request.full_sweep {
             config.redream_after = Duration::ZERO;
         }
         if run.options["aggregate"] == true {
-            return match aggregate::execute(
-                &self.store,
-                &sweep,
-                &run,
-                &request,
-                &config,
-                &self.config,
-            )
-            .await
+            return match aggregate::execute(&self.store, &sweep, &run, &request, &config, &service)
+                .await
             {
                 Ok(run) => Ok(run),
                 Err(error) => fail_scope(&self.store, id, &DreamSweepError::Store(error)).await,
             };
         }
         if !request.global_only
-            && (request.project_id.is_none()
-                || request.project_id != self.config.current_project_id)
+            && (request.project_id.is_none() || request.project_id != service.current_project_id)
         {
             config.truth_digest = None;
         }
@@ -403,7 +504,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
             Ok(result) => complete_scope(&self.store, id, result, false).await,
             Err(error) => fail_scope(&self.store, id, &error).await,
         }?;
-        report::publish(&self.store, &mut finished, &self.config.report_roots).await;
+        report::publish(&self.store, &mut finished, &service.report_roots).await;
         Ok(finished)
     }
 
@@ -436,31 +537,83 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
         request: &DreamRunRequest,
         aggregate: bool,
     ) -> Result<Admission, DreamServiceError> {
+        // A queued launch and its spawned job both belong to the same lease.
+        let capture = self.capture()?;
         let mut background = self.background.lock().await;
-        if background.closing {
+        if !matches!(background.state, BackgroundState::Open) {
             return Err(DreamServiceError::ShuttingDown);
         }
         while background.jobs.try_join_next().is_some() {}
-        let admission = self.admit_request(request, aggregate).await?;
+        let admission = capture
+            .clone()
+            .scope(self.admit_request(request, aggregate))
+            .await?;
         if let Admission::Admitted(id) | Admission::Resumed(id) = admission {
             let service = Arc::clone(self);
-            background.jobs.spawn(async move {
+            background.jobs.spawn(capture.scope(async move {
                 if let Err(error) = service.execute_run(id).await {
                     let error = DreamSweepError::Store(error);
                     if fail_scope(&service.store, id, &error).await.is_err() {
                         log::warn!(target: "gobby.memory", "Could not persist memory dream run failure for {id}");
                     }
                 }
-            });
+            }));
         }
         Ok(admission)
     }
 
     pub async fn shutdown(&self) -> Result<Vec<Uuid>, DreamStoreError> {
+        let capture = self.capture();
+        let owned = self.can_reconcile();
         let mut background = self.background.lock().await;
-        background.closing = true;
+        let mut prepare = Ok(());
+        if owned && self.can_reconcile() {
+            match background.state {
+                BackgroundState::Open => match capture {
+                    Ok(capture) => background.state = BackgroundState::Stopping(capture),
+                    Err(error) => {
+                        background.state = BackgroundState::Stopped;
+                        prepare = Err(error);
+                    }
+                },
+                BackgroundState::Stopping(_) => prepare = capture.map(|_| ()),
+                BackgroundState::Stopped => {}
+                BackgroundState::Suspended => background.state = BackgroundState::Stopped,
+            }
+        } else {
+            background.state = BackgroundState::Stopped;
+        }
         background.jobs.shutdown().await;
-        self.reconcile_interrupted_dream_runs().await
+        prepare?;
+        if !self.can_reconcile() {
+            background.state = BackgroundState::Stopped;
+        }
+        let BackgroundState::Stopping(capture) = &background.state else {
+            return Ok(Vec::new());
+        };
+        let interrupted = capture
+            .clone()
+            .scope(self.reconcile_interrupted_dream_runs())
+            .await?;
+        background.state = BackgroundState::Stopped;
+        Ok(interrupted)
+    }
+
+    fn can_reconcile(&self) -> bool {
+        matches!(
+            self.context.as_ref().and_then(FamilyContext::lease_state),
+            None | Some(LeaseState::Active)
+        )
+    }
+
+    fn capture(&self) -> Result<FenceCapture, DreamStoreError> {
+        if let Some(capture) = FenceCapture::current_for(&self.store.pool) {
+            Ok(capture)
+        } else if FenceCapture::current().is_some() {
+            Err(TransactionError::Unfenced.into())
+        } else {
+            Ok(self.store.pool.capture_fence())
+        }
     }
 }
 

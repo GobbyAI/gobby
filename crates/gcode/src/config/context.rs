@@ -222,6 +222,8 @@ pub struct Context {
     pub code_vectors: CodeVectorSettings,
     /// Whether runtime configuration capture fell back to degraded mode.
     pub(crate) runtime_config_capture_degraded: bool,
+    /// Present only when a native daemon worker owns this index operation.
+    pub(crate) index_lease: Option<crate::db::IndexLease>,
     /// Shared indexing behavior.
     pub indexing: IndexingSettings,
     /// Gobby daemon base URL (e.g. http://localhost:60887)
@@ -326,6 +328,37 @@ pub struct ProjectIdentity {
 }
 
 impl Context {
+    pub(crate) fn index_transaction<'a>(
+        &self,
+        conn: &'a mut postgres::Client,
+    ) -> anyhow::Result<postgres::Transaction<'a>> {
+        crate::db::transaction(conn, self.index_lease.as_ref())
+    }
+
+    pub(crate) fn write_index<T>(
+        &self,
+        conn: &mut postgres::Client,
+        write: impl FnOnce(&mut postgres::Transaction<'_>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut tx = self.index_transaction(conn)?;
+        let value = write(&mut tx)?;
+        if let Some(lease) = &self.index_lease {
+            lease.check()?;
+        }
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub(crate) fn admit_index_effect(&self) -> anyhow::Result<()> {
+        if let Some(lease) = &self.index_lease {
+            lease.check()?;
+            let mut conn =
+                gobby_core::postgres::connect_readwrite_without_grant(&self.database_url)?;
+            lease.admit(&mut conn)?;
+        }
+        Ok(())
+    }
+
     /// Validate a new active project scope against the managed database binding.
     pub(crate) fn validate_project_scope(
         &self,
@@ -434,6 +467,7 @@ impl Context {
             code_vectors: self.code_vectors.clone(),
             machine_id: self.machine_id.clone(),
             runtime_config_capture_degraded: self.runtime_config_capture_degraded(),
+            index_lease: self.index_lease.clone(),
             indexing: self.indexing.clone(),
             daemon_url: self.daemon_url.clone(),
             // Rebasing changes the target checkout, not the credential's authority.
@@ -504,6 +538,7 @@ impl Context {
             code_vectors,
             machine_id,
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing,
             daemon_url: Some(gobby_core::daemon_url::daemon_url()?),
             grant_ai,
@@ -597,6 +632,7 @@ impl Context {
             code_vectors,
             machine_id: gobby_core::machine::read_local_machine_id()?,
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing,
             daemon_url: Some(gobby_core::daemon_url::daemon_url()?),
             grant_ai,
@@ -639,6 +675,7 @@ impl Context {
             embedding: None,
             code_vectors: CodeVectorSettings::default(),
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing: IndexingSettings::default(),
             daemon_url: None,
             grant_ai: None,
@@ -945,26 +982,4 @@ fn absolute_fallback(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod capture_tests {
-    use super::{HubConfigCapture, ServiceConfigSelection};
-
-    #[test]
-    fn service_selection_sets_capture_strictness() {
-        assert_eq!(
-            ServiceConfigSelection::database_only().hub_capture(),
-            HubConfigCapture::DeferredBestEffort
-        );
-        assert_eq!(
-            ServiceConfigSelection::hybrid_search().hub_capture(),
-            HubConfigCapture::ImmediateBestEffort
-        );
-        assert_eq!(
-            ServiceConfigSelection::all().hub_capture(),
-            HubConfigCapture::Required
-        );
-        assert_eq!(
-            ServiceConfigSelection::vectors().hub_capture(),
-            HubConfigCapture::Required
-        );
-    }
-}
+mod capture_tests;

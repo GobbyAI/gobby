@@ -8,7 +8,7 @@ use anyhow::ensure;
 use gobby_agents::step_instances::delete_step_instances;
 use gobby_agents::turn::current_turn;
 use gobby_core::family::ConfigEpoch;
-use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableMutation, mutate_in};
 use gobby_ingress::seams::HandlerError;
@@ -18,8 +18,10 @@ use gobby_terminals::repository::mark_exited_in;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::super::LaneHandles;
+use super::super::{LaneHandles, SummaryScheduler, compaction};
 use super::decision::{FactSources, decide};
+use crate::front_door::hook_execution::replay::detached_replay;
+use crate::hook_handlers::compaction::CompactionTarget;
 use crate::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::session_end::{SessionEndStep, SessionEndTerminal};
@@ -36,11 +38,13 @@ pub(super) struct LaneEnd {
     transcripts: Arc<TranscriptHost>,
     worker_ops: Arc<WorkerOps>,
     tools: Arc<NativeToolsSlot>,
+    summaries: Arc<dyn SummaryScheduler>,
 }
 
 impl LaneEnd {
     pub(super) fn new(handles: &LaneHandles) -> Self {
         Self {
+            summaries: compaction::summary_scheduler(handles),
             pool: Arc::clone(&handles.pool),
             hub: handles.hub,
             home: handles.home.clone(),
@@ -85,7 +89,9 @@ impl LaneEnd {
             owner.scope.machine_id,
         );
         let cwd = cwd.map(str::to_owned);
-        tokio::spawn(async move {
+        // The task keeps this end's fence, so one left from before an in-process restart
+        // writes nothing under the next lease.
+        tokio::spawn(FenceCapture::carry(async move {
             let (session_id, project_id) = (session.to_string(), project.to_string());
             let request = AutoLinkRequest {
                 session_id: &session_id,
@@ -98,8 +104,23 @@ impl LaneEnd {
             if auto_link_commits(&pool, &request).await.is_err() {
                 tracing::warn!(%session, "SessionEnd could not link the session's commits");
             }
-        });
+        }));
         Ok(())
+    }
+
+    /// A live end schedules the summary off its answer; a detached replay generates it inside
+    /// its own deadline, as the agent host does.
+    async fn dispatch_summary(&self, owner: WakeBinding<'_>) -> anyhow::Result<()> {
+        let target = CompactionTarget {
+            id: owner.session,
+            scope: owner.scope,
+        };
+        let dispatched = if detached_replay() {
+            self.summaries.generate_owned(target).await
+        } else {
+            self.summaries.schedule(target)
+        };
+        dispatched.map_err(|_| anyhow::anyhow!("the summary was not dispatched"))
     }
 
     async fn unbind_epic_workspace(&self, owner: WakeBinding<'_>) -> anyhow::Result<()> {
@@ -270,12 +291,16 @@ impl EndServices for LaneEnd {
                     "mark the terminal exited",
                     self.mark_terminal_exited(owner, terminal_id).await,
                 ),
+                SessionEndStep::DispatchSummary => {
+                    ("dispatch the summary", self.dispatch_summary(owner).await)
+                }
                 SessionEndStep::CancelSpawnedClear
                 | SessionEndStep::ResetOperatorIdentity
                 | SessionEndStep::SettleGracefulOwner
                 | SessionEndStep::CompleteAdmittedRun { .. }
-                | SessionEndStep::UnregisterProcessor
-                | SessionEndStep::WriteStatus(_) => return Err(failed("apply a composer step")),
+                | SessionEndStep::UnregisterProcessor => {
+                    return Err(failed("apply a composer step"));
+                }
             };
             applied.map_err(|_| failed(name))
         })

@@ -40,16 +40,26 @@ pub(super) async fn answer(
     query: Query,
     headers: &HeaderMap,
 ) -> Result<Response<Body>, Refused> {
+    read(PathBuf::from(root), None, query, headers).await
+}
+
+pub(super) async fn read(
+    root: PathBuf,
+    held: Option<OwnedFd>,
+    query: Query,
+    headers: &HeaderMap,
+) -> Result<Response<Body>, Refused> {
     let Query { path, wanted, .. } = query;
     if path.contains('\0') {
         // Python raises on it.
         return Err(Refused::Internal("the path holds a NUL".into()));
     }
-    let root = PathBuf::from(root);
     let body = match wanted {
-        Wanted::Tree => tree(root, path).await?,
-        Wanted::Text { max_size } => blocking(move || text(&root, &path, max_size)).await?,
-        Wanted::Image => return image(root, path, headers).await,
+        Wanted::Tree => tree(root, held, path).await?,
+        Wanted::Text { max_size } => {
+            blocking(move || text(&root, held.as_ref(), &path, max_size)).await?
+        }
+        Wanted::Image => return image(root, held, path, headers).await,
         Wanted::GitStatus => checkout_git::status(root).await?,
         Wanted::GitDiff => checkout_git::diff(root, path).await?,
     };
@@ -64,8 +74,8 @@ fn denied() -> Refused {
     refused(DomainErrorClass::Forbidden, "Permission denied")
 }
 
-async fn tree(root: PathBuf, path: String) -> Result<Value, Refused> {
-    let listing = blocking(move || Listing::hold(&root, &path)).await?;
+async fn tree(root: PathBuf, held: Option<OwnedFd>, path: String) -> Result<Value, Refused> {
+    let listing = blocking(move || Listing::hold(&root, held.as_ref(), &path)).await?;
     listing.read().await
 }
 
@@ -79,7 +89,7 @@ struct Listing {
 }
 
 impl Listing {
-    fn hold(root: &Path, path: &str) -> Result<Self, Refused> {
+    fn hold(root: &Path, held: Option<&OwnedFd>, path: &str) -> Result<Self, Refused> {
         let open = |target: Target| {
             Ok(Self {
                 root: target.root()?,
@@ -87,7 +97,7 @@ impl Listing {
                 directory: target.directory()?,
             })
         };
-        Target::resolve(root, path)
+        resolve(root, held, path)
             .and_then(open)
             .map_err(|error| match error {
                 PathError::Outside => outside(),
@@ -197,8 +207,15 @@ fn extension(name: &str) -> String {
 }
 
 /// The regular file `path` names.
-fn file(root: &Path, path: &str) -> Result<FileEntry, Refused> {
-    Target::resolve(root, path)
+fn resolve(root: &Path, held: Option<&OwnedFd>, path: &str) -> Result<Target, PathError> {
+    match held {
+        Some(held) => Target::resolve_held(held, root, path),
+        None => Target::resolve(root, path),
+    }
+}
+
+fn file(root: &Path, held: Option<&OwnedFd>, path: &str) -> Result<FileEntry, Refused> {
+    resolve(root, held, path)
         .and_then(Target::file)
         .map_err(|error| match error {
             PathError::Outside => outside(),
@@ -214,8 +231,8 @@ fn mime(name: &OsStr) -> &'static str {
 }
 
 /// A file's description, with at most `max_size` bytes of its text. A binary is never opened.
-fn text(root: &Path, path: &str, max_size: u64) -> Result<Value, Refused> {
-    let entry = file(root, path)?;
+fn text(root: &Path, held: Option<&OwnedFd>, path: &str, max_size: u64) -> Result<Value, Refused> {
+    let entry = file(root, held, path)?;
     // Python cannot encode such a name either.
     let name = entry
         .name
@@ -268,11 +285,12 @@ fn prefix(entry: &FileEntry, limit: u64) -> Result<Vec<u8>, Refused> {
 /// An image's bytes, read through the descriptor opened here. A script in an SVG does not run.
 async fn image(
     root: PathBuf,
+    held: Option<OwnedFd>,
     path: String,
     headers: &HeaderMap,
 ) -> Result<Response<Body>, Refused> {
     let (file, metadata, name) = blocking(move || {
-        let entry = file(&root, &path)?;
+        let entry = file(&root, held.as_ref(), &path)?;
         if !IMAGE_EXTENSIONS.contains(&extension(&entry.name.to_string_lossy()).as_str()) {
             return Err(refused(DomainErrorClass::Validation, "Not an image file"));
         }
@@ -329,11 +347,11 @@ mod tests {
         fs::set_permissions(&target, Permissions::from_mode(0o000)).unwrap();
         let root = tempfile::tempdir().unwrap();
         symlink(&target, root.path().join("link.md")).unwrap();
-        let listed = tree(root.path().into(), String::new()).await;
+        let listed = tree(root.path().into(), None, String::new()).await;
         let link = json!({"name": "link.md", "path": "link.md", "is_dir": false, "size": 7, "extension": ".md"});
         assert_eq!(listed, Ok(json!([link])));
         let refused = Refused::detail(StatusCode::FORBIDDEN, "Path traversal not allowed");
-        assert_eq!(text(root.path(), "link.md", 10), Err(refused));
+        assert_eq!(text(root.path(), None, "link.md", 10), Err(refused));
     }
 
     /// A repository at `root` that holds `a.md` and `b.md` and ignores `ignored`.
@@ -355,7 +373,7 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("checkout");
         repository(&root, ".gitignore\nb.md\n");
-        let held = Listing::hold(&root, "").unwrap();
+        let held = Listing::hold(&root, None, "").unwrap();
         fs::rename(&root, parent.path().join("retired")).unwrap();
         repository(&root, ".gitignore\na.md\n");
         let listed = held.read().await;
@@ -369,7 +387,7 @@ mod tests {
     async fn a_dangling_link_fails_the_listing() {
         let root = tempfile::tempdir().unwrap();
         symlink("absent", root.path().join("link")).unwrap();
-        let listed = tree(root.path().into(), String::new()).await;
+        let listed = tree(root.path().into(), None, String::new()).await;
         assert!(matches!(listed, Err(Refused::Internal(_))), "{listed:?}");
     }
 
@@ -379,7 +397,13 @@ mod tests {
         let path = root.path().join("locked.png");
         fs::write(&path, b"x").unwrap();
         fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
-        let answer = image(root.path().into(), "locked.png".into(), &HeaderMap::new()).await;
+        let answer = image(
+            root.path().into(),
+            None,
+            "locked.png".into(),
+            &HeaderMap::new(),
+        )
+        .await;
         assert!(
             matches!(answer, Err(Refused::Internal(_))),
             "{:?}",
@@ -396,8 +420,8 @@ mod tests {
         fs::create_dir(&locked).unwrap();
         fs::write(locked.join("file.txt"), b"x").unwrap();
         fs::set_permissions(&locked, Permissions::from_mode(0o311)).unwrap();
-        let read = text(root.path(), "locked/file.txt", 10);
-        let listed = tree(root.path().into(), "locked".into()).await;
+        let read = text(root.path(), None, "locked/file.txt", 10);
+        let listed = tree(root.path().into(), None, "locked".into()).await;
         fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
         let missing = Refused::detail(StatusCode::NOT_FOUND, "File not found");
         assert_eq!(read, Err(missing));

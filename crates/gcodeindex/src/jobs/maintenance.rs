@@ -20,7 +20,6 @@ use gobby_code::node::hub::job_maintenance::{self, ReconcileOutcome};
 use gobby_code::node::hub::job_sync::{self, SyncHub};
 use gobby_core::child::{
     Capture, ChildSpec, EnvPolicy, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
-    run_blocking,
 };
 use gobby_core::installed_set::{native_bin_dir, native_bin_name};
 use gobby_core::periodic::NativeOutcome;
@@ -28,7 +27,7 @@ use gobby_core::project::code_index_id_for_root;
 use serde_json::Value;
 
 use super::breaker::SyncCircuitBreaker;
-use super::child::{STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact};
+use super::child::{STDERR_CAP, STDOUT_CAP, classify, final_error_block, redact, run_child};
 use super::maintenance_launch::LaunchLease;
 use super::maintenance_sweep::{MaintenanceSweep, SweepPass, SweepReport};
 use super::sync::{FailureKind, IndexedProject, ProjectionFailure, SharedBreaker, StoreError};
@@ -210,7 +209,7 @@ impl Reindexer for GcodeCliReindexer {
             stderr: Capture::Tail(STDERR_CAP),
             leader_exit: LeaderExit::AwaitEof,
         };
-        let (code, capture) = match run_blocking(spec, deadline(timeout)) {
+        let (code, capture) = match run_child(&self.binary, spec, timeout) {
             RunOutcome::Exited { code, capture, .. } => (code, capture),
             RunOutcome::Signaled {
                 signal, capture, ..
@@ -275,7 +274,7 @@ impl MaintenanceStore for HubMaintenanceStore {
     fn list_projects(&self) -> Result<Vec<IndexedProject>, StoreError> {
         let projects = self
             .hub
-            .with(job_sync::list_projects)
+            .read(job_sync::list_projects)
             .map_err(store_error)?;
         Ok(projects
             .into_iter()
@@ -290,7 +289,7 @@ impl MaintenanceStore for HubMaintenanceStore {
 
     fn registry_state(&self, project_id: &str) -> Result<(bool, bool), StoreError> {
         self.hub
-            .with(|conn, _machine| job_maintenance::registry_state(conn, project_id))
+            .read(|conn, _machine| job_maintenance::registry_state(conn, project_id))
             .map_err(store_error)
     }
 
@@ -300,11 +299,16 @@ impl MaintenanceStore for HubMaintenanceStore {
         project_id: &str,
         reason: &str,
     ) -> Result<ReconcileOutcome, StoreError> {
+        let (exists, _) = self.registry_state(project_id)?;
+        let error = if exists {
+            self.hub.admit().map_err(store_error)?;
+            (self.clear)(project_id).err().map(|error| redact(&error))
+        } else {
+            None
+        };
         self.hub
             .with(|conn, machine| {
-                job_maintenance::reconcile_stale_selector(conn, machine, project_id, reason, || {
-                    (self.clear)(project_id).map_err(|error| redact(&error))
-                })
+                job_maintenance::finish_reconcile(conn, machine, project_id, reason, error)
             })
             .map_err(store_error)
     }
@@ -353,7 +357,10 @@ pub struct MaintenanceJob {
     reindexer: Option<Arc<dyn Reindexer>>,
     breaker: SharedBreaker,
     sweep: Option<MaintenanceSweep>,
+    enrich: Option<Box<EnrichProject>>,
 }
+
+type EnrichProject = dyn Fn(&JobCtx, &str, &Path) + Send + Sync;
 
 impl MaintenanceJob {
     pub fn new(
@@ -368,7 +375,17 @@ impl MaintenanceJob {
             reindexer,
             breaker,
             sweep: None,
+            enrich: None,
         }
+    }
+
+    /// Supplies the enrichment stage that follows reindexing for an active project.
+    pub fn with_enrichment(
+        mut self,
+        enrich: impl Fn(&JobCtx, &str, &Path) + Send + Sync + 'static,
+    ) -> Self {
+        self.enrich = Some(Box::new(enrich));
+        self
     }
 
     /// Attach the orphan sweep and graph adoption to every pass.
@@ -404,14 +421,22 @@ impl MaintenanceJob {
             match resolve_indexed_project(&project.id, project.root.as_deref(), exists, deleted) {
                 Eligibility::Overlay(_) => report.overlays.push(project.id),
                 Eligibility::Active(root) => {
-                    active_local_ids.push(project.id.clone());
+                    let purged_before = report.purged.len();
                     self.reindex_active(
-                        project.id,
+                        project.id.clone(),
                         &root,
                         settings,
                         sweep_pass.as_mut(),
                         &mut report,
                     )?;
+                    if let Some(enrich) = &self.enrich
+                        && report.purged.len() == purged_before
+                    {
+                        ctx.checkpoint().map_err(MaintenanceError::Interrupted)?;
+                        enrich(ctx, &project.id, &root);
+                        ctx.checkpoint().map_err(MaintenanceError::Interrupted)?;
+                    }
+                    active_local_ids.push(project.id);
                 }
                 stale => {
                     let reason = stale.kind();

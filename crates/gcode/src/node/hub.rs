@@ -25,18 +25,22 @@ pub mod graph_views;
     not(test),
     expect(
         dead_code,
-        reason = "Dormant until the community label job is activated"
+        reason = "Decision state is used when community label policy is wired"
     )
 )]
 pub(crate) mod job_labels;
+pub use job_labels::{LabelReport, label_project};
 pub mod job_maintenance;
+pub use crate::db::IndexLease;
 pub mod job_prune;
 pub mod job_reconcile;
 pub mod job_summaries;
 pub mod job_sync;
 pub mod job_trigger;
 
-pub use crate::bm25_health::repair::{DEFAULT_LOCK_POLL, REPAIR_LOCK_NAME, RepairOptions, repair};
+pub use crate::bm25_health::repair::{
+    DEFAULT_LOCK_POLL, REPAIR_LOCK_NAME, RepairOptions, repair, repair_while,
+};
 
 /// The verified principal a hub read runs as.
 #[derive(Debug, Clone)]

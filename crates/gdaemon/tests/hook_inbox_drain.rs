@@ -399,6 +399,27 @@ fn processed(runtime: &tokio::runtime::Runtime, inbox: &Inbox, id: &str) -> bool
         .expect("read the ledger")
 }
 
+/// The recorded reason of each quarantined copy of `id`, counting only a copy whose payload
+/// sits beside its `.meta.json`.
+#[cfg(unix)]
+fn quarantined_copies(inbox: &Inbox, id: &str) -> Vec<String> {
+    let directory = inbox.path().join("quarantine");
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    let prefix = format!("{id}-");
+    entries
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .filter_map(|name| Some(name.strip_suffix(".meta.json")?.to_owned()))
+        .filter(|stem| stem.starts_with(&prefix) && directory.join(format!("{stem}.json")).exists())
+        .map(|stem| {
+            let meta = fs::read(directory.join(format!("{stem}.meta.json"))).unwrap();
+            let meta: Value = serde_json::from_slice(&meta).unwrap();
+            meta["reason"].as_str().expect("a reason").to_owned()
+        })
+        .collect()
+}
+
 #[cfg(unix)]
 fn marker(runtime: &tokio::runtime::Runtime, inbox: &Inbox, id: &str) -> Option<Value> {
     runtime
@@ -1483,10 +1504,17 @@ fn storage_failure_retains_without_dispatch_or_marker() {
     assert_eq!(pass.fields.replayed, 0);
 }
 
-/// Ruling 682211bb: what each acknowledgment outcome does with the receipt file.
+/// Ruling 682211bb: what each acknowledgment outcome does with the receipt file. A refusal is
+/// never marked, and it moves to quarantine so no later pass retries it (#27167).
 #[cfg(unix)]
 #[test]
-fn receipt_outcomes_settle_or_retain() {
+fn receipt_outcomes_settle_retain_or_quarantine() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fate {
+        Consumed,
+        Retained,
+        Quarantined,
+    }
     let Some(hub) = hub() else { return };
     let runtime = runtime();
     let carrier = residue_id("carrier");
@@ -1495,16 +1523,17 @@ fn receipt_outcomes_settle_or_retain() {
             ReceiptAckOutcome::Committed {
                 carrying_envelope_ids: vec![carrier.clone()],
             },
-            false,
+            Fate::Consumed,
             true,
         ),
-        (ReceiptAckOutcome::Stale, false, false),
-        (ReceiptAckOutcome::Absent, false, false),
-        (ReceiptAckOutcome::Unknown, true, false),
-        (ReceiptAckOutcome::Refused, true, false),
-        (ReceiptAckOutcome::Failed, true, false),
+        (ReceiptAckOutcome::Stale, Fate::Consumed, false),
+        (ReceiptAckOutcome::Absent, Fate::Consumed, false),
+        (ReceiptAckOutcome::Unknown, Fate::Retained, false),
+        (ReceiptAckOutcome::Refused, Fate::Quarantined, false),
+        (ReceiptAckOutcome::Failed, Fate::Retained, false),
     ];
-    for (outcome, kept, carrier_marked) in cases {
+    for (outcome, fate, carrier_marked) in cases {
+        let kept = fate == Fate::Retained;
         let inbox = Inbox::new();
         let ack = live_id("ack");
         let path = inbox.put(&ack, &receipt(&carrier));
@@ -1533,13 +1562,18 @@ fn receipt_outcomes_settle_or_retain() {
                 before,
                 "{outcome:?}: the claim is restored in place"
             );
-            assert!(!processed(&runtime, &inbox, &ack), "{outcome:?}");
-        } else {
-            assert!(
-                processed(&runtime, &inbox, &ack),
-                "{outcome:?}: the ack is marked"
-            );
         }
+        assert_eq!(
+            processed(&runtime, &inbox, &ack),
+            fate == Fate::Consumed,
+            "{outcome:?}: only a consumed ack is marked"
+        );
+        let reasons: &[&str] = if fate == Fate::Quarantined {
+            &["receipt_refused"]
+        } else {
+            &[]
+        };
+        assert_eq!(quarantined_copies(&inbox, &ack), reasons, "{outcome:?}");
         assert_eq!(
             processed(&runtime, &inbox, &carrier),
             carrier_marked,

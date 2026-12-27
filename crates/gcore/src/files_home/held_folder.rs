@@ -104,6 +104,18 @@ impl HeldFolder {
         self.0.replace_file(name, content)
     }
 
+    /// Publish a file staged in this folder after confirming that the freshly opened
+    /// destination parent is still this folder. The rename uses the original handle.
+    pub fn replace_staged_file(
+        &self,
+        current_parent: &Self,
+        staged: &OsStr,
+        target: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        self.0
+            .replace_staged_file(&current_parent.0, staged, target)
+    }
+
     /// Flushes directory metadata through the held descriptor.
     pub fn sync(&self) -> Result<(), FilesHomeError> {
         self.0.sync()
@@ -192,6 +204,15 @@ impl Folder {
     }
 
     fn replace_file(&self, _name: &OsStr, _content: &[u8]) -> Result<(), FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn replace_staged_file(
+        &self,
+        _current_parent: &Self,
+        _staged: &OsStr,
+        _target: &OsStr,
+    ) -> Result<(), FilesHomeError> {
         Err(FilesHomeError::Unsupported)
     }
 

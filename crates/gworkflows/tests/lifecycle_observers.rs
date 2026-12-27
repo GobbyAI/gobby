@@ -1239,7 +1239,7 @@ async fn lifecycle_corpus_matches_order_overrides_and_agent_recovery() {
         (
             HookEventType::AfterAgent,
             SessionSource::Claude,
-            vec![RuleTriggerEvent::TurnEnd, RuleTriggerEvent::AfterAgent],
+            vec![RuleTriggerEvent::AfterAgent],
         ),
         (
             HookEventType::PostCompact,
@@ -8509,7 +8509,7 @@ mod eval_context {
             (BeforeTool, &[][..]),
             (AfterTool, &[][..]),
             (BeforeAgent, &[][..]),
-            (AfterAgent, turn_end),
+            (AfterAgent, &[][..]),
             (Stop, turn_end),
         ] {
             let mut seen = FactsPass::new([replay(Vec::new())]);
@@ -9186,7 +9186,10 @@ mod ownership_facts {
             let reply = if has("--verify") {
                 git_reply(128, "")
             } else if has("--git-path") {
-                git_reply(0, ".git/rebase-merge\n.git/rebase-apply\n")
+                git_reply(
+                    0,
+                    "/main/.git\n/main/.git\n/main/.git/rebase-merge\n/main/.git/rebase-apply\n",
+                )
             } else if has("--show-toplevel") {
                 git_reply(0, "/main\n")
             } else if has("ls-files") {

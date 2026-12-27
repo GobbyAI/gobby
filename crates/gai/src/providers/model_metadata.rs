@@ -4,15 +4,97 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use axum::http::Method;
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::casefold::casefold;
+use gobby_core::config::exact_key_default;
+use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::capabilities::ProviderCatalogReadError;
 use super::capabilities::coverage::CoverageAudit;
-use crate::host::{AiHost, HostRequest, HostTimeouts};
+use crate::host::{AiHost, HostRequest, HostResponse, HostTimeouts, TransportError};
 
-const REGISTRY_URL: &str = "https://openrouter.ai/api/v1/models";
+/// The public catalog endpoint used without provider credentials.
+pub const REGISTRY_URL: &str = "https://openrouter.ai/api/v1/models";
+
+/// Persisted reasoning facts used when the provider's own catalog is inconclusive.
+pub struct ReasoningMetadata {
+    pub present: Option<bool>,
+    pub mandatory: bool,
+    pub efforts: Option<Vec<String>>,
+}
+
+/// Look up the exact normalized model first, then the configured provider/model alias.
+pub async fn read_reasoning_metadata(
+    pool: &Pool,
+    provider: &str,
+    model: &str,
+) -> Result<Option<ReasoningMetadata>, ProviderCatalogReadError> {
+    pool.read_snapshot(async |tx| {
+        if let Some(exact) = reasoning_row(tx, model).await? {
+            return Ok::<_, TransactionError>(Some(exact));
+        }
+        const KEY: &str = "ai.model_metadata_aliases";
+        let raw = tx
+            .query_opt(
+                "SELECT value FROM config_store WHERE key = $1 AND NOT is_secret",
+                &[&KEY],
+            )
+            .await?
+            .map(|row| row.try_get::<_, String>(0))
+            .transpose()
+            .map_err(RowError::from)?;
+        let stored = raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let provider_key = casefold(provider.trim());
+        let model_key = casefold(model.trim());
+        let alias = stored
+            .as_ref()
+            .or_else(|| exact_key_default(KEY))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|entry| {
+                entry["provider"]
+                    .as_str()
+                    .is_some_and(|provider| casefold(provider.trim()) == provider_key)
+                    && entry["provider_model_id"]
+                        .as_str()
+                        .is_some_and(|model| casefold(model.trim()) == model_key)
+            })
+            .and_then(|entry| entry["openrouter_model_id"].as_str());
+        match alias {
+            Some(alias) => reasoning_row(tx, alias).await,
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|_| ProviderCatalogReadError::Unavailable)
+}
+
+async fn reasoning_row(
+    tx: &Transaction<'_>,
+    model: &str,
+) -> Result<Option<ReasoningMetadata>, TransactionError> {
+    let row = tx.query_opt(
+        "SELECT reasoning_present, COALESCE(reasoning_mandatory, false), reasoning_supported_efforts
+         FROM model_metadata WHERE model = $1",
+        &[&metadata_identity(model)],
+    ).await?;
+    row.map(|row| {
+        let efforts = row.try_get::<_, Option<Value>>(2)?;
+        Ok::<_, RowError>(ReasoningMetadata {
+            present: row.try_get(0)?,
+            mandatory: row.try_get(1)?,
+            efforts: efforts.and_then(|efforts| serde_json::from_value(efforts).ok()),
+        })
+    })
+    .transpose()
+    .map_err(TransactionError::from)
+}
+
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const INSERT: &str = "
@@ -50,7 +132,16 @@ pub async fn refresh_model_metadata(
     host: &dyn AiHost,
     auditor: Option<&dyn CoverageAudit>,
 ) -> bool {
-    let Some(payload) = fetch_payload(host).await else {
+    refresh_model_metadata_with(pool, async |request| host.send(request).await, auditor).await
+}
+
+/// Refresh using a sender dedicated to the public registry.
+pub async fn refresh_model_metadata_with(
+    pool: &Pool,
+    send: impl AsyncFnOnce(HostRequest) -> Result<HostResponse, TransportError>,
+    auditor: Option<&dyn CoverageAudit>,
+) -> bool {
+    let Some(payload) = fetch_payload(send).await else {
         tracing::warn!("Model metadata fetch failed; retaining cached metadata");
         return false;
     };
@@ -76,9 +167,12 @@ pub async fn refresh_model_metadata(
     true
 }
 
-async fn fetch_payload(host: &dyn AiHost) -> Option<Value> {
-    let response = timeout(FETCH_TIMEOUT, async {
-        host.send(HostRequest {
+async fn fetch_payload(
+    send: impl AsyncFnOnce(HostRequest) -> Result<HostResponse, TransportError>,
+) -> Option<Value> {
+    let response = timeout(
+        FETCH_TIMEOUT,
+        send(HostRequest {
             method: Method::GET,
             url: REGISTRY_URL.into(),
             headers: Default::default(),
@@ -87,9 +181,8 @@ async fn fetch_payload(host: &dyn AiHost) -> Option<Value> {
                 connect: FETCH_TIMEOUT,
                 read: FETCH_TIMEOUT,
             },
-        })
-        .await
-    })
+        }),
+    )
     .await
     .ok()?
     .ok()?;

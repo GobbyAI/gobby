@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use gobby_chat::caller_turn::{CallerTurn, CallerTurnEnd};
 use gobby_chat::speech::ChatSpeech;
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_chat::ws_turn::{
@@ -80,6 +81,8 @@ enum Event {
 struct FakeHost {
     events: Mutex<Vec<Event>>,
     started: Notify,
+    ended: Notify,
+    finish: Notify,
     live_model: Option<String>,
 }
 
@@ -102,25 +105,31 @@ impl Drop for BlockedStream<'_> {
 }
 
 impl TurnHost for FakeHost {
-    fn resolve(&self, conversation: &str, _session_hint: Option<&str>) -> Option<TurnIdentity> {
-        Some(target(conversation))
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move { Ok(Some(target(conversation))) })
     }
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
-        self.push(Event::Prepared(request.request_id.clone()));
-        Ok(TurnSession {
-            config: LiveConfig {
-                mode: ChatMode::Plan,
-                provider: Some(request.provider.clone().unwrap_or_else(|| "claude".into())),
-                agent_name: Some("default".into()),
-                ..LiveConfig::default()
-            },
-            message_id: "fixture-message".into(),
-            session_ref: "fixture-project#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            self.push(Event::Prepared(request.request_id.clone()));
+            Ok(TurnSession {
+                config: LiveConfig {
+                    mode: ChatMode::Plan,
+                    provider: Some(request.provider.clone().unwrap_or_else(|| "claude".into())),
+                    agent_name: Some("default".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: "fixture-message".into(),
+                session_ref: "fixture-project#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -128,12 +137,16 @@ impl TurnHost for FakeHost {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             if request.content == "block" {
                 let _stream = BlockedStream(self, &request.request_id);
                 self.started.notify_one();
                 std::future::pending::<()>().await;
+            }
+            if request.content == "wait-to-finish" {
+                self.started.notify_one();
+                self.finish.notified().await;
             }
             output
                 .chunk(TurnChunk {
@@ -141,18 +154,27 @@ impl TurnHost for FakeHost {
                     content_blocks: Vec::new(),
                 })
                 .await
-                .map_err(|_| "output closed".to_owned())?;
+                .map_err(|_| TurnStreamError::OutputClosed)?;
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk-session".into(),
                 tool_calls_count: 0,
                 usage: None,
+                context_window: None,
+                duration_ms: None,
             })
         })
     }
 
-    fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String> {
-        self.push(Event::Ended(target.clone(), reason));
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.push(Event::Ended(target.clone(), reason));
+            self.ended.notify_one();
+            Ok(())
+        })
     }
 
     fn live_model(&self, _target: &TurnIdentity) -> Option<String> {
@@ -450,18 +472,9 @@ async fn dropping_the_caller_future_stops_its_turn() {
         }
         () = started(&host) => {}
     }
-    tokio::time::timeout(WAIT, async {
-        while !host
-            .events
-            .lock()
-            .expect("events")
-            .contains(&Event::Ended(target(SHARED), TurnEnd::Stop))
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("dropped turn ended");
+    tokio::time::timeout(WAIT, host.ended.notified())
+        .await
+        .expect("dropped turn ended");
     assert_eq!(
         host.events(),
         [
@@ -478,7 +491,7 @@ async fn dropping_the_caller_future_stops_its_turn() {
 async fn dropping_a_superseded_caller_future_leaves_its_successor_running() {
     let host = Arc::new(FakeHost::default());
     let runtime = runtime(&host);
-    let (connection, _) = web_connection();
+    let (connection, output) = web_connection();
     let caller = admitted();
     let mut old = Box::pin(runtime.run_caller_turn(
         &caller,
@@ -492,12 +505,15 @@ async fn dropping_a_superseded_caller_future_leaves_its_successor_running() {
     dispatch(
         &runtime,
         &connection,
-        json!({"type":"chat_message", "conversation_id":SHARED, "request_id":"new", "content":"block"}),
+        json!({"type":"chat_message", "conversation_id":SHARED, "request_id":"new", "content":"wait-to-finish"}),
     )
     .await;
     started(&host).await;
+    tokio::time::timeout(WAIT, host.ended.notified())
+        .await
+        .expect("superseded caller ended");
     drop(old);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::task::yield_now().await;
     assert_eq!(
         host.events(),
         [
@@ -507,19 +523,16 @@ async fn dropping_a_superseded_caller_future_leaves_its_successor_running() {
             Event::Prepared("new".into()),
         ]
     );
-    dispatch(
-        &runtime,
-        &connection,
-        json!({"type":"stop_chat", "conversation_id":SHARED}),
-    )
-    .await;
-    assert_eq!(
-        host.events(),
-        [
-            Event::Dropped("new".into()),
-            Event::Ended(target(SHARED), TurnEnd::Stop),
-        ]
-    );
+    host.finish.notify_one();
+    tokio::select! {
+        biased;
+        () = host.ended.notified() => panic!("successor was stopped: {:?}", host.events()),
+        () = output.wait_for_done() => {}
+    }
+    assert!(output.take().iter().any(|frame| {
+        frame["request_id"] == "new" && frame["done"] == true && frame["interrupted"] != true
+    }));
+    assert!(host.events().is_empty());
 }
 
 #[tokio::test]

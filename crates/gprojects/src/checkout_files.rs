@@ -93,6 +93,69 @@ pub async fn serve(services: Option<&ProjectServices>, request: Request<Body>) -
     answer.await.unwrap_or_else(|refusal| refusal)
 }
 
+/// A file read on an explicitly enabled node. Parsing has no checkout effects.
+#[cfg(unix)]
+pub struct NodeRead {
+    parts: Parts,
+    body: axum::body::Bytes,
+    query: Query,
+}
+
+#[cfg(unix)]
+impl NodeRead {
+    pub async fn parse(request: Request<Body>) -> Result<Self, Box<Response<Body>>> {
+        let (parts, body) = request.into_parts();
+        let pairs = query_pairs(parts.uri.query().unwrap_or_default());
+        let query = Query::read(parts.uri.path(), &pairs).map_err(|errors| {
+            Box::new(reply(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!({ "detail": errors }),
+            ))
+        })?;
+        let body = axum::body::to_bytes(body, crate::admission_endpoint::BODY_LIMIT)
+            .await
+            .map_err(|_| {
+                Box::new(reply(
+                    StatusCode::BAD_REQUEST,
+                    &json!({"detail": "Invalid read request body"}),
+                ))
+            })?;
+        Ok(Self { parts, body, query })
+    }
+
+    pub fn project(&self) -> &str {
+        &self.query.project
+    }
+
+    pub fn inbound(&self) -> crate::node_admission::NodeInbound<'_> {
+        crate::node_admission::NodeInbound {
+            headers: &self.parts.headers,
+            query: self.parts.uri.query(),
+            body: &self.body,
+        }
+    }
+
+    /// Serve using the root identity already checked against node admission.
+    pub async fn serve(
+        self,
+        root: std::path::PathBuf,
+        held: std::os::fd::OwnedFd,
+    ) -> Response<Body> {
+        files::read(root, Some(held), self.query, &self.parts.headers)
+            .await
+            .unwrap_or_else(Refused::into_response)
+    }
+}
+
+/// A missing or stale binding exposes no checkout metadata to the caller.
+#[cfg(unix)]
+pub fn node_checkout_missing() -> Response<Body> {
+    no_checkout(
+        "CheckoutNotFoundError",
+        "no registered checkout on this node".into(),
+    )
+}
+
 /// Refuses a confined caller any project but its own, as the front door does.
 fn confine(parts: &Parts, pairs: &[(String, String)]) -> Result<(), Refusal> {
     if let Admission::Admitted(Caller::BrowserConfined(confinement)) = of(parts)
@@ -254,7 +317,7 @@ pub(crate) async fn checkout_root(
     let machine = services.hub_machine_id();
     let machine_id = machine.and_then(|id| Uuid::parse_str(id).ok());
     let found = match Uuid::parse_str(project) {
-        Ok(id) => registered(pool, id, machine_id)
+        Ok(id) => registered(pool, id, machine_id, false)
             .await
             .map_err(|error| database(error).into_response())?,
         Err(_) => None,
@@ -285,18 +348,20 @@ pub(crate) async fn checkout_root(
 }
 
 /// `None` when there is no such project, and `Some(None)` when it has no checkout on `machine`.
-async fn registered(
+pub(crate) async fn registered(
     pool: &Pool,
     project: Uuid,
     machine: Option<Uuid>,
+    live_only: bool,
 ) -> Result<Option<Option<String>>, TransactionError> {
     let row = pool
         .get()
         .await?
         .query_opt(
             "SELECT c.root_path FROM projects p LEFT JOIN project_checkouts c \
-             ON c.project_id = p.id AND c.machine_id = $2 WHERE p.id = $1",
-            &[&project, &machine],
+             ON c.project_id = p.id AND c.machine_id = $2 \
+             WHERE p.id = $1 AND (NOT $3 OR p.deleted_at IS NULL)",
+            &[&project, &machine, &live_only],
         )
         .await?;
     Ok(row.map(|row| row.try_get(0)).transpose()?)

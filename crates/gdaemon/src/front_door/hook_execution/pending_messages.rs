@@ -9,7 +9,9 @@ use gobby_core::family::FamilyContext;
 use gobby_core::hub_identity::system_session_id;
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::adapter_execution::OpenHookAdmission;
-use gobby_ingress::adapters::capabilities::hook_supports_model_context;
+use gobby_ingress::adapters::capabilities::{
+    hook_allows_before_model_mailbox, hook_supports_model_context,
+};
 use gobby_ingress::envelope::truthy as python_truthy;
 use gobby_ingress::handlers::agent::grok_pending::{
     PendingComponent,
@@ -28,6 +30,9 @@ use crate::front_door::worker_admission::{AdmissionHandle, AdmissionState};
 use crate::hook_handlers::agent::is_help_prompt;
 
 const PART: &str = "pending_messages";
+
+#[cfg(test)]
+mod tests;
 
 struct Limits {
     aggregate: usize,
@@ -68,6 +73,12 @@ pub(super) fn open(context: &FamilyContext) -> bool {
 }
 
 fn eligible(event: &HookEvent) -> bool {
+    if event.event_type == HookEventType::BeforeModel {
+        return hook_allows_before_model_mailbox(
+            event.source.as_str(),
+            event.metadata.get("_native_hook_type"),
+        );
+    }
     let grok = event.source == SessionSource::Grok;
     matches!(
         event.event_type,
@@ -111,12 +122,18 @@ impl Drop for Delivery<'_> {
             .filter(|id| !self.receipted || !self.ids.contains(id))
             .cloned()
             .collect::<Vec<_>>();
-        if self
+        if let Err(error) = self
             .book
             .release(&self.session, &self.reservation, &release)
-            .is_err()
         {
-            tracing::debug!("Native hook mailbox reservation release failed");
+            tracing::warn!(
+                target: "gobby.hooks",
+                parent: None,
+                reservation_token = self.reservation.token,
+                session_id = %self.session,
+                %error,
+                "Native hook mailbox reservation release failed. Hold remains until daemon restart"
+            );
         }
     }
 }
@@ -232,7 +249,16 @@ impl<'a> Delivery<'a> {
         response.add_context([(PART.into(), self.context.clone())], true);
     }
 
-    pub(super) fn appeared_in(&self, response: &Map<String, Value>) -> bool {
+    pub(super) fn appeared_in(&self, source: SessionSource, response: &Map<String, Value>) -> bool {
+        if source == SessionSource::Agy {
+            return response
+                .get("injectSteps")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|step| step.get("ephemeralMessage").and_then(Value::as_str))
+                .any(|text| text.contains(&self.context));
+        }
         response
             .get("hookSpecificOutput")
             .and_then(|output| output.get("additionalContext"))

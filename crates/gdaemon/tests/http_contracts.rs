@@ -1134,11 +1134,22 @@ fn every_native_family_has_corpus_cases() {
         .clone();
     let v3_path = super::http_replay::v3_manifest();
     let v3 = read_json(&v3_path);
-    case_families.extend(
-        super::http_replay::proxied_cases(&v3_path)
-            .into_iter()
-            .map(|case| case.family),
-    );
+    let v3_cases = super::http_replay::proxied_cases(&v3_path);
+    // The v3 corpus records the attention routes among its `agents_http` cases.
+    if v3_cases
+        .iter()
+        .any(|case| case.name == "agents_http_attention_roster_listed")
+    {
+        case_families.insert("attention".to_owned());
+    }
+    // The v3 corpus records the pipeline definitions GET among its `catalog_tpl` cases.
+    if v3_cases
+        .iter()
+        .any(|case| case.name == "catalog_tpl_http_pipelines_get_ok")
+    {
+        case_families.insert("pipelines".to_owned());
+    }
+    case_families.extend(v3_cases.into_iter().map(|case| case.family));
     // The v3 corpus records the Skills routes under its `catalog_skills` family.
     if case_families.contains("catalog_skills") {
         case_families.insert("skills".to_owned());

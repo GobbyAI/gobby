@@ -34,6 +34,7 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 use super::{BoundDispatch, NativeDispatch, bind_daemon_owned, bind_verified_dispatch};
+use crate::front_door::admission::agent::AuthorityUnavailable;
 use crate::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -473,6 +474,10 @@ impl Fixture {
     }
 
     async fn over(address: SocketAddr, inbox: Inbox) -> Self {
+        Self::over_with_auth(address, inbox, auth()).await
+    }
+
+    async fn over_with_auth(address: SocketAddr, inbox: Inbox, auth: Arc<AuthState>) -> Self {
         let seen: SeenLog = Arc::default();
         let bag = ScriptedDispatchBag::default();
         let registry = ToolRegistry::new(vec![
@@ -502,7 +507,8 @@ impl Fixture {
                 AliasTable::new([(INNER_ALIAS.into(), INNER.into())])
                     .expect("a single-hop alias table"),
             );
-        let client = CompatClient::new(InternalCaller::new(door_state(address)), 1024 * 1024, 2);
+        let state = FrontDoorState::new(address, BackendState::Down, auth);
+        let client = CompatClient::new(InternalCaller::new(state), 1024 * 1024, 2);
         let proxy = Arc::new(ProxyBackend::new(
             Arc::clone(&policy) as Arc<dyn PreDispatch>,
             client,
@@ -1127,8 +1133,11 @@ async fn dispatch_matches_all_five_callers_and_refuses_absence() {
 struct AlwaysLive;
 
 impl CapabilityLiveness for AlwaysLive {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

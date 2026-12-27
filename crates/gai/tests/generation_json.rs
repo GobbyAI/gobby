@@ -1,6 +1,8 @@
-use std::future::pending;
+use std::future::{pending, poll_fn};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -21,6 +23,7 @@ use tokio::time::Instant;
 #[derive(Clone, Copy)]
 enum Reply {
     Content(&'static str),
+    Delayed(Duration, &'static str),
     TransportFailure,
     Pending,
 }
@@ -41,6 +44,10 @@ impl AiHost for JsonHost {
         Box::pin(async move {
             let content = match reply {
                 Reply::Content(content) => content,
+                Reply::Delayed(delay, content) => {
+                    tokio::time::sleep(delay).await;
+                    content
+                }
                 Reply::TransportFailure => {
                     return Err(TransportError::Connect("synthetic connect failure".into()));
                 }
@@ -348,6 +355,131 @@ async fn configured_json_generation_obeys_total_deadline() {
         "{result:?}"
     );
     assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(host.requests.lock().expect("requests").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn result_ready_after_the_candidate_limit_is_refused_and_charged() {
+    let reply = Reply::Delayed(Duration::from_secs(2), r#"{"block":true}"#);
+    let (service, host) = fixture_with_replies(vec![reply; 8]);
+    let request = TextGenerationRequest {
+        candidate_timeout_seconds: Some(1.0),
+        total_timeout_seconds: None,
+        ..request()
+    };
+    for _ in 0..8 {
+        let mut call = pin!(service.generate_json_before(
+            request.clone(),
+            Instant::now() + Duration::from_secs(20),
+            Duration::from_secs(8),
+        ));
+        assert!(
+            poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let result = call.await;
+        assert!(
+            matches!(result, Err(GenerationError::Failed(reason)) if reason.contains("timed out after 1s"))
+        );
+    }
+    let result = service.generate_json(request).await;
+    assert!(
+        matches!(result, Err(GenerationError::Failed(reason)) if reason.contains("circuit open"))
+    );
+    assert_eq!(host.requests.lock().expect("requests").len(), 8);
+}
+
+#[tokio::test]
+async fn http_json_can_answer_with_less_than_a_cli_cleanup_budget_remaining() {
+    let (service, host) = fixture(Reply::Content(r#"{"block":true}"#));
+    let result = service
+        .generate_json_before(
+            request(),
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(8),
+        )
+        .await
+        .expect("HTTP generation can use the remaining deadline");
+    assert_eq!(result.get("block"), Some(&Value::Bool(true)));
+    assert_eq!(host.requests.lock().unwrap().len(), 1);
+}
+
+fn needs_actions(object: &Map<String, Value>) -> Result<(), String> {
+    if object.contains_key("actions") {
+        Ok(())
+    } else {
+        Err("'actions' is a required property".into())
+    }
+}
+
+#[tokio::test]
+async fn checked_json_falls_back_after_a_refused_object() {
+    let (service, host) = fixture_with_replies(vec![
+        Reply::Content(r#"{"summary":"no actions"}"#),
+        Reply::Content(r#"{"actions":[]}"#),
+    ]);
+    let result = service
+        .generate_json_checked(fallback_request(), needs_actions)
+        .await
+        .expect("a candidate answers");
+    assert_eq!(result.get("actions"), Some(&json!([])));
+    assert_eq!(host.requests.lock().expect("requests").len(), 2);
+}
+
+#[tokio::test]
+async fn checked_json_fails_when_every_object_is_refused() {
+    let (service, host) = fixture_with_replies(vec![Reply::Content("{}"), Reply::Content("{}")]);
+    let error = service
+        .generate_json_checked(fallback_request(), needs_actions)
+        .await
+        .expect_err("no candidate passes the check");
+    assert_eq!(
+        error,
+        GenerationError::Failed("No text generation candidate succeeded".into())
+    );
+    assert_eq!(host.requests.lock().expect("requests").len(), 2);
+}
+
+#[tokio::test]
+async fn checked_json_names_the_reason_when_the_only_candidate_is_refused() {
+    let (service, _) = fixture(Reply::Content("{}"));
+    let error = service
+        .generate_json_checked(request(), needs_actions)
+        .await
+        .expect_err("the object is refused");
+    assert_eq!(
+        error,
+        GenerationError::Failed(
+            "JSON generation output failed schema validation: 'actions' is a required property"
+                .into()
+        )
+    );
+}
+
+#[tokio::test]
+async fn checked_json_cuts_a_long_refusal_reason_at_500_characters() {
+    let (service, _) = fixture(Reply::Content("{}"));
+    let error = service
+        .generate_json_checked(request(), |_| Err("é".repeat(501)))
+        .await
+        .expect_err("the object is refused");
+    let expected = format!(
+        "JSON generation output failed schema validation: {}",
+        "é".repeat(500)
+    );
+    assert_eq!(error, GenerationError::Failed(expected));
+}
+
+#[tokio::test]
+async fn checked_json_accepts_the_first_passing_object() {
+    let (service, host) = fixture_with_replies(vec![Reply::Content(r#"{"actions":[]}"#)]);
+    let result = service
+        .generate_json_checked(fallback_request(), needs_actions)
+        .await
+        .expect("the first candidate passes the check");
+    assert_eq!(result.get("actions"), Some(&json!([])));
     assert_eq!(host.requests.lock().expect("requests").len(), 1);
 }
 

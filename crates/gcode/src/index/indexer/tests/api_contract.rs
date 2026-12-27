@@ -194,6 +194,7 @@ fn refresh_project_stats_propagates_checkout_fence_failure() {
         &mut conn,
         &machine_id,
         IndexTarget {
+            lease: None,
             project_id: &project_id,
             root_path: stale_root.path(),
             mode: api::IndexWriteMode::Primary,
@@ -232,6 +233,7 @@ fn refresh_project_stats_propagates_checkout_fence_failure() {
         &mut conn,
         &machine_id,
         IndexTarget {
+            lease: None,
             project_id: &project_id,
             root_path: committed_root.path(),
             mode: api::IndexWriteMode::Primary,
@@ -623,6 +625,7 @@ fn contract_context(
         code_vectors: CodeVectorSettings::default(),
         machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,

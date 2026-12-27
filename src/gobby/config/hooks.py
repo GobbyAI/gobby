@@ -75,6 +75,34 @@ class HookTimeoutConfig(BaseModel):
         gt=0,
         description="Provider hook timeout in seconds emitted by supported installers.",
     )
+    inline_mcp_wait_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=30,
+        description="Maximum hook wait for an inline MCP call, capped by the effect's limit.",
+    )
+    inline_mcp_shared_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=120,
+        description="Timeout in seconds for a shared inline MCP execution.",
+    )
+    inline_mcp_credential_ttl_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=60,
+        description="Lifetime in seconds of a per-call credential for inline MCP compatibility.",
+    )
+    compact_ghost_wait_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        le=10,
+        description=(
+            "Seconds a native compact start or recovery waits for an empty leftover session "
+            "that another writer is using, before it keeps that session. One hook can wait "
+            "twice. Python's own dispatcher does not read it."
+        ),
+    )
     additional_context_limit: int = Field(
         default=9_950,
         description=(
@@ -122,6 +150,51 @@ class HookTimeoutConfig(BaseModel):
             "required rule call that runs out of time still blocks instead of timing the "
             "hook out. Python's own dispatcher does not read it. The default was chosen, "
             "not measured."
+        ),
+    )
+    codex_window_code_lifetime_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=60,
+        description=(
+            "Seconds a printed Codex window code may link its thread to a pane after it was "
+            "made. Python does not read it."
+        ),
+    )
+    codex_window_search_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        le=10,
+        description=(
+            "Seconds the daemon looks for a Codex window code on the panes after the hook's "
+            "answer went out. Python does not read it."
+        ),
+    )
+    codex_window_failed_proofs: int = Field(
+        default=3,
+        gt=0,
+        le=100,
+        description=(
+            "Failed links in a row after which a Codex thread gets no window code until it "
+            "starts again. Python does not read it."
+        ),
+    )
+    codex_window_panes_at_once: int = Field(
+        default=4,
+        gt=0,
+        le=16,
+        description=(
+            "Panes read at once while the daemon looks for a Codex window code. Python does "
+            "not read it."
+        ),
+    )
+    codex_window_screen_lines: int = Field(
+        default=400,
+        gt=0,
+        le=10_000,
+        description=(
+            "Lines read from the end of each pane while the daemon looks for a Codex window "
+            "code. Python does not read it."
         ),
     )
 

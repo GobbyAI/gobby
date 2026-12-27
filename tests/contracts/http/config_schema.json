@@ -2316,6 +2316,16 @@
           "default": "auto",
           "description": "Blocking database worker count, or 'auto' for CPU sizing."
         },
+        "database_concurrency.native_pool_share": {
+          "type": "integer",
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 2,
+          "description": "Maximum connections in each native PostgreSQL pool."
+        },
         "database_concurrency.pool_max_size": {
           "type": [
             "string",
@@ -3147,6 +3157,66 @@
           "default": 16777216,
           "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
         },
+        "hooks.codex_window_code_lifetime_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 10.0,
+          "description": "Seconds a printed Codex window code may link its thread to a pane after it was made. Python does not read it."
+        },
+        "hooks.codex_window_failed_proofs": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 3,
+          "description": "Failed links in a row after which a Codex thread gets no window code until it starts again. Python does not read it."
+        },
+        "hooks.codex_window_panes_at_once": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 4,
+          "description": "Panes read at once while the daemon looks for a Codex window code. Python does not read it."
+        },
+        "hooks.codex_window_screen_lines": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 400,
+          "description": "Lines read from the end of each pane while the daemon looks for a Codex window code. Python does not read it."
+        },
+        "hooks.codex_window_search_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 2.0,
+          "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it."
+        },
+        "hooks.compact_ghost_wait_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5.0,
+          "description": "Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it."
+        },
         "hooks.grok_pending_message_selection": {
           "type": "integer",
           "namespace": "hooks",
@@ -3156,6 +3226,36 @@
           "machineExport": false,
           "default": 16,
           "description": "Maximum pending inter-session messages considered for one Native Grok briefing."
+        },
+        "hooks.inline_mcp_credential_ttl_seconds": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Lifetime in seconds of a per-call credential for inline MCP compatibility."
+        },
+        "hooks.inline_mcp_shared_timeout_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30.0,
+          "description": "Timeout in seconds for a shared inline MCP execution."
+        },
+        "hooks.inline_mcp_wait_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 10.0,
+          "description": "Maximum hook wait for an inline MCP call, capped by the effect's limit."
         },
         "hooks.pending_message_context_budget": {
           "type": "integer",
@@ -5359,6 +5459,16 @@
           "machineExport": false,
           "default": "~/.gobby",
           "description": "Directory for gterm sockets, pidfile, and control token."
+        },
+        "terminal_host.write_ack_timeout_seconds": {
+          "type": "number",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 6.0,
+          "description": "Control write admission and acknowledgement budgets in seconds. The acknowledgement budget also includes the batch's longest scheduled delay."
         },
         "terminals.attach_history_lines": {
           "type": "integer",

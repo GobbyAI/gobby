@@ -4,7 +4,7 @@ direct_integration_commit_paths: [".gobby/plans/research/**"]
 description: |
   Researcher seat. Researches the questions the Orchestrator routes to it and
   writes research reports and proposals; never implements or lands code.
-version: "4.0.1"
+version: "5.0.0"
 tags: [gobby, seat]
 surfaces: [spawn, persona]
 provider: codex
@@ -77,7 +77,6 @@ prompts:
 workflows:
   rule_selectors:
     include:
-      - "tag:task-closure-implementer-review"
       - "tag:task-closure-general"
       - "tag:task-closure-independent-review"
       - "tag:task-security"

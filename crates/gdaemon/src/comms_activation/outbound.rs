@@ -1,0 +1,590 @@
+//! The native owner of outbound sends: it records a send before the adapter call, stores what
+//! happened to it, and reports the result through [`OutboundEvents`].
+
+use std::error::Error;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use chrono::Utc;
+use gobby_comms::adapter::{AdapterError, OutboundAttachment, OutboundMessage};
+use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
+use gobby_comms::outbound::{
+    OutboundFile, OutboundResult, agent_metadata, effective_metadata, finish_outbound,
+    identity_reference, insert_outbound_in, rate_limits, session_exists, stored_channel_matches,
+    thread_id, unknown_session,
+};
+use gobby_comms::rate_limiter::TokenBucketRateLimiter;
+use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
+use gobby_comms::send::{CommsSend, SendCall, SendError, SendOutcome, SendRequest};
+use gobby_comms::store::StoreError;
+use gobby_comms::telegram_callbacks::bounded_callback_ttl;
+use gobby_comms::threads::ThreadMap;
+use gobby_core::family::ConfigEpoch;
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
+use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::StaleAuthority;
+use serde_json::{Map, Value};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use super::telegram;
+
+/// The answer to a text send whose pending row could not be stored. Nothing was sent.
+pub const NOT_RECORDED: &str = "The message could not be recorded, so it was not sent";
+
+/// What an event port answers; a failure is logged and changes nothing else.
+pub type EventCall<'a> = BoxFut<'a, Result<(), Box<dyn Error + Send + Sync>>>;
+
+/// Hears about every send that reached its delivery step, sent or failed (Python's
+/// `event_callback`). Each call follows the attempt to store the result.
+pub trait OutboundEvents: Send + Sync {
+    /// Python's `comms.message_sent`, for text and proactive sends.
+    fn message_sent<'a>(&'a self, message: &'a CommsMessage) -> EventCall<'a>;
+
+    /// Python's `comms.attachment_sent`.
+    fn attachment_sent<'a>(
+        &'a self,
+        message: &'a CommsMessage,
+        attachment: &'a OutboundFile,
+    ) -> EventCall<'a>;
+}
+
+/// What the send owner works with.
+pub struct NativeSendParts {
+    pub pool: Arc<Pool>,
+    pub machine_id: Uuid,
+    /// Connected channels by name.
+    pub channels: Arc<dyn ActiveChannels>,
+    /// The active configuration, for the default rate limits.
+    pub config: watch::Receiver<ConfigEpoch>,
+    pub limiter: Arc<TokenBucketRateLimiter>,
+    /// The thread each session last wrote in, by channel.
+    pub threads: Arc<Mutex<ThreadMap>>,
+    pub events: Arc<dyn OutboundEvents>,
+}
+
+/// An event port that nobody listens to.
+pub(super) struct NoEvents;
+
+impl OutboundEvents for NoEvents {
+    fn message_sent<'a>(&'a self, _: &'a CommsMessage) -> EventCall<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn attachment_sent<'a>(&'a self, _: &'a CommsMessage, _: &'a OutboundFile) -> EventCall<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+const RATE_LIMITED: &str = "rate limit wait exceeded";
+const INACTIVE: &str = "channel is no longer active";
+const UNSUPPORTED: &str = "operation not supported by this channel";
+const PLATFORM_UNAVAILABLE: &str = "platform unavailable";
+
+/// The stored text of a refused adapter call. The adapter's own text is never kept.
+fn failure(error: &AdapterError) -> &'static str {
+    match error {
+        AdapterError::Config(_) => "channel configuration refused",
+        AdapterError::Platform(_) => "platform call failed",
+        AdapterError::Transient(_) => PLATFORM_UNAVAILABLE,
+        AdapterError::Malformed => "platform answer could not be read",
+        AdapterError::Unsupported => UNSUPPORTED,
+    }
+}
+
+/// Why a send has no stored outcome to answer with.
+#[derive(Debug)]
+pub(super) enum Unsent {
+    /// Python's `ValueError` text. No row was stored.
+    Invalid(String),
+    /// The active adapter's binding is absent or stale. No row was stored.
+    Inactive,
+    /// The pending row could not be stored, so nothing was sent.
+    NotRecorded,
+    /// The daemon could not confirm its lease before the adapter call, so nothing was sent.
+    Unavailable,
+    /// The send task ended early; the row stays pending.
+    Unknown,
+}
+
+/// The bytes of an attachment send and how they are named.
+pub(super) struct NewFile {
+    pub filename: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// A send whose metadata is final.
+pub(super) struct Outgoing {
+    content: String,
+    content_type: String,
+    session: Option<Uuid>,
+    destination: String,
+    thread: Option<String>,
+    metadata: Map<String, Value>,
+    proactive: bool,
+    file: Option<(OutboundFile, Vec<u8>)>,
+}
+
+impl Outgoing {
+    /// A text send with the daemon's own metadata, which is stored and delivered as given.
+    pub(super) fn text(
+        content: &str,
+        session: Option<Uuid>,
+        metadata: Map<String, Value>,
+        tracked: Option<&str>,
+    ) -> Self {
+        // Without a destination the adapter decides.
+        let destination = match metadata.get("platform_destination") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Number(number)) => number.to_string(),
+            _ => String::new(),
+        };
+        Self {
+            content: content.to_owned(),
+            content_type: "text".to_owned(),
+            session,
+            destination,
+            thread: thread_id(&metadata, tracked),
+            metadata,
+            proactive: false,
+            file: None,
+        }
+    }
+}
+
+/// Sends text, proactive messages and attachments, and records each of them.
+#[derive(Clone)]
+pub struct NativeSend(Arc<NativeSendParts>);
+
+impl NativeSend {
+    pub fn new(parts: NativeSendParts) -> Self {
+        Self(Arc::new(parts))
+    }
+
+    fn channel(&self, name: &str) -> Option<ActiveChannel> {
+        self.0
+            .channels
+            .active_channel(name)
+            .filter(|channel| channel.config.enabled)
+    }
+
+    /// A caller's send: its session checked, the daemon's own keys dropped from its metadata,
+    /// and its destination and thread resolved.
+    async fn prepare(
+        &self,
+        channel: &ChannelConfig,
+        session: Option<&str>,
+        content: &str,
+        metadata: Map<String, Value>,
+        attachment: bool,
+    ) -> Result<Outgoing, Unsent> {
+        let parts = &self.0;
+        let unread = |error: StoreError| {
+            tracing::error!(
+                channel_id = %channel.id,
+                sqlstate = sqlstate(&error),
+                "could not read an outbound message's session; it was not sent"
+            );
+            Unsent::NotRecorded
+        };
+        let session = match session {
+            None => None,
+            Some(text) => {
+                let id = Uuid::parse_str(text).ok();
+                let known = match id {
+                    Some(id) => session_exists(&parts.pool, id).await.map_err(unread)?,
+                    None => false,
+                };
+                if !known {
+                    return Err(Unsent::Invalid(unknown_session(text)));
+                }
+                id
+            }
+        };
+        let mut facts = telegram::session_facts(parts, channel, session)
+            .await
+            .map_err(unread)?;
+        let mut tracked = None;
+        if let Some(session) = session {
+            facts.reference = identity_reference(&parts.pool, channel.id, session)
+                .await
+                .map_err(unread)?;
+            tracked = parts
+                .threads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(channel.id, &session.to_string())
+                .map(str::to_owned);
+        }
+        let metadata = effective_metadata(channel, &facts, agent_metadata(metadata, attachment));
+        Ok(Outgoing::text(
+            content,
+            session,
+            metadata,
+            tracked.as_deref(),
+        ))
+    }
+
+    /// Sends a file for a caller. The answered message is `sent` or `failed`.
+    pub(super) async fn send_file(
+        &self,
+        channel: ActiveChannel,
+        session: Option<&str>,
+        caption: &str,
+        metadata: Map<String, Value>,
+        file: NewFile,
+    ) -> Result<(CommsMessage, OutboundFile), Unsent> {
+        let mut outgoing = self
+            .prepare(&channel.config, session, caption, metadata, true)
+            .await?;
+        let stored = OutboundFile {
+            id: Uuid::new_v4(),
+            machine_id: self.0.machine_id,
+            filename: file.filename,
+            content_type: file.content_type,
+            size_bytes: file.bytes.len(),
+        };
+        outgoing.content_type = "attachment".to_owned();
+        outgoing.file = Some((stored.clone(), file.bytes));
+        Ok((self.deliver(channel, outgoing).await?, stored))
+    }
+
+    /// Records `outgoing`, sends it on exactly this channel, and records how that ended. The
+    /// answered message is `sent` or `failed`. The work runs in its own task, so a caller that
+    /// goes away leaves no pending row.
+    pub(super) async fn deliver(
+        &self,
+        channel: ActiveChannel,
+        outgoing: Outgoing,
+    ) -> Result<CommsMessage, Unsent> {
+        // One lease for the whole send, taken before its row is stored.
+        let lease =
+            FenceCapture::current_for(&self.0.pool).unwrap_or_else(|| self.0.pool.capture_fence());
+        let message = CommsMessage {
+            id: Uuid::new_v4(),
+            channel_id: channel.config.id,
+            direction: Direction::Outbound,
+            content: outgoing.content.clone(),
+            created_at: Utc::now(),
+            identity_id: None,
+            content_type: outgoing.content_type.clone(),
+            platform_message_id: None,
+            platform_thread_id: outgoing.thread.clone(),
+            session_id: outgoing.session,
+            status: "pending".to_owned(),
+            error: None,
+            metadata_json: Value::Object(outgoing.metadata.clone()),
+        };
+        let id = message.id;
+        let parts = Arc::clone(&self.0);
+        let work = async move { parts.run(&channel, outgoing, message).await };
+        tokio::spawn(lease.scope(work)).await.unwrap_or_else(|_| {
+            tracing::error!(message_id = %id, "an outbound send ended early; its outcome is unknown");
+            Err(Unsent::Unknown)
+        })
+    }
+}
+
+impl NativeSendParts {
+    async fn run(
+        &self,
+        channel: &ActiveChannel,
+        outgoing: Outgoing,
+        mut message: CommsMessage,
+    ) -> Result<CommsMessage, Unsent> {
+        let file = outgoing.file.as_ref().map(|(file, _)| file);
+        let recorded = self
+            .pool
+            .transaction(None, async |tx| {
+                if !stored_channel_matches(tx, &channel.config).await? {
+                    return Ok::<_, StoreError>(false);
+                }
+                insert_outbound_in(tx, &message, file).await?;
+                Ok(true)
+            })
+            .await;
+        match recorded {
+            Ok(true) => {}
+            Ok(false) => return Err(Unsent::Inactive),
+            Err(error) => {
+                tracing::error!(
+                    message_id = %message.id,
+                    sqlstate = sqlstate(&error),
+                    "could not record an outbound message; it was not sent"
+                );
+                return Err(Unsent::NotRecorded);
+            }
+        }
+        let result = if self.wait_for_turn(&channel.config).await {
+            // The final guarded read admits the stored binding after the limiter wait.
+            // An edit committed before that read is visible; a later edit may overlap the send.
+            // After the transaction, check the lease and active adapter before calling the provider.
+            let checked = self
+                .pool
+                .transaction(None, async |tx| {
+                    stored_channel_matches(tx, &channel.config).await
+                })
+                .await
+                .and_then(|binding| self.still_leased().map(|()| binding));
+            let still_bound = match checked {
+                Ok(binding) => binding,
+                Err(error) => {
+                    self.withhold(&mut message, &error).await;
+                    return Err(Unsent::Unavailable);
+                }
+            };
+            if !still_bound || !self.is_current(channel) {
+                Err(INACTIVE)
+            } else if outgoing.proactive && channel.config.channel_type != "teams" {
+                Err(UNSUPPORTED)
+            } else {
+                call(channel, &outgoing, message.id).await
+            }
+        } else {
+            Err(RATE_LIMITED)
+        };
+        match result {
+            Ok(platform_id) => {
+                message.status = "sent".to_owned();
+                message.platform_message_id = platform_id.filter(|id| !id.is_empty());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    message_id = %message.id,
+                    channel_type = %channel.config.channel_type,
+                    error,
+                    "an outbound send failed"
+                );
+                message.status = "failed".to_owned();
+                message.error = Some(error.to_owned());
+            }
+        }
+        self.finish(&message).await;
+        // Python raises for an unsupported proactive send before its event.
+        if !(outgoing.proactive && message.error.as_deref() == Some(UNSUPPORTED)) {
+            let heard = match file {
+                Some(file) => self.events.attachment_sent(&message, file).await,
+                None => self.events.message_sent(&message).await,
+            };
+            if heard.is_err() {
+                tracing::warn!(message_id = %message.id, "an outbound event was not delivered");
+            }
+        }
+        Ok(message)
+    }
+
+    /// False when the channel's rate limit asks for a longer wait than the limiter allows.
+    async fn wait_for_turn(&self, channel: &ChannelConfig) -> bool {
+        let (rate, burst) = rate_limits(&self.config.borrow(), channel);
+        if let Err(error) = self.limiter.configure_channel(channel.id, rate, burst) {
+            tracing::warn!(channel_id = %channel.id, %error, "channel rate limit not applied");
+        }
+        self.limiter.wait_if_needed(channel.id).await.is_ok()
+    }
+
+    /// Refuses once the pool gave up the lease this send started under. The send's own capture
+    /// outlives a revoke, and its transactions pass until the hub's epoch rises.
+    fn still_leased(&self) -> Result<(), StoreError> {
+        let started_leased = FenceCapture::current_for(&self.pool)
+            .is_some_and(|lease| lease.is_armed_for(&self.pool));
+        if started_leased && !self.pool.capture_fence().is_armed_for(&self.pool) {
+            return Err(TransactionError::Stale(StaleAuthority::revoked()).into());
+        }
+        Ok(())
+    }
+
+    /// Whether the channel is still active with the same id and adapter.
+    fn is_current(&self, channel: &ActiveChannel) -> bool {
+        self.channels
+            .active_channel(&channel.config.name)
+            .is_some_and(|active| {
+                active.config.enabled
+                    && active.config.id == channel.config.id
+                    && Arc::ptr_eq(&active.adapter, &channel.adapter)
+            })
+    }
+
+    /// Settles a message whose lease check failed. After a lost lease the row is no longer
+    /// this daemon's to write, so it stays pending.
+    async fn withhold(&self, message: &mut CommsMessage, error: &StoreError) {
+        if matches!(error, StoreError::Transaction(TransactionError::Stale(_))) {
+            tracing::error!(
+                message_id = %message.id,
+                "the daemon lost its lease before an outbound send; it was not sent"
+            );
+            return;
+        }
+        tracing::error!(
+            message_id = %message.id,
+            sqlstate = sqlstate(error),
+            "could not confirm the lease before an outbound send; it was not sent"
+        );
+        message.status = "failed".to_owned();
+        message.error = Some(PLATFORM_UNAVAILABLE.to_owned());
+        self.finish(message).await;
+    }
+
+    /// Stores how the send ended. A failure is logged and does not change the send's answer.
+    async fn finish(&self, message: &CommsMessage) {
+        let result = OutboundResult {
+            status: if message.error.is_none() {
+                "sent"
+            } else {
+                "failed"
+            },
+            error: message.error.clone(),
+            platform_message_id: message.platform_message_id.clone(),
+            metadata: message
+                .metadata_json
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        };
+        match finish_outbound(&self.pool, message.id, &result).await {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(
+                message_id = %message.id,
+                "an outbound result found no pending message"
+            ),
+            // The store error's own text can carry the destination and the platform id.
+            Err(error) => tracing::error!(
+                message_id = %message.id,
+                sqlstate = sqlstate(&error),
+                "could not store an outbound result"
+            ),
+        }
+    }
+}
+
+/// The adapter call itself.
+async fn call(
+    channel: &ActiveChannel,
+    outgoing: &Outgoing,
+    id: Uuid,
+) -> Result<Option<String>, &'static str> {
+    let message = OutboundMessage {
+        platform_destination: outgoing.destination.clone(),
+        content: outgoing.content.clone(),
+        content_type: outgoing.content_type.clone(),
+        platform_thread_id: outgoing.thread.clone(),
+        id: Some(id.to_string()),
+        session_id: outgoing.session.map(|session| session.to_string()),
+        metadata: outgoing.metadata.clone(),
+    };
+    let sent = match &outgoing.file {
+        Some((file, bytes)) => {
+            let attachment = OutboundAttachment {
+                filename: file.filename.clone(),
+                content_type: file.content_type.clone(),
+                platform_url: None,
+            };
+            channel
+                .adapter
+                .send_attachment(&message, &attachment, bytes)
+                .await
+        }
+        None => channel.adapter.outbound(&message).await,
+    };
+    sent.map_err(|error| failure(&error))
+}
+
+fn sqlstate(error: &StoreError) -> Option<&str> {
+    match error {
+        StoreError::Read(error)
+        | StoreError::Transaction(
+            TransactionError::Server(error) | TransactionError::IndeterminateCommit(error),
+        ) => error.code().map(|state| state.code()),
+        _ => None,
+    }
+}
+
+impl CommsSend for NativeSend {
+    fn send<'a>(&'a self, request: &'a SendRequest) -> SendCall<'a> {
+        Box::pin(async move {
+            let (SendRequest::Message { channel_name, .. }
+            | SendRequest::Proactive { channel_name, .. }) = request;
+            let not_found = || {
+                SendOutcome::NotFound(format!("Channel '{channel_name}' not found or not active"))
+            };
+            let Some(channel) = self.channel(channel_name) else {
+                return Ok(not_found());
+            };
+            let outgoing = match request {
+                SendRequest::Message {
+                    content,
+                    session_id,
+                    metadata,
+                    ..
+                } => self
+                    .prepare(
+                        &channel.config,
+                        session_id.as_deref(),
+                        content,
+                        metadata.clone().unwrap_or_default(),
+                        false,
+                    )
+                    .await
+                    .and_then(|outgoing| {
+                        if let Some(ttl) = outgoing.metadata.get("callback_ttl_seconds") {
+                            bounded_callback_ttl(ttl)
+                                .map_err(|error| Unsent::Invalid(error.to_string()))?;
+                        }
+                        Ok(outgoing)
+                    }),
+                SendRequest::Proactive {
+                    conversation_id,
+                    content,
+                    content_type,
+                    ..
+                } => {
+                    let metadata = Map::from_iter([(
+                        "platform_destination".to_owned(),
+                        Value::String(conversation_id.clone()),
+                    )]);
+                    Ok(Outgoing {
+                        content_type: content_type.clone(),
+                        proactive: true,
+                        ..Outgoing::text(content, None, metadata, None)
+                    })
+                }
+            };
+            let proactive = matches!(request, SendRequest::Proactive { .. });
+            let sent = match outgoing {
+                Ok(outgoing) => self.deliver(channel, outgoing).await,
+                Err(unsent) => Err(unsent),
+            };
+            let invalid = |error: String| {
+                Ok(SendOutcome::Invalid {
+                    error,
+                    error_type: "ValueError".to_owned(),
+                })
+            };
+            match sent {
+                Ok(message) if proactive && message.error.as_deref() == Some(UNSUPPORTED) => {
+                    invalid(format!(
+                        "Channel '{channel_name}' does not support proactive messaging"
+                    ))
+                }
+                Ok(message) => {
+                    let fields = match serde_json::to_value(&message) {
+                        Ok(Value::Object(fields)) => fields,
+                        _ => Map::new(),
+                    };
+                    Ok(if message.status == "sent" {
+                        SendOutcome::Sent(fields)
+                    } else {
+                        SendOutcome::Failed {
+                            message: fields,
+                            error: message.error,
+                        }
+                    })
+                }
+                Err(Unsent::Invalid(error)) => invalid(error),
+                Err(Unsent::Inactive) => Ok(not_found()),
+                Err(Unsent::NotRecorded) => Err(SendError::Raised(NOT_RECORDED.to_owned())),
+                Err(Unsent::Unavailable) => Err(SendError::Unavailable),
+                Err(Unsent::Unknown) => Err(SendError::Unknown),
+            }
+        })
+    }
+}

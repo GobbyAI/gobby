@@ -63,6 +63,51 @@ async fn stored_job(fixture: &TestDb, id: Uuid) -> Result<CronJob> {
         .context("seeded job")
 }
 
+#[tokio::test]
+async fn later_admission_error_and_contention_preserve_earlier_claim() -> Result<()> {
+    let db = TestDb::open()
+        .await?
+        .context("requires isolated test hub")?;
+    let [local, foreign] = machines(&db.client).await?;
+    let now = fixed_now();
+    let mut scheduler = Scheduler::new(local, Uuid::new_v4());
+    scheduler.reconcile(&db.pool, now).await?;
+    let first = job(&db, "first").await?;
+    let broken = job(&db, "statement-refused").await?;
+    let contended = job(&db, "foreign-active").await?;
+    db.client
+        .execute(
+            "UPDATE cron_jobs SET next_run_at = $2 WHERE id = $1",
+            &[&first, &(now - TimeDelta::seconds(1))],
+        )
+        .await?;
+    let foreign_run = active(&db.client, contended, foreign, Uuid::new_v4()).await?;
+    db.client
+        .batch_execute(&format!(
+            "ALTER TABLE cron_runs ADD CHECK (cron_job_id <> '{broken}'::uuid)"
+        ))
+        .await?;
+    let claims = scheduler
+        .tick(&db.pool, &SchedulerConfig::default(), now)
+        .await?;
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].job.id, first.to_string());
+    let run = Uuid::parse_str(&claims[0].run.id)?;
+    let (started, received) = oneshot::channel();
+    assert!(scheduler.track(run, |_| async move {
+        let _ = started.send(());
+    }));
+    tokio::time::timeout(std::time::Duration::from_secs(5), received).await??;
+    assert_eq!(stored_run(&db, run).await?.status, RunStatus::Running);
+    assert_eq!(
+        stored_run(&db, foreign_run).await?.status,
+        RunStatus::Running
+    );
+    assert_eq!(stored_job(&db, broken).await?.next_run_at, Some(now));
+    assert_eq!(stored_job(&db, contended).await?.next_run_at, Some(now));
+    db.close().await
+}
+
 async fn stored_run(fixture: &TestDb, id: Uuid) -> Result<CronRun> {
     Runs::get(&fixture.client, fixture.project, id)
         .await?
@@ -96,7 +141,6 @@ async fn ticks_and_bookkeeping_match_python() -> Result<()> {
     };
     let [machine, _] = machines(&fixture.client).await?;
     let mut scheduler = Scheduler::new(machine, Uuid::new_v4());
-    let mut db = fixture.connect().await?;
     let config = SchedulerConfig::default();
     let now = fixed_now();
     let interval = job(&fixture, "tick-interval").await?;
@@ -115,8 +159,8 @@ async fn ticks_and_bookkeeping_match_python() -> Result<()> {
         "UPDATE cron_jobs SET last_status = 'failed', last_run_at = $2, consecutive_failures = 5
          WHERE id = $1", &[&backed_off, &now],
     ).await?;
-    scheduler.reconcile(&mut db, now).await?;
-    let claimed = scheduler.tick(&mut db, &config, now).await?;
+    scheduler.reconcile(&fixture.pool, now).await?;
+    let claimed = scheduler.tick(&fixture.pool, &config, now).await?;
     assert_eq!(claimed.len(), 2);
     let interval_run = claimed
         .iter()
@@ -138,7 +182,7 @@ async fn ticks_and_bookkeeping_match_python() -> Result<()> {
     let finished = now + TimeDelta::seconds(1);
     let written = scheduler
         .finish(
-            &mut db,
+            &fixture.pool,
             interval_id,
             RunOutcome::Failed("fixture\0failure".into()),
             finished,
@@ -150,7 +194,7 @@ async fn ticks_and_bookkeeping_match_python() -> Result<()> {
     );
     assert!(
         scheduler
-            .finish(&mut db, once_id, RunOutcome::Skipped, finished)
+            .finish(&fixture.pool, once_id, RunOutcome::Skipped, finished)
             .await?
     );
     let changed = stored_job(&fixture, interval).await?;
@@ -171,14 +215,14 @@ async fn ticks_and_bookkeeping_match_python() -> Result<()> {
     );
 
     let next_at = now + TimeDelta::seconds(90);
-    let next = scheduler.tick(&mut db, &config, next_at).await?;
+    let next = scheduler.tick(&fixture.pool, &config, next_at).await?;
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].run.cron_job_id, interval.to_string());
     let next_id = Uuid::parse_str(&next[0].run.id)?;
     assert!(
         scheduler
             .finish(
-                &mut db,
+                &fixture.pool,
                 next_id,
                 RunOutcome::Action(ActionResult {
                     status: RunStatus::Completed,
@@ -218,10 +262,9 @@ async fn retention_unlinks_after_commit_and_retries_owned_staging() -> Result<()
     let owner = Uuid::new_v4();
     let mut scheduler = Scheduler::new(machine, owner);
     scheduler.set_output_files(files.clone());
-    let mut db = fixture.connect().await?;
     let now = fixed_now();
     let config = SchedulerConfig::default();
-    scheduler.reconcile(&mut db, now).await?;
+    scheduler.reconcile(&fixture.pool, now).await?;
     let task = job(&fixture, "output-retention").await?;
     let retired = active(&fixture.client, task, machine, owner).await?;
     let live_task = job(&fixture, "live-output-retention").await?;
@@ -248,7 +291,12 @@ async fn retention_unlinks_after_commit_and_retries_owned_staging() -> Result<()
          FOR EACH ROW EXECUTE FUNCTION refuse_cron_delete()",
         )
         .await?;
-    assert!(scheduler.cleanup(&mut db, &config, 1, now).await.is_err());
+    assert!(
+        scheduler
+            .cleanup(&fixture.pool, &config, 1, now)
+            .await
+            .is_err()
+    );
     assert_eq!(
         stored_run(&fixture, retired).await?.status,
         RunStatus::Completed
@@ -259,7 +307,7 @@ async fn retention_unlinks_after_commit_and_retries_owned_staging() -> Result<()
         .client
         .batch_execute("DROP TRIGGER refuse_cron_delete ON cron_runs")
         .await?;
-    scheduler.cleanup(&mut db, &config, 1, now).await?;
+    scheduler.cleanup(&fixture.pool, &config, 1, now).await?;
     assert!(!raw.exists());
     assert!(!receipt.exists());
     assert_eq!(std::fs::read(&live)?, b"live output");
@@ -273,7 +321,7 @@ async fn retention_unlinks_after_commit_and_retries_owned_staging() -> Result<()
     std::fs::write(&raw, b"substitute")?;
     let mut restarted = Scheduler::new(machine, Uuid::new_v4());
     restarted.set_output_files(files.clone());
-    restarted.reconcile(&mut db, now).await?;
+    restarted.reconcile(&fixture.pool, now).await?;
     assert!(
         !staged.exists(),
         "orphaned staged inode must be removed by identity"
@@ -305,7 +353,7 @@ async fn retention_unlinks_after_commit_and_retries_owned_staging() -> Result<()
 
     let mut restarted = Scheduler::new(machine, Uuid::new_v4());
     restarted.set_output_files(files);
-    let report = restarted.reconcile(&mut db, now).await?;
+    let report = restarted.reconcile(&fixture.pool, now).await?;
     assert_eq!(report.staged_captures.len(), 1);
     assert_eq!(report.staged_captures[0].run_id, stage_id);
     assert_eq!(report.staged_captures[0].identity, capture.facts.identity);
@@ -329,7 +377,7 @@ async fn retention_unlinks_after_commit_and_retries_owned_staging() -> Result<()
     assert_eq!(row.output, None);
     assert_eq!(std::fs::read(&unreceipted)?, b"ownership unproven");
     scheduler
-        .cleanup(&mut db, &config, 1, now + TimeDelta::days(2))
+        .cleanup(&fixture.pool, &config, 1, now + TimeDelta::days(2))
         .await?;
     assert!(!receipted.exists());
     assert_eq!(std::fs::read(&unreceipted)?, b"ownership unproven");
@@ -359,10 +407,9 @@ async fn orphan_cleanup_continues_after_unlink_failure_and_first_page() -> Resul
     let owner = Uuid::new_v4();
     let mut scheduler = Scheduler::new(machine, owner);
     scheduler.set_output_files(old_files.clone());
-    let mut db = fixture.connect().await?;
     let now = fixed_now();
     let config = SchedulerConfig::default();
-    scheduler.reconcile(&mut db, now).await?;
+    scheduler.reconcile(&fixture.pool, now).await?;
     let cron = root.join("cron");
     std::fs::create_dir(&cron)?;
     std::fs::set_permissions(&cron, std::fs::Permissions::from_mode(0o700))?;
@@ -398,7 +445,7 @@ async fn orphan_cleanup_continues_after_unlink_failure_and_first_page() -> Resul
             .facts
             .reference,
     );
-    scheduler.cleanup(&mut db, &config, 1, now).await?;
+    scheduler.cleanup(&fixture.pool, &config, 1, now).await?;
     assert_eq!(std::fs::read(&raw)?, b"retried output");
     assert!(
         fixture
@@ -411,9 +458,9 @@ async fn orphan_cleanup_continues_after_unlink_failure_and_first_page() -> Resul
     std::fs::remove_file(blocked)?;
     let mut restarted = Scheduler::new(machine, Uuid::new_v4());
     restarted.set_output_files(OutputFiles::hold(&root)?);
-    restarted.reconcile(&mut db, now).await?;
+    restarted.reconcile(&fixture.pool, now).await?;
     assert!(raw.is_file(), "startup processes only the first page");
-    restarted.cleanup(&mut db, &config, 1, now).await?;
+    restarted.cleanup(&fixture.pool, &config, 1, now).await?;
     assert!(!raw.exists(), "cleanup continues from the startup cursor");
     assert!(!raw.with_extension("identity").exists());
     Ok(())
@@ -428,9 +475,9 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
     let owner = Uuid::new_v4();
     let other_owner = Uuid::new_v4();
     let now = fixed_now();
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let mut scheduler = Scheduler::new(local, owner);
-    scheduler.reconcile(&mut db, now).await?;
+    scheduler.reconcile(&fixture.pool, now).await?;
 
     let orphan_job = job(&fixture, "owner-orphan").await?;
     let stale_job = job(&fixture, "stale-local").await?;
@@ -477,7 +524,12 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
     )
     .await?;
 
-    assert!(scheduler.tick(&mut db, &config, now).await?.is_empty());
+    assert!(
+        scheduler
+            .tick(&fixture.pool, &config, now)
+            .await?
+            .is_empty()
+    );
     assert!(
         Jobs::get(&db, fixture.project, &removed.to_string())
             .await?
@@ -518,6 +570,231 @@ async fn each_tick_sweeps_without_a_due_job() -> Result<()> {
 }
 
 #[tokio::test]
+async fn one_parent_that_cannot_close_does_not_hold_back_the_others() -> Result<()> {
+    let Some(fixture) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let [local, _] = machines(&fixture.client).await?;
+    let owner = Uuid::new_v4();
+    let now = fixed_now();
+    let db = fixture.connect().await?;
+    let mut scheduler = Scheduler::new(local, owner);
+    scheduler.reconcile(&fixture.pool, now).await?;
+    let mut parents = Vec::new();
+    for name in ["first", "stuck", "last"] {
+        let job = job(&fixture, name).await?;
+        let run = active(&db, job, local, owner).await?;
+        parents.push(parent(&fixture, job, run, local, name).await?);
+    }
+    db.batch_execute(
+        "UPDATE cron_runs SET status = 'completed';
+         UPDATE cron_jobs SET enabled = FALSE, next_run_at = NULL;
+         CREATE FUNCTION refuse_stuck_close() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'synthetic refusal'; END $$;
+         CREATE TRIGGER refuse_stuck_close AFTER UPDATE OF status ON sessions
+         FOR EACH ROW WHEN (NEW.status = 'deleted' AND NEW.external_id LIKE '%-stuck')
+         EXECUTE FUNCTION refuse_stuck_close();",
+    )
+    .await?;
+
+    let tick = scheduler
+        .tick(&fixture.pool, &SchedulerConfig::default(), now)
+        .await;
+    let mut states = Vec::new();
+    for id in &parents {
+        let row = db
+            .query_one("SELECT status FROM sessions WHERE id = $1", &[id])
+            .await?;
+        states.push(row.get::<_, String>(0));
+    }
+    assert_eq!(states, ["deleted", "active", "deleted"]);
+    assert!(tick.is_ok(), "one refused parent does not stop the tick");
+    scheduler.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_parent_no_longer_finished_after_the_read_is_left_alone() -> Result<()> {
+    let Some(fixture) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let [local, _] = machines(&fixture.client).await?;
+    let owner = Uuid::new_v4();
+    let now = fixed_now();
+    let db = fixture.connect().await?;
+    let mut scheduler = Scheduler::new(local, owner);
+    scheduler.reconcile(&fixture.pool, now).await?;
+
+    // What happens to the other parent in the commit that closes the first.
+    let on_run = |set: &str| {
+        format!(
+            "UPDATE cron_runs r SET {set} FROM sessions s JOIN agent_runs a
+                 ON a.parent_session_id = s.id
+             WHERE s.status = 'active'
+               AND s.external_id = 'cron-' || r.cron_job_id || '-' || r.id || '-parent'"
+        )
+    };
+    const LIVE_PIPELINE: &str = "has a live pipeline";
+    let mut wrong = Vec::new();
+    for (name, change, kept) in [
+        ("runs again", on_run("status = 'running'"), "active"),
+        ("has a live child", on_run("agent_run_id = a.id"), "active"),
+        (
+            LIVE_PIPELINE,
+            "UPDATE pipeline_executions p SET status = 'running'
+             FROM cron_runs r JOIN sessions s
+                 ON s.external_id = 'cron-' || r.cron_job_id || '-' || r.id || '-parent'
+             WHERE p.id = r.pipeline_execution_id AND s.status = 'active'"
+                .to_owned(),
+            "active",
+        ),
+        (
+            "holds a spawn identity",
+            on_run("status = 'failed', error = 'cron_spawn_identity_held:synthetic'"),
+            "active",
+        ),
+        (
+            "expired",
+            "UPDATE sessions SET status = 'expired' WHERE source = 'cron' AND status = 'active'"
+                .to_owned(),
+            "expired",
+        ),
+    ] {
+        db.batch_execute(
+            "DROP TRIGGER IF EXISTS on_close ON sessions;
+             DELETE FROM cron_runs; DELETE FROM agent_runs; DELETE FROM pipeline_executions;
+             DELETE FROM sessions WHERE source = 'cron'",
+        )
+        .await?;
+        for side in ["one", "two"] {
+            let job = job(&fixture, &format!("{name} {side}")).await?;
+            let run = active(&db, job, local, owner).await?;
+            let session = parent(&fixture, job, run, local, "parent").await?;
+            db.execute(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status, prompt)
+                 VALUES ($1, $2, $3, 'codex', 'running', 'fixture')",
+                &[&Uuid::new_v4(), &local, &session],
+            )
+            .await?;
+            if name == LIVE_PIPELINE {
+                let execution = Uuid::new_v4();
+                db.execute(
+                    "INSERT INTO pipeline_executions (id, project_id, pipeline_name, status)
+                     VALUES ($1, $2, 'synthetic-flow', 'completed')",
+                    &[&execution, &fixture.project],
+                )
+                .await?;
+                db.execute(
+                    "UPDATE cron_runs SET pipeline_execution_id = $2 WHERE id = $1",
+                    &[&run, &execution],
+                )
+                .await?;
+            }
+        }
+        db.batch_execute(&format!(
+            "UPDATE cron_runs SET status = 'completed';
+             UPDATE cron_jobs SET enabled = FALSE, next_run_at = NULL;
+             CREATE OR REPLACE FUNCTION on_close() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN {change}; RETURN NULL; END $$;
+             CREATE TRIGGER on_close AFTER UPDATE OF status ON sessions
+             FOR EACH ROW WHEN (NEW.status = 'deleted') EXECUTE FUNCTION on_close();"
+        ))
+        .await?;
+        let tick = scheduler
+            .tick(&fixture.pool, &SchedulerConfig::default(), now)
+            .await;
+        let mut states: Vec<String> = db
+            .query("SELECT status FROM sessions WHERE source = 'cron'", &[])
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        states.sort();
+        let mut expected = ["deleted", kept];
+        expected.sort_unstable();
+        if states != expected || tick.is_err() {
+            wrong.push((name, states, tick.err()));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "closed though no longer finished: {wrong:#?}"
+    );
+    scheduler.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_parent_is_closed_after_the_stop_signal() -> Result<()> {
+    let Some(fixture) = TestDb::open().await? else {
+        return Ok(());
+    };
+    let [local, _] = machines(&fixture.client).await?;
+    let owner = Uuid::new_v4();
+    let now = fixed_now();
+    let db = fixture.connect().await?;
+    let mut scheduler = Scheduler::new(local, owner);
+    scheduler.reconcile(&fixture.pool, now).await?;
+    for name in ["one", "two", "three"] {
+        let job = job(&fixture, name).await?;
+        let run = active(&db, job, local, owner).await?;
+        parent(&fixture, job, run, local, name).await?;
+    }
+    db.batch_execute(
+        "UPDATE cron_runs SET status = 'completed';
+         UPDATE cron_jobs SET enabled = FALSE, next_run_at = NULL",
+    )
+    .await?;
+
+    // Every parent is held, so the tick is closing its first one when the stop arrives.
+    let rival = fixture.connect().await?;
+    rival
+        .batch_execute("BEGIN; SELECT 1 FROM sessions FOR UPDATE")
+        .await?;
+    let stop = scheduler.stop_signal();
+    let config = SchedulerConfig::default();
+    let stopped = async {
+        let blocker: i32 = rival
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await?
+            .get(0);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let held = loop {
+            let held: bool = fixture
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&blocker],
+                )
+                .await?
+                .get(0);
+            if held || tokio::time::Instant::now() >= deadline {
+                break held;
+            }
+            tokio::task::yield_now().await;
+        };
+        stop.request();
+        rival.batch_execute("ROLLBACK").await?;
+        anyhow::ensure!(held, "the tick never waited for a parent");
+        Ok(())
+    };
+    let (tick, stopped) = tokio::join!(scheduler.tick(&fixture.pool, &config, now), stopped);
+    stopped?;
+    tick?;
+    let closed: i64 = db
+        .query_one(
+            "SELECT count(*) FROM sessions WHERE source = 'cron' AND status = 'deleted'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(closed, 1, "only the parent it was closing");
+    scheduler.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn tick_holds_agent_identity_after_owned_dispatch_reply_loss() -> Result<()> {
     let Some(fixture) = TestDb::open().await? else {
         return Ok(());
@@ -525,9 +802,9 @@ async fn tick_holds_agent_identity_after_owned_dispatch_reply_loss() -> Result<(
     let [machine, _] = machines(&fixture.client).await?;
     let owner = Uuid::new_v4();
     let now = fixed_now();
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let mut scheduler = Scheduler::new(machine, owner);
-    scheduler.reconcile(&mut db, now).await?;
+    scheduler.reconcile(&fixture.pool, now).await?;
     let job_id = job(&fixture, "agent-reply-loss").await?;
     db.execute(
         "UPDATE cron_jobs SET action_type = 'agent_spawn', enabled = FALSE WHERE id = $1",
@@ -546,7 +823,7 @@ async fn tick_holds_agent_identity_after_owned_dispatch_reply_loss() -> Result<(
 
     assert!(
         scheduler
-            .tick(&mut db, &SchedulerConfig::default(), now)
+            .tick(&fixture.pool, &SchedulerConfig::default(), now)
             .await?
             .is_empty()
     );
@@ -567,7 +844,7 @@ async fn tick_holds_agent_identity_after_owned_dispatch_reply_loss() -> Result<(
     )
     .await?;
     scheduler
-        .tick(&mut db, &SchedulerConfig::default(), now)
+        .tick(&fixture.pool, &SchedulerConfig::default(), now)
         .await?;
     let parent_status: String = db
         .query_one("SELECT status FROM sessions WHERE id = $1", &[&session])
@@ -585,9 +862,9 @@ async fn manual_sweeps_before_admission() -> Result<()> {
     let [local, _] = machines(&fixture.client).await?;
     let owner = Uuid::new_v4();
     let mut scheduler = Scheduler::new(local, owner);
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let now = fixed_now();
-    scheduler.reconcile(&mut db, now).await?;
+    scheduler.reconcile(&fixture.pool, now).await?;
     let id = job(&fixture, "manual-after-orphan").await?;
     let orphan = active(&db, id, local, owner).await?;
     let config = SchedulerConfig {
@@ -595,7 +872,7 @@ async fn manual_sweeps_before_admission() -> Result<()> {
         ..SchedulerConfig::default()
     };
     let result = scheduler
-        .manual(&mut db, fixture.project, id, &config, now)
+        .manual(&fixture.pool, fixture.project, id, &config, now)
         .await?;
     assert!(matches!(result, ManualAdmission::Admitted(_)));
     assert_eq!(
@@ -614,13 +891,13 @@ async fn unreconciled_manual_and_scheduled_work_refuses_with_pending_code() -> R
     let [machine, _] = machines(&fixture.client).await?;
     let mut scheduler = Scheduler::new(machine, Uuid::new_v4());
     let id = job(&fixture, "pending-reconciliation").await?;
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let config = SchedulerConfig::default();
     let now = fixed_now();
 
     assert_eq!(
         scheduler
-            .tick(&mut db, &config, now)
+            .tick(&fixture.pool, &config, now)
             .await
             .unwrap_err()
             .message(),
@@ -628,12 +905,12 @@ async fn unreconciled_manual_and_scheduled_work_refuses_with_pending_code() -> R
     );
     db.batch_execute("ALTER TABLE cron_runs RENAME TO hidden_cron_runs")
         .await?;
-    assert!(scheduler.reconcile(&mut db, now).await.is_err());
+    assert!(scheduler.reconcile(&fixture.pool, now).await.is_err());
     db.batch_execute("ALTER TABLE hidden_cron_runs RENAME TO cron_runs")
         .await?;
     assert_eq!(
         scheduler
-            .manual(&mut db, fixture.project, id, &config, now)
+            .manual(&fixture.pool, fixture.project, id, &config, now)
             .await
             .unwrap_err()
             .message(),
@@ -643,8 +920,13 @@ async fn unreconciled_manual_and_scheduled_work_refuses_with_pending_code() -> R
         enabled: false,
         ..config
     };
-    scheduler.reconcile(&mut db, now).await?;
-    assert!(scheduler.tick(&mut db, &disabled, now).await?.is_empty());
+    scheduler.reconcile(&fixture.pool, now).await?;
+    assert!(
+        scheduler
+            .tick(&fixture.pool, &disabled, now)
+            .await?
+            .is_empty()
+    );
     assert_eq!(stored_job(&fixture, id).await?.next_run_at, Some(now));
     assert!(
         Runs::list(&db, fixture.project, id, None, None)
@@ -662,7 +944,7 @@ async fn interrupted_recovery_requeues_without_bookkeeping_drift() -> Result<()>
     };
     let [machine, foreign] = machines(&fixture.client).await?;
     let old_owner = Uuid::new_v4();
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let now = fixed_now();
     let future = now + TimeDelta::minutes(10);
     let sooner = now + TimeDelta::seconds(30);
@@ -719,7 +1001,7 @@ async fn interrupted_recovery_requeues_without_bookkeeping_drift() -> Result<()>
     .await?;
 
     let mut scheduler = Scheduler::new(machine, Uuid::new_v4());
-    let report = scheduler.reconcile(&mut db, now).await?;
+    let report = scheduler.reconcile(&fixture.pool, now).await?;
     assert_eq!(report.interrupted, 4);
     assert_eq!(report.requeued, 1);
     for (job_id, next) in [
@@ -771,11 +1053,11 @@ async fn lease_loss_never_releases_a_running_worker_op() -> Result<()> {
         return Ok(());
     };
     let [local, remote] = machines(&fixture.client).await?;
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let now = fixed_now();
     let owner = Uuid::new_v4();
     let mut scheduler = Scheduler::new(local, owner);
-    scheduler.reconcile(&mut db, now).await?;
+    scheduler.reconcile(&fixture.pool, now).await?;
     let id = job(&fixture, "old-worker-op").await?;
     let run = active(&db, id, local, owner).await?;
     let mut successor = scheduler.successor(Uuid::new_v4());
@@ -799,7 +1081,7 @@ async fn lease_loss_never_releases_a_running_worker_op() -> Result<()> {
     }
     assert_eq!(
         successor
-            .reconcile(&mut db, now)
+            .reconcile(&fixture.pool, now)
             .await
             .unwrap_err()
             .message(),
@@ -812,7 +1094,7 @@ async fn lease_loss_never_releases_a_running_worker_op() -> Result<()> {
         max_concurrent_jobs: 1,
     };
     assert!(matches!(
-        admit_manual(&mut db, fixture.project, id, contender, now).await?,
+        admit_manual(&fixture.pool, fixture.project, id, contender, now).await?,
         ManualAdmission::Active
     ));
     allow_reap.send(()).expect("worker is still draining");
@@ -821,7 +1103,7 @@ async fn lease_loss_never_releases_a_running_worker_op() -> Result<()> {
         .try_recv()
         .context("worker must already be gone when stop returns")?;
     assert_eq!(stored_run(&fixture, run).await?.status, RunStatus::Running);
-    let report = successor.reconcile(&mut db, now).await?;
+    let report = successor.reconcile(&fixture.pool, now).await?;
     assert_eq!(report.interrupted, 1);
     assert_eq!(
         stored_run(&fixture, run).await?.status,
@@ -836,11 +1118,11 @@ async fn lease_loss_and_shutdown_preserve_durable_children() -> Result<()> {
         return Ok(());
     };
     let [machine, _] = machines(&fixture.client).await?;
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let now = fixed_now();
     let owner = Uuid::new_v4();
     let mut old = Scheduler::new(machine, owner);
-    old.reconcile(&mut db, now).await?;
+    old.reconcile(&fixture.pool, now).await?;
     let id = job(&fixture, "durable-on-lease-loss").await?;
     db.execute(
         "UPDATE cron_jobs SET action_type = 'pipeline' WHERE id = $1",
@@ -863,7 +1145,7 @@ async fn lease_loss_and_shutdown_preserve_durable_children() -> Result<()> {
     old.stop().await;
     assert_eq!(stored_run(&fixture, run).await?.status, RunStatus::Running);
     let mut successor = Scheduler::new(machine, Uuid::new_v4());
-    assert_eq!(successor.reconcile(&mut db, now).await?.dispatched, 1);
+    assert_eq!(successor.reconcile(&fixture.pool, now).await?.dispatched, 1);
     successor.stop().await;
     let normalized = stored_run(&fixture, run).await?;
     assert_eq!(normalized.status, RunStatus::Dispatched);

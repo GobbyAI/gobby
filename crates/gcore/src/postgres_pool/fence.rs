@@ -15,8 +15,8 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use super::Pool;
-use crate::write_fence::WriteFence;
+use super::{Pool, TransactionError};
+use crate::write_fence::{StaleAuthority, WriteFence, prelude};
 
 /// What one transaction is bound to.
 #[derive(Clone, Debug, Default)]
@@ -64,8 +64,73 @@ pub struct FenceCapture {
 }
 
 impl FenceCapture {
+    /// Pin this pool's captured binding through one synchronous external effect.
+    /// The caller must already hold the deployment fence. Keep the effect short and
+    /// independent of the pool, since revocation and rebinding wait for it to finish.
+    pub fn with_current_binding<T>(
+        &self,
+        pool: &Pool,
+        effect: impl FnOnce() -> T,
+    ) -> Result<T, TransactionError> {
+        if !Arc::ptr_eq(&self.slot, &pool.fence) || matches!(self.binding, Binding::Dormant) {
+            return Err(TransactionError::Unfenced);
+        }
+        let current = self
+            .slot
+            .binding
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !matches!((&*current, &self.binding),
+            (Binding::Armed(active), Binding::Armed(bound))
+                if Arc::ptr_eq(active, bound) && !bound.is_lost())
+        {
+            self.refused.store(true, Ordering::Release);
+            return Err(StaleAuthority::revoked().into());
+        }
+        Ok(effect())
+    }
+
+    /// Long-lived workers must stop admitting writes after local revocation or a lost lease,
+    /// even when the database epoch has not advanced yet.
+    pub fn is_current(&self) -> bool {
+        match (&self.binding, self.slot.current()) {
+            (Binding::Dormant, Binding::Dormant) => true,
+            (Binding::Armed(original), Binding::Armed(current)) => {
+                Arc::ptr_eq(original, &current) && !original.is_lost()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the lease this capture is bound to was lost. A dormant or revoked binding, or a
+    /// rebind since, answers false.
+    pub fn authority_lost(&self) -> bool {
+        matches!(&self.binding, Binding::Armed(fence) if fence.is_lost())
+    }
+
     pub fn is_armed_for(&self, pool: &Pool) -> bool {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
+    }
+
+    /// Whether the pool still hands out the fence this capture holds: armed, its lease not lost,
+    /// and neither revoked nor rebound to another lease since.
+    pub fn is_current_for(&self, pool: &Pool) -> bool {
+        Arc::ptr_eq(&self.slot, &pool.fence)
+            && matches!(
+                (&self.binding, pool.fence.current()),
+                (Binding::Armed(captured), Binding::Armed(live))
+                    if *captured == live && !captured.is_lost() && !live.is_lost()
+            )
+    }
+
+    /// Whether both captures took the same armed binding of the same pool. A lease that was lost
+    /// and won again in between is another binding, whatever its epoch.
+    pub fn same_lease(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+            && matches!(
+                (&self.binding, &other.binding),
+                (Binding::Armed(mine), Binding::Armed(theirs)) if Arc::ptr_eq(mine, theirs)
+            )
     }
 
     /// Runs `work` with this capture in force: the captured pool's transactions inside it use
@@ -88,10 +153,24 @@ impl FenceCapture {
             .flatten()
     }
 
+    /// Whether both captures carry the same armed lease on the same pool.
+    pub fn same_authority(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+            && matches!(
+                (&self.binding, &other.binding),
+                (Binding::Armed(left), Binding::Armed(right)) if left == right
+            )
+    }
+
     /// Whether a transaction bound by this capture, or by a clone of it, was refused because its
     /// authority was revoked or its epoch had risen.
     pub fn refused(&self) -> bool {
         self.refused.load(Ordering::Acquire)
+    }
+
+    /// Record a stale binding refused before entering a transaction.
+    pub fn note_refused(&self) {
+        self.refused.store(true, Ordering::Release);
     }
 
     /// The same capture with a flag of its own, for one unit of work inside a wider capture.
@@ -123,6 +202,36 @@ impl FenceCapture {
 }
 
 impl Pool {
+    /// Recheck admission after a row wait, on a READ COMMITTED transaction already held
+    /// on this pool. For external I/O only: this read takes no deployment lock, so authority
+    /// can change immediately afterward. Database writes still require a guarded transaction.
+    pub async fn check_external_authority(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+    ) -> Result<(), TransactionError> {
+        let bound = match self.binding() {
+            Binding::Armed(bound) => bound,
+            Binding::Dormant => return Err(TransactionError::Unfenced),
+            Binding::Revoked => {
+                self.note_refused();
+                return Err(StaleAuthority::revoked().into());
+            }
+        };
+        let row = tx.query_opt(&prelude().epoch, &[&bound.token()]).await?;
+        let epoch = row.map(|row| row.try_get(0)).transpose()?;
+        let result = bound.check(epoch).and_then(|()| {
+            if matches!(self.fence.current(), Binding::Armed(current) if current == bound) {
+                Ok(())
+            } else {
+                Err(StaleAuthority::revoked())
+            }
+        });
+        if result.is_err() {
+            self.note_refused();
+        }
+        result.map_err(Into::into)
+    }
+
     /// Arms a pool before its first use with the lease lifetime's fence. It is never dormant
     /// again.
     #[must_use]
@@ -141,6 +250,18 @@ impl Pool {
     /// [`Self::rebind_fence`]. A pool revoked once is never dormant again.
     pub fn revoke_fence(&self) {
         self.fence.set(Binding::Revoked);
+    }
+
+    /// Whether the lease behind the binding a transaction opened now would use was lost. For an
+    /// effect no transaction guards; a dormant or revoked pool answers false.
+    pub fn authority_lost(&self) -> bool {
+        self.effective_capture().authority_lost()
+    }
+
+    /// The capture of this pool in force on this task, else a new one of its current binding:
+    /// what a transaction opened now runs under, for an effect that another task dispatches.
+    pub fn effective_capture(&self) -> FenceCapture {
+        FenceCapture::current_for(self).unwrap_or_else(|| self.capture_fence())
     }
 
     /// This pool's current binding, for one request to keep through its handling.

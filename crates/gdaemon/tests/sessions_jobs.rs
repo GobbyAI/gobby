@@ -503,6 +503,267 @@ async fn expiry_cancellation_and_dormancy_match_registry() {
     assert_eq!(sent.lock().unwrap().len(), 1);
 }
 
+/// Each expiring step, with the row that makes a session due for it.
+fn expiring_steps() -> [(ExpiryStep, Value); 3] {
+    [
+        (
+            ExpiryStep::OrphanedHandoffs,
+            json!({"status": "awaiting_handoff", "message_count": 1, "updated_minutes_ago": 45}),
+        ),
+        (
+            ExpiryStep::StaleSessions,
+            json!({"status": "paused", "message_count": 1, "last_activity_minutes_ago": 3000}),
+        ),
+        (
+            ExpiryStep::EmptySessions,
+            json!({"status": "active", "message_count": 0, "last_activity_minutes_ago": 180}),
+        ),
+    ]
+}
+
+/// Replaces every session with one per name, each due under `row`.
+async fn seed_due<const N: usize>(client: &Client, row: &Value, names: [&str; N]) {
+    client.execute("DELETE FROM sessions", &[]).await.unwrap();
+    for name in names {
+        let mut row = row.clone();
+        row["name"] = json!(name);
+        seed_session(client, &row, None).await;
+    }
+}
+
+/// Runs `change` in the commit of each expiry, so before the sweep turns to another session.
+async fn on_expiry(client: &Client, change: &str) {
+    client
+        .batch_execute(&format!(
+            "CREATE OR REPLACE FUNCTION on_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN {change}; RETURN NULL; END $$;
+             DROP TRIGGER IF EXISTS on_expiry ON sessions;
+             CREATE TRIGGER on_expiry AFTER UPDATE OF status ON sessions
+             FOR EACH ROW WHEN (NEW.status = 'expired') EXECUTE FUNCTION on_expiry();"
+        ))
+        .await
+        .unwrap();
+}
+
+async fn expired(client: &Client) -> usize {
+    let found = statuses(client).await;
+    found.values().filter(|status| *status == "expired").count()
+}
+
+#[tokio::test]
+async fn a_lease_lost_between_two_sessions_ends_the_sweep_and_fails_the_step() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let home = tempfile::tempdir().unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+
+    let mut wrong = Vec::new();
+    for lost in ["fencing_epoch = 3", "deployment_token = 'revoked'"] {
+        on_expiry(&client, &format!("UPDATE deployment_runtime SET {lost}")).await;
+        for (step, row) in expiring_steps() {
+            client
+                .batch_execute(&format!(
+                    "UPDATE deployment_runtime
+                     SET fencing_epoch = {EPOCH}, deployment_token = '{DEPLOYMENT}'"
+                ))
+                .await
+                .unwrap();
+            seed_due(&client, &row, ["one", "two", "three"]).await;
+            let sent = Sent::default();
+            let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+            let outcome = run(&pick(&steps, step)).await;
+            let found = (expired(&client).await, sent.lock().unwrap().len());
+            if found != (1, 1) || outcome.ok {
+                wrong.push((step.name(), lost, found, outcome.ok));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "after the lease was lost: {wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_session_no_longer_due_after_the_selection_is_left_alone() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("machine_id"), MACHINE.to_string()).unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+    let pid = std::process::id();
+    let started = process_birth_identity(pid)
+        .expect("this process's birth")
+        .created_at;
+    let running = json!({"parent_pid": pid, "parent_create_time": started});
+    let running = format!("terminal_context = '{running}'");
+    let changes: [&[&str]; 3] = [
+        &[
+            "status = 'active'",
+            "source = 'system'",
+            "updated_at = now()",
+            // A terminal that is not released.
+            r#"terminal_context = '{"gobby_terminal_id": "synthetic-not-an-id"}'"#,
+        ],
+        &[
+            "status = 'deleted'",
+            "source = 'system'",
+            "last_activity = now()",
+            &running,
+        ],
+        &[
+            "status = 'deleted'",
+            "source = 'system'",
+            "last_activity = now()",
+            "message_count = 1",
+        ],
+    ];
+
+    let mut wrong = Vec::new();
+    for ((step, row), changes) in expiring_steps().into_iter().zip(changes) {
+        for change in changes {
+            // Whichever session goes first changes the other one.
+            seed_due(&client, &row, ["one", "two"]).await;
+            on_expiry(
+                &client,
+                &format!("UPDATE sessions SET {change} WHERE status <> 'expired'"),
+            )
+            .await;
+            sent.lock().unwrap().clear();
+            let outcome = run(&pick(&steps, step)).await;
+            let found = (expired(&client).await, sent.lock().unwrap().len());
+            if found != (1, 1) || !outcome.ok {
+                wrong.push((step.name(), *change, found, outcome.error));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "expired though no longer due: {wrong:#?}");
+}
+
+#[tokio::test]
+async fn stale_sessions_that_share_a_running_process_all_expire() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("machine_id"), MACHINE.to_string()).unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+    let pid = std::process::id();
+    let started = process_birth_identity(pid)
+        .expect("this process's birth")
+        .created_at;
+    for name in ["one", "two", "three"] {
+        let row = json!({"name": name, "status": "paused", "message_count": 1,
+                         "last_activity_minutes_ago": 3000});
+        let running = json!({"parent_pid": pid, "parent_create_time": started});
+        seed_session(&client, &row, Some(running)).await;
+    }
+
+    let outcome = run(&pick(&steps, ExpiryStep::StaleSessions)).await;
+
+    // Expiring the others must not make the last one look like the process's only session.
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_eq!((expired(&client).await, sent.lock().unwrap().len()), (3, 3));
+}
+
+#[tokio::test]
+async fn one_session_that_cannot_expire_does_not_hold_back_the_others() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    client
+        .batch_execute(
+            "CREATE FUNCTION refuse_stuck_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'synthetic refusal'; END $$;
+             CREATE TRIGGER refuse_stuck_expiry AFTER UPDATE OF status ON sessions
+             FOR EACH ROW WHEN (NEW.status = 'expired' AND NEW.external_id = 'stuck')
+             EXECUTE FUNCTION refuse_stuck_expiry();",
+        )
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+
+    let mut wrong = Vec::new();
+    for (step, row) in expiring_steps() {
+        seed_due(&client, &row, ["first", "stuck", "last"]).await;
+        sent.lock().unwrap().clear();
+        let outcome = run(&pick(&steps, step)).await;
+        let expected = BTreeMap::from(
+            [
+                ("first", "expired"),
+                ("stuck", row["status"].as_str().unwrap()),
+                ("last", "expired"),
+            ]
+            .map(|(name, status)| (name.to_owned(), status.to_owned())),
+        );
+        let found = statuses(&client).await;
+        let effects = sent.lock().unwrap().len();
+        // A failed step skips the rest of the pass, and so the sessions due in later steps.
+        if found != expected || effects != 2 || !outcome.ok {
+            wrong.push((step.name(), found, effects, outcome.error));
+        }
+    }
+    assert!(wrong.is_empty(), "held back: {wrong:#?}");
+}
+
+#[tokio::test]
+async fn a_stopped_sweep_finishes_its_session_and_starts_no_other() {
+    let Some(database) = fixture_database::ready_database() else {
+        return;
+    };
+    let client = connect(database.url()).await;
+    seed_world(&client).await;
+    let home = tempfile::tempdir().unwrap();
+    let (_config, receiver) = watch::channel(ConfigEpoch::unpublished());
+    let sent = Sent::default();
+    let steps = native_steps(database.url(), EPOCH, home.path(), &receiver, &sent);
+
+    let mut wrong = Vec::new();
+    for (step, row) in expiring_steps() {
+        seed_due(&client, &row, ["one", "two", "three"]).await;
+        // Every row is held, so the sweep is inside its first session when the stop arrives.
+        let locker = connect(database.url()).await;
+        locker
+            .batch_execute("BEGIN; SELECT 1 FROM sessions FOR UPDATE")
+            .await
+            .unwrap();
+        let native = pick(&steps, step);
+        let (stop, signal) = watch::channel(false);
+        let sweep = tokio::spawn(async move { native.run(NativeStop(signal)).await });
+        wait_for(
+            &client,
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
+        )
+        .await;
+        stop.send_replace(true);
+        locker.batch_execute("ROLLBACK").await.unwrap();
+        tokio::time::timeout(PATIENCE, sweep)
+            .await
+            .expect("the stopped sweep ends")
+            .unwrap();
+        let expired = expired(&client).await;
+        if expired != 1 {
+            wrong.push((step.name(), expired));
+        }
+    }
+    assert!(wrong.is_empty(), "expired after the stop: {wrong:?}");
+}
+
 #[tokio::test]
 async fn expiry_steps_read_settings_and_machine_on_each_run() {
     let Some(database) = fixture_database::ready_database() else {
@@ -732,7 +993,8 @@ async fn a_failed_expiry_step_skips_only_its_later_siblings() {
     };
     let client = connect(database.url()).await;
     seed_world(&client).await;
-    // The row named in synthetic_fault refuses every change.
+    // A change to the row named in synthetic_fault fails as a lost connection does. An ordinary
+    // refusal would skip only that session.
     client
         .batch_execute(
             "CREATE TABLE synthetic_fault (step text NOT NULL);
@@ -747,7 +1009,7 @@ async fn a_failed_expiry_step_skips_only_its_later_siblings() {
                  IF EXISTS (SELECT 1 FROM sessions s
                             JOIN synthetic_fault f ON f.step = s.external_id
                             WHERE s.id = owner) THEN
-                     RAISE EXCEPTION 'synthetic fault';
+                     RAISE EXCEPTION 'synthetic fault' USING ERRCODE = 'connection_failure';
                  END IF;
                  IF TG_OP = 'DELETE' THEN
                      RETURN OLD;

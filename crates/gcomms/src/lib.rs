@@ -5,6 +5,7 @@
 //! until its route lands.
 
 pub mod adapter;
+pub mod answer_ledger;
 pub mod attachment_send;
 pub mod attachments;
 pub mod commands;
@@ -19,6 +20,7 @@ pub mod inbound_access;
 pub mod mcp;
 pub mod message_chunks;
 pub mod model;
+pub mod outbound;
 pub mod platform_http;
 pub mod polling;
 mod query;

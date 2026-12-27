@@ -1,9 +1,10 @@
 //! Hub-side pieces of the scheduled symbol summary pass: the pending-symbol
 //! query, the guarded writes, the source read and the prompt text.
 
+use std::io::Read;
 use std::path::Path;
 
-use postgres::Client;
+use postgres::GenericClient;
 
 #[cfg(all(test, gcode_postgres_tests))]
 mod db_tests;
@@ -35,7 +36,7 @@ pub struct PendingSymbol {
 /// Current symbols of `project_id` on `machine_id` that have no summary and no
 /// attempt inside the cooloff, newest first.
 pub fn unsummarized_symbols(
-    conn: &mut Client,
+    conn: &mut impl GenericClient,
     machine_id: &str,
     project_id: &str,
     limit: i64,
@@ -81,7 +82,7 @@ pub fn unsummarized_symbols(
 
 /// Store a sanitized summary while the symbol's content hash still matches.
 pub fn update_symbol_summary(
-    conn: &mut Client,
+    conn: &mut impl GenericClient,
     symbol_id: &str,
     content_hash: &str,
     summary: &str,
@@ -99,7 +100,7 @@ pub fn update_symbol_summary(
 
 /// Stamp an attempt on each `(symbol id, content hash)` that is still unsummarized.
 pub fn mark_summaries_attempted(
-    conn: &mut Client,
+    conn: &mut impl GenericClient,
     symbols: &[(String, String)],
 ) -> anyhow::Result<u64> {
     if symbols.is_empty() {
@@ -127,7 +128,22 @@ pub fn read_symbol_source(root: &Path, symbol: &PendingSymbol) -> Option<String>
     {
         return None;
     }
-    let bytes = std::fs::read(root.join(relative)).ok()?;
+    #[cfg(unix)]
+    let mut file = gobby_core::checkout_paths::Target::resolve(root, &symbol.file_path)
+        .ok()?
+        .open_file()
+        .ok()?;
+    #[cfg(not(unix))]
+    let mut file = {
+        let root = root.canonicalize().ok()?;
+        let path = root.join(relative).canonicalize().ok()?;
+        if !path.starts_with(&root) || !path.is_file() {
+            return None;
+        }
+        std::fs::File::open(path).ok()?
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     let lines = python_splitlines(&text);
     let start = usize::try_from(symbol.line_start.saturating_sub(1)).unwrap_or(0);
@@ -234,4 +250,76 @@ fn python_splitlines(text: &str) -> Vec<&str> {
         lines.push(&text[start..]);
     }
     lines
+}
+
+/// Outcomes for one project's summary batch.
+#[derive(Debug, Default)]
+pub struct SummaryReport {
+    pub written: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+/// Select and prepare one batch, then persist the ordered generation results.
+/// The generator returns `None` for an interrupted batch or a failed item.
+pub fn summarize_project(
+    hub: &super::job_sync::SyncHub,
+    project_id: &str,
+    root: &Path,
+    batch_size: i64,
+    may_write: impl Fn() -> bool,
+    generate: impl FnOnce(Vec<String>) -> Option<Vec<Option<String>>>,
+) -> Result<SummaryReport, super::job_sync::HubError> {
+    let symbols =
+        hub.read(|conn, machine| unsummarized_symbols(conn, machine, project_id, batch_size))?;
+    let mut report = SummaryReport::default();
+    let (symbols, prompts): (Vec<_>, Vec<_>) = symbols
+        .into_iter()
+        .filter_map(|symbol| match read_symbol_source(root, &symbol) {
+            Some(source) if !source.is_empty() => {
+                let prompt = summary_prompt(&symbol, &source);
+                Some((symbol, prompt))
+            }
+            _ => {
+                report.skipped += 1;
+                None
+            }
+        })
+        .unzip();
+    if prompts.is_empty() {
+        return Ok(report);
+    }
+    let Some(results) = generate(prompts) else {
+        report.skipped += symbols.len();
+        return Ok(report);
+    };
+    hub.with(|conn, _| {
+        anyhow::ensure!(
+            results.len() == symbols.len(),
+            "summary batch result count mismatch"
+        );
+        let mut failed = Vec::new();
+        let selected = symbols.len();
+        for (index, (symbol, result)) in symbols.into_iter().zip(results).enumerate() {
+            if !may_write() {
+                report.skipped += selected - index;
+                break;
+            }
+            match result.as_deref().and_then(sanitize_symbol_summary) {
+                Some(summary) => {
+                    if update_symbol_summary(conn, &symbol.id, &symbol.content_hash, &summary)? {
+                        report.written += 1;
+                    } else {
+                        report.skipped += 1;
+                    }
+                }
+                None => failed.push((symbol.id, symbol.content_hash)),
+            }
+        }
+        if may_write() {
+            mark_summaries_attempted(conn, &failed)?;
+        }
+        report.failed = failed.len();
+        Ok(report)
+    })
 }

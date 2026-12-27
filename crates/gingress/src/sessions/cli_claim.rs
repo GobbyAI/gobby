@@ -206,7 +206,7 @@ pub fn decide_cli_claim<'a>(
             }
             tracing::warn!(
                 source = key.source.as_str(),
-                external_id = key.external_id,
+                external_id = crate::log_identifier(key.external_id),
                 "Hook mints nothing: its parent is missing or not inspectable"
             );
             return Ok(ClaimDecision::Unproven);
@@ -291,7 +291,7 @@ fn pins_same_process(cli: StartupPin, pin: StartupPin) -> bool {
 fn refuse(refusal: ClaimRefusal, reason: &str, key: StartupKey<'_>) -> ClaimDecision {
     tracing::warn!(
         source = key.source.as_str(),
-        external_id = key.external_id,
+        external_id = crate::log_identifier(key.external_id),
         reason,
         "Machine hook refused"
     );

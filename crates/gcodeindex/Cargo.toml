@@ -14,6 +14,7 @@ unsafe_code = "deny"
 
 [dependencies]
 axum = { version = "0.8", default-features = false }
+gobby-ai = { path = "../gai" }
 gobby-code = { path = "../gcode" }
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "postgres-pool", "route-family"] }
 gobby-runtime = { path = "../gruntime" }
@@ -27,6 +28,7 @@ url = "2"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+gobby-code = { path = "../gcode", features = ["test-support"] }
 gobby-test-support = { path = "../gtest-support" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }

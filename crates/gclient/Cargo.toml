@@ -1,6 +1,6 @@
 [package]
 name = "gobby-client"
-version = "0.1.172"
+version = "0.1.175"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -50,6 +50,7 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+gobby-core = { path = "../gcore", features = ["activation-test-support"] }
 sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3"

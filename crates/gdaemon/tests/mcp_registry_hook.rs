@@ -33,6 +33,9 @@ use crate::mcp_runtime::ContextHandles;
 mod mcp_apply_agent_definition;
 #[path = "mcp_apply_persona.rs"]
 mod mcp_apply_persona;
+#[cfg(unix)]
+#[path = "mcp_merge.rs"]
+mod mcp_merge;
 
 fn lazy_pool() -> Arc<Pool> {
     Arc::new(
@@ -261,7 +264,19 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-workflows".to_owned(),
         RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec(),
     ));
-    // Python lists the agent-definition tools right after the rule and variable tools.
+    // Python lists pipeline definitions between rule and variable tools and agent definitions.
+    let pipeline_tools = [
+        "list_pipelines",
+        "get_pipeline",
+        "create_pipeline",
+        "update_pipeline",
+        "delete_pipeline",
+        "export_pipeline",
+    ];
+    expected.push((
+        "gobby-workflows".to_owned(),
+        pipeline_tools.map(str::to_owned).to_vec(),
+    ));
     expected.push(("gobby-workflows".to_owned(), agent_definition_tools()));
     expected.push((
         "gobby".to_owned(),
@@ -274,6 +289,11 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "apply_agent_definition".to_owned(),
             "send_attachment".to_owned(),
             "get_attachment".to_owned(),
+            "send_message".to_owned(),
+            "get_inter_session_message".to_owned(),
+            "get_inter_session_messages".to_owned(),
+            "can_spawn_agent".to_owned(),
+            "evaluate_spawn".to_owned(),
         ],
     ));
     expected.push((
@@ -291,8 +311,31 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         "gobby-config".to_owned(),
         vec!["patch_config_values".to_owned()],
     ));
+    expected.push((
+        "gobby-merge".to_owned(),
+        MERGE_TOOLS
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect(),
+    ));
     expected.push((REVIEW_LEARNING.to_owned(), review_learning_tools()));
     expected.push((MEMORY_SERVER.to_owned(), memory_tools()));
+    #[cfg(unix)]
+    expected.push((
+        "gobby-plans".to_owned(),
+        [
+            "create_plan",
+            "get_plan",
+            "list_plans",
+            "archive_plan",
+            "update_plan_hash",
+            "regenerate_coverage_manifest",
+            "delete_plan",
+            "validate_plan",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ));
     assert_eq!(fragments, expected);
 
     let registry = production_registry(&mut deps).expect("registry");
@@ -315,6 +358,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         .map(|tool| tool.name().to_owned())
         .collect();
     let mut listed = RULE_WORKFLOW_TOOLS.map(str::to_owned).to_vec();
+    listed.extend(pipeline_tools.map(str::to_owned));
     listed.extend(agent_definition_tools());
     assert_eq!(workflows, listed);
     let routed: BTreeMap<ToolKey, Backend> = BackendTable::compiled_default(&registry)
@@ -389,6 +433,61 @@ fn the_production_hook_registers_review_learning_on_proxy_with_only_the_six_tool
             .expect("the harness selects the six review-learning tools");
         for (key, backend) in table.entries() {
             let expected = if key.server == REVIEW_LEARNING {
+                Backend::Native
+            } else {
+                Backend::Proxy
+            };
+            assert_eq!(backend, expected, "{}:{}", key.server, key.tool);
+        }
+    }
+}
+
+const MERGE_TOOLS: [(&str, bool); 12] = [
+    ("merge_start", false),
+    ("merge_status", false),
+    ("merge_resolve", false),
+    ("merge_apply", false),
+    ("merge_abort", false),
+    ("probe_branch_protection", true),
+    ("analyze_merge_landscape", true),
+    ("predict_conflicts", true),
+    ("cherry_pick_into_worktree", false),
+    ("merge_subset", false),
+    ("verify_in_worktree", false),
+    ("inspect_merge_state", true),
+];
+
+#[test]
+fn the_production_gateway_registers_the_source_merge_catalog_on_proxy() {
+    let mut services = Extensions::new();
+    let registry = production_registry(&mut serve_deps(&mut services)).expect("registry");
+    let server = "gobby-merge";
+    let catalog: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/family_policy/catalog_src.json"
+    ))
+    .expect("source catalog");
+    let rows = catalog["tools"][server].as_array().expect("merge rows");
+    assert_eq!(rows.len(), MERGE_TOOLS.len());
+    assert_eq!(registry.tools(server).count(), rows.len());
+    let defaults = BackendTable::compiled_default(&registry);
+    let mut keys = Vec::new();
+    for (name, read_only) in MERGE_TOOLS {
+        assert!(
+            rows.iter()
+                .any(|row| row["server"] == server && row["tool"] == name)
+        );
+        let tool = registry.tool(server, name).expect("registered merge tool");
+        assert_eq!(tool.read_only(), read_only, "{name}");
+        assert_eq!(defaults.backend(server, name), Backend::Proxy);
+        keys.push(ToolKey::new(server, name));
+    }
+    #[cfg(unix)]
+    {
+        let policy: Arc<dyn PreDispatch> = Arc::new(AllowAll);
+        let selected = gobby_daemon::serve::backend_table(&registry, &keys, Some(policy))
+            .expect("select the merge tools");
+        for (key, backend) in selected.entries() {
+            let expected = if key.server == server {
                 Backend::Native
             } else {
                 Backend::Proxy
@@ -522,13 +621,22 @@ fn the_production_registry_lists_the_python_agent_tool_schemas_on_proxy() {
         "apply_persona",
         "apply_agent_definition",
         "send_attachment",
-        "get_attachment"
+        "get_attachment",
+        "send_message",
+        "get_inter_session_message",
+        "get_inter_session_messages",
+        "can_spawn_agent",
+        "evaluate_spawn"
     ]));
     let backends = BackendTable::compiled_default(&registry);
-    for (name, read_only) in [("send_attachment", false), ("get_attachment", true)] {
-        let tool = registry
-            .tool("gobby-agents", name)
-            .expect("attachment tool");
+    for (name, read_only) in [
+        ("send_attachment", false),
+        ("get_attachment", true),
+        ("send_message", false),
+        ("get_inter_session_message", true),
+        ("get_inter_session_messages", true),
+    ] {
+        let tool = registry.tool("gobby-agents", name).expect("messaging tool");
         assert_eq!(tool.read_only(), read_only);
         assert_eq!(backends.backend("gobby-agents", name), Backend::Proxy);
     }

@@ -427,8 +427,8 @@ fn terminated_releases(run_id: Uuid, session_id: Uuid) -> [SessionEndRelease; 6]
 /// Attempt each release in order; a failed step is logged and the next still runs.
 async fn release_in_order(releases: &dyn SessionEndReleases, requests: &[SessionEndRelease]) {
     for &release in requests {
-        if let Err(error) = releases.release(release).await {
-            tracing::warn!(?release, %error, "SessionEnd resource release failed");
+        if releases.release(release).await.is_err() {
+            tracing::warn!(?release, "SessionEnd resource release failed");
         }
     }
 }

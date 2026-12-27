@@ -132,17 +132,16 @@ async fn wait_for_websocket_requests(mock: &MockDaemon, kind: &str, expected: us
         let seen: Vec<_> = mock
             .requests()
             .into_iter()
-            .filter(|request| request.method == "WS")
-            .filter_map(|request| request.body)
-            .map(|body| {
-                (
-                    body.get("type").cloned(),
-                    body.get("terminal_id").cloned(),
-                    body.get("attachment_id").cloned(),
-                )
+            .map(|request| {
+                let field = |name| {
+                    let value = request.body.as_ref().and_then(|body| body.get(name));
+                    value.and_then(Value::as_str).unwrap_or_default().to_owned()
+                };
+                let fields = ["type", "op", "terminal_id", "attachment_id"].map(field);
+                format!("{} {} {}", request.method, request.target, fields.join(" "))
             })
             .collect();
-        panic!("timed out waiting for {expected} {kind} requests; saw {actual}; ws={seen:?}")
+        panic!("timed out waiting for {expected} {kind} requests; saw {actual}; requests={seen:#?}")
     });
 }
 
@@ -2631,31 +2630,17 @@ async fn select_spawn_attach_terminate_loop() {
                 "snapshot": {"daemon_epoch": "epoch-spawn", "seq": 1}
             }),
         );
-        mock.enqueue(
-            "GET",
-            "/api/terminals?",
-            200,
-            json!({
-                "items": [
-                    {"terminal_id": "terminal-survivor", "backend": "native", "state": "live"},
-                    {"terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "backend": "native", "state": "live"}
-                ],
-                "next_cursor": null,
-                "snapshot": {"daemon_epoch": "epoch-spawn", "seq": 1}
-            }),
-        );
-        mock.enqueue(
-            "GET",
-            "/api/terminals?",
-            200,
-            json!({
-                "items": [
-                    {"terminal_id": "terminal-survivor", "backend": "native", "state": "live"}
-                ],
-                "next_cursor": null,
-                "snapshot": {"daemon_epoch": "epoch-spawn", "seq": 3}
-            }),
-        );
+        // Every read after the first lists the spawned terminal, however many the
+        // client makes, until the kill takes its row out of the seeded roster.
+        let mut spawned_roster = json!({
+            "items": [
+                {"terminal_id": "terminal-survivor", "backend": "native", "state": "live"},
+                {"terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "backend": "native", "state": "live"}
+            ],
+            "next_cursor": null,
+            "snapshot": {"daemon_epoch": "epoch-spawn", "seq": 1}
+        });
+        mock.seed_terminal_roster(spawned_roster.clone());
         let daemon = LiveDaemon::connect(mock.url(), "local-token")
             .await
             .expect("connect live daemon");
@@ -2764,13 +2749,17 @@ async fn select_spawn_attach_terminate_loop() {
             .await;
             settle_live_event().await;
 
+            // The roster catches up with the lifecycle events sent above.
+            spawned_roster["snapshot"]["seq"] = json!(3);
+            mock.seed_terminal_roster(spawned_roster);
+            let reads_before_kill = request_count(&mock, "GET", "/api/terminals?");
             send_key(&input_tx, KeyCode::Char('b'), KeyModifiers::CONTROL).await;
             send_key(&input_tx, KeyCode::Char('2'), KeyModifiers::NONE).await;
             send_key(&input_tx, KeyCode::Char('b'), KeyModifiers::CONTROL).await;
             send_key(&input_tx, KeyCode::Char('D'), KeyModifiers::SHIFT).await;
             wait_for_websocket_requests(&mock, "terminal_kill", 1).await;
             // Suppress the killed lifecycle: the post-reply relist must retire it.
-            wait_for_http_requests(&mock, "GET", "/api/terminals?", 3).await;
+            wait_for_http_requests(&mock, "GET", "/api/terminals?", reads_before_kill + 1).await;
             mock.send_event_and_wait(json!({
                 "type": "terminal_frame",
                 "terminal_id": "terminal-survivor",
@@ -2828,7 +2817,10 @@ async fn select_spawn_attach_terminate_loop() {
         let mock = MockDaemon::start("local-token").await;
         mock.queue_owned_terminal_id("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
         mock.use_unique_attachment_ids();
-        mock.enqueue(
+        // The startup roster lands while the spawn is out, which outdates the
+        // roster the spawn reads. The one asked for in its place is outdated in
+        // turn by the spawned pane, so the client reads the roster a fourth time.
+        let startup_roster = mock.enqueue_held(
             "GET",
             "/api/terminals?",
             200,
@@ -2838,20 +2830,18 @@ async fn select_spawn_attach_terminate_loop() {
                 "snapshot": {"daemon_epoch": "epoch-early", "seq": 1}
             }),
         );
-        for _ in 0..2 {
-            mock.enqueue(
-                "GET",
-                "/api/terminals?",
-                200,
-                json!({
-                    "items": [
-                        {"terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "backend": "native", "state": "live"}
-                    ],
-                    "next_cursor": null,
-                    "snapshot": {"daemon_epoch": "epoch-early", "seq": 2}
-                }),
-            );
-        }
+        let spawn_reply = mock.hold_ws("workspace_op", |request| request["op"] == "tab.create");
+        let spawned_roster = json!({
+            "items": [
+                {"terminal_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "backend": "native", "state": "live"}
+            ],
+            "next_cursor": null,
+            "snapshot": {"daemon_epoch": "epoch-early", "seq": 2}
+        });
+        mock.enqueue("GET", "/api/terminals?", 200, spawned_roster.clone());
+        let third_roster = mock.enqueue_held("GET", "/api/terminals?", 200, spawned_roster.clone());
+        // Every later read lists the spawned terminal too, as the daemon does.
+        mock.seed_terminal_roster(spawned_roster);
         let daemon = LiveDaemon::connect(mock.url(), "local-token")
             .await
             .expect("connect live daemon");
@@ -2873,9 +2863,17 @@ async fn select_spawn_attach_terminate_loop() {
         let (input_tx, input_rx) = mpsc::channel(16);
 
         let driver = async {
-            settle_live_event().await;
+            wait_for_http_requests(&mock, "GET", "/api/terminals?", 1).await;
             send_key(&input_tx, KeyCode::Char('b'), KeyModifiers::CONTROL).await;
             send_key(&input_tx, KeyCode::Char('i'), KeyModifiers::NONE).await;
+            wait_until(|| workspace_ops(&mock, "tab.create").len() == 1).await;
+            startup_roster.notify_one();
+            settle_live_event().await;
+            spawn_reply.notify_one();
+            wait_for_http_requests(&mock, "GET", "/api/terminals/", 1).await;
+            wait_for_http_requests(&mock, "GET", "/api/terminals?", 3).await;
+            settle_live_event().await;
+            third_roster.notify_one();
             wait_for_websocket_requests(&mock, "terminal_set_viewport", 1).await;
             assert_eq!(
                 websocket_requests(&mock, "terminal_attach")

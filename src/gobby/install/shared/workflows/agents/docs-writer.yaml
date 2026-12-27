@@ -5,7 +5,7 @@ description: |
   Documentation implementation agent for docs-category lifecycle development
   leaves. Owns docs changes and release-note style writing work.
 
-version: "5.1.0"
+version: "6.0.0"
 enabled: true
 priority: 30
 surfaces: [spawn, persona]
@@ -84,7 +84,6 @@ prompts:
 workflows:
   rule_selectors:
     include:
-      - "tag:task-closure-implementer-review"
       - "name:seat-no-task-close"
       - "name:seat-no-project-create"
       - "tag:default"

@@ -677,6 +677,13 @@ fn arm_session<B: ModeBackend>(
 }
 
 pub fn run() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .next()
+        .is_some_and(|program| crate::command::operator_dispatch::is_operator_program(&program))
+    {
+        let arguments: Vec<String> = std::env::args().skip(1).collect();
+        std::process::exit(crate::command::operator_dispatch::dispatch(&arguments));
+    }
     if std::env::args()
         .nth(1)
         .is_some_and(|arg| crate::command::is_verb(&arg))

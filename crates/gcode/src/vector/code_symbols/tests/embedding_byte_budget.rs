@@ -336,6 +336,7 @@ fn oversize_file_sync_keeps_previous_vectors() {
         code_vectors: CodeVectorSettings::default(),
         machine_id: "fixture-machine".into(),
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: Default::default(),
         daemon_url: None,
         grant_ai: None,

@@ -28,7 +28,7 @@ mod lifecycle;
 mod relay;
 mod sizing;
 
-pub(crate) use attach::require_machine_owned;
+pub use attach::require_machine_owned;
 pub use host::HostAttach;
 pub use lifecycle::TerminalWs;
 
@@ -183,6 +183,11 @@ pub trait TerminalEffects: Send + Sync + 'static {
         _request: &'a OperatorWrite,
     ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {
         Box::pin(async { Err(EffectUnavailable) })
+    }
+
+    /// Whether the lease these effects act under was lost.
+    fn authority_lost(&self) -> bool {
+        false
     }
 
     /// How long a relay waits for an upgraded host to answer before a lost frame

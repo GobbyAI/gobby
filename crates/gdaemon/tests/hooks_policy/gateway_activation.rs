@@ -30,6 +30,7 @@ use gobby_ingress::family::HOOKS_FAMILY;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use serde_json::{Map, Value};
 
+use super::run_successor::{self, Break, run_claims};
 use crate::hook_execution::{EXTERNAL, HUB, Hub, NODE, PROJECT, SESSION, uuid};
 
 const DEPLOYMENT: &str = "26898000-0000-4000-8000-0000000000f2";
@@ -79,10 +80,9 @@ pub(super) fn variables(hub: &Hub) -> Result<Value> {
 /// The verified authority of a session bearer for [`SESSION`] in [`PROJECT`] whose claims
 /// name `machine`, built as admission builds one.
 pub(super) async fn session_bearer(hub: &Hub, machine: &str) -> Result<EffectAuthority> {
-    let (mut parts, ()) = Request::new(()).into_parts();
-    parts
-        .extensions
-        .insert(Admission::Admitted(Caller::Agent(AgentClaims {
+    verified(
+        hub,
+        AgentClaims {
             kind: SESSION_TOKEN_KIND.to_owned(),
             session_id: SESSION.to_owned(),
             project_id: PROJECT.to_owned(),
@@ -91,7 +91,17 @@ pub(super) async fn session_bearer(hub: &Hub, machine: &str) -> Result<EffectAut
             managed_execution_id: None,
             iat: 0,
             exp: i64::MAX,
-        })));
+        },
+    )
+    .await
+}
+
+/// The verified authority of a bearer carrying `claims`, built as admission builds one.
+async fn verified(hub: &Hub, claims: AgentClaims) -> Result<EffectAuthority> {
+    let (mut parts, ()) = Request::new(()).into_parts();
+    parts
+        .extensions
+        .insert(Admission::Admitted(Caller::Agent(claims)));
     parts.extensions.insert(VerifiedCredential::Bearer {
         authorization: HeaderValue::from_static("Bearer fixture-session-token"),
         bound: HeaderMap::new(),
@@ -105,7 +115,41 @@ pub(super) async fn session_bearer(hub: &Hub, machine: &str) -> Result<EffectAut
 /// filled by production's `hook_extensions`, under the session bearer naming `bearer` (or no
 /// authority). Returns the stored session's activation mark afterwards.
 fn gateway_call(stored: &str, bearer: Option<&str>) -> Result<Value> {
+    Ok(gateway_call_as(stored, bearer.map_or(Bearer::None, Bearer::Session))?[ACTIVATED].clone())
+}
+
+/// A key only the repair writes, in its baseline too: a run-linked session's agent activation
+/// is held with no stored definition, so the repair writes its baseline with no [`ACTIVATED`]
+/// mark.
+const REPAIR_BASELINE: &str = "session_edited_files";
+
+/// Who a gateway call runs under.
+#[derive(Clone, Copy)]
+enum Bearer<'a> {
+    /// No verified authority.
+    None,
+    /// A session bearer for [`SESSION`] whose claims name this machine.
+    Session(&'a str),
+    /// A run token of the session [`SESSION`] succeeded, with this lineage break.
+    Run(Break),
+    /// [`SESSION`]'s own session bearer on the hub, with the run lineage recorded: the
+    /// control that the lineage alone leaves the repair as it was.
+    OwnWithLineage,
+}
+
+fn gateway_call_as(stored: &str, bearer: Bearer<'_>) -> Result<Value> {
     let hub = armed_hub(stored)?;
+    let run = match bearer {
+        Bearer::Run(lineage) => {
+            let run = run_successor::seed(&hub)?;
+            Some(lineage.apply(&hub, &run)?)
+        }
+        Bearer::OwnWithLineage => {
+            run_successor::seed(&hub)?;
+            None
+        }
+        Bearer::None | Bearer::Session(_) => None,
+    };
     ensure!(
         variables(&hub)?[ACTIVATED] == Value::Null,
         "the stored session starts unactivated"
@@ -138,8 +182,17 @@ fn gateway_call(stored: &str, bearer: Option<&str>) -> Result<Value> {
         };
         let _door = hook_extensions(inputs, &mut extensions).await;
         let mut ctx = CallContext::new(SESSION, Some(PROJECT.to_owned()));
-        if let Some(machine) = bearer {
-            ctx = ctx.with_authority(session_bearer(&hub, machine).await?);
+        match (bearer, run) {
+            (Bearer::Session(machine), _) => {
+                ctx = ctx.with_authority(session_bearer(&hub, machine).await?);
+            }
+            (Bearer::OwnWithLineage, _) => {
+                ctx = ctx.with_authority(session_bearer(&hub, HUB).await?);
+            }
+            (Bearer::Run(_), Some(run)) => {
+                ctx = ctx.with_authority(verified(&hub, run_claims(&run)).await?);
+            }
+            (Bearer::None | Bearer::Run(_), _) => {}
         }
         let call = CanonicalCall {
             server: "fixture-server".to_owned(),
@@ -151,7 +204,7 @@ fn gateway_call(stored: &str, bearer: Option<&str>) -> Result<Value> {
             .context("the gateway pass answers within its bound")
     })?;
     ensure!(answer.is_ok(), "the gateway still answers, got {answer:?}");
-    Ok(variables(&hub)?[ACTIVATED].clone())
+    variables(&hub)
 }
 
 /// A gateway call under its own session's verified authority marks the stored session
@@ -199,6 +252,32 @@ fn a_gateway_call_activates_a_node_session_in_its_node_scope() -> Result<()> {
     ensure!(
         activated == Value::Bool(true),
         "the node session was activated in its node's scope, got {activated}"
+    );
+    Ok(())
+}
+
+/// #27171 gate 1 (FAIL at RED for the live successor). A cleared pane's run token speaks for
+/// its run's recorded successor, so the successor's stored row is repaired in its own scope.
+/// Each broken lineage term (a foreign pair, the run on another machine, a finished run, a
+/// run the row does not name back) scopes no repair. The control shows the recorded lineage
+/// alone leaves the row's own bearer repairing it.
+#[test]
+fn a_run_successors_gateway_call_repairs_only_the_live_runs_recorded_successor() -> Result<()> {
+    let repaired = |variables: &Value| variables.get(REPAIR_BASELINE).is_some();
+    let control = gateway_call_as(HUB, Bearer::OwnWithLineage)?;
+    ensure!(
+        repaired(&control),
+        "the row's own bearer still repairs it with the lineage recorded, got {control}"
+    );
+    let mut scoped = Vec::new();
+    for lineage in Break::ALL {
+        if repaired(&gateway_call_as(HUB, Bearer::Run(lineage))?) {
+            scoped.push(lineage);
+        }
+    }
+    ensure!(
+        scoped == [Break::None],
+        "only the live run's recorded successor is repaired, got {scoped:?}"
     );
     Ok(())
 }

@@ -44,7 +44,6 @@ use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::FenceCapture;
-use gobby_core::session_credential::{SESSION_CREDENTIAL_FIELD, SessionCredential};
 use gobby_workflows::engine::driver::AdmissionRelease;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -59,8 +58,10 @@ use crate::adapters::capabilities::is_tool_decision;
 use crate::envelope::{Envelope, EnvelopeError};
 use crate::hook_responses as answer;
 
+mod live_answer;
 mod replay;
 
+use live_answer::processed;
 pub use replay::{REPLAYED_HOLD_REASON, Replay, ReplayOutcome};
 
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
@@ -226,6 +227,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             Some(slot) => Some(slot),
             None => {
                 pending.release().await;
+                tracing::warn!(target: LOG, stage = "session_admission", "retrying hook after adapter timeout");
                 return answer::retry("adapter_timeout");
             }
         },
@@ -269,7 +271,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             tracing::warn!(target: LOG, "retrying hook after its authority ended");
             return answer::retry(AUTHORITY_ENDED);
         }
-        tracing::warn!(target: LOG, "retrying hook after adapter timeout");
+        tracing::warn!(target: LOG, stage = "worker_deadline", "retrying hook after adapter timeout");
         return answer::retry("adapter_timeout");
     };
     settle(result, pending, &source, critical, live.is_some()).await
@@ -451,8 +453,13 @@ async fn settle(
                     return already_processing();
                 }
             }
-            let mut response =
-                processed(&mut pending, outcome.response, outcome.credential.as_ref()).await;
+            let mut response = processed(
+                &mut pending,
+                outcome.response,
+                outcome.credential.as_ref(),
+                outcome.notice.as_ref(),
+            )
+            .await;
             if live {
                 response.headers_mut().insert(
                     answer::VERDICT_HEADER,
@@ -474,8 +481,8 @@ async fn settle(
             pending.release().await;
             answer::backpressure("daemon_not_ready")
         }
-        Err(AdapterExecutionError::EvaluationTimedOut { message }) => {
-            tracing::warn!(target: LOG, "retrying hook after rule evaluation timeout: {message}");
+        Err(AdapterExecutionError::EvaluationTimedOut { .. }) => {
+            tracing::warn!(target: LOG, stage = "rule_deadline", "retrying hook after rule evaluation timeout");
             pending.release().await;
             answer::retry("adapter_timeout")
         }
@@ -496,7 +503,7 @@ async fn settle(
         ) => {
             tracing::warn!(target: LOG, "hook execution failed: {message}");
             let failure = answer::exception(source, &pending.hook_type, critical, &message);
-            processed(&mut pending, failure, None).await
+            processed(&mut pending, failure, None, None).await
         }
     }
 }
@@ -516,26 +523,6 @@ async fn held(
         })
     })
     .await
-}
-
-/// Records `response` as the envelope's terminal answer and returns it. The caller alone gets
-/// `credential`: it is added after the record, so no replay and no file holds the token
-/// (session_claim.py `attach_session_credential`).
-async fn processed(
-    pending: &mut Pending,
-    response: Map<String, Value>,
-    credential: Option<&SessionCredential>,
-) -> Response<Body> {
-    let mut body = Value::Object(response);
-    pending.finalize(&body).await;
-    if let Some(minted) = credential {
-        body[SESSION_CREDENTIAL_FIELD] = json!({
-            "token": minted.token,
-            "session_id": minted.session_id,
-            "project_id": minted.project_id,
-        });
-    }
-    answer::json(StatusCode::OK, &body)
 }
 
 /// The answer to a request whose envelope another owner is running.

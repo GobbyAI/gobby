@@ -239,6 +239,10 @@ pub struct CompatClient {
 }
 
 impl CompatClient {
+    pub(crate) fn capability_home(&self) -> Option<&std::path::Path> {
+        self.caller.capability_home()
+    }
+
     /// A client over `caller` reading `tools/call` replies up to `call_reply_max` bytes,
     /// with `large_reply_permits` large replies at once. Each connect is bounded by
     /// [`CONNECT_TIMEOUT`].

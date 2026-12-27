@@ -4,17 +4,21 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use tokio_postgres::{Client, GenericClient, Row};
+use tokio::sync::watch;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
 use crate::model::{ActionType, CronJob};
 use crate::output_files::OutputFiles;
 use crate::schedule::{ScheduleType, compute_next_run, valid_cron_expression};
+use crate::write::write;
 
-use self::deletion::{delete_locked_jobs, delete_selected_jobs};
+use self::deletion::{Selection, delete_jobs};
 
 const MIN_INTERVAL_SECONDS: i64 = 60;
 const DEFAULT_LIMIT: u32 = 50;
@@ -93,15 +97,22 @@ impl Jobs {
     }
 
     pub async fn create(
-        db: &mut Client,
+        db: &Pool,
         input: NewJob,
         now: DateTime<Utc>,
     ) -> Result<CronJob, DomainError> {
-        let mut job = job_from_input(input, now, false).await;
-        job.next_run_at = validated_next(&job, now)?;
-        insert_job(db, &job, false)
-            .await?
-            .ok_or_else(|| missing("Cron job"))
+        crate::write::capture(db)?
+            .scope(async {
+                let mut job = job_from_input(input, now, false).await;
+                job.next_run_at = validated_next(&job, now)?;
+                write(db, async |tx| {
+                    insert_job(tx, &job, false)
+                        .await?
+                        .ok_or_else(|| missing("Cron job"))
+                })
+                .await
+            })
+            .await
     }
 
     pub async fn get(
@@ -149,7 +160,7 @@ impl Jobs {
     }
 
     pub async fn patch(
-        db: &mut Client,
+        db: &Pool,
         project_id: Uuid,
         id: Uuid,
         patch: JobPatch,
@@ -160,7 +171,7 @@ impl Jobs {
 
     /// Agent-authorized edits must neither modify nor turn a job into a shell action.
     pub async fn patch_non_shell(
-        db: &mut Client,
+        db: &Pool,
         project_id: Uuid,
         id: Uuid,
         patch: JobPatch,
@@ -170,7 +181,7 @@ impl Jobs {
     }
 
     async fn patch_with_policy(
-        db: &mut Client,
+        db: &Pool,
         project_id: Uuid,
         id: Uuid,
         patch: JobPatch,
@@ -180,212 +191,210 @@ impl Jobs {
         if patch.0.is_empty() {
             return Err(validation("No fields to update"));
         }
-        let tx = db.transaction().await.map_err(storage_error)?;
-        let mut job = lock_job(&tx, Some(project_id), id)
-            .await?
-            .ok_or_else(|| missing("Cron job"))?;
-        if require_non_shell
-            && (job.action_type == ActionType::Shell
-                || patch.0.get("action_type") == Some(&json!("shell")))
-        {
-            return Err(forbidden("Agent credentials cannot update shell cron jobs"));
-        }
-        if retired(&job.name) && patch.0.get("enabled") == Some(&Value::Bool(true)) {
-            return Err(forbidden("Retired automation cannot be re-enabled"));
-        }
-        let mut fields = merge_patch(&mut job, patch)?;
-        if fields.keys().any(|key| affects_schedule(key)) {
-            fields.insert("next_run_at".to_owned(), json!(validated_next(&job, now)?));
-        }
-        let job = save(&tx, id, fields, now).await?;
-        tx.commit().await.map_err(storage_error)?;
-        Ok(job)
+        write(db, async |tx| {
+            let mut job = lock_job(tx, Some(project_id), id)
+                .await?
+                .ok_or_else(|| missing("Cron job"))?;
+            if require_non_shell
+                && (job.action_type == ActionType::Shell
+                    || patch.0.get("action_type") == Some(&json!("shell")))
+            {
+                return Err(forbidden("Agent credentials cannot update shell cron jobs"));
+            }
+            if retired(&job.name) && patch.0.get("enabled") == Some(&Value::Bool(true)) {
+                return Err(forbidden("Retired automation cannot be re-enabled"));
+            }
+            let mut fields = merge_patch(&mut job, patch)?;
+            if fields.keys().any(|key| affects_schedule(key)) {
+                fields.insert("next_run_at".to_owned(), json!(validated_next(&job, now)?));
+            }
+            save(tx, id, fields, now).await
+        })
+        .await
     }
 
     pub async fn toggle(
-        db: &mut Client,
+        db: &Pool,
         project_id: Uuid,
         id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<CronJob, DomainError> {
-        let tx = db.transaction().await.map_err(storage_error)?;
-        let mut job = lock_job(&tx, Some(project_id), id)
-            .await?
-            .ok_or_else(|| missing("Cron job"))?;
-        if !job.enabled && retired(&job.name) {
-            return Err(forbidden("Retired automation cannot be re-enabled"));
-        }
-        if job.is_system {
-            return Err(forbidden("System-managed cron jobs use park or wake"));
-        }
-        job.enabled = !job.enabled;
-        let next = if job.enabled {
-            validated_next(&job, now)?
-        } else {
-            None
-        };
-        let job = save(
-            &tx,
-            id,
-            changes([
-                ("enabled", json!(job.enabled)),
-                ("next_run_at", json!(next)),
-            ]),
-            now,
-        )
-        .await?;
-        tx.commit().await.map_err(storage_error)?;
-        Ok(job)
+        write(db, async |tx| {
+            let mut job = lock_job(tx, Some(project_id), id)
+                .await?
+                .ok_or_else(|| missing("Cron job"))?;
+            if !job.enabled && retired(&job.name) {
+                return Err(forbidden("Retired automation cannot be re-enabled"));
+            }
+            if job.is_system {
+                return Err(forbidden("System-managed cron jobs use park or wake"));
+            }
+            job.enabled = !job.enabled;
+            let next = if job.enabled {
+                validated_next(&job, now)?
+            } else {
+                None
+            };
+            save(
+                tx,
+                id,
+                changes([
+                    ("enabled", json!(job.enabled)),
+                    ("next_run_at", json!(next)),
+                ]),
+                now,
+            )
+            .await
+        })
+        .await
     }
 
     pub async fn delete(
-        db: &mut Client,
+        db: &Pool,
         project_id: Uuid,
         id: Uuid,
         files: Option<&OutputFiles>,
     ) -> Result<bool, DomainError> {
-        let tx = db.transaction().await.map_err(storage_error)?;
-        let Some(job) = lock_job(&tx, Some(project_id), id).await? else {
-            return Ok(false);
-        };
-        if job.is_system {
-            return Err(forbidden("System-managed cron jobs cannot be deleted"));
-        }
-        delete_locked_jobs(tx, &[id], files)
+        delete_jobs(db, Selection::Job { project_id, id }, files, None)
             .await
             .map(|deleted| deleted != 0)
     }
 
-    pub async fn park(
-        db: &mut Client,
-        id: Uuid,
-        now: DateTime<Utc>,
-    ) -> Result<CronJob, DomainError> {
+    pub async fn park(db: &Pool, id: Uuid, now: DateTime<Utc>) -> Result<CronJob, DomainError> {
         set_system_next_run(db, id, now, false).await
     }
 
-    pub async fn wake(
-        db: &mut Client,
-        id: Uuid,
-        now: DateTime<Utc>,
-    ) -> Result<CronJob, DomainError> {
+    pub async fn wake(db: &Pool, id: Uuid, now: DateTime<Utc>) -> Result<CronJob, DomainError> {
         set_system_next_run(db, id, now, true).await
     }
 
     pub async fn reconcile_system_definition(
-        db: &mut Client,
+        db: &Pool,
         input: NewJob,
         now: DateTime<Utc>,
     ) -> Result<CronJob, DomainError> {
-        let mut desired = job_from_input(input, now, true).await;
-        validate_definition(&desired)?;
-        desired.next_run_at = compute_next_run(&desired.schedule(), now);
-        let tx = db.transaction().await.map_err(storage_error)?;
-        if let Some(inserted) = insert_job(&tx, &desired, true).await? {
-            require_future_if_enabled(&inserted, inserted.next_run_at)?;
-            tx.commit().await.map_err(storage_error)?;
-            return Ok(inserted);
-        }
-        let row = tx
-            .query_opt(
-                "SELECT * FROM cron_jobs WHERE name = $1 FOR UPDATE",
-                &[&desired.name],
-            )
+        crate::write::capture(db)?
+            .scope(async {
+                let mut desired = job_from_input(input, now, true).await;
+                validate_definition(&desired)?;
+                desired.next_run_at = compute_next_run(&desired.schedule(), now);
+                write(db, async |tx| {
+                    if let Some(inserted) = insert_job(tx, &desired, true).await? {
+                        require_future_if_enabled(&inserted, inserted.next_run_at)?;
+                        return Ok(inserted);
+                    }
+                    let row = tx
+                        .query_opt(
+                            "SELECT * FROM cron_jobs WHERE name = $1 FOR UPDATE",
+                            &[&desired.name],
+                        )
+                        .await
+                        .map_err(storage_error)?
+                        .ok_or_else(|| missing("Cron job"))?;
+                    let existing = CronJob::from_row(&row)?;
+                    require_system(&existing)?;
+                    let fields = definition_changes(&existing, &desired, now);
+                    if fields.is_empty() {
+                        return Ok(existing);
+                    }
+                    let id = row.try_get("id").map_err(storage_error)?;
+                    save(tx, id, fields, now).await
+                })
+                .await
+            })
             .await
-            .map_err(storage_error)?
-            .ok_or_else(|| missing("Cron job"))?;
-        let existing = CronJob::from_row(&row)?;
-        require_system(&existing)?;
-        let fields = definition_changes(&existing, &desired, now);
-        if fields.is_empty() {
-            return Ok(existing);
-        }
-        let id = row.try_get("id").map_err(storage_error)?;
-        let job = save(&tx, id, fields, now).await?;
-        tx.commit().await.map_err(storage_error)?;
-        Ok(job)
     }
 
     pub async fn update_system_bookkeeping(
-        db: &mut Client,
+        db: &Pool,
         id: Uuid,
         patch: SystemBookkeeping,
         now: DateTime<Utc>,
     ) -> Result<CronJob, DomainError> {
-        let tx = db.transaction().await.map_err(storage_error)?;
-        let job = lock_job(&tx, None, id)
-            .await?
-            .ok_or_else(|| missing("Cron job"))?;
-        require_system(&job)?;
-        let fields = [
-            ("next_run_at", patch.next_run_at.map(|value| json!(value))),
-            ("last_run_at", patch.last_run_at.map(|value| json!(value))),
-            ("last_status", patch.last_status.map(|value| json!(value))),
-            (
-                "consecutive_failures",
-                patch.consecutive_failures.map(|value| json!(value)),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
-        .collect::<Map<_, _>>();
-        if fields.is_empty() {
-            return Ok(job);
-        }
-        let job = save(&tx, id, fields, now).await?;
-        tx.commit().await.map_err(storage_error)?;
-        Ok(job)
+        write(db, async |tx| {
+            let job = lock_job(tx, None, id)
+                .await?
+                .ok_or_else(|| missing("Cron job"))?;
+            require_system(&job)?;
+            let fields = [
+                ("next_run_at", patch.next_run_at.map(|value| json!(value))),
+                ("last_run_at", patch.last_run_at.map(|value| json!(value))),
+                ("last_status", patch.last_status.map(|value| json!(value))),
+                (
+                    "consecutive_failures",
+                    patch.consecutive_failures.map(|value| json!(value)),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
+            .collect::<Map<_, _>>();
+            if fields.is_empty() {
+                return Ok(job);
+            }
+            save(tx, id, fields, now).await
+        })
+        .await
     }
 
     /// Remove obsolete system definitions while retaining synthesis history.
     pub async fn delete_removed_automation_jobs(
-        db: &mut Client,
+        db: &Pool,
         files: Option<&OutputFiles>,
+        stop: Option<&watch::Sender<bool>>,
     ) -> Result<u64, DomainError> {
-        delete_selected_jobs(
+        delete_jobs(
             db,
-            "SELECT id FROM cron_jobs WHERE is_system = TRUE AND name = ANY($1::text[])
+            Selection::Query(
+                "SELECT id FROM cron_jobs WHERE is_system = TRUE AND name = ANY($1::text[])
                     AND name <> 'synthesis-reports' FOR UPDATE",
-            &[&REMOVED_NAMES],
+                &[&REMOVED_NAMES],
+            ),
             files,
+            stop,
         )
         .await
     }
 
     pub async fn disable_project_jobs(
-        db: &Client,
+        db: &Pool,
         project_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<Vec<CronJob>, DomainError> {
-        db.query(
-            "UPDATE cron_jobs SET enabled = FALSE, next_run_at = NULL, updated_at = $2
+        write(db, async |tx| {
+            tx.query(
+                "UPDATE cron_jobs SET enabled = FALSE, next_run_at = NULL, updated_at = $2
                   WHERE project_id = $1 RETURNING *",
-            &[&project_id, &now],
-        )
+                &[&project_id, &now],
+            )
+            .await
+            .map_err(storage_error)?
+            .iter()
+            .map(CronJob::from_row)
+            .collect()
+        })
         .await
-        .map_err(storage_error)?
-        .iter()
-        .map(CronJob::from_row)
-        .collect()
     }
 
     pub async fn delete_project_jobs(
-        db: &mut Client,
+        db: &Pool,
         project_id: Uuid,
         ids: &[Uuid],
         files: Option<&OutputFiles>,
     ) -> Result<u64, DomainError> {
-        delete_selected_jobs(
+        delete_jobs(
             db,
-            "SELECT id FROM cron_jobs WHERE project_id = $1 AND id = ANY($2::uuid[]) FOR UPDATE",
-            &[&project_id, &ids],
+            Selection::Query(
+                "SELECT id FROM cron_jobs WHERE project_id = $1 AND id = ANY($2::uuid[]) FOR UPDATE",
+                &[&project_id, &ids],
+            ),
             files,
+            None,
         )
         .await
     }
 
     pub async fn delete_system_jobs_by_prefix(
-        db: &mut Client,
+        db: &Pool,
         project_id: Uuid,
         prefix: &str,
         files: Option<&OutputFiles>,
@@ -393,17 +402,21 @@ impl Jobs {
         if prefix.is_empty() {
             return Err(validation("Cron job prefix must not be empty"));
         }
-        delete_selected_jobs(
+        delete_jobs(
             db,
-            "SELECT id FROM cron_jobs WHERE project_id = $1 AND is_system = TRUE AND starts_with(name, $2) FOR UPDATE",
-            &[&project_id, &prefix],
+            Selection::Query(
+                "SELECT id FROM cron_jobs WHERE project_id = $1 AND is_system = TRUE AND starts_with(name, $2) FOR UPDATE",
+                &[&project_id, &prefix],
+            ),
             files,
-        ).await
+            None,
+        )
+        .await
     }
 }
 
 pub(crate) async fn lock_job(
-    db: &impl GenericClient,
+    db: &Transaction<'_>,
     project_id: Option<Uuid>,
     id: Uuid,
 ) -> Result<Option<CronJob>, DomainError> {
@@ -412,7 +425,7 @@ pub(crate) async fn lock_job(
 }
 
 async fn insert_job(
-    db: &impl GenericClient,
+    db: &Transaction<'_>,
     job: &CronJob,
     if_absent: bool,
 ) -> Result<Option<CronJob>, DomainError> {
@@ -440,7 +453,7 @@ async fn insert_job(
 }
 
 async fn save(
-    db: &impl GenericClient,
+    db: &Transaction<'_>,
     id: Uuid,
     mut fields: Map<String, Value>,
     now: DateTime<Utc>,
@@ -678,30 +691,30 @@ fn require_system(job: &CronJob) -> Result<(), DomainError> {
 }
 
 async fn set_system_next_run(
-    db: &mut Client,
+    db: &Pool,
     id: Uuid,
     now: DateTime<Utc>,
     wake: bool,
 ) -> Result<CronJob, DomainError> {
-    let tx = db.transaction().await.map_err(storage_error)?;
-    let job = lock_job(&tx, None, id)
-        .await?
-        .ok_or_else(|| missing("Cron job"))?;
-    require_system(&job)?;
-    if wake && !job.enabled {
-        return Ok(job);
-    }
-    if wake && retired(&job.name) {
-        return Err(forbidden("Retired automation cannot be re-enabled"));
-    }
-    let next = if wake {
-        compute_next_run(&job.schedule(), now)
-    } else {
-        None
-    };
-    let job = save(&tx, id, changes([("next_run_at", json!(next))]), now).await?;
-    tx.commit().await.map_err(storage_error)?;
-    Ok(job)
+    write(db, async |tx| {
+        let job = lock_job(tx, None, id)
+            .await?
+            .ok_or_else(|| missing("Cron job"))?;
+        require_system(&job)?;
+        if wake && !job.enabled {
+            return Ok(job);
+        }
+        if wake && retired(&job.name) {
+            return Err(forbidden("Retired automation cannot be re-enabled"));
+        }
+        let next = if wake {
+            compute_next_run(&job.schedule(), now)
+        } else {
+            None
+        };
+        save(tx, id, changes([("next_run_at", json!(next))]), now).await
+    })
+    .await
 }
 
 fn definition_changes(
@@ -787,7 +800,24 @@ fn forbidden(message: impl Into<String>) -> DomainError {
     DomainError::new(Class::Forbidden, message)
 }
 
-pub(crate) fn storage_error(error: tokio_postgres::Error) -> DomainError {
+pub(crate) fn storage_error(error: impl Into<TransactionError>) -> DomainError {
+    let error = match error.into() {
+        TransactionError::Stale(_) | TransactionError::Unfenced => return crate::write::stale(),
+        TransactionError::Pool(_) => {
+            return DomainError::new(Class::Unavailable, "Cron storage is unavailable");
+        }
+        TransactionError::DeadlinePassed => return crate::write::timed_out(),
+        TransactionError::IndeterminateCommit(_) | TransactionError::IndeterminateCommitTimeout => {
+            return crate::write::commit_unknown();
+        }
+        TransactionError::Server(error) => error,
+        other => return DomainError::internal(other),
+    };
+    if error.code().is_some_and(|code| {
+        *code == SqlState::LOCK_NOT_AVAILABLE || *code == SqlState::QUERY_CANCELED
+    }) {
+        return crate::write::timed_out();
+    }
     match error.as_db_error().and_then(|error| error.constraint()) {
         Some("cron_jobs_name_key") => {
             DomainError::new(Class::Conflict, "Cron job name already exists")

@@ -1,12 +1,20 @@
 use std::{collections::HashMap, sync::Arc};
 
 use futures_util::{StreamExt, stream};
-use gobby_core::{embedding_generation::ServingGeneration, project_fence::ProjectWriteFence};
+use gobby_core::{
+    embedding_generation::ServingGeneration,
+    postgres_pool::{FenceCapture, Pool, Transaction},
+    project_fence::ProjectWriteFence,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
-use super::{GraphClearMode, Maintenance, jobs::Reservation};
+#[cfg(test)]
+#[path = "rebuild/fence_tests.rs"]
+mod fence_tests;
+
+use super::{GraphClearMode, Maintenance, jobs::Reservation, orphans};
 use crate::{
     config::GraphRead,
     graph::{
@@ -218,12 +226,12 @@ impl Maintenance {
     ) -> Result<(Value, u64)> {
         let guard = Arc::clone(&self.graph_exclusion).lock_owned().await;
         let service = Arc::clone(self);
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             let _guard = guard;
             let mut report = json!({});
             let pending = service.clear_graph(project, &mut report, mode).await?;
             Ok((report["graph_cleared"].take(), pending))
-        })
+        }))
         .await
         .map_err(|_| StoreError::Projection("Knowledge graph clear task failed"))?
     }
@@ -234,7 +242,7 @@ impl Maintenance {
         };
         let guard = Arc::clone(&self.graph_exclusion).lock_owned().await;
         let service = Arc::clone(self);
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             let _guard = guard;
             ProjectWriteFence::new(service.store.shared_pool())
                 .global_writer(async {
@@ -263,6 +271,7 @@ impl Maintenance {
                             writer::embedding(&generation.binding, name.to_owned()).await?;
                         vectors.insert(key.to_owned(), vector);
                     }
+                    orphans::ensure_authority(service.store.pool()).await?;
                     writer::graph_operation(graph, move |client| {
                         generation.lease.assert_serving()?;
                         if !vectors.is_empty() {
@@ -279,7 +288,7 @@ impl Maintenance {
                 })
                 .await
                 .map_err(|_| StoreError::Projection("Graph vector repair admission failed"))?
-        })
+        }))
         .await
         .map_err(|_| StoreError::Projection("Graph vector repair task failed"))?
     }
@@ -393,15 +402,20 @@ impl Maintenance {
         let service = Arc::clone(self);
         // Once pending writes begin, a dropped request must wait for their effects
         // before another operation may acquire this guard.
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             let _guard = guard;
-            let db = service.store.pool().get().await?;
-            db.query(&statement, &[&project, &limit])
-                .await?
-                .into_iter()
-                .map(Memory::from_row)
-                .collect()
-        })
+            service
+                .store
+                .pool()
+                .fenced_transaction(None, async |tx| {
+                    tx.query(&statement, &[&project, &limit])
+                        .await?
+                        .into_iter()
+                        .map(Memory::from_row)
+                        .collect()
+                })
+                .await
+        }))
         .await
         .map_err(|_| StoreError::Projection("Graph pending update failed"))?
     }
@@ -412,40 +426,35 @@ impl Maintenance {
         memory: &Memory,
         guard: Arc<OwnedMutexGuard<()>>,
     ) -> Result<Outcome> {
+        let pool = self.store.pool();
+        let capture = FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence());
         let prepared = run.prepare_update(memory).await;
         let service = Arc::clone(self);
         let graph = run.config.clone();
         let values = Arc::clone(&run.values);
         let memory = memory.clone();
-        tokio::spawn(async move {
+        tokio::spawn(capture.scope(async move {
             let _guard = guard;
             let work = async {
-                let mut db = service.store.pool().get().await?;
-                let tx = db.transaction().await?;
-                let current = tx.query_opt("SELECT id FROM memories WHERE id = $1 AND project_id = $2
-                    AND updated_at::text = $3 AND deleted_at IS NULL AND graph_status = 'pending' FOR UPDATE",
-                    &[&memory.id, &memory.owner, &memory.revision]).await?;
-                if current.is_none() {
-                    return Ok(Outcome::failure(Status::Retryable, "Memory changed during graph extraction"));
-                }
-                let mut outcome = match prepared {
-                    Prepared::Outcome(outcome) => outcome,
-                    Prepared::Update(update, errors) => service.apply_update(graph, *update, errors, &values).await,
-                };
-                let max = values.get("knowledge_graph_queue.max_deterministic_attempts").and_then(Value::as_i64).unwrap_or(3).clamp(1, i64::from(i32::MAX)) as i32;
-                let persisted = persist_status(&tx, &memory, outcome.status, max).await;
-                if let Err(error) = persisted {
-                    if outcome.status.completed() {
-                        return Err(error);
+                let pool = service.store.pool();
+                let Some((version, outcome)) = apply_locked(pool, &memory, async {
+                    match prepared {
+                        Prepared::Outcome(outcome) => outcome,
+                        Prepared::Update(update, errors) => {
+                            service.apply_update(graph, *update, errors, &values).await
+                        }
                     }
-                    log::warn!("Failed to persist graph retry state: {error}");
-                    outcome.errors.push(
-                        "Failed to persist graph retry state: database operation failed".to_owned(),
-                    );
-                    return Ok(outcome);
-                }
-                tx.commit().await?;
-                Ok(outcome)
+                })
+                .await?
+                else {
+                    return Ok(changed());
+                };
+                let max = values
+                    .get("knowledge_graph_queue.max_deterministic_attempts")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(3)
+                    .clamp(1, i64::from(i32::MAX)) as i32;
+                settle(pool, &memory, &version, outcome, max).await
             };
             let fence = ProjectWriteFence::new(service.store.shared_pool());
             let result = if memory.global {
@@ -454,7 +463,9 @@ impl Maintenance {
                 fence.writer(memory.owner, work).await
             };
             result.map_err(|_| StoreError::Projection("Graph writer admission failed"))?
-        }).await.map_err(|_| StoreError::Projection("Graph write task failed"))?
+        }))
+        .await
+        .map_err(|_| StoreError::Projection("Graph write task failed"))?
     }
 
     async fn apply_update(
@@ -683,8 +694,104 @@ pub(super) fn cooccurrence_settings(values: &Map<String, Value>, weighted: bool)
     }
 }
 
+const CURRENT: &str = "SELECT xmin::text FROM memories WHERE id = $1 AND project_id = $2
+    AND updated_at::text = $3 AND coalesce(is_global, false) = $4 AND content = $5
+    AND deleted_at IS NULL AND graph_status = 'pending' FOR UPDATE";
+
+fn changed() -> Outcome {
+    Outcome::failure(Status::Retryable, "Memory changed during graph extraction")
+}
+
+/// Hold the memory row through the last remote effect, but keep the deployment fence
+/// out of network I/O. A takeover during the row wait must stop the remote work.
+async fn apply_locked(
+    pool: &Pool,
+    memory: &Memory,
+    work: impl Future<Output = Outcome>,
+) -> Result<Option<(String, Outcome)>> {
+    orphans::ensure_authority(pool).await?;
+    let mut db = pool.get().await?;
+    let tx = db
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+        .start()
+        .await?;
+    tx.batch_execute("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '5s'")
+        .await?;
+    let current = tx
+        .query_opt(
+            CURRENT,
+            &[
+                &memory.id,
+                &memory.owner,
+                &memory.revision,
+                &memory.global,
+                &memory.content,
+            ],
+        )
+        .await?;
+    let Some(row) = current else {
+        return Ok(None);
+    };
+    let version = row.try_get(0)?;
+    pool.check_external_authority(&tx).await?;
+    let outcome = work.await;
+    tx.commit().await?;
+    Ok(Some((version, outcome)))
+}
+
+/// A successor can reset the same revision to pending. Compare the tuple version too,
+/// so that an older result cannot clear that work or count its attempt twice.
+async fn settle(
+    pool: &Pool,
+    memory: &Memory,
+    version: &str,
+    mut outcome: Outcome,
+    max: i32,
+) -> Result<Outcome> {
+    let persisted = pool
+        .fenced_transaction_until(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            None,
+            async |tx| {
+                let current = tx
+                    .query_opt(
+                        CURRENT,
+                        &[
+                            &memory.id,
+                            &memory.owner,
+                            &memory.revision,
+                            &memory.global,
+                            &memory.content,
+                        ],
+                    )
+                    .await?;
+                if current.as_ref().map(|row| row.get::<_, &str>(0)) != Some(version) {
+                    return Ok(false);
+                }
+                persist_status(tx, memory, outcome.status, max).await?;
+                Ok::<_, StoreError>(true)
+            },
+        )
+        .await;
+    match persisted {
+        Ok(false) => return Ok(changed()),
+        Ok(true) => {}
+        Err(
+            error @ StoreError::Transaction(gobby_core::postgres_pool::TransactionError::Server(_)),
+        ) if !outcome.status.completed() => {
+            log::warn!("Failed to persist graph retry state: {error}");
+            outcome
+                .errors
+                .push("Failed to persist graph retry state: database operation failed".to_owned());
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(outcome)
+}
+
 async fn persist_status(
-    tx: &tokio_postgres::Transaction<'_>,
+    tx: &Transaction<'_>,
     memory: &Memory,
     status: Status,
     max: i32,

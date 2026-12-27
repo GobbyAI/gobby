@@ -1,4 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
+import { createSocketBackoff } from "./socketBackoff";
 
 // ---------------------------------------------------------------------------
 // Singleton WebSocket connection shared across all consumers
@@ -7,14 +8,9 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 type Handler = (data: Record<string, unknown>) => void;
 
 let ws: WebSocket | null = null;
-let reconnectTimer: number | null = null;
-let stableOpenTimer: number | null = null;
+const backoff = createSocketBackoff(1_000, 0.2);
 let closed = false;
-let reconnectAttempts = 0;
 let connectionGeneration = 0;
-const BASE_DELAY = 1000;
-const MAX_DELAY = 30000;
-const STABLE_OPEN_MS = 1000;
 
 /** event-type → Set of handler callbacks */
 const handlers = new Map<string, Set<Handler>>();
@@ -85,16 +81,9 @@ function connect() {
     if (closed || generation !== connectionGeneration) return;
     setConnected(true);
     sendSubscriptions();
-    // Accept-then-close (e.g. 4401 after accept) must not reset backoff;
-    // only a socket that stays open counts as a recovered connection.
-    if (stableOpenTimer !== null) {
-      window.clearTimeout(stableOpenTimer);
-    }
-    stableOpenTimer = window.setTimeout(() => {
-      stableOpenTimer = null;
-      if (closed || generation !== connectionGeneration) return;
-      reconnectAttempts = 0;
-    }, STABLE_OPEN_MS);
+    backoff.opened(
+      () => !closed && generation === connectionGeneration && ws === socket,
+    );
   };
 
   socket.onmessage = (event) => {
@@ -106,21 +95,7 @@ function connect() {
     if (closed || generation !== connectionGeneration) return;
     ws = null;
     setConnected(false);
-    if (stableOpenTimer !== null) {
-      window.clearTimeout(stableOpenTimer);
-      stableOpenTimer = null;
-    }
-    const baseDelay = Math.min(BASE_DELAY * 2 ** reconnectAttempts, MAX_DELAY);
-    const jitter = baseDelay * 0.2 * (Math.random() * 2 - 1);
-    const delay = Math.max(0, baseDelay + jitter);
-    reconnectAttempts++;
-    if (reconnectTimer !== null) {
-      window.clearTimeout(reconnectTimer);
-    }
-    reconnectTimer = window.setTimeout(() => {
-      reconnectTimer = null;
-      ensureConnection();
-    }, delay);
+    backoff.schedule(ensureConnection);
   };
 
   socket.onerror = () => {
@@ -191,14 +166,7 @@ export function useWebSocketEvent(eventType: string, handler: Handler): void {
       if (handlers.size === 0) {
         closed = true;
         connectionGeneration++;
-        if (reconnectTimer) {
-          window.clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        if (stableOpenTimer !== null) {
-          window.clearTimeout(stableOpenTimer);
-          stableOpenTimer = null;
-        }
+        backoff.reset();
         if (ws) {
           ws.close();
           ws = null;
@@ -206,7 +174,6 @@ export function useWebSocketEvent(eventType: string, handler: Handler): void {
         setConnected(false);
         // Reset so next mount can reconnect
         closed = false;
-        reconnectAttempts = 0;
       }
     };
   }, [eventType]);

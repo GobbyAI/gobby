@@ -15,6 +15,7 @@ use deadpool_postgres::{ClientWrapper, Transaction};
 use futures_util::future::BoxFuture;
 use gobby_core::bootstrap::DEFAULT_LEASE_HEARTBEAT_TIMEOUT;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::write_fence::WriteFence;
 use rand::RngCore;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,6 +48,8 @@ pub struct Fence {
 struct Authority {
     client: ClientWrapper,
     fence: Fence,
+    /// Every write fence handed out for this acquisition is a clone, so one mark reaches all.
+    write_fence: WriteFence,
     /// The lease session's server process and lock keys, which a lock check looks up.
     pid: i32,
     keys: (i32, i32),
@@ -65,23 +68,46 @@ pub enum FencedError<E> {
 /// still fails closed. Authority published as lost is never reused: the next acquisition
 /// discards it and acquires afresh.
 #[derive(Clone)]
-pub struct LeaseLoss(watch::Sender<LeaseState>);
+pub struct LeaseLoss {
+    state: watch::Sender<LeaseState>,
+    /// The held authority's write fence, which a real loss marks.
+    fence: Option<WriteFence>,
+}
 
 impl LeaseLoss {
-    /// Lost only ever replaces Active, so a publish after the release leaves Standby.
+    /// Publishes a deliberate end. Its last writes still pass the write fence, so it leaves the
+    /// fence unmarked. Lost only ever replaces Active, so a publish after the release leaves
+    /// Standby.
     pub fn publish(&self) {
-        self.0.send_if_modified(|state| {
+        self.replace_active(|| {});
+    }
+
+    /// Publishes a lease that could no longer be verified, and marks its write fence before any
+    /// watcher sees Lost. It marks nothing after a deliberate end.
+    pub(crate) fn publish_unverified(&self) {
+        self.replace_active(|| self.mark());
+    }
+
+    fn replace_active(&self, before: impl FnOnce()) {
+        self.state.send_if_modified(|state| {
             let held = *state == LeaseState::Active;
             if held {
+                before();
                 *state = LeaseState::Lost;
             }
             held
         });
     }
 
+    fn mark(&self) {
+        if let Some(fence) = &self.fence {
+            fence.mark_lost();
+        }
+    }
+
     /// A receiver of the lease watch with its current value marked seen.
     pub fn watch(&self) -> watch::Receiver<LeaseState> {
-        self.0.subscribe()
+        self.state.subscribe()
     }
 }
 
@@ -110,11 +136,13 @@ impl Drop for LeaseLifetime {
     }
 }
 
+/// The lease session failed or its operation was cut: marks the write fence, then publishes.
 struct LossOnDrop(Option<LeaseLoss>);
 
 impl Drop for LossOnDrop {
     fn drop(&mut self) {
         if let Some(loss) = &self.0 {
+            loss.mark();
             loss.publish();
         }
     }
@@ -127,9 +155,17 @@ pub struct ActiveDaemonLease {
     application_name: String,
     deployment_token: String,
     authority: Option<Authority>,
+    held_before: bool,
+    retirement: EpochRetirement,
     state: watch::Sender<LeaseState>,
     lifetime_open: bool,
     heartbeat_timeout: Duration,
+}
+
+enum EpochRetirement {
+    Unmanaged,
+    Required,
+    Installed(Box<dyn Fn() + Send + Sync>),
 }
 
 impl ActiveDaemonLease {
@@ -163,10 +199,34 @@ impl ActiveDaemonLease {
             application_name,
             deployment_token: deployment_token.into(),
             authority: None,
+            held_before: false,
+            retirement: EpochRetirement::Unmanaged,
             state,
             lifetime_open: false,
             heartbeat_timeout: DEFAULT_LEASE_HEARTBEAT_TIMEOUT,
         })
+    }
+
+    /// A runtime with recovery must install its retirement before any replacement epoch.
+    pub(crate) fn require_retirement(&mut self) {
+        self.retirement = EpochRetirement::Required;
+    }
+
+    pub(crate) fn on_fresh_epoch(&mut self, retire: impl Fn() + Send + Sync + 'static) {
+        self.retirement = EpochRetirement::Installed(Box::new(retire));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_retirement(&mut self, observe: impl Fn() + Send + Sync + 'static) {
+        let EpochRetirement::Installed(retire) =
+            std::mem::replace(&mut self.retirement, EpochRetirement::Required)
+        else {
+            panic!("the fixture must install recovery first");
+        };
+        self.on_fresh_epoch(move || {
+            observe();
+            retire();
+        });
     }
 
     /// Sets the deadline for a supervised heartbeat's reply.
@@ -186,7 +246,10 @@ impl ActiveDaemonLease {
 
     /// The handle that publishes this lease as lost; it needs no lease lock to publish.
     pub fn loss(&self) -> LeaseLoss {
-        LeaseLoss(self.state.clone())
+        LeaseLoss {
+            state: self.state.clone(),
+            fence: self.write_fence(),
+        }
     }
 
     pub fn application_name(&self) -> &str {
@@ -204,12 +267,12 @@ impl ActiveDaemonLease {
 
     /// The write fence a lifetime admitted on this lease binds its guarded transactions to:
     /// the deployment's token and the epoch its installed authority holds. None only without an
-    /// authority. A loss published since the last heartbeat leaves it: the epoch is the one the
-    /// heartbeat verified, and a successor's rotation refuses every write bound to it.
-    pub fn write_fence(&self) -> Option<gobby_core::write_fence::WriteFence> {
-        self.authority.as_ref().map(|owner| {
-            gobby_core::write_fence::WriteFence::new(&self.deployment_token, owner.fence.epoch)
-        })
+    /// authority. Every fence of one acquisition shares its mark, so a lost lease refuses their
+    /// writes at once. A deliberate end leaves them passing until a successor rotates the epoch.
+    pub fn write_fence(&self) -> Option<WriteFence> {
+        self.authority
+            .as_ref()
+            .map(|owner| owner.write_fence.clone())
     }
 
     /// Uses gcore's bounded connection/TLS contract, then detaches the session.
@@ -294,6 +357,7 @@ impl ActiveDaemonLease {
             transaction.commit().await?;
             anyhow::Ok(Some(Authority {
                 client,
+                write_fence: WriteFence::new(&self.deployment_token, fence.epoch),
                 fence,
                 pid,
                 keys,
@@ -303,6 +367,19 @@ impl ActiveDaemonLease {
         let Some(authority) = attempt else {
             return Ok(false);
         };
+        // The previous session can already be gone, even after several failed attempts.
+        // Retire its results before exposing either the new fence or Active.
+        if self.held_before {
+            match &self.retirement {
+                EpochRetirement::Unmanaged => {}
+                EpochRetirement::Required => {
+                    tracing::error!(target: "gobby.lease", "lease epoch retirement is missing");
+                    bail!("lease epoch retirement is missing");
+                }
+                EpochRetirement::Installed(retire) => retire(),
+            }
+        }
+        self.held_before = true;
         self.authority = Some(authority);
         self.state.send_replace(LeaseState::Active);
         Ok(true)
@@ -318,7 +395,7 @@ impl ActiveDaemonLease {
     ) -> Result<Option<LeaseLifetime>> {
         match &previous {
             None if self.lifetime_open => bail!(LIFETIME_OPEN),
-            Some(token) if !token.loss.0.same_channel(&self.state) => {
+            Some(token) if !token.loss.state.same_channel(&self.state) => {
                 bail!("the lease lifetime passed to begin_lifetime was issued by another lease")
             }
             _ => {}
@@ -358,10 +435,11 @@ impl ActiveDaemonLease {
         if self.authority.is_some() && *self.state.borrow() == LeaseState::Lost {
             bail!("active-daemon lease was published as lost");
         }
+        let loss = self.loss();
         let Some(owner) = self.authority.take() else {
             bail!("active-daemon lease is not held");
         };
-        let mut loss = LossOnDrop(Some(self.loss()));
+        let mut loss = LossOnDrop(Some(loss));
         let started = Instant::now();
         let reply = async {
             owner.client.simple_query("SELECT 1").await?;
@@ -414,13 +492,14 @@ impl ActiveDaemonLease {
                 "active-daemon lease was published as lost"
             )));
         }
+        let loss = self.loss();
         let Some(mut owner) = self.authority.take() else {
             return Err(FencedError::Lost(anyhow::anyhow!(
                 "active-daemon lease is not held"
             )));
         };
         // Dropped with the owner on any loss, so the session and its lock end together.
-        let mut loss = LossOnDrop(Some(self.loss()));
+        let mut loss = LossOnDrop(Some(loss));
         let outcome = fenced(&mut owner, statement_timeout, lock_timeout, f).await;
         if !matches!(outcome, Err(FencedError::Lost(_))) && !owner.client.is_closed() {
             self.authority = Some(owner);

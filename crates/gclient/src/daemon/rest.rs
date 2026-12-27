@@ -1,6 +1,6 @@
 use super::{
-    Answer, DaemonError, Page, ProjectRow, RosterEntry, RunRow, SessionRow, SourceStatus,
-    TerminalRow, WorktreeRow, REQUEST_DEADLINE,
+    Answer, AnswerRefusal, DaemonError, Page, ProjectRow, RosterEntry, RunRow, SessionRow,
+    SourceStatus, TerminalRow, WorktreeRow, REQUEST_DEADLINE,
 };
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -168,8 +168,19 @@ impl RestClient {
         answer: &Answer,
     ) -> Result<(), DaemonError> {
         let url = self.url(&["api", "attention", entry, "respond"])?;
-        self.empty(Method::POST, url, Some(answer.response_body(attention_id)))
-            .await
+        let deadline = Instant::now() + REQUEST_DEADLINE;
+        let body = Some(answer.response_body(attention_id));
+        let response = self.exchange(deadline, Method::POST, url, body).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let by_status = status_only_error(&response);
+        let body = error_body(deadline, response).await;
+        if let Some(refusal) = body.as_deref().and_then(answer_refusal) {
+            return Err(DaemonError::AnswerRefused(refusal));
+        }
+        Err(by_status.unwrap_or_else(|| body_error(status, body)))
     }
 
     pub(super) async fn mark_seen(
@@ -199,9 +210,24 @@ impl RestClient {
         Ok(url)
     }
 
-    /// One `deadline` bounds the whole call, connecting through reading the
-    /// body, so a slow daemon parks a caller for `REQUEST_DEADLINE` at most.
     async fn send(
+        &self,
+        deadline: Instant,
+        method: Method,
+        url: Url,
+        body: Option<Value>,
+    ) -> Result<Response, DaemonError> {
+        let response = self.exchange(deadline, method, url, body).await?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        Err(status_error(deadline, response).await)
+    }
+
+    /// The daemon's response, whatever its status. One `deadline` bounds the
+    /// whole call, connecting through reading the body, so a slow daemon parks
+    /// a caller for `REQUEST_DEADLINE` at most.
+    async fn exchange(
         &self,
         deadline: Instant,
         method: Method,
@@ -213,7 +239,7 @@ impl RestClient {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = timeout_at(deadline, request.send())
+        timeout_at(deadline, request.send())
             .await
             .map_err(|_| DaemonError::timeout(&label))?
             .map_err(|error| {
@@ -222,11 +248,7 @@ impl RestClient {
                 } else {
                     DaemonError::Unavailable { retry_after: None }
                 }
-            })?;
-        if response.status().is_success() {
-            return Ok(response);
-        }
-        Err(status_error(deadline, response).await)
+            })
     }
 
     async fn json<T: DeserializeOwned>(
@@ -313,12 +335,21 @@ fn protocol(error: impl std::fmt::Display) -> DaemonError {
 }
 
 async fn status_error(deadline: Instant, response: Response) -> DaemonError {
+    if let Some(error) = status_only_error(&response) {
+        return error;
+    }
+    let status = response.status();
+    body_error(status, error_body(deadline, response).await)
+}
+
+/// The failure a status names by itself; its body is not read.
+fn status_only_error(response: &Response) -> Option<DaemonError> {
     let status = response.status();
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-        return DaemonError::Unauthorized;
+        return Some(DaemonError::Unauthorized);
     }
     if status == StatusCode::NOT_FOUND {
-        return DaemonError::NotFound;
+        return Some(DaemonError::NotFound);
     }
     if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
         let retry_after = response
@@ -327,15 +358,33 @@ async fn status_error(deadline: Instant, response: Response) -> DaemonError {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok())
             .map(Duration::from_secs);
-        return DaemonError::Unavailable { retry_after };
+        return Some(DaemonError::Unavailable { retry_after });
     }
-    let detail = timeout_at(deadline, response.text())
+    None
+}
+
+async fn error_body(deadline: Instant, response: Response) -> Option<String> {
+    timeout_at(deadline, response.text())
         .await
         .ok()
         .and_then(Result::ok)
         .filter(|body| !body.is_empty())
-        .unwrap_or_else(|| format!("daemon returned HTTP {status}"));
-    DaemonError::Protocol { detail }
+}
+
+fn body_error(status: StatusCode, body: Option<String>) -> DaemonError {
+    protocol(body.unwrap_or_else(|| format!("daemon returned HTTP {status}")))
+}
+
+/// The refusal a respond reply's `detail.code` names. A stale episode means
+/// that the prompt the person answered is over, as a changed prompt does.
+fn answer_refusal(body: &str) -> Option<AnswerRefusal> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    match body["detail"]["code"].as_str()? {
+        "prompt_changed" | "stale_episode" => Some(AnswerRefusal::PromptChanged),
+        "injection_failed" => Some(AnswerRefusal::NotDelivered),
+        "injection_indeterminate" => Some(AnswerRefusal::Uncertain),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -1184,9 +1184,12 @@ async fn native_schemas_match_the_recorded_hashes() {
 
 #[cfg(unix)]
 mod gateway {
+    use std::net::SocketAddr;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use axum::http::HeaderValue;
+    use bytes::Bytes;
     use gobby_core::admission::InternalCall;
     use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
     use gobby_core::mcp::{ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
@@ -1201,16 +1204,54 @@ mod gateway {
     use gobby_daemon::mcp::intercept::NativeTools;
     use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
     use gobby_daemon::mcp::runtime::NativeRuntime;
+    use gobby_daemon::mcp::session::{OwnerKey, session_not_found};
     use gobby_daemon::mcp::surface::{GatewayMount, GatewaySurface};
+    use tokio::net::TcpListener;
     use tokio::sync::watch;
 
-    use crate::mcp_intercept::{FixedKey, api_key_owner, auth, stub_backend, stub_body};
+    use crate::mcp_intercept::{FixedKey, auth, stub_body};
     use crate::mcp_runtime::{ContextHandles, no_node_name};
 
     use super::*;
 
     const HANDSHAKE: &str = "sessions-lookup-handshake";
     const TOOL: &str = "get_current_session";
+    const OTHER_USER: &str = "53000000-0000-4000-8000-000000000002";
+
+    /// One request the recording backend received.
+    struct Received {
+        method: Method,
+        target: String,
+        headers: HeaderMap,
+        body: Bytes,
+    }
+
+    /// Python's stand-in: answers by [`stub_body`] and records each request with its headers.
+    async fn recording_backend() -> (SocketAddr, Arc<Mutex<Vec<Received>>>) {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let log = Arc::clone(&log);
+            async move {
+                let (parts, body) = request.into_parts();
+                let body = to_bytes(body, usize::MAX).await.expect("received body");
+                let answer = stub_body(&parts.method, &body);
+                log.lock().expect("received requests").push(Received {
+                    method: parts.method,
+                    target: parts.uri.to_string(),
+                    headers: parts.headers,
+                    body,
+                });
+                answer
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("recording backend");
+        let address = listener.local_addr().expect("recording backend address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (address, received)
+    }
 
     struct ReadSpy(Arc<AtomicUsize>);
 
@@ -1259,7 +1300,7 @@ mod gateway {
                 Some(Arc::new(AllowPolicy)),
             )
             .expect("native candidate with fixture policy");
-            let (backend, relays) = stub_backend(Arc::new(Mutex::new(200))).await;
+            let (backend, relays) = recording_backend().await;
             let mut state = FrontDoorState::new(
                 backend,
                 BackendState::Down,
@@ -1281,7 +1322,15 @@ mod gateway {
                 .extension::<NativeRuntime>()
                 .expect("native gateway mounted");
             let sessions = runtime.sessions().expect("handshake table installed");
-            sessions.admit(HANDSHAKE, api_key_owner("synthetic"), &sessions.snapshot());
+            let opener = OwnerKey::ApiKey {
+                user_id: USER.into(),
+                machine_id: MACHINE.into(),
+                key_id: "synthetic".into(),
+            };
+            sessions
+                .admit(HANDSHAKE, opener, &sessions.snapshot())
+                .expect("the entry is opened");
+            let opened = sessions.entry(HANDSHAKE).expect("the entry is held");
 
             state.context = Arc::new(context);
             let payload = json!({
@@ -1294,11 +1343,29 @@ mod gateway {
             .to_string();
             let expected = stub_body(&Method::POST, payload.as_bytes());
             let peer = "127.0.0.1:4567".parse().expect("fixture peer");
-            for caller in [
-                Some(confined()),
-                Some(Caller::BreakGlass),
-                None,
-                Some(key()),
+            let other_key = Caller::ApiKey {
+                user_id: OTHER_USER.into(),
+                machine_id: MACHINE.into(),
+                key_id: "other".into(),
+            };
+            let other_confined = Caller::BrowserConfined(Confinement {
+                user_id: OTHER_USER.into(),
+                project_id: PROJECT.into(),
+                session_id: None,
+                run_id: None,
+                expires_at: i64::MAX,
+            });
+            for (name, caller, relayed) in [
+                ("the opener's key", Some(key()), true),
+                ("a confined caller of the same user", Some(confined()), true),
+                ("a key of another user", Some(other_key), false),
+                (
+                    "a confined caller of another user",
+                    Some(other_confined),
+                    false,
+                ),
+                ("break-glass", Some(Caller::BreakGlass), false),
+                ("no caller", None, false),
             ] {
                 let mut request = Request::builder()
                     .method(Method::POST)
@@ -1312,21 +1379,57 @@ mod gateway {
                 if let Some(caller) = caller {
                     request.extensions_mut().insert(Admission::Admitted(caller));
                 }
+                let sent = request.headers().clone();
                 let response = GatewaySurface
                     .serve_claim(&state, peer, request)
                     .await
-                    .expect_err("gateway answers with the Python relay");
-                assert_eq!(response.status(), StatusCode::OK);
-                let body = to_bytes(response.into_body(), usize::MAX)
-                    .await
-                    .expect("relay body");
-                assert_eq!(body.as_ref(), expected.as_bytes());
-                let mut received = relays.lock().expect("Python fixture requests");
-                assert_eq!(received.len(), 1, "exactly one Python relay per call");
-                let request = received.pop().expect("relayed request");
-                assert_eq!(request.method, Method::POST);
-                assert_eq!(request.target, "/mcp");
-                assert_eq!(request.body.as_ref(), payload.as_bytes());
+                    .expect_err("the gateway answers");
+                let (parts, body) = response.into_parts();
+                let body = to_bytes(body, usize::MAX).await.expect("answer body");
+                let mut received = std::mem::take(&mut *relays.lock().expect("received requests"));
+                if relayed {
+                    assert_eq!(parts.status, StatusCode::OK, "{name}");
+                    assert_eq!(body.as_ref(), expected.as_bytes(), "{name}");
+                    assert_eq!(received.len(), 1, "{name}: exactly one Python relay");
+                    let mut request = received.pop().expect("relayed request");
+                    assert_eq!(request.method, Method::POST, "{name}");
+                    assert_eq!(request.target, "/mcp", "{name}");
+                    assert_eq!(request.body.as_ref(), payload.as_bytes(), "{name}");
+                    // The HTTP client adds Host and frames the body as chunked. Every other
+                    // header is the caller's own, so the relay carries no credential the
+                    // caller did not send.
+                    let framing: Vec<_> = request
+                        .headers
+                        .get_all(header::TRANSFER_ENCODING)
+                        .iter()
+                        .collect();
+                    assert_eq!(framing, ["chunked"], "{name}");
+                    assert!(
+                        !request.headers.contains_key(header::CONTENT_LENGTH),
+                        "{name}: one body framing"
+                    );
+                    for transport in [header::HOST, header::TRANSFER_ENCODING] {
+                        request.headers.remove(transport);
+                    }
+                    assert_eq!(request.headers, sent, "{name}: no header is added");
+                } else {
+                    let (mut known, known_body) = session_not_found().into_parts();
+                    known
+                        .headers
+                        .insert(header::SERVER, HeaderValue::from_static("uvicorn"));
+                    let known_body = to_bytes(known_body, usize::MAX)
+                        .await
+                        .expect("not-found body");
+                    assert_eq!(parts.status, known.status, "{name}");
+                    assert_eq!(parts.headers, known.headers, "{name}");
+                    assert_eq!(body, known_body, "{name}");
+                    assert!(received.is_empty(), "{name}: nothing is relayed");
+                }
+                assert_eq!(
+                    sessions.entry(HANDSHAKE).as_ref(),
+                    Some(&opened),
+                    "{name}: the entry is unchanged"
+                );
             }
             assert_eq!(
                 hits.load(Ordering::Relaxed),

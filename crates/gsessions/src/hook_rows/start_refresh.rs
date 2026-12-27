@@ -1,11 +1,10 @@
 //! Scoped status and transcript settlement for an already-bound SessionStart.
 
-use std::collections::HashSet;
-
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation};
 
 use super::compact_recovery::{empty, ended, retained};
+use super::ghost_locks::{Attempt, Halt, rows_held};
 use super::preparation_reads::matches_process;
 use super::{
     DomainError, HookCacheRefresh, HookMutationScope, HookRows, Map, Row, SessionRow,
@@ -13,11 +12,10 @@ use super::{
     terminal_context,
 };
 use crate::{
+    compact_continuation::confirmed_compact_wait,
     handoff_state::{FOUND_WORK_GATE, found_work_gate_is_armed},
     model::isoformat,
-    mutate::delete_row_in,
     register::past_revival_horizon,
-    store::SELECT_SESSIONS,
 };
 
 const COMPACT_MARKER: &str = "handoff_source";
@@ -103,7 +101,6 @@ impl HookRows<'_> {
         })
     }
 
-    /// Decides and writes the refresh under the row's lock.
     async fn refresh_start(
         &self,
         input: HookStartRefresh<'_>,
@@ -112,13 +109,38 @@ impl HookRows<'_> {
         if !self.is_local_session_start(target.scope.machine_id) || target.external_id.is_empty() {
             return Ok(CompactRefresh::NotFound);
         }
+        let mut attempt = Attempt::First;
+        let refreshed = loop {
+            match self.refresh_once(&input, attempt).await {
+                Ok(refreshed) => break refreshed,
+                Err(Halt::InUse(row)) => row.wait(self.pool, self.ghost_wait).await?,
+                Err(Halt::Conflict(_)) => break CompactRefresh::Conflict,
+                Err(Halt::Failed(error)) => return Err(error),
+            }
+            attempt = Attempt::Last;
+        };
+        if matches!(input.kind, StartRefreshKind::CanonicalCompact)
+            && let CompactRefresh::Activated(row) = &refreshed
+        {
+            self.apply_cache_refresh(HookCacheRefresh::for_row(row))
+                .await;
+        }
+        Ok(refreshed)
+    }
+
+    /// Decides and writes the refresh under the row's lock.
+    async fn refresh_once(
+        &self,
+        input: &HookStartRefresh<'_>,
+        attempt: Attempt,
+    ) -> Result<CompactRefresh, Halt> {
+        let target = input.target;
         let lock = SessionVariableMutation {
             session_id: target.session_id,
         };
-        let canonical_compact = matches!(input.kind, StartRefreshKind::CanonicalCompact);
-        let refreshed = self.pool
-            .transaction(Some(&lock), async |tx| -> Result<_, SessionVariableError> {
-                let Some(row) = locked_row(tx, target.session_id).await?.filter(|row| target.matches(row)) else {
+        self.pool
+            .transaction(Some(&lock), async |tx| -> Result<_, Halt> {
+                let Some(row) = rows_held(tx, &[target.session_id]).await?.pop().filter(|row| target.matches(row)) else {
                     return Ok(CompactRefresh::NotFound);
                 };
                 let status = row.status.as_deref();
@@ -153,7 +175,7 @@ impl HookRows<'_> {
                         let new_transcript = input.accepted_transcript_path.is_some_and(|path|
                             row.transcript_path.as_deref() != Some(path));
                         if status == Some("active") && !marked && !new_transcript {
-                            self.delete_ghosts(tx, &ghosts).await?;
+                            self.delete_free_ghosts(tx, &ghosts, attempt).await?;
                             return Ok(CompactRefresh::Activated(Box::new(row)));
                         }
                         (None, true)
@@ -162,52 +184,33 @@ impl HookRows<'_> {
                     _ => return Ok(CompactRefresh::Unreconciled),
                 };
 
+                let settled_status = if compact && status == Some("awaiting_handoff")
+                    && confirmed_compact_wait(tx, row.id).await?.is_some()
+                {
+                    "awaiting_handoff"
+                } else {
+                    "active"
+                };
                 let now = Utc::now();
                 tx.execute(
-                    "UPDATE sessions SET status = 'active',
+                    "UPDATE sessions SET status = $6,
                         transcript_path = COALESCE($2, transcript_path),
                         terminal_context = CASE WHEN $3::jsonb IS NULL THEN terminal_context
                             ELSE COALESCE(terminal_context, '{}'::jsonb) || $3 END,
                         transcript_processed = CASE WHEN $4 THEN FALSE ELSE transcript_processed END,
                         last_activity = CASE WHEN $4 THEN $5 ELSE last_activity END,
                         updated_at = $5 WHERE id = $1",
-                    &[&row.id, &input.accepted_transcript_path, &patch, &compact, &now],
+                    &[&row.id, &input.accepted_transcript_path, &patch, &compact, &now, &settled_status],
                 ).await?;
-                let updated = self.updated_status_row(tx, &row, Some("active"), now).await?;
+                let updated = self.updated_status_row(tx, &row, Some(settled_status), now).await?;
                 // A row the update missed was deleted under the lock (session_activity.py:172-176).
                 let Some(updated) = updated else {
                     return Ok(CompactRefresh::Deleted);
                 };
-                self.delete_ghosts(tx, &ghosts).await?;
+                self.delete_free_ghosts(tx, &ghosts, attempt).await?;
                 Ok(CompactRefresh::Activated(Box::new(updated)))
             })
             .await
-            .map_err(DomainError::internal)?;
-        if canonical_compact && let CompactRefresh::Activated(row) = &refreshed {
-            self.apply_cache_refresh(HookCacheRefresh::for_row(row))
-                .await;
-        }
-        Ok(refreshed)
-    }
-
-    /// Deletes the empty compact ghosts of a restored row and forgets their cached mappings. A
-    /// mapping forgotten for a write that rolls back costs one cache miss.
-    async fn delete_ghosts(
-        &self,
-        tx: &Transaction<'_>,
-        ghosts: &[SessionRow],
-    ) -> Result<(), TransactionError> {
-        for ghost in ghosts {
-            delete_row_in(tx, ghost, self.status.clone()).await?;
-        }
-        if !ghosts.is_empty() {
-            let deleted: HashSet<_> = ghosts.iter().map(|ghost| ghost.id).collect();
-            self.mappings
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .retain(|_, (id, _)| !deleted.contains(id));
-        }
-        Ok(())
     }
 
     /// Reads the fact and updates variables under the same session fence.
@@ -352,20 +355,30 @@ async fn compact_ghosts(
     let Some(Value::Object(context)) = terminal_context(current.terminal_context.as_ref()) else {
         return Ok(Some(Vec::new()));
     };
-    let statement = format!(
-        "{SELECT_SESSIONS} WHERE s.machine_id = $1 AND s.session_type = 'terminal' AND s.id <> $2
-           AND s.status IS DISTINCT FROM 'deleted' AND (s.created_at, s.id) > ($3, $2)
-         ORDER BY s.created_at, s.id FOR UPDATE OF s"
-    );
-    let rows: Vec<SessionRow> = tx
-        .query_as(
-            &statement,
+    // Read without a lock, so that a session on another process is never held.
+    let later = tx
+        .query(
+            "SELECT id, terminal_context FROM sessions
+             WHERE machine_id = $1 AND session_type = 'terminal'
+               AND status IS DISTINCT FROM 'deleted' AND (created_at, id) > ($3, $2)",
             &[&scope.machine_id, &current.id, &current.created_at],
         )
         .await?;
+    let mut ids: Vec<Uuid> = Vec::new();
+    for row in &later {
+        let stored: Option<Value> = row.try_get("terminal_context")?;
+        if matches_process(stored.as_ref(), &context) {
+            ids.push(row.try_get("id")?);
+        }
+    }
     let mut ghosts = Vec::new();
-    for row in rows {
-        if !matches_process(row.terminal_context.as_ref(), &context) {
+    for row in rows_held(tx, &ids).await? {
+        // The row may have changed before the lock.
+        if row.machine_id != scope.machine_id
+            || row.session_type != "terminal"
+            || row.status.as_deref() == Some("deleted")
+            || !matches_process(row.terminal_context.as_ref(), &context)
+        {
             continue;
         }
         if empty(&row) && !retained(tx, row.id).await? {

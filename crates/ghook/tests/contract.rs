@@ -449,50 +449,20 @@ fn daemon_down_distinguishes_critical_and_noncritical_hooks() -> TestResult {
 
     for (cli, hook_type) in [
         ("agy", "Stop"),
-        ("agy", "PreToolUse"),
         ("grok", "stop"),
         ("claude", "Stop"),
         ("droid", "Stop"),
         ("codex", "Stop"),
-        ("codex", "PreToolUse"),
     ] {
-        let noncritical = run_with_closed_daemon(cli, hook_type)?;
-        if cli == "agy" {
-            assert_eq!(
-                noncritical.status.code(),
-                Some(0),
-                "{cli} {hook_type} should fail open"
-            );
-            let expected = if hook_type == "PreToolUse" {
-                serde_json::json!({"decision": "allow"})
-            } else {
-                serde_json::json!({})
-            };
-            assert_json_stdout(&noncritical, expected)?;
-            assert!(
-                String::from_utf8(noncritical.stderr)?.contains("Daemon unreachable"),
-                "{cli} {hook_type} should report daemon failure on stderr"
-            );
-            continue;
-        }
-        assert_eq!(
-            noncritical.status.code(),
-            Some(1),
-            "{cli} {hook_type} should fail open"
-        );
-        if cli == "droid" {
-            assert!(noncritical.stdout.is_empty());
-            assert!(String::from_utf8(noncritical.stderr)?.contains("Daemon unreachable"));
-            continue;
-        }
-        assert_json_stdout(
-            &noncritical,
-            serde_json::json!({
-                "status": "error",
-                "message": "Daemon unreachable",
-            }),
-        )?;
-        assert_stderr_empty(&noncritical, &format!("{cli} {hook_type} daemon-down"))?;
+        let output = run_with_closed_daemon(cli, hook_type)?;
+        assert_eq!(output.status.code(), Some(0), "{cli} {hook_type}");
+        let expected = if cli == "agy" {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({"continue": true})
+        };
+        assert_json_stdout(&output, expected)?;
+        assert_stderr_empty(&output, &format!("{cli} {hook_type} daemon-down"))?;
     }
 
     Ok(())
@@ -1065,7 +1035,7 @@ fn detached_noncritical_action_ignores_closed_stdout_pipe() -> TestResult {
     }
     let output = child.wait_with_output()?;
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(0));
     assert!(output.stdout.is_empty());
     assert_stderr_empty(&output, "detached closed stdout")?;
 

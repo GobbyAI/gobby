@@ -13,8 +13,9 @@ use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const WAITER: Uuid = Uuid::from_u128(1);
-const OWNER: Uuid = Uuid::from_u128(2);
+/// Sorts before [`WAITER`], so a refresh locks the owner's session first.
+const OWNER: Uuid = Uuid::from_u128(1);
+const WAITER: Uuid = Uuid::from_u128(2);
 const MACHINE: Uuid = Uuid::from_u128(3);
 const USER: Uuid = Uuid::from_u128(4);
 const PROJECT: Uuid = Uuid::from_u128(5);
@@ -45,7 +46,7 @@ fn with_run_database(test: impl AsyncFnOnce(&Pool, &str) -> Result<()>) -> Resul
             let pool = Pool::build(
                 database.url(),
                 PoolSettings {
-                    max_size: 3,
+                    max_size: 4,
                     application_name: "gobby-gdaemon-coordination-wait-test".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
@@ -73,6 +74,24 @@ fn request(condition: WaitCondition<'_>) -> WaitRequest<'_> {
         owner: OWNER,
         condition,
         timeout_seconds: 900.0,
+    }
+}
+
+/// Wait for actual lock contention in this test's private database.
+async fn blocked_connections(observer: &tokio_postgres::Client, count: i64) -> Result<()> {
+    loop {
+        let blocked: i64 = observer
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+                &[],
+            )
+            .await?
+            .get(0);
+        if blocked >= count {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -220,6 +239,73 @@ fn reply_completion_uses_commit_order_and_ignores_daemon_receipts() -> Result<()
             .expect("wait exists");
         assert_eq!(replied.outcome, WaitOutcome::Replied);
         assert_eq!(replied.message_id.as_deref(), Some(id.as_str()));
+        Ok(())
+    })
+}
+
+#[test]
+fn concurrent_reply_registration_respects_both_commit_orders() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let mut holder = pool.get().await?;
+        let observer = pool.get().await?;
+        let old = holder.transaction().await?;
+        old.execute(
+            "INSERT INTO inter_session_messages
+             (id, from_session, to_session, content, sent_at, message_type)
+             VALUES (gen_random_uuid(), $1, $2, 'fixture', NOW(), 'message')",
+            &[&OWNER, &WAITER],
+        )
+        .await?;
+        let commit_message = async {
+            blocked_connections(&observer, 1).await?;
+            old.commit().await?;
+            anyhow::Ok(())
+        };
+        let (registered, committed) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                waits.register(request(WaitCondition::Reply)),
+                commit_message
+            )
+        })
+        .await
+        .context("the message-first order did not finish")?;
+        committed?;
+        let waiting = registered?;
+        assert_eq!(waiting.outcome, WaitOutcome::Waiting);
+        waits.cancel(&waiting.id, WAITER).await?;
+
+        // Now park a fresh registration after it takes the owner lock, before its wait exists.
+        let gate = holder.transaction().await?;
+        gate.batch_execute("LOCK TABLE coordination_waits IN SHARE MODE")
+            .await?;
+        let reply = async {
+            blocked_connections(&observer, 1).await?;
+            send(pool, 34, "message", None).await
+        };
+        let release = async {
+            blocked_connections(&observer, 2).await?;
+            gate.commit().await?;
+            anyhow::Ok(())
+        };
+        let (registered, sent, released) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                waits.register(request(WaitCondition::Reply)),
+                reply,
+                release
+            )
+        })
+        .await
+        .context("the registration-first order did not finish")?;
+        released?;
+        let reply = sent?;
+        let registered = registered?;
+        let resolved = waits
+            .refresh(&registered.id, MACHINE)
+            .await?
+            .context("reply wait exists")?;
+        assert_eq!(resolved.outcome, WaitOutcome::Replied);
+        assert_eq!(resolved.message_id.as_deref(), Some(reply.as_str()));
         Ok(())
     })
 }
@@ -443,13 +529,6 @@ fn refresh_rechecks_machine_after_waiting_on_the_owner() -> Result<()> {
                 &[&FOREIGN, &USER],
             )
             .await?;
-        // Establish the owner as the first row in the existing session lock order.
-        owner
-            .execute(
-                "UPDATE sessions SET created_at = '2000-01-01T00:00:00Z' WHERE id = $1",
-                &[&OWNER],
-            )
-            .await?;
         owner
             .execute(
                 "UPDATE coordination_waits SET expires_at = '2000-01-01T00:00:00Z' WHERE id = $1",
@@ -506,6 +585,105 @@ fn refresh_rechecks_machine_after_waiting_on_the_owner() -> Result<()> {
                 stored.get::<_, Option<DateTime<Utc>>>(1)
             ),
             (true, "waiting", None),
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn reciprocal_wait_registrations_both_commit() -> Result<()> {
+    with_db(async |pool| {
+        let mut gate = pool.get().await?;
+        let observer = pool.get().await?;
+        let gate = gate.transaction().await?;
+        // Both registrations acquire their owner row before attempting this table write.
+        gate.batch_execute("LOCK TABLE coordination_waits IN SHARE MODE")
+            .await?;
+        let waits = CoordinationWaits(pool);
+        let forward = request(WaitCondition::Reply);
+        let reverse = WaitRequest {
+            owner: WAITER,
+            waiter: OWNER,
+            ..forward
+        };
+        let release = async {
+            blocked_connections(&observer, 2).await?;
+            gate.commit().await?;
+            anyhow::Ok(())
+        };
+        let (forward, reverse, released) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(waits.register(forward), waits.register(reverse), release)
+        })
+        .await
+        .context("the reciprocal registrations did not finish")?;
+        released?;
+        let stored: i64 = observer
+            .query_one("SELECT count(*) FROM coordination_waits", &[])
+            .await?
+            .get(0);
+        assert_eq!(
+            (
+                forward.map(|wait| wait.outcome),
+                reverse.map(|wait| wait.outcome),
+                stored
+            ),
+            (Ok(WaitOutcome::Waiting), Ok(WaitOutcome::Waiting), 2)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn refreshing_delivery_and_a_reverse_message_both_commit() -> Result<()> {
+    with_db(async |pool| {
+        let waits = CoordinationWaits(pool);
+        let wait = waits.register(request(WaitCondition::Reply)).await?;
+        let mut holder = pool.get().await?;
+        let sender = pool.get().await?;
+        let observer = pool.get().await?;
+        let gate = holder.transaction().await?;
+        // The refresh takes OWNER first and waits for WAITER before resolving the wait.
+        gate.execute(
+            "UPDATE sessions SET updated_at = NOW() WHERE id = $1",
+            &[&WAITER],
+        )
+        .await?;
+        let send = async {
+            blocked_connections(&observer, 1).await?;
+            anyhow::Ok(
+                sender
+                    .execute(
+                        "INSERT INTO inter_session_messages
+                 (id, from_session, to_session, content, sent_at, message_type)
+                 VALUES (gen_random_uuid(), $1, $2, 'fixture', NOW(), 'message')",
+                        &[&WAITER, &OWNER],
+                    )
+                    .await,
+            )
+        };
+        let release = async {
+            blocked_connections(&observer, 2).await?;
+            gate.commit().await?;
+            anyhow::Ok(())
+        };
+        let (refreshed, sent, released) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(waits.refresh(&wait.id, MACHINE), send, release)
+        })
+        .await
+        .context("the refresh and reverse message did not finish")?;
+        released?;
+        let sent = sent?.map_err(|error| error.code().map(|code| code.code().to_owned()));
+        let stored: i64 = observer
+            .query_one("SELECT count(*) FROM inter_session_messages", &[])
+            .await?
+            .get(0);
+        assert_eq!(
+            (
+                refreshed.map(|wait| wait.map(|wait| wait.outcome)),
+                sent,
+                stored
+            ),
+            (Ok(Some(WaitOutcome::Waiting)), Ok(1), 1)
         );
         Ok(())
     })

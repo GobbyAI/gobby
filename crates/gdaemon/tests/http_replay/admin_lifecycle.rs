@@ -11,6 +11,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_daemon::admin_lifecycle::bodies::MANAGED_ACTIVATION_REFUSED;
 use gobby_daemon::admin_lifecycle::ports::ManagedVerdict;
 use gobby_daemon::front_door::FrontDoorState;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{BrowserTesting, CapabilityLiveness};
 use gobby_daemon::front_door::admission::cookie::SessionCookieVerifier;
 use gobby_daemon::front_door::proxy::client_for;
@@ -35,8 +36,11 @@ mod shutdown;
 struct Live;
 
 impl CapabilityLiveness for Live {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

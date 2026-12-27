@@ -32,6 +32,60 @@ const THREAD: &str = "codex-thread-exchange-fixture";
 const WORKER_PID: u32 = 21;
 const WORKER_START: i64 = 100_250_000;
 
+#[test]
+fn bound_credential_subjects_round_trip_through_existing_verification() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let key = gobby_core::capability_signing_key::ensure_capability_signing_key(home.path())?;
+    let run = Uuid::new_v4().to_string();
+    let execution = Uuid::new_v4().to_string();
+    for (subject, kind, run_id, execution_id) in [
+        (
+            SessionTokenSubject::Session {
+                kind: SESSION_TOKEN_KIND,
+            },
+            Some(SESSION_TOKEN_KIND),
+            None,
+            None,
+        ),
+        (
+            SessionTokenSubject::Run { agent_run_id: &run },
+            None,
+            Some(run.as_str()),
+            None,
+        ),
+        (
+            SessionTokenSubject::Managed {
+                managed_execution_id: &execution,
+            },
+            None,
+            None,
+            Some(execution.as_str()),
+        ),
+    ] {
+        let token = issue_bound_session_token(&key, (HUB, SESSION, PROJECT), subject, 30)?;
+        let claims = classify_agent_token(&token, Some(&key), chrono::Utc::now().timestamp())
+            .expect("credential verifies");
+        assert_eq!(claims.exp - claims.iat, 30);
+        assert_eq!(
+            (
+                claims.machine_id.as_str(),
+                claims.session_id.as_str(),
+                claims.project_id.as_str()
+            ),
+            (HUB, SESSION, PROJECT)
+        );
+        assert_eq!(
+            (
+                claims.kind.as_deref(),
+                claims.agent_run_id.as_deref(),
+                claims.managed_execution_id.as_deref()
+            ),
+            (kind, run_id, execution_id)
+        );
+    }
+    Ok(())
+}
+
 struct FixturePeer(VerifiedSocketPeer);
 
 impl SocketPeerProbe for FixturePeer {

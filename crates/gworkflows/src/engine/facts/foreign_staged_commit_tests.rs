@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -46,10 +45,7 @@ async fn foreign_staged_commit_matches_python() {
     let mut compared = 0;
     for line in fixture.lines() {
         let case: Case = serde_json::from_str(line).expect("valid staged-commit ownership row");
-        let reads = FakeReads {
-            name: &case.name,
-            steps: Mutex::new(case.steps),
-        };
+        let reads = FakeReads::scripted(&case.name, case.steps);
         let result = foreign_staged_commit_conflict(&reads, case.input.borrowed()).await;
         assert_eq!(result, case.answer, "{}", case.name);
         let unread = reads.steps.into_inner().unwrap();

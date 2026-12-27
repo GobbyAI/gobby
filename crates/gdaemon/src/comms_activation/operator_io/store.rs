@@ -3,10 +3,12 @@
 use super::{
     ActiveChannel, ActiveChannels, AdapterError, Arc, BindingComms, BindingSession, BoxFut,
     ChannelConfig, ChannelConfigWriter, ChannelRuntime, FallbackComms, FallbackSession, Map, Mutex,
-    Path, PathBuf, Pool, Row, RuntimeView, SendError, StoreError, TELEGRAM_AGENT_TARGETS, Uuid,
-    Value, open_transcript, send,
+    NativeSend, Outgoing, Path, PathBuf, Pool, Row, RuntimeView, SendError, StoreError,
+    TELEGRAM_AGENT_TARGETS, Uuid, Value, open_transcript,
 };
+use gobby_comms::inbound::OperatorSessions;
 use gobby_comms::store;
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_sessions::variables::effective_agent_role;
 use gobby_templates::{DefinitionUnread, enabled_definition};
 
@@ -21,6 +23,7 @@ pub(super) struct OperatorStore {
     pub(super) pool: Arc<Pool>,
     pub(super) machine: Uuid,
     pub(super) view: Arc<RuntimeView>,
+    pub(super) sender: NativeSend,
     pub(super) roots: Arc<[PathBuf]>,
     pub(super) writes: Arc<Mutex<()>>,
 }
@@ -48,7 +51,7 @@ impl ChannelConfigWriter for OperatorStore {
     fn update(&self, id: Uuid, values: Map<String, Value>) -> BoxFut<'_, Result<(), AdapterError>> {
         let store = self.clone();
         Box::pin(async move {
-            tokio::spawn(async move {
+            tokio::spawn(FenceCapture::carry(async move {
                 let _write = store.writes.lock().await;
                 let selected = store.select(id).ok_or(StoreError::Insert)?;
                 store
@@ -69,7 +72,7 @@ impl ChannelConfigWriter for OperatorStore {
                     .await?;
                 store.mirror(&selected, &values);
                 Ok::<(), StoreError>(())
-            })
+            }))
             .await
             .ok()
             .and_then(Result::ok)
@@ -147,7 +150,7 @@ impl BindingComms for OperatorStore {
             let store = self.clone();
             let conversation = conversation.to_owned();
             let admitted = ADMITTED.try_with(ActiveChannel::clone).ok();
-            tokio::spawn(async move {
+            tokio::spawn(FenceCapture::carry(async move {
                 let _write = store.writes.lock().await;
                 let selected = store.select(id).ok_or(StoreError::Insert)?;
                 // A reconnect since the press's admission refuses it before anything is written.
@@ -168,7 +171,7 @@ impl BindingComms for OperatorStore {
                 }).await?;
                 store.mirror(&selected, &Map::from_iter([(TELEGRAM_AGENT_TARGETS.into(), targets)]));
                 Ok(())
-            }).await.map_err(|_| StoreError::Insert)?
+            })).await.map_err(|_| StoreError::Insert)?
         })
     }
 
@@ -203,8 +206,10 @@ impl BindingComms for OperatorStore {
         })
     }
 
-    /// A commit task keeps the press's admitted selection, which a bare spawn would drop.
+    /// A commit task keeps the press's admitted selection and the lease its caller was admitted
+    /// under, both of which a bare spawn would drop.
     fn spawn_commit(&self, commit: BoxFut<'static, ()>) -> tokio::task::JoinHandle<()> {
+        let commit = FenceCapture::carry(commit);
         match ADMITTED.try_with(ActiveChannel::clone) {
             Ok(admitted) => tokio::spawn(ADMITTED.scope(admitted, commit)),
             Err(_) => tokio::spawn(commit),
@@ -274,6 +279,19 @@ impl ProjectSessions<'_> {
             Err(DefinitionUnread::Invalid) => Ok(false),
             Err(DefinitionUnread::Failed) => Err(StoreError::Insert),
         }
+    }
+}
+
+impl OperatorSessions for ProjectSessions<'_> {
+    fn live_project_sessions(
+        &self,
+        project_id: Uuid,
+        limit: usize,
+    ) -> BoxFut<'_, Result<Vec<FallbackSession>, StoreError>> {
+        if project_id != self.project {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+        self.live_sessions(limit)
     }
 }
 
@@ -377,9 +395,11 @@ impl FallbackComms for ProjectSessions<'_> {
                 .active_channel(name)
                 .filter(|entry| super::operator_project(&entry.config) == Some(self.project))
                 .ok_or(SendError::Unavailable)?;
-            send(&entry, content, metadata)
-                .await
-                .map_err(|_| SendError::Unavailable)
+            let outgoing = Outgoing::text(content, None, metadata, None);
+            match self.store.sender.deliver(entry, outgoing).await {
+                Ok(message) if message.status == "sent" => Ok(()),
+                Ok(_) | Err(_) => Err(SendError::Unavailable),
+            }
         })
     }
 }

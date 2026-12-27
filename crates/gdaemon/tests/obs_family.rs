@@ -16,6 +16,7 @@ use gobby_core::family::{
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_core::telemetry::Telemetry;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -275,8 +276,11 @@ async fn obs_dormant_has_exact_inventory_and_single_health_owner() {
 struct Liveness(AtomicBool);
 
 impl CapabilityLiveness for Liveness {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { self.0.load(Ordering::SeqCst) })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(self.0.load(Ordering::SeqCst)) })
     }
 }
 
@@ -446,6 +450,25 @@ async fn assert_case(door: &ObsDoor, case: &Case) -> Result<()> {
     let reply = door.get(&case_uri(case)?, cookie).await?;
     case.assert_status(&reply);
     case.assert_body(&case.fixture["response"]["body"], &reply.json()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_rule_stats_count_a_block_once_across_ingress_replay() -> Result<()> {
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    crate::hooks_ingress::run_block_and_replay(db.url()).await;
+    let door = ObsDoor::new(&db).await?;
+    let cookie = format!("gobby_session={TOKEN}");
+    let reply = door.get("/api/admin/stats", Some(&cookie)).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.json()?["metrics"]["rules"],
+        json!({
+            "block_count": 1,
+            "top_5": [{"name": "synthetic-ingress-deny-recursive-remove", "blocks": 1}],
+        })
+    );
     Ok(())
 }
 

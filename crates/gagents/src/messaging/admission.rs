@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::attachments::AttachmentDraft;
-use super::mailbox::{BackFence, Mailbox, Message, WakeOutcome};
+use super::mailbox::{BackFence, Mailbox, Message, NoticeWakeProgress, WakeOutcome};
 
 /// The error code of a direct send the recipient definition refuses (`RECIPIENT_REFUSED`).
 pub const RECIPIENT_REFUSED: &str = "message_recipient_not_allowed";
@@ -114,7 +114,7 @@ const NO_RECIPIENTS_ERROR: &str = "No recipients matched the target selector.";
 
 /// Serializes the system session bootstrap (Python `SystemSessionBootstrap`), with the key
 /// `hub_identity::ensure_system_session` locks.
-struct SystemSessionBootstrap;
+pub(super) struct SystemSessionBootstrap;
 
 impl LockTarget for SystemSessionBootstrap {
     /// Python's `SystemSessionBootstrap.PRIORITY`.
@@ -172,7 +172,28 @@ pub trait SendFacts: Send + Sync {
         project_id: Option<Uuid>,
     ) -> BoxFut<'a, Result<Resolution, DomainError>>;
 
-    fn seats<'a>(&'a self, ids: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>>;
+    /// Load the seats needed for admission. `ids` includes the sender.
+    fn seats<'a>(
+        &'a self,
+        sender: Uuid,
+        ids: &'a [Uuid],
+    ) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>>;
+}
+
+/// Evaluate recipient admission using the same installed seat facts for sends and wakes.
+pub async fn recipient_policy(
+    facts: &dyn SendFacts,
+    sender: Sender,
+    recipients: &[Uuid],
+) -> Result<HashSet<Uuid>, DomainError> {
+    let Sender::Session(sender_id) = sender else {
+        return Ok(HashSet::new());
+    };
+    let ids: Vec<Uuid> = std::iter::once(sender_id)
+        .chain(recipients.iter().copied())
+        .collect();
+    let seats = facts.seats(sender_id, &ids).await?;
+    Ok(withheld_recipients(sender, &seats, recipients))
 }
 
 /// A send's outcome (Python `MailboxSendResult`); `error_code` is `None` on success.
@@ -212,14 +233,32 @@ impl MessagingService {
         request: SendMessage,
         attachment: &AttachmentDraft<'_>,
     ) -> Result<SendResult, DomainError> {
-        self.send_inner(request, Some(attachment), None).await
+        self.send_inner(request, Some(attachment), None, true).await
     }
 
     /// Resolve, admit and durably write one send, then dispatch its owed wakes (Python
     /// `MailboxService.send` behind the `send_message` sender checks). A refusal is a result
     /// with its `error_code`; `Err` is a validation or storage failure.
     pub async fn send(&self, request: SendMessage) -> Result<SendResult, DomainError> {
-        self.send_inner(request, None, None).await
+        self.send_inner(request, None, None, false).await
+    }
+
+    /// Sends user-authored MCP content verbatim after checking that it is not blank.
+    pub async fn send_preserving_content(
+        &self,
+        request: SendMessage,
+    ) -> Result<SendResult, DomainError> {
+        self.send_inner(request, None, None, true).await
+    }
+
+    /// Send a daemon notice and keep its committed wake state available through a deadline.
+    pub async fn send_daemon_notice(
+        &self,
+        request: SendMessage,
+        progress: &mut NoticeWakeProgress,
+    ) -> Result<SendResult, DomainError> {
+        self.send_inner(request, None, Some((None, progress)), false)
+            .await
     }
 
     /// Send a post-admission daemon BACK with a commit-time stop and HOLD fence.
@@ -229,6 +268,7 @@ impl MessagingService {
         generation_started_at: DateTime<Utc>,
         hold_content: &str,
         is_stopping: &(dyn Fn() -> bool + Sync),
+        progress: &mut NoticeWakeProgress,
     ) -> Result<SendResult, DomainError> {
         let fence = BackFence {
             sender: system_session_id(self.machine_id),
@@ -236,15 +276,20 @@ impl MessagingService {
             hold_content,
             is_stopping,
         };
-        self.send_inner(request, None, Some(fence)).await
+        self.send_inner(request, None, Some((Some(fence), progress)), false)
+            .await
     }
 
     async fn send_inner(
         &self,
         request: SendMessage,
         attachment: Option<&AttachmentDraft<'_>>,
-        back_fence: Option<BackFence<'_>>,
+        mut notice: Option<(Option<BackFence<'_>>, &mut NoticeWakeProgress)>,
+        preserve_content: bool,
     ) -> Result<SendResult, DomainError> {
+        if let Some((_, progress)) = &mut notice {
+            **progress = NoticeWakeProgress::default();
+        }
         let SendMessage {
             caller,
             from_session,
@@ -256,7 +301,7 @@ impl MessagingService {
             metadata,
             project_id,
         } = request;
-        let content = if attachment.is_some() {
+        let content = if preserve_content {
             content.as_str()
         } else {
             content.trim()
@@ -297,15 +342,12 @@ impl MessagingService {
             .facts
             .resolve(from_session, &target, project_id)
             .await?;
-        let withheld = if daemon {
-            HashSet::new()
+        let sender = if daemon {
+            Sender::Daemon
         } else {
-            let ids: Vec<Uuid> = std::iter::once(from_session)
-                .chain(recipients.iter().copied())
-                .collect();
-            let seats = self.facts.seats(&ids).await?;
-            withheld_recipients(Sender::Session(from_session), &seats, &recipients)
+            Sender::Session(from_session)
         };
+        let withheld = recipient_policy(self.facts.as_ref(), sender, &recipients).await?;
         if !withheld.is_empty() {
             if !fanout {
                 return Ok(SendResult {
@@ -382,11 +424,11 @@ impl MessagingService {
                 .await
                 .map_err(BootstrapError::into_domain)?;
         }
-        let wakes = match (back_fence, attachment) {
-            (Some(fence), _) => {
+        let wakes = match (notice, attachment) {
+            (Some((fence, progress)), _) => {
                 let Some(wakes) = self
                     .mailbox
-                    .persist_and_dispatch_inner(&messages, None, Some(fence))
+                    .persist_and_dispatch_observed(&messages, None, fence, Some(progress))
                     .await?
                 else {
                     return Ok(SendResult {
@@ -430,7 +472,7 @@ fn refused(code: &'static str, error: &str) -> SendResult {
 }
 
 /// Why the system session bootstrap did not commit.
-enum BootstrapError {
+pub(super) enum BootstrapError {
     Transaction(TransactionError),
     Identity(String),
 }
@@ -442,7 +484,7 @@ impl From<TransactionError> for BootstrapError {
 }
 
 impl BootstrapError {
-    fn into_domain(self) -> DomainError {
+    pub(super) fn into_domain(self) -> DomainError {
         match self {
             Self::Transaction(error) => DomainError::internal(error),
             Self::Identity(message) => DomainError::new(DomainErrorClass::Internal, message),
@@ -453,7 +495,7 @@ impl BootstrapError {
 /// Python `ensure_system_session` (`storage/sessions/_constants.py`) under
 /// [`SystemSessionBootstrap`]: create the machine's system session in the personal project
 /// when it is missing, then refuse a row another machine or identity owns.
-async fn ensure_system_session_in(
+pub(super) async fn ensure_system_session_in(
     tx: &Transaction<'_>,
     machine_id: Uuid,
 ) -> Result<(), BootstrapError> {
@@ -658,15 +700,27 @@ pub(crate) async fn seat_rows_in(
     Ok(seats)
 }
 
-/// The seat facts of `ids`, each derived from that session's [`SeatRow`] whatever the
-/// caller variant (Python `_definition`, `agents/team_communications.py:43-51`). An id with
-/// no row is omitted, so it stays an unknown seat; the order is unspecified.
+/// Load durable facts for recipient admission. A missing sender yields no facts and an
+/// operator sender yields only its seat fact. Other senders require installed definitions
+/// for the known sessions in `ids`, including the sender. The order is unspecified.
 pub async fn durable_seats(
     pool: &Pool,
     definitions: &dyn DefinitionSource,
+    sender: Uuid,
     ids: &[Uuid],
 ) -> Result<Vec<SeatFacts>, DomainError> {
     let rows = seat_rows(pool, ids).await?;
+    let Some(sender_row) = rows.iter().find(|row| row.session_id == sender) else {
+        return Ok(Vec::new());
+    };
+    // An unspawned operator sender needs no installed definitions to establish admission.
+    if sender_row.operator_terminal {
+        return Ok(vec![SeatFacts {
+            session_id: sender,
+            operator_terminal: true,
+            definition: None,
+        }]);
+    }
     let mut seats = Vec::with_capacity(rows.len());
     for row in rows {
         seats.push(SeatFacts {

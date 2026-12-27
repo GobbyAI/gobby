@@ -1,5 +1,5 @@
 name: developer
-version: "5.0.0"
+version: "6.0.0"
 description: Implements and tests a task under its claim; an independent seat reviews it.
 tags:
 - gobby
@@ -141,7 +141,6 @@ prompts:
 workflows:
   rule_selectors:
     include:
-    - "tag:task-closure-implementer-review"
     - tag:default
     - tag:runbook
     - tag:worker-safety

@@ -1,8 +1,9 @@
 //! Shared mailbox row model and transactional storage.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -16,6 +17,8 @@ use super::attachments::{self, AttachmentDraft};
 mod completion;
 mod coordination;
 pub mod provider_resume;
+
+const ZOMBIE_TTL_HOURS: i64 = 48;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -81,6 +84,25 @@ pub struct WakeOutcome {
     pub session_id: Uuid,
     pub delivered: bool,
     pub details: Value,
+}
+
+/// A committed notice row and whether mailbox delivery already satisfied its wake.
+pub struct NoticeRecipient {
+    pub message_id: Uuid,
+    pub session_id: Uuid,
+    pub mailbox_consumed: bool,
+}
+
+/// The parts of a notice send that remain known if its dispatch wait is cancelled.
+#[derive(Default)]
+pub struct NoticeWakeProgress {
+    recipients: Vec<NoticeRecipient>,
+}
+
+impl NoticeWakeProgress {
+    pub fn recipients(&self) -> &[NoticeRecipient] {
+        &self.recipients
+    }
 }
 
 /// The committed wake dispatch port, backed by the worker until terminal takeover.
@@ -485,15 +507,26 @@ impl Mailbox {
         attachment: Option<&AttachmentDraft<'_>>,
         back_fence: Option<BackFence<'_>>,
     ) -> Result<Option<Vec<WakeOutcome>>, DomainError> {
+        self.persist_and_dispatch_observed(messages, attachment, back_fence, None)
+            .await
+    }
+
+    pub(crate) async fn persist_and_dispatch_observed(
+        &self,
+        messages: &[Message],
+        attachment: Option<&AttachmentDraft<'_>>,
+        back_fence: Option<BackFence<'_>>,
+        mut notice: Option<&mut NoticeWakeProgress>,
+    ) -> Result<Option<Vec<WakeOutcome>>, DomainError> {
         let persisted = self
             .pool
             .transaction(None, async |tx| {
-                if back_fence.is_some() {
-                    // Acquire the sender row once, near commit, without upgrading a
-                    // foreign-key key-share lock held by this BACK during fanout.
-                    tx.execute(
-                        "SET CONSTRAINTS inter_session_messages_from_session_fkey DEFERRED",
-                        &[],
+                if let Some(fence) = &back_fence {
+                    // Fence HOLD before our inserts take the trigger's NO KEY UPDATE lock.
+                    // Upgrading afterward could deadlock with HOLD's foreign-key KEY SHARE.
+                    tx.query_one(
+                        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+                        &[&fence.sender],
                     )
                     .await?;
                 }
@@ -504,11 +537,6 @@ impl Mailbox {
                     }
                 }
                 if let Some(fence) = back_fence {
-                    tx.query_one(
-                        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
-                        &[&fence.sender],
-                    )
-                    .await?;
                     // Python HOLD takes key-share on the same sender through its FK.
                     // A HOLD that won that lock is visible to this fresh statement.
                     let held = tx
@@ -532,7 +560,21 @@ impl Mailbox {
             })
             .await;
         match persisted {
-            Ok(()) => self.dispatch_mailbox_wakes(messages).await.map(Some),
+            Ok(()) => {
+                if let Some(progress) = notice.as_deref_mut() {
+                    progress.recipients = messages
+                        .iter()
+                        .map(|message| NoticeRecipient {
+                            message_id: message.id,
+                            session_id: message.to_session,
+                            mailbox_consumed: false,
+                        })
+                        .collect();
+                }
+                self.dispatch_mailbox_wakes_observed(messages, notice)
+                    .await
+                    .map(Some)
+            }
             Err(PersistError::BackSuperseded) => Ok(None),
             Err(PersistError::Database(error)) => Err(DomainError::internal(error)),
         }
@@ -542,6 +584,14 @@ impl Mailbox {
     pub async fn dispatch_mailbox_wakes(
         &self,
         messages: &[Message],
+    ) -> Result<Vec<WakeOutcome>, DomainError> {
+        self.dispatch_mailbox_wakes_observed(messages, None).await
+    }
+
+    async fn dispatch_mailbox_wakes_observed(
+        &self,
+        messages: &[Message],
+        notice: Option<&mut NoticeWakeProgress>,
     ) -> Result<Vec<WakeOutcome>, DomainError> {
         if messages.is_empty() {
             return Ok(Vec::new());
@@ -561,6 +611,12 @@ impl Mailbox {
             })
             .await
             .map_err(DomainError::internal)?;
+        if let Some(progress) = notice {
+            let owed_ids: HashSet<_> = owed.iter().map(|message| message.id).collect();
+            for recipient in &mut progress.recipients {
+                recipient.mailbox_consumed = !owed_ids.contains(&recipient.message_id);
+            }
+        }
         if owed.is_empty() {
             return Ok(Vec::new());
         }
@@ -781,6 +837,27 @@ pub(crate) async fn latest_from_sender_in(
          ORDER BY sent_at DESC, id DESC LIMIT 1",
         &[&session_id],
     )
+    .await
+}
+
+/// Delete a bounded, oldest-first batch of delivered messages under the active write fence.
+pub async fn delete_delivered_before_fenced(
+    pool: &Pool,
+    cutoff: DateTime<Utc>,
+    limit: i64,
+) -> Result<u64, TransactionError> {
+    pool.fenced_transaction(None, async |tx| {
+        delete_delivered_before_in(tx, cutoff, limit).await
+    })
+    .await
+}
+
+/// Expire zombie messages under the active write fence using the transaction's clock.
+pub async fn expire_zombies_fenced(pool: &Pool) -> Result<u64, TransactionError> {
+    pool.fenced_transaction(None, async |tx| {
+        let now: DateTime<Utc> = tx.query_one("SELECT CURRENT_TIMESTAMP", &[]).await?.get(0);
+        expire_zombies_in(tx, now, now - TimeDelta::hours(ZOMBIE_TTL_HOURS)).await
+    })
     .await
 }
 

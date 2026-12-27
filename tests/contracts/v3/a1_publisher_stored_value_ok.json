@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:d50e3111b4009669a508985a3ca120a74e727a8a"
+    "head:c0e5f3c658da2f4987f3f822613db4130d3fe918"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -342,6 +342,7 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_share": 2,
           "pool_max_size": "auto",
           "pool_recycle_timeout_ms": 1000
         },
@@ -652,7 +653,16 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_window_code_lifetime_seconds": 10.0,
+          "codex_window_failed_proofs": 3,
+          "codex_window_panes_at_once": 4,
+          "codex_window_screen_lines": 400,
+          "codex_window_search_seconds": 2.0,
+          "compact_ghost_wait_seconds": 5.0,
           "grok_pending_message_selection": 16,
+          "inline_mcp_credential_ttl_seconds": 30,
+          "inline_mcp_shared_timeout_seconds": 30.0,
+          "inline_mcp_wait_seconds": 10.0,
           "pending_message_context_budget": 6500,
           "pending_message_inline_limit": 2000,
           "pre_dispatch_error_deadline_ms": 5000,
@@ -987,7 +997,8 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@pattern@"
+          "socket_dir": "@pattern@",
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,
@@ -1526,6 +1537,7 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_share": 2,
           "pool_max_size": "auto",
           "pool_recycle_timeout_ms": 1000
         },
@@ -1836,7 +1848,16 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_window_code_lifetime_seconds": 10.0,
+          "codex_window_failed_proofs": 3,
+          "codex_window_panes_at_once": 4,
+          "codex_window_screen_lines": 400,
+          "codex_window_search_seconds": 2.0,
+          "compact_ghost_wait_seconds": 5.0,
           "grok_pending_message_selection": 16,
+          "inline_mcp_credential_ttl_seconds": 30,
+          "inline_mcp_shared_timeout_seconds": 30.0,
+          "inline_mcp_wait_seconds": 10.0,
           "pending_message_context_budget": 6500,
           "pending_message_inline_limit": 2000,
           "pre_dispatch_error_deadline_ms": 5000,
@@ -2171,7 +2192,8 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@pattern@"
+          "socket_dir": "@pattern@",
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,
