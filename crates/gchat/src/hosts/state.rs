@@ -39,7 +39,7 @@ pub(super) struct State {
     pub reasoning_effort: Option<String>,
     pub root: Option<PathBuf>,
     pub approved: Vec<String>,
-    pub ended_row: bool,
+    pub cleared_external_id: Option<String>,
     pub must_stop: bool,
     pub preparation_stop_failed: bool,
     // Keep the chat state while its provider is stopped or awaiting cleanup.
@@ -149,8 +149,12 @@ impl Session {
                 model: row.model,
                 reasoning_effort: None,
                 root: row.project_root,
-                approved: row.approved_tools,
-                ended_row: row.ended,
+                approved: if row.cleared_external_id.is_some() {
+                    Vec::new()
+                } else {
+                    row.approved_tools
+                },
+                cleared_external_id: row.cleared_external_id,
                 must_stop: false,
                 preparation_stop_failed: false,
                 relaunch_pending: false,
