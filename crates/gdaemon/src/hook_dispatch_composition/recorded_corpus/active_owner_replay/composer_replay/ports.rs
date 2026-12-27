@@ -12,7 +12,7 @@ use crate::hook_handlers::{
     composer::{
         agent_ports::{AgentHostServices, AgentPromptEffects},
         compaction_ports::CompactTaskContext,
-        end_ports::{EndDecision, EndRun, EndServices},
+        end_ports::{EndDecision, EndDecisionError, EndRun, EndServices},
         observation_ports::UsageBroadcast,
         provider_recovery::WakeBinding,
         stop_ports::{ProviderResumeWake, StopTerminal},
@@ -305,8 +305,8 @@ impl EndServices for ReplayHost<'_> {
         _: WakeBinding<'a>,
         _: Uuid,
         _: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
-        Box::pin(async { Err(unavailable()) })
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
+        Box::pin(async { Err(EndDecisionError::Unavailable) })
     }
 }
 

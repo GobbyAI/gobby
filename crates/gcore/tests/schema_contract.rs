@@ -21,15 +21,15 @@ fn embedded_assets_publish_a_complete_schema_identity() {
     assert_eq!(identity.latest_asset.version, 518);
     assert_eq!(
         identity.latest_asset.filename,
-        "518_worktree_cleanup_target.sql"
+        "518_pending_session_end.sql"
     );
     assert_eq!(
         identity.latest_asset.checksum,
-        "b5890755dd14f9d96c683534c980f4693753120bcee537c1f991983ba610403b"
+        "17a13817a3c16a8841c724f570071e15a1a6f6e50e254335cf0fa602921cff5d"
     );
     assert_eq!(
         identity.root_hash,
-        "d1c7344dccdc1fdd71643f1b7de3da6faba93d3cf68b6c8101c7ac7da1ceea08"
+        "a43e8eed2b57f970cf51386b4d3e1f9a2ddcbd894102545269ed04e07f45036d"
     );
 
     let _public_runner_type = std::any::type_name::<SchemaRunner<'static>>();

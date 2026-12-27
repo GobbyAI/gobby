@@ -3937,6 +3937,10 @@
       "definition": "uuid|uuid|YES||NEVER"
     },
     {
+      "name": "sessions.pending_session_end",
+      "definition": "jsonb|jsonb|YES||NEVER"
+    },
+    {
       "name": "sessions.project_id",
       "definition": "uuid|uuid|NO||NEVER"
     },
@@ -5819,10 +5823,6 @@
     {
       "name": "worktrees.cleanup_after",
       "definition": "timestamp with time zone|timestamptz|YES||NEVER"
-    },
-    {
-      "name": "worktrees.cleanup_target_branch",
-      "definition": "text|text|YES||NEVER"
     },
     {
       "name": "worktrees.created_at",
@@ -8101,6 +8101,10 @@
       "definition": "CREATE OR REPLACE FUNCTION $schema.resolve_coordination_wait(wait_id text, reply_message_id text DEFAULT NULL::text)\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\nDECLARE\nw coordination_waits%ROWTYPE;\nowner_status text;\nrelease_id text;\nterminal_outcome text;\nBEGIN\nSELECT * INTO w FROM coordination_waits WHERE id = wait_id FOR UPDATE;\nIF NOT FOUND OR w.outcome <> 'waiting' THEN RETURN; END IF;\nSELECT status INTO owner_status FROM sessions WHERE id = w.owner_session_id;\nIF NOT w.reply THEN\nSELECT id INTO release_id FROM inter_session_messages AS message\nWHERE message.from_session = w.owner_session_id\nAND message.to_session = w.waiter_session_id\nAND message.message_type = 'coordination_release'\nAND message.metadata_json::jsonb ->> 'coordination_key' = w.coordination_key\nAND message.sent_at <= w.expires_at\nAND NOT EXISTS (\nSELECT 1 FROM coordination_waits AS previous\nWHERE previous.message_id = message.id::text\nAND previous.id <> w.id\nAND previous.outcome = 'released'\n)\nORDER BY message.sent_at, message.id\nLIMIT 1;\nEND IF;\nterminal_outcome := CASE\nWHEN clock_timestamp() >= w.expires_at THEN 'timeout'\nWHEN w.reply AND reply_message_id IS NOT NULL THEN 'replied'\nWHEN release_id IS NOT NULL THEN 'released'\nWHEN owner_status = ANY(w.statuses) THEN 'status_matched'\nWHEN owner_status IS NULL OR owner_status IN\n('completed', 'cancelled', 'closed', 'expired', 'deleted') THEN 'owner_ended'\nELSE NULL END;\nIF terminal_outcome IS NOT NULL THEN\nUPDATE coordination_waits SET outcome = terminal_outcome,\nmatched_status = CASE WHEN terminal_outcome = 'status_matched' THEN owner_status END,\nmessage_id = CASE WHEN terminal_outcome = 'released' THEN release_id\nWHEN terminal_outcome = 'replied' THEN reply_message_id END,\ncompleted_at = clock_timestamp() WHERE id = wait_id;\nEND IF;\nEND;\n$function$"
     },
     {
+      "name": "$schema.supersede_pending_session_end()",
+      "definition": "CREATE OR REPLACE FUNCTION $schema.supersede_pending_session_end()\n RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nDECLARE\nkeys jsonb;\nBEGIN\nIF OLD.pending_session_end IS NOT NULL AND (\n(OLD.status = 'expired'\nAND NEW.status IS DISTINCT FROM 'expired'\nAND NEW.status IS DISTINCT FROM 'deleted')\nOR NEW.machine_id IS DISTINCT FROM OLD.machine_id\nOR NEW.project_id IS DISTINCT FROM OLD.project_id\nOR NEW.agent_run_id IS DISTINCT FROM OLD.agent_run_id\n) THEN\nkeys := COALESCE(OLD.pending_session_end -> 'superseded_keys', '[]'::jsonb);\nIF jsonb_typeof(OLD.pending_session_end -> 'spool_key') = 'string' THEN\nkeys := keys || jsonb_build_array(OLD.pending_session_end -> 'spool_key');\nEND IF;\nNEW.pending_session_end := CASE WHEN keys = '[]'::jsonb THEN NULL\nELSE jsonb_build_object('superseded_keys', keys) END;\nEND IF;\nRETURN NEW;\nEND;\n$function$"
+    },
+    {
       "name": "$schema.sync_task_claim_interval(p_task_id uuid)",
       "definition": "CREATE OR REPLACE FUNCTION $schema.sync_task_claim_interval(p_task_id uuid)\n RETURNS void\n LANGUAGE plpgsql\nAS $function$\nDECLARE\nv_holder uuid;\nBEGIN\nSELECT CASE WHEN closed_at IS NULL THEN claimed_by_session_id END\nINTO v_holder\nFROM tasks\nWHERE id = p_task_id;\n\nIF v_holder IS NOT NULL AND EXISTS (\nSELECT 1\nFROM task_claim_intervals\nWHERE task_id = p_task_id AND session_id = v_holder AND released_at IS NULL\n) THEN\nRETURN;\nEND IF;\n\nUPDATE task_claim_intervals\nSET released_at = greatest(clock_timestamp(), claimed_at)\nWHERE task_id = p_task_id AND released_at IS NULL;\n\nIF v_holder IS NOT NULL THEN\nINSERT INTO task_claim_intervals (task_id, session_id, claimed_at)\nVALUES (p_task_id, v_holder, clock_timestamp());\nEND IF;\nEND;\n$function$"
     },
@@ -9967,6 +9971,10 @@
     {
       "name": "sessions.sessions_transcript_processing_recovery",
       "definition": "CREATE TRIGGER sessions_transcript_processing_recovery BEFORE UPDATE OF source, transcript_path, external_id, status ON sessions FOR EACH ROW EXECUTE FUNCTION reset_transcript_processing_on_recovery()"
+    },
+    {
+      "name": "sessions.trg_sessions_supersede_pending_end",
+      "definition": "CREATE TRIGGER trg_sessions_supersede_pending_end BEFORE UPDATE OF status, machine_id, project_id, agent_run_id ON sessions FOR EACH ROW EXECUTE FUNCTION supersede_pending_session_end()"
     },
     {
       "name": "tasks.tasks_claim_interval",

@@ -35,8 +35,8 @@
           "baseline_version": 420,
           "baseline_checksum": "e5b08e67d3f5df97cfac96b9b12aac1f4f936a9465220f27b95d6e067e207e3a",
           "latest_version": 518,
-          "latest_checksum": "b5890755dd14f9d96c683534c980f4693753120bcee537c1f991983ba610403b",
-          "assets_root_hash": "d1c7344dccdc1fdd71643f1b7de3da6faba93d3cf68b6c8101c7ac7da1ceea08"
+          "latest_checksum": "17a13817a3c16a8841c724f570071e15a1a6f6e50e254335cf0fa602921cff5d",
+          "assets_root_hash": "a43e8eed2b57f970cf51386b4d3e1f9a2ddcbd894102545269ed04e07f45036d"
         },
         "principal": {
           "kind": "interactive",
