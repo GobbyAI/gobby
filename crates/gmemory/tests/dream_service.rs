@@ -248,7 +248,7 @@ async fn nightly_config_skip_message(values: Option<Value>) -> String {
         "skipped dream invoked the planner"
     );
     result
-        .unwrap_or_else(|error| error.to_string())
+        .expect("configuration unavailability skips the scheduled pass")
         .to_ascii_lowercase()
 }
 

@@ -716,6 +716,7 @@ fn native_memory_backup_custom_relative_path_uses_daemon_checkout() {
     let registered = home.join("registered-checkout");
     let other_checkout = home.join("other-machine-checkout");
     fs::create_dir(&registered).expect("make the registered fixture checkout");
+    fs::create_dir(&other_checkout).expect("make the other machine fixture checkout");
     daemon.execute(
         "INSERT INTO machines (id, hostname, owner_user_id)
          SELECT $1::text::uuid, 'other checkout machine', owner_user_id
