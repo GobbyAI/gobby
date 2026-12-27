@@ -196,7 +196,16 @@ fn droid_unmarked_exec_preserves_legacy_args_and_creates_no_settings() -> Result
 }
 
 const FOREIGN_SESSION: &str = "different-daemon-session-fixture";
-const FOREIGN_PARENT: &str = "different-daemon-parent-fixture";
+const FOREIGN_ENV: [(&str, &str); 8] = [
+    ("GOBBY_SESSION_ID", FOREIGN_SESSION),
+    ("GOBBY_PARENT_SESSION_ID", "different-daemon-parent-fixture"),
+    ("GOBBY_AGENT_RUN_ID", "foreign-run-fixture"),
+    ("GOBBY_PROJECT_ID", "foreign-project-fixture"),
+    ("GOBBY_DAEMON_URL", "http://127.0.0.1:17990"),
+    ("GOBBY_TERMINAL_ID", "foreign-terminal-fixture"),
+    ("GOBBY_AGENT_API_TOKEN", "foreign-token-fixture"),
+    ("SYNTHETIC_DAEMON_ONLY", "foreign-marker-fixture"),
+];
 
 fn fixture_with_ambient_env() -> Result<DroidPlanFixture> {
     let mut fixture = DroidPlanFixture::new(None)?;
@@ -206,25 +215,13 @@ fn fixture_with_ambient_env() -> Result<DroidPlanFixture> {
             "TMPDIR".into(),
             scratch.to_str().context("fixture root")?.into(),
         ),
-        ("GOBBY_SESSION_ID".into(), FOREIGN_SESSION.into()),
-        ("GOBBY_PARENT_SESSION_ID".into(), FOREIGN_PARENT.into()),
-        ("GOBBY_AGENT_RUN_ID".into(), "foreign-run-fixture".into()),
-        ("GOBBY_PROJECT_ID".into(), "foreign-project-fixture".into()),
-        ("GOBBY_DAEMON_URL".into(), "http://127.0.0.1:17990".into()),
-        (
-            "GOBBY_TERMINAL_ID".into(),
-            "foreign-terminal-fixture".into(),
-        ),
-        (
-            "GOBBY_AGENT_API_TOKEN".into(),
-            "foreign-token-fixture".into(),
-        ),
-        (
-            "SYNTHETIC_DAEMON_ONLY".into(),
-            "foreign-marker-fixture".into(),
-        ),
         ("TERM".into(), "xterm-256color".into()),
     ]);
+    fixture.context.ambient.extend(
+        FOREIGN_ENV
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned())),
+    );
     fixture.payload.prompt_transport = None;
     Ok(fixture)
 }
@@ -376,6 +373,7 @@ fn sandbox_protects_daemon_hook_config_without_exporting_its_location() -> Resul
 #[test]
 fn managed_sandboxed_spawn_keeps_only_launch_environment() -> Result<()> {
     let mut fixture = fixture_with_ambient_env()?;
+    fixture.payload.parent_session_id = None;
     let execution = fixture
         .gobby_home
         .join("runtime/managed-executions/fixture");
@@ -387,11 +385,22 @@ fn managed_sandboxed_spawn_keeps_only_launch_environment() -> Result<()> {
         .cache_env
         .insert("GOBBY_MANAGED_EXECUTION_BOOTSTRAP".into(), bootstrap.into());
     let env = prepared_sandbox_env(&fixture)?;
-    assert_eq!(
-        env.get("GOBBY_SESSION_ID").map(String::as_str),
-        Some(fixture.payload.session_id.as_str())
-    );
-    assert!(!env.contains_key("SYNTHETIC_DAEMON_ONLY"));
+    for (key, expected) in [
+        ("GOBBY_SESSION_ID", fixture.payload.session_id.as_str()),
+        ("GOBBY_AGENT_RUN_ID", fixture.payload.run_id.as_str()),
+        ("GOBBY_PROJECT_ID", fixture.payload.project_id.as_str()),
+        ("GOBBY_DAEMON_URL", fixture.context.front_door_url.as_str()),
+    ] {
+        assert_eq!(env.get(key).map(String::as_str), Some(expected), "{key}");
+    }
+    for key in [
+        "SYNTHETIC_DAEMON_ONLY",
+        "GOBBY_PARENT_SESSION_ID",
+        "GOBBY_TERMINAL_ID",
+        "GOBBY_AGENT_API_TOKEN",
+    ] {
+        assert!(!env.contains_key(key), "{key} must be absent");
+    }
     assert_eq!(
         env.get("GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
             .map(String::as_str),
@@ -401,6 +410,57 @@ fn managed_sandboxed_spawn_keeps_only_launch_environment() -> Result<()> {
         env.get("ZDOTDIR").map(Path::new),
         Some(execution.join("assets").as_path())
     );
+    Ok(())
+}
+
+#[test]
+fn sandboxed_spawn_never_exports_planted_ambient_values() -> Result<()> {
+    let fixture = fixture_with_ambient_env()?;
+    let env = prepared_sandbox_env(&fixture)?;
+    let contaminated_keys: Vec<_> = env
+        .iter()
+        .filter(|(_, value)| {
+            FOREIGN_ENV
+                .iter()
+                .any(|(_, foreign)| value.contains(*foreign))
+        })
+        .map(|(key, _)| key)
+        .collect();
+    assert!(
+        contaminated_keys.is_empty(),
+        "foreign values in: {contaminated_keys:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn sandboxed_spawn_exports_home_and_path() -> Result<()> {
+    let fixture = fixture_with_ambient_env()?;
+    let env = prepared_sandbox_env(&fixture)?;
+    assert_eq!(
+        env.get("HOME").map(Path::new),
+        Some(fixture.context.home.as_path())
+    );
+    let path = env.get("PATH").context("launch PATH")?;
+    assert!(std::env::split_paths(path).any(|part| part == Path::new(&fixture.context.path_env)));
+    Ok(())
+}
+
+#[test]
+fn sandboxed_spawn_refuses_missing_path() -> Result<()> {
+    let mut fixture = fixture_with_ambient_env()?;
+    fixture.context.ambient.remove("PATH");
+    let failure = prepare(
+        &fixture.gobby_home,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.workspace,
+    )
+    .err()
+    .context("sandboxed spawn must refuse missing PATH")?;
+    assert_eq!(failure.reason, ExitReason::PrepareFailed);
+    assert_eq!(failure.detail, "sandboxed spawn requires PATH");
     Ok(())
 }
 
