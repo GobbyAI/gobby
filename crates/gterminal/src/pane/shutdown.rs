@@ -46,7 +46,8 @@ pub(crate) fn shutdown_pane_processes(
     child_pid: u32,
     child_wait_completed: Option<&AtomicBool>,
 ) {
-    if child_pid == 0 {
+    let reaped = || child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if child_pid == 0 || reaped() {
         return;
     }
 
@@ -71,6 +72,11 @@ pub(crate) fn shutdown_pane_processes(
             std::time::Duration::from_millis(250),
         ),
     ] {
+        // Once reaped, the pid may name another process. A reap between this
+        // check and the signal leaves a window of microseconds.
+        if reaped() {
+            pids.retain(|pid| *pid != child_pid);
+        }
         crate::platform::signal_processes(&pids, signal);
         if wait_for_processes_to_exit(&pids, child_pid, child_wait_completed, grace) {
             info!(
