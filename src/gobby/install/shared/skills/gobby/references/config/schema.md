@@ -19,5 +19,7 @@ If a key is absent, inspect its owning capability and installed version instead
 of inventing a setter or writing a storage row. HTTP `GET /api/config/schema`
 is the corresponding operator/client route. See
 [runtime configuration](../../../../../../../../docs/guides/configuration.md#runtime-configuration).
+The [configuration key reference](../../../../../../../../docs/guides/configuration-keys.md#exact-keys)
+lists registry keys and patterns, defaults, and allowed values.
 
-_Version: 1.0.0_
+_Version: 1.0.1_

@@ -45,7 +45,7 @@ fn repository() -> Result<TempDir> {
     Ok(repo)
 }
 
-fn divergent_checkout() -> Result<TempDir> {
+pub(super) fn divergent_checkout() -> Result<TempDir> {
     let repo = repository()?;
     let root = repo.path();
     let path = root.join("conflict.txt");

@@ -137,45 +137,58 @@ jobs:
         with:
           version: 0.16.0
 
-      - name: Test (gobby-daemon)
+      - name: Prepare daemon test schema and fixtures
         run: |
           GOBBY_DATABASE_URL="$DATABASE_URL" cargo run -p gobby-daemon --bin gdaemon -- schema apply
           cargo build -p gobby-daemon --example backend_supervisor_fixture --example no_worker_serve_fixture
-          cargo nextest run --profile ci -p gobby-daemon
+
+      - name: Test (gobby-daemon)
+        id: daemon-tests
+        run: cargo nextest run --profile ci -p gobby-daemon
 
       # gobby-terminal: Zig-free default-features gate, then vt-engine, then the
-      # default-features Windows cross lint
+      # default-features Windows cross lint. Once daemon tests have run, each
+      # downstream step can report its own result.
       - name: Clippy (gobby-terminal)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo clippy -p gobby-terminal --all-targets -- -D warnings
 
       - name: Test (gobby-terminal)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo nextest run --profile ci -p gobby-terminal
 
       # gobby-client: clippy is Zig-free; its tests run after the Zig setup
       - name: Clippy (gobby-client)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo clippy -p gobby-client --all-targets -- -D warnings
 
       # gobby-mcp: Zig-free stdio wrapper over gobby-core; no terminal host deps
       - name: Clippy (gobby-mcp)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo clippy -p gobby-mcp --all-targets -- -D warnings
 
       - name: Test (gobby-mcp)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo nextest run --profile ci -p gobby-mcp
 
-      - name: Clippy (gobby-terminal, vt-engine)
-        run: cargo clippy -p gobby-terminal --features vt-engine --all-targets -- -D warnings
+      - name: Clippy (gobby-terminal, vt-engine and test-seams)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
+        run: cargo clippy -p gobby-terminal --features vt-engine,test-seams --all-targets -- -D warnings
 
-      - name: Test (gobby-terminal, vt-engine)
-        run: cargo nextest run --profile ci -p gobby-terminal --features vt-engine
+      - name: Test (gobby-terminal, vt-engine and test-seams)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
+        run: cargo nextest run --profile ci -p gobby-terminal --features vt-engine,test-seams
 
       # After Zig: frame_source_live builds and drives a vt-engine gterm host.
       - name: Test (gobby-client)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo nextest run --profile ci -p gobby-client
 
       # Windows cross lints default features only: the vendored libghostty-vt zig
       # build can't find the msvc stdlib.h on this runner. #22447 restores
       # vt-engine for this target after 1.0.
       - name: Clippy (gobby-terminal, Windows cross, default features)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: |
           rustup target add x86_64-pc-windows-msvc
           cargo clippy -p gobby-terminal --target x86_64-pc-windows-msvc --all-targets -- -D warnings

@@ -510,6 +510,59 @@ async fn fanout_preserves_selection_and_frame_order() {
     );
 }
 
+#[tokio::test]
+async fn publish_where_allows_a_selector_to_read_the_broker() {
+    let broker = BroadcastBroker::default();
+    let mut client = connect(&broker, 1, EntryMode::Direct, false);
+    let (finished, published) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        broker.publish_where(&batch(&["selected"]), &|_| broker.connection_count() == 1);
+        finished.send(()).unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(2), published)
+        .await
+        .expect("selector must be able to read the broker")
+        .expect("publisher finished");
+    let frame = tokio::time::timeout(Duration::from_secs(2), client.rx.recv())
+        .await
+        .expect("selected client receives the frame")
+        .unwrap();
+    assert_eq!(texts(&[frame]), ["selected"]);
+}
+
+#[tokio::test]
+async fn publish_where_skips_a_registration_replaced_during_selection() {
+    let broker = BroadcastBroker::default();
+    let old = connect(&broker, 1, EntryMode::Direct, false);
+    let runtime = tokio::runtime::Handle::current();
+    let (replacement, mut replacements) = unbounded_channel();
+    let (finished, published) = tokio::sync::oneshot::channel();
+    let publisher = broker.clone();
+    std::thread::spawn(move || {
+        let _runtime = runtime.enter();
+        publisher.publish_where(&batch(&["selected for old registration"]), &|_| {
+            publisher.disconnect(&old.registration);
+            replacement
+                .send(connect(&publisher, 1, EntryMode::Direct, false))
+                .unwrap_or_else(|_| panic!("test must retain the replacement receiver"));
+            true
+        });
+        finished.send(()).unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(2), published)
+        .await
+        .expect("selector must be able to replace the registration")
+        .expect("publisher finished");
+
+    let mut client = replacements.try_recv().expect("replacement registered");
+    broker.reply(&client.registration, batch(&["direct reply"]));
+    let first = tokio::time::timeout(Duration::from_secs(2), client.rx.recv())
+        .await
+        .expect("replacement receives a direct reply")
+        .unwrap();
+    assert_eq!(texts(&[first]), ["direct reply"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn acknowledgement_precedes_newly_selected_events() {
     let broker = BroadcastBroker::default();

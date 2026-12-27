@@ -84,7 +84,15 @@ async fn release_composer(
             "error_code": "self_release",
         }));
     }
-    match owner.0.release(&session_id, caller).await {
+    match owner
+        .0
+        .release_verified(
+            &session_id,
+            caller,
+            crate::composer::VerifiedComposerCaller::from_context(&ctx),
+        )
+        .await
+    {
         Ok(terminal_id) => {
             Ok(json!({"success": true, "session_id": session_id, "terminal_id": terminal_id}))
         }

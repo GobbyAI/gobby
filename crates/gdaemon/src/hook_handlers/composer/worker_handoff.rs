@@ -5,8 +5,7 @@
 //! Every hop is infallible: a failed or lost hop logs one fixed warning, and the hook
 //! still answers.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -17,12 +16,13 @@ use gobby_workflows::event::HookEvent;
 
 use super::provider_recovery::WakeBinding;
 use crate::front_door::hook_execution::lanes::WorkerHandoff;
-use crate::lifecycle::{worker_handshake::WorkerChannel, worker_ops::WorkerOps};
+use crate::lifecycle::{
+    worker_handshake::WorkerChannel,
+    worker_ops::{QUEUE_FULL, WorkerOps},
+};
 
-/// The worker op every hop sends.
-pub const HANDOFF_DELIVERY_OP: &str = "handoff_delivery";
-
-/// The one warning a failed hop logs; it never carries the worker's error text.
+/// The one warning a failed hop logs, unless a full queue refused it; it never carries the
+/// worker's error text.
 pub const HOP_FAILED_WARNING: &str = "Python handoff delivery hop did not complete";
 
 /// The `set_handoff` result keys Python's completion classifier reads.
@@ -81,7 +81,8 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpsHandoff<'_, C> {
         self.hop("codex_compact_watch", binding, no_tool()).await;
     }
 
-    /// Send one request; anything but a bool reply logs the fixed warning. No retry.
+    /// Send one request; anything but a bool reply logs the fixed warning, except a full queue,
+    /// which the worker call has already logged. No retry once the request is sent.
     async fn hop(&self, entry: &str, binding: WakeBinding<'_>, tool: [Value; 4]) {
         let [mcp_server, mcp_tool, tool_output, tool_outcome] = tool;
         let deadline = self.deadline.min(Instant::now() + HOP_DEADLINE);
@@ -97,13 +98,16 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpsHandoff<'_, C> {
             "tool_output": tool_output,
             "tool_outcome": tool_outcome,
         });
-        let answered = self
-            .worker
-            .under_lease(self.pool)
-            .invoke(HANDOFF_DELIVERY_OP, params, deadline)
-            .await
-            .is_ok_and(|reply| reply.is_boolean());
-        if !answered {
+        let answered_or_logged = if let Some(worker) = self.worker.under_lease(self.pool).current()
+        {
+            match worker.invoke_handoff_delivery(params, deadline).await {
+                Ok(reply) => reply.is_boolean(),
+                Err((_, class)) => class == QUEUE_FULL,
+            }
+        } else {
+            false
+        };
+        if !answered_or_logged {
             tracing::warn!("{HOP_FAILED_WARNING}");
         }
     }

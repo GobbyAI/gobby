@@ -4,10 +4,11 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
 use super::{CompiledRuleSource, DriverStore, NativeRuleDriver};
-use crate::condition::helpers::paths::PathHost;
+use crate::condition::helpers::paths::{PathHost, PlanConversation};
 use crate::engine::driver::{
     BlockingBudget, DriverError, DriverInput, DriverOutcome, StopAnalysisHost,
 };
+use crate::event::HookEvent;
 
 /// The event data key the plan write helper falls back to.
 const CANONICAL_FILE_PATH: &str = "canonical_file_path";
@@ -55,6 +56,15 @@ impl DeliveryPaths {
             plan_canonical_file_path: None,
             ..host.clone()
         })
+    }
+
+    /// A web chat does not pass its provider's conversation id yet, so it owns no plan file
+    /// that is kept by conversation.
+    pub(super) fn written_by(mut self, event: &HookEvent) -> Self {
+        if event.metadata.get("session_type").and_then(Value::as_str) == Some("web_chat") {
+            self.0.plan_conversation = PlanConversation::Unknown;
+        }
+        self
     }
 
     /// Normalize one pass's data and lend the host with the canonical file path that this

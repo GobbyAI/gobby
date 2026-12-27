@@ -126,6 +126,14 @@ impl AfterToolPorts for Recorder {
         self.step("adopt", format!("adopt {job_tree:?}"))
     }
 
+    async fn mark_credit_owed(
+        &self,
+        _event: &HookEvent,
+        _session_id: &str,
+    ) -> Result<(), HandlerError> {
+        Ok(())
+    }
+
     async fn release_worktree_edit_calls(
         &self,
         _event: &HookEvent,
@@ -384,29 +392,20 @@ async fn gobby_tool_output_is_not_scanned() {
 
 #[tokio::test]
 async fn guarded_step_failures_continue_the_body() {
-    for step in [
-        "track",
-        "handoff",
-        "shell_writes",
-        "file_mutation",
-        "adopt",
-        "finish_git",
-    ] {
+    for step in ["track", "handoff", "file_mutation", "finish_git"] {
         let ports = Recorder::shell().failing(step);
         let response = after_tool(&mut bash_event(), &ports).await;
 
         assert_plain_allow(response);
-        let mut expected = BASH_ORDER.to_vec();
-        if step == "shell_writes" {
-            expected.retain(|call| *call != "adopt Some(\"fixture-tree\")");
-        }
-        assert_eq!(ports.calls(), expected, "{step}");
+        assert_eq!(ports.calls(), BASH_ORDER, "{step}");
     }
 }
 
+/// RED: a lost file credit is swallowed. The call is completed first, then the hook fails, so that
+/// a replay can credit the files.
 #[tokio::test]
-async fn unguarded_step_failures_end_the_body() {
-    for (step, last) in [("normalize", 4), ("job_tree", 5), ("bindings", 10)] {
+async fn a_failed_file_credit_fails_the_hook_after_the_completion() {
+    for step in ["job_tree", "shell_writes", "adopt"] {
         let ports = Recorder::shell().failing(step);
         let response = after_tool(&mut bash_event(), &ports).await;
 
@@ -417,7 +416,33 @@ async fn unguarded_step_failures_end_the_body() {
             }),
             "{step}",
         );
-        assert_eq!(ports.calls(), BASH_ORDER[..=last], "{step}");
+        let mut expected = BASH_ORDER.to_vec();
+        if step != "adopt" {
+            expected.retain(|call| *call != "adopt Some(\"fixture-tree\")");
+        }
+        if step == "job_tree" {
+            expected.retain(|call| *call != "shell_writes Some(\"fixture-tree\")");
+        }
+        assert_eq!(ports.calls(), expected, "{step}");
+    }
+}
+
+#[tokio::test]
+async fn unguarded_step_failures_fail_the_hook_after_the_completion() {
+    for (step, last) in [("normalize", 4), ("bindings", 9)] {
+        let ports = Recorder::shell().failing(step);
+        let response = after_tool(&mut bash_event(), &ports).await;
+
+        assert_eq!(
+            response,
+            Err(HandlerError::Handler {
+                message: format!("{step} failed"),
+            }),
+            "{step}",
+        );
+        let mut expected = BASH_ORDER[..=last].to_vec();
+        expected.push("bindings fixture-platform-session");
+        assert_eq!(ports.calls(), expected, "{step}");
     }
 }
 
@@ -437,6 +462,7 @@ impl io::Write for LogOutput {
 #[tokio::test]
 async fn shell_write_failures_log_one_fixed_line_without_the_error() {
     for (step, text) in [
+        ("job_tree", "Failed to attribute worktree shell writes"),
         ("shell_writes", "Failed to attribute worktree shell writes"),
         ("adopt", "Failed to adopt shell writes to claimed tasks"),
     ] {
@@ -454,7 +480,7 @@ async fn shell_write_failures_log_one_fixed_line_without_the_error() {
         let response = after_tool(&mut bash_event(), &ports).await;
         drop(guard);
 
-        assert_plain_allow(response);
+        assert!(response.is_err(), "{step}: {response:?}");
         let logged = String::from_utf8(output.0.lock().expect("log").clone()).expect("utf-8 log");
         let lines: Vec<&str> = logged.lines().collect();
         assert_eq!(lines.len(), 1, "{step}: {logged}");
@@ -468,7 +494,7 @@ async fn shell_write_failures_log_one_fixed_line_without_the_error() {
 }
 
 #[tokio::test]
-async fn failed_edit_call_release_ends_the_body() {
+async fn failed_edit_call_release_fails_the_hook_after_closing_the_call() {
     let ports = Recorder::default().failing("release");
     let response = after_tool(&mut after_tool_event("Edit", json!({})), &ports).await;
 
@@ -478,24 +504,37 @@ async fn failed_edit_call_release_ends_the_body() {
             message: "release failed".into(),
         }),
     );
-    assert_eq!(ports.calls().last().map(String::as_str), Some("release"));
+    let calls = ports.calls();
+    assert!(
+        calls.ends_with(&["release".to_owned(), format!("bindings {SESSION}")]),
+        "{calls:?}"
+    );
 }
 
 #[tokio::test]
-async fn failed_git_operation_deferral_ends_the_body() {
-    let ports = Recorder::shell().failing("defer_git");
-    let response = after_tool(&mut receipt_event(), &ports).await;
+async fn failed_background_steps_fail_the_hook_after_the_completion() {
+    for (step, tree) in [
+        ("job_tree", "None"),
+        ("defer_git", "Some(\"fixture-tree\")"),
+    ] {
+        let ports = Recorder::shell().failing(step);
+        let response = after_tool(&mut receipt_event(), &ports).await;
 
-    assert_eq!(
-        response,
-        Err(HandlerError::Handler {
-            message: "defer_git failed".into(),
-        }),
-    );
-    let calls = ports.calls();
-    assert!(
-        calls
-            .last()
-            .is_some_and(|call| call.starts_with("defer_git "))
-    );
+        assert_eq!(
+            response,
+            Err(HandlerError::Handler {
+                message: format!("{step} failed"),
+            }),
+            "{step}",
+        );
+        let calls = ports.calls();
+        assert_eq!(
+            calls[calls.len() - 2..],
+            [
+                format!("defer_git fixture-execution Some(\"fixture-job\") {tree}"),
+                "bindings fixture-platform-session".to_owned(),
+            ],
+            "{step}",
+        );
+    }
 }

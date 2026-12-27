@@ -24,7 +24,7 @@ use crate::mutate::{
 use crate::ports::TerminalBinding;
 use crate::store::{SELECT_SESSIONS, session_row};
 
-/// Registration serves terminal sessions; web chat creates its own rows.
+/// The session type for terminal registration.
 const TERMINAL: &str = "terminal";
 const MAX_PARENT_CHAIN_DEPTH: usize = 1000;
 
@@ -78,7 +78,7 @@ pub async fn refresh_machine_ingress(
 const OPERATOR_CLAIM_HOLD: &str = "operator_claim_hold";
 
 /// Python's `LIVE_SESSION_STATUSES`.
-pub(crate) const LIVE_STATUSES: [&str; 8] = [
+pub const LIVE_STATUSES: [&str; 8] = [
     "active",
     "paused",
     "waiting",
@@ -209,6 +209,36 @@ pub async fn register_session_in(
             .await?
             .row,
     )
+}
+
+/// The fields of a fresh browser conversation, before its provider attaches a runtime.
+pub struct WebChatRegistration<'a> {
+    pub machine_id: Uuid,
+    pub project_id: Uuid,
+    pub source: &'a str,
+    pub model: Option<&'a str>,
+    pub is_local: bool,
+    pub sandbox_policy_hash: &'a str,
+}
+
+/// Allocate the project sequence and insert a fresh web-chat session in the caller's transaction.
+pub async fn register_web_chat_in(
+    tx: &Transaction<'_>,
+    registration: WebChatRegistration<'_>,
+) -> Result<Uuid, TransactionError> {
+    let sequence = allocate_sequence(tx, registration.project_id).await?;
+    let id = Uuid::new_v4();
+    let external = format!("web-chat-bootstrap:{}", Uuid::new_v4());
+    tx.execute(
+        "INSERT INTO sessions (id, external_id, machine_id, project_id, source, model,
+             is_local, sandbox_enabled, sandbox_policy_hash, seq_num, session_type, status,
+             agent_depth, had_edits, message_count, turn_count, tool_call_count)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, $8, $9, 'web_chat', 'active', 0, FALSE, 0, 0, 0)",
+        &[&id, &external, &registration.machine_id, &registration.project_id,
+          &registration.source, &registration.model, &registration.is_local,
+          &registration.sandbox_policy_hash, &sequence],
+    ).await?;
+    Ok(id)
 }
 
 /// Run a registration's whole transaction once more when its session row went while it waited

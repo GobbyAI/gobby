@@ -18,6 +18,18 @@ use crate::periodic::registry::{GroupOrigin, GroupSpec, Registry, SegmentSpec};
 
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
 
+const OBS_HELD_BACK: &[(&str, &str)] = &[
+    ("metrics-cleanup", "tool-metrics-cleanup"),
+    ("metrics-archive", "metrics-archive"),
+    ("span-cleanup", "span-cleanup"),
+    (
+        "unmodeled-observation-cleanup",
+        "unmodeled-observation-cleanup",
+    ),
+    ("metric-snapshot", "metric-snapshot"),
+    ("resource-monitor", "resource-monitor"),
+];
+
 /// The steps, by group and name, that are registered and held back: each predicate refuses its
 /// own cut. `terminal-run-sessions` waits for a production host terminal. The three cleanup steps
 /// wait for `CP-WAVE2-CUT`. Whoever activates a held step removes it from this list.
@@ -26,6 +38,11 @@ const HELD_BACK: &[(&str, &str)] = &[
     ("zombie-message-cleanup", "zombie-message-cleanup"),
     ("comms-message-cleanup", "delivered-mailbox-retention"),
     ("session-expire", "prompt-file-cleanup"),
+    ("expired-isolation-cleanup", "expired-worktrees"),
+    ("expired-isolation-cleanup", "expired-clones"),
+    ("expired-isolation-cleanup", "remote-workspace-expiry"),
+    ("expired-isolation-cleanup", "missing-isolation-records"),
+    ("expired-isolation-cleanup", "isolation-registry-reconcile"),
 ];
 
 fn slots(value: &Value) -> Vec<String> {
@@ -443,7 +460,9 @@ fn native_cuts_match_the_loop_list() {
             ));
         }
         let active = (cut.active)(cut.id, &context);
-        if active == HELD_BACK.contains(&(entry.group, entry.step)) {
+        let key_parts = (entry.group, entry.step);
+        let held_back = HELD_BACK.contains(&key_parts) || OBS_HELD_BACK.contains(&key_parts);
+        if active == held_back {
             failures.push(format!(
                 "{key}: predicate answers {active} for its declared cut {:?}",
                 cut.id

@@ -1,6 +1,6 @@
 name: expand-task
 type: pipeline
-version: "2.1.0"
+version: "2.2.0"
 description: |
   Canonical task-expansion pipeline.
 
@@ -36,6 +36,11 @@ inputs:
     type: boolean
     default: false
     description: "Force plan coverage after validation; contract-plan runs always get it"
+  tdd_skills:
+    type: array
+    default:
+      - test-driven-development
+    description: "Installed skill defaults for leaves whose manifest requires TDD"
   qa_provider:
     type: string
     default: null

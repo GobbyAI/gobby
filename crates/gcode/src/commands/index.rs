@@ -435,6 +435,7 @@ pub(crate) fn run_index_locked_with_hold(
     request: IndexRequest,
     mut hold: Option<SnapshotHold>,
 ) -> anyhow::Result<RunIndexLockedOutput> {
+    ctx.admit_index_effect()?;
     if let Some(hold) = &mut hold {
         hold.ensure(None)?;
     }
@@ -494,6 +495,7 @@ pub(crate) fn run_index_locked_with_hold(
                 ctx,
                 repair_scope.as_deref(),
             ));
+        ctx.admit_index_effect()?;
         return Ok(RunIndexLockedOutput::IndexOnly(Box::new(outcome)));
     }
 
@@ -522,6 +524,7 @@ pub(crate) fn run_index_locked_with_hold(
     outcome
         .degraded
         .extend(hotspot_snapshot::refresh_after_index(ctx));
+    ctx.admit_index_effect()?;
     let payload = sync_projections_payload(&outcome, projections);
     Ok(RunIndexLockedOutput::Projections(Box::new(payload)))
 }

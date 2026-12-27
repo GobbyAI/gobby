@@ -1,0 +1,84 @@
+{
+  "expiry": {
+    "intervals": [
+      60
+    ],
+    "rows": {
+      "at-cutoff": {
+        "execution": "waiting_approval",
+        "step": {
+          "error": null,
+          "status": "waiting_approval"
+        }
+      },
+      "newer": {
+        "execution": "waiting_approval",
+        "step": {
+          "error": null,
+          "status": "waiting_approval"
+        }
+      },
+      "older": {
+        "execution": "cancelled",
+        "step": {
+          "error": "Approval timed out",
+          "status": "failed"
+        }
+      },
+      "oldest-failed-write": {
+        "execution": "waiting_approval",
+        "step": {
+          "error": null,
+          "status": "waiting_approval"
+        }
+      }
+    }
+  },
+  "heartbeat": {
+    "claims_retained": {
+      "live-owner": true,
+      "stopped-owner": false
+    },
+    "executions": {
+      "at-cutoff": {
+        "outputs": null,
+        "status": "running",
+        "touched": false
+      },
+      "newer-running": {
+        "outputs": null,
+        "status": "running",
+        "touched": false
+      },
+      "older-pending": {
+        "outputs": {
+          "error": "Heartbeat: pipeline execution never started"
+        },
+        "status": "failed",
+        "touched": true
+      },
+      "older-running-dead": {
+        "outputs": {
+          "error": "Heartbeat: execution stalled with no alive agents"
+        },
+        "status": "failed",
+        "touched": true
+      },
+      "older-running-live": {
+        "outputs": null,
+        "status": "running",
+        "touched": true
+      }
+    },
+    "outcomes": [
+      "failed",
+      "failed",
+      "recovered"
+    ],
+    "running": 3,
+    "stale_task_candidates": 2,
+    "stale_tasks_recovered": 1,
+    "stalled_failed": 2
+  },
+  "version": 1
+}

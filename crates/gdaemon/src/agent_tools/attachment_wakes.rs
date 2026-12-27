@@ -125,7 +125,9 @@ pub(crate) async fn dispatch_live_wakes<C: WorkerChannel + Send + 'static>(
             .invoke_notice_wake(NoticeWakeOp::Submit, params, deadline)
             .await
     } else {
-        client.invoke("submit_live_wakes", params, deadline).await
+        client
+            .invoke_bounded_with_place("submit_live_wakes", params, deadline)
+            .await
     };
     let result = submission.map_err(|error| match error {
         OpError::Unwritten | OpError::NotServing | OpError::UnknownCommand => {
@@ -157,7 +159,7 @@ pub(crate) async fn dispatch_live_wakes<C: WorkerChannel + Send + 'static>(
                 .await
         } else {
             client
-                .invoke("poll_live_wakes", params, poll_deadline)
+                .poll_bounded("poll_live_wakes", params, poll_deadline)
                 .await
         }
         .map_err(|error| match error {

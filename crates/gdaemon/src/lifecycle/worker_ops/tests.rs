@@ -6,7 +6,7 @@
 //! send.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -19,6 +19,9 @@ use tokio::time::Instant;
 use super::*;
 use crate::lifecycle::worker_exchange::{ExchangeDriver, QUEUE_DEPTH, UNADMITTED_BOUND};
 use crate::lifecycle::worker_handshake::{ChannelError, WORKER_PROTOCOL_VERSION, WorkerSession};
+
+#[path = "tests/short_callers.rs"]
+mod short_callers;
 
 const GENERATION: u64 = 7;
 const PROBE_OP: &str = "probe.op";
@@ -42,8 +45,12 @@ pub(crate) enum Answer {
     MissingResult,
     /// A result envelope, once the gate gives a permit.
     Held(Value),
+    /// An error envelope, once the gate gives a permit.
+    HeldError(&'static str, &'static str),
     /// The frame is read and never answered.
     Wedged,
+    /// The frame receipt is timestamped and never answered.
+    TimestampedWedge(Arc<OnceLock<Instant>>),
     /// The frame is answered with bytes that are no reply envelope.
     Malformed,
 }
@@ -116,18 +123,21 @@ impl WorkerChannel for FakeWorker {
                 .pop_front()
                 .unwrap_or(Answer::Reply(Value::Null))
         };
+        if matches!(&answer, Answer::Held(_) | Answer::HeldError(_, _)) {
+            let permit = self.gate.acquire().await.expect("the gate stays open");
+            permit.forget();
+        }
         let result = match answer {
-            Answer::Reply(payload) => payload,
-            Answer::Held(payload) => {
-                let permit = self.gate.acquire().await.expect("the gate stays open");
-                permit.forget();
-                payload
-            }
+            Answer::Reply(payload) | Answer::Held(payload) => payload,
             Answer::Wedged => return std::future::pending().await,
+            Answer::TimestampedWedge(received) => {
+                received.set(Instant::now()).expect("one frame receipt");
+                return std::future::pending().await;
+            }
             Answer::Lost => return Err(ChannelError),
             Answer::MissingResult => return Ok(envelope(generation, &operation_id, None)),
             Answer::Malformed => return Ok(b"not json".to_vec()),
-            Answer::Error(code, message) => {
+            Answer::Error(code, message) | Answer::HeldError(code, message) => {
                 return Ok(envelope(
                     generation,
                     &operation_id,
@@ -149,6 +159,12 @@ pub(crate) struct Rig {
     pub(crate) ops: WorkerOpClient<FakeWorker>,
     pub(crate) stop: StopFlag,
     pub(crate) retires: mpsc::UnboundedReceiver<Retire>,
+}
+
+impl Rig {
+    pub(crate) fn queued_requests(&self) -> usize {
+        self.ops.client.queued_for_test()
+    }
 }
 
 pub(crate) fn rig(answers: impl IntoIterator<Item = Answer>) -> Rig {
@@ -201,7 +217,7 @@ async fn turns_until(ready: impl Fn() -> bool) -> bool {
     ready()
 }
 
-async fn settle() {
+pub(crate) async fn settle() {
     for _ in 0..TURNS {
         yield_now().await;
     }
@@ -975,6 +991,63 @@ pub(crate) async fn call_around_loss<T>(
     };
     assert_eq!(busy.await.expect("the busy call ends"), Ok(Value::Null));
     (answer, rig.worker.ops().split_off(1))
+}
+
+/// Takes every place in the queue behind one frame in flight. The rig's next answer must be held.
+pub(crate) async fn fill_queue(rig: &Rig) {
+    let sent = rig.worker.ops().len();
+    drop(spawn_invoke(&rig.ops, PROBE_OP, FAR));
+    assert!(turns_until(|| rig.worker.ops().len() == sent + 1).await);
+    for _ in 0..QUEUE_DEPTH {
+        queue_one(rig).await;
+    }
+    assert!(refuses_a_place(rig), "every place is taken");
+}
+
+/// Queues one more call and leaves it there.
+pub(crate) async fn queue_one(rig: &Rig) {
+    drop(spawn_invoke(&rig.ops, PROBE_OP, FAR));
+    settle().await;
+}
+
+/// Whether the exchange refuses a call at once because no place is free.
+pub(crate) fn refuses_a_place(rig: &Rig) -> bool {
+    let call = rig.ops.invoke(PROBE_OP, json!({}), Instant::now() + FAR);
+    futures_util::FutureExt::now_or_never(call) == Some(Err(OpError::Unwritten))
+}
+
+/// Answers for the calls [`fill_queue`] makes, then `rest` for the call under test.
+pub(crate) fn behind_a_full_queue(rest: impl IntoIterator<Item = Answer>) -> Vec<Answer> {
+    let mut answers = vec![Answer::Held(Value::Null)];
+    answers.extend(vec![Answer::Reply(Value::Null); QUEUE_DEPTH]);
+    answers.extend(rest);
+    answers
+}
+
+/// The ops the worker was sent, without the calls that filled the queue.
+pub(crate) fn call_ops(rig: &Rig) -> Vec<String> {
+    let mut ops = rig.worker.ops();
+    ops.retain(|op| op != PROBE_OP);
+    ops
+}
+
+/// Runs `call` on a full queue, checks that it waits for a place, then runs `then` and frees the
+/// worker. Returns the call's answer and the ops the worker was sent for it.
+pub(crate) async fn call_behind_a_full_queue<T>(
+    rig: &Rig,
+    then: impl FnOnce(),
+    call: impl Future<Output = T>,
+) -> (T, Vec<String>) {
+    fill_queue(rig).await;
+    let mut call = std::pin::pin!(call);
+    let early = tokio::time::timeout(Duration::from_millis(200), call.as_mut()).await;
+    assert!(early.is_err(), "a full queue refused the call");
+    then();
+    rig.worker.release();
+    let answer = call.await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    settle().await;
+    (answer, call_ops(rig))
 }
 
 /// Runs `call` until it waits for `table`, then `lose`s the lease and lets it go on.

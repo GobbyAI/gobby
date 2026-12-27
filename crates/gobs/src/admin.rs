@@ -1,5 +1,5 @@
 //! The native observability reads: `/api/admin/config`, `/api/admin/stats`,
-//! `/api/admin/tokens/timeseries`, `/api/admin/usage`, `/api/metrics/current`,
+//! `/api/admin/tokens/timeseries`, `/api/admin/usage`, `/api/admin/usage/ledger`, `/api/metrics/current`,
 //! `/api/metrics/snapshots`, `/api/traces`, `/api/traces/{trace_id}`,
 //! `/api/observations/unmodeled` and `/api/admin/status`.
 //!
@@ -9,6 +9,7 @@
 //! Python serves every row. The status reports the whole daemon, so a confined caller is
 //! refused there too (ruling 3067013c), where Python serves it.
 
+mod ledger;
 mod metrics;
 mod observations;
 mod query;
@@ -16,6 +17,8 @@ mod stats;
 mod status_route;
 mod tokens;
 mod traces;
+
+pub use metrics::collect_current_metrics;
 
 use std::sync::Arc;
 
@@ -36,6 +39,7 @@ const CONFIG: &str = "/api/admin/config";
 const STATS: &str = "/api/admin/stats";
 const TIMESERIES: &str = "/api/admin/tokens/timeseries";
 const USAGE: &str = "/api/admin/usage";
+const LEDGER: &str = "/api/admin/usage/ledger";
 const CURRENT: &str = "/api/metrics/current";
 const SNAPSHOTS: &str = "/api/metrics/snapshots";
 const TRACES: &str = "/api/traces";
@@ -60,6 +64,7 @@ pub(crate) const CLAIMS: &[RouteClaim] = &[
     get(PathMatch::Exact(STATS)),
     get(PathMatch::Exact(TIMESERIES)),
     get(PathMatch::Exact(USAGE)),
+    get(PathMatch::Exact(LEDGER)),
     get(PathMatch::Exact(CURRENT)),
     get(PathMatch::Exact(SNAPSHOTS)),
     get(PathMatch::Exact(TRACES)),
@@ -138,7 +143,14 @@ pub(crate) async fn serve(state: Option<&AdminState>, request: Request<Body>) ->
         STATS => stats::serve(state.pool.as_deref(), reach, &pairs).await,
         TIMESERIES => tokens::timeseries(state.pool.as_deref(), reach, &pairs).await,
         USAGE => tokens::usage(state.pool.as_deref(), reach, &pairs).await,
-        CURRENT => metrics::current(state.started),
+        LEDGER => ledger::serve(state.pool.as_deref(), &parts, &pairs).await,
+        CURRENT => {
+            let started = state
+                .ctx
+                .extension::<crate::MetricsStarted>()
+                .map_or(state.started, |started| started.0);
+            metrics::current(started)
+        }
         SNAPSHOTS => metrics::snapshots(state.pool.as_deref(), &pairs).await,
         TRACES => traces::list(state.pool.as_deref(), reach, &pairs).await,
         UNMODELED => observations::unmodeled(state.pool.as_deref(), reach, &pairs).await,

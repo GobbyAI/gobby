@@ -226,31 +226,55 @@ pub(crate) async fn write_session_usage(
     session_id: Uuid,
     usage: &HookUsage<'_>,
 ) -> Result<u64, TransactionError> {
-    if [
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.cache_creation_tokens,
-        usage.cache_read_tokens,
-    ]
-    .into_iter()
-    .any(|count| count < 0)
-    {
+    write_session_usage_in(
+        tx,
+        session_id,
+        Some(usage),
+        usage.context_window,
+        usage.model,
+    )
+    .await
+}
+
+/// Write supplied absolute counters and metadata. An omitted counter set preserves every counter.
+pub async fn write_session_usage_in(
+    tx: &Transaction<'_>,
+    session_id: Uuid,
+    usage: Option<&HookUsage<'_>>,
+    context_window: Option<i32>,
+    model: Option<&str>,
+) -> Result<u64, TransactionError> {
+    if usage.is_none() && context_window.is_none() && model.is_none() {
+        return Ok(0);
+    }
+    if usage.is_some_and(|usage| {
+        [
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_creation_tokens,
+            usage.cache_read_tokens,
+        ]
+        .into_iter()
+        .any(|count| count < 0)
+    }) {
         tracing::warn!(%session_id, "Rejected absolute usage update with negative token counts");
         return Ok(0);
     }
     tx.execute(
-        "UPDATE sessions SET usage_input_tokens = $2, usage_output_tokens = $3,
-             usage_cache_creation_tokens = $4, usage_cache_read_tokens = $5,
+        "UPDATE sessions SET usage_input_tokens = COALESCE($2, usage_input_tokens),
+             usage_output_tokens = COALESCE($3, usage_output_tokens),
+             usage_cache_creation_tokens = COALESCE($4, usage_cache_creation_tokens),
+             usage_cache_read_tokens = COALESCE($5, usage_cache_read_tokens),
              context_window = COALESCE($6, context_window), model = COALESCE($7, model),
              updated_at = CURRENT_TIMESTAMP WHERE id = $1",
         &[
             &session_id,
-            &usage.input_tokens,
-            &usage.output_tokens,
-            &usage.cache_creation_tokens,
-            &usage.cache_read_tokens,
-            &usage.context_window,
-            &usage.model,
+            &usage.map(|usage| usage.input_tokens),
+            &usage.map(|usage| usage.output_tokens),
+            &usage.map(|usage| usage.cache_creation_tokens),
+            &usage.map(|usage| usage.cache_read_tokens),
+            &context_window,
+            &model,
         ],
     )
     .await

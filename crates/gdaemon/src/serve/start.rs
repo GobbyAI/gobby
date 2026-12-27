@@ -355,11 +355,26 @@ where
             Arc::clone(&pool),
         )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
-        let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
-            .then(|| {
-                let ops = supervisor.worker_ops();
-                crate::front_door::sessions::composer_worker(Arc::clone(&pool), ops)
-            });
+        #[cfg(unix)]
+        crate::agent_spawn::production::Binding::install(&mut extensions, &path);
+        crate::agent_spawn_http::install(&mut extensions);
+        #[cfg(unix)]
+        let composer_release = if terminals.mode() == gobby_terminals::family::SupervisorMode::Owner {
+            let gate = crate::terminal_tools::target_gate::NativeTargetGate::new(
+                Arc::clone(&pool),
+                Arc::clone(&state.terminal_route),
+            );
+            gate.set_home(home.to_owned());
+            let release = gate.release_port();
+            extensions.insert_shared(gate);
+            Some(release)
+        } else {
+            (form == StartForm::Worker && runner == RunnerMode::Rust).then(|| {
+                crate::front_door::sessions::composer_worker(supervisor.worker_ops(), Arc::clone(&pool))
+            })
+        };
+        #[cfg(not(unix))]
+        let composer_release = None;
         if let Some(port) = composer_release.clone() {
             extensions.insert(port);
         }
@@ -560,6 +575,36 @@ where
         };
         #[cfg(unix)]
         if writer.is_some() {
+            use gobby_codeindex::jobs::nightly::production::{HANDLER, NightlyCron, Summary};
+            use gobby_cron::executor::ActionResult;
+            use gobby_cron::model::RunStatus;
+            use gobby_cron::scheduler::RunOutcome;
+
+            if let (Some(database_url), Ok(machine)) = (&bootstrap.database_url, &machine_id) {
+                let nightly = Arc::new(NightlyCron::new(
+                    Arc::clone(&pool),
+                    home.to_owned(),
+                    database_url.clone(),
+                    machine.clone(),
+                ));
+                let mut handlers = crate::cron_runtime::NativeCronHandlers::default();
+                handlers.register(HANDLER, move |claim, _, stop| {
+                    let nightly = Arc::clone(&nightly);
+                    async move {
+                        let (status, output) = match nightly.run(&claim.run.id, stop).await {
+                            Ok(Summary::Completed(output)) => (RunStatus::Completed, output),
+                            Ok(Summary::Skipped(output)) => (RunStatus::Skipped, output.to_owned()),
+                            Err(error) => return RunOutcome::Failed(error),
+                        };
+                        RunOutcome::Action(ActionResult {
+                            status,
+                            output: Some(output),
+                            error: None,
+                        })
+                    }
+                })?;
+                extensions.insert(handlers);
+            }
             let activation = crate::front_door::registry::activation_plan(
                 families,
                 &bootstrap.front_door.routes,

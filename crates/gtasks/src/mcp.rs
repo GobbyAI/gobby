@@ -25,6 +25,8 @@ mod listing;
 mod observed_files;
 mod ops;
 mod ops_expansion;
+mod ops_expansion_output;
+mod ops_expansion_qa;
 mod ops_plan;
 mod ops_reindex;
 mod ops_write;
@@ -487,16 +489,32 @@ pub fn plan_file_candidate_fragments(
 
 /// Dormant expansion-run tools for explicit candidate composition. Contribute them
 /// before the plan-file candidate to preserve their order in the shared expansion slot.
-pub fn expansion_candidate_fragments(pool: Arc<Pool>) -> Vec<Fragment> {
-    vec![Fragment {
-        slot: Slot::OpsExpansion,
+/// `evaluator` closes the parents a reset leaves without children.
+pub fn expansion_candidate_fragments(
+    pool: Arc<Pool>,
+    evaluator: Arc<dyn ClosureEvaluator>,
+) -> Vec<Fragment> {
+    let reads = |slot, build| Fragment {
+        slot,
         family: Box::new(Reads {
             server: OPS_SERVER,
             description: OPS_DESCRIPTION,
-            pool,
-            build: ops_expansion::tools,
+            pool: Arc::clone(&pool),
+            build,
         }),
-    }]
+    };
+    vec![
+        Fragment {
+            slot: Slot::OpsExpansion,
+            family: Box::new(ops_expansion_output::ResetFamily {
+                pool: Arc::clone(&pool),
+                evaluator,
+            }),
+        },
+        reads(Slot::OpsExpansion, ops_expansion::tools),
+        reads(Slot::OpsExpansion, ops_expansion_qa::tools),
+        reads(Slot::OpsAffectedFiles, ops_expansion_output::wire_tool),
+    ]
 }
 
 /// The dormant `set_landing_freeze` candidate on `gobby-tasks-ops`, separate from the production
