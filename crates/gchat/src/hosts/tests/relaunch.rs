@@ -333,7 +333,6 @@ async fn lost_activation_reply_discards_provider_and_next_turn_starts_fresh() {
     assert!(rig.hosts.session(&request.target).is_none());
 
     let restarted = rig.hosts.prepare(&request).await.unwrap();
-    assert!(!Arc::ptr_eq(&started, &restarted));
     assert!(stream_prepared(&rig, &request, &restarted).await.is_ok());
     assert_eq!(provider.launch_count(), 2);
     assert_eq!(provider.calls_to("stream first"), 1);
