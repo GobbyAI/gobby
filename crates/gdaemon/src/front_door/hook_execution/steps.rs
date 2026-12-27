@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::telemetry::Telemetry;
 use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission, AgyDispatches, render_hook};
@@ -30,9 +30,10 @@ use gobby_ingress::envelope::{AdapterDelivery, Envelope};
 use gobby_ingress::pipeline::response::count_adapter_degradation;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::variables::stored_or_default;
+use gobby_workflows::definitions::PermissionDecision;
 use gobby_workflows::engine::driver::SessionBinding;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::event::{HookEvent, HookEventType, HookResponse};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -234,16 +235,25 @@ impl Translator {
     /// Renders the pass's answer through a fresh adapter (a Codex render builds its
     /// observations again), and whether its context went with it. A denial whose
     /// context cannot be carried is rendered again without it, so the tool stays blocked; so
-    /// is an AGY forced continuation, which is its denied turn end. Any other answer keeps
-    /// the error. A Grok or Droid answer pages through `carrier`'s session queue, read only
-    /// when a receipt can carry its remainder (degradation.py:168-221), and each paging is
-    /// counted under that queue's channel (degradation.py:201-213).
+    /// is an AGY forced continuation, which is its denied turn end. A tool decision under a
+    /// cutoff that is no denial also goes out without its context, and keeps the rest: its
+    /// rewritten input and its permission. Any other answer keeps the error. A Grok or Droid
+    /// answer pages through `carrier`'s session queue, read only when a receipt can carry its
+    /// remainder (degradation.py:168-221), and each paging is counted under that queue's channel
+    /// (degradation.py:201-213).
     pub(super) async fn render_decision(
         self: &Arc<Self>,
         response: HookResponse,
         carrier: Option<(Uuid, &Pool)>,
     ) -> Result<RenderedDecision, AdapterExecutionError> {
         let bare = bare(&response);
+        let denies = matches!(response.decision, HookDecision::Deny | HookDecision::Block)
+            || response.permission_decision == Some(PermissionDecision::Deny);
+        let rest = (FenceCapture::cutoff().is_some() && !denies).then(|| HookResponse {
+            context: None,
+            context_parts: Vec::new(),
+            ..response.clone()
+        });
         let agy = self.kind == AdapterKind::Agy;
         let (channel, variable, pending) = match self.carried_queue(carrier).await {
             Some((channel, variable, pending)) => (Some(channel), Some(variable), pending),
@@ -289,19 +299,23 @@ impl Translator {
                     });
                 }
             };
-            match native.to_native(bare, None, &mut |_| Ok(())) {
+            let without_context = match native.to_native(bare, None, &mut |_| Ok(())) {
                 Ok(denial) if encodes_denial(&denial) || agy && forces_continue(&denial) => {
-                    // hooks.py:868-872. The error names context parts, never their text.
-                    tracing::warn!("hook execution failed: {error}");
-                    Ok(RenderedDecision {
-                        response: denial,
-                        context_shown: false,
-                        step_notice_ids: Vec::new(),
-                        queue: StagedEffects::default(),
-                    })
+                    Some(denial)
                 }
-                _ => Err(error),
-            }
+                _ => rest.and_then(|rest| native.to_native(rest, None, &mut |_| Ok(())).ok()),
+            };
+            let Some(response) = without_context else {
+                return Err(error);
+            };
+            // hooks.py:868-872. The error names context parts, never their text.
+            tracing::warn!("hook execution failed: {error}");
+            Ok(RenderedDecision {
+                response,
+                context_shown: false,
+                step_notice_ids: Vec::new(),
+                queue: StagedEffects::default(),
+            })
         })
         .await
     }

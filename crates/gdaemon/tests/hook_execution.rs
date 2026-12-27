@@ -2549,7 +2549,8 @@ fn carrying(
 /// a carried queue that context is not shown, and the pass's staged effects go with it: a
 /// receipt must not mark unseen messages delivered. Python keeps such a denial only for a
 /// session whose queue it can read (degradation.py:168-221) and otherwise lets the tool run
-/// (degradation.py:197-200, hooks.py:863-882). An allow keeps that answer. A bound Droid
+/// (degradation.py:197-200, hooks.py:863-882). An allow goes out without its context too, and
+/// its effects stay unstaged in the same way. A bound Droid
 /// delivery with a receipt store carries its queue: page 1 renders with the denial and the
 /// remainder is staged with the pass's effects, though this store prepares no receipt.
 #[test]
@@ -2593,17 +2594,6 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
         "hookSpecificOutput": {
             "hookEventName": "PermissionRequest",
             "decision": {"behavior": "deny", "message": DENY_REASON},
-        },
-    });
-    // The graceful answer renders in the provider's grammar: Claude's PreToolUse has a context
-    // channel, so the message is its additionalContext (hook_responses.py:57-68).
-    let proceeds = json!({
-        "continue": true,
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "additionalContext": "Gobby hook error (non-fatal): additionalContext queue unavailable; \
-                                  parts not carried labels=['response.context (page 1/2)', \
-                                  'response.context (page 2/2)']. Tool execution will proceed normally.",
         },
     });
 
@@ -2694,7 +2684,7 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             claude_tool,
             claude,
             allowed,
-            proceeds.clone(),
+            json!(claude_render(HookResponse::default())),
         ),
     ] {
         let receipts = Receipts::new(no_receipt);
@@ -2724,14 +2714,13 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             _ => json!(StagedEffects::default()),
         };
         // A call without a header still reaches its source's row by the body's external id
-        // (session_lookup.py:602), and its denial is asked for that session.
+        // (session_lookup.py:602), and its receipt is asked for that session.
         let resolved = session.or(match source {
             "claude" => claude,
             "codex" => codex,
             _ => droid,
         });
         let asks = resolved
-            .filter(|_| want != proceeds)
             .map(|session| {
                 asked(
                     session,

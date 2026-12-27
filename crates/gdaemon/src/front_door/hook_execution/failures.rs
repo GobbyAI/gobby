@@ -150,8 +150,10 @@ pub(super) async fn answered(
         Ok(Ok(outcome)) => return Ok(outcome),
         Ok(Err(error)) if FenceCapture::cutoff().is_none() => return Err(error),
         Ok(Err(
+            // Each of these can end in a tool that runs unless the door answers unavailable.
             AdapterExecutionError::Failed { message }
-            | AdapterExecutionError::InvalidRequest { message },
+            | AdapterExecutionError::InvalidRequest { message }
+            | AdapterExecutionError::EvaluationTimedOut { message },
         )) => unavailable(message),
         Ok(Err(error)) => error,
         Err(_) => unavailable(NO_ANSWER),

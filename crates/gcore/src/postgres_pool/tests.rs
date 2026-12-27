@@ -1392,7 +1392,10 @@ async fn unconfirmed_cuts_are_counted_and_end_with_the_lock() -> anyhow::Result<
     wait_for_size(&pool, 0).await?;
     assert_eq!(pool.failed_cancels(), CUTS as u64);
     let left = server_connections(&held.client, &name).await?;
-    assert!(left <= CUTS as i64, "{left} backends for {CUTS} cuts");
+    assert!(
+        (1..=CUTS as i64).contains(&left),
+        "{left} backends for {CUTS} cuts"
+    );
     held.client
         .execute("SELECT pg_advisory_unlock($1)", &[&key])
         .await?;

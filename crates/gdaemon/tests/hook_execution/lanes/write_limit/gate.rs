@@ -3,15 +3,26 @@
 //! the refusal is the daemon's answer. The session is one nobody spawned: its client lets the tool
 //! run on an adapter timeout.
 
+use std::net::SocketAddr;
+
 use gobby_core::admission::AgentClaims;
+use gobby_ingress::adapter_execution::AdmittedDelivery;
 use gobby_ingress::encodes_denial;
+use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_workflows::engine::driver::PassProject;
+use gobby_workflows::engine::receipt_effects::StagedEffects;
+use gobby_workflows::event::{HookDecision, HookResponse};
+
+use crate::hooks_ingress::{
+    Home, PEER, delivery as http_delivery, live_post, observe, scripted_door,
+};
 
 use super::super::super::{
-    DENY_REASON, DROID_SESSION, NODE_PROJECT, Receipts, bound, claims, deny, prepared, uuid,
-    with_receipts,
+    DENY_REASON, DROID_SESSION, NODE_PROJECT, Receipts, bound, carrying, claims, claude_render,
+    deny, hub_tool_call, no_receipt, prepared, staging, two_pages, uuid, with_receipts,
 };
 use super::super::compaction::door::installed_pass;
+use super::super::hold_open::Scripted;
 use super::super::tool::{edit, git};
 use super::super::tool_attribution::{
     UNKNOWN_SKILL, git_operation, may_exclude_the_skill, other_task_edits,
@@ -31,6 +42,15 @@ const VARIABLE_WRITES: &str = "LOCK TABLE session_variables IN SHARE MODE";
 const NO_VARIABLES: &str = "ALTER TABLE session_variables RENAME TO session_variables_gone";
 /// Matches the stored variables of a session with an edit reservation.
 const RESERVED: &str = "%\"edit:%";
+
+const RECEIPTS: &str = "LOCK TABLE hook_receipt_effects IN ACCESS EXCLUSIVE MODE";
+const NO_RECEIPTS: &str = "ALTER TABLE hook_receipt_effects RENAME TO hook_receipt_effects_gone";
+const RECEIPTS_BACK: &str = "ALTER TABLE hook_receipt_effects_gone RENAME TO hook_receipt_effects";
+/// The response field that names a stored receipt.
+const RECEIPT: &str = "_gobby_delivery_receipt";
+const MESSAGE: &str = "33333333-3333-4333-8444-555555555555";
+const MAIL: &str = "synthetic owed message";
+const REWRITTEN: &str = "rewritten.md";
 
 /// Another session of the same project.
 const NEIGHBOR: &str = "22222222-2222-4333-8444-555555555555";
@@ -200,8 +220,167 @@ fn a_denial_stands_while_its_context_queue_is_held() -> Result<()> {
         };
         let text = json!(outcome.response).to_string();
         assert!(text.contains(DENY_REASON), "{source}: {text}");
+        assert!(!text.contains(RECEIPT), "{source}: {text}");
+        assert_eq!(receipts.seen(), [], "{source}: a receipt was stored");
     }
     Ok(())
+}
+
+/// An ask that rewrites its tool's input and carries context no page can hold.
+fn asks_rewritten() -> Result<DriverOutcome, DriverError> {
+    let mut outcome = carrying(staging(), two_pages())?;
+    outcome.response = HookResponse {
+        context: outcome.response.context,
+        ..rewritten()
+    };
+    Ok(outcome)
+}
+
+fn rewritten() -> HookResponse {
+    HookResponse {
+        decision: HookDecision::Ask,
+        modified_input: json!({"file_path": REWRITTEN}).as_object().cloned(),
+        ..HookResponse::default()
+    }
+}
+
+/// Context that cannot be rendered costs a tool decision nothing else: the rewritten input, the
+/// question and the hold go out, and no receipt says the context was delivered.
+#[test]
+fn context_that_cannot_go_out_leaves_the_rest_of_an_ask() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let receipts = Receipts::new(no_receipt);
+    let door = binding(
+        &claimed.hub,
+        Parts {
+            config: config(),
+            interactions: Some(Arc::new(Scripted::default())),
+            ..with_receipts(&Recorder::new(asks_rewritten), &receipts)
+        },
+    );
+    let delivery = read(&claimed, BEFORE_TOOL);
+    let answer = block_on(async { Ok(answered(&door, &delivery).await) })?;
+    let Some(Ok(outcome)) = answer else {
+        anyhow::bail!("the ask was lost: {answer:?}");
+    };
+    let expected = claude_render(rewritten());
+    ensure!(
+        json!(expected).to_string().contains(REWRITTEN),
+        "guard: the provider renders no rewritten input: {expected:?}"
+    );
+    assert_eq!(outcome.response, expected);
+    assert!(outcome.hold.is_some(), "the ask lost its hold");
+    let staged = receipts
+        .seen()
+        .into_iter()
+        .map(|asked| asked.staged_effects)
+        .collect::<Vec<_>>();
+    assert_eq!(staged, [json!(StagedEffects::default())]);
+    Ok(())
+}
+
+/// The door under a live HTTP request from a verified agent. It keeps whether the client would
+/// let the tool run on the last answer; an answer that never came lets it run.
+struct FromAgent {
+    door: HookExecution,
+    ran: Mutex<bool>,
+}
+
+impl AdapterExecution for FromAgent {
+    fn execute(&self, mut delivery: AdmittedDelivery) -> BoxFut<'_, Answer> {
+        delivery.verified_agent = Some(claims(SESSION, HUB));
+        Box::pin(async move {
+            let answer = self.door.execute(delivery).await;
+            *self.ran.lock().expect("the last answer") = runs(Some(&answer));
+            answer
+        })
+    }
+}
+
+/// An allowed tool is refused when its receipt is held up, and also when storing it fails at
+/// once. The message the answer would have shown stays owed, and the next answer shows it.
+#[test]
+fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    hub.session(NEIGHBOR, NEIGHBOR_EXTERNAL, HUB, "claude", PROJECT)?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.batch_execute(&format!(
+        "INSERT INTO inter_session_messages (id, from_session, to_session, content, priority,
+             sent_at, message_type, delivered_at)
+         VALUES ('{MESSAGE}', '{NEIGHBOR}', '{SESSION}', '{MAIL}', 'normal', now(), 'message',
+             NULL)"
+    ))?;
+    let door = Arc::new(FromAgent {
+        door: binding(
+            &hub,
+            Parts {
+                receipts: Some(Arc::new(HubReceiptPreparation::new(
+                    Arc::clone(&hub.pool),
+                    Arc::new(chrono::Utc::now),
+                ))),
+                ..parts(&Recorder::new(allow))
+            },
+        ),
+        ran: Mutex::new(true),
+    });
+    let home = Home::new(Some(HUB));
+    let front = scripted_door(
+        &home.path,
+        Arc::clone(&door),
+        json!(*config().active_values),
+    );
+    let peer: SocketAddr = PEER.parse()?;
+    let body = http_delivery("claude", "pre-tool-use", hub_tool_call(&hub.project_dir));
+    // One live call: whether the tool runs, what the client got and how long it took.
+    let call = |live: &str| -> Result<(bool, String, Duration)> {
+        *door.ran.lock().expect("the last answer") = true;
+        let started = Instant::now();
+        let answer = block_on(async {
+            let request = live_post(live, &body, SESSION);
+            Ok(observe(front.handle(request, peer, false).await).await)
+        })?;
+        let ran = *door.ran.lock().expect("the last answer");
+        Ok((ran, answer.to_string(), started.elapsed()))
+    };
+    let mut owed = |step: &str| -> Result<()> {
+        let undelivered: bool = admin
+            .query_one(
+                "SELECT delivered_at IS NULL FROM inter_session_messages
+                 WHERE id = $1::text::uuid",
+                &[&MESSAGE],
+            )?
+            .get(0);
+        assert!(undelivered, "{step}: the message counts as delivered");
+        Ok(())
+    };
+
+    let held = Held::on(&hub, RECEIPTS)?;
+    let (ran, answer, took) = call("0b9c3f6e-2a71-4d8e-9f10-3c5b7a2d4e61")?;
+    held.release()?;
+    ensure!(
+        took + SLACK > LIMIT - RESERVE,
+        "guard: the hook never reached the held receipt: {took:?}"
+    );
+    assert!(!ran, "the tool ran while its receipt was held: {answer}");
+    owed("held receipt")?;
+
+    let mut schema = connect_readwrite_without_grant(hub.database.url())?;
+    schema.batch_execute(NO_RECEIPTS)?;
+    let (ran, answer, took) = call("1c8d4a7f-3b82-4e9f-a021-4d6c8b3e5f72")?;
+    schema.batch_execute(RECEIPTS_BACK)?;
+    ensure!(
+        took < LIMIT - RESERVE,
+        "guard: the hook reached its cutoff: {took:?}"
+    );
+    assert!(!ran, "the tool ran without its receipt: {answer}");
+    owed("failed receipt")?;
+
+    let (ran, answer, _) = call("2d9e5b80-4c93-4fa0-b132-5e7d9c4f6083")?;
+    assert!(ran, "the tool did not run: {answer}");
+    assert!(answer.contains(MAIL), "the message was not shown: {answer}");
+    assert!(answer.contains(RECEIPT), "no receipt went out: {answer}");
+    owed("before the client's acknowledgement")
 }
 
 /// RED: the same for the checkout roots.

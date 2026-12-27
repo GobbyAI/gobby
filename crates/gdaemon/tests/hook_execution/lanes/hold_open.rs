@@ -380,7 +380,7 @@ fn deliveries_outside_the_hold_keep_their_answer() -> Result<()> {
 
 /// A bound Interactions that records every call and answers as scripted.
 #[derive(Default)]
-struct Scripted {
+pub(super) struct Scripted {
     pending: usize,
     /// The answered row, or `None` to refuse the interaction.
     answer: Option<Value>,

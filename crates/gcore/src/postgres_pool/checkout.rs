@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use deadpool_postgres::{ClientWrapper, Object};
 use tokio::time::Instant;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{CancelToken, NoTls};
 
 use super::{FenceCapture, Pool, PoolError};
@@ -108,8 +109,12 @@ impl Cut {
         runtime.spawn(async move {
             let confirmed = tokio::time::timeout(self.limit, async {
                 cancel(client.cancel_token(), self.tls.as_ref()).await?;
-                // Answered once the server is done with the statement before it.
-                client.batch_execute("").await
+                // Answered once the server is done with the statement before it. A cancel that
+                // arrives late ends this one instead, which confirms the same.
+                match client.batch_execute("").await {
+                    Err(error) if error.code() == Some(&SqlState::QUERY_CANCELED) => Ok(()),
+                    answered => answered,
+                }
             })
             .await;
             match confirmed {

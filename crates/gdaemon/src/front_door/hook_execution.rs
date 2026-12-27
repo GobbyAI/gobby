@@ -631,7 +631,7 @@ impl HookExecution {
                 &UnboundReceiptPreparation as &dyn ReceiptPreparation,
                 |store| store.0.as_ref(),
             );
-            let (receipt, shown_mail) = match (request, recipient, mail.is_some()) {
+            let (mut receipt, shown_mail) = match (request, recipient, mail.is_some()) {
                 (Some(request), Some((session, row)), true) => {
                     let binding = (
                         session,
@@ -652,10 +652,10 @@ impl HookExecution {
             };
             if !shown_mail && mail.is_some() {
                 mail = None;
-                response = adapter
-                    .render_decision(decision, carrier_pool)
-                    .await?
-                    .response;
+                let again = adapter.render_decision(decision, carrier_pool).await?;
+                response = again.response;
+                // The stored effects belong to context that does not go out now.
+                receipt = receipt.filter(|_| again.context_shown);
             }
             // receipt_redelivery.py:113-148: a forced continuation stands only within a counted
             // budget. Python keeps an uncounted one; it is stripped here (recorded difference).

@@ -10,6 +10,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::telemetry::{Sample, SampleValue, Telemetry};
+use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::adapters::select;
 use gobby_ingress::envelope::Envelope;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
@@ -19,6 +20,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use super::super::failures::answered;
 use super::super::replay_evidence::DeliveryCaller;
 use super::super::session_codex_observations;
 use super::{CodexReads, Translator};
@@ -54,6 +56,50 @@ fn translator(source: &str, hook_type: &str, telemetry: &'static Telemetry) -> T
         caller: DeliveryCaller::default(),
         telemetry,
     }
+}
+
+/// Every error that a tool decision's answer can end in stops the tool: the hook client denies on
+/// `Unavailable`, and on the others it may let the tool run.
+#[tokio::test]
+async fn a_decision_whose_answer_fails_is_unavailable() -> anyhow::Result<()> {
+    let pool = Pool::build(
+        "postgresql://nobody@127.0.0.1:1/none",
+        PoolSettings {
+            max_size: 1,
+            application_name: "gobby-gdaemon-hook-answer-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let translator = translator("claude", "pre-tool-use", isolated());
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(60);
+    for raised in [
+        AdapterExecutionError::EvaluationTimedOut {
+            message: "late".to_owned(),
+        },
+        AdapterExecutionError::Failed {
+            message: "late".to_owned(),
+        },
+        AdapterExecutionError::InvalidRequest {
+            message: "late".to_owned(),
+        },
+    ] {
+        let name = raised.to_string();
+        let answer = pool
+            .capture_fence()
+            .with_cutoff(cutoff, Duration::from_secs(1))
+            .scope(answered(
+                &translator,
+                HookResponse::default(),
+                true,
+                async { Err(raised) },
+            ))
+            .await;
+        assert!(
+            matches!(answer, Err(AdapterExecutionError::Unavailable { .. })),
+            "{name}: {answer:?}"
+        );
+    }
+    Ok(())
 }
 
 /// A telemetry instance of the test's own, so no other test's counts reach it.
