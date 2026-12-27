@@ -137,6 +137,13 @@ impl AdmittedDispatch {
 }
 
 impl ReplayDispatch for AdmittedDispatch {
+    fn recover_end(
+        &self,
+        pending: crate::hook_inbox_drain::session_end::PendingEnd,
+    ) -> BoxFut<'_, DispatchOutcome> {
+        self.inner.recover_end(pending)
+    }
+
     fn dispatch<'a>(
         &'a self,
         envelope_id: &'a str,

@@ -1,8 +1,8 @@
 //! The row snapshot that authorizes a detached replay attempt.
 
 use super::{
-    CheckedSession, Core, DispatchOutcome, Hub, ReplayBinding, TERMINAL_SESSION_TYPE,
-    named_session, provider_session_id, text,
+    CheckedSession, Core, DispatchOutcome, Hub, ReplayBinding, SESSION_HEADER,
+    TERMINAL_SESSION_TYPE, header, named_session, nonempty, provider_session_id, text, unrun,
 };
 use anyhow::Result;
 use gobby_core::postgres_pool::{Pool, TransactionError};
@@ -22,7 +22,11 @@ impl Core {
         hub: &Hub,
         envelope: &Map<String, Value>,
     ) -> Result<Result<ReplayBinding, DispatchOutcome>> {
-        let target = if let Some(session) = target_session(&self.pool, hub.id, envelope).await? {
+        let session = match select_session(&self.pool, hub.id, envelope).await? {
+            Ok(session) => session,
+            Err(outcome) => return Ok(Err(outcome)),
+        };
+        let target = if let Some(session) = session {
             let before = owner_of(&self.pool, session, false).await?;
             let locked = owner_of(&self.pool, session, true).await?;
             if before != locked {
@@ -87,10 +91,58 @@ pub(crate) async fn replay_target(
     hub: Uuid,
     envelope: &Map<String, Value>,
 ) -> Result<Option<ReplayTarget>> {
-    match target_session(pool, hub, envelope).await? {
-        Some(session) => owner_of(pool, session, true).await,
-        None => Ok(None),
+    match select_session(pool, hub, envelope).await? {
+        Ok(Some(session)) => owner_of(pool, session, true).await,
+        Ok(None) | Err(_) => Ok(None),
     }
+}
+
+async fn select_session(
+    pool: &Arc<Pool>,
+    hub: Uuid,
+    envelope: &Map<String, Value>,
+) -> Result<Result<Option<Uuid>, DispatchOutcome>> {
+    if unrun::event_type(envelope) != "session_end" {
+        return Ok(Ok(target_session(pool, hub, envelope).await?));
+    }
+    let data = envelope.get("input_data");
+    let external = provider_session_id(data);
+    let context = nonempty(
+        data.and_then(|data| data.get("terminal_context"))
+            .and_then(|context| context.get("gobby_session_id")),
+    );
+    let status: StatusSink = Arc::new(|_| {});
+    let rows = HookRows::new(pool, &status, None, hub);
+    let stale = || Err(DispatchOutcome::Archived("superseded_hook"));
+    let mut selected = None;
+    for (name, provider_fallback) in [(header(envelope, SESSION_HEADER), true), (context, false)] {
+        let Some(name) = name else { continue };
+        if let Ok(id) = Uuid::try_parse(name)
+            && rows.get(id).await?.is_some()
+        {
+            if selected.is_some_and(|prior| prior != id) {
+                return Ok(stale());
+            }
+            selected = Some(id);
+        } else if !provider_fallback || external != Some(name) {
+            return Ok(stale());
+        }
+    }
+    if selected.is_some() {
+        return Ok(Ok(selected));
+    }
+    if let Some(run) = named_run(envelope)
+        && let Some(run) = rows.recorded_run(run).await?
+    {
+        return Ok(Ok(Some(run.child)));
+    }
+    let (Some(external), Some(source)) = (external, text(envelope.get("source"))) else {
+        return Ok(Ok(None));
+    };
+    Ok(Ok(rows
+        .find_by_external_id_any_project(external, source, Some(TERMINAL_SESSION_TYPE), hub)
+        .await?
+        .map(|session| session.id)))
 }
 
 async fn target_session(

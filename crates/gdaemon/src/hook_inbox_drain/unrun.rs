@@ -1,10 +1,10 @@
-//! What the drain logs about a queued hook that leaves the inbox without running. A line names
-//! the event type and the hook's age, and nothing from the envelope's payload.
+//! Logs the event type and age for queued hooks that leave the inbox without running.
+//! A below-floor SessionEnd also names its checked internal session, when available.
 
 use gobby_ingress::{adapters::capabilities::logged_event_type, replay_decision::ReplayDecision};
 use serde_json::{Map, Value};
 
-use super::text;
+use super::{CheckedSession, text};
 
 pub(super) fn event_type(envelope: &Map<String, Value>) -> &'static str {
     let field = |key| text(envelope.get(key)).unwrap_or_default();
@@ -13,7 +13,12 @@ pub(super) fn event_type(envelope: &Map<String, Value>) -> &'static str {
 
 /// Logs a hook that left the inbox unrun: its session has gone past it, its tool decision came
 /// too late, or its client is below the response floor.
-pub(super) fn log_unrun(decision: &ReplayDecision, envelope: &Map<String, Value>, age: f64) {
+pub(super) fn log_unrun(
+    decision: &ReplayDecision,
+    envelope: &Map<String, Value>,
+    age: f64,
+    session: Option<CheckedSession>,
+) {
     let (event_type, age_s) = (event_type(envelope), age as u64);
     match (decision.disposition, decision.detail) {
         ("archived", _) => {
@@ -23,7 +28,10 @@ pub(super) fn log_unrun(decision: &ReplayDecision, envelope: &Map<String, Value>
             tracing::warn!(target: "gobby.hooks", event_type, age_s, "queued tool decision dropped as expired");
         }
         ("below_floor", _) => {
-            tracing::warn!(target: "gobby.hooks", event_type, age_s, "queued hook quarantined below the response floor");
+            let session_id = session
+                .filter(|_| event_type == "session_end")
+                .map(|session| tracing::field::display(session.id));
+            tracing::warn!(target: "gobby.hooks", event_type, age_s, session_id, "queued hook quarantined below the response floor");
         }
         _ => {}
     }

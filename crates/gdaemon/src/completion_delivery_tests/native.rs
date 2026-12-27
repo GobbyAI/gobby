@@ -39,6 +39,20 @@ struct Wakes {
     pool: Arc<Pool>,
 }
 
+pub(crate) async fn recover_session_end_completion(pool: &Arc<Pool>, machine: Uuid) -> Result<()> {
+    let wakes = Arc::new(Wakes {
+        delivered: Mutex::default(),
+        fail_next: AtomicBool::default(),
+        defer_next: AtomicBool::default(),
+        pool: Arc::clone(pool),
+    });
+    let mailbox = Arc::new(Mailbox::new(Arc::clone(pool), wakes));
+    NativeDelivery::new(Arc::clone(pool), mailbox, machine)
+        .recover()
+        .await?;
+    Ok(())
+}
+
 impl Wakes {
     fn sessions(&self) -> Vec<Uuid> {
         let mut sessions: Vec<_> = self
