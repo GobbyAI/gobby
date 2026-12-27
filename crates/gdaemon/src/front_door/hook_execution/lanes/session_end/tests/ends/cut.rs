@@ -32,6 +32,7 @@ use crate::lifecycle::stop::control::StopControl;
 use crate::periodic::unhealthy_agents::SweepHost;
 use crate::unhealthy_ports;
 
+mod held_run;
 mod waits;
 
 const ENVELOPE: &str = "n-1767225600000-cut-end";
