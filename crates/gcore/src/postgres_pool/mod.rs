@@ -63,7 +63,7 @@ pub struct PoolSettings {
     pub acquire_timeout: Duration,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum PoolError {
     #[error(
         "the native PostgreSQL pool share is {actual} connections; at least {minimum} are required"
@@ -73,15 +73,13 @@ pub enum PoolError {
     InvalidApplicationName(String),
     #[error("invalid PostgreSQL pool configuration")]
     InvalidConfig(#[source] anyhow::Error),
-    #[error("the Gobby PostgreSQL hub at {endpoint} is unavailable")]
+    #[error("the Gobby PostgreSQL hub is unavailable")]
     Unavailable {
         endpoint: String,
         #[source]
         source: tokio_postgres::Error,
     },
-    #[error(
-        "the Gobby PostgreSQL hub at {endpoint} cannot run pooled sessions as gobby_daemon_runtime"
-    )]
+    #[error("the Gobby PostgreSQL hub cannot run pooled sessions as gobby_daemon_runtime")]
     RuntimeRoleUnavailable {
         endpoint: String,
         #[source]
@@ -91,6 +89,12 @@ pub enum PoolError {
     AcquireTimeout,
     #[error("the PostgreSQL pool is closed")]
     Closed,
+}
+
+impl std::fmt::Debug for PoolError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
 }
 
 /// A bounded pool whose every checkout runs as `gobby_daemon_runtime` in UTC.
