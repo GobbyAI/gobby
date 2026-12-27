@@ -1140,7 +1140,7 @@ fn native_status_binds_node_commands_to_the_admitted_checkout() -> Result<()> {
 }
 
 /// Run `body` against a migrated run database's pool, then drop the database. The runtime is
-/// built here so the database is dropped outside it, even when `body` panics. Skipped when
+/// built here so the database is dropped outside it, even when `body` panics. Fails when
 /// DATABASE_URL names no test hub.
 fn with_checkout_database<Fut>(body: impl FnOnce(Arc<Pool>) -> Fut) -> Result<()>
 where
