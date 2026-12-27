@@ -333,6 +333,17 @@ fn refused_for(path: &str) -> String {
     )
 }
 
+fn refused_in_bound_worktree(path: &str, owner_worktree: Option<&Path>) -> (&'static str, String) {
+    let location = owner_worktree
+        .map(|root| format!(" at {}", root.display()))
+        .unwrap_or_default();
+    let message = format!(
+        "Cannot link or close this commit; split changes by task. Paths {path} are \
+         live-attributed to #2; edit them in #2's worktree{location}."
+    );
+    (COMMIT_PATHS, message)
+}
+
 #[test]
 fn link_refuses_paths_another_held_task_is_editing() -> Result<()> {
     with_fixture(async |fx| {
@@ -349,6 +360,17 @@ fn link_refuses_paths_another_held_task_is_editing() -> Result<()> {
         let (code, message) = refusal(link(&fx, &repo, &feature, false).await);
         assert_eq!(code, COMMIT_PATHS);
         assert_eq!(message, refused_for("src/gone.rs"));
+        fx.client
+            .execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, task_id, worktree_path)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3::text::uuid, $4)",
+                &[&PROJECT, &MACHINE, &ROOT, &fx.checkout.to_str()],
+            )
+            .await?;
+        assert_eq!(
+            refusal(link(&fx, &repo, &feature, false).await),
+            refused_in_bound_worktree("src/gone.rs", None)
+        );
         // An edit begun a full second after the commit cannot have contaminated it.
         owner_holds_child(&fx, json!({"src/shared.rs": FEATURE_EPOCH + 1.0})).await?;
         link(&fx, &repo, &feature, false).await?;
@@ -438,7 +460,10 @@ fn link_admits_the_earlier_tasks_edit_after_a_later_claim_in_another_checkout() 
             }
         );
         #[cfg(not(unix))]
-        assert_eq!(refusal(result), (COMMIT_PATHS, refused_for(SHARED_PATH)));
+        assert_eq!(
+            refusal(result),
+            refused_in_bound_worktree(SHARED_PATH, Some(&fx.outside))
+        );
         Ok(())
     })
 }
@@ -454,14 +479,14 @@ fn link_still_refuses_a_genuine_edit_by_the_later_task() -> Result<()> {
         seed_owner_variables(&fx, &variables).await?;
         assert_eq!(
             refusal(link(&fx, &repo, &feature, true).await),
-            (COMMIT_PATHS, refused_for(SHARED_PATH))
+            refused_in_bound_worktree(SHARED_PATH, Some(&fx.outside))
         );
 
         variables["task_live_edit_starts"][CHILD][checkout][SHARED_PATH] = json!(CHILD_EDIT);
         seed_owner_variables(&fx, &variables).await?;
         assert_eq!(
             refusal(link(&fx, &repo, &feature, true).await),
-            (COMMIT_PATHS, refused_for(SHARED_PATH))
+            refused_in_bound_worktree(SHARED_PATH, Some(&fx.outside))
         );
         Ok(())
     })
@@ -537,7 +562,7 @@ fn link_refuses_without_unambiguous_earlier_task_provenance() -> Result<()> {
             seed_owner_variables(&fx, &variables).await?;
             assert_eq!(
                 refusal(link(&fx, &repo, &feature, true).await),
-                (COMMIT_PATHS, refused_for(path)),
+                refused_in_bound_worktree(path, Some(&fx.outside)),
                 "{case}"
             );
         }
@@ -554,7 +579,7 @@ fn link_refuses_without_unambiguous_earlier_task_provenance() -> Result<()> {
             .await?;
         assert_eq!(
             refusal(link(&fx, &repo, &feature, true).await),
-            (COMMIT_PATHS, refused_for(SHARED_PATH)),
+            refused_in_bound_worktree(SHARED_PATH, Some(&fx.outside)),
             "later task points to the same checkout"
         );
         fx.client
@@ -566,7 +591,7 @@ fn link_refuses_without_unambiguous_earlier_task_provenance() -> Result<()> {
             .await?;
         assert_eq!(
             refusal(link(&fx, &repo, &feature, true).await),
-            (COMMIT_PATHS, refused_for(SHARED_PATH)),
+            refused_in_bound_worktree(SHARED_PATH, Some(&fx.outside)),
             "unbound later task"
         );
         Ok(())
@@ -621,7 +646,7 @@ fn link_refuses_when_an_exact_ledger_path_also_covers_another_changed_path() -> 
 
         assert_eq!(
             refusal(link(&fx, &repo, &replacement, true).await),
-            (COMMIT_PATHS, refused_for(SHARED_PATH))
+            refused_in_bound_worktree(SHARED_PATH, Some(&fx.outside))
         );
         Ok(())
     })
