@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::Extensions;
-use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead, HostEvent};
+use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead, HostEvent, HostResume};
 use gobby_terminals::control::PROTOCOL_VERSION;
 use gobby_terminals::native_write::NativeWrite;
 use gobby_terminals::repository::{Backend, Ownership, State, Terminal};
@@ -46,6 +46,14 @@ async fn composer_owner_stop_withholds_old_delivery_proof() -> Result<()> {
         let slot = ctx.extension::<NativeComposerLedger>().unwrap();
         let mut ledger = slot.0.lock().await;
         ledger.record_spawn("fixture", "epoch");
+        ledger.resume_host(HostResume {
+            epoch: "epoch",
+            seq: 0,
+            since: Some(0),
+            gap: false,
+            composer_floor: Some(0),
+            composer_gap: None,
+        });
         assert_eq!(ledger.read_for_delivery("fixture"), ComposerRead::Empty);
         // Hold the ledger lock across synchronous Drop to exercise a reader
         // that was already using the shared ledger when the owner was closed.
@@ -91,6 +99,14 @@ async fn composer_owner_refuses_until_a_retiring_generation_releases() -> Result
     assert_eq!(refused.stage, Stage::None);
     assert_eq!(refused.code, "composer_guard_unavailable");
     assert_eq!(host.writes.load(Ordering::SeqCst), 0);
+    assert!(ctx.degraded().contains("composer_ledger"));
+    let slot = ctx.extension::<NativeComposerLedger>().unwrap();
+    let terminal_id = terminal.id.to_string();
+    {
+        let mut ledger = slot.0.lock().await;
+        ledger.record_spawn(&terminal_id, EPOCH);
+        assert_ne!(ledger.read_for_delivery(&terminal_id), ComposerRead::Empty);
+    }
 
     // Publish the predecessor's last checkpoint while it still owns the path.
     let mut checkpoint = ComposerLedger::default();
@@ -99,9 +115,17 @@ async fn composer_owner_refuses_until_a_retiring_generation_releases() -> Result
     checkpoint.save(&home.path().join("runtime/composer_ledger.json"))?;
     retired.close();
 
-    let slot = ctx.extension::<NativeComposerLedger>().unwrap();
     tokio::time::timeout(BOUND, async {
-        while slot.0.lock().await.host_cursor() != Some((EPOCH, 41)) {
+        loop {
+            {
+                let ledger = slot.0.lock().await;
+                if ledger.host_cursor() == Some((EPOCH, 41))
+                    && !ctx.degraded().contains("composer_ledger")
+                {
+                    assert_ne!(ledger.read_for_delivery(&terminal_id), ComposerRead::Empty);
+                    break;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })

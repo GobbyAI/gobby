@@ -194,6 +194,29 @@ async fn composer_guard_later_release_clears_old_uncertainty() -> Result<()> {
 }
 
 #[tokio::test]
+async fn composer_guard_release_preserves_an_in_flight_write() -> Result<()> {
+    let (_home, saver) = guard_without_event(false).await?;
+    let guard = saver
+        .guard(
+            vec![(TERMINAL.into(), EPOCH.into(), 1)],
+            Instant::now() + BOUND,
+        )
+        .await?;
+    guard.start(TERMINAL, Some("in-flight-writer"), 1);
+    saver.ledger.lock().await.release(TERMINAL);
+    saver.save(true).await?;
+    assert_eq!(ComposerLedger::load(&saver.path)?.read(TERMINAL), GAP);
+
+    guard.settle(TERMINAL);
+    saver.save(true).await?;
+    assert_eq!(
+        ComposerLedger::load(&saver.path)?.read(TERMINAL),
+        ComposerRead::Empty
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn composer_guard_later_submit_clears_an_ack_without_an_event() -> Result<()> {
     let (_home, saver) = guard_without_event(true).await?;
     {
