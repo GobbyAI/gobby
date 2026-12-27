@@ -65,7 +65,7 @@ async fn a_decision_whose_answer_fails_is_unavailable() -> anyhow::Result<()> {
     let pool = Pool::build(
         "postgresql://nobody@127.0.0.1:1/none",
         PoolSettings {
-            max_size: 1,
+            max_size: 2,
             application_name: "gobby-gdaemon-hook-answer-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },

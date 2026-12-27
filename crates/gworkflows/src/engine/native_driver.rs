@@ -46,6 +46,7 @@ mod base_merge;
 mod base_merge_authority;
 mod command_scope;
 mod evaluation;
+use evaluation::block_survives;
 pub use evaluation::{RuleAuditBatch, SuppressionAudit};
 mod hub_store;
 mod ownership;
@@ -710,12 +711,15 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 keep_matching: false,
                 deadline: None,
             };
-            self.store
-                .merge(id, &outcome.eager_changes, &claims)
-                .await?;
+            let saved = self.store.merge(id, &outcome.eager_changes, &claims).await;
+            block_survives(&outcome, saved)?;
         }
         if let Some((pending, immediate)) = runner.step_notice {
-            let pending = if loaded { pending.await? } else { Vec::new() };
+            let pending = if loaded {
+                block_survives(&outcome, pending.await)?
+            } else {
+                Vec::new()
+            };
             let notices = outcome
                 .staged_effects
                 .step_notice_context(session_id, pending, immediate);

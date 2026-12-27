@@ -8,7 +8,7 @@ use std::{
 };
 
 use gobby_core::{
-    postgres_pool::{Pool, Transaction},
+    postgres_pool::{FenceCapture, Pool, Transaction},
     session_variables::SessionVariableMutation,
 };
 use gobby_ingress::{
@@ -78,16 +78,15 @@ async fn prepared_receipts(
     admitted: HookMutationScope,
 ) -> anyhow::Result<Vec<PreparedReceipt>> {
     let client = pool.get().await?;
-    let rows = client
-        .query(
-            "SELECT r.receipt_id, r.current_envelope_id, r.original_envelope_id, r.delivery_generation
-             FROM hook_receipt_effects r JOIN sessions s ON s.id = r.session_id
-             WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3
-               AND r.state = 'prepared'
-             ORDER BY r.created_at, r.receipt_id",
-            &[&session, &admitted.machine_id, &admitted.project_id],
-        )
-        .await?;
+    let rows = FenceCapture::cut(client.query(
+        "SELECT r.receipt_id, r.current_envelope_id, r.original_envelope_id, r.delivery_generation
+         FROM hook_receipt_effects r JOIN sessions s ON s.id = r.session_id
+         WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3
+           AND r.state = 'prepared'
+         ORDER BY r.created_at, r.receipt_id",
+        &[&session, &admitted.machine_id, &admitted.project_id],
+    ))
+    .await??;
     rows.iter()
         .map(|row| {
             Ok(PreparedReceipt {

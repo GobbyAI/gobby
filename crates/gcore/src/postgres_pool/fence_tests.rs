@@ -1624,7 +1624,7 @@ fn unconnected_pool() -> Result<Pool> {
     Ok(Pool::build(
         "postgresql://gobby_test:gobby_test@127.0.0.1:1/gobby_test",
         PoolSettings {
-            max_size: 1,
+            max_size: 2,
             application_name: "gobby-gdaemon-fence-limit".into(),
             acquire_timeout: Duration::from_secs(2),
         },

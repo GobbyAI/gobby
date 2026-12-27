@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use gobby_core::admission::{PeerClaimant, ProcessStart, VerifiedSocketPeer};
 use gobby_core::capability_signing_key::ensure_capability_signing_key;
+use gobby_core::family::ConfigEpoch;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::process_identity::table::process_facts;
@@ -17,6 +18,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::hook_execution::lanes::{HookBroadcast, LaneOverrides, WebhookPorts};
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
+use gobby_ingress::encodes_denial;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::ordering::Webhooks;
 use gobby_ingress::sessions::lookup::BoundSession;
@@ -28,6 +30,7 @@ use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse};
 use serde_json::{Value, json};
 
+use super::compaction::door::installed_pass;
 use crate::hook_execution::{
     Delivery, ENVELOPE, EXTERNAL, HUB, Hub, LIVE, OWNER, PROJECT, Parts, Prepared, Receipts,
     SESSION, binding, claude_render_for, decided, hub_tool_call, no_receipt, prepared, run,
@@ -822,15 +825,22 @@ fn receipt_names(receipts: &Receipts) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The answer a start that ran out of budget gives the tool call: an allow, as a handler error.
-fn handler_error() -> serde_json::Map<String, Value> {
-    claude_render_for(
-        "pre-tool-use",
-        HookResponse {
-            reason: Some("Handler error: DeadlineExceeded".to_owned()),
-            ..HookResponse::default()
-        },
-    )
+/// A live tool decision whose start runs out of budget is refused without a receipt.
+fn refused_by_its_start(door: &Door, delivery: &Delivery) -> Result<()> {
+    let passes = Passes::new(marking, OnStart::Expires);
+    let receipts = Receipts::new(prepared);
+    let outcome = door.deliver(&passes, &receipts, delivery)?;
+    assert_eq!(
+        passes.events(),
+        [HookEventType::SessionStart],
+        "a real start ran and ended the delivery; no tool pass ran"
+    );
+    assert!(
+        matches!(outcome, Err(AdapterExecutionError::Unavailable { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(receipt_names(&receipts), []);
+    Ok(())
 }
 
 /// The tool call's answer without its receipt.
@@ -842,33 +852,70 @@ fn bare(outcome: &Outcome) -> Option<serde_json::Map<String, Value>> {
     })
 }
 
-/// Row 1 (RED: fails on the last assertion only). A start that ends a live tool decision gives
-/// it no verdict, and its one receipt still settles on the started session under the live id.
+/// Row 1. A start that runs out of time under a live tool decision refuses the tool. The session
+/// it registered stays, and the next call settles its one receipt there and shows the mail.
+///
+/// Documented difference: Python answers an allow with a receipt (hook_manager.py:484-506). The
+/// next call does not repeat the start, as in Python: only the call that registers the session
+/// or a deferred prompt runs one.
 #[test]
 fn deferred_start_gives_no_verdict_and_keeps_the_receipt_session() -> Result<()> {
+    const MAIL: &str = "synthetic mail after a refused start";
     let door = fresh_door()?;
-    let passes = Passes::new(marking, OnStart::Expires);
-    let receipts = Receipts::new(prepared);
-    let delivery = fresh_tool(&door.hub, Instant::now() + EXTENSION);
-    let outcome = door.deliver(&passes, &receipts, &delivery)?;
-
-    assert_eq!(
-        passes.events(),
-        [HookEventType::SessionStart],
-        "a real start ran and ended the delivery; no tool pass ran"
-    );
-    assert_eq!(bare(&outcome), Some(handler_error()), "{outcome:?}");
+    refused_by_its_start(&door, &fresh_tool(&door.hub, Instant::now() + EXTENSION))?;
     let session = registered(&door.hub)?;
+
+    door.hub
+        .session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    connect_readwrite_without_grant(door.hub.database.url())?.execute(
+        "INSERT INTO inter_session_messages (id, from_session, to_session, content, priority,
+             sent_at, message_type)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3, 'normal', now(),
+             'message')",
+        &[&SESSION, &session, &MAIL],
+    )?;
+    let passes = Passes::new(marking, OnStart::Answers);
+    let receipts = Receipts::new(prepared);
+    let next = fresh_tool(&door.hub, Instant::now() + HOOK);
+    let outcome = door.deliver(&passes, &receipts, &next)?;
+    assert_eq!(passes.events(), [HookEventType::BeforeTool]);
     assert_eq!(
         receipt_names(&receipts),
         [(session, format!("live-{LIVE}"))],
-        "one receipt, on the started session, under the live id"
+        "one receipt, on the kept session, under the live id"
     );
-    assert_eq!(
-        outcome.as_ref().ok().map(|answer| answer.evaluated),
-        Some(false),
-        "a start's answer is no verdict (hook_manager.py:488-506, :759-760)"
-    );
+    let answer = outcome.map_err(|error| anyhow!("the next call was refused: {error:?}"))?;
+    assert!(answer.evaluated, "the next call's own pass is the verdict");
+    let text = json!(answer.response).to_string();
+    assert!(text.contains(MAIL), "the mail was not shown: {text}");
+
+    // The session never started, and a stored rule still decides on its tools.
+    let rule = json!({
+        "event": "before_tool",
+        "effects": [{"type": "block", "reason": START_BLOCK}],
+    });
+    connect_readwrite_without_grant(door.hub.database.url())?.execute(
+        "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags)
+         VALUES (gen_random_uuid(), 'synthetic-after-start', 10, $1::text::jsonb, true,
+                 '[\"default\"]'::jsonb)",
+        &[&rule.to_string()],
+    )?;
+    let config = ConfigEpoch {
+        revision: 1,
+        active_values: Arc::default(),
+    };
+    let parts = Parts {
+        receipts: Some(Receipts::new(prepared)),
+        lanes: Some(Arc::new(door.hooks.clone())),
+        ..Parts::with(&installed_pass(&door.hub, config)?)
+    };
+    let blocked = fresh_tool(&door.hub, Instant::now() + HOOK);
+    let outcome = run(&binding(&door.hub, parts), &blocked)?;
+    let answer = outcome.map_err(|error| anyhow!("the rule did not decide: {error:?}"))?;
+    assert!(answer.evaluated);
+    let text = json!(answer.response).to_string();
+    assert!(text.contains(START_BLOCK), "{text}");
+    assert!(encodes_denial(&answer.response), "{text}");
     Ok(())
 }
 
@@ -975,30 +1022,13 @@ fn a_claimed_tool_verdict_mints_its_credential() -> Result<()> {
     Ok(())
 }
 
-/// Row 4 (RED: fails on the last assertion only). A start that ends a claimed live tool decision
-/// with an allow leaves it to retry, so its claim settles nothing (hooks.py:594-603).
+/// Row 4. A start that ends a claimed live tool decision refuses the tool, so the answer carries
+/// no credential and its claim settles nothing. The session stays.
 #[test]
 fn a_start_ended_tool_decision_settles_no_claim() -> Result<()> {
     let door = fresh_door()?;
-    let passes = Passes::new(marking, OnStart::Expires);
-    let receipts = Receipts::new(prepared);
     let delivery = claimed(&door.hub, fresh_tool(&door.hub, Instant::now() + EXTENSION))?;
-    let outcome = door.deliver(&passes, &receipts, &delivery)?;
-
-    assert_eq!(passes.events(), [HookEventType::SessionStart]);
-    assert_eq!(bare(&outcome), Some(handler_error()), "{outcome:?}");
-    let session = registered(&door.hub)?;
-    assert_eq!(
-        receipt_names(&receipts),
-        [(session, format!("live-{LIVE}"))]
-    );
-    assert_eq!(
-        outcome
-            .as_ref()
-            .ok()
-            .map(|answer| answer.credential.is_some()),
-        Some(false),
-        "no verdict, so no claim settles"
-    );
+    refused_by_its_start(&door, &delivery)?;
+    registered(&door.hub)?;
     Ok(())
 }

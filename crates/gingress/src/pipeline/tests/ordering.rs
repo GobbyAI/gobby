@@ -821,7 +821,8 @@ impl ResponseObservers for StuckEnrichment {
     }
 }
 
-/// An enrichment the hook's cutoff ends leaves a denial as the rule gave it.
+/// An enrichment the hook's cutoff ends leaves a denial as the rule gave it. No step that may wait
+/// starts past the cutoff, so `Process` is never called: the script panics on a call it lacks.
 #[test]
 fn a_cut_enrichment_leaves_a_denial() {
     use Action::*;
@@ -839,7 +840,6 @@ fn a_cut_enrichment_leaves_a_denial() {
         Reconcile,
         ToolClasses,
         Rule,
-        Process,
         Webhook,
     ]);
     script.rule_response = HookResponse {
@@ -890,6 +890,7 @@ fn a_cut_enrichment_leaves_a_denial() {
         .expect("the enrichment was not cut")
         .unwrap();
     assert_eq!(response, script.rule_response);
+    script.finished();
 }
 
 fn first_turn_inventory(

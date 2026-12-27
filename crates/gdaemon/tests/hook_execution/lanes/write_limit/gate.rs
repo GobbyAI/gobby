@@ -44,6 +44,7 @@ const NO_VARIABLES: &str = "ALTER TABLE session_variables RENAME TO session_vari
 const RESERVED: &str = "%\"edit:%";
 
 const RECEIPTS: &str = "LOCK TABLE hook_receipt_effects IN ACCESS EXCLUSIVE MODE";
+const RECEIPT_WRITES: &str = "LOCK TABLE hook_receipt_effects IN SHARE MODE";
 const NO_RECEIPTS: &str = "ALTER TABLE hook_receipt_effects RENAME TO hook_receipt_effects_gone";
 const RECEIPTS_BACK: &str = "ALTER TABLE hook_receipt_effects_gone RENAME TO hook_receipt_effects";
 /// The response field that names a stored receipt.
@@ -297,6 +298,66 @@ impl AdapterExecution for FromAgent {
     }
 }
 
+/// Whether a write to `hook_receipt_effects` waits for its table within `LIMIT`.
+fn a_receipt_write_waits(url: &str) -> Result<bool> {
+    let mut client = connect_readwrite_without_grant(url)?;
+    let started = Instant::now();
+    while started.elapsed() < LIMIT {
+        let waits: bool = client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE relation = 'hook_receipt_effects'::regclass
+                   AND mode = 'RowExclusiveLock' AND NOT granted)",
+                &[],
+            )?
+            .try_get(0)?;
+        if waits {
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(false)
+}
+
+/// The door's answer to a tool decision that ran out of time: the hook client denies the tool on
+/// it, whether or not Gobby spawned the session.
+fn no_time_left() -> Value {
+    json!({"status": 503, "body": {"detail": "HookManager not initialized"}})
+}
+
+/// RED: a before-tool hook waits in a read that ends at no cutoff of its own. The client gets a
+/// refusal at the delivery's deadline, never the adapter timeout on which it runs the tool.
+#[test]
+fn a_held_read_without_a_cutoff_refuses_at_the_deadline() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let door = Arc::new(FromAgent {
+        door: recorded(&claimed.hub, allow),
+        ran: Mutex::new(true),
+    });
+    let home = Home::new(Some(HUB));
+    let front = scripted_door(&home.path, door, json!(*config().active_values));
+    let input = json!({"file_path": "README.md"});
+    let call = body(&claimed, BEFORE_TOOL, "Read", input, CALL);
+    let request = live_post(
+        "3e0f6c91-5da4-40b1-8243-6f8e0d5a7194",
+        &http_delivery("claude", BEFORE_TOOL.0, call),
+        SESSION,
+    );
+    let peer: SocketAddr = PEER.parse()?;
+    // The session's current task is looked up without a cutoff.
+    let held = Held::new(&claimed, "LOCK TABLE tasks IN ACCESS EXCLUSIVE MODE")?;
+    let started = Instant::now();
+    let answer = block_on(async { Ok(observe(front.handle(request, peer, false).await).await) })?;
+    let took = started.elapsed();
+    held.release()?;
+    ensure!(
+        took + Duration::from_millis(100) > LIMIT,
+        "guard: the hook ended before its deadline: {took:?}, {answer}"
+    );
+    assert_eq!(answer, no_time_left());
+    Ok(())
+}
+
 /// An allowed tool is refused when its receipt is held up, and also when storing it fails at
 /// once. The message the answer would have shown stays owed, and the next answer shows it.
 #[test]
@@ -363,7 +424,27 @@ fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Resu
         "guard: the hook never reached the held receipt: {took:?}"
     );
     assert!(!ran, "the tool ran while its receipt was held: {answer}");
+    assert_eq!(answer, no_time_left().to_string());
     owed("held receipt")?;
+
+    // Reads pass here, so the write of the receipt itself is what waits.
+    let held = Held::on(&hub, RECEIPT_WRITES)?;
+    let url = hub.database.url();
+    let (waited, called) = thread::scope(|scope| {
+        let waited = scope.spawn(|| a_receipt_write_waits(url));
+        let called = call("4f1a7d93-6eb5-4bc2-9354-7a9f1b6b8ca5");
+        (waited.join(), called)
+    });
+    let (ran, answer, _) = called?;
+    held.release()?;
+    let waited = waited.map_err(|_| anyhow!("the observer panicked"))??;
+    ensure!(waited, "guard: no receipt write waited");
+    assert!(
+        !ran,
+        "the tool ran while its receipt write was held: {answer}"
+    );
+    assert_eq!(answer, no_time_left().to_string());
+    owed("held receipt write")?;
 
     let mut schema = connect_readwrite_without_grant(hub.database.url())?;
     schema.batch_execute(NO_RECEIPTS)?;
@@ -428,26 +509,59 @@ fn a_late_delivery_refuses_before_a_connection() -> Result<()> {
     Ok(())
 }
 
+/// The reason of a synthetic rule's block.
+const REASON: &str = "synthetic gate refusal";
+
+/// Stores an enabled rule with `effects` for `hook`.
+fn store_rule(claimed: &Claimed, hook: (&str, &str), effects: &[Value]) -> Result<()> {
+    let event = if hook == BEFORE_TOOL {
+        "before_tool"
+    } else {
+        "permission_request"
+    };
+    let rule = json!({"event": event, "effects": effects});
+    connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags)
+         VALUES (gen_random_uuid(), 'synthetic-gate', 10, $1::text::jsonb, true,
+                 '[\"default\"]'::jsonb)",
+        &[&rule.to_string()],
+    )?;
+    Ok(())
+}
+
+/// RED: the variable a rule set cannot be saved in time. A finished block still goes out with its
+/// own reason. Control: a tool no rule blocked is refused.
+#[test]
+fn a_held_save_after_the_decision_keeps_only_a_block() -> Result<()> {
+    const MARK: &str = "synthetic_gate_mark";
+    for hook in [BEFORE_TOOL, PERMISSION] {
+        for blocks in [true, false] {
+            let claimed = Claimed::new("claude")?;
+            let mut effects = vec![json!({"type": "set_variable", "variable": MARK, "value": 1})];
+            if blocks {
+                effects.push(json!({"type": "block", "reason": REASON}));
+            }
+            store_rule(&claimed, hook, &effects)?;
+            let door = installed(&claimed.hub)?;
+            let saved = format!("NEW.variables::text LIKE '%{MARK}%'");
+            let held = Held::updates(&claimed.hub, "session_variables", &saved)?;
+            let answer = answered_while(&door, held, || read(&claimed, hook))?;
+            assert!(!runs(answer.as_ref()), "{}: {answer:?}", hook.1);
+            let reason = matches!(
+                &answer,
+                Some(Ok(outcome)) if json!(outcome.response).to_string().contains(REASON)
+            );
+            assert_eq!(reason, blocks, "{}: {answer:?}", hook.1);
+        }
+    }
+    Ok(())
+}
+
 /// Control: a rule blocks the tool, and the audit of that block is held.
 #[test]
 fn a_blocking_rule_with_a_held_audit_still_refuses() -> Result<()> {
-    const REASON: &str = "synthetic gate refusal";
     let ran = both(|claimed, hook| {
-        let event = if hook == BEFORE_TOOL {
-            "before_tool"
-        } else {
-            "permission_request"
-        };
-        let rule = json!({
-            "event": event,
-            "effects": [{"type": "block", "reason": REASON}],
-        });
-        connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
-            "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags)
-             VALUES (gen_random_uuid(), 'synthetic-gate', 10, $1::text::jsonb, true,
-                     '[\"default\"]'::jsonb)",
-            &[&rule.to_string()],
-        )?;
+        store_rule(claimed, hook, &[json!({"type": "block", "reason": REASON})])?;
         let door = installed(&claimed.hub)?;
         let held = Held::new(claimed, AUDIT)?;
         let delivery = read(claimed, hook);
@@ -548,8 +662,13 @@ fn a_held_git_begin_refuses_and_the_next_one_begins() -> Result<()> {
     let answer = answered_while(&door, held, || merge(CALL))?;
     assert!(!runs(answer.as_ref()), "the operation ran unowned");
     assert_eq!(git_operation(&claimed)?, None);
-    let next = block_on(async { Ok(lets_run(&door, &merge("call-2")).await) })?;
-    assert!(next, "the next operation is refused");
+    // The row is about what the refused operation leaves, so the next one is not short of time.
+    let next = merge("call-2").deadline(Instant::now() + Duration::from_secs(30));
+    let started = Instant::now();
+    let begins = block_on(async { Ok(lets_run(&door, &next).await) })?;
+    let took = started.elapsed();
+    eprintln!("the next operation took {took:?}");
+    assert!(begins, "the next operation is refused after {took:?}");
     Ok(())
 }
 

@@ -2,6 +2,7 @@
 //! lock another session holds never keeps a hook and its connection waiting without end. Work
 //! outside a hook, and a hook that is slow without waiting on the database, are not cut.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use gobby_sessions::progress::{classify_tool_start, record_event};
 use gobby_workflows::engine::driver::{
     DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
 };
+use gobby_workflows::engine::eval_context::DEFAULT_BLOCKING_CALL_RESERVE;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -200,12 +202,14 @@ fn two_held_writes_of_one_session_end_within_one_limit() -> Result<()> {
     let claimed = Claimed::new("claude")?;
     let door = door(&claimed, allow);
     let held = Held::new(&claimed, PROGRESS)?;
-    let (first, second) = (
-        tool_start(&claimed, "call-first"),
-        tool_start(&claimed, "call-second"),
-    );
     let took = block_on(async {
         let started = Instant::now();
+        // A tool decision's cutoff lies the default reserve before its deadline.
+        let deadline = started + LIMIT + DEFAULT_BLOCKING_CALL_RESERVE;
+        let (first, second) = (
+            tool_start(&claimed, "call-first").deadline(deadline),
+            tool_start(&claimed, "call-second").deadline(deadline),
+        );
         let (first, second) = tokio::join!(ended(&door, &first), ended(&door, &second));
         // Either answer ends a hook; the row is about the wait.
         let _answers = (first?, second?);
@@ -248,11 +252,41 @@ fn a_held_completion_is_stored_once_by_the_replay() -> Result<()> {
     Ok(())
 }
 
-/// The limit is the door's, not the progress write's: a session start ends the same way.
+/// Each transaction that waited for a lock until `stop`, as its backend and its start.
+fn lock_waits(url: &str, stop: &mpsc::Receiver<()>) -> Result<BTreeSet<(i32, String)>> {
+    let mut client = connect_readwrite_without_grant(url)?;
+    let mut waits = BTreeSet::new();
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_millis(20)) {
+        let waiting = client.query(
+            "SELECT pid, xact_start::text FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND xact_start IS NOT NULL",
+            &[],
+        )?;
+        for wait in waiting {
+            waits.insert((wait.try_get(0)?, wait.try_get(1)?));
+        }
+    }
+    Ok(waits)
+}
+
+/// The limit is the door's, not the progress write's: a session start ends the same way. Once its
+/// shared time is used up, each later transaction still gets the reserve, here 1 s.
 #[test]
 fn a_session_start_on_a_held_session_row_ends_too() -> Result<()> {
     let claimed = Claimed::new("claude")?;
-    let door = door(&claimed, allow);
+    let mut parts = Parts::with(&Recorder::new(allow));
+    parts.config = ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(Map::from_iter([
+            (
+                "hooks.adapter_timeout".to_owned(),
+                json!(LIMIT.as_secs_f64()),
+            ),
+            ("hooks.blocking_call_reserve".to_owned(), json!(1.0)),
+        ])),
+    };
+    let door = binding(&claimed.hub, parts);
     let start = delivery(
         "session-start",
         json!({
@@ -265,11 +299,25 @@ fn a_session_start_on_a_held_session_row_ends_too() -> Result<()> {
         "n-1766200000102-session",
     );
     let held = Held::new(&claimed, SESSION_ROW)?;
-    block_on(async {
+    let (stop, stopped) = mpsc::channel();
+    let url = claimed.hub.database.url().to_owned();
+    let observer = thread::spawn(move || lock_waits(&url, &stopped));
+    let started = Instant::now();
+    let ran = block_on(async {
         let _answer = ended(&door, &start).await?;
-        pool_is_whole(&claimed).await
-    })?;
-    held.release()
+        let took = started.elapsed();
+        pool_is_whole(&claimed).await?;
+        Ok(took)
+    });
+    drop(stop);
+    let waits = observer
+        .join()
+        .map_err(|_| anyhow!("the observer panicked"))??;
+    held.release()?;
+    eprintln!("the start waited {} times: {ran:?}", waits.len());
+    ran?;
+    ensure!(!waits.is_empty(), "guard: no transaction waited");
+    Ok(())
 }
 
 /// Two held ends of one session, then one that is free: none of the held ones counts as done, the

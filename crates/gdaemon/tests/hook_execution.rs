@@ -5724,9 +5724,10 @@ fn invalid(message: &str) -> AdapterExecutionError {
     }
 }
 
-/// Python's RuntimeError refusals answer at hooks.py:863.
+/// Python's RuntimeError refusals answer at hooks.py:863. Here they refuse the tool, with the
+/// writer's own text.
 fn failure(message: &str) -> AdapterExecutionError {
-    AdapterExecutionError::Failed {
+    AdapterExecutionError::Unavailable {
         message: message.to_owned(),
     }
 }

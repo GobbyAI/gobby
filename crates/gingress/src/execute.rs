@@ -288,10 +288,22 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             tracing::warn!(target: LOG, "retrying hook after its authority ended");
             return answer::retry(AUTHORITY_ENDED);
         }
-        tracing::warn!(target: LOG, stage = "worker_deadline", "retrying hook after adapter timeout");
-        return answer::retry("adapter_timeout");
+        tracing::warn!(target: LOG, stage = "worker_deadline", "hook answered at its adapter timeout");
+        return timed_out(decides);
     };
-    settle(result, pending, &source, critical, live.is_some()).await
+    settle(result, pending, &source, critical, live.is_some(), decides).await
+}
+
+/// The answer to a hook that ran out of time. The client of a session nobody spawned runs the
+/// tool on an adapter timeout, so a hook that decides on a tool is refused instead.
+///
+/// Documented difference: Python answers the adapter timeout for a tool decision too.
+fn timed_out(decides: bool) -> Response<Body> {
+    if decides {
+        answer::manager_unavailable()
+    } else {
+        answer::retry("adapter_timeout")
+    }
 }
 
 /// What a worker ends with. The claim's renewal comes back with the result, so it outlives the
@@ -437,6 +449,7 @@ async fn settle(
     source: &str,
     critical: bool,
     live: bool,
+    decides: bool,
 ) -> Response<Body> {
     // Ended authority outranks every result, a swallowed refusal's allow or block included.
     if let Some(retry) = pending.ended().await {
@@ -494,9 +507,9 @@ async fn settle(
             answer::backpressure("daemon_not_ready")
         }
         Err(AdapterExecutionError::EvaluationTimedOut { .. }) => {
-            tracing::warn!(target: LOG, stage = "rule_deadline", "retrying hook after rule evaluation timeout");
+            tracing::warn!(target: LOG, stage = "rule_deadline", "hook answered after its rule evaluation timed out");
             pending.release().await;
-            answer::retry("adapter_timeout")
+            timed_out(decides)
         }
         Err(AdapterExecutionError::Forbidden { code }) => {
             if code == CLAIMANT_MISMATCH

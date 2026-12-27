@@ -364,7 +364,11 @@ fn a_post_tool_use_whose_settlement_fails_still_answers() -> Result<()> {
 fn a_wait_past_the_adapter_timeout_still_returns_its_answer() -> Result<()> {
     let world = World::new("terminal")?;
     let (person, mut seen) = Person::new();
-    let values = json!({"hooks.adapter_timeout": ADAPTER_TIMEOUT.as_secs_f64()});
+    // The default reserve is as long as this timeout and would refuse the tool at once.
+    let values = json!({
+        "hooks.adapter_timeout": ADAPTER_TIMEOUT.as_secs_f64(),
+        "hooks.blocking_call_reserve": 0.5,
+    });
     let door = world.door(&person, allow, values);
 
     block_on(async {

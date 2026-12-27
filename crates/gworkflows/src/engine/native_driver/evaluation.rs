@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
+use gobby_core::postgres_pool::FenceCapture;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -36,6 +37,25 @@ pub struct SuppressionAudit {
     pub step: String,
     pub rule_name: &'static str,
     pub reason: String,
+}
+
+/// `step`, a store step after the rules decided. A hook that decides on a tool is the one that has
+/// a cutoff: its finished block goes out with its own reason although the step failed. Any other
+/// outcome ends with the step's error.
+pub(super) fn block_survives<R: Default>(
+    outcome: &PassOutcome,
+    step: Result<R, DriverError>,
+) -> Result<R, DriverError> {
+    match step {
+        Err(_)
+            if FenceCapture::cutoff().is_some()
+                && outcome.response.decision == HookDecision::Block =>
+        {
+            tracing::warn!("A blocked tool is answered although a step after its decision failed");
+            Ok(R::default())
+        }
+        step => step,
+    }
 }
 
 impl<S: CompiledRuleSource, T: DriverStore> Runner<'_, S, T> {

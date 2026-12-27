@@ -2508,9 +2508,69 @@ async fn a_live_decision_carries_its_delivery_id() {
     );
 }
 
+/// The door's answer that the hook client denies a tool or a permission on, whether or not Gobby
+/// spawned the session (crates/ghook/src/dispatch.rs).
+fn denied_by_the_client() -> Value {
+    let mut answer = with_calls(&corpus_rows("retry_classes")["manager_unavailable"], 1);
+    answer["verdict"] = Value::Null;
+    answer
+}
+
+/// Every source and hook name on which the hook client decides (crates/ghook/src/decision.rs,
+/// `DecisionHook::for_hook`). None of them ever gets `adapter_timeout`, on which the client of a
+/// session nobody spawned runs the tool: not when the worker misses its deadline, and not when
+/// the rule evaluation times out. RED: both answers are `adapter_timeout`.
+#[tokio::test]
+async fn no_hook_the_client_decides_on_gets_an_adapter_timeout() {
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    for (source, hook_type) in [
+        ("claude", "PreToolUse"),
+        ("claude", "pre-tool-use"),
+        ("codex", "PreToolUse"),
+        ("grok", "PreToolUse"),
+        ("grok", "pre_tool_use"),
+        ("agy", "PreToolUse"),
+        ("agy", "pre_tool_use"),
+        ("droid", "PreToolUse"),
+        ("claude", "PermissionRequest"),
+        ("claude", "permission-request"),
+        ("codex", "PermissionRequest"),
+    ] {
+        for (late, step) in [
+            ("worker", Step::Stall(Duration::from_secs(5))),
+            (
+                "rules",
+                Step::Fail(AdapterExecutionError::EvaluationTimedOut {
+                    message: "synthetic rule timeout".into(),
+                }),
+            ),
+        ] {
+            let adapter = ScriptedAdapter::new([step]);
+            let door = scripted_door(
+                &home.path,
+                Arc::clone(&adapter),
+                json!({"hooks.adapter_timeout": 0.2, "hooks.blocking_call_reserve": 0.0}),
+            );
+            let mut body = envelope(HUB_MACHINE_ID, json!(hook_type));
+            body["source"] = json!(source);
+            let live = Uuid::new_v4().to_string();
+            let session = format!("synthetic-late-{source}-{hook_type}-{late}");
+            let response = door
+                .handle(live_post(&live, &body, &session), peer, false)
+                .await;
+            assert_eq!(
+                observe_verdict(response, &adapter).await,
+                denied_by_the_client(),
+                "{source} {hook_type}, late {late}"
+            );
+        }
+    }
+}
+
 /// The daemon's half of ruling 44's timeout contract. A timed-out decision gets the same
-/// retry answer whatever the seat: the door sees no spawned flag, and ghook applies the
-/// deny-or-warn split (crates/ghook/tests/contract/live_decisions.rs:127, :139, :151). An
+/// refusal whatever the seat: the door sees no spawned flag, and the adapter timeout would let
+/// the client of a session nobody spawned run the tool. An
 /// observer never blocks, and a response-capable Stop retries. Every answer arrives near the
 /// deadline while the stalled worker keeps running.
 #[tokio::test]
@@ -2542,12 +2602,10 @@ async fn decision_timeouts_split_by_spawn_and_observers_never_block() {
             false,
         )
         .await;
-    let mut want = with_calls(&retry["adapter_timeout"], 1);
-    want["verdict"] = Value::Null;
     assert_eq!(
         observe_verdict(response, &adapter).await,
-        want,
-        "a timed-out decision retries with no verdict, the same for every seat"
+        denied_by_the_client(),
+        "a timed-out decision is refused with no verdict, the same for every seat"
     );
     assert!(
         started.elapsed() < prompt,

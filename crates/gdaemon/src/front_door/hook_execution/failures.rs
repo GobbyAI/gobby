@@ -173,10 +173,16 @@ pub(super) async fn answered(
     }
 }
 
-/// The door's answer for a writer's typed refusal (hooks.py:730 and :863).
+/// The door's answer for a writer's typed refusal (hooks.py:730 and :863). A hook that decides on
+/// a tool refuses it with the writer's own text: the database did answer. A store failure never
+/// gets here, because the hook route only logs it.
 pub(super) fn registration_error(refusal: &CheckoutRegistrationError) -> AdapterExecutionError {
     if refusal.is_runtime() {
-        undecided(refusal.to_string())
+        if FenceCapture::cutoff().is_some() {
+            unavailable(refusal.to_string())
+        } else {
+            failed(refusal.to_string())
+        }
     } else {
         AdapterExecutionError::InvalidRequest {
             message: refusal.to_string(),

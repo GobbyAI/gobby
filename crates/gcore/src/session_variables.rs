@@ -105,7 +105,7 @@ const SELECT_SCOPED: &str = "SELECT (SELECT COALESCE(jsonb_object_agg(key, store
 
 /// `get_defaults_map(resolve_session_project_id(session))`: live, enabled
 /// defaults of the session's project and the global ones, by name.
-const SELECT_DEFAULTS: &str = "SELECT name, default_value::text, project_id IS NULL \
+pub const SELECT_DEFAULTS: &str = "SELECT name, default_value::text, project_id IS NULL \
      FROM session_variable_defaults WHERE deleted_at IS NULL AND enabled = TRUE \
      AND (project_id IS NULL OR project_id = (SELECT project_id FROM sessions WHERE id = $1)) \
      ORDER BY name";
@@ -309,7 +309,15 @@ pub async fn load_defaults(
     txn: &Transaction<'_>,
     session_id: Uuid,
 ) -> Result<Map<String, Value>, SessionVariableError> {
-    let rows = txn.query(SELECT_DEFAULTS, &[&session_id]).await?;
+    Ok(decode_defaults(
+        txn.query(SELECT_DEFAULTS, &[&session_id]).await?,
+    )?)
+}
+
+/// The defaults in the rows of [`SELECT_DEFAULTS`], for a read outside a transaction.
+pub fn decode_defaults(
+    rows: Vec<tokio_postgres::Row>,
+) -> Result<Map<String, Value>, serde_json::Error> {
     let mut decoded = Vec::with_capacity(rows.len());
     for row in rows {
         let value = match row.get::<_, Option<String>>(1) {

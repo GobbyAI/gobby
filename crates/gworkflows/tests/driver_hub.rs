@@ -59,6 +59,8 @@ mod support;
 mod tool_error_replay;
 #[path = "driver_hub/unclaimed_work.rs"]
 mod unclaimed_work;
+#[path = "driver_hub/variable_defaults.rs"]
+mod variable_defaults;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
