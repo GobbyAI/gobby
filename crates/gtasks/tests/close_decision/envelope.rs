@@ -111,8 +111,15 @@ fn configured_close_branch_ignores_checkout_and_same_name_tag() -> Result<()> {
         let (checkout, base, linked) = close_branch_fixture(&client).await?;
         let repo = &checkout.0;
         git(repo, &["branch", "delivery", &linked])?;
+        git(repo, &["branch", "default-delivery", &base])?;
         git(repo, &["tag", "delivery", &base])?;
-        configured_close_policy(&client, None, "synthetic-integration", json!("absent")).await?;
+        configured_close_policy(
+            &client,
+            None,
+            "synthetic-integration",
+            json!("default-delivery"),
+        )
+        .await?;
         configured_close_policy(
             &client,
             Some(PROJECT),
@@ -127,6 +134,19 @@ fn configured_close_branch_ignores_checkout_and_same_name_tag() -> Result<()> {
             json!("absent"),
         )
         .await?;
+        configured_close_policy(
+            &client,
+            Some(PROJECT),
+            "synthetic-disabled-integration",
+            json!("absent"),
+        )
+        .await?;
+        client
+            .execute(
+                "UPDATE rule_definitions SET enabled = false WHERE name = $1",
+                &[&"synthetic-disabled-integration"],
+            )
+            .await?;
         let mut request = envelope();
         request.project_path = Some(repo);
         request.commit_sha = Some(&linked);
@@ -145,6 +165,16 @@ fn configured_close_branch_ignores_checkout_and_same_name_tag() -> Result<()> {
             attached.snapshot.facts["candidate_paths"],
             detached.snapshot.facts["candidate_paths"]
         );
+        client
+            .execute(
+                "UPDATE rule_definitions SET deleted_at = now()
+                 WHERE project_id = $1::text::uuid AND name = $2",
+                &[&PROJECT, &"synthetic-integration"],
+            )
+            .await?;
+        git(repo, &["checkout", "trunk"])?;
+        let global = prepare_close_envelope(&pool, &request).await?;
+        assert_eq!(global.snapshot.facts["integration_ancestry"], false);
         Ok(())
     })
 }
@@ -157,6 +187,15 @@ fn unconfigured_close_branch_preserves_attached_and_detached_behavior() -> Resul
         let mut request = envelope();
         request.project_path = Some(repo);
         request.commit_sha = Some(&linked);
+        for name in ["synthetic-disabled", "synthetic-deleted"] {
+            configured_close_policy(&client, Some(PROJECT), name, json!("absent")).await?;
+        }
+        client
+            .batch_execute(
+                "UPDATE rule_definitions SET enabled = false WHERE name = 'synthetic-disabled';
+                 UPDATE rule_definitions SET deleted_at = now() WHERE name = 'synthetic-deleted'",
+            )
+            .await?;
         let attached = prepare_close_envelope(&pool, &request).await?;
         assert_eq!(attached.snapshot.facts["integration_ancestry"], true);
         git(repo, &["checkout", "--detach", &linked])?;
@@ -213,28 +252,55 @@ fn configured_close_branch_refuses_malformed_or_unresolvable_authority() -> Resu
         )
         .await?;
         let unresolved = prepare_close_envelope(&pool, &request).await;
-        assert!(
-            unresolved.is_err(),
-            "tag and remote must not substitute for a branch"
-        );
-        client
-            .execute(
-                "DELETE FROM rule_definitions WHERE name = 'synthetic-integration'",
-                &[],
+        assert!(matches!(
+            unresolved,
+            Err(super::CloseRefusal::SnapshotUnavailable(
+                "The configured integration branch does not resolve to a local branch."
+            ))
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn configured_close_branch_refuses_malformed_values() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let (checkout, _, linked) = close_branch_fixture(&client).await?;
+        let mut request = envelope();
+        request.project_path = Some(&checkout.0);
+        request.commit_sha = Some(&linked);
+        for value in [
+            json!("bad..name"),
+            json!(null),
+            json!(12),
+            json!(""),
+            json!("-delivery"),
+            json!("refs/heads/delivery"),
+        ] {
+            configured_close_policy(
+                &client,
+                Some(PROJECT),
+                "synthetic-integration",
+                value.clone(),
             )
             .await?;
-        configured_close_policy(
-            &client,
-            Some(PROJECT),
-            "synthetic-integration",
-            json!("bad..name"),
-        )
-        .await?;
-        let malformed = prepare_close_envelope(&pool, &request).await;
-        assert!(
-            malformed.is_err(),
-            "malformed policy must not use attached HEAD"
-        );
+            let malformed = prepare_close_envelope(&pool, &request).await;
+            assert!(
+                matches!(
+                    malformed,
+                    Err(super::CloseRefusal::SnapshotUnavailable(
+                        "The configured integration branch is not a valid local branch name."
+                    ))
+                ),
+                "expected malformed branch refusal for {value}"
+            );
+            client
+                .execute(
+                    "DELETE FROM rule_definitions WHERE name = $1",
+                    &[&"synthetic-integration"],
+                )
+                .await?;
+        }
         Ok(())
     })
 }
@@ -252,10 +318,12 @@ fn configured_close_branch_refuses_conflicting_policy() -> Result<()> {
         request.project_path = Some(repo);
         request.commit_sha = Some(&linked);
         let conflict = prepare_close_envelope(&pool, &request).await;
-        assert!(
-            conflict.is_err(),
-            "conflicting policy must not use attached HEAD"
-        );
+        assert!(matches!(
+            conflict,
+            Err(super::CloseRefusal::SnapshotUnavailable(
+                "The installed project policy is unavailable for integration branch resolution."
+            ))
+        ));
         Ok(())
     })
 }
