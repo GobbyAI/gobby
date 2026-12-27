@@ -362,10 +362,13 @@ fn a_credit_is_retried_only_with_a_current_completion_time() -> Result<()> {
         with_inbox(async |seat| {
             let (logs, _guard) = seat.logs()?;
             write(seat, CHANGED, "changed")?;
-            fs::File::options()
-                .write(true)
-                .open(Path::new(&seat.root).join(CHANGED))?
-                .set_modified(SystemTime::now() - std::time::Duration::from_secs(700))?;
+            // Both files of the call are older than every completion.
+            for file in [CHANGED, PROJECT_FILE] {
+                fs::File::options()
+                    .write(true)
+                    .open(Path::new(&seat.root).join(file))?
+                    .set_modified(SystemTime::now() - std::time::Duration::from_secs(700))?;
+            }
             seat.queue(FILE, &own_result(seat))?;
             seat.store(SESSION, &completed_call(&seat.root, completed_at()))
                 .await?;
@@ -421,8 +424,8 @@ async fn tries_a_checkout(
 }
 
 /// RED: the hook is not tried again. The lease is taken over while the retry waits for the
-/// checkout, in the transaction that frees it: the retry writes no credit, and the entry and the
-/// hook stay for the successor.
+/// checkout, which is freed only after the successor's gate: the retry writes no credit, and the
+/// entry and the hook stay for the successor.
 #[test]
 fn a_retried_credit_writes_nothing_once_its_lease_is_superseded() -> Result<()> {
     with_inbox(async |seat| {
@@ -431,12 +434,13 @@ fn a_retried_credit_writes_nothing_once_its_lease_is_superseded() -> Result<()> 
         // Taken out of the pool, whose two connections the pass needs. Only the login role sees
         // another connection's query text.
         let held = deadpool_postgres::Object::take(seat.pool.get().await?);
-        held.batch_execute(&format!(
-            "RESET ROLE; BEGIN; SELECT pg_advisory_xact_lock(
-                 hashtextextended('hook-shell:{}:{PROJECT}:{}', 0))",
+        let checkout = format!(
+            "hashtextextended('hook-shell:{}:{PROJECT}:{}', 0)",
             seat.fixture.hub, seat.root
-        ))
-        .await?;
+        );
+        held.batch_execute(&format!("RESET ROLE; SELECT pg_advisory_lock({checkout})"))
+            .await?;
+        let gate = WriteFence::new(DEPLOYMENT, 1).key();
         let drained = std::cell::Cell::new(false);
         let (_, superseded) = tokio::join!(
             async {
@@ -448,9 +452,14 @@ fn a_retried_credit_writes_nothing_once_its_lease_is_superseded() -> Result<()> 
                 let tried = tries_a_checkout(&held, &drained).await?;
                 held.batch_execute(&format!(
                     "UPDATE deployment_runtime SET fencing_epoch = 2
-                     WHERE deployment_token = '{DEPLOYMENT}'; COMMIT"
+                     WHERE deployment_token = '{DEPLOYMENT}'"
                 ))
                 .await?;
+                // The successor's gate waits for a try that was admitted under the old epoch.
+                held.batch_execute(&format!("SELECT pg_advisory_xact_lock({gate})"))
+                    .await?;
+                held.batch_execute(&format!("SELECT pg_advisory_unlock({checkout})"))
+                    .await?;
                 anyhow::Ok(tried)
             }
         );
