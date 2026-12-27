@@ -67,12 +67,63 @@ import traceback
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
+
 from tests.contracts import http_corpus, pilot_policy
 from tests.contracts.pilot_replay import OBSERVED_TAG_PREFIX
 from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3 import RunDatabase, observe_template
+from tests.contracts.recorder_v3_redact import SecretRegistry, capture_response_secrets, seed_from_run_home
 from tests.contracts.recorder_v3_seeds import case_project_id
 from tests.fixtures.hub_guard import check_derived_url, check_test_hub
+
+class ReplayEvidence(httpx.HTTPTransport):
+    def __init__(self, registry, fields):
+        super().__init__(trust_env=False)
+        self.registry = registry
+        self.fields = fields
+        self.exchange = {"status": None}
+
+    def handle_request(self, request):
+        self.exchange = {"method": request.method, "path": request.url.path, "status": None}
+        response = super().handle_request(request)
+        self.exchange["status"] = response.status_code
+        response.read()
+        capture_response_secrets(self.registry, response, route=request.url.path, fields=self.fields)
+        try:
+            self.exchange["body"] = receipt_fields(response.json())
+        except ValueError:
+            self.exchange["body"] = "<non-JSON body>"
+        return response
+
+def receipt_fields(value):
+    if isinstance(value, dict):
+        fields = {}
+        for key, item in value.items():
+            label = key.lower().replace("-", "_")
+            if label == "headers" or label == "authorization" or "cookie" in label:
+                continue
+            if label in http_corpus.SECRET_KEYS or label.endswith(("_token", "_key", "_secret")):
+                fields[key] = http_corpus.SECRET
+            else:
+                fields[key] = receipt_fields(item)
+        return fields
+    if isinstance(value, list):
+        return [receipt_fields(item) for item in value]
+    return value
+
+def receipt_value(document, pointer):
+    document = receipt_fields(document)
+    if pointer is not None:
+        for part in pointer.split("/")[1:]:
+            key = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(document, dict) and key in document:
+                document = document[key]
+            elif isinstance(document, list) and key.isdecimal() and int(key) < len(document):
+                document = document[int(key)]
+            else:
+                return "<absent>"
+    return document
 
 signal.alarm(1200)
 url, ws_port, project, pid, *paths = sys.argv[1:]
@@ -110,6 +161,10 @@ for path in paths:
     name = case["name"]
     foreign = case.get("foreign_memory")
     own_memory = case.get("own_memory")
+    registry = SecretRegistry()
+    seed_from_run_home(registry, run_home=home, database_url=database_url)
+    evidence = ReplayEvidence(registry, policy["RESPONSE_SECRET_FIELDS"])
+    phase = "prepare_fixture"
     try:
         # Each frozen recording started from an empty Memory store. This database belongs to
         # this test alone. Clear only Memory state, before seeding or observing this request.
@@ -168,11 +223,14 @@ for path in paths:
                  "recorded": {"added": [], "removed": [], "changed": []}}
                 for table, key in refusal_tables
             )
+        phase = "observe_case"
         actual, tags = observe_template(
             run, daemon, case, operator=operator, scratch=scratch,
             after_pass_observation=policy["after_pass_observation"],
             response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
+            registry=registry, transport=evidence,
         )
+        phase = "compare_case"
         response = actual["response"]
         if marker := case.get("expected_inline_memory"):
             text = response.get("body", {}).get("hookSpecificOutput", {}).get("additionalContext", "")
@@ -200,6 +258,9 @@ for path in paths:
             verdict = http_corpus.classify_replay(case, response, {}, observed=observed)
             outcome = "passed" if verdict.outcome == http_corpus.PASSED else verdict.outcome
             result = {"outcome": outcome, "pointer": verdict.pointer}
+            if verdict.pointer is not None:
+                result["expected"] = receipt_value(case, verdict.pointer)
+                result["observed"] = receipt_value(actual, verdict.pointer)
             expected_tags = sorted(tag for tag in case.get("tags", []) if tag.startswith(OBSERVED_TAG_PREFIX))
             if check_no_write and any(any(delta.values()) for delta in observed["db_delta"][-len(refusal_tables):]):
                 result["outcome"] = "refusal_changed_memory_rows"
@@ -220,15 +281,47 @@ for path in paths:
             ):
                 result["outcome"] = "unclaimed_memory_http"
     except Exception as error:
+        frames = traceback.extract_tb(error.__traceback__)
+        seed = any(frame.name in {"seed_http", "send_seed_http"} for frame in frames)
+        exchange = evidence.exchange
+        request = case.get("request", {})
+        expected_status = case["response"].get("status")
+        expected_body = receipt_fields(case["response"])
+        if seed:
+            request = next((
+                step["http"] for step in case.get("seed", [])
+                if "http" in step and step["http"].get("path") == exchange.get("path")
+                and step["http"].get("method") == exchange.get("method")
+            ), {})
+            expected_status = request.get("expected_status", request.get("status", [200, 201, 202]))
+            expected_body = None
+            if request.get("path", "").startswith("/api/mcp/"):
+                expected_body = {"success": request.get("expect") != "tool_failure"}
+        elif (invocation := case.get("invocation", {})).get("transport") == "rest":
+            request = {"method": "POST", "path": f"/api/mcp/{invocation['server']}/tools/{invocation['tool']}"}
+            expected_status = invocation.get("expected_status", 200)
         result = {
             "outcome": "recorder_error",
             "type": type(error).__name__,
+            "step": "seed_http" if seed else phase,
+            "expected": {"method": request.get("method"), "path": request.get("path"),
+                         "status": expected_status, "response": expected_body},
             "trace": [
                 f"{Path(frame.filename).name}:{frame.lineno} {frame.name}"
-                for frame in traceback.extract_tb(error.__traceback__)
+                for frame in frames
             ],
         }
-    print("MEMORY_REPLAY " + json.dumps({"name": name, **result}), flush=True)
+    finally:
+        evidence.close()
+    if result["outcome"] != "passed":
+        result.setdefault("step", "compare_case")
+        result["exchange"] = (evidence.exchange if result["outcome"] == "recorder_error" else
+                              {key: value for key, value in evidence.exchange.items() if key != "body"})
+    result = registry.redact(http_corpus.redact_secrets(result))
+    receipt = json.dumps({"name": name, **result})
+    if registry.remaining_hits(receipt):
+        receipt = json.dumps({"name": name, "outcome": "receipt_redaction_failed"})
+    print("MEMORY_REPLAY " + receipt, flush=True)
 "#;
 const ADMISSION_CLASSES: &[(&str, &str)] = &[
     ("local_operator", "operator"),
@@ -594,6 +687,7 @@ fn write_generic_rest_case(home: &Path) -> Result<PathBuf> {
             "headers": {"content-type": "application/json"},
             "body": {"success": true, "result": {"count": 0, "memories": []}},
         },
+        "mask": [],
     });
     let path = home.join(format!("{name}.json"));
     fs::write(&path, serde_json::to_vec(&case)?)?;
@@ -1047,10 +1141,13 @@ impl Drop for NoWorker {
 
 fn seed_startup(database_url: &str) -> Result<()> {
     let mut db = connect_readwrite_without_grant(database_url)?;
-    let user = Uuid::new_v4();
+    // Match the recorder's machine owner in tests/fixtures/postgres.py.
+    let user = Uuid::parse_str("20000000-0000-4000-8000-000000000001")?;
     db.execute(
-        "INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'Fixture', 'fixture')",
-        &[&user, &format!("{user}@example.test")],
+        "INSERT INTO users (id, email, name, password_hash) \
+         VALUES ($1, 'test-user@gobby.local', 'Gobby Test User', 'fixture') \
+         ON CONFLICT (id) DO NOTHING",
+        &[&user],
     )?;
     db.execute(
         "INSERT INTO config_store (key, value) VALUES ('test_mode', 'true') \
@@ -1147,6 +1244,7 @@ fn reject_rest_transport_identity(serve: &NoWorker, database_url: &str) -> Resul
             "request": {
                 "method": "POST",
                 "path": path,
+                "query": {},
                 "headers": {
                     "mcp-session-id": "foreign-transport-session",
                     "mcp-protocol-version": "2025-06-18",

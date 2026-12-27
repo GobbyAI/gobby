@@ -623,6 +623,7 @@ def _run_case(
     registry: SecretRegistry | None = None,
     after_pass_observation: Mapping[str, Any] | None = None,
     response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> tuple[Observation, Window]:
     """Run one case end to end and return its raw-but-normalized observation and its window.
 
@@ -657,7 +658,7 @@ def _run_case(
                 port += BACKEND_PORT_OFFSET
             origin = f"http://127.0.0.1:{port}"
             return clients.enter_context(
-                closing(pilot_send.run_pool(current, origin, run_registry))
+                closing(pilot_send.run_pool(current, origin, run_registry, transport=transport))
             )
 
         pool = open_pool(daemon)
@@ -1126,8 +1127,9 @@ def observe_template(
     role_issuers: Mapping[str, Sequence[str]] | None = None,
     after_pass_observation: Mapping[str, Any] | None = None,
     response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
+    transport: httpx.BaseTransport | None = None,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
-    """Run one template or committed case; return the case as recorded and its derived tags."""
+    """Return the recorded case and tags, with any custom transport beneath send policy."""
     case = copy.deepcopy(dict(template))
     with ExitStack() as roles:
         if role_issuers is not None:
@@ -1144,6 +1146,7 @@ def observe_template(
             registry=registry,
             after_pass_observation=after_pass_observation,
             response_secret_fields=response_secret_fields,
+            transport=transport,
         )
     refuse_pending_captures(str(case.get("name", "")), observation.side_effects)
     if "waiver" in case and str(case["waiver"]).endswith(".native-extension"):
