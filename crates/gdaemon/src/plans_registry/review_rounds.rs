@@ -2,6 +2,7 @@
 
 mod access;
 mod lifecycle;
+mod mutations;
 mod schema;
 
 use std::path::Path;
@@ -31,11 +32,26 @@ enum Verb {
     Expire,
     Mint,
     Verify,
+    DeriveReviewManifest,
+    ApplyReviewManifest,
+    DeriveHandoffManifest,
+    ApplyHandoffManifest,
+    ApplyRepairs,
+    RenderChangelog,
+    AppendChangelog,
 }
 
 impl Verb {
     fn read_only(self) -> bool {
-        matches!(self, Self::Snapshot | Self::Coverage | Self::Verify)
+        matches!(
+            self,
+            Self::Snapshot
+                | Self::Coverage
+                | Self::Verify
+                | Self::DeriveReviewManifest
+                | Self::DeriveHandoffManifest
+                | Self::RenderChangelog
+        )
     }
 }
 
@@ -49,6 +65,13 @@ pub(super) fn definitions(pool: &Arc<Pool>) -> impl Iterator<Item = ToolDefiniti
         Verb::Coverage,
         Verb::Finalize,
         Verb::Mint,
+        Verb::DeriveReviewManifest,
+        Verb::ApplyReviewManifest,
+        Verb::DeriveHandoffManifest,
+        Verb::ApplyHandoffManifest,
+        Verb::ApplyRepairs,
+        Verb::RenderChangelog,
+        Verb::AppendChangelog,
     ]
     .into_iter()
     .map(move |verb| {
@@ -71,6 +94,8 @@ async fn dispatch(
     let answer = if verb.read_only() {
         pool.read_snapshot(async |tx| read(tx, verb, &context, &args).await)
             .await
+    } else if matches!(verb, Verb::ApplyReviewManifest) {
+        mutations::apply_review_manifest(&pool, &context, &args).await
     } else {
         pool.fenced_transaction(None, async |tx| {
             write(&pool, tx, verb, &context, &args, &mut guard).await
@@ -99,6 +124,9 @@ async fn write(
     if matches!(verb, Verb::Prepare) {
         return lifecycle::prepare(pool, tx, context, &caller, args, guard).await;
     }
+    if matches!(verb, Verb::ApplyHandoffManifest) {
+        return mutations::apply_handoff(pool, tx, context, &caller, args, guard).await;
+    }
     let id = row_id(args)?;
     let record = store::evidence(tx, caller.project, id, false).await?;
     let same_reviewer = record.session_id == Some(caller.session);
@@ -123,6 +151,9 @@ async fn write(
         }
         Verb::Expire => lifecycle::expire(tx, &caller, record, args["spawn_failed"] == true).await,
         Verb::Mint => lifecycle::mint(tx, &caller, record, args).await,
+        Verb::ApplyRepairs | Verb::AppendChangelog => {
+            mutations::write_review(pool, tx, context, &record, verb, args, guard).await
+        }
         _ => Err(EvidenceError::refusal(
             "review_evidence_failed",
             "invalid review write",
@@ -137,6 +168,9 @@ async fn read(
     args: &Value,
 ) -> Result<Value, EvidenceError> {
     let caller = Caller::admit(tx, context).await?;
+    if matches!(verb, Verb::DeriveHandoffManifest) {
+        return mutations::derive_handoff(tx, context, &caller, args).await;
+    }
     let record = store::evidence(tx, caller.project, row_id(args)?, false).await?;
     match verb {
         Verb::Snapshot => {
@@ -159,6 +193,11 @@ async fn read(
             let submission = args.clone();
             block(move || coverage(&record, &folder, &submission)).await
         }
+        Verb::DeriveReviewManifest => {
+            let routing = args["routing_decisions"].clone();
+            block(move || Ok(mutations::derive_review(&record, &routing))).await
+        }
+        Verb::RenderChangelog => mutations::render_changelog(&record, args),
         _ => Err(EvidenceError::refusal(
             "review_evidence_failed",
             "invalid review read",
