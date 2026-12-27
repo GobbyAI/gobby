@@ -15,7 +15,12 @@ enum Preparation {
     Switch,
 }
 
-async fn send(rig: &Rig, connection: &WsConnection, kind: &str, frame: Value) -> Result<()> {
+async fn send(
+    rig: &Rig,
+    connection: &WsConnection,
+    kind: &'static str,
+    frame: Value,
+) -> Result<()> {
     rig.runtime
         .handle(connection, kind, frame)
         .await
@@ -30,6 +35,18 @@ fn message(id: &str, conversation: &str) -> Value {
         "provider": "claude",
         "content": id,
     })
+}
+
+pub(super) fn assert_interrupted(frames: &[Value]) {
+    let frames: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["request_id"] == TURN)
+        .collect();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], "chat_stream");
+    assert_eq!(frames[0]["content"], "");
+    assert_eq!(frames[0]["done"], true);
+    assert_eq!(frames[0]["interrupted"], true);
 }
 
 async fn snapshot(pool: &Pool) -> Result<(Option<Value>, i64)> {
@@ -48,7 +65,7 @@ async fn snapshot(pool: &Pool) -> Result<(Option<Value>, i64)> {
 async fn cancel_web_preparation(
     pool: Pool,
     phase: Preparation,
-    command: &str,
+    command: &'static str,
 ) -> Result<Option<&'static str>> {
     pool.get()
         .await?
@@ -94,6 +111,9 @@ async fn cancel_web_preparation(
         .context("control must finish while the provider is blocked in preparation")?;
     prepare?;
     cancel?;
+    tokio::time::timeout(WAIT, rig.fake.preparation_ended.notified())
+        .await
+        .context("the blocked preparation future must end without its release signal")?;
     let after = snapshot(&pool).await?;
     assert_eq!(after.1, before.1);
     if command == "delete_chat" {
@@ -110,13 +130,21 @@ async fn cancel_web_preparation(
     }
     resume.notify_one();
     assert_eq!(snapshot(&pool).await?, after);
-    assert!(
-        rig.frames()
-            .iter()
-            .all(|frame| frame["request_id"] != TURN && frame["type"] != "model_switched")
-    );
+    let frames = rig.frames();
+    assert_interrupted(&frames);
+    assert!(frames.iter().all(|frame| frame["type"] != "model_switched"));
     assert!(rig.fake.prompts.lock().unwrap().is_empty());
     let stopped = *rig.fake.stopped_provider.lock().unwrap();
+    if matches!(phase, Preparation::Switch) && command == "stop_chat" {
+        rig.fake.hold_switch.store(false, Ordering::SeqCst);
+        rig.send("chat_message", SECOND).await;
+        tokio::time::timeout(WAIT, rig.fake.started.notified())
+            .await
+            .context("the next turn must start after Stop cancels the switch")?;
+        assert_eq!(rig.hosts.live_model(&target()).as_deref(), Some("old"));
+        assert_eq!(*rig.fake.prompts.lock().unwrap(), vec!["hello"]);
+        rig.fake.finish.notify_one();
+    }
     Ok(stopped)
 }
 
@@ -183,6 +211,14 @@ async fn same_socket_dispatch_reaches_mode_and_stop_during_preparation() -> Resu
     )??;
     assert_eq!(*rig.fake.stopped_provider.lock().unwrap(), Some("claude"));
     assert!(rig.fake.prompts.lock().unwrap().is_empty());
+    assert_eq!(
+        rig.runtime
+            .pending_configuration(ID)
+            .and_then(|config| config.mode)
+            .as_deref(),
+        Some("normal"),
+    );
+    assert_interrupted(&rig.frames());
 
     rig.fake.hold_start.store(false, Ordering::SeqCst);
     rig.send("chat_message", SECOND).await;
@@ -226,6 +262,7 @@ async fn second_message_supersedes_a_pending_preparation_without_blocking_anothe
     first?;
     other_and_successor?;
     assert_eq!(*rig.fake.prompts.lock().unwrap(), vec!["other", SECOND]);
+    assert_interrupted(&rig.frames());
     assert_eq!(
         rig.fake
             .calls()
@@ -268,7 +305,7 @@ async fn delete_interrupts_an_in_process_call_during_preparation() -> Result<()>
         .await
         .context("delete must end the in-process call before its provider finishes loading")?;
     assert!(matches!(call, Ok(CallerTurnEnd::Interrupted)));
-    assert!(caller_output.0.lock().unwrap().is_empty());
+    assert_interrupted(&caller_output.0.lock().unwrap());
     assert!(
         rig.frames()
             .iter()

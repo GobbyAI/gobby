@@ -1,4 +1,4 @@
-use super::super::storage;
+use super::super::{preparation::assert_interrupted, storage};
 use super::*;
 use crate::hosts::state::StorageRole;
 use crate::ws_turn::TurnUsage;
@@ -267,7 +267,7 @@ async fn stop_during_model_relaunch_cancels_preparation_without_persisting_selec
     assert_eq!(provider.launch_count(), 2);
     assert_eq!(stored_model(&pool).await?, "old");
     assert_eq!(provider.calls_to(&format!("stream {TURN}")), 0);
-    assert!(rig.frames().iter().all(|frame| frame["request_id"] != TURN));
+    assert_interrupted(&rig.frames());
     Ok(())
 }
 

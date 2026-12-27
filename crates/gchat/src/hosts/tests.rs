@@ -124,6 +124,7 @@ struct Fake {
     resume_start: Notify,
     switching: Notify,
     resume_switch: Notify,
+    preparation_ended: Notify,
     plan_mode: AtomicBool,
     hold_plan_timeout: AtomicBool,
     reporting_plan_timeout: Notify,
@@ -302,6 +303,14 @@ impl HostPorts for Fake {
 
 struct Provider(&'static str, Arc<Fake>);
 
+struct PreparationEnded<'a>(&'a Notify);
+
+impl Drop for PreparationEnded<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 impl ProviderHost for Provider {
     fn mode_context(
         &self,
@@ -334,6 +343,7 @@ impl ProviderHost for Provider {
                 self.1.record(&format!("resume {resume_id}"));
             }
             if self.1.hold_start.load(Ordering::SeqCst) {
+                let _ended = PreparationEnded(&self.1.preparation_ended);
                 self.1.starting.notify_one();
                 self.1.resume_start.notified().await;
             }
@@ -476,6 +486,7 @@ impl ProviderHost for Provider {
         Box::pin(async move {
             self.1.record(&format!("switch {model}"));
             if self.1.hold_switch.load(Ordering::SeqCst) {
+                let _ended = PreparationEnded(&self.1.preparation_ended);
                 self.1.switching.notify_one();
                 self.1.resume_switch.notified().await;
             }
