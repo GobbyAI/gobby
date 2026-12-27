@@ -10,13 +10,13 @@ use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_test_support::full_daemon::{FullDaemon, processes_in_run};
+use gobby_test_support::full_daemon::{FullDaemon, SeedContext, processes_in_run};
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
 use super::{
-    ADMISSION_WAIT, GDAEMON, REPO_ROOT, admission_open, grant_headers, python_seed, rust_serve,
-    test_hub, wait_for,
+    ADMISSION_WAIT, GDAEMON, REPO_ROOT, SEED_PATH, admission_open, grant_headers, python_seed,
+    rust_serve, test_hub, wait_for,
 };
 
 const BEFORE: &str = "27242000-0000-4000-8000-000000000001";
@@ -96,6 +96,46 @@ def observed(self, sig, callback, *args):
 asyncio.SelectorEventLoop.add_signal_handler = observed
 main()
 "#;
+
+/// Python owns the sessions routes by default, and its own release route never uses the worker op.
+const NATIVE_SESSIONS: &str = r#"
+import sys
+from pathlib import Path
+
+from gobby.config.bootstrap_io import update_bootstrap_yaml
+
+
+def route(data):
+    data.setdefault("front_door", {}).setdefault("routes", {})["sessions"] = "native"
+
+
+update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", route)
+"#;
+
+fn route_native_sessions(context: &SeedContext<'_>) -> Result<(), String> {
+    let output = Command::new(context.python)
+        .arg("-c")
+        .arg(NATIVE_SESSIONS)
+        .arg(context.home)
+        .current_dir(context.repo_root)
+        .env_clear()
+        .env("PATH", SEED_PATH)
+        .env("HOME", context.home)
+        .env("GOBBY_HOME", context.home)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("PYTHONPATH", context.repo_root.join("src"))
+        .output()
+        .map_err(|error| format!("run the route seed: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the route seed exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
 
 struct Answer {
     sent: Instant,
@@ -189,6 +229,7 @@ fn a_lost_lease_refuses_unsent_calls_and_leaves_no_worker() {
         .ready_ceiling(ADMISSION_WAIT)
         .seed(|context| {
             let operator = python_seed(context)?;
+            route_native_sessions(context)?;
             fs::write(context.home.join("lease-loss-dsn"), context.database_url)
                 .map_err(|error| error.to_string())?;
             connect_readwrite_without_grant(context.database_url)
