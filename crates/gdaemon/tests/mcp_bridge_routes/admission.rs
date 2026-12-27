@@ -122,7 +122,7 @@ impl AgentAuthority for LiveSession {
         if claims.kind == "session" {
             Box::pin(async { Ok(claims.session_id == self.0) })
         } else {
-            self.1.is_live(claims)
+            AgentAuthority::is_live(&self.1, claims)
         }
     }
 
@@ -694,8 +694,29 @@ async fn bridge_ready_delegates_only_legacy_operator_context_to_the_worker() -> 
     );
     match unbound_agent.status() {
         StatusCode::OK => assert_eq!(world.ready(world.own).await?, Some(true)),
-        status => assert_eq!(status, StatusCode::UNAUTHORIZED),
+        status => {
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(world.ready(world.own).await?, None);
+        }
     }
+    let bound_ready = world
+        .send(
+            Method::POST,
+            READY,
+            &[
+                ("authorization", &world.agent),
+                (SESSION, &selector),
+                (PROJECT, &world.project.to_string()),
+                (TERMINAL, terminal),
+                (WRAPPER, "1"),
+            ],
+            json!({}),
+        )
+        .await?;
+    assert!(worker.requests.is_empty(), "bound agent reached the worker");
+    assert_eq!(bound_ready.status(), StatusCode::OK);
+    assert_eq!(world.ready(world.own).await?, Some(true));
+    assert_eq!(world.ready(world.foreign).await?, None);
     Ok(())
 }
 
@@ -738,6 +759,15 @@ async fn managed_bridge_ready_marks_the_successor_after_clear() -> Result<()> {
     let world = World::open().await?;
     let (run, successor) = world.managed_run(false, true).await?;
     let successor = successor.context("fixture successor")?;
+    world
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET status = 'expired' WHERE id = $1",
+            &[&world.own],
+        )
+        .await?;
     let response = world.send_managed_ready(run).await?;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
@@ -774,6 +804,86 @@ async fn managed_bridge_ready_without_a_successor_marks_the_bound_session() -> R
     );
     assert_eq!(world.ready(world.own).await?, Some(true));
     assert_eq!(world.ready(world.foreign).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_bridge_ready_refuses_a_finished_run_without_writing() -> Result<()> {
+    let world = World::open().await?;
+    let (run, successor) = world.managed_run(false, true).await?;
+    let successor = successor.context("finished run fixture successor")?;
+    world
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE agent_runs SET status = 'completed', completed_at = now() WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    let response = world.send_managed_ready(run).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(world.ready(successor).await?, None);
+    assert_eq!(world.ready(world.own).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_bridge_ready_refuses_a_run_on_another_machine() -> Result<()> {
+    let world = World::open().await?;
+    let (run, successor) = world.managed_run(false, true).await?;
+    let successor = successor.context("foreign machine fixture successor")?;
+    let machine = Uuid::new_v4();
+    let client = world.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id)
+             SELECT $1, owner_user_id FROM machines WHERE id = $2",
+            &[&machine, &world.machine],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET machine_id = $1 WHERE id = $2",
+            &[&machine, &run],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+            &[&machine, &successor],
+        )
+        .await?;
+    drop(client);
+    let response = world.send_managed_ready(run).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(world.ready(successor).await?, None);
+    assert_eq!(world.ready(world.own).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_bridge_ready_keeps_bound_session_if_child_omits_run() -> Result<()> {
+    let world = World::open().await?;
+    let (run, successor) = world.managed_run(false, true).await?;
+    let successor = successor.context("fixture child without a backlink")?;
+    world
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE sessions SET agent_run_id = NULL WHERE id = $1",
+            &[&successor],
+        )
+        .await?;
+    let response = world.send_managed_ready(run).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await?,
+        json!({"success": true, "session_id": world.own})
+    );
+    assert_eq!(world.ready(world.own).await?, Some(true));
+    assert_eq!(world.ready(successor).await?, None);
     Ok(())
 }
 
