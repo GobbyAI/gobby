@@ -600,7 +600,7 @@ impl VerifiedSubmitLease<'_> {
     }
 
     /// Erase a composer under an initial continuation's verified write lease.
-    /// A partial or uncertain erase keeps the recovery record for the whole pass.
+    /// Keep the recovery record when the delivery of any erase key is uncertain.
     pub async fn wipe_composer(
         &self,
         request: &VerifiedSubmitRequest,
@@ -655,7 +655,7 @@ impl VerifiedSubmitLease<'_> {
         let keys = std::iter::once("insert")
             .chain((0..128).flat_map(|_| ["delete", "ctrl_k"]))
             .chain((0..128).flat_map(|_| ["backspace", "ctrl_u"]));
-        for (index, key) in keys.enumerate() {
+        for key in keys {
             let step = Step {
                 kind: Kind::Key,
                 payload: key.into(),
@@ -670,16 +670,19 @@ impl VerifiedSubmitLease<'_> {
                     Some((guard, &terminal)),
                 )
                 .await;
-            if index == 0
-                && (result.is_none()
-                    || matches!(&result, Some(Err(failure)) if failure.stage == Stage::None))
-            {
-                coordinator.clear(id, &action).await?;
-            }
             match result {
                 Some(Ok(Delivery::Delivered)) => {}
-                Some(Err(failure)) => return Err(Refusal::Write(failure)),
-                _ => return Ok(false),
+                None => {
+                    coordinator.clear(id, &action).await?;
+                    return Ok(false);
+                }
+                Some(Err(failure)) => {
+                    if failure.stage == Stage::None {
+                        coordinator.clear(id, &action).await?;
+                    }
+                    return Err(Refusal::Write(failure));
+                }
+                Some(Ok(_)) => return Ok(false),
             }
         }
 
@@ -689,6 +692,7 @@ impl VerifiedSubmitLease<'_> {
         .await
             || !guard.allows(&terminal, VerifiedWrite::Drain).await
         {
+            coordinator.clear(id, &action).await?;
             return Ok(false);
         }
         if pending_text.is_some() {
