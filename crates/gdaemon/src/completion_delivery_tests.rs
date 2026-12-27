@@ -8,7 +8,7 @@ use super::{
 };
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
-use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
+use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, leased_pool, rig};
 use anyhow::Result;
 use gobby_agents::runs::completion::{
     CompletionDelivery, CompletionHandoff, CompletionRefusal, ComposedResult,

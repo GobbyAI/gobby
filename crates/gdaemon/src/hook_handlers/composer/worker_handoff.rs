@@ -37,6 +37,7 @@ const OUTCOME_KEYS: [&str; 3] = ["status", "exit_code", "provenance"];
 const HOP_DEADLINE: Duration = Duration::from_secs(5);
 
 pub struct WorkerOpsHandoff<'a, C> {
+    pub pool: &'a Pool,
     pub worker: &'a WorkerOps<C>,
     pub pool: &'a Pool,
     pub deadline: Instant,
@@ -129,6 +130,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerHandoff for WorkerOpsHandof
 /// The owned lanes port, built once and held as `Arc<dyn WorkerHandoff>`. Each hop
 /// takes its deadline when it starts, from the same budget as the borrowed form.
 pub struct OwnedWorkerHandoff<C> {
+    pub pool: Arc<Pool>,
     pub worker: WorkerOps<C>,
     pub pool: Arc<Pool>,
 }
@@ -136,6 +138,7 @@ pub struct OwnedWorkerHandoff<C> {
 impl<C: WorkerChannel + Send + Sync + 'static> OwnedWorkerHandoff<C> {
     fn hop(&self) -> WorkerOpsHandoff<'_, C> {
         WorkerOpsHandoff {
+            pool: &self.pool,
             worker: &self.worker,
             pool: &self.pool,
             deadline: Instant::now() + HOP_DEADLINE,

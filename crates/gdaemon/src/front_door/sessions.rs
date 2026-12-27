@@ -553,3 +553,7 @@ impl ComposerRelease for WorkerComposer {
 pub(crate) fn composer_worker(worker: WorkerOps, pool: Arc<Pool>) -> ComposerReleasePort {
     ComposerReleasePort(Arc::new(WorkerComposer { worker, pool }))
 }
+
+#[cfg(test)]
+#[path = "sessions/lost_lease_tests.rs"]
+mod lost_lease_tests;

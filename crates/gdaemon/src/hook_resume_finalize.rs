@@ -1,4 +1,4 @@
-//! Dormant owner binding for managed resume finalization.
+//! Owner binding for managed resume finalization.
 
 use std::time::Duration;
 

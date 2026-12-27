@@ -600,6 +600,11 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
         }
     }
 
+    /// Whether the lease this handle was taken under was lost, so that no retry can succeed.
+    pub(crate) fn lease_lost(&self) -> bool {
+        lease_lost(self.lease.as_ref())
+    }
+
     /// The attached generation's client, if any.
     pub fn current(&self) -> Option<WorkerOpClient<C>> {
         let mut client = self.attached.borrow().clone()?;

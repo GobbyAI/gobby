@@ -19,6 +19,7 @@ use crate::hook_handlers::{
 use crate::lifecycle::{worker_handshake::WorkerChannel, worker_ops::WorkerOps};
 
 pub struct CompactContinuation<'a, C> {
+    pub pool: &'a Pool,
     pub worker: &'a WorkerOps<C>,
     pub deadline: Instant,
 }

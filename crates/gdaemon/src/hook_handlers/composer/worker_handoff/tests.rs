@@ -85,6 +85,7 @@ fn after_tool_event(tool_output: Value, tool_outcome: Option<Value>) -> HookEven
 }
 
 struct Harness {
+    pool: Arc<Pool>,
     worker: FakeWorker,
     ops: WorkerOps<FakeWorker>,
     attached: watch::Sender<Option<WorkerOpClient<FakeWorker>>>,
@@ -98,6 +99,7 @@ fn harness(answers: impl IntoIterator<Item = Answer>) -> Harness {
     let (attached, current) = watch::channel(Some(rig.ops.clone()));
     let (fence, pool) = delivery_lease();
     Harness {
+        pool: leased_pool().0,
         worker: rig.worker.clone(),
         ops: WorkerOps::new(current),
         attached,
@@ -271,6 +273,7 @@ async fn the_owned_port_takes_each_deadline_when_its_hop_starts() {
         Answer::Reply(json!(false)),
     ]);
     let port: Arc<dyn WorkerHandoff> = Arc::new(OwnedWorkerHandoff {
+        pool: Arc::clone(&h.pool),
         worker: h.ops.clone(),
         pool: Arc::clone(&h.pool),
     });
@@ -647,5 +650,26 @@ async fn a_bool_reply_logs_nothing() {
             "{:?}",
             records.all()
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hop_sends_no_frame_after_the_lease_is_lost() {
+    for loss in [None].into_iter().chain(Loss::ALL.map(Some)) {
+        let rig = rig([Answer::Held(Value::Null), Answer::Reply(json!(true))]);
+        let (pool, fence) = leased_pool();
+        let port: Arc<dyn WorkerHandoff> = Arc::new(OwnedWorkerHandoff {
+            pool: Arc::clone(&pool),
+            worker: WorkerOps::new(watch::channel(Some(rig.ops.clone())).1),
+        });
+
+        let ((), sent) = call_around_loss(&rig, (&pool, &fence), loss, port.stop(binding())).await;
+
+        let expected: &[&str] = if loss.is_none() {
+            &[HANDOFF_DELIVERY_OP]
+        } else {
+            &[]
+        };
+        assert_eq!(sent, expected, "{loss:?}");
     }
 }
