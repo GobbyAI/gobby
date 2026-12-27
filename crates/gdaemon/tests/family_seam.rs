@@ -873,6 +873,7 @@ fn families_list_holds_no_surface() {
             "ui",
             "voice",
             "webhooks",
+            "mcp-registry",
         ]
     );
 }
