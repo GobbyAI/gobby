@@ -40,7 +40,7 @@ pub(super) struct Connection {
 
 pub(super) enum ConnectFailure {
     Unavailable,
-    Unreaped(CodexClient),
+    Unreaped(Box<CodexClient>),
 }
 
 impl Connection {
@@ -200,7 +200,7 @@ impl ProcessConfig {
         }
         match client.stop().await {
             Ok(()) => Err(ConnectFailure::Unavailable),
-            Err(_) => Err(ConnectFailure::Unreaped(client)),
+            Err(_) => Err(ConnectFailure::Unreaped(Box::new(client))),
         }
     }
 }

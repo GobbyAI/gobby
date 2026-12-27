@@ -56,7 +56,7 @@ struct Slot {
 #[derive(Default)]
 struct Connecting {
     task: ConnectTask<Result<Connection, ConnectFailure>>,
-    unreaped: Option<CodexClient>,
+    unreaped: Option<Box<CodexClient>>,
     late_connection: Option<Arc<Connection>>,
 }
 
