@@ -1,4 +1,7 @@
 use std::fs;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::SeedContext;
 use serde_json::{Value, json};
@@ -76,24 +79,85 @@ fn memory_maintenance_missing_project_matches_worker() {
                 json!({}),
             )
         });
+        let relayed = paths.map(|path| {
+            daemon.backend_log().iter().any(|event| {
+                event["event"] == "request" && event["method"] == "POST" && event["path"] == path
+            })
+        });
         daemon.teardown();
-        results
+        (results, relayed)
     };
-    let worker = exercise(false);
-    let native = exercise(true);
+    let (worker, worker_relayed) = exercise(false);
+    let (native, native_relayed) = exercise(true);
     // The Python crossref query permits an absent UUID, and index invalidation
     // allows an empty scoped clear. Embedding reindex uses project write admission
     // when configured with a fenced vector store.
-    assert_eq!(worker[1].0, 200, "crossrefs: {:?}", worker[1]);
-    assert_eq!(worker[2].0, 200, "invalidate: {:?}", worker[2]);
-    let differences = paths
-        .into_iter()
-        .zip(worker.iter().zip(&native))
-        .filter_map(|(path, (worker, native))| {
-            (worker.0 != native.0).then(|| format!("{path}: worker {worker:?}, Native {native:?}"))
-        })
-        .collect::<Vec<_>>();
-    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    let mut differences = Vec::new();
+    let mut observations = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        let worker_status = worker[index].0;
+        let native_status = native[index].0;
+        let worker_body = missing_project_fields(path, &worker[index].1, missing);
+        let native_body = missing_project_fields(path, &native[index].1, missing);
+        let worker_expected = match *path {
+            "/api/memories/crossrefs/rebuild" => {
+                worker_status == 200
+                    && worker_body["memories_processed"] == 0
+                    && worker_body["crossrefs_created"] == 0
+            }
+            "/api/memories/invalidate" => {
+                worker_status == 200
+                    && worker_body["crossrefs_cleared"] == 0
+                    && worker_body["rebuild_started"] == true
+            }
+            _ => matches!(worker_status, 200 | 500),
+        };
+        observations.push(format!(
+            "{path}: Worker {worker_status} {worker_body} Python={} | Native selection {native_status} {native_body} Python={}",
+            worker_relayed[index], native_relayed[index],
+        ));
+        if worker_status != native_status
+            || !worker_expected
+            || worker_body != native_body
+            || !worker_relayed[index]
+            || native_relayed[index]
+        {
+            differences.push(*path);
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "differing routes: {differences:?}\n{}",
+        observations.join("\n"),
+    );
+}
+
+fn missing_project_fields(path: &str, body: &Value, missing: uuid::Uuid) -> Value {
+    match path {
+        "/api/memories/embeddings/reindex" => {
+            let absent_detail = format!("Project {missing} is absent or deleted");
+            let is_absent_detail = body["detail"].as_str() == Some(absent_detail.as_str());
+            json!({
+                "success": body["success"].as_bool(),
+                "total_memories": body["total_memories"].as_u64(),
+                "embeddings_generated": body["embeddings_generated"].as_u64(),
+                "vector_store_unconfigured": body["error"] == "Vector store or embedding function not configured",
+                "absent_project_detail": is_absent_detail,
+                "has_other_detail": !body["detail"].is_null() && !is_absent_detail,
+            })
+        }
+        "/api/memories/crossrefs/rebuild" => json!({
+            "memories_processed": body["memories_processed"].as_u64(),
+            "crossrefs_created": body["crossrefs_created"].as_u64(),
+        }),
+        "/api/memories/invalidate" => json!({
+            "crossrefs_cleared": body["crossrefs_cleared"].as_u64(),
+            "vectors_cleared": body["vectors_cleared"].as_bool(),
+            "rebuild_started": body["rebuild_status"] == "started",
+            "has_vector_error": !body["vectors_error"].is_null(),
+        }),
+        _ => unreachable!("unexpected missing-project fixture route"),
+    }
 }
 
 fn memory_serve(native: bool, tools: &[&str]) -> GatewayHarness {
@@ -132,63 +196,123 @@ fn memory_serve_seeded(
 #[test]
 fn memory_recovery_has_one_owner_for_each_serve_selection() {
     let mut differences = Vec::new();
-    for (label, native_http, tools, expected_prefix) in [
-        ("Proxy", false, &[][..], "gobby-hub-"),
-        ("HTTP only", true, &[][..], "gobby-gdaemon"),
+    let mut observations = Vec::new();
+    for (label, native_http, tools, expected_owner) in [
+        ("Proxy", false, &[][..], "Python worker"),
+        ("HTTP only", true, &[][..], "Rust daemon"),
         (
             "MCP only",
             false,
             &["gobby-memory:memory_stats"][..],
-            "gobby-gdaemon",
+            "Rust daemon",
         ),
         (
             "both Native",
             true,
             &["gobby-memory:memory_stats"][..],
-            "gobby-gdaemon",
+            "Rust daemon",
         ),
     ] {
-        let daemon = memory_serve_seeded(native_http, tools, |context| {
-            let mut connection = postgres::Client::connect(context.database_url, postgres::NoTls)
+        let orphan = uuid::Uuid::new_v4().to_string();
+        let seed_orphan = orphan.clone();
+        let (observed, witness) = mpsc::channel();
+        let daemon = memory_serve_seeded(native_http, tools, move |context| {
+            let (connection, locker) = lock_recovery_fixture(context.database_url, &seed_orphan)
                 .map_err(|error| error.to_string())?;
-            connection
-                .batch_execute(
-                    "CREATE TABLE fixture_memory_recovery (writer text NOT NULL);
-                     CREATE FUNCTION fixture_record_memory_recovery() RETURNS trigger
-                     LANGUAGE plpgsql AS $$ BEGIN
-                         INSERT INTO fixture_memory_recovery (writer)
-                         VALUES (current_setting('application_name'));
-                         RETURN NEW;
-                     END; $$;
-                     CREATE TRIGGER fixture_record_memory_recovery
-                     AFTER UPDATE ON memory_dream_runs FOR EACH ROW
-                     WHEN (OLD.status = 'running' AND NEW.status = 'interrupted')
-                     EXECUTE FUNCTION fixture_record_memory_recovery();",
-                )
-                .map_err(|error| error.to_string())?;
-            connection
-                .execute(
-                    "INSERT INTO memory_dream_runs (id, project_id, status)
-                     VALUES (gen_random_uuid(), $1::text::uuid, 'running')",
-                    &[&SEED_PROJECT_ID],
-                )
-                .map_err(|error| error.to_string())?;
+            thread::spawn(move || {
+                let result = observe_recovery_owner(connection, locker);
+                let _ = observed.send(result);
+            });
             Ok(())
         });
-        // The worker harness waits for its first post-recovery periodic call.
-        let writers: Vec<String> = daemon
-            .query("SELECT writer FROM fixture_memory_recovery", &[])
+        let owners = witness
+            .recv_timeout(Duration::from_secs(90))
+            .expect("orphan lock observer finished")
+            .expect("read orphan lock waiters");
+        let statuses: Vec<String> = daemon
+            .query(
+                "SELECT status FROM memory_dream_runs WHERE id = $1::text::uuid",
+                &[&orphan],
+            )
             .into_iter()
             .map(|row| row.get(0))
             .collect();
-        if !matches!(writers.as_slice(), [writer] if writer.starts_with(expected_prefix)) {
-            differences.push(format!(
-                "{label}: expected one {expected_prefix} writer, got {writers:?}"
-            ));
+        let python_calls = daemon
+            .backend_log()
+            .iter()
+            .filter(|event| event["event"] == "memory_recovery")
+            .count();
+        observations.push(format!(
+            "{label}: first observed claimants {owners:?}, final statuses {statuses:?}, Python recovery calls {python_calls}",
+        ));
+        if owners != [expected_owner]
+            || statuses != ["interrupted"]
+            || python_calls != usize::from(expected_owner == "Python worker")
+        {
+            differences.push(label);
         }
         daemon.teardown();
     }
-    assert!(differences.is_empty(), "{}", differences.join("\n"));
+    assert!(
+        differences.is_empty(),
+        "differing selections: {differences:?}\n{}",
+        observations.join("\n"),
+    );
+}
+
+fn lock_recovery_fixture(
+    database_url: &str,
+    orphan: &str,
+) -> Result<(postgres::Client, i32), postgres::Error> {
+    let mut connection = postgres::Client::connect(database_url, postgres::NoTls)?;
+    connection.execute(
+        "INSERT INTO memory_dream_runs (id, project_id, status)
+         VALUES ($1::text::uuid, $2::text::uuid, 'running')",
+        &[&orphan, &SEED_PROJECT_ID],
+    )?;
+    connection.batch_execute("BEGIN")?;
+    let locker = connection
+        .query_one(
+            "SELECT pg_backend_pid() FROM memory_dream_runs WHERE id = $1::text::uuid FOR UPDATE",
+            &[&orphan],
+        )?
+        .get(0);
+    Ok((connection, locker))
+}
+
+fn observe_recovery_owner(
+    mut connection: postgres::Client,
+    locker: i32,
+) -> Result<Vec<&'static str>, postgres::Error> {
+    let deadline = Instant::now() + Duration::from_secs(75);
+    let owners = loop {
+        let rows = connection.query(
+            "SELECT application_name FROM pg_stat_activity
+             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))
+               AND query ILIKE '%memory_dream_runs%' ORDER BY pid",
+            &[&locker],
+        )?;
+        if !rows.is_empty() || Instant::now() >= deadline {
+            break rows
+                .iter()
+                .map(|row| {
+                    let name: &str = row.get(0);
+                    if name.starts_with("gobby-gdaemon") {
+                        "Rust daemon"
+                    } else if name.starts_with("gobby-hub-") {
+                        "Python worker"
+                    } else {
+                        "unknown"
+                    }
+                })
+                .collect();
+        }
+        // Refresh the transaction's statistics snapshot before observing again.
+        connection.query_one("SELECT pg_stat_clear_snapshot()", &[])?;
+        thread::sleep(Duration::from_millis(50));
+    };
+    connection.batch_execute("ROLLBACK")?;
+    Ok(owners)
 }
 
 fn operator(daemon: &GatewayHarness) -> Value {
