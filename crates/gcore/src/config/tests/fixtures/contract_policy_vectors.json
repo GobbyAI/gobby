@@ -2220,6 +2220,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.composer_submit_wait_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.grok_pending_message_selection",
       "public": "plain",
       "removed": false
