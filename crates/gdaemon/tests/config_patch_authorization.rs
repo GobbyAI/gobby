@@ -536,6 +536,49 @@ fn mcp_endpoint_address_patch_requires_operator_even_with_grant() {
 }
 
 #[test]
+fn other_ai_address_keys_require_operator_on_both_patch_surfaces() {
+    let daemon = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            native_mount: true,
+            ..config_options("native")
+        },
+        &[MCP_TOOL],
+    );
+    let managed = daemon.agent_session(SEED_PROJECT_ID);
+    install_rule(
+        &daemon,
+        "fixture-allow-ai-address-patch",
+        AUTH_EVENT,
+        &managed,
+        json!([{"type": "set_permission_response", "permission_decision": "allow"}]),
+    );
+    let initial = stored_config(&daemon);
+    for (method, path, denied) in [("PATCH", PATH, 403), ("POST", MCP_PATH, 200)] {
+        for key in [
+            "ai.embeddings.api_base",
+            "ai.decisions.api_base",
+            "ai.decisions.overrides.choice.api_base",
+            "ai.audio_transcribe.api_base",
+        ] {
+            let (status, body) = daemon.request(
+                method,
+                path,
+                agent_headers(&managed),
+                json!({"expected_revision": initial.0, "values": {key: REPLACEMENT_ADDRESS}}),
+            );
+            assert_eq!(status, denied, "{method} {key}: {body}");
+            let error = body
+                .get("error")
+                .expect("address patch refused")
+                .to_string();
+            assert!(error.contains(key), "{method} {key}: {body}");
+            assert!(!error.contains(REPLACEMENT_ADDRESS));
+            assert_eq!(stored_config(&daemon), initial, "{method} {key}");
+        }
+    }
+}
+
+#[test]
 fn break_glass_keeps_endpoint_address_write_authority() {
     let daemon = config_harness("native");
     let revision = stored_config(&daemon).0;

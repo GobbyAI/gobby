@@ -420,6 +420,9 @@ fn refused() -> TransportError {
 }
 
 #[cfg(all(test, unix))]
+mod endpoint_policy_tests;
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -432,7 +435,7 @@ mod tests {
     use super::*;
     use crate::ai_transport::{REFUSED_PEER, RESOLVE_FAILED, Resolve, validate_destination};
 
-    fn publish_endpoint(
+    pub(super) fn publish_endpoint(
         publisher: &watch::Sender<Option<Arc<AiConfigSnapshot>>>,
         revision: i64,
         base: &str,
@@ -475,7 +478,7 @@ mod tests {
         }
     }
 
-    fn generation_request(url: String) -> HostRequest {
+    pub(super) fn generation_request(url: String) -> HostRequest {
         HostRequest {
             method: Method::POST,
             url,
@@ -490,9 +493,9 @@ mod tests {
         }
     }
 
-    fn generation_fixture(
+    pub(super) fn generation_fixture(
         active: SnapshotReceiver,
-        resolver: Arc<EndpointAnswers>,
+        resolver: Arc<dyn Resolve>,
         peer: impl Fn(SocketAddr) -> SocketAddr + Send + Sync + 'static,
         tls: Option<ClientConfig>,
     ) -> NativeHost {
