@@ -111,13 +111,19 @@ fn late_active_status_cannot_restore_approvals_after_clear() -> Result<()> {
         let approved = pool
             .transaction(None, async |tx| approve(tx, SESSION, PROJECT, KEY).await)
             .await?;
-        let (_, before_activation) = stored(&pool).await?;
+        pool.transaction(None, async |tx| {
+            tx.execute(
+                "UPDATE sessions SET approved_tools_json = $2 WHERE id = $1",
+                &[&SESSION, &json!([KEY])],
+            )
+            .await
+        })
+        .await?;
 
         assert!(activate_chat(&pool, Some(&cleared.external_id), sink).await?);
         let (_, after_activation) = stored(&pool).await?;
         assert!(after_activation.is_none_or(|value| value == json!([])));
         assert!(!approved);
-        assert!(before_activation.is_none_or(|value| value == json!([])));
         Ok(())
     })
 }

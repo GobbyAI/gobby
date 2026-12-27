@@ -296,6 +296,23 @@ async fn active_cleared_chat_activates_with_the_prepared_id_before_streaming() {
 }
 
 #[tokio::test]
+async fn preparing_a_cleared_chat_ignores_stored_tool_approvals() {
+    let (provider, rig) = rig();
+    let request = request("agy");
+    *provider.cleared_external_id.lock().unwrap() = Some("stored-provider-id".into());
+
+    rig.hosts.prepare(&request).await.unwrap();
+
+    assert!(rig.hosts.session(&request.target).is_some());
+    assert!(
+        rig.hosts
+            .tool_policy(&request.target)
+            .approved_tools
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn refused_cleared_activation_stops_and_discards_the_provider_without_streaming() {
     let (provider, rig) = rig();
     let request = request("agy");
@@ -550,8 +567,9 @@ async fn changed_workspace_before_stream_is_used_by_the_next_launch_and_tool_pol
     let refused = stream_prepared(&rig, &request, &started).await;
 
     assert!(matches!(refused, Err(TurnStreamError::Internal)));
-    assert_eq!(&rig.fake.calls()[before..], &["read"]);
+    assert_eq!(&rig.fake.calls()[before..], &["read", "stop"]);
     assert!(session.state().active_token().is_none());
+    assert!(rig.hosts.session(&request.target).is_none());
     assert_ne!(
         rig.hosts.tool_policy(&request.target).project_root,
         Some(old_root)
@@ -559,12 +577,7 @@ async fn changed_workspace_before_stream_is_used_by_the_next_launch_and_tool_pol
 
     let start_after_move = rig.hosts.prepare(&request).await.unwrap();
     assert_eq!(provider.launch_count(), 2);
-    let calls = rig.fake.calls();
-    assert!(
-        calls[before..]
-            .windows(3)
-            .any(|steps| steps == ["stop", "launch", "start agy"])
-    );
+    assert_eq!(provider.calls_to("stop"), 1);
     assert_eq!(
         provider.launches.lock().unwrap()[1].row_root.as_ref(),
         Some(&new_root)
