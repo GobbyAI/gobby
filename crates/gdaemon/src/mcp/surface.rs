@@ -337,7 +337,7 @@ fn cancelled(registry: &Registry, scope: &Scope, body: &[u8]) -> Response<Body> 
 /// renders the HTTPException raised at request_context.py:49-58. `terminal_context_seen`
 /// is whether the request carries the terminal context header (request_context.py:77-78,
 /// :159).
-fn session_required(headers: &HeaderMap) -> Response<Body> {
+pub(super) fn session_required(headers: &HeaderMap) -> Response<Body> {
     let seen = headers.contains_key(TERMINAL_CONTEXT_HEADER);
     json_answer(
         StatusCode::CONFLICT,
