@@ -23,9 +23,10 @@ fn bind_terminal(hub: &Hub, session: &str) -> Result<()> {
     hub.sql(&format!(
         "UPDATE terminals SET session_id = NULL WHERE session_id = '{session}';
          INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id,
-                                session_id)
+                                session_id, locator, locator_key, host_epoch)
              VALUES ('{terminal}', 'native', 'gobby', 'live', '{terminal}', '{MACHINE}',
-                     '{PROJECT}', '{session}');"
+                     '{PROJECT}', '{session}', '{{\"host_terminal_id\": \"submit-wait\"}}'::jsonb,
+                     '{terminal}', 'submit-wait-epoch');"
     ))
 }
 
@@ -55,6 +56,24 @@ async fn frames(worker: &Rig, count: usize) -> Vec<(String, Value)> {
     worker.worker.frames()
 }
 
+/// The first warnings, or none after 10 s.
+async fn first_warnings(warnings: &Warnings) -> Vec<Warning> {
+    let limit = Instant::now() + Duration::from_secs(10);
+    loop {
+        let taken = warnings.taken();
+        if !taken.is_empty() || Instant::now() >= limit {
+            return taken;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Time for a waiting record to read its terminal. Nothing outside the record shows that read, so
+/// this is a fixed wait.
+async fn terminal_read() {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
 /// The record of a prompt and of a `/clear` reaches the next worker once, with the time of the
 /// submit, and the hook does not wait for it.
 #[test]
@@ -75,7 +94,6 @@ fn a_submit_without_a_worker_is_recorded_by_the_next_one() -> Result<()> {
                 composer.submitted(binding()?, at(5)).await?;
             }
             let hook = started.elapsed();
-            tokio::time::sleep(NOTICED).await;
             attach.send_replace(Some(worker.ops.clone()));
             anyhow::Ok((hook, frames(&worker, 1).await))
         })?;
@@ -98,21 +116,20 @@ fn a_submit_no_worker_came_for_is_dropped_at_its_limit() -> Result<()> {
     let runtime = runtime()?;
     let worker = worker(&runtime, vec![Answer::Reply(json!(true))]);
     let (attach, current) = watch::channel(None);
-    let composer = waiting(&hub.pool, current, Duration::from_secs(1));
+    let limit = Duration::from_secs(1);
+    let composer = waiting(&hub.pool, current, limit);
     let (warnings, _guard) = Warnings::capture();
-    let (early, sent) = runtime.block_on(async {
+    let (waited, given_up, sent) = runtime.block_on(async {
+        let started = Instant::now();
         composer.submitted(binding()?, at(5)).await?;
-        tokio::time::sleep(NOTICED).await;
-        let early = warnings.taken();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let given_up = first_warnings(&warnings).await;
+        let waited = started.elapsed();
         attach.send_replace(Some(worker.ops.clone()));
-        anyhow::Ok((early, frames(&worker, 0).await))
+        anyhow::Ok((waited, given_up, frames(&worker, 0).await))
     })?;
-    assert_eq!(early, warned(OP_FAILED, 0), "it still waits");
-    assert_eq!(
-        warnings.taken(),
-        [failed(ComposerOp::RecordSubmit, "no_worker")]
-    );
+    assert_eq!(given_up, [failed(ComposerOp::RecordSubmit, "no_worker")]);
+    assert!(waited >= limit, "given up after {waited:?}");
+    assert_eq!(warnings.taken(), warned(OP_FAILED, 0), "a second warning");
     assert!(sent.is_empty(), "a later worker got {sent:?}");
     Ok(())
 }
@@ -140,7 +157,6 @@ fn a_waiting_submit_ends_with_the_lease() -> Result<()> {
         let composer = waiting(&Arc::new(pool), current, NEVER);
         let sent = runtime.block_on(async {
             composer.submitted(binding()?, at(5)).await?;
-            tokio::time::sleep(NOTICED).await;
             if lost {
                 fence.mark_lost();
             }
@@ -165,7 +181,7 @@ fn a_waiting_submit_is_dropped_once_its_terminal_changed() -> Result<()> {
         let composer = waiting(&hub.pool, current, NEVER);
         runtime.block_on(async {
             composer.submitted(binding()?, at(5)).await?;
-            tokio::time::sleep(NOTICED).await;
+            terminal_read().await;
             anyhow::Ok(())
         })?;
         match case {
@@ -180,7 +196,8 @@ fn a_waiting_submit_is_dropped_once_its_terminal_changed() -> Result<()> {
     Ok(())
 }
 
-/// One record waits per session, the newest: it settles everything the older one would have.
+/// One record waits per session, the newest by its hook's time: it settles everything an older one
+/// would have, and an older one that arrives after it changes nothing.
 #[test]
 fn the_newest_waiting_submit_replaces_its_sessions_older_one() -> Result<()> {
     let hub = Hub::new()?;
@@ -203,9 +220,8 @@ fn the_newest_waiting_submit_replaces_its_sessions_older_one() -> Result<()> {
         };
         composer.submitted(binding()?, at(5)).await?;
         composer.submitted(other, at(6)).await?;
-        tokio::time::sleep(NOTICED).await;
         composer.submitted(binding()?, at(7)).await?;
-        tokio::time::sleep(NOTICED).await;
+        composer.submitted(binding()?, at(4)).await?;
         attach.send_replace(Some(worker.ops.clone()));
         anyhow::Ok(frames(&worker, 2).await)
     })?;
@@ -240,7 +256,6 @@ fn a_waiting_submit_is_dated_no_later_than_its_arrival() -> Result<()> {
             .submitted(binding()?, before + chrono::TimeDelta::hours(1))
             .await?;
         let after = Utc::now();
-        tokio::time::sleep(NOTICED).await;
         attach.send_replace(Some(worker.ops.clone()));
         anyhow::Ok((before, after, frames(&worker, 1).await))
     })?;
@@ -275,7 +290,8 @@ fn the_submit_limit_follows_the_live_config() {
         (3, Some(json!(0)), default),
         (4, Some(json!(-1)), default),
         (5, Some(json!("soon")), default),
-        (6, Some(json!(30)), Duration::from_secs(30)),
+        (6, Some(json!(1e300)), default),
+        (7, Some(json!(30)), Duration::from_secs(30)),
     ] {
         let case = format!("{value:?}");
         publish.send_replace(epoch(revision, value));

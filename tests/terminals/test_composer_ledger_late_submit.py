@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from gobby.terminals.composer_ledger import ComposerLedger, LedgerRead
+from gobby.terminals.composer_ledger import ComposerLedger, LedgerRead, WriteReceipt
 from gobby.terminals.host_events import InputActivityEvent, InterruptKind
 
 pytestmark = pytest.mark.unit
@@ -25,14 +25,16 @@ def _tracked() -> ComposerLedger:
     return ledger
 
 
-def _wake(ledger: ComposerLedger) -> None:
+def _wake(ledger: ComposerLedger) -> WriteReceipt | None:
     """The daemon types a wake and presses its Enter, as two writes."""
     ledger.observe_write(TERMINAL, origin="automatic", kind="text", payload=WAKE)
-    ledger.observe_write(TERMINAL, origin="automatic", kind="key", payload="enter")
+    return ledger.observe_write(TERMINAL, origin="automatic", kind="key", payload="enter")
 
 
-def _wake_in_one_write(ledger: ComposerLedger) -> None:
-    ledger.observe_write(TERMINAL, origin="automatic", kind="text", payload=WAKE, submit=True)
+def _wake_in_one_write(ledger: ComposerLedger) -> WriteReceipt | None:
+    return ledger.observe_write(
+        TERMINAL, origin="automatic", kind="text", payload=WAKE, submit=True
+    )
 
 
 def _typed(
@@ -68,14 +70,17 @@ def _before() -> datetime:
 
 @pytest.mark.parametrize("wake", [_wake, _wake_in_one_write])
 def test_a_late_record_settles_the_wake_a_restart_left_held(
-    wake: Callable[[ComposerLedger], None],
+    wake: Callable[[ComposerLedger], WriteReceipt | None],
 ) -> None:
+    """The Enter is dated when it is written, so a later confirmation does not move it."""
     ledger = _tracked()
-    wake(ledger)
+    receipt = wake(ledger)
+    submitted_at = datetime.now(UTC)
+    ledger.confirm_write(receipt)
     restored = ComposerLedger.from_state(ledger.to_state())
     assert restored.read(TERMINAL) == HELD
 
-    restored.record_late_submit(TERMINAL, submitted_at=_after())
+    restored.record_late_submit(TERMINAL, submitted_at=submitted_at)
 
     assert restored.read(TERMINAL) == EMPTY
 
@@ -155,6 +160,16 @@ def test_an_interrupt_after_the_wake_stays_blocked() -> None:
     ledger.record_late_submit(TERMINAL, submitted_at=_after())
 
     assert ledger.read(TERMINAL) == LedgerRead("blocked", "interrupt")
+
+
+def test_a_wake_before_an_input_gap_stays_blocked() -> None:
+    ledger = _tracked()
+    _wake(ledger)
+    ledger.resume_host("e1", 5, since=None, gap=False)
+
+    ledger.record_late_submit(TERMINAL, submitted_at=_after())
+
+    assert ledger.read(TERMINAL) == LedgerRead("blocked", "gap")
 
 
 def test_a_late_record_adopts_no_untracked_terminal() -> None:
