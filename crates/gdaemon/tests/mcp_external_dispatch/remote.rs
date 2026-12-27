@@ -427,6 +427,15 @@ async fn sse_late_answer_does_not_complete_a_cancelled_or_subsequent_call() -> R
 
 #[tokio::test]
 async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
+    discovery_rejects_old_lease(true).await
+}
+
+#[tokio::test]
+async fn discovery_cannot_commit_after_local_lease_revocation() -> Result<()> {
+    discovery_rejects_old_lease(false).await
+}
+
+async fn discovery_rejects_old_lease(replace: bool) -> Result<()> {
     let world = World::new().await?;
     let peer = Arc::new(Peer::default());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -436,7 +445,7 @@ async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
     let id = world.server(SERVER, "http", Some(&url)).await?;
 
     let discover = world.backend.refresh(PROJECT, SERVER, WAIT);
-    let replace_lease = async {
+    let revoke_lease = async {
         tokio::time::timeout(WAIT, peer.list_started.notified()).await?;
         let idle = tokio::time::timeout(WAIT / 2, async {
             tokio::try_join!(
@@ -448,9 +457,11 @@ async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
         })
         .await??;
         drop(idle);
-        // Both operations must finish while the transport is waiting for its response.
+        // Revocation and the row write must finish while the transport waits for its response.
         world.db.revoke_fence();
-        world.hold_epoch(2).await?;
+        if replace {
+            world.hold_epoch(2).await?;
+        }
         world
             .db
             .get()
@@ -463,16 +474,20 @@ async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
         peer.list_released.notify_one();
         Ok::<_, anyhow::Error>(())
     };
-    let (stale, replaced) = tokio::join!(discover, replace_lease);
-    replaced?;
-    assert!(
-        stale.is_err(),
-        "an inventory from the old lease was committed"
-    );
+    let (stale, revoked) = tokio::join!(discover, revoke_lease);
+    revoked?;
     let query = "SELECT count(*) FROM tools WHERE mcp_server_id = $1";
     let row = world.db.get().await?.query_one(query, &[&id]).await?;
-    assert_eq!(row.get::<_, i64>(0), 0);
+    let stored_tools = row.get::<_, i64>(0);
+    assert!(
+        stale.is_err() && stored_tools == 0,
+        "an inventory from the old lease was committed (published count: {:?}, stored tools: {stored_tools})",
+        stale.ok()
+    );
 
+    if !replace {
+        world.hold_epoch(2).await?;
+    }
     peer.list_released.notify_one();
     assert_eq!(world.backend.refresh(PROJECT, SERVER, WAIT).await?, 1);
     world.backend.shutdown().await;
