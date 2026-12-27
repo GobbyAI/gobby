@@ -29,6 +29,8 @@ use serde_json::{Value, json};
 
 use crate::mcp_runtime::ContextHandles;
 
+#[path = "mcp_agent_waits.rs"]
+mod mcp_agent_waits;
 #[path = "mcp_apply_agent_definition.rs"]
 mod mcp_apply_agent_definition;
 #[path = "mcp_apply_persona.rs"]
@@ -36,9 +38,6 @@ mod mcp_apply_persona;
 #[cfg(unix)]
 #[path = "mcp_merge.rs"]
 mod mcp_merge;
-
-#[path = "mcp_agent_waits.rs"]
-mod mcp_agent_waits;
 #[path = "mcp_spawn_agent.rs"]
 pub(crate) mod mcp_spawn_agent;
 

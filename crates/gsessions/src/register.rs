@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
+use gobby_core::checkout_admission::{self, Error as CheckoutError};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
 use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
@@ -120,6 +121,7 @@ pub(crate) struct RegistrationDetails<'a> {
     pub terminal_context: Option<&'a Map<String, Value>>,
     pub workflow_name: Option<&'a str>,
     pub workspace_path: Option<&'a str>,
+    pub refused_workspace: Option<&'a str>,
     /// The verified run whose hook registers, which may register only its own conversation.
     pub run: Option<VerifiedRun>,
 }
@@ -140,6 +142,14 @@ pub(crate) enum RegisterError {
     BindingChanged,
     #[error("the run may not register that conversation")]
     RunRefused,
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
+    #[error("the terminal workspace could not be admitted")]
+    ReviveCheckout {
+        path: String,
+        #[source]
+        error: CheckoutError,
+    },
     #[error(transparent)]
     Storage(#[from] TransactionError),
 }
@@ -295,6 +305,14 @@ pub(crate) async fn register_with_details(
         source: registration.source,
         session_type: TERMINAL,
     };
+    if let Some(path) = details.workspace_path {
+        checkout_admission::admit_path(tx, registration.machine_id, registration.project_id, path)
+            .await
+            .map_err(|error| match error {
+                CheckoutError::Transaction(error) => RegisterError::Storage(error),
+                error => RegisterError::Checkout(error),
+            })?;
+    }
     if let Some(session) = details.bound_session {
         tx.acquire_lock(&lock).await?;
         let statement = format!(
@@ -654,11 +672,12 @@ async fn reuse(
              END,
              workflow_name = COALESCE($12, workflow_name),
              workspace_generation = CASE
-                 WHEN $13::text IS NOT NULL AND workspace_path IS DISTINCT FROM $13
-                     THEN workspace_generation + 1
+                 WHEN ($13::text IS NOT NULL AND workspace_path IS DISTINCT FROM $13)
+                   OR workspace_path = $14::text THEN workspace_generation + 1
                  ELSE workspace_generation
              END,
-             workspace_path = COALESCE($13, workspace_path),
+             workspace_path = CASE WHEN workspace_path = $14::text THEN NULL
+                                   ELSE COALESCE($13, workspace_path) END,
              status = CASE WHEN status = 'deleted' THEN status ELSE 'active' END,
              updated_at = $10,
              last_activity = $10
@@ -678,6 +697,7 @@ async fn reuse(
             &terminal_update,
             &details.workflow_name,
             &workspace,
+            &details.refused_workspace,
         ],
     )
     .await?;
@@ -732,7 +752,7 @@ pub(crate) async fn revive_registered(
     session: SessionRow,
     caller_session_id: Option<Uuid>,
     sink: StatusSink,
-) -> Result<SessionRow, TransactionError> {
+) -> Result<SessionRow, RegisterError> {
     if session.session_type != TERMINAL
         || session.status.as_deref() != Some("expired")
         || caller_session_id != Some(session.id)
@@ -755,7 +775,7 @@ pub(crate) async fn revive_terminal(
     from_activity: bool,
     terminals: Option<&dyn TerminalBinding>,
     sink: &StatusSink,
-) -> Result<SessionRow, TransactionError> {
+) -> Result<SessionRow, RegisterError> {
     if session.session_type != TERMINAL || session.status.as_deref() != Some("expired") {
         return Ok(session);
     }
@@ -774,11 +794,11 @@ pub(crate) async fn revive_terminal_row(
     from_activity: bool,
     terminals: Option<&dyn TerminalBinding>,
     sink: &StatusSink,
-) -> Result<Option<(SessionRow, bool)>, TransactionError> {
+) -> Result<Option<(SessionRow, bool)>, RegisterError> {
     let now = Utc::now();
     let lock = SessionVariableMutation { session_id: id };
-    let revived = pool
-        .transaction(Some(&lock), async |tx| -> Result<_, TransactionError> {
+    let attempt = async |detach: Option<&str>| {
+        pool.transaction(Some(&lock), async |tx| -> Result<_, RegisterError> {
             tx.query_opt("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE", &[&id])
                 .await?;
             let Some(current) = session_row(tx, id).await? else {
@@ -796,11 +816,28 @@ pub(crate) async fn revive_terminal_row(
             {
                 return Ok(Some((current, false)));
             }
+            let path = current.workspace_path.as_deref();
+            let clear = path.is_some() && path == detach;
+            if let Some(path) = path.filter(|_| !clear)
+                && let Err(error) =
+                    checkout_admission::admit_path(tx, current.machine_id, current.project_id, path)
+                        .await
+            {
+                return Err(match error {
+                    CheckoutError::Transaction(error) => RegisterError::Storage(error),
+                    error => RegisterError::ReviveCheckout {
+                        path: path.to_owned(),
+                        error,
+                    },
+                });
+            }
             tx.execute(
                 "UPDATE sessions SET status = 'active', transcript_processed = FALSE,
+                     workspace_path = CASE WHEN $3 THEN NULL ELSE workspace_path END,
+                     workspace_generation = workspace_generation + CASE WHEN $3 THEN 1 ELSE 0 END,
                      updated_at = $2, last_activity = $2
                  WHERE id = $1",
-                &[&id, &now],
+                &[&id, &now, &clear],
             )
             .await?;
             // The parked seat is back, so a guess about its expiry and an operator's hold
@@ -815,7 +852,15 @@ pub(crate) async fn revive_terminal_row(
             .await?;
             Ok(session_row(tx, id).await?.map(|row| (row, true)))
         })
-        .await?;
+        .await
+    };
+    let revived = match attempt(None).await {
+        Err(RegisterError::ReviveCheckout {
+            path,
+            error: CheckoutError::Busy | CheckoutError::Stale,
+        }) => attempt(Some(&path)).await?,
+        result => result?,
+    };
     let Some((row, changed)) = revived else {
         return Ok(None);
     };
