@@ -47,7 +47,7 @@ from gobby.servers.websocket.chat.backends.base import (
 from gobby.servers.websocket.chat.backends.codex_turns import stream_codex_turn
 from gobby.servers.websocket.chat.permissions import ManagedWebChatPermissionsMixin
 from gobby.sessions.transcript_normalization import normalize_transcript_records
-from gobby.sessions.transcripts.base import ParsedMessage, ParsedToolEvent
+from gobby.sessions.transcripts.base import ParsedGroupEnd, ParsedMessage, ParsedToolEvent
 from gobby.sessions.transcripts.codex import CodexTranscriptParser
 
 
@@ -301,9 +301,11 @@ class CodexManagedChatSession(
                 with open(self._transcript_path or "", encoding="utf-8") as handle:
                     handle.seek(offset)
                     parser = CodexTranscriptParser(session_id=self._thread_id)
-                    return normalize_transcript_records(
+                    parsed = normalize_transcript_records(
                         parser.parse_lines(handle.readlines()), self.provider
                     )
+                    # Only Claude transcripts hold hidden prompts.
+                    return [r for r in parsed if not isinstance(r, ParsedGroupEnd)]
             except OSError:
                 return []
 
