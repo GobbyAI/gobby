@@ -623,22 +623,25 @@ impl SpawnHost {
         if attempt.identity.machine_id == self.machine {
             self.finish_retirement(attempt.identity.run_id, clean_isolation)
                 .await;
+        } else {
+            self.deliver_failed_completion(attempt.identity.run_id)
+                .await;
         }
-        self.deliver_failed_completion(attempt.identity.run_id)
-            .await;
     }
 
-    async fn deliver_failed_completion(&self, run_id: Uuid) {
+    async fn deliver_failed_completion(&self, run_id: Uuid) -> bool {
         if let Some(completion) = &self.completion
             && self.holds_lease().await
         {
-            let _ = completion
+            return completion
                 .deliver_completion(CompletionHandoff::Existing {
                     run_id,
                     message: None,
                 })
-                .await;
+                .await
+                .is_ok();
         }
+        false
     }
 }
 
