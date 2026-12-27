@@ -1295,8 +1295,28 @@ fn agy_current_write_checks_every_target_at_the_native_door() -> Result<()> {
             json!({"TargetFile": "notes.rs"}),
             false,
         ),
+        (
+            "edit",
+            "edit_file",
+            json!({"Path": "agy-check.txt", "Target": "beta", "Replacement": "gamma"}),
+            false,
+        ),
+        (
+            "edit-protected-path",
+            "edit_file",
+            json!({"Path": "Dockerfile", "Target": "beta", "Replacement": "gamma"}),
+            true,
+        ),
+        (
+            "edit-missing-path",
+            "edit_file",
+            json!({"Target": "beta", "Replacement": "gamma"}),
+            true,
+        ),
     ] {
-        args["Content"] = json!("fixture");
+        if tool_name != "edit_file" {
+            args["Content"] = json!("fixture");
+        }
         let input = json!({
             "conversationId": EXTERNAL,
             "workspacePaths": [hub.project_dir],

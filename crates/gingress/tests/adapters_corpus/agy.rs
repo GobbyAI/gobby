@@ -654,6 +654,30 @@ fn agy_current_write_resolves_path_and_content() {
 }
 
 #[test]
+fn agy_current_edit_resolves_only_the_path_on_both_hook_phases() {
+    let args = json!({"Path": "agy-check.txt", "Target": "beta", "Replacement": "gamma"});
+    for hook_type in ["PreToolUse", "PostToolUse"] {
+        let native = delivery(
+            hook_type,
+            json!({"toolCall": {"name": "edit_file", "args": args}}),
+        );
+        let event = translate_without_transcript(EpochScope::Local, &native).unwrap();
+
+        assert_eq!(event.data["tool_name"], "Edit", "{hook_type}");
+        assert_eq!(event.data["canonical_tool_kind"], "write", "{hook_type}");
+        assert_eq!(
+            event.data["canonical_file_paths"],
+            json!(["agy-check.txt"]),
+            "{hook_type}"
+        );
+        assert_eq!(event.data["tool_input"]["file_path"], "agy-check.txt");
+        assert_eq!(event.data["tool_input"]["Target"], "beta");
+        assert_eq!(event.data["tool_input"]["Replacement"], "gamma");
+        assert_eq!(event.data["_raw_tool_input"], args);
+    }
+}
+
+#[test]
 fn agy_current_read_resolves_path_with_or_without_line_bounds() {
     let calls = recorded_file_calls();
     for read in &calls[1..] {
