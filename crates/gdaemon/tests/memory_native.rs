@@ -1447,6 +1447,10 @@ fn verify_active_memory_config(
     let revision: i64 = row.get(0);
     let current_revision: i64 = row.get(2);
     ensure!(
+        revision > 0,
+        "the Memory configuration has no active revision"
+    );
+    ensure!(
         revision == current_revision,
         "the published Memory configuration is stale"
     );
