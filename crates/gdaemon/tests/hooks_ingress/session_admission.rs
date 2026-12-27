@@ -96,6 +96,70 @@ async fn the_door_admits_through_the_contexts_session_admission() {
     drop(held);
 }
 
+/// A tool decision still queued behind its session's previous hook is refused while the answer
+/// reaches the client. RED: `adapter_timeout`, on which the client of a session nobody spawned
+/// runs the tool.
+#[tokio::test]
+async fn a_tool_decision_queued_behind_a_held_hook_is_refused_in_time() {
+    const LIMIT: Duration = Duration::from_secs(3);
+    const RESERVE: Duration = Duration::from_secs(1);
+    let retry = corpus_rows("retry_classes");
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let adapter = ScriptedAdapter::new([]);
+    let admission = Arc::new(SessionAdmission::default());
+    let mut extensions = ContextExtensions::new();
+    extensions.insert(AdapterExecutionPort(adapter.clone()));
+    extensions.insert(Door::new(Arc::clone(&admission)));
+    let values = Map::from_iter([
+        (
+            "hooks.adapter_timeout".to_owned(),
+            json!(LIMIT.as_secs_f64()),
+        ),
+        (
+            "hooks.blocking_call_reserve".to_owned(),
+            json!(RESERVE.as_secs_f64()),
+        ),
+    ]);
+    let door = door_with(
+        &home.path,
+        unkeyed_resolver(),
+        DoorParts {
+            extensions,
+            config: Some(ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(values),
+            }),
+            ..DoorParts::default()
+        },
+    );
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let held = admission
+        .acquire(HELD_SESSION, WAIT, Instant::now() + WAIT)
+        .await
+        .expect("the previous hook takes the session's free slot");
+    for (hook, id) in [
+        ("PreToolUse", "n-1767225600000-fixture-queued-tool"),
+        ("PermissionRequest", "n-1767225600000-fixture-queued-ask"),
+    ] {
+        let body = envelope(HUB_MACHINE_ID, json!(hook));
+        let started = Instant::now();
+        let response = door
+            .handle(session_post(id, &body, HELD_SESSION), peer, false)
+            .await;
+        let took = started.elapsed();
+        assert_eq!(
+            observe_with_calls(response, &adapter).await,
+            with_calls(&retry["manager_unavailable"], 0),
+            "{hook}"
+        );
+        assert!(
+            took >= LIMIT - RESERVE && took < LIMIT,
+            "{hook} was answered after {took:?}"
+        );
+    }
+    drop(held);
+}
+
 /// Production's composition inserts one `Door` over the admission it hands the gateway's rule
 /// pass and fills the Native gateway's slot. A pass through the gateway serve built queues
 /// behind a hook that took the session's slot through that door under another spelling of the

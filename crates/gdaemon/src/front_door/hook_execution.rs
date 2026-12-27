@@ -170,6 +170,12 @@ impl HookExecution {
         let deadline = delivery.deadline;
         let source = delivery.envelope.source.clone();
         let hook_type = delivery.envelope.hook_type.clone();
+        let session = delivery.platform_session_id.clone();
+        let input = &delivery.envelope.input_data;
+        let tool = ["tool_name", "toolName"]
+            .into_iter()
+            .find_map(|key| input.get(key)?.as_str())
+            .map(str::to_owned);
         let live = !delivery.replayed && replay.is_none();
         let stop = self.door().map(|door| &door.lanes.handles().stop);
         // Outlives the delivery's future, so the stop waits until all of it is gone.
@@ -197,7 +203,8 @@ impl HookExecution {
         let reserve = RuleConfig::from_values(&self.context.config_epoch().active_values)
             .blocking_call_reserve;
         let capture = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
-        let capture = if live && is_tool_decision(&source, &hook_type) {
+        let deciding = live && is_tool_decision(&source, &hook_type);
+        let capture = if deciding {
             let cutoff = deadline.checked_sub(reserve).unwrap_or_else(Instant::now);
             capture.with_cutoff(cutoff.into(), limit)
         } else if is_session_end_hook(&source, &hook_type) {
@@ -206,6 +213,16 @@ impl HookExecution {
             capture.with_shared_limit(limit, reserve)
         };
         let outcome = capture.clone().scope(run).await;
+        if deciding && let Err(AdapterExecutionError::Unavailable { message }) = &outcome {
+            // No audit row names this refusal.
+            tracing::warn!(
+                target: "gobby.hooks",
+                ?session,
+                ?tool,
+                %hook_type,
+                "refusing the tool: {message}"
+            );
+        }
         if capture.shared_limit_used_up() {
             tracing::warn!(
                 target: "gobby.hooks",
@@ -393,16 +410,19 @@ impl HookExecution {
             _ => None,
         };
         let (overflow, overflow_permit) = overflow.unzip();
-        let transcript = self
-            .transcript(
-                &rows,
-                hub,
-                scope,
-                header.as_deref(),
-                kind,
-                &envelope.input_data,
-            )
-            .await;
+        // No tool decision reads it (droid.py:179-206 and agy.py:88-96 read it for a notification
+        // and a prompt), so one goes on without it.
+        let transcript = FenceCapture::cut(self.transcript(
+            &rows,
+            hub,
+            scope,
+            header.as_deref(),
+            kind,
+            &envelope.input_data,
+        ))
+        .await
+        .ok()
+        .flatten();
         let (transcript, transcript_permit) = transcript.unzip();
         let adapter = Arc::new(Translator {
             kind,

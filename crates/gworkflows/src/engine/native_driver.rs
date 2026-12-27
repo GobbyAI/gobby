@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -485,7 +486,12 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let slot = session_id.map(|id| self.slot(id));
         let waiting = Instant::now();
         let _held = match &slot {
-            Some(slot) => Some(slot.lock().await),
+            // Past the hook's cutoff, if any, its client would run the tool unanswered.
+            Some(slot) => Some(
+                FenceCapture::cut(slot.lock())
+                    .await
+                    .map_err(|_| DriverError::DeadlineExceeded)?,
+            ),
             None => None,
         };
         if let Some(budget) = budget {

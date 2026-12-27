@@ -44,6 +44,7 @@ use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::session_credential::{SESSION_CREDENTIAL_FIELD, SessionCredential};
+use gobby_workflows::engine::eval_context::RuleConfig;
 use serde_json::{Map, Value, json};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -218,10 +219,27 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         .map(str::to_owned);
     let timeout = adapter_timeout(context);
     let deadline = Instant::now() + timeout;
+    // A tool decision leaves the queue while its refusal still reaches the client, which runs the
+    // tool on an adapter timeout in a session nobody spawned.
+    let decides = is_tool_decision(&source, &hook_type);
+    let queued_until = if decides {
+        let config = RuleConfig::from_values(&context.config_epoch().active_values);
+        deadline
+            .checked_sub(config.blocking_call_reserve)
+            .filter(|cutoff| *cutoff > Instant::now())
+            .unwrap_or(deadline)
+    } else {
+        deadline
+    };
     let slot = match &session {
         None => None,
-        Some(session) => match door.admission.acquire(session, timeout, deadline).await {
+        Some(session) => match door.admission.acquire(session, timeout, queued_until).await {
             Some(slot) => Some(slot),
+            None if decides => {
+                tracing::warn!(target: LOG, %session, %hook_type, "refusing a tool still queued behind its session's previous hook");
+                pending.release().await;
+                return answer::manager_unavailable();
+            }
             None => {
                 pending.release().await;
                 tracing::warn!(target: LOG, stage = "session_admission", "retrying hook after adapter timeout");

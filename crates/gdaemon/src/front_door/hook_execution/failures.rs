@@ -99,8 +99,17 @@ pub(super) async fn failed_pass(
     } else {
         return Ok(HookResponse::default());
     };
+    let tool = tool_identity(&event.data);
+    // At the cutoff the audit row below cannot be written, so this line is the only trace.
+    tracing::warn!(
+        target: "gobby.hooks",
+        session = ?session_id,
+        hook = ?kind,
+        %tool,
+        rule = rule_name,
+        "refusing the tool: {reason}"
+    );
     if let Some(session_id) = session_id {
-        let tool = tool_identity(&event.data);
         let row = BlockAuditRow {
             rule_name,
             condition: None,

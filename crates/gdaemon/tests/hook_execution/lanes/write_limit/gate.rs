@@ -3,10 +3,11 @@
 //! the refusal is the daemon's answer. The session is one nobody spawned: its client lets the tool
 //! run on an adapter timeout.
 
+use gobby_core::admission::AgentClaims;
 use gobby_ingress::encodes_denial;
 use gobby_workflows::engine::driver::PassProject;
 
-use super::super::super::{NODE_PROJECT, deny, uuid};
+use super::super::super::{NODE_PROJECT, claims, deny, uuid};
 use super::super::compaction::door::installed_pass;
 use super::super::tool::{edit, git};
 use super::super::tool_attribution::{
@@ -24,6 +25,12 @@ const REFUSED: [(&str, bool); 2] = [("PreToolUse", false), ("PermissionRequest",
 
 const VARIABLE_WRITES: &str = "LOCK TABLE session_variables IN SHARE MODE";
 const NO_VARIABLES: &str = "ALTER TABLE session_variables RENAME TO session_variables_gone";
+/// Matches the stored variables of a session with an edit reservation.
+const RESERVED: &str = "%\"edit:%";
+
+/// Another session of the same project.
+const NEIGHBOR: &str = "22222222-2222-4333-8444-555555555555";
+const NEIGHBOR_EXTERNAL: &str = "claude-external-2";
 
 fn config() -> ConfigEpoch {
     ConfigEpoch {
@@ -244,8 +251,6 @@ fn answered_while(
 /// session's edit of the file.
 #[test]
 fn a_refusal_is_not_lost_to_its_cleanup_and_leaves_the_file_free() -> Result<()> {
-    const NEIGHBOR: &str = "22222222-2222-4333-8444-555555555555";
-    const NEIGHBOR_EXTERNAL: &str = "claude-external-2";
     let claimed = Claimed::new("claude")?;
     claimed
         .hub
@@ -355,6 +360,176 @@ fn a_failed_binding_start_refuses() -> Result<()> {
     let delivery = read(&claimed, BEFORE_TOOL);
     let ran = block_on(async { Ok(lets_run(&door, &delivery).await) })?;
     assert!(!ran, "the tool ran without a binding");
+    Ok(())
+}
+
+/// How fast the database fails decides nothing: an edit whose reservation fails at once is refused
+/// as well, because nothing compared its path with the files of the session's other tasks.
+#[test]
+fn a_reservation_that_fails_at_once_refuses() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    let door = recorded(&claimed.hub, allow);
+    let mut admin = connect_readwrite_without_grant(claimed.hub.database.url())?;
+    admin.batch_execute(&format!(
+        "CREATE FUNCTION fail_reservation() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'no reservation'; END $$;
+         CREATE TRIGGER failed_reservation BEFORE INSERT OR UPDATE ON session_variables
+             FOR EACH ROW WHEN (NEW.variables::text LIKE '{RESERVED}')
+             EXECUTE FUNCTION fail_reservation()"
+    ))?;
+    let write = |call: &str| {
+        let input = edit(&claimed, "notes.rs");
+        gate(
+            BEFORE_TOOL,
+            body(&claimed, BEFORE_TOOL, "Edit", input, call),
+        )
+    };
+    let started = Instant::now();
+    let ran = block_on(async { Ok(lets_run(&door, &write(CALL)).await) })?;
+    let took = started.elapsed();
+    ensure!(
+        took < LIMIT - RESERVE,
+        "guard: the hook reached its cutoff: {took:?}"
+    );
+    assert!(!ran, "the edit ran without its reservation");
+
+    admin.batch_execute("DROP TRIGGER failed_reservation ON session_variables")?;
+    let ran = block_on(async { Ok(lets_run(&door, &write("call-2")).await) })?;
+    ensure!(ran, "guard: something else than the reservation refuses");
+    Ok(())
+}
+
+/// A commit that ends as the cutoff passes leaves its reservation, binding and turn behind, since
+/// no cleanup starts then. They block neither the session's next try nor another session.
+#[test]
+fn what_a_refused_edit_leaves_blocks_nobody() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    claimed
+        .hub
+        .session(NEIGHBOR, NEIGHBOR_EXTERNAL, HUB, "claude", PROJECT)?;
+    let door = recorded(&claimed.hub, allow);
+    let write = |call: &str| {
+        let input = edit(&claimed, "notes.rs");
+        body(&claimed, BEFORE_TOOL, "Edit", input, call)
+    };
+    // An admitted edit without its after-tool hook stores exactly that.
+    let ran = block_on(async { Ok(lets_run(&door, &gate(BEFORE_TOOL, write(CALL))).await) })?;
+    ensure!(ran, "guard: the first edit is refused");
+    let left = connect_readwrite_without_grant(claimed.hub.database.url())?
+        .query_one(
+            "SELECT count(*) FROM session_variables WHERE variables::text LIKE $1",
+            &[&RESERVED],
+        )?
+        .get::<_, i64>(0);
+    ensure!(left > 0, "guard: the first edit left no reservation");
+
+    let held = Held::new(&claimed, VARIABLE_WRITES)?;
+    let refused = answered_while(&door, held, || gate(BEFORE_TOOL, write("call-2")))?;
+    assert!(!runs(refused.as_ref()), "the held edit ran");
+
+    let mut other = write("call-4");
+    other["session_id"] = json!(NEIGHBOR_EXTERNAL);
+    block_on(async {
+        assert!(
+            lets_run(&door, &gate(BEFORE_TOOL, write("call-3"))).await,
+            "the session's own next try is refused"
+        );
+        assert!(
+            lets_run(&door, &gate(BEFORE_TOOL, other).header(NEIGHBOR)).await,
+            "another session's edit is refused"
+        );
+        Ok(())
+    })
+}
+
+/// RED: a tool decision waits for its session's turn while the previous hook's rule pass is held,
+/// until the client has given up.
+#[test]
+fn a_decision_queued_behind_a_held_pass_refuses() -> Result<()> {
+    let ran = both(|claimed, hook| {
+        let door = installed(&claimed.hub)?;
+        let held = Held::new(
+            claimed,
+            "LOCK TABLE session_variables IN ACCESS EXCLUSIVE MODE",
+        )?;
+        let input = json!({"file_path": "README.md"});
+        let first = delivery(
+            "post-tool-use",
+            claimed.claude("PostToolUse", "Read", input, Some("call-0")),
+            "n-1766200000300-first",
+        );
+        let ran = block_on(async {
+            tokio::select! { biased;
+                _ = door.execute(first.admitted()) => {
+                    Err(anyhow!("guard: the first hook ended before the second"))
+                }
+                ran = async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    lets_run(&door, &read(claimed, hook)).await
+                } => Ok(ran),
+            }
+        })?;
+        held.release()?;
+        Ok(ran)
+    })?;
+    assert_eq!(ran, REFUSED);
+    Ok(())
+}
+
+/// The two hooks refuse in time at the limits a user has without setting any, in a session nobody
+/// spawned and in a spawned one.
+#[test]
+fn a_held_read_refuses_at_the_default_limits() -> Result<()> {
+    const DEFAULT_LIMIT: Duration = Duration::from_secs(26);
+    let claimed = Claimed::new("claude")?;
+    let driver = Recorder::new(allow);
+    let door = binding(
+        &claimed.hub,
+        Parts {
+            config: ConfigEpoch {
+                revision: 1,
+                active_values: Arc::default(),
+            },
+            ..Parts::with(&driver)
+        },
+    );
+    let held = Held::new(&claimed, "LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")?;
+    let at = |hook, spawned: bool, envelope| {
+        let mut delivery = read(&claimed, hook)
+            .envelope(envelope)
+            .deadline(Instant::now() + DEFAULT_LIMIT);
+        if spawned {
+            delivery = delivery.agent_run();
+            delivery.agent = Some(AgentClaims {
+                agent_run_id: Some("33333333-2222-4333-8444-555555555555".to_owned()),
+                ..claims(SESSION, HUB)
+            });
+        }
+        delivery
+    };
+    let deliveries = [
+        at(BEFORE_TOOL, false, "n-1766200000401-gate"),
+        at(PERMISSION, false, "n-1766200000402-gate"),
+        at(BEFORE_TOOL, true, "n-1766200000403-gate"),
+        at(PERMISSION, true, "n-1766200000404-gate"),
+    ];
+    let started = Instant::now();
+    let ran = block_on(async {
+        let [a, b, c, d] = &deliveries;
+        Ok(tokio::join!(
+            lets_run(&door, a),
+            lets_run(&door, b),
+            lets_run(&door, c),
+            lets_run(&door, d),
+        ))
+    })?;
+    let took = started.elapsed();
+    held.release()?;
+    ensure!(
+        took + SLACK > DEFAULT_LIMIT - Duration::from_secs(2),
+        "guard: a hook never reached the held read: {took:?}"
+    );
+    assert_eq!(ran, (false, false, false, false));
     Ok(())
 }
 
