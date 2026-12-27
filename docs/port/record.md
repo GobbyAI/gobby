@@ -10550,6 +10550,23 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - **Native hook summary providers (#27320).** SessionEnd and PreCompact use the configured generation chain through an isolated summary host that resolves Claude and Codex on absolute directories from the daemon's startup PATH. Both CLIs disable Gobby hooks and strip the agent token. Codex's read-only sandbox permits file reads. All Rust generation services for the same daemon share the configured cold CLI admission limit. A missing, refused, or failed provider can give way to the next configured candidate. The native transcript pass can fill a missing summary on an eligible expired row. PreCompact has no corresponding retry pass.
 - **Safe hook binding read errors (#27155).** Candidate `2e42c644ea33f75e1e0409e68f46c1473add8770` landed at `424ec8e8260956a954b22c1f0b8defc9b9675d1a`. The hook reports binding read failures without database details. RED witnesses are `f2a41dfc24` and `9e85831ded`.
 - **Tool approval admission (#27226).** Candidate `fc4b29f7e0f18e613b433ca54a958711520c9cc2` landed at `a35904527a0f37a2439c6702a219a28652f4dc51`. The hook refuses tool approval when the project metadata read is refused.
+- **Queued hooks that end late (#27453).** Limits of the native hook queue and accepted differences from Python:
+  - **Archived after-tool hook.** Before the queue archives an after-tool hook that never ran, it closes that hook's call. The close has 5 seconds. One failed close ends the restart barrier; no limit was raised.
+  - **Close that cannot succeed.** When the shell parser can never read the call's command, the hook is archived all the same and its call stays open. Every other failed close keeps the hook queued, with no age limit and no try count. The operator sees such a hook as a file that stays in the hub's hook inbox, and as one `gobby.hooks` warning for each failed try, "archived hook could not close its call". The warning names the event type and the age, never the command.
+  - **Remote nodes.** A node archives its own hooks, and nothing closes their calls. Native node hooks must not be activated before an archived after-tool hook of a remote node closes its call.
+  - **Failed file credit.** When a shell call has ended and crediting its files fails, the call is closed, the hook stays queued and a replay tries again. The limit is 10 minutes from `completed_at`, the time the daemon closed the call. A missing, unreadable, null or future time allows no retry. At the end one warning, "Shell writes stay uncredited", names the call, its checkout and its session.
+    - A hook that is first replayed late still credits its files, as before.
+    - A retry skips a file that was changed again, or deleted, after the completion. The check uses the modification time, so an older file moved into place after the completion still counts as unchanged.
+    - A file that another live session owns keeps that owner.
+    - A new turn keeps an owed entry. Archiving its hook, or the 10 minutes, ends it.
+    - When the registry no longer has the checkout, the credit ends with the warning. A lookup that fails leaves it owed.
+    - A claimed file that cannot be read loses its credit alone. The call's other files are still credited.
+    - The end of a session removes the entry, and those files stay without credit.
+    - A task of the session cannot close while a credit is owed, so for at most 10 minutes.
+  - **Failure after staged effects.** An after-tool hook whose handler fails after its rules staged effects now stays queued, and the staged effects are dropped. Every other event keeps the earlier answer: it counts as done, so its failure is not retried.
+  - **Transcript waits of a replayed session end.** A replay must finish inside its own limit. It stops waiting for the transcript at that limit less `hooks.blocking_call_reserve`. The flush gets at most half of the time left, the count gets the rest, and neither waits longer than Python's 5 seconds. A direct end and the sweep keep both 5-second waits.
+  - **Cut count.** When that cutoff ends the count and nothing else recorded activity, a run that left a result completes, unless the result is an auth prompt. Any other such run fails with "Agent transcript could not be counted in time, activity unknown" in place of the no-activity text. With an unfinished step the failure names the step and then that text. A count that finished at zero and a transcript that cannot be read keep Python's text.
+  - **Remaining gap of a cut count.** The run is settled without its transcript counts, and nothing counts them again. A run that did work but left no result is then recorded as failed.
 <!-- gport:end found:HOOK-3 -->
 
 ### PIPE-1
