@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -126,6 +127,10 @@ pub(super) struct Vite {
 impl Vite {
     pub(super) async fn start(ip: IpAddr, answer: Answer) -> Vite {
         let listener = TcpListener::bind((ip, 0)).await.expect("bind a stub Vite");
+        Self::from_listener(listener, answer)
+    }
+
+    fn from_listener(listener: TcpListener, answer: Answer) -> Vite {
         let port = listener.local_addr().expect("the stub's address").port();
         let (seen, dials) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -167,6 +172,35 @@ impl Vite {
 
 pub(super) fn v4() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+#[tokio::test]
+async fn vite_avoids_a_port_occupied_on_the_other_loopback() {
+    let ip = Ipv6Addr::LOCALHOST;
+    for _ in 0..16 {
+        let opposite = match TcpListener::bind((ip, 0)).await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => return,
+            Err(error) => panic!("bind the IPv6 collision fixture: {error}"),
+        };
+        let occupied = opposite.local_addr().expect("the occupied address").port();
+        let listener = match TcpListener::bind((v4(), occupied)).await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("bind the IPv4 collision fixture: {error}"),
+        };
+        let vite = Vite::from_listener(listener, Answer::Silent);
+        assert_ne!(vite.port, occupied, "reuse of the opposite family's port");
+        let refused = within(
+            "the opposite loopback refuses",
+            TcpStream::connect((ip, vite.port)),
+        )
+        .await
+        .expect_err("reservation must not listen");
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+        return;
+    }
+    panic!("could not arrange a port occupied on both loopback addresses");
 }
 
 /// Serves the proxy alone on a loopback port, each connection with upgrades. The requests
