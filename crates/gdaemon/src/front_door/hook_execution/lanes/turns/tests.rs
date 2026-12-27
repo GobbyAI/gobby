@@ -572,10 +572,23 @@ fn warned(message: &str, times: usize) -> Vec<(String, Vec<String>)> {
     vec![(message.to_owned(), Vec::new()); times]
 }
 
+/// The one warning of a failed op: which op, whose seat and the fixed class of the failure.
+fn failed(op: ComposerOp, kind: &str) -> Warning {
+    (
+        OP_FAILED.to_owned(),
+        vec![
+            format!("op={:?}", op.name()),
+            format!("session={SESSION}"),
+            format!("kind={kind:?}"),
+        ],
+    )
+}
+
 /// The contract's error side: a worker error, a reply other than true, and no worker at all
-/// each return Ok after one fixed warning that names no session.
+/// each return Ok after one warning that names the op, the session and the class, and never the
+/// worker's own text.
 #[test]
-fn a_failed_or_refused_op_warns_once_without_ids_and_succeeds() -> Result<()> {
+fn a_failed_or_refused_op_warns_once_with_its_class_and_succeeds() -> Result<()> {
     let hub = Hub::new()?;
     let runtime = runtime()?;
     let worker = worker(
@@ -604,7 +617,14 @@ fn a_failed_or_refused_op_warns_once_without_ids_and_succeeds() -> Result<()> {
         ])
     })?;
     assert_eq!(results, [true; 4]);
-    assert_eq!(warnings.taken(), warned(OP_FAILED, 3));
+    assert_eq!(
+        warnings.taken(),
+        [
+            failed(ComposerOp::RecordSubmit, "op_failed"),
+            failed(ComposerOp::OpenWait, "answered_false"),
+            failed(ComposerOp::RecordSubmit, "no_worker"),
+        ]
+    );
     Ok(())
 }
 
@@ -850,7 +870,10 @@ fn a_failed_close_is_sent_again() -> Result<()> {
         [close("resumed"), close("ambiguous")],
         "the failed close, then the one that was answered"
     );
-    assert_eq!(warnings.taken(), warned(OP_FAILED, 1));
+    assert_eq!(
+        warnings.taken(),
+        [failed(ComposerOp::CloseWait, "op_failed")]
+    );
     Ok(())
 }
 
@@ -1104,7 +1127,7 @@ fn a_hold_with_no_worker_waits_for_one() -> Result<()> {
             true,
             vec![],
             false,
-            warned(OP_FAILED, 1),
+            vec![failed(ComposerOp::RecordSubmit, "no_worker")],
         ),
     ] {
         let runtime = paused_runtime()?;
@@ -1147,8 +1170,16 @@ fn a_hold_with_no_worker_waits_for_one() -> Result<()> {
 fn an_op_never_written_is_dropped_at_the_deadline() -> Result<()> {
     let hub = Hub::new()?;
     for (op, waits, logged) in [
-        (ComposerOp::RecordSubmit, true, warned(OP_FAILED, 1)),
-        (ComposerOp::CloseWait, false, warned(OP_FAILED, 1)),
+        (
+            ComposerOp::RecordSubmit,
+            true,
+            vec![failed(ComposerOp::RecordSubmit, "queue_full")],
+        ),
+        (
+            ComposerOp::CloseWait,
+            false,
+            vec![failed(ComposerOp::CloseWait, "queue_full")],
+        ),
         (ComposerOp::Block, true, hold_dropped()),
     ] {
         let runtime = paused_runtime()?;
@@ -1218,9 +1249,10 @@ fn a_dropped_hold_is_set_by_the_next_provider_limit() -> Result<()> {
     Ok(())
 }
 
-/// Only a hold that was never written names its seat. No warning carries the worker's text.
+/// A hold that was written and failed gets the common warning. No warning carries the worker's
+/// text.
 #[test]
-fn a_written_hold_that_fails_keeps_the_generic_warning() -> Result<()> {
+fn a_written_hold_that_fails_keeps_the_common_warning() -> Result<()> {
     let hub = Hub::new()?;
     let runtime = runtime()?;
     let worker = worker(
@@ -1232,7 +1264,7 @@ fn a_written_hold_that_fails_keeps_the_generic_warning() -> Result<()> {
     runtime.block_on(async { composer.hold(binding()?, BlockReason::ProviderLimit).await })?;
     let logged = warnings.taken();
     assert!(!format!("{logged:?}").contains("MARKER"));
-    assert_eq!(logged, warned(OP_FAILED, 1));
+    assert_eq!(logged, [failed(ComposerOp::Block, "op_failed")]);
     Ok(())
 }
 
@@ -1318,9 +1350,13 @@ fn an_open_overtaken_by_a_close_owes_another() -> Result<()> {
 #[test]
 fn a_written_hold_is_sent_once() -> Result<()> {
     let hub = Hub::new()?;
-    for (case, answer) in [
-        ("unanswered", Answer::Wedged),
-        ("refused", Answer::Error("not_ready", "worker is not ready")),
+    for (case, answer, kind) in [
+        ("unanswered", Answer::Wedged, "deadline_after_frame"),
+        (
+            "refused",
+            Answer::Error("not_ready", "worker is not ready"),
+            "worker_not_ready",
+        ),
     ] {
         let runtime = paused_runtime()?;
         let worker = worker(&runtime, vec![answer, Answer::Reply(json!(true))]);
@@ -1328,7 +1364,11 @@ fn a_written_hold_is_sent_once() -> Result<()> {
         let (warnings, _guard) = Warnings::capture();
         runtime.block_on(async { composer.hold(binding()?, BlockReason::ProviderLimit).await })?;
         assert_eq!(worker.worker.ops(), ["composer.block"], "{case}");
-        assert_eq!(warnings.taken(), warned(OP_FAILED, 1), "{case}");
+        assert_eq!(
+            warnings.taken(),
+            [failed(ComposerOp::Block, kind)],
+            "{case}"
+        );
     }
     Ok(())
 }
