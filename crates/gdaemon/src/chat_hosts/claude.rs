@@ -539,6 +539,10 @@ impl ClaudePort for ClaudeChatPort {
         Box::pin(async { LaunchHistory::Unreadable })
     }
 
+    fn deliverable(&self, _text: &str) -> bool {
+        true
+    }
+
     fn lease(&self) -> Result<FenceCapture, String> {
         let lease = self.pool.capture_fence();
         if lease.is_armed_for(&self.pool) {

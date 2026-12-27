@@ -3,6 +3,8 @@
 
 #[path = "chat_host_claude/endpoint.rs"]
 mod endpoint;
+#[path = "chat_host_claude/history.rs"]
+mod history;
 #[path = "chat_host_claude/process.rs"]
 mod process;
 #[path = "chat_host_claude/queue.rs"]

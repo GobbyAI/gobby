@@ -14,6 +14,8 @@ pub(super) struct Script {
     pub window_hangs: bool,
     /// The page call that brings this part waits for `release_page`.
     pub held_part: Option<&'static str>,
+    /// A part with this text fits no answer and cannot be split.
+    pub unsplittable: Option<&'static str>,
     /// The context of each finished tool call, in order.
     pub after_tool: VecDeque<&'static str>,
     pub leases: Vec<FenceCapture>,
@@ -260,6 +262,53 @@ async fn a_failed_page_ends_the_turn_and_leaves_what_is_owed() {
     assert_eq!(rig.results()[2..], [None]);
     assert!(rig.contexts("UserPromptSubmit")[2].contains("kept"));
     assert_eq!(owed(&rig), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn history_that_cannot_be_split_costs_one_turn() {
+    let rig = Rig::new(TURNS);
+    {
+        let mut state = rig.fake.state();
+        state.script.unsplittable = Some("endless");
+        // The stored messages stay, so the next process is given them again.
+        state.history = [said("endless"), said("endless")].into();
+    }
+    let sent = |rig: &Rig| rig.contexts("UserPromptSubmit").join("|");
+
+    let refused = rig.turn("first").await;
+    assert_eq!(refused["type"], "chat_error");
+    assert!(!refused.to_string().contains("endless"));
+    assert_eq!(rig.results(), [Some(TurnStreamError::Internal)]);
+    assert_eq!(rig.logged("prompt").len(), 0);
+
+    rig.turn("second").await;
+    assert_eq!(rig.results()[1..], [None]);
+    assert_eq!(rig.logged("prompt").len(), 1);
+    assert!(!sent(&rig).contains("endless"));
+    let frames = rig.frames();
+    let errors = frames.iter().filter(|frame| frame["type"] == "chat_error");
+    assert_eq!(errors.count(), 1);
+
+    let hosts = &rig.recorder.hosts;
+    assert!(hosts.end(&target(), TurnEnd::Reset).await.is_ok());
+    rig.turn("third").await;
+    assert_eq!(rig.results()[2..], [Some(TurnStreamError::Internal)]);
+    assert_eq!(rig.logged("prompt").len(), 1);
+}
+
+#[tokio::test]
+async fn history_stays_owed_after_a_failure_that_can_pass() {
+    let rig = Rig::new(TURNS);
+    {
+        let mut state = rig.fake.state();
+        state.page_fails = true;
+        state.history = [said("earlier question")].into();
+    }
+    rig.turn("first").await;
+    rig.fake.state().page_fails = false;
+    rig.turn("second").await;
+    assert_eq!(rig.results(), [Some(TurnStreamError::Internal), None]);
+    assert!(rig.contexts("UserPromptSubmit")[1].contains("earlier question"));
 }
 
 // Models, the window and the transcript
