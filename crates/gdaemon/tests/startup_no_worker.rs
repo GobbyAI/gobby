@@ -36,7 +36,7 @@ use gobby_test_support::database::RunDatabase;
 use gobby_test_support::full_daemon::checkout_python;
 use gobby_test_support::ports::ephemeral_port;
 use gobby_workflows::condition::regex_specs::cap_patterns;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::common::fixture_isolation::{
