@@ -76,7 +76,7 @@ struct ChatState {
     resume: Option<String>,
     /// History Claude does not have yet.
     history: LaunchHistory,
-    /// Context that did not fit the answer to an automatic compaction. It joins the queue at
+    /// Context that did not fit an answer and is not known to be stored. It joins the queue at
     /// the main agent's next answer. A daemon restart before that loses it.
     owed: Vec<Value>,
     /// The plan file this chat last wrote in plan mode, with links resolved.
@@ -267,12 +267,15 @@ impl Chat {
             .into_iter()
             .filter(|text| !text.is_empty())
             .collect();
-        parts.extend(self.owed_history().await);
+        let history = self.owed_history().await;
+        let has_history = history.is_some();
+        parts.extend(history);
         let turn = Arc::new(Turn {
             callbacks,
             request_id: request.request_id.clone(),
             lease,
             parts: Mutex::new(parts),
+            history: has_history,
             delivery: AsyncMutex::new(Delivery::new()),
             rests: AsyncMutex::default(),
             decided: Mutex::default(),

@@ -33,6 +33,8 @@ pub(super) struct Turn {
     pub lease: FenceCapture,
     /// Context the prompt hook still has to send.
     pub parts: Mutex<Vec<String>>,
+    /// The last of these parts is history.
+    pub history: bool,
     /// Held while an answer takes from the queue and while the queue is stored.
     pub delivery: AsyncMutex<Delivery<Staged>>,
     /// Context that did not fit a subagent's answer, by agent. It goes with the turn.
@@ -273,12 +275,29 @@ impl Chat {
             .port
             .page(&self.target, staged, &owed[taken..], parts)
             .await;
-        let Ok(Paged { text, context, .. }) = paged else {
+        let Ok(paged) = paged else {
             turn.failed.notify_one();
             return Err(());
         };
+        let Paged {
+            text,
+            context,
+            waiting,
+        } = paged;
+        // What the parts left is at the end, and until a commit only the host has it. History
+        // is the last part of a prompt and stays owed by itself.
+        let history = match waiting.last() {
+            Some(entries) if turn.history && matches!(anchor, Anchor::Prompt) => *entries,
+            _ => 0,
+        };
+        let end = context.rest.len();
+        let start = end - waiting.iter().sum::<usize>();
+        let fresh = context.rest[start..end - history].to_vec();
+        // Entries added during the page call stay behind these.
+        let place = owed.len();
+        let owed = place + fresh.len();
+        drop(self.state().owed.splice(place..place, fresh));
         if text.is_some() || matches!(anchor, Anchor::Prompt) {
-            let owed = owed.len();
             delivery.answered(anchor, Staged { context, owed });
         }
         Ok(text)
