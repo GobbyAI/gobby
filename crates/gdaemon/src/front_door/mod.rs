@@ -230,7 +230,8 @@ enum Door {
 }
 
 impl FrontDoor {
-    pub fn new(state: FrontDoorState, table: RouteTable) -> Self {
+    pub fn new(mut state: FrontDoorState, table: RouteTable) -> Self {
+        state.native_ws = state.native_ws.with_terminal(table.terminal());
         Self {
             door: Door::Backend {
                 state: Arc::new(state),
