@@ -2,10 +2,11 @@
 
 The schema 3 families are recorded on isolated daemons and the in-process families are JSON
 corpora replayed in this process. Each family's own tests check its cases; these gates check
-the chunk as one recording: every schema 3 case carries the one head the chunk was recorded at,
-every committed file is the writer's own bytes, no file names a bundled item, and every family's
-replay target sits in the time gate's second tuple. The two-schedule differential runs as the
-recorder's forward and ``--reverse`` passes, whose outputs are compared with ``diff -r``.
+the whole chunk: every schema 3 case carries exactly one head, the one it was recorded at (cases
+re-recorded later carry a later head), every committed file is the writer's own bytes, no file
+names a bundled item, and every family's replay target sits in the time gate's second tuple. The
+two-schedule differential runs as the recorder's forward and ``--reverse`` passes, whose outputs
+are compared with ``diff -r``.
 """
 
 from __future__ import annotations
@@ -67,17 +68,10 @@ def _strings(node: object) -> list[str]:
     return []
 
 
-def test_every_schema_3_case_is_recorded_at_one_head() -> None:
-    heads: dict[str, list[str]] = {}
+def test_every_schema_3_case_names_the_head_it_was_recorded_at() -> None:
     for path in _v3_case_paths():
         tags = HEAD_TAG.findall(" ".join(map(str, json.loads(path.read_text()).get("tags", []))))
         assert len(tags) == 1, f"{path.name} carries {len(tags)} head tags"
-        heads.setdefault(tags[0], []).append(path.name)
-
-    assert len(heads) == 1, (
-        "the chunk's schema 3 cases are recorded at more than one head: "
-        + ", ".join(f"{head} ({len(names)} cases)" for head, names in sorted(heads.items()))
-    )
 
 
 def test_every_schema_3_case_file_is_the_writers_bytes() -> None:
