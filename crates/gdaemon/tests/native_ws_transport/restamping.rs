@@ -1,6 +1,6 @@
 use super::{
     AnyKey, AuthState, BTreeMap, BackendState, DIRECT, FAMILIES, FrontDoor, FrontDoorState,
-    Harness, LOOPBACK, Leg, Message, PUBLISH, RouteTable, SECRET, StatusCode, StreamExt,
+    Harness, LOOPBACK, Leg, Message, PUBLISH, RouteTable, SECRET, Site, StatusCode, StreamExt,
     api_key_format, private_request, ready_frame, serve_front_door, settings, stub_bridge,
     subscribe_op, within,
 };
@@ -887,6 +887,11 @@ fn other_workspace(index: usize) -> (String, Vec<Value>) {
 
 /// One attached gclient, and one raw subscriber that wants only `agent_event`.
 async fn attached_with_bystander() -> (Fixture, Value, super::Public, Leg) {
+    // Global, so the test's output also shows what worker and blocking threads log.
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_test_writer()
+        .try_init();
     let mut fixture = connect(RouteBackend::Native).await;
     let stamp = inventory_stamp(&fixture.client).await;
     attach_workspace(
@@ -905,6 +910,42 @@ async fn attached_with_bystander() -> (Fixture, Value, super::Public, Leg) {
     )
     .await;
     (fixture, stamp, bystander, leg)
+}
+
+#[tokio::test]
+async fn a_publish_outside_the_current_binding_is_refused_before_it_is_staged() {
+    let (fixture, _, _bystander, _leg) = attached_with_bystander().await;
+    let (_, mut events) = fixture.client.subscribe();
+    let (_, workspace) = workspace_fragments(PYTHON_SEQ, 1);
+    let mut ops = vec![super::publish_op(&python_terminal_event())];
+    ops.extend(workspace);
+
+    // A staged publish would park here, before its commit, and never answer.
+    let held = fixture.harness.native.hold_next(Site::Publish);
+    let body = json!({"generation": "0".repeat(32), "ops": ops}).to_string();
+    let request = private_request(PUBLISH, Some(SECRET), Some(&fixture.harness.token), body);
+    let peer = LOOPBACK.parse().expect("fixture worker peer");
+    let response = within(
+        "a refusal before the commit",
+        Box::pin(fixture.door.handle(request, peer, false)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    held.release();
+
+    let marker: Value = serde_json::from_str(MARKER).expect("marker JSON");
+    publish(
+        &fixture.harness,
+        &fixture.door,
+        json!([publication(&marker, MARKER.into())]),
+    )
+    .await;
+    assert_eq!(
+        within("the refused events reach nobody", events.recv())
+            .await
+            .expect("gclient event"),
+        DaemonEvent::Message(marker)
+    );
 }
 
 #[tokio::test]
