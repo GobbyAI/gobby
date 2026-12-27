@@ -344,20 +344,19 @@ pub(crate) async fn write_vector_batch<T: Send + 'static>(
     deadline: Instant,
     write: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    authority
-        .clone()
-        .scope(async {
-            if let Some(session) = session {
-                pool.fenced_transaction_on(session, async |_| Ok::<_, TransactionError>(()))
-                    .await
-            } else {
-                pool.fenced_transaction_until(deadline.into(), None, async |_| {
-                    Ok::<_, TransactionError>(())
-                })
+    // Keep the transaction future out of the surrounding request's stack frame.
+    Box::pin(authority.clone().scope(async {
+        if let Some(session) = session {
+            pool.fenced_transaction_on(session, async |_| Ok::<_, TransactionError>(()))
                 .await
-            }
-        })
-        .await?;
+        } else {
+            pool.fenced_transaction_until(deadline.into(), None, async |_| {
+                Ok::<_, TransactionError>(())
+            })
+            .await
+        }
+    }))
+    .await?;
     let authority = authority.clone();
     tokio::task::spawn_blocking(move || {
         if Instant::now() >= deadline {
