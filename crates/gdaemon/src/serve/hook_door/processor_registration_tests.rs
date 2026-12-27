@@ -285,12 +285,23 @@ impl Fixture {
     }
 
     fn seed(&self, id: Uuid, path: &Path) -> Result<()> {
+        self.seed_sessions([(id, path)])
+    }
+
+    fn seed_sessions<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = (Uuid, &'a Path)>,
+    ) -> Result<()> {
         let mut client = connect_readwrite_without_grant(self.database.url())?;
-        client.execute(
-            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, transcript_path, session_type)
-             VALUES ($1, $2, $3, 'claude', $4, 'active', $5, 'terminal')",
-            &[&id, &id.to_string(), &MACHINE, &PROJECT, &path.to_str().context("transcript")?],
-        )?;
+        let mut transaction = client.transaction()?;
+        for (id, path) in sessions {
+            transaction.execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, transcript_path, session_type)
+                 VALUES ($1, $2, $3, 'claude', $4, 'active', $5, 'terminal')",
+                &[&id, &id.to_string(), &MACHINE, &PROJECT, &path.to_str().context("transcript")?],
+            )?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -504,12 +515,14 @@ fn startup_registration_precedes_every_pass() -> Result<()> {
         "{assistant}"
     )?;
     let size = std::fs::metadata(&transcript)?.len();
-    fixture.seed(first, &transcript)?;
+    let mut sessions = Vec::with_capacity(1_001);
+    sessions.push((first, transcript.clone()));
     for n in 202..=1201 {
         let path = fixture.transcript(&n.to_string());
         std::fs::write(&path, b"")?;
-        fixture.seed(Uuid::from_u128(n), &path)?;
+        sessions.push((Uuid::from_u128(n), path));
     }
+    fixture.seed_sessions(sessions.iter().map(|(id, path)| (*id, path.as_path())))?;
     fixture.install()?;
     assert_registered(&fixture, first, &transcript, size)?;
     for n in 202..=1201 {
@@ -862,10 +875,20 @@ fn revoked_fence_refuses_passes_before_they_read() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let id = Uuid::new_v4();
     let path = fixture.transcript("revoked");
-    let size = append_message(&path, "old")?;
+    append_message(&path, "old")?;
     fixture.seed(id, &path)?;
     fixture.install()?;
     fixture.flush(id)?;
+    let size = append_message(&path, "before-revocation")?;
+    fixture.flush(id)?;
+    assert_eq!(
+        fixture
+            .processor
+            .state(id)
+            .context("live fence")?
+            .byte_offset,
+        Some(size)
+    );
     fixture
         .parts
         .serve_pool
