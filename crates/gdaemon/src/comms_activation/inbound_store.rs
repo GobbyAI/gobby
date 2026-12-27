@@ -276,7 +276,10 @@ impl InboundComms for HubInboundStore {
         }
         match self.supplied() {
             Some(actions) => self.telegram.settle_callback(actions, channel, message),
-            None => Box::pin(async move { Ok(self.operator.settle_question(channel, message)) }),
+            None if is_question_press(message) => {
+                Box::pin(async move { Ok(self.operator.settle_question(channel, message)) })
+            }
+            None => Box::pin(self.telegram.settle_press(channel, message)),
         }
     }
 
@@ -287,7 +290,7 @@ impl InboundComms for HubInboundStore {
     ) -> InboundCall<'a, Option<CommsMessage>> {
         match self.supplied() {
             Some(actions) => self.telegram.accept_callback(actions, channel, message),
-            None => Box::pin(async { Ok(None) }),
+            None => Box::pin(self.telegram.accept_press(channel, message)),
         }
     }
 

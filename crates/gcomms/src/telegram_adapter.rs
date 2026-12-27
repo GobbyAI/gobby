@@ -358,10 +358,17 @@ impl TelegramAdapter {
 
         let mut decoded = Vec::with_capacity(updates.len());
         for update in updates {
-            decoded.push((
-                update.get("update_id").and_then(py_int),
-                self.decode_update(update, &http).await,
-            ));
+            match self.decode_update(update, &http).await.transpose() {
+                Ok(message) => {
+                    decoded.push((update.get("update_id").and_then(py_int), message));
+                }
+                Err(error) if decoded.is_empty() => return Err(error),
+                // What came before is handled now. This update and the rest are asked again.
+                Err(error) => {
+                    tracing::warn!(%error, "a Telegram update could not be decoded yet");
+                    break;
+                }
+            }
         }
         let (messages, unsaved) = {
             let mut state = self.state();
@@ -422,11 +429,10 @@ impl TelegramAdapter {
         let Ok(update) = serde_json::from_slice(payload) else {
             return Ok(Vec::new());
         };
-        Ok(self
-            .decode_update(&update, &connection)
+        self.decode_update(&update, &connection)
             .await
             .into_iter()
-            .collect())
+            .collect()
     }
 
     /// Stores a moved offset; a refused store fails the caller, as Python's raising

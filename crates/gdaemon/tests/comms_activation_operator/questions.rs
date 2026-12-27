@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use gobby_comms::adapter::InboundDelivery;
+use gobby_comms::adapter::{InboundDelivery, OutboundMessage};
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::InboundSink;
 use gobby_comms::runtime::ActiveChannels;
@@ -24,7 +24,7 @@ use super::agent_menu::{Keyboard, keyboard, says, typed_update};
 use super::native_actions::Native;
 use super::{TraceBuffer, WAIT, deliver_telegram_update, outbound, telegram_channel};
 
-const PERSONAL: Uuid = Uuid::from_u128(0x0006_0887);
+pub(super) const PERSONAL: Uuid = Uuid::from_u128(0x0006_0887);
 
 /// One interaction in memory. Like the fenced store, it refuses a resolve from a lost lease.
 #[derive(Default)]
@@ -101,14 +101,14 @@ impl Pending {
 }
 
 /// A button of a sent message.
-struct Button {
-    message: i64,
-    data: String,
+pub(super) struct Button {
+    pub(super) message: i64,
+    pub(super) data: String,
 }
 
 impl Button {
     /// The update of `sender` pressing it in `chat`.
-    fn pressed(
+    pub(super) fn pressed(
         &self,
         native: &Native,
         sender: i64,
@@ -134,17 +134,34 @@ impl Button {
     }
 }
 
+/// Sends a message with one button, and returns that button.
+pub(super) async fn sent_button(
+    native: &Native,
+    channel: &ChannelConfig,
+    message: &OutboundMessage,
+) -> Result<Button> {
+    let runtime = native.rig.activation.runtime();
+    let active = runtime.active_channel(&channel.name);
+    let active = active.context("active Telegram")?;
+    let platform = active.adapter.outbound(message).await?;
+    let platform = platform.context("the message was delivered")?;
+    let sent = native.sends().pop().context("a sent message")?;
+    let keyboard = keyboard(&sent);
+    let (_, data) = keyboard.iter().flatten().next().context("a button")?;
+    Ok(Button {
+        message: platform.parse()?,
+        data: data.clone(),
+    })
+}
+
 /// An approval that `holder` asks for in `chat`: its stored row and its button.
-async fn approval(
+pub(super) async fn approval(
     native: &Native,
     channel: &ChannelConfig,
     holder: Uuid,
     chat: i64,
     thread: Option<i64>,
 ) -> Result<(Uuid, Button)> {
-    let runtime = native.rig.activation.runtime();
-    let active = runtime.active_channel(&channel.name);
-    let active = active.context("active Telegram")?;
     let source = Uuid::new_v4();
     let buttons = json!([[{"text": "Approve", "value": "approve"}]]);
     let mut message = outbound("Deploy it?");
@@ -153,11 +170,7 @@ async fn approval(
     message.platform_thread_id = thread.map(|thread| thread.to_string());
     message.session_id = Some(holder.to_string());
     message.metadata = Map::from_iter([("inline_keyboard".into(), buttons.clone())]);
-    let platform = active.adapter.outbound(&message).await?;
-    let platform = platform.context("the approval was delivered")?;
-    let sent = native.sends().pop().context("a sent approval")?;
-    let keyboard = keyboard(&sent);
-    let (_, data) = keyboard.iter().flatten().next().context("a button")?;
+    let button = sent_button(native, channel, &message).await?;
     let metadata = json!({"platform_destination": chat.to_string(), "inline_keyboard": buttons});
     let client = native.rig.pool.get().await?;
     client
@@ -169,17 +182,13 @@ async fn approval(
             &[
                 &source,
                 &channel.id,
-                &platform,
+                &button.message.to_string(),
                 &message.platform_thread_id,
                 &holder,
                 &metadata,
             ],
         )
         .await?;
-    let button = Button {
-        message: platform.parse()?,
-        data: data.clone(),
-    };
     Ok((source, button))
 }
 
@@ -212,7 +221,11 @@ async fn approval_refused(
 }
 
 /// Adds `values` to the channel's stored and given configuration.
-async fn configure(native: &Native, channel: &mut ChannelConfig, values: Value) -> Result<()> {
+pub(super) async fn configure(
+    native: &Native,
+    channel: &mut ChannelConfig,
+    values: Value,
+) -> Result<()> {
     let client = native.rig.pool.get().await?;
     client
         .execute(
@@ -462,7 +475,7 @@ async fn an_answer_from_a_lost_lease_writes_and_sends_nothing() -> Result<()> {
 }
 
 /// A channel with two named senders, so neither is the operator.
-async fn shared_channel(native: &Native, name: &str) -> Result<ChannelConfig> {
+pub(super) async fn shared_channel(native: &Native, name: &str) -> Result<ChannelConfig> {
     let mut channel = telegram_channel(name, native.project);
     channel
         .config_json
@@ -533,9 +546,22 @@ async fn traces(
 }
 
 /// Delivers a message of 4999 and returns the session its row was stored with.
-async fn stored_session(native: &Native, channel: &ChannelConfig, id: i64) -> Result<Uuid> {
-    let update = message_of(4999, id, "hello");
-    deliver_telegram_update(&native.rig, channel, &update)
+pub(super) async fn stored_session(
+    native: &Native,
+    channel: &ChannelConfig,
+    id: i64,
+) -> Result<Uuid> {
+    session_after(native, channel, &message_of(4999, id, "hello")).await
+}
+
+/// Delivers the message `update`, and returns the session it was linked to.
+pub(super) async fn session_after(
+    native: &Native,
+    channel: &ChannelConfig,
+    update: &Value,
+) -> Result<Uuid> {
+    let id = &update["message"]["message_id"];
+    deliver_telegram_update(&native.rig, channel, update)
         .await
         .context("an ordinary sender's message is stored")?;
     let client = native.rig.pool.get().await?;
@@ -623,7 +649,7 @@ async fn an_ordinary_sender_gets_a_session_of_their_own() -> Result<()> {
 
 /// Polls `updates` once as the channel's loop does: only a batch that did not fail is
 /// acknowledged. Returns whether it was, and the offset the poll asked from.
-async fn poll(
+pub(super) async fn poll(
     native: &Native,
     channel: &ChannelConfig,
     updates: &[Value],

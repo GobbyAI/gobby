@@ -804,7 +804,10 @@ pub(super) struct CallbackPolicy {
 }
 
 impl CallbackAdmission for CallbackPolicy {
-    fn admit<'a>(&'a self, candidate: &'a CallbackCandidate) -> BoxFut<'a, Option<CallbackGrant>> {
+    fn admit<'a>(
+        &'a self,
+        candidate: &'a CallbackCandidate,
+    ) -> BoxFut<'a, Result<Option<CallbackGrant>, StoreError>> {
         Box::pin(async move {
             if candidate.channel_id != self.channel
                 || candidate.sender_id != CHAT
@@ -812,18 +815,18 @@ impl CallbackAdmission for CallbackPolicy {
                 || candidate.message_id != CALLBACK_MESSAGE.to_string()
                 || candidate.source_id.as_ref() != self.source.get()
             {
-                return None;
+                return Ok(None);
             }
             match candidate.action.as_deref() {
                 Some("ask_user_question") if candidate.session_id == Some(self.session) => {
                     let pool = self.pool.get().expect("callback fixture pool");
                     if !callback_session_is_live(pool, self.session).await {
-                        return None;
+                        return Ok(None);
                     }
                 }
                 Some("agent_target")
                     if candidate.session_id.is_none() && candidate.topic_id.is_none() => {}
-                _ => return None,
+                _ => return Ok(None),
             }
             let generation = self.generation.load(Ordering::Acquire);
             let gate = self.gate.lock().unwrap().take();
@@ -831,7 +834,7 @@ impl CallbackAdmission for CallbackPolicy {
                 entered.notify_one();
                 release.notified().await;
             }
-            Some(CallbackGrant(generation))
+            Ok(Some(CallbackGrant(generation)))
         })
     }
 

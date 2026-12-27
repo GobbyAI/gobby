@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use gobby_agents::messaging::{Message, WakeDispatcher, WakeOutcome};
 use gobby_comms::model::ChannelConfig;
+use gobby_comms::responder::ResponderBackend;
 use gobby_comms::store;
 use gobby_comms::telegram_adapter::TelegramAdapter;
 use gobby_comms::telegram_fallback::NO_ELIGIBLE_RUNNING_NOTICE;
@@ -71,7 +72,15 @@ impl Native {
     }
 
     /// With `config` added to the rig's active values.
-    pub(super) async fn configured(mut config: Map<String, Value>) -> Result<Self> {
+    pub(super) async fn configured(config: Map<String, Value>) -> Result<Self> {
+        Self::with_chat(config, None).await
+    }
+
+    /// With `chat_backend` behind its comms sessions.
+    pub(super) async fn with_chat(
+        mut config: Map<String, Value>,
+        chat_backend: Option<Arc<dyn ResponderBackend>>,
+    ) -> Result<Self> {
         let loopback = TelegramLoopback::new().await?;
         config.extend(loopback.config());
         let root = loopback.root.clone();
@@ -83,6 +92,7 @@ impl Native {
                 telegram_adapter: Some(Arc::new(move |writer| {
                     TelegramAdapter::with_api_root(&root, writer)
                 })),
+                chat_backend,
                 ..Default::default()
             },
             Some(wakes.clone()),

@@ -111,6 +111,7 @@ async fn telegram_store_references_resolve_at_native_connect() -> Result<()> {
         base_url: Some("http://127.0.0.1:8".into()),
         operator: Some(OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(|writer| {
                 TelegramAdapter::with_api_root(UNSERVED_API_ROOT, writer)

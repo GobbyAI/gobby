@@ -42,6 +42,7 @@ use self::inbound_store::{Answers, HubInboundStore};
 use self::native_actions::NativeActions;
 use self::operator_io::NativeOperator;
 use self::outbound::{NativeSend, NativeSendParts, NoEvents};
+use self::telegram::decision_callbacks::native_context;
 
 /// The connect-time key that carries the trusted webhook base (as Telegram's does).
 const WEBHOOK_BASE_URL: &str = "webhook_base_url";
@@ -167,7 +168,11 @@ impl CommsActivation {
         let view = Arc::new(RuntimeView::default());
         let context = match &inputs.actions {
             CommsActions::Supplied(actions) => actions.decision_context().cloned(),
-            CommsActions::Native(_) => None,
+            // Without a chat behind the comms sessions, no press answers a decision.
+            CommsActions::Native(_) => operator.chat_backend.is_some().then(|| {
+                let locks = decision_locks.clone().unwrap_or_default();
+                native_context(&inputs.pool, inputs.machine_id, locks)
+            }),
         };
         if let (Some(context), Some(locks)) = (&context, &decision_locks)
             && !Arc::ptr_eq(&context.locks, locks)

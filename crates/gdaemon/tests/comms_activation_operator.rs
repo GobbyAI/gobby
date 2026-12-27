@@ -2,6 +2,7 @@
 
 mod agent_menu;
 mod answer_mailbox;
+mod approvals;
 mod native_actions;
 mod questions;
 mod recorded_sends;
@@ -77,6 +78,7 @@ impl Rig {
             config,
             OperatorIoInputs {
                 stt_engine: engine,
+                chat_backend: None,
                 transcript_roots: Vec::new(),
                 telegram_adapter: None,
             },
@@ -1336,7 +1338,10 @@ fn outbound(text: &str) -> OutboundMessage {
 struct BuilderAdmission;
 
 impl CallbackAdmission for BuilderAdmission {
-    fn admit<'a>(&'a self, _: &'a CallbackCandidate) -> BoxFut<'a, Option<CallbackGrant>> {
+    fn admit<'a>(
+        &'a self,
+        _: &'a CallbackCandidate,
+    ) -> BoxFut<'a, Result<Option<CallbackGrant>, StoreError>> {
         panic!("the owner must replace the builder's admission policy");
     }
 
@@ -1557,6 +1562,7 @@ async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -1775,6 +1781,7 @@ async fn telegram_config_writeback_and_rate_limit_reach_live_owner() -> Result<(
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 *factory_writer.lock().unwrap() = Some(writer.clone());
@@ -2053,6 +2060,7 @@ async fn agent_menu_refuses_a_channel_replaced_after_approval() -> Result<()> {
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -2763,6 +2771,7 @@ async fn reconnect_after_approval_refuses_the_old_press() -> Result<()> {
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -2893,6 +2902,7 @@ async fn reconnect_during_the_insert_refuses_the_settled_press() -> Result<()> {
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -3005,6 +3015,7 @@ async fn one_batch_of_forty_presses_commits_every_switch() -> Result<()> {
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
