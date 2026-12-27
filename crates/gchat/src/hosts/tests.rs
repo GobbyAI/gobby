@@ -28,6 +28,7 @@ use crate::ws_turn::TurnChunk;
 mod acp;
 mod interactions;
 mod lifecycle;
+mod preparation;
 #[path = "tests/provider_mode.rs"]
 mod provider_mode;
 mod recipients;
@@ -95,6 +96,7 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     rules: Mutex<Option<Value>>,
     row: Mutex<Option<TurnIdentity>>,
+    extra_row: Mutex<Option<TurnIdentity>>,
     root: Mutex<Option<PathBuf>>,
     launch_resume_id: Mutex<Option<String>>,
     missing: AtomicBool,
@@ -115,10 +117,13 @@ struct Fake {
     hold_interrupt: AtomicBool,
     hold_persist: AtomicBool,
     hold_start: AtomicBool,
+    hold_switch: AtomicBool,
     wrong_provider: AtomicBool,
     stopped_provider: Mutex<Option<&'static str>>,
     starting: Notify,
     resume_start: Notify,
+    switching: Notify,
+    resume_switch: Notify,
     plan_mode: AtomicBool,
     hold_plan_timeout: AtomicBool,
     reporting_plan_timeout: Notify,
@@ -195,13 +200,25 @@ impl HostPorts for Fake {
             if self.read_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
             }
-            if self.missing.load(Ordering::SeqCst)
-                || conversation != ID
-                || hint.is_some_and(|id| id != SESSION)
-            {
+            if self.missing.load(Ordering::SeqCst) {
                 return Ok(None);
             }
-            let target = self.row.lock().unwrap().clone().unwrap_or_else(target);
+            let target = if conversation == ID {
+                if hint.is_some_and(|id| id != SESSION) {
+                    return Ok(None);
+                }
+                self.row.lock().unwrap().clone().unwrap_or_else(target)
+            } else {
+                let Some(row) = self.extra_row.lock().unwrap().clone() else {
+                    return Ok(None);
+                };
+                if conversation != row.conversation_id
+                    || hint.is_some_and(|id| id != row.session_id)
+                {
+                    return Ok(None);
+                }
+                row
+            };
             Ok(Some(StoredChat {
                 target,
                 config: LiveConfig {
@@ -458,6 +475,10 @@ impl ProviderHost for Provider {
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             self.1.record(&format!("switch {model}"));
+            if self.1.hold_switch.load(Ordering::SeqCst) {
+                self.1.switching.notify_one();
+                self.1.resume_switch.notified().await;
+            }
             if self.1.switch_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
             }

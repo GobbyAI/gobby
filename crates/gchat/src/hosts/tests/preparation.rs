@@ -1,0 +1,339 @@
+use anyhow::{Context, Result};
+use gobby_core::admission::Confinement;
+use gobby_core::postgres_pool::Pool;
+use uuid::Uuid;
+
+use super::*;
+use crate::caller_turn::{CallerTurn, CallerTurnEnd};
+
+const SECOND: &str = "second";
+const OTHER_CHAT: &str = "independent";
+
+#[derive(Clone, Copy)]
+enum Preparation {
+    Start,
+    Switch,
+}
+
+async fn send(rig: &Rig, connection: &WsConnection, kind: &str, frame: Value) -> Result<()> {
+    rig.runtime
+        .handle(connection, kind, frame)
+        .await
+        .map_err(|_| anyhow::anyhow!("fixture socket rejected {kind}"))
+}
+
+fn message(id: &str, conversation: &str) -> Value {
+    json!({
+        "type": "chat_message",
+        "conversation_id": conversation,
+        "request_id": id,
+        "provider": "claude",
+        "content": id,
+    })
+}
+
+async fn snapshot(pool: &Pool) -> Result<(Option<Value>, i64)> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT (SELECT to_jsonb(s) FROM sessions s WHERE id = $1),
+                    (SELECT count(*) FROM chat_messages WHERE conversation_id = $2)",
+            &[&Uuid::parse_str(SESSION)?, &ID],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+async fn cancel_web_preparation(
+    pool: Pool,
+    phase: Preparation,
+    command: &str,
+) -> Result<Option<&'static str>> {
+    pool.get()
+        .await?
+        .execute(
+            "UPDATE sessions SET model = 'old' WHERE id = $1",
+            &[&Uuid::parse_str(SESSION)?],
+        )
+        .await?;
+    let pool = Arc::new(pool);
+    let mut rig = Rig::new();
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+    let mut frame = message(TURN, ID);
+    let (entered, resume) = match phase {
+        Preparation::Start => {
+            rig.fake.hold_start.store(true, Ordering::SeqCst);
+            frame["model"] = json!("first-model");
+            (&rig.fake.starting, &rig.fake.resume_start)
+        }
+        Preparation::Switch => {
+            rig.hosts
+                .prepare(&request("claude"))
+                .await
+                .map_err(anyhow::Error::msg)?;
+            rig.fake.hold_switch.store(true, Ordering::SeqCst);
+            frame["model"] = json!("new-model");
+            (&rig.fake.switching, &rig.fake.resume_switch)
+        }
+    };
+    let before = snapshot(&pool).await?;
+    let prepare = send(&rig, &rig.connection, "chat_message", frame);
+    let cancel = async {
+        entered.notified().await;
+        send(
+            &rig,
+            &rig.connection,
+            command,
+            json!({"type": command, "conversation_id": ID, "request_id": "control"}),
+        )
+        .await
+    };
+    let (prepare, cancel) = tokio::time::timeout(WAIT, async { tokio::join!(prepare, cancel) })
+        .await
+        .context("control must finish while the provider is blocked in preparation")?;
+    prepare?;
+    cancel?;
+    let after = snapshot(&pool).await?;
+    assert_eq!(after.1, before.1);
+    if command == "delete_chat" {
+        assert!(
+            rig.frames()
+                .iter()
+                .any(|frame| frame["type"] == "chat_deleted")
+        );
+        if let Some(row) = &after.0 {
+            assert_eq!(Some(row), before.0.as_ref());
+        }
+    } else {
+        assert_eq!(after, before);
+    }
+    resume.notify_one();
+    assert_eq!(snapshot(&pool).await?, after);
+    assert!(
+        rig.frames()
+            .iter()
+            .all(|frame| frame["request_id"] != TURN && frame["type"] != "model_switched")
+    );
+    assert!(rig.fake.prompts.lock().unwrap().is_empty());
+    let stopped = *rig.fake.stopped_provider.lock().unwrap();
+    Ok(stopped)
+}
+
+#[tokio::test]
+async fn stop_cancels_a_blocked_first_preparation() -> Result<()> {
+    let Some((_database, pool)) = storage::fixture().await? else {
+        return Ok(());
+    };
+    let stopped = cancel_web_preparation(pool, Preparation::Start, "stop_chat").await?;
+    assert_eq!(stopped, Some("claude"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_cancels_a_blocked_first_preparation() -> Result<()> {
+    let Some((_database, pool)) = storage::fixture().await? else {
+        return Ok(());
+    };
+    let stopped = cancel_web_preparation(pool, Preparation::Start, "delete_chat").await?;
+    assert_eq!(stopped, Some("claude"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_cancels_a_blocked_switch_preparation() -> Result<()> {
+    let Some((_database, pool)) = storage::fixture().await? else {
+        return Ok(());
+    };
+    let stopped = cancel_web_preparation(pool, Preparation::Switch, "stop_chat").await?;
+    assert_eq!(stopped, Some("claude"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_cancels_a_blocked_switch_preparation() -> Result<()> {
+    let Some((_database, pool)) = storage::fixture().await? else {
+        return Ok(());
+    };
+    let stopped = cancel_web_preparation(pool, Preparation::Switch, "delete_chat").await?;
+    assert_eq!(stopped, Some("claude"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_socket_dispatch_reaches_mode_and_stop_during_preparation() -> Result<()> {
+    let rig = Rig::new();
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    // The socket dispatches these OnLoop frames serially.
+    let dispatch = async {
+        send(&rig, &rig.connection, "chat_message", message(TURN, ID)).await?;
+        rig.fake.starting.notified().await;
+        send(
+            &rig,
+            &rig.connection,
+            "set_mode",
+            json!({"type": "set_mode", "conversation_id": ID, "mode": "normal"}),
+        )
+        .await?;
+        rig.send("stop_chat", "stop").await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(WAIT, dispatch).await.context(
+        "the same socket must dispatch mode and Stop without finishing the provider load",
+    )??;
+    assert_eq!(*rig.fake.stopped_provider.lock().unwrap(), Some("claude"));
+    assert!(rig.fake.prompts.lock().unwrap().is_empty());
+
+    rig.fake.hold_start.store(false, Ordering::SeqCst);
+    rig.send("chat_message", SECOND).await;
+    tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+    assert_eq!(*rig.fake.prompts.lock().unwrap(), vec!["hello"]);
+    rig.fake.finish.notify_one();
+    Ok(())
+}
+
+#[tokio::test]
+async fn second_message_supersedes_a_pending_preparation_without_blocking_another_chat()
+-> Result<()> {
+    let rig = Rig::new();
+    let mut other = target();
+    other.conversation_id = OTHER_CHAT.into();
+    *rig.fake.extra_row.lock().unwrap() = Some(other);
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    let first = send(&rig, &rig.connection, "chat_message", message(TURN, ID));
+    let other_and_successor = async {
+        rig.fake.starting.notified().await;
+        rig.fake.hold_start.store(false, Ordering::SeqCst);
+        send(
+            &rig,
+            &rig.connection,
+            "chat_message",
+            message("other", OTHER_CHAT),
+        )
+        .await?;
+        rig.fake.started.notified().await;
+        assert_eq!(*rig.fake.prompts.lock().unwrap(), vec!["other"]);
+        send(&rig, &rig.connection, "chat_message", message(SECOND, ID)).await?;
+        rig.fake.started.notified().await;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (first, other_and_successor) =
+        tokio::time::timeout(WAIT, async { tokio::join!(first, other_and_successor) })
+            .await
+            .context(
+                "an independent chat and the successor must run while the first load is held",
+            )?;
+    first?;
+    other_and_successor?;
+    assert_eq!(*rig.fake.prompts.lock().unwrap(), vec!["other", SECOND]);
+    assert_eq!(
+        rig.fake
+            .calls()
+            .iter()
+            .filter(|call| *call == "stop")
+            .count(),
+        1
+    );
+    rig.send("stop_chat", "stop-second").await;
+    send(
+        &rig,
+        &rig.connection,
+        "stop_chat",
+        json!({"type": "stop_chat", "conversation_id": OTHER_CHAT}),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_interrupts_an_in_process_call_during_preparation() -> Result<()> {
+    let rig = Rig::new();
+    let caller_output = Arc::new(Output::default());
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    let call = rig.runtime.run_caller_turn(
+        &Caller::BreakGlass,
+        CallerTurn {
+            conversation_id: ID.into(),
+            request_id: TURN.into(),
+            content: "held caller prompt".into(),
+            ..Default::default()
+        },
+        caller_output.clone(),
+    );
+    let delete = async {
+        rig.fake.starting.notified().await;
+        rig.send("delete_chat", "delete").await;
+    };
+    let (call, ()) = tokio::time::timeout(WAIT, async { tokio::join!(call, delete) })
+        .await
+        .context("delete must end the in-process call before its provider finishes loading")?;
+    assert!(matches!(call, Ok(CallerTurnEnd::Interrupted)));
+    assert!(caller_output.0.lock().unwrap().is_empty());
+    assert!(
+        rig.frames()
+            .iter()
+            .any(|frame| frame["type"] == "chat_deleted")
+    );
+    assert_eq!(*rig.fake.stopped_provider.lock().unwrap(), Some("claude"));
+    Ok(())
+}
+
+async fn denied_operations(rig: &Rig, connection: &WsConnection) -> Result<()> {
+    for kind in ["chat_message", "stop_chat", "delete_chat"] {
+        send(
+            rig,
+            connection,
+            kind,
+            json!({
+                "type": kind,
+                "conversation_id": ID,
+                "project_id": "foreign",
+                "request_id": kind,
+                "content": "foreign replacement",
+                "provider": "claude",
+            }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn denied_actions_neither_disclose_nor_cancel_a_pending_preparation() -> Result<()> {
+    let baseline = Rig::new();
+    let rig = Rig::new();
+    let foreign_output = Arc::new(Output::default());
+    let foreign = WsConnection {
+        id: WsConnectionId::new(2),
+        caller: Caller::BrowserConfined(Confinement {
+            user_id: "foreign-user".into(),
+            project_id: "foreign".into(),
+            session_id: None,
+            run_id: None,
+            expires_at: i64::MAX,
+        }),
+        sender: foreign_output.clone(),
+    };
+    denied_operations(&baseline, &foreign).await?;
+    let denied = std::mem::take(&mut *foreign_output.0.lock().unwrap());
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    let first = send(&rig, &rig.connection, "chat_message", message(TURN, ID));
+    let attempt = async {
+        rig.fake.starting.notified().await;
+        denied_operations(&rig, &foreign).await?;
+        assert_eq!(*foreign_output.0.lock().unwrap(), denied);
+        assert!(!rig.fake.calls().iter().any(|call| call == "stop"));
+        rig.fake.hold_start.store(false, Ordering::SeqCst);
+        rig.fake.resume_start.notify_one();
+        rig.fake.started.notified().await;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (first, attempt) = tokio::time::timeout(WAIT, async { tokio::join!(first, attempt) })
+        .await
+        .context("refused operations must finish while leaving the original load in place")?;
+    first?;
+    attempt?;
+    assert_eq!(*rig.fake.prompts.lock().unwrap(), vec![TURN]);
+    rig.fake.finish.notify_one();
+    Ok(())
+}
