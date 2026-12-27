@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gobby.agents.idle_detector import COMPOSER_PROBE_LINES, IdleDetector
+from gobby.agents.idle_detector import COMPOSER_PROBE_LINES, ComposerRead, IdleDetector
 from gobby.runner import GobbyRunner
 from gobby.runner_lifecycle_shutdown import _settle_finalizers_under_cancellation
 from gobby.sessions import continuation_retry
@@ -50,7 +50,7 @@ from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.inter_session_messages import InterSessionMessageManager
 from gobby.storage.sessions import SessionManager
 from gobby.terminals.composer import composer_clear_sequence
-from gobby.terminals.composer_ledger import ComposerLedger, WriteKind, WriteOrigin
+from gobby.terminals.composer_ledger import ComposerLedger, WriteKind, WriteOrigin, read_composer
 from gobby.terminals.composer_lock import composer_action_lock
 from gobby.terminals.key_bytes import normalize_named_key
 from gobby.terminals.native_runtime import (
@@ -59,12 +59,7 @@ from gobby.terminals.native_runtime import (
     NativeBatchTarget,
     NativeTerminalRuntime,
 )
-from gobby.terminals.pane_io import (
-    DrainResult,
-    RuntimePaneIO,
-    SubmitResult,
-    composer_gate_for_write,
-)
+from gobby.terminals.pane_io import DrainResult, RuntimePaneIO, SubmitResult
 from gobby.terminals.runtime import (
     Delivered,
     NamedKey,
@@ -207,6 +202,7 @@ async def test_codex_unverified_continuation_recovers_without_duplicate(
 @pytest.mark.parametrize("durable_wait", [False, True], ids=["projected-status", "durable-token"])
 async def test_codex_continuation_never_types_into_interaction_wait(
     session_db: HubDatabase,
+    composer_ledger: ComposerLedger,
     monkeypatch: pytest.MonkeyPatch,
     status: str,
     during_retry: bool,
@@ -242,6 +238,8 @@ async def test_codex_continuation_never_types_into_interaction_wait(
             return result
 
     runtime = UnverifiedRuntime()
+    if not during_retry:
+        composer_ledger.observe_write("%12", origin="operator", kind="text", payload="draft")
     original_check = continuation_retry.await_before_agent
 
     async def check(
@@ -335,8 +333,8 @@ async def test_scheduled_continuation_does_not_type_after_another_wake_starts_a_
         loop.call_soon_threadsafe(sampled.set)
         return baseline
 
-    async def probe_then_start_turn(*args: Any, **kwargs: Any) -> tuple[bool, str | None, str]:
-        result = await composer_gate_for_write(*args, **kwargs)
+    def probe_then_start_turn(terminal_id: str) -> ComposerRead:
+        result = read_composer(terminal_id)
         lifecycle.begin_turn(SESSION_ID, TurnEvidence(source="hook"))
         return result
 
@@ -346,7 +344,7 @@ async def test_scheduled_continuation_does_not_type_after_another_wake_starts_a_
     monkeypatch.setattr("gobby.sessions.compact_continuation.SUBMIT_VERIFY_SECONDS", 0.0)
     if phase == "composer_probe":
         monkeypatch.setattr(
-            "gobby.sessions.compact_continuation.composer_gate_for_write", probe_then_start_turn
+            "gobby.sessions.compact_continuation.read_composer", probe_then_start_turn
         )
     async with asyncio.TaskGroup() as group:
         async with composer_action_lock("%12"):
