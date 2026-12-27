@@ -103,6 +103,23 @@ async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Re
                 "node_identity_required"
             );
         }
+
+        for (machine_header, detail) in [(None, "unsupported_version"), (Some(HUB), "invalid_body")]
+        {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/nodes/checkouts")
+                .header("authorization", format!("Bearer {KEY}"))
+                .header("content-type", "application/json");
+            if let Some(machine_header) = machine_header {
+                request = request.header("x-gobby-machine-id", machine_header);
+            }
+            let response = native_door
+                .handle(request.body(Body::from(r#"{"v":0}"#))?, peer, false)
+                .await;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(json_body(response).await?["detail"], detail);
+        }
         Ok(())
     })
     .await
