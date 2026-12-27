@@ -382,8 +382,17 @@ async fn failed_stop_blocks_reuse_until_the_provider_is_gone() {
             .unwrap();
         let before = rig.fake.calls().len();
         rig.send("chat_message", "blocked").await;
+        rig.receive_frames(&mut Vec::new(), |frame| {
+            frame["request_id"] == "blocked" && frame["type"] == "chat_error"
+        })
+        .await
+        .expect("the unconfirmed stop must refuse the blocked request");
         let calls = rig.fake.calls();
-        assert!(calls[before..].iter().any(|call| call == "stop"));
+        assert_eq!(
+            calls[before..].iter().filter(|call| *call == "stop").count(),
+            1,
+            "the blocked request must retry the provider stop once after {path}"
+        );
         assert!(
             !calls[before..]
                 .iter()
