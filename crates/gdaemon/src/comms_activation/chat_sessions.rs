@@ -380,10 +380,11 @@ impl Conversation {
 
 impl Running {
     /// Stops the turn without another word in the conversation. Whether it ended.
-    async fn stop(mut self) -> bool {
+    async fn stop(&self) -> bool {
         self.transport.stop();
         self.stop.notify_one();
-        let ended = async { while self.held.changed().await.is_ok() {} };
+        let mut held = self.held.clone();
+        let ended = async { while held.changed().await.is_ok() {} };
         tokio::time::timeout(STOP_LIMIT, ended).await.is_ok()
     }
 }
