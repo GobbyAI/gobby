@@ -1,12 +1,14 @@
 //! Task-tool binding cleanup at lifecycle boundaries and on proven native failures.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use gobby_core::shell_credit::{COMPLETED_AT, ShellCredit, UNCREDITED};
 use gobby_sessions::execution_chain::{
     FUNCTIONS_EXEC_NAMES, WAIT_NAMES, WRITE_STDIN_NAMES, extract_direct_write_stdin_session_id,
     extract_functions_write_stdin_session_id, extract_wait_cell_id,
 };
 use serde_json::{Map, Value};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{ObserverRead, ObserverReads, ObserverResult};
@@ -15,7 +17,10 @@ use crate::normalize::segments::truthy;
 
 mod lifecycle;
 pub use lifecycle::complete_until;
-pub use lifecycle::{AdmittedSession, BindingStart, begin_turn, complete, complete_denied, start};
+pub use lifecycle::{
+    AdmittedSession, BindingStart, UnreadableStart, begin_turn, complete, complete_archived,
+    complete_denied, start,
+};
 
 #[cfg(test)]
 mod tests;
@@ -134,29 +139,41 @@ fn continuation_alias(event: &HookEvent) -> Option<String> {
     Some(format!("{}:{kind}:{token}", event.source.as_str()))
 }
 
+/// The bindings that the event names: the exact call alone, else every call with its alias.
+fn named_bindings<'a>(
+    bindings: &'a Map<String, Value>,
+    event: &HookEvent,
+) -> Vec<(&'a str, &'a Value)> {
+    let key = execution_id(event).map(|id| format!("{}:{id}", event.source.as_str()));
+    if let Some((key, call)) = key.as_ref().and_then(|key| bindings.get_key_value(key)) {
+        return vec![(key, call)];
+    }
+    let alias = continuation_alias(event);
+    bindings
+        .iter()
+        .filter(|(_, call)| {
+            call.get("aliases")
+                .and_then(Value::as_array)
+                .is_some_and(|aliases| {
+                    aliases.iter().filter_map(Value::as_str).any(|candidate| {
+                        Some(candidate) == key.as_deref() || Some(candidate) == alias.as_deref()
+                    })
+                })
+        })
+        .map(|(key, call)| (key.as_str(), call))
+        .collect()
+}
+
 fn matching_binding<'a>(
     variables: &Map<String, Value>,
     bindings: &'a Map<String, Value>,
     event: &HookEvent,
 ) -> Option<(&'a str, &'a Value)> {
-    let key = execution_id(event).map(|id| format!("{}:{id}", event.source.as_str()));
-    if let Some((key, call)) = key.as_ref().and_then(|key| bindings.get_key_value(key)) {
-        return Some((key, call));
+    let mut named = named_bindings(bindings, event);
+    if let Some(found) = named.pop() {
+        return named.is_empty().then_some(found);
     }
-    let alias = continuation_alias(event);
-    let mut matches = bindings.iter().filter(|(_, call)| {
-        call.get("aliases")
-            .and_then(Value::as_array)
-            .is_some_and(|aliases| {
-                aliases.iter().filter_map(Value::as_str).any(|candidate| {
-                    Some(candidate) == key.as_deref() || Some(candidate) == alias.as_deref()
-                })
-            })
-    });
-    if let Some((key, call)) = matches.next() {
-        return matches.next().is_none().then_some((key, call));
-    }
-    if key.is_some() {
+    if execution_id(event).is_some() {
         return None;
     }
     let selection_count = variables
@@ -261,7 +278,8 @@ fn retire_proven_bindings(
     }
     for name in SNAPSHOTS {
         if let Some(Value::Object(snapshots)) = variables.get_mut(name) {
-            snapshots.retain(|key, _| !retired.contains(key));
+            snapshots
+                .retain(|key, entry| !retired.contains(key) || entry.get(COMPLETED_AT).is_some());
         }
     }
     cancel_pending_operations(variables, &retired);
@@ -313,7 +331,7 @@ pub(super) async fn observe(
             session_id,
             &KEYS,
             Box::new(move |stored: &mut Map<String, Value>| {
-                clear_pending(stored, boundary).unwrap_or_else(|Raised| {
+                clear_pending(stored, session_id, boundary).unwrap_or_else(|Raised| {
                     *flag = true;
                     false
                 })
@@ -343,7 +361,12 @@ pub(super) async fn observe(
 }
 
 /// `TaskToolBindings.clear_pending`'s mutation (:391-420); answers whether to write.
-fn clear_pending(variables: &mut Map<String, Value>, boundary: Boundary) -> Result<bool, Raised> {
+fn clear_pending(
+    variables: &mut Map<String, Value>,
+    session_id: Uuid,
+    boundary: Boundary,
+) -> Result<bool, Raised> {
+    let now = OffsetDateTime::now_utc().unix_timestamp_nanos() as f64 / 1_000_000_000.0;
     let calls: Map<String, Value> = match variables.get(BINDINGS) {
         Some(Value::Object(raw)) => raw
             .iter()
@@ -371,12 +394,19 @@ fn clear_pending(variables: &mut Map<String, Value>, boundary: Boundary) -> Resu
         .map(|key| key.split_once(':').map_or("", |(_, id)| id).to_owned())
         .collect();
     let mut retired = retire_operation_calls(variables, &live)?;
+    // A call can have an entry in both maps, and its lost credit is one line.
+    let mut uncredited = BTreeMap::new();
     for name in SNAPSHOTS {
         if let Some(Value::Object(snapshots)) = variables.get_mut(name) {
             let held = snapshots.len();
-            snapshots.retain(|key, _| live.contains(key));
+            snapshots.retain(|key, entry| {
+                live.contains(key) || keeps_credit(&mut uncredited, key, entry, boundary, now)
+            });
             retired |= snapshots.len() != held;
         }
+    }
+    for (call_id, checkout) in uncredited {
+        tracing::warn!(%session_id, call_id, ?checkout, "{UNCREDITED}");
     }
     if changed {
         variables.insert(BINDINGS.into(), Value::Object(kept));
@@ -385,6 +415,28 @@ fn clear_pending(variables: &mut Map<String, Value>, boundary: Boundary) -> Resu
         }
     }
     Ok(changed || retired)
+}
+
+/// Whether a completed call's entry still waits for its queued hook to credit the call's files. One
+/// whose credit ends here, after its time or with its session, is added to `uncredited` with its
+/// checkout.
+fn keeps_credit(
+    uncredited: &mut BTreeMap<String, String>,
+    call_id: &str,
+    entry: &Value,
+    boundary: Boundary,
+    now: f64,
+) -> bool {
+    match ShellCredit::of(entry, now) {
+        ShellCredit::Open => false,
+        ShellCredit::Owed { .. } if boundary != Boundary::SessionEnd => true,
+        ShellCredit::Owed { .. } | ShellCredit::Ended => {
+            let root = entry.get("root").or_else(|| entry.get("checkout_root"));
+            let checkout = root.and_then(Value::as_str).unwrap_or_default();
+            uncredited.insert(call_id.to_owned(), checkout.to_owned());
+            false
+        }
+    }
 }
 
 /// `call.get(key) is True`.

@@ -18,7 +18,7 @@ async fn a_composer_release_sends_no_frame_after_the_lease_is_lost() {
             worker: WorkerOps::new(watch::channel(Some(rig.ops.clone())).1),
         };
 
-        let call = composer.release("session", None);
+        let call = composer.ask("session", None);
         let (released, sent) = call_around_loss(&rig, (&pool, &fence), loss, call).await;
 
         if loss.is_none() {

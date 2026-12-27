@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "relaunch/turn_model.rs"]
+mod turn_model;
+
 #[derive(Default)]
 struct Relaunch {
     fake: Arc<Fake>,

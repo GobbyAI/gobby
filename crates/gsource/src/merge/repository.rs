@@ -12,10 +12,13 @@ use std::time::{Duration, Instant};
 
 use gobby_core::checkout_paths::Target;
 use gobby_core::git_checkout::{CheckoutIdentity, clean_git};
-use gobby_core::git_child::{GitExit, GitOutput, run_git_in_held_directory_capped};
+use gobby_core::git_child::{
+    GitExit, GitOutput, configure_git_in_held_directory, run_git_in_held_directory_capped,
+};
 use gobby_core::held_directory;
 use gobby_core::project_metadata::{self, MetadataGuard};
 use serde_json::{Value, json};
+use tokio::process::Command;
 
 use super::GitVerificationError as Error;
 
@@ -184,6 +187,14 @@ impl Repository {
         self.run_with_env(args, &[]).await
     }
 
+    pub(super) fn verify_ref_command(&self) -> Result<Command, Error> {
+        self.current()?;
+        let mut command = git_command(&["update-ref", "--stdin"], &[]);
+        configure_git_in_held_directory(&self.root, &mut command)
+            .map_err(|_| Error::ExecutionUnavailable)?;
+        Ok(command)
+    }
+
     pub(super) async fn run_with_env(
         &self,
         args: &[&str],
@@ -199,17 +210,7 @@ impl Repository {
         env: &[(&str, &OsStr)],
     ) -> Result<GitOutput, Error> {
         self.current()?;
-        let mut command = clean_git();
-        command
-            .envs(env.iter().copied())
-            .env("LC_ALL", "C")
-            .env("GIT_EDITOR", "false")
-            .args(
-                FIXED
-                    .iter()
-                    .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]),
-            )
-            .args(args);
+        let command = git_command(args, env);
         let remaining = self
             .deadline
             .lock()
@@ -217,7 +218,10 @@ impl Repository {
             .saturating_duration_since(Instant::now());
         let output = run_git_in_held_directory_capped(directory, command, remaining, OUTPUT_MAX)
             .await
-            .map_err(|_| Error::ExecutionUnavailable)?;
+            .map_err(|error| match error.kind() {
+                ErrorKind::TimedOut => Error::TimedOut,
+                _ => Error::ExecutionUnavailable,
+            })?;
         self.current()?;
         Ok(GitOutput {
             status: output
@@ -588,7 +592,9 @@ impl Repository {
 
     pub(super) async fn landing_preflight(&self, target: &str) -> Result<(), Error> {
         self.preflight_with(target, |error| match error {
-            Error::ExecutionUnavailable => Error::RefusedSetting("attributes".into()),
+            Error::ExecutionUnavailable | Error::TimedOut => {
+                Error::RefusedSetting("attributes".into())
+            }
             other => other,
         })
         .await
@@ -696,6 +702,21 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+fn git_command(args: &[&str], env: &[(&str, &OsStr)]) -> Command {
+    let mut command = clean_git();
+    command
+        .envs(env.iter().copied())
+        .env("LC_ALL", "C")
+        .env("GIT_EDITOR", "false")
+        .args(
+            FIXED
+                .iter()
+                .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]),
+        )
+        .args(args);
+    command
 }
 
 /// Whether a lowercase key may hold this value. The list is closed: a setting is here because

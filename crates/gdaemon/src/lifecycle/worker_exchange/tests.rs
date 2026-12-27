@@ -17,6 +17,13 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 use super::*;
+
+impl<C> ExchangeClient<C> {
+    pub(crate) fn queued_for_test(&self) -> usize {
+        QUEUE_DEPTH - self.queue.capacity()
+    }
+}
+
 use crate::lifecycle::worker_handshake::{
     ChannelError, RunnerMode, WORKER_PROTOCOL_VERSION, perform_recovery_invoke,
 };

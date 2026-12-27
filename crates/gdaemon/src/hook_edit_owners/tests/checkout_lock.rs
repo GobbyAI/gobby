@@ -1,6 +1,7 @@
 //! An edit hook locks the checkouts it edits and the sessions with a current call there, and
 //! nothing else. The checkout lock is the one a shell call registers under.
 
+use std::cell::Cell;
 use std::future::Future;
 
 use gobby_core::session_variables::advisory_lock_keys;
@@ -12,6 +13,8 @@ use super::*;
 const LIMIT: Duration = Duration::from_secs(10);
 /// How long a hook that must not wait gets to end.
 const FREE: Duration = Duration::from_secs(3);
+/// Long enough for a hook to try a held checkout several times.
+const HELD: Duration = Duration::from_millis(500);
 const KINDS: [HookEventType; 2] = [HookEventType::BeforeTool, HookEventType::AfterTool];
 
 async fn run(fixture: &Fixture, session: Uuid, event: &HookEvent) -> Result<()> {
@@ -48,6 +51,35 @@ async fn while_waiting<T>(
     })
     .await
     .context("the hook did not end")?
+}
+
+/// Runs `hook` while `blocker` holds a checkout lock it needs: the hook neither ends nor changes
+/// its session. Then runs `then` beside it, which frees the lock, and the hook succeeds.
+async fn while_checkout_is_held(
+    fixture: &Fixture,
+    blocker: Transaction<'_>,
+    hook: impl Future<Output = Result<()>>,
+    then: impl AsyncFnOnce(Transaction<'_>) -> Result<()>,
+) -> Result<()> {
+    let before = fixture.variables(SESSION).await?;
+    let ended = Cell::new(false);
+    let hook = async {
+        let outcome = hook.await;
+        ended.set(true);
+        outcome
+    };
+    let release = async {
+        tokio::time::sleep(HELD).await;
+        let after = fixture.variables(SESSION).await?;
+        ensure!(!ended.get(), "the hook ended while the checkout was held");
+        ensure!(after == before, "the hook wrote without the lock: {after}");
+        then(blocker).await
+    };
+    let (hook, release) = tokio::time::timeout(LIMIT, async { tokio::join!(hook, release) })
+        .await
+        .context("the hook did not end")?;
+    release?;
+    hook
 }
 
 async fn hold_checkout(tx: &Transaction<'_>, root: &str) -> Result<()> {
@@ -231,7 +263,8 @@ async fn an_edit_sees_a_shell_call_that_was_registering_when_it_started() -> Res
             )
             .await?;
         let event = legacy_edit(kind, &fixture.worktree, "call", "one.rs");
-        while_waiting(shell, run(&fixture, SESSION, &event), async |shell| {
+        let hook = run(&fixture, SESSION, &event);
+        while_checkout_is_held(&fixture, shell, hook, async |shell| {
             Ok(shell.commit().await?)
         })
         .await
@@ -302,16 +335,27 @@ async fn an_edit_of_two_checkouts_locks_them_in_path_order() -> Result<()> {
             "canonical_edit_file_paths": [format!("{high}/one.rs"), format!("{low}/one.rs")],
         }),
     );
-    while_waiting(blocker, run(&fixture, SESSION, &event), async |blocker| {
+    let hook = run(&fixture, SESSION, &event);
+    while_checkout_is_held(&fixture, blocker, hook, async |blocker| {
         let key = format!("hook-shell:{HUB}:{PROJECT}:{high}");
-        let free: bool = blocker
-            .query_one(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))",
-                &[&key],
-            )
-            .await?
-            .get(0);
-        ensure!(free, "the later checkout was locked first");
+        // Each try ends at the held checkout, so many looks are needed to meet one.
+        for _ in 0..50 {
+            let free: bool = blocker
+                .query_one(
+                    "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+                    &[&key],
+                )
+                .await?
+                .get(0);
+            ensure!(free, "the later checkout was locked first");
+            blocker
+                .query_one(
+                    "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+                    &[&key],
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(7)).await;
+        }
         Ok(blocker.commit().await?)
     })
     .await?;

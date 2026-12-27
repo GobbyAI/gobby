@@ -9,16 +9,28 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result, ensure};
+use gobby_agents::completion_wait::DurableCompletion;
+use gobby_agents::run_outcome::get_run_outcome;
+use gobby_agents::runs::completion::{CompletionHandoff, ComposedResult};
 use gobby_core::postgres_pool::Pool;
+use gobby_core::write_fence::WriteFence;
 use gobby_runtime::managed::{IssueRequest, ManagedCredential, OwnerKind};
 use gobby_runtime::managed_credentials_for_home;
 use gobby_test_support::database::RunDatabase;
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::time::{Instant, timeout};
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
-use super::subscribers_database;
-use crate::completion_delivery::{RevokeFailure, RevokeRun, hub_ports};
+use super::{Rereads, attached, recovered, subscribers_database};
+use crate::completion_delivery::{
+    HubPorts, RevokeFailure, RevokeRun, completion_delivery, hub_pending, hub_ports,
+};
+use crate::lifecycle::worker_ops::tests::{Answer, rig};
+
+#[cfg(unix)]
+#[path = "revoke_hub/lease_recovery.rs"]
+mod lease_recovery;
 
 const MACHINE: Uuid = Uuid::from_u128(0x7201);
 const PROJECT: Uuid = Uuid::from_u128(0x7202);
@@ -27,7 +39,7 @@ const PROJECT: Uuid = Uuid::from_u128(0x7202);
 ///
 /// The pool runs as the daemon's runtime role, which may neither read the login bindings nor
 /// rename anything. `owner` keeps the role that migrated the database, which may do both.
-struct Hub {
+pub(super) struct Hub {
     database: RunDatabase,
     pool: Arc<Pool>,
     owner: Client,
@@ -36,7 +48,7 @@ struct Hub {
 }
 
 impl Hub {
-    async fn new() -> Result<Self> {
+    pub(super) async fn new() -> Result<Self> {
         Self::build().await.context("FIXTURE: the hub")
     }
 
@@ -152,6 +164,33 @@ impl Hub {
         Ok(())
     }
 
+    pub(super) async fn seed_completion(
+        &self,
+        run: Uuid,
+        parent: Uuid,
+        metadata: Value,
+    ) -> Result<()> {
+        self.seed_run(run, parent).await?;
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "UPDATE agent_runs SET status = 'success', resume_metadata_json = $2 WHERE id = $1",
+                &[&run, &metadata],
+            )
+            .await?;
+        client
+            .execute(
+                "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+                &[&run, &parent],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(super) fn pending(&self) -> crate::completion_delivery::PendingRead {
+        hub_pending(Arc::clone(&self.pool))
+    }
+
     /// Renames one object of this test's own database, so nothing in it finds the object. A
     /// rehearsal hub hands out its one shared database without a name, and is refused.
     async fn withhold(&self, rename: &str) -> Result<()> {
@@ -191,6 +230,105 @@ impl Hub {
 
 fn retry_record(login: &ManagedCredential) -> PathBuf {
     login.bootstrap_path.with_file_name("revocation-retry.json")
+}
+
+#[tokio::test]
+async fn a_refused_composed_completion_keeps_its_durable_result_and_subscriber() -> Result<()> {
+    let hub = Hub::new().await?;
+    let (run, parent) = (Uuid::new_v4(), Uuid::new_v4());
+    let result = ComposedResult {
+        status: "success".to_owned(),
+        run_id: run,
+        dirty_paths: Some(vec![]),
+        terminal_reason: None,
+        incomplete_step: None,
+        remediation: None,
+        signoff_message: Some("The durable result is ready.".to_owned()),
+        error: None,
+    };
+    let expected = result.to_value();
+    hub.seed_completion(run, parent, json!({"completion": expected}))
+        .await?;
+    let pending = hub.pending();
+    assert_eq!(pending(run).await, Ok(1));
+    let fence = WriteFence::new("composed-fixture", 1);
+    hub.pool.rebind_fence(fence.clone());
+
+    let worker = rig([
+        Answer::Held(json!("hold")),
+        Answer::Reply(json!("barrier")),
+        Answer::Reply(json!("barrier")),
+    ]);
+    let ops = attached(&worker);
+    let ports = HubPorts {
+        pending: Arc::clone(&pending),
+        pool: Some(Arc::clone(&hub.pool)),
+        ..Rereads::default().read()
+    };
+    let (delivery, stop) = completion_delivery(ops.clone(), ports, recovered());
+    let holder = worker.ops.invoke(
+        "fixture.hold",
+        json!({}),
+        Instant::now() + Duration::from_secs(30),
+    );
+    tokio::pin!(holder);
+    tokio::select! {
+        _ = &mut holder => anyhow::bail!("FIXTURE: holder did not hold"),
+        () = wait_for_completion_test(|| worker.worker.ops() == ["fixture.hold"]) => {}
+    }
+    assert_eq!(
+        delivery
+            .deliver_completion(CompletionHandoff::Composed {
+                run_id: run,
+                result: Some(result),
+                message: "Agent completed".to_owned(),
+            })
+            .await,
+        Ok(())
+    );
+    tokio::select! {
+        _ = &mut holder => anyhow::bail!("FIXTURE: holder timed out"),
+        () = wait_for_completion_test(|| worker.queued_requests() == 1) => {}
+    }
+    fence.mark_lost();
+    worker.worker.release();
+    assert_eq!(holder.await, Ok(json!("hold")));
+    assert_eq!(
+        ops.invoke(
+            "fixture.barrier",
+            json!({}),
+            Instant::now() + Duration::from_secs(3)
+        )
+        .await,
+        Ok(json!("barrier"))
+    );
+    stop.stop().await;
+
+    assert_eq!(
+        pending(run).await,
+        Ok(1),
+        "subscriber awaits recovery acknowledgement"
+    );
+    assert_eq!(
+        get_run_outcome(&hub.pool, run).await?,
+        DurableCompletion::Settled(expected)
+    );
+    assert_eq!(
+        worker.worker.ops(),
+        ["fixture.hold", "fixture.barrier"],
+        "stale Composed handoff was written"
+    );
+    Ok(())
+}
+
+async fn wait_for_completion_test(mut ready: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(5), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("fixture task reached the expected worker state");
 }
 
 /// Row 6. Each ended status revokes the login and its bootstrap file.

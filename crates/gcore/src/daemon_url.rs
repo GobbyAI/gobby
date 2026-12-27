@@ -312,6 +312,7 @@ bind_host: "[::1]"
     fn env_override_ignores_unparseable_or_empty_port() {
         assert_eq!(env_override(None, Some("not-a-port"), None), None);
         assert_eq!(env_override(None, Some(""), None), None);
+        assert_eq!(env_override(None, None, Some("")), None);
         assert_eq!(env_override(None, Some("70000"), None), None);
     }
 

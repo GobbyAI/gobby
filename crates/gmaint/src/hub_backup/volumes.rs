@@ -1,1 +1,372 @@
 //! Hub data volume capture.
+
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
+use std::{fs, io, path::Path, time::Duration};
+
+use gobby_core::child::{CancelSignal, ProviderEnvironment};
+use serde_json::{Map, Value, json};
+
+use super::integrity::{file_digest, open_exclusive_binary, open_regular_binary};
+use super::inventory::{archive_inventory, tar_stream_inventory};
+use super::manifest::ArtifactRecord;
+use crate::services::docker_guard::{Docker, DockerError, Invocation, Output};
+
+const ARCHIVE_LIMIT: Duration = Duration::from_secs(3600);
+const CONTROL_LIMIT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
+const BYTES_LIMIT: u64 = 32 * 1024 * 1024 * 1024;
+#[cfg(unix)]
+const FREE_RESERVE: u64 = 64 * 1024 * 1024;
+const BLOCK_BYTES: u64 = 512;
+const RUN_LABEL: &str = "ai.gobby.hub-backup";
+const INSPECT_LABEL: &str = r#"{{ index .Config.Labels "ai.gobby.hub-backup" }}"#;
+const TAR_COMMAND: &str = r#"ulimit -f "$1" || exit 1; shift; exec tar "$@""#;
+
+/// Capture quiesced Docker volumes with an installed image ID.
+/// The caller holds service coordination across the source and archive reads.
+pub async fn capture(
+    docker: &Docker,
+    environment: &ProviderEnvironment,
+    root: &Path,
+    volumes: &[&str],
+    image: &str,
+    cancel: &CancelSignal,
+) -> io::Result<(Vec<ArtifactRecord>, Map<String, Value>)> {
+    if !image
+        .strip_prefix("sha256:")
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(invalid("volume capture requires a local Docker image ID"));
+    }
+    for (index, volume) in volumes.iter().enumerate() {
+        if !volume.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            || !volume
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
+            || volumes[..index].contains(volume)
+        {
+            return Err(invalid("invalid or duplicate Docker volume name"));
+        }
+    }
+    let capture = Capture {
+        docker,
+        environment,
+        root,
+        image,
+        cancel,
+    };
+    let mut artifacts = Vec::with_capacity(volumes.len());
+    let mut inventories = Map::new();
+    for &volume in volumes {
+        let (artifact, inventory) = capture.volume(volume).await?;
+        artifacts.push(artifact);
+        inventories.insert(volume.into(), inventory);
+    }
+    Ok((
+        artifacts,
+        Map::from_iter([
+            ("volumes".into(), json!(volumes)),
+            ("source_inventories".into(), Value::Object(inventories)),
+        ]),
+    ))
+}
+
+struct Capture<'a> {
+    docker: &'a Docker,
+    environment: &'a ProviderEnvironment,
+    root: &'a Path,
+    image: &'a str,
+    cancel: &'a CancelSignal,
+}
+
+impl Capture<'_> {
+    async fn volume(&self, volume: &str) -> io::Result<(ArtifactRecord, Value)> {
+        if self.cancel.is_cancelled() {
+            return Err(interrupted());
+        }
+        let args = ["volume", "inspect", "--format", "{{.Name}}", volume]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let output = self
+            .run(args, CONTROL_LIMIT, self.cancel)
+            .await
+            .map_err(docker_error)?;
+        if output.code != 0 || output.stdout_cut || output.stdout.trim_ascii() != volume.as_bytes()
+        {
+            return Err(io::Error::other("Docker volume is unavailable for capture"));
+        }
+
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".volume-");
+        #[cfg(unix)]
+        builder.permissions(fs::Permissions::from_mode(0o700));
+        let staging = builder.tempdir_in(self.root)?;
+        let inventory_path = staging.path().join("inventory.tar");
+        open_exclusive_binary(&inventory_path)?;
+        let limit = capture_limit(staging.path(), false)?;
+        self.tar(volume, staging.path(), "inventory.tar", false, limit)
+            .await?;
+        let source = tokio::task::spawn_blocking(move || {
+            let file = open_regular_binary(&inventory_path)?;
+            if file.metadata()?.len() > limit {
+                return Err(invalid("volume source inventory exceeded its byte limit"));
+            }
+            let source = tar_stream_inventory(file, "volume source inventory")?;
+            fs::remove_file(inventory_path)?;
+            Ok::<_, io::Error>(source)
+        })
+        .await
+        .map_err(io::Error::other)??;
+
+        let archived = staging.path().join("archive.tar.gz");
+        open_exclusive_binary(&archived)?;
+        let limit = capture_limit(staging.path(), true)?;
+        self.tar(volume, staging.path(), "archive.tar.gz", true, limit)
+            .await?;
+        let relative = format!("volumes/{volume}.tar.gz");
+        let name = format!("volume-{volume}");
+        let destination = self.root.join(&relative);
+        let cancel = self.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let _staging = staging;
+            if open_regular_binary(&archived)?.metadata()?.len() > limit {
+                return Err(invalid("volume archive exceeded its byte limit"));
+            }
+            if archive_inventory(&archived, "volume archive inventory")? != source {
+                return Err(invalid("volume archive did not match source inventory"));
+            }
+            let artifact = publish(&archived, &destination, name, relative, &cancel)?;
+            Ok((artifact, json!(source)))
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn tar(
+        &self,
+        volume: &str,
+        staging: &Path,
+        file: &str,
+        compressed: bool,
+        limit: u64,
+    ) -> io::Result<()> {
+        let stage = staging
+            .to_str()
+            .filter(|path| path.starts_with('/') && !path.contains([',', '"', '\n', '\r']))
+            .ok_or_else(|| {
+                invalid("volume capture requires a representable private staging path")
+            })?;
+        let name = format!("gobby-hub-backup-{}", uuid::Uuid::new_v4());
+        let label = format!("{RUN_LABEL}={name}");
+        let source = format!("type=volume,src={volume},dst=/source,readonly,volume-nocopy");
+        let output = format!("type=bind,src={stage},dst=/backup");
+        let blocks = (limit / BLOCK_BYTES).to_string();
+        let path = format!("/backup/{file}");
+        let mode = if compressed { "czf" } else { "cf" };
+        let args = [
+            "run",
+            "--rm",
+            "--name",
+            &name,
+            "--label",
+            &label,
+            "--pull",
+            "never",
+            "--network",
+            "none",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--read-only",
+            "--mount",
+            &source,
+            "--mount",
+            &output,
+            "--entrypoint",
+            "/bin/sh",
+            self.image,
+            "-c",
+            TAR_COMMAND,
+            "volume-capture",
+            &blocks,
+            mode,
+            &path,
+            "-C",
+            "/source",
+            ".",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        match self.run(args, ARCHIVE_LIMIT, self.cancel).await {
+            Ok(output) if output.code == 0 => Ok(()),
+            Ok(_) if !self.cancel.is_cancelled() => {
+                Err(io::Error::other("Docker volume archive command failed"))
+            }
+            Ok(_) | Err(DockerError::Interrupted | DockerError::TimedOut) => {
+                let error = if self.cancel.is_cancelled() {
+                    interrupted()
+                } else {
+                    io::Error::new(io::ErrorKind::TimedOut, "volume capture timed out")
+                };
+                self.remove_owned_container(&name)
+                    .await
+                    .map_err(|cleanup| {
+                        io::Error::new(error.kind(), format!("{error}; {cleanup}"))
+                    })?;
+                Err(error)
+            }
+            Err(error) => Err(docker_error(error)),
+        }
+    }
+
+    async fn remove_owned_container(&self, name: &str) -> io::Result<()> {
+        let cancel = CancelSignal::new();
+        if !self.container_exists(name, &cancel).await? {
+            return Ok(());
+        }
+        let rm = ["rm", "-f", name].into_iter().map(OsString::from).collect();
+        let remove = self.run(rm, CONTROL_LIMIT, &cancel).await;
+        if !self.container_exists(name, &cancel).await? {
+            return Ok(());
+        }
+        let failure = if remove.is_err() {
+            "could not remove"
+        } else {
+            "could not confirm removal of"
+        };
+        Err(io::Error::other(format!(
+            "{failure} volume capture container {name}"
+        )))
+    }
+
+    async fn container_exists(&self, name: &str, cancel: &CancelSignal) -> io::Result<bool> {
+        let inspect = [
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            INSPECT_LABEL,
+            name,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let output = self
+            .run(inspect, CONTROL_LIMIT, cancel)
+            .await
+            .map_err(docker_error)?;
+        if output.code == 0 && !output.stdout_cut && output.stdout.trim_ascii() == name.as_bytes() {
+            return Ok(true);
+        }
+        if output.code == 1
+            && ["Error: No such object: ", "Error: No such container: "]
+                .iter()
+                .any(|prefix| output.stderr.trim_ascii() == format!("{prefix}{name}").as_bytes())
+        {
+            return Ok(false);
+        }
+        Err(io::Error::other(format!(
+            "could not verify ownership or absence of volume capture container {name}"
+        )))
+    }
+
+    async fn run(
+        &self,
+        args: Vec<OsString>,
+        limit: Duration,
+        cancel: &CancelSignal,
+    ) -> Result<Output, DockerError> {
+        self.docker
+            .run(Invocation {
+                context: "hub backup volume capture",
+                args,
+                directory: self.root,
+                environment: self.environment,
+                overlay: ProviderEnvironment::default(),
+                limit,
+                cancel,
+            })
+            .await
+    }
+}
+
+fn publish(
+    source: &Path,
+    destination: &Path,
+    name: String,
+    path: String,
+    cancel: &CancelSignal,
+) -> io::Result<ArtifactRecord> {
+    if cancel.is_cancelled() {
+        return Err(interrupted());
+    }
+    let mut input = open_regular_binary(source)?;
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut output = open_exclusive_binary(destination)?;
+    let result = (|| {
+        io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        let (sha256, size_bytes) = file_digest(destination)?;
+        if cancel.is_cancelled() {
+            return Err(interrupted());
+        }
+        Ok(ArtifactRecord {
+            name,
+            path,
+            sha256,
+            size_bytes,
+        })
+    })();
+    if result.is_err() {
+        fs::remove_file(destination)?;
+    }
+    result
+}
+
+#[cfg(unix)]
+fn capture_limit(path: &Path, copy: bool) -> io::Result<u64> {
+    let stats = rustix::fs::statvfs(path)?;
+    let available = stats.f_bavail.saturating_mul(stats.f_frsize);
+    let usable = available.saturating_sub(FREE_RESERVE);
+    let limit = if copy { usable / 2 } else { usable }.min(BYTES_LIMIT);
+    if limit < BLOCK_BYTES {
+        return Err(io::Error::other(
+            "insufficient free space for private volume capture",
+        ));
+    }
+    Ok(limit)
+}
+
+#[cfg(not(unix))]
+fn capture_limit(_path: &Path, _copy: bool) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "volume capture is unavailable on this platform",
+    ))
+}
+
+fn docker_error(error: DockerError) -> io::Error {
+    match error {
+        DockerError::Interrupted => interrupted(),
+        DockerError::TimedOut => io::Error::new(
+            io::ErrorKind::TimedOut,
+            "volume capture Docker command timed out",
+        ),
+        _ => io::Error::other("volume capture Docker command could not run"),
+    }
+}
+
+fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "volume capture interrupted")
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}

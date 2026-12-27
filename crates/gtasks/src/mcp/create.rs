@@ -204,6 +204,7 @@ async fn create_task(
             additional_skills: texts("additional_skills"),
             start_date: text("start_date"),
             due_date: text("due_date"),
+            assigned_agent: None,
         },
     };
     let claim = arguments.bool("claim").unwrap_or(false);

@@ -333,6 +333,121 @@ async fn a_replay_past_its_timeout_drops_its_late_answer_and_redelivery_reruns()
     );
 }
 
+/// The text of the one line a cut replay logs.
+const CUT: &str = "replayed hook cut at its time limit";
+
+/// Collects what the test thread logs.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the logs").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logs = Self::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The only cut line logged since the last call.
+    fn cut(&self) -> String {
+        let bytes = std::mem::take(&mut *self.0.lock().expect("the logs"));
+        let text = String::from_utf8(bytes).expect("UTF-8 logs");
+        let lines: Vec<_> = text.lines().filter(|line| line.contains(CUT)).collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        lines[0].to_owned()
+    }
+}
+
+/// The number a log line gives `field`.
+fn millis(line: &str, field: &str) -> u64 {
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(field)?.strip_prefix('='))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("no {field} in {line}"))
+}
+
+/// #27453 (FAIL at RED, where a cut replay logs nothing). A replay cut at its timeout logs one
+/// line: the stage it was in, its event type, its wait for the session's slot and the whole time.
+/// A hook name its source does not declare is not repeated, and no id reaches the line.
+#[tokio::test]
+async fn a_replay_cut_at_its_timeout_logs_its_stage_event_type_and_time() {
+    let limit = Duration::from_millis(200);
+    let (logs, _guard) = Logs::capture();
+    for (hook_type, event_type) in [
+        ("session-start", "session_start"),
+        ("synthetic-unlisted", "unlisted"),
+    ] {
+        let gate = Gate::new(false);
+        let shared = Shared::new([Step::Gated(Arc::clone(&gate))], 5.0);
+        let mut body = envelope(HUB_MACHINE_ID, json!(hook_type));
+        body["input_data"]["cwd"] = json!("/synthetic/private-path");
+
+        let outcome = ended(shared.scripted(body, limit)).await;
+
+        assert_eq!(outcome, ReplayOutcome::AdapterTimeout, "{hook_type}");
+        let line = logs.cut();
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains("stage=\"execution\""), "{line}");
+        assert!(
+            line.contains(&format!("event_type=\"{event_type}\"")),
+            "{line}"
+        );
+        assert!(millis(&line, "elapsed_ms") >= 200, "{line}");
+        assert!(
+            millis(&line, "waited_ms") < millis(&line, "elapsed_ms"),
+            "{line}"
+        );
+        for private in [
+            "synthetic",
+            ENVELOPE_ID,
+            SESSION_ID,
+            HUB_MACHINE_ID,
+            "fixture",
+        ] {
+            assert!(!line.contains(private), "{private} in {line}");
+        }
+    }
+
+    // The session's live hook holds the slot, so the replay never runs.
+    let gate = Gate::new(false);
+    let shared = Shared::new([Step::Gated(Arc::clone(&gate))], 5.0);
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    let body = notification();
+    let post = session_post("n-1767225600000-fixture-live", &body, SESSION_ID);
+    let order = async {
+        gate.wait_started().await;
+        let outcome =
+            ended(shared.scripted(envelope(HUB_MACHINE_ID, json!("session-start")), limit)).await;
+        gate.open();
+        outcome
+    };
+    let (answer, outcome) = tokio::join!(shared.live.handle(post, peer, false), order);
+
+    assert_eq!(observe(answer).await["status"], 200);
+    assert_eq!(outcome, ReplayOutcome::AdapterTimeout);
+    assert_eq!(shared.adapter.calls(), 1, "only the live hook ran");
+    let line = logs.cut();
+    assert!(line.contains("stage=\"session_admission\""), "{line}");
+    assert!(line.contains("event_type=\"session_start\""), "{line}");
+    assert!(millis(&line, "waited_ms") >= 200, "{line}");
+    assert!(millis(&line, "elapsed_ms") >= 200, "{line}");
+}
+
 /// A live hook outlives its timeout and then asks for an approval, so its envelope is released.
 /// The replay asks for one again. Nobody is there to give it: the hold never runs, so it writes
 /// no interaction, turn wait or frame, and the stored answer is a denial of its own, never the

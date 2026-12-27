@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::adapters::Adapter;
-use crate::adapters::agy::{AgyAdapter, AgyAdmission};
+use crate::adapters::agy::{AgyAdapter, AgyAdmission, strip_unbudgeted_force_continue};
 use crate::adapters::capabilities::{ContextChannel, provider_capabilities};
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::{
@@ -28,6 +28,17 @@ use crate::adapters::git::GitAdapter;
 use crate::adapters::grok::GrokAdapter;
 use crate::adapters::help_routing::{HelpRouting, SkillExpansion};
 use crate::pipeline::response::record_adapter_degradation;
+
+/// An AGY retry can settle the saved receipt without requesting another continuation.
+pub(crate) fn saved(source: &str, hook_type: &str, body: Value) -> Response<Body> {
+    let body = match (source, hook_type, body) {
+        ("agy", "Stop" | "PostInvocation", Value::Object(fields)) => {
+            Value::Object(strip_unbudgeted_force_continue(fields, None))
+        }
+        (_, _, body) => body,
+    };
+    json(StatusCode::OK, &body)
+}
 
 /// The verdict header a live decision's answer carries once the rule pass has bound it.
 pub const VERDICT_HEADER: &str = "x-gobby-hook-verdict";

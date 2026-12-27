@@ -58,7 +58,9 @@ use gobby_ingress::cwd_marker_checkout::{
 };
 use gobby_ingress::envelope::Envelope;
 use gobby_ingress::pipeline::DispatchError;
-use gobby_ingress::pipeline::receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest};
+use gobby_ingress::pipeline::receipt::{
+    AgyTurnBudget, PreparedReceipt, ReceiptPreparation, ReceiptRequest,
+};
 use gobby_ingress::project::ProjectError;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_ingress::seams::HandlerError;
@@ -305,6 +307,8 @@ struct Seen {
     completeness: Option<Value>,
     reference: Option<Value>,
     effort: Option<Value>,
+    /// The session type and mode a chat's event names.
+    chat: [Option<Value>; 2],
 }
 
 type Reply = fn() -> Result<DriverOutcome, DriverError>;
@@ -357,6 +361,8 @@ impl RuleDriver for Recorder {
                 completeness: input.event.data.get("tool_output_completeness").cloned(),
                 reference: input.event.data.get("tool_output_reference").cloned(),
                 effort: input.event.data.get("effort").cloned(),
+                chat: ["session_type", "chat_mode"]
+                    .map(|key| input.event.metadata.get(key).cloned()),
             });
         }
         let reply = (self.reply)();
@@ -426,7 +432,7 @@ struct Prepared {
     scope: EpochScope,
     session_id: String,
     envelope_id: String,
-    execution_num: Option<i64>,
+    agy_turn_budget: Option<AgyTurnBudget>,
     staged_effects: Value,
     skip_empty_receipt: bool,
 }
@@ -465,7 +471,7 @@ impl ReceiptPreparation for Receipts {
                 scope: request.scope,
                 session_id: request.session_id.to_owned(),
                 envelope_id: request.envelope_id.to_owned(),
-                execution_num: request.execution_num,
+                agy_turn_budget: request.agy_turn_budget,
                 staged_effects: serde_json::to_value(request.staged_effects).unwrap_or_default(),
                 skip_empty_receipt: request.skip_empty_receipt,
             });
@@ -999,6 +1005,7 @@ fn a_bound_session_runs_the_pass_and_renders_its_deny() -> Result<()> {
             completeness: None,
             reference: None,
             effort: None,
+            chat: [None, None],
         })
     );
     Ok(())
@@ -3338,7 +3345,7 @@ fn asked(session_id: &str, envelope_id: &str, staged: Value, skip_empty: bool) -
         scope: EpochScope::Local,
         session_id: session_id.to_owned(),
         envelope_id: envelope_id.to_owned(),
-        execution_num: None,
+        agy_turn_budget: None,
         staged_effects: staged,
         skip_empty_receipt: skip_empty,
     }
@@ -4157,6 +4164,10 @@ fn a_droid_session_start_without_a_session_id_warns_with_key_count_only() -> Res
 mod agy {
     use super::*;
 
+    mod redelivery {
+        include!("hook_execution/agy_redelivery.rs");
+    }
+
     /// What one rule pass saw. `released` counts the admission's releases when it began.
     #[derive(Debug, PartialEq)]
     struct Pass {
@@ -4334,7 +4345,6 @@ mod agy {
         let bound = Some(SESSION);
         let nothing = json!({});
         let denied = json!({"decision": "deny", "reason": DENY_REASON});
-        let continued = json!({"decision": "continue", "reason": DENY_REASON});
         let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
         // A start's own answer also carries its session banner (agy.py:189-200, :243-244).
         let started = json!({"injectSteps": [
@@ -4391,7 +4401,15 @@ mod agy {
                 &nothing,
             ),
             ("stop allow", "Stop", Stop, local, bound, allow, &nothing),
-            ("stop deny", "Stop", Stop, local, bound, deny, &continued),
+            (
+                "stop without a receipt",
+                "Stop",
+                Stop,
+                local,
+                bound,
+                deny,
+                &nothing,
+            ),
             (
                 "turn end",
                 "PostInvocation",
@@ -4474,21 +4492,27 @@ mod agy {
         ];
         let mut wrong = Vec::new();
         for (name, prepare, session, want) in rows {
-            let mut delivery = agy(&hub, "PostInvocation", json!({"executionNum": 7}));
+            let mut delivery = agy(&hub, "PostInvocation", json!({}));
             delivery.header = session.map(str::to_owned);
             let receipts = prepare.map(Receipts::new);
             let store = receipts
                 .clone()
                 .map(|store| store as Arc<dyn ReceiptPreparation>);
             let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), store)?;
-            let asks = receipts.map(|receipts| receipts.seen());
+            let asks = receipts.map(|receipts| {
+                receipts
+                    .seen()
+                    .into_iter()
+                    .map(|mut ask| {
+                        let charges = ask.agy_turn_budget.take() == Some(AgyTurnBudget::Continue);
+                        (ask, charges)
+                    })
+                    .collect::<Vec<_>>()
+            });
             let expected_asks = prepare.map(|_| {
                 session
                     .or(bound)
-                    .map(|session| Prepared {
-                        execution_num: Some(7),
-                        ..asked(session, ENVELOPE, json!({}), false)
-                    })
+                    .map(|session| (asked(session, ENVELOPE, json!({}), false), true))
                     .into_iter()
                     .collect::<Vec<_>>()
             });
@@ -4502,90 +4526,94 @@ mod agy {
         Ok(())
     }
 
-    /// The hub's own store counts one execution's continuations across deliveries.
+    /// The hub's own store counts one user turn's continuations across deliveries.
     #[test]
-    fn the_hub_store_ends_an_execution_after_ten_continuations() -> Result<()> {
+    fn the_hub_store_ends_the_user_turn_after_ten_continuations() -> Result<()> {
         let hub = agy_hub()?;
         // Keep this fresh-receipt budget check within the redelivery grace.
-        // Accounting for carried receipts is tracked in #27397.
         let now = chrono::Utc::now();
+        let store: Arc<dyn ReceiptPreparation> = Arc::new(HubReceiptPreparation::new(
+            Arc::clone(&hub.pool),
+            Arc::new(move || now),
+        ));
         let mut forced = Vec::new();
-        for (turn, execution) in (1..=11).map(|turn| (turn, 7)).chain([(12, 8)]) {
+        for (call, execution) in (1..=11).map(|call| (call, 7)).chain([(12, 8), (14, 8)]) {
+            if call == 14 {
+                let start = agy(&hub, "PreInvocation", json!({"invocationNum": 0}))
+                    .envelope("n-1767225600000-agy-13");
+                let (answer, _, _) = run_passes(&hub, &start, (allow, allow), Some(store.clone()))?;
+                ensure!(answer.is_ok(), "new turn start: {answer:?}");
+            }
             let delivery = agy(&hub, "PostInvocation", json!({"executionNum": execution}))
-                .envelope(&format!("n-1767225600000-agy-{turn}"));
-            let store = HubReceiptPreparation::new(Arc::clone(&hub.pool), Arc::new(move || now));
-            let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), Some(Arc::new(store)))?;
+                .envelope(&format!("n-1767225600000-agy-{call}"));
+            let (answer, _, _) = run_passes(&hub, &delivery, (allow, deny), Some(store.clone()))?;
             let (response, _) = answer.map_err(|error| anyhow::anyhow!("{error:?}"))?;
             assert_eq!(response["injectSteps"], unforced()["injectSteps"]);
             forced.push(response["terminationBehavior"] == json!("force_continue"));
         }
-        let mut expected = vec![true; 12];
-        expected[10] = false;
+        let expected = [
+            true, true, true, true, true, true, true, true, true, true, false, false, true,
+        ];
         assert_eq!(forced, expected);
         Ok(())
     }
 
-    /// agy_contract.py:55-70, and hooks.py:284: only a forced continuation spends budget.
+    /// A forced continuation spends budget regardless of execution number.
     #[test]
-    fn only_a_forced_continuation_asks_with_its_execution_number() -> Result<()> {
+    fn only_a_forced_continuation_asks_to_spend_the_turn_budget() -> Result<()> {
         let hub = agy_hub()?;
         let (allow, deny): (Reply, Reply) = (allow, deny);
         let turn_end = "PostInvocation";
         let mut wrong = Vec::new();
         for (name, hook_type, fields, reply, want) in [
-            (
-                "integer",
-                turn_end,
-                json!({"executionNum": 7}),
-                deny,
-                Some(7),
-            ),
-            (
-                "text",
-                turn_end,
-                json!({"executionNum": "7"}),
-                deny,
-                Some(7),
-            ),
+            ("integer", turn_end, json!({"executionNum": 7}), deny, true),
+            ("text", turn_end, json!({"executionNum": "7"}), deny, true),
             (
                 "padded",
                 turn_end,
                 json!({"executionNum": " 7 "}),
                 deny,
-                Some(7),
+                true,
             ),
             (
                 "negative",
                 turn_end,
                 json!({"executionNum": "-3"}),
                 deny,
-                Some(-3),
+                true,
             ),
             (
                 "canonical key first",
                 turn_end,
                 json!({"execution_num": 4, "executionNum": 7}),
                 deny,
-                Some(4),
+                true,
             ),
             (
                 "boolean",
                 turn_end,
                 json!({"executionNum": true}),
                 deny,
-                None,
+                true,
             ),
-            ("float", turn_end, json!({"executionNum": 7.0}), deny, None),
+            ("float", turn_end, json!({"executionNum": 7.0}), deny, true),
             (
                 "word",
                 turn_end,
                 json!({"executionNum": "seven"}),
                 deny,
-                None,
+                true,
             ),
-            ("absent", turn_end, json!({}), deny, None),
-            ("allowed", turn_end, json!({"executionNum": 7}), allow, None),
-            ("stop", "Stop", json!({"executionNum": 7}), deny, None),
+            ("absent", turn_end, json!({}), deny, true),
+            (
+                "allowed",
+                turn_end,
+                json!({"executionNum": 7}),
+                allow,
+                false,
+            ),
+            ("stop deny", "Stop", json!({}), deny, true),
+            ("stop allow", "Stop", json!({}), allow, false),
         ] {
             let receipts = Receipts::new(no_receipt);
             let delivery = agy(&hub, hook_type, fields);
@@ -4595,7 +4623,7 @@ mod agy {
             let observed: Vec<_> = receipts
                 .seen()
                 .into_iter()
-                .map(|ask| ask.execution_num)
+                .map(|ask| ask.agy_turn_budget == Some(AgyTurnBudget::Continue))
                 .collect();
             if observed != [want] {
                 wrong.push((name, observed, want));
@@ -4637,7 +4665,7 @@ mod agy {
             let asks = want
                 .is_ok()
                 .then(|| Prepared {
-                    execution_num: Some(7),
+                    agy_turn_budget: Some(AgyTurnBudget::Continue),
                     ..asked(SESSION, ENVELOPE, json!({}), false)
                 })
                 .into_iter()
@@ -4665,10 +4693,18 @@ mod agy {
             outcome.staged_effects.pending_message_ids = Some(json!(["m-2"]));
             Ok(outcome)
         };
-        for (fields, event) in [
-            (json!({}), HookEventType::BeforeAgent),
-            (json!({"invocationNum": 0}), HookEventType::BeforeAgent),
-            (json!({"invocationNum": 3}), HookEventType::BeforeModel),
+        for (fields, event, budget) in [
+            (json!({}), HookEventType::BeforeAgent, None),
+            (
+                json!({"invocationNum": 0}),
+                HookEventType::BeforeAgent,
+                Some(AgyTurnBudget::Start),
+            ),
+            (
+                json!({"invocationNum": 3}),
+                HookEventType::BeforeModel,
+                None,
+            ),
         ] {
             let receipts = Receipts::new(prepared);
             let delivery = agy(&hub, "PreInvocation", fields);
@@ -4692,7 +4728,10 @@ mod agy {
                 (observed, receipts.seen()),
                 (
                     (Ok((receipted(merged), false)), passes, 0),
-                    vec![asked(SESSION, ENVELOPE, effects, false)],
+                    vec![Prepared {
+                        agy_turn_budget: budget,
+                        ..asked(SESSION, ENVELOPE, effects, false)
+                    }],
                 )
             );
         }
@@ -4883,25 +4922,26 @@ mod agy {
 
         let first = turn_end(&hub, seven(), "n-1767225600000-agy-1", &store)?;
         let again = turn_end(&hub, seven(), "n-1767225600000-agy-1", &store)?;
-        assert!(forces(&first) && forces(&again), "{first} / {again}");
+        assert!(forces(&first) && !forces(&again), "{first} / {again}");
         assert_eq!(attached(&again), attached(&first));
-        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 1)]);
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 0, 1)]);
         assert_eq!(receipt_rows(&hub)?.len(), 1);
 
         for turn in 2..=10 {
-            turn_end(
+            let response = turn_end(
                 &hub,
                 seven(),
                 &format!("n-1767225600000-agy-{turn}"),
                 &store,
             )?;
+            assert!(forces(&response), "fresh slot {turn}: {response}");
         }
         let tenth = turn_end(&hub, seven(), "n-1767225600000-agy-10", &store)?;
         assert!(
-            forces(&tenth),
-            "a redelivered tenth still continues: {tenth}"
+            !forces(&tenth),
+            "a redelivered tenth does not continue: {tenth}"
         );
-        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 10)]);
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 0, 10)]);
 
         let eleventh = turn_end(&hub, seven(), "n-1767225600000-agy-11", &store)?;
         let again = turn_end(&hub, seven(), "n-1767225600000-agy-11", &store)?;
@@ -4910,7 +4950,7 @@ mod agy {
             "{eleventh} / {again}"
         );
         assert_eq!(attached(&again), attached(&eleventh));
-        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 11)]);
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 0, 10)]);
         assert_eq!(receipt_rows(&hub)?.len(), 11);
 
         // A delivery lost past the grace moves onto the next envelope as its next generation.
@@ -4927,16 +4967,30 @@ mod agy {
         assert!(forces(&lost) && forces(&carried), "{lost} / {carried}");
         let (receipt, original, _) = attached(&lost);
         assert_eq!(attached(&carried), (receipt.clone(), original, json!(2)));
-        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 1)]);
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 0, 2)]);
+        let rows = receipt_rows(&hub)?;
+        let marker = rows
+            .iter()
+            .find(|row| row.2.is_empty())
+            .context("carried charge marker")?;
         assert_eq!(
-            receipt_rows(&hub)?,
-            [(
-                receipt.as_str().unwrap_or_default().to_owned(),
-                "n-1767225600000-agy-lost".to_owned(),
-                "n-1767225600000-agy-next".to_owned(),
-                SESSION.to_owned(),
-                2,
-            )]
+            rows,
+            [
+                (
+                    receipt.as_str().unwrap_or_default().to_owned(),
+                    "n-1767225600000-agy-lost".to_owned(),
+                    "n-1767225600000-agy-next".to_owned(),
+                    SESSION.to_owned(),
+                    2,
+                ),
+                (
+                    marker.0.clone(),
+                    "n-1767225600000-agy-next".to_owned(),
+                    String::new(),
+                    SESSION.to_owned(),
+                    1,
+                )
+            ]
         );
         Ok(())
     }
@@ -4966,7 +5020,7 @@ mod agy {
         admin.batch_execute("DROP TRIGGER synthetic_receipt_failure ON hook_receipt_effects;")?;
         let delivered = turn_end(&hub, seven(), "n-1767225600000-agy-1", &store)?;
         assert!(forces(&delivered), "{delivered}");
-        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 7, 1)]);
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 0, 1)]);
         Ok(())
     }
 
@@ -4975,7 +5029,7 @@ mod agy {
     /// session gets that session's own receipt: native never shares a receipt across sessions,
     /// where Python's lookup (hook_receipts.py:96-101) reads the envelope alone (intended).
     #[test]
-    fn budgets_belong_to_the_admitted_session_and_execution() -> Result<()> {
+    fn budgets_belong_to_the_admitted_session_across_executions() -> Result<()> {
         let hub = agy_hub()?;
         hub.session(SECOND, SECOND_EXTERNAL, HUB, "agy", PROJECT)?;
         let store = hub_store(&hub, chrono::Utc::now());
@@ -5007,11 +5061,7 @@ mod agy {
         assert_eq!(forced, [true; 6]);
         assert_eq!(
             budgets(&hub)?,
-            [
-                (SESSION.to_owned(), 7, 3),
-                (SESSION.to_owned(), 8, 1),
-                (SECOND.to_owned(), 7, 2),
-            ]
+            [(SESSION.to_owned(), 0, 4), (SECOND.to_owned(), 0, 2)]
         );
         // One fixed clock gives both rows the same created_at: order them by session.
         let mut shared: Vec<_> = receipt_rows(&hub)?
@@ -5048,11 +5098,10 @@ mod agy {
         let seven = json!({"executionNum": 7});
         let unknown = "99999999-8888-4777-8666-555555555555";
         /// Name, session header, payload fields, answer, and the receipts and budgets it adds.
-        type Row<'a> = (&'a str, Option<&'a str>, Value, Reply, (usize, usize));
+        type Row<'a> = (&'a str, Option<&'a str>, Value, Reply, (usize, i64));
         let rows: [Row<'_>; 8] = [
             // Without a header the conversation id still reaches SESSION (session_lookup.py:602),
-            // so it is admitted and spends its own execution's budget; it runs execution 8 so
-            // the control's execution 7 stays unspent.
+            // so it is admitted and spends one slot from that session's turn.
             ("no header", None, json!({"executionNum": 8}), deny, (1, 1)),
             (
                 "unknown session",
@@ -5081,40 +5130,46 @@ mod agy {
                 Some(SESSION),
                 json!({}),
                 deny,
-                (1, 0),
+                (1, 1),
             ),
             (
                 "a word",
                 Some(SESSION),
                 json!({"executionNum": "seven"}),
                 deny,
-                (1, 0),
+                (1, 1),
             ),
             ("control", Some(SESSION), seven, deny, (1, 1)),
         ];
+        let observations = || -> Result<(usize, i64)> {
+            Ok((
+                receipt_rows(&hub)?.len(),
+                budgets(&hub)?.into_iter().map(|row| i64::from(row.2)).sum(),
+            ))
+        };
         let mut wrong = Vec::new();
         for (turn, (name, header, fields, reply, added)) in rows.into_iter().enumerate() {
             let mut delivery = agy(&hub, "PostInvocation", fields)
                 .envelope(&format!("n-1767225600000-agy-{turn}"));
             delivery.header = header.map(str::to_owned);
-            let before = (receipt_rows(&hub)?.len(), budgets(&hub)?.len());
+            let before = observations()?;
             let (answer, _, _) =
                 run_passes(&hub, &delivery, (allow, reply), Some(Arc::clone(&store)))?;
-            let after = (receipt_rows(&hub)?.len(), budgets(&hub)?.len());
+            let after = observations()?;
             let observed = (
                 answer.as_ref().map(|(response, _)| forces(response)).ok(),
                 (after.0 - before.0, after.1 - before.1),
             );
-            let forced = matches!(name, "control" | "no header");
+            let forced = matches!(
+                name,
+                "control" | "no header" | "no execution number" | "a word"
+            );
             if observed != (Some(forced), added) {
                 wrong.push((name, observed, (Some(forced), added)));
             }
         }
         assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
-        assert_eq!(
-            budgets(&hub)?,
-            [(SESSION.to_owned(), 7, 1), (SESSION.to_owned(), 8, 1)]
-        );
+        assert_eq!(budgets(&hub)?, [(SESSION.to_owned(), 0, 4)]);
         Ok(())
     }
 }

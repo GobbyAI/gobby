@@ -326,6 +326,7 @@ fn replay_case(
             Arc::clone(&pool),
             ops,
             crate::terminal_tools::TerminalTranscripts::default(),
+            None,
         )])?;
         let policy = Arc::new(ReplayPolicy);
         let (server, tool) = (&case.invocation.server, &case.invocation.tool);

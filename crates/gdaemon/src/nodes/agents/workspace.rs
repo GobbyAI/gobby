@@ -8,11 +8,10 @@ use super::{
 };
 use crate::node_commands::{SpawnMode, SpawnWorkspace, WorkspaceMode};
 use anyhow::{Context, Result, ensure};
-use std::{
-    fs,
-    path::Path,
-    process::{Command as StdCommand, Stdio},
-};
+#[cfg(unix)]
+use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
+use gobby_core::git_child::{GitExit, run_git};
+use std::{fs, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 
 /// Resolves the workspace record a spawn asks for. `None` means `none` mode,
@@ -45,7 +44,7 @@ pub fn plan_workspace(
     };
     let base_branch = match &workspace.base_branch {
         Some(base) => base.clone(),
-        None => git_sync(source_root, &["rev-parse", "--abbrev-ref", "HEAD"])?,
+        None => default_base_branch(source_root)?,
     };
     Ok(Some(WorkspaceRecord {
         mode,
@@ -212,13 +211,15 @@ fn existing_record(
 }
 
 #[cfg(unix)]
-async fn create(record: &WorkspaceRecord) -> Result<()> {
+pub(crate) async fn create(record: &WorkspaceRecord) -> Result<()> {
+    let git = DaemonGit::new();
     let base = record
         .base_branch
         .as_deref()
         .context("a new workspace needs a base branch")?;
     // Resolve the base before any filesystem effect so a bad base leaves nothing behind.
-    let commit = git_output(
+    let commit = creation_git(
+        &git,
         &record.source_root,
         &[
             "rev-parse",
@@ -238,7 +239,8 @@ async fn create(record: &WorkspaceRecord) -> Result<()> {
     let path = path_str(&record.path)?;
     match record.mode {
         WorkspaceMode::Worktree => {
-            git_output(
+            creation_git(
+                &git,
                 &record.source_root,
                 &[
                     "worktree",
@@ -254,8 +256,9 @@ async fn create(record: &WorkspaceRecord) -> Result<()> {
         }
         WorkspaceMode::Clone => {
             let source = path_str(&record.source_root)?;
-            git_output(parent, &["clone", "-q", source, path]).await?;
-            git_output(
+            creation_git(&git, parent, &["clone", "-q", source, path]).await?;
+            creation_git(
+                &git,
                 &record.path,
                 &["checkout", "-q", "-b", &record.branch_name, commit],
             )
@@ -263,6 +266,25 @@ async fn create(record: &WorkspaceRecord) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+async fn creation_git(git: &DaemonGit, dir: &Path, args: &[&str]) -> Result<String> {
+    // The Git runner owns the child group and kills it at the operation deadline.
+    match git
+        .run(GitRequest::new(
+            dir,
+            args.iter().copied(),
+            super::commands::PREPARE_TIMEOUT,
+        ))
+        .await
+    {
+        GitOutcome::Exited {
+            code: 0, stdout, ..
+        } => Ok(String::from_utf8_lossy(&stdout).into_owned()),
+        GitOutcome::TimedOut { .. } => anyhow::bail!("agent workspace Git operation timed out"),
+        _ => anyhow::bail!("agent workspace Git operation failed"),
+    }
 }
 
 async fn remove_worktree(record: &WorkspaceRecord) -> Result<()> {
@@ -355,19 +377,17 @@ pub(super) async fn git_succeeds(dir: &Path, args: &[&str]) -> Result<bool> {
     Ok(status.success())
 }
 
-fn git_sync(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = StdCommand::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .with_context(|| format!("run git {} in {}", args.join(" "), dir.display()))?;
+fn default_base_branch(dir: &Path) -> Result<String> {
+    let output = run_git(
+        dir,
+        &["rev-parse", "--abbrev-ref", "HEAD"].map(Into::into),
+        None,
+        Duration::from_secs(10),
+    )
+    .context("resolve the agent workspace's base branch")?;
     ensure!(
-        output.status.success(),
-        "git {} failed in {}: {}",
-        args.join(" "),
-        dir.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
+        output.status == GitExit::Code(0),
+        "could not resolve the agent workspace's base branch"
     );
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }

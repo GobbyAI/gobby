@@ -11,6 +11,9 @@ use super::model::{
 };
 use super::occupancy::{self, Scope};
 
+mod spawn_reservation;
+pub(super) use spawn_reservation::reserve_spawn_pane;
+
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "dormant workspace row operations")
