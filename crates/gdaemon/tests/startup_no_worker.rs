@@ -11,7 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::fixture_database::{empty_database as run_database, ready_database};
 use anyhow::{Context, Result};
@@ -29,11 +29,14 @@ use gobby_core::schema::{
 use gobby_templates::sync::agents::AgentFile;
 use gobby_templates::sync::rules::{RuleFile, RuleScan};
 use gobby_templates::sync::startup::{StartupFiles, sync_startup_content_with_extractor};
+use gobby_test_support::credentials::{
+    AgentTokenClaims, mint_agent_token, write_capability_signing_key,
+};
 use gobby_test_support::database::RunDatabase;
 use gobby_test_support::full_daemon::checkout_python;
 use gobby_test_support::ports::ephemeral_port;
 use gobby_workflows::condition::regex_specs::cap_patterns;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::common::fixture_isolation::{
@@ -407,12 +410,32 @@ fn get(port: u16, path: &str) -> Option<(u16, Value)> {
 }
 
 fn get_with_headers(port: u16, path: &str, headers: &str) -> Option<(u16, Value)> {
+    request_with_headers(port, "GET", path, headers)
+}
+
+fn request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> Option<(u16, Value)> {
+    request_with_body(port, method, path, headers, "")
+}
+
+fn request_with_body(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &str,
+) -> Option<(u16, Value)> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        body.len(),
     )
     .ok()?;
     let mut raw = Vec::new();
@@ -1025,6 +1048,7 @@ fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
     let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&bootstrap_file)?)?;
     bootstrap["front_door"]["routes"]["memory"] = "native".into();
     std::fs::write(bootstrap_file, serde_json::to_vec(&bootstrap)?)?;
+    persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
     let port = root.ports.http;
     let mut lock_client = client(run.url())?;
     let mut reconcile_lock = lock_client.transaction()?;
@@ -1069,6 +1093,519 @@ fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
     assert_eq!(orphan_status(&mut database)?, "interrupted");
     assert_eq!(memory_status(), Some(422));
     assert!(!root.path().join("backend-started").exists());
+    Ok(())
+}
+
+#[test]
+fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
+    const RECONCILE: &str = "/api/memories/reconcile?dry_run=true";
+    const WRITES: [&str; 6] = [
+        RECONCILE,
+        "/api/memories/embeddings/reindex",
+        "/api/memories/crossrefs/rebuild",
+        "/api/memories/invalidate",
+        "/api/memories/graph/rebuild",
+        "/api/memories/graph/clear",
+    ];
+    let Some(run) = ready_database() else {
+        anyhow::bail!("memory serve wiring test requires the isolated hub");
+    };
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let project = Uuid::new_v4();
+    let orphan = Uuid::new_v4();
+    let memory = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'native memory composition')",
+        &[&project],
+    )?;
+    database.execute(
+        "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
+        &[&orphan, &project],
+    )?;
+    database.execute(
+        "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'maintenance fixture')",
+        &[&memory, &project],
+    )?;
+    for native in [false, true] {
+        let root = memory_fixture_root(run.url(), native)?;
+        let signing_key = [0x7a; 32];
+        if native {
+            write_capability_signing_key(root.path(), &signing_key)?;
+            persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
+        }
+        let mut lock_client = client(run.url())?;
+        let mut lock = lock_client.transaction()?;
+        lock.query_one(
+            "SELECT id FROM memory_dream_runs WHERE id = $1 FOR UPDATE",
+            &[&orphan],
+        )?;
+
+        let mut served = boot(&root, "native-memory-composition");
+        let port = root.ports.http;
+        assert!(
+            wait_accept(&mut served, port).accepted,
+            "{}",
+            served.stderr()
+        );
+        wait_for_row(&mut served, port, BOOT_WAIT).map_err(anyhow::Error::msg)?;
+        let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
+        let headers = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
+        let records = || {
+            get_with_headers(port, "/api/memories?limit=invalid", &headers)
+                .context("the memory route did not answer")
+        };
+        let mut differences = Vec::new();
+        if native {
+            let refused = request_with_headers(port, "POST", "/api/memories/reconcile", "");
+            if !matches!(&refused, Some((401, body)) if body["code"] != "memory_unavailable") {
+                let diagnosis = refused
+                    .as_ref()
+                    .map(|(status, body)| (*status, body["code"] == "memory_unavailable"));
+                differences.push(format!("unauthenticated POST /api/memories/reconcile before readiness (status, memory_unavailable): {diagnosis:?}"));
+            }
+            let agent = memory_maintenance_agent(&mut database, project, &signing_key)?;
+            let snapshot = |database: &mut postgres::Client| -> Result<String> {
+                Ok(database
+                    .query_one(
+                        "SELECT to_jsonb(m)::text FROM memories m WHERE id = $1",
+                        &[&memory],
+                    )?
+                    .get(0))
+            };
+            let initial = snapshot(&mut database)?;
+            for path in WRITES {
+                let operator_reply = request_with_headers(port, "POST", path, &headers);
+                let operator_shape = operator_reply
+                    .as_ref()
+                    .map(|(status, body)| (*status, memory_unavailable_flags(body, &root)));
+                if operator_shape != Some((503, [true, false, false, false])) {
+                    differences.push(format!("operator POST {path} before readiness (status; memory_unavailable, backend, loopback, home): {operator_shape:?}"));
+                }
+                let agent_reply = request_with_headers(port, "POST", path, &agent);
+                let agent_shape = agent_reply.as_ref().map(|(status, body)| {
+                    (
+                        *status,
+                        body["code"] == "route_not_permitted",
+                        body["code"] == "invalid_token",
+                        body["code"] == "session_invalid",
+                    )
+                });
+                if agent_shape != Some((401, true, false, false)) {
+                    differences.push(format!("agent POST {path} before readiness (status, route_not_permitted, invalid_token, session_invalid): {agent_shape:?}"));
+                }
+                if snapshot(&mut database)? != initial {
+                    differences.push(format!("POST {path} wrote before readiness"));
+                }
+            }
+        }
+        let (status, body) = records()?;
+        if native {
+            let shape = memory_unavailable_flags(&body, &root);
+            if status != 503 || shape != [true, false, false, false] {
+                differences.push(format!("Native records before readiness: {status} (memory_unavailable, backend, loopback, home): {shape:?}"));
+            }
+        } else if status != 503 || body["backend"]["state"] != "down" {
+            let backend_down = body["backend"]["state"] == "down";
+            differences.push(format!(
+                "Proxy records before readiness: {status}, backend_down={backend_down}"
+            ));
+        }
+        lock.commit()?;
+        wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+            row["restart_recovery_pending"] == false
+        })
+        .map_err(anyhow::Error::msg)?;
+        let status: String = database
+            .query_one(
+                "SELECT status FROM memory_dream_runs WHERE id = $1",
+                &[&orphan],
+            )?
+            .get(0);
+        if status != if native { "interrupted" } else { "running" } {
+            differences.push(format!("orphan after recovery (Native {native}): {status}"));
+        }
+        let (status, _) = records()?;
+        if status != if native { 422 } else { 503 } {
+            differences.push(format!(
+                "records after recovery (Native {native}): {status}"
+            ));
+        }
+        if native {
+            let served = request_with_headers(port, "POST", RECONCILE, &headers);
+            let shape = served.as_ref().map(|(status, body)| {
+                (*status, body["dry_run"] == true, body["storage_count"] == 1)
+            });
+            if shape != Some((200, true, true)) {
+                differences.push(format!("operator POST {RECONCILE} after recovery (status, dry_run, seeded row counted): {shape:?}"));
+            }
+        }
+        assert!(!root.path().join("backend-started").exists());
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+    Ok(())
+}
+
+fn memory_unavailable_flags(body: &Value, root: &FixtureRoot) -> [bool; 4] {
+    let public = body.to_string();
+    [
+        body["code"] == "memory_unavailable",
+        body.get("backend").is_some(),
+        public.contains("127.0.0.1"),
+        public.contains(root.path().to_string_lossy().as_ref()),
+    ]
+}
+
+fn memory_fixture_epoch() -> Value {
+    json!({
+        "desired_values": {},
+        "active_values": {},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+        "desired_bindings": {},
+        "active_bindings": {},
+    })
+}
+
+fn persist_fixture_epoch(
+    database: &mut postgres::Client,
+    root: &FixtureRoot,
+    state: &Value,
+) -> Result<()> {
+    let token = gobby_core::grant::deployment_token(root.path());
+    database.execute(
+        "INSERT INTO config_active_state (deployment_token, revision, state)
+         VALUES ($1, 1, $2::text::jsonb)",
+        &[&token, &state.to_string()],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn no_worker_native_memory_refuses_missing_active_config() -> Result<()> {
+    assert_eq!(
+        check_no_worker_memory_config("missing", None, false)?,
+        (503, 503, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn no_worker_native_memory_refuses_unreadable_active_config() -> Result<()> {
+    assert_eq!(
+        check_no_worker_memory_config("unreadable", Some(json!({"active_values": []})), false)?,
+        (503, 503, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn no_worker_native_memory_accepts_published_omitted_settings() -> Result<()> {
+    assert_eq!(
+        check_no_worker_memory_config("valid-omitted", Some(memory_fixture_epoch()), true)?,
+        (200, 201, 2)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "memory-recovery-fixture")]
+#[test]
+fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<()> {
+    for (label, state) in [
+        ("published", Some(memory_fixture_epoch())),
+        ("missing", None),
+        ("unreadable", Some(json!({"active_values": []}))),
+    ] {
+        let run = ready_database().context("dream recovery test requires the isolated hub")?;
+        let mut database = client(run.url())?;
+        seed(&mut database, true)?;
+        let project = Uuid::new_v4();
+        let orphan = Uuid::new_v4();
+        let memory = Uuid::new_v4();
+        database.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'dream recovery config fixture')",
+            &[&project],
+        )?;
+        database.execute(
+            "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
+            &[&orphan, &project],
+        )?;
+        database.execute(
+            "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'recovery memory fixture')",
+            &[&memory, &project],
+        )?;
+        let snapshot = |database: &mut postgres::Client| -> Result<(String, String, String)> {
+            let row = database.query_one(
+                "SELECT r.status, to_jsonb(r)::text, to_jsonb(m)::text
+                   FROM memory_dream_runs r CROSS JOIN memories m
+                  WHERE r.id = $1 AND m.id = $2",
+                &[&orphan, &memory],
+            )?;
+            Ok((row.get(0), row.get(1), row.get(2)))
+        };
+        let before = snapshot(&mut database)?;
+        assert_eq!(before.0, "running");
+        let root = memory_fixture_root(run.url(), true)?;
+        if let Some(state) = state {
+            persist_fixture_epoch(&mut database, &root, &state)?;
+        }
+        // Ordinary Serve has no dream recovery until CP-WAVE3-CUT.
+        // The existing workerless fixture gives this test that recovery slot.
+        let mut served = boot_with(&root, label, &fixture_path(), |command| {
+            command.arg("--memory-recovery");
+        });
+        assert!(wait_accept(&mut served, root.ports.http).accepted);
+        let published = label == "published";
+        // A corrupt row prevents routed logging from activating. A successful read of
+        // an absent row activates it even though the epoch remains unpublished.
+        let recovery_log = if label == "unreadable" {
+            served.stderr.clone()
+        } else {
+            root.path().join("logs/daemon.log")
+        };
+        wait_for_row_matching(&mut served, root.ports.http, BOOT_WAIT, |row| {
+            if published {
+                return row["restart_recovery_pending"] == false;
+            }
+            // Pending alone also describes a round that has not reached the step yet.
+            row["done"] == true
+                && row["restart_recovery_pending"] == true
+                && std::fs::read_to_string(&recovery_log).is_ok_and(|log| {
+                    log.contains(
+                        "recovery step memory_dream_reconcile failed: native recovery step failed",
+                    )
+                })
+        })
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("waiting for {label} dream recovery result"))?;
+        assert!(!root.path().join("backend-started").exists());
+        let after = snapshot(&mut database)?;
+        if published {
+            assert_eq!(after.0, "interrupted", "published recovery must run");
+        } else {
+            assert!(
+                after.1 == before.1,
+                "{label} recovery changed the orphan run"
+            );
+            assert!(after.2 == before.2, "{label} recovery changed its memory");
+        }
+    }
+    Ok(())
+}
+
+fn check_no_worker_memory_config(
+    label: &str,
+    state: Option<Value>,
+    usable: bool,
+) -> Result<(u16, u16, usize)> {
+    let run = ready_database().context("memory configuration test requires the isolated hub")?;
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let project = Uuid::new_v4();
+    let seeded = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'memory config fixture')",
+        &[&project],
+    )?;
+    database.execute(
+        "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'distinctive existing memory')",
+        &[&seeded, &project],
+    )?;
+    let body = json!({
+        "content": "distinctive config readiness fixture",
+        "rationale": "verify native memory readiness",
+        "project_id": project,
+    })
+    .to_string();
+    let search = format!("/api/memories/search?q=distinctive&project_id={project}");
+    let snapshot = |database: &mut postgres::Client| -> Result<Vec<String>> {
+        Ok(database
+            .query("SELECT to_jsonb(m)::text FROM memories m ORDER BY id", &[])?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect())
+    };
+    let initial = snapshot(&mut database)?;
+
+    let root = memory_fixture_root(run.url(), true)?;
+    if let Some(state) = state {
+        persist_fixture_epoch(&mut database, &root, &state)?;
+    }
+    let port = root.ports.http;
+    let mut served = boot(&root, label);
+    assert!(
+        wait_accept(&mut served, port).accepted,
+        "fixture did not accept HTTP"
+    );
+    wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+        row["restart_recovery_pending"] == false
+    })
+    .map_err(anyhow::Error::msg)?;
+    let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
+    let operator = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
+    let operator_json = format!("{operator}Content-Type: application/json\r\n");
+    let search_denied = get_with_headers(port, &search, "").context("anonymous search response")?;
+    let create_denied = request_with_body(
+        port,
+        "POST",
+        "/api/memories",
+        "Content-Type: application/json\r\n",
+        "{}",
+    )
+    .context("anonymous malformed create response")?;
+    for (status, response) in [search_denied, create_denied] {
+        assert_eq!(status, 401, "{label} anonymous request");
+        assert_ne!(response["code"], "memory_unavailable");
+    }
+
+    let (search_status, search_body) =
+        get_with_headers(port, &search, &operator).context("operator search response")?;
+    let (create_status, create_body) =
+        request_with_body(port, "POST", "/api/memories", &operator_json, &body)
+            .context("operator create response")?;
+    let (malformed_status, malformed_body) =
+        request_with_body(port, "POST", "/api/memories", &operator_json, "{}")
+            .context("operator malformed create response")?;
+    assert!(!root.path().join("backend-started").exists());
+    let after = snapshot(&mut database)?;
+    if usable {
+        assert_eq!(search_body["results"][0]["id"], json!(seeded));
+        assert_eq!(create_body["project_id"], json!(project));
+        assert_eq!(malformed_status, 422, "published config permits validation");
+    } else {
+        assert_eq!(
+            (
+                search_status,
+                memory_unavailable_flags(&search_body, &root),
+                create_status,
+                memory_unavailable_flags(&create_body, &root),
+                malformed_status,
+                memory_unavailable_flags(&malformed_body, &root),
+                after == initial,
+            ),
+            (
+                503,
+                [true, false, false, false],
+                503,
+                [true, false, false, false],
+                503,
+                [true, false, false, false],
+                true
+            ),
+            "{label} search, valid and malformed create, and unchanged durable state"
+        );
+    }
+    Ok((search_status, create_status, after.len()))
+}
+
+fn memory_maintenance_agent(
+    database: &mut postgres::Client,
+    project: Uuid,
+    signing_key: &[u8],
+) -> Result<String> {
+    let session = Uuid::new_v4();
+    let run = Uuid::new_v4();
+    let machine = id(MACHINE_ID);
+    database.execute(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+         VALUES ($1, $2, $3, 'codex', $4, 'active')",
+        &[&session, &session.to_string(), &machine, &project],
+    )?;
+    database.execute(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                 provider, prompt, status, started_at)
+         VALUES ($1, $2, $3, $3, 'codex', 'synthetic prompt', 'running', now())",
+        &[&run, &machine, &session],
+    )?;
+    database.execute(
+        "UPDATE sessions SET agent_run_id = $1, agent_depth = 1 WHERE id = $2",
+        &[&run, &session],
+    )?;
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    let token = mint_agent_token(
+        signing_key,
+        &AgentTokenClaims {
+            session_id: &session.to_string(),
+            project_id: &project.to_string(),
+            machine_id: MACHINE_ID,
+            iat: now,
+            exp: now + 3600,
+            agent_run_id: Some(&run.to_string()),
+            managed_execution_id: None,
+            kind: Some("agent_run"),
+        },
+    );
+    Ok(format!(
+        "Authorization: Bearer {token}\r\nX-Gobby-Caller-Project-Id: {project}\r\n\
+         X-Gobby-Session-Id: {session}\r\nX-Gobby-Agent-Run-Id: {run}\r\n"
+    ))
+}
+
+fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
+    let root = FixtureRoot::new(url);
+    if native {
+        let path = root.bootstrap_path();
+        let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        bootstrap["front_door"]["routes"]["memory"] = "native".into();
+        std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
+    }
+    Ok(root)
+}
+
+#[test]
+fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
+    let Some(run) = ready_database() else {
+        anyhow::bail!("memory retention test requires the isolated hub");
+    };
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let project = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
+        &[&project],
+    )?;
+    let mut window = BOOT_WAIT;
+    for native in [true, false] {
+        let expired = Uuid::new_v4();
+        database.execute(
+            "INSERT INTO memories (id, project_id, content, dream_action, deleted_at)
+             VALUES ($1, $2, 'expired memory', 'delete', now() - interval '365 days')",
+            &[&expired, &project],
+        )?;
+        let root = memory_fixture_root(run.url(), native)?;
+        let started = Instant::now();
+        let mut served = boot(&root, "memory-retention-composition");
+        let port = root.ports.http;
+        let mut purged = || {
+            database
+                .query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])
+                .expect("read the isolated retention fixture")
+                .is_none()
+        };
+        let mut recovered = false;
+        let result = wait_for_row_matching(
+            &mut served,
+            port,
+            window.saturating_sub(started.elapsed()),
+            |row| {
+                recovered |= row["restart_recovery_pending"] == false;
+                recovered && purged()
+            },
+        );
+        if native {
+            assert!(
+                result.is_ok(),
+                "Native did not purge the due row: {result:?}"
+            );
+            let boot_to_purge = started.elapsed();
+            window = (boot_to_purge * 2).max(boot_to_purge + Duration::from_secs(2));
+        } else {
+            assert!(served.exited().is_none(), "{}", served.stderr());
+            assert!(recovered, "Proxy startup did not recover: {result:?}");
+            assert!(result.is_err() && !purged(), "Proxy purged the due row");
+        }
+    }
     Ok(())
 }
 
@@ -1486,7 +2023,7 @@ fn wait_for_row_matching(
     boot: &mut Boot,
     port: u16,
     within: Duration,
-    matches: impl Fn(&Value) -> bool,
+    mut matches: impl FnMut(&Value) -> bool,
 ) -> Result<Value, String> {
     let started = Instant::now();
     let mut seen: Vec<String> = Vec::new();

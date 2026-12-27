@@ -10,6 +10,7 @@ use std::{
 };
 
 use gobby_core::{
+    family::{ConfigEpoch, Extensions},
     mcp::{ToolCaller, ToolContext},
     route_family::RouteFamily,
 };
@@ -17,7 +18,7 @@ use gobby_memory::{BackupFixtureError, MemoryFamily};
 use gobby_test_support::database::{RunDatabase, new_run_suffix};
 use serde_json::{Value, json};
 
-use super::{MEMORY, PROJECT, context, database, execute, get, pool};
+use super::{MEMORY, PROJECT, context, context_at_home, database, execute, get, pool};
 
 pub(super) struct BackupFile(PathBuf);
 
@@ -63,6 +64,160 @@ fn backup_tool_caller() -> ToolContext {
         }),
         ..ToolContext::default()
     }
+}
+
+#[tokio::test]
+async fn served_backup_and_restore_refuse_without_an_active_epoch() {
+    let results = check_served_backup_config(ConfigEpoch::unpublished(), false).await;
+    assert_eq!(
+        results.map(|result| result["success"].as_bool()),
+        [Some(false); 2]
+    );
+}
+
+#[tokio::test]
+async fn served_backup_and_restore_refuse_a_malformed_enabled_value() {
+    let results = check_served_backup_config(
+        ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(serde_json::Map::from_iter([(
+                "memory_backup.enabled".into(),
+                json!("malformed"),
+            )])),
+        },
+        false,
+    )
+    .await;
+    assert_eq!(
+        results.map(|result| result["success"].as_bool()),
+        [Some(false); 2]
+    );
+}
+
+#[tokio::test]
+async fn served_backup_and_restore_use_defaults_in_a_published_epoch() {
+    let [backup, restore] = check_served_backup_config(
+        ConfigEpoch {
+            revision: 1,
+            active_values: Arc::default(),
+        },
+        true,
+    )
+    .await;
+    assert_eq!(
+        (backup["backed_up"].as_u64(), restore["restored"].as_u64()),
+        (Some(1), Some(1))
+    );
+}
+
+async fn check_served_backup_config(epoch: ConfigEpoch, usable: bool) -> [Value; 2] {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let pool = pool(db.url());
+    let home = BackupFile::new();
+    let checkout = BackupFile::new();
+    let source = checkout.0.join(".gobby/memories.jsonl");
+    let target = home.0.join("backups").join(PROJECT).join("memories.jsonl");
+    let incoming_id = uuid::Uuid::new_v4().to_string();
+    let source_contents = format!("{}\n", incoming(&incoming_id, "isolated restore source"));
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, &source_contents).unwrap();
+    let user = uuid::Uuid::new_v4().to_string();
+    let machine = uuid::Uuid::new_v4().to_string();
+    let client = pool.get().await.unwrap();
+    client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1::text::uuid, $2, 'backup-config-fixture', 'fixture')",
+            &[&user, &format!("{user}@example.test")],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+         VALUES ($1::text::uuid, 'backup-config-fixture', $2::text::uuid)",
+            &[&machine, &user],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO project_checkouts (project_id, machine_id, root_path)
+         VALUES ($1::text::uuid, $2::text::uuid, $3)",
+            &[&PROJECT, &machine, &checkout.0.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO memories (id, project_id, content)
+         VALUES ($1::text::uuid, $2::text::uuid, 'isolated backup fixture')",
+            &[&MEMORY, &PROJECT],
+        )
+        .await
+        .unwrap();
+    drop(client);
+
+    let context = context_at_home(Arc::clone(&pool), epoch, Extensions::new(), home.0.clone());
+    let family = MemoryFamily::serve_records(false);
+    RouteFamily::<()>::start(&family, &context).await.unwrap();
+    let caller = ToolContext {
+        machine_id: Some(machine),
+        caller: Some(ToolCaller::ApiKey { user_id: user }),
+        ..backup_tool_caller()
+    };
+    let snapshot = async || -> String {
+        let client = pool.get().await.unwrap();
+        client
+            .query_one(
+                "SELECT jsonb_agg(to_jsonb(m) ORDER BY id)::text FROM memories m",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let before = snapshot().await;
+    let backup = family
+        .write_tool_fixture("backup_memories", &caller, json!({}))
+        .await
+        .unwrap();
+    let restore = family
+        .write_tool_fixture("restore_memories", &caller, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(source).unwrap(), source_contents);
+    if usable {
+        let exported: Value = serde_json::from_str(&fs::read_to_string(target).unwrap()).unwrap();
+        assert_eq!(exported["id"], MEMORY);
+        let after: Vec<Value> = serde_json::from_str(&snapshot().await).unwrap();
+        assert_eq!(after.len(), 2);
+        assert!(
+            after
+                .iter()
+                .any(|row| row["id"] == incoming_id && row["project_id"] == PROJECT)
+        );
+    } else {
+        assert_eq!(
+            snapshot().await,
+            before,
+            "backup or restore changed durable state"
+        );
+        assert!(
+            !target.exists(),
+            "backup created a file before config was usable"
+        );
+        for (name, result) in [("backup", &backup), ("restore", &restore)] {
+            assert!(
+                result["error"]
+                    .as_str()
+                    .is_some_and(|error| error.to_ascii_lowercase().contains("config")),
+                "{name} did not identify configuration readiness"
+            );
+        }
+    }
+    [backup, restore]
 }
 
 #[tokio::test]

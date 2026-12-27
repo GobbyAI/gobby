@@ -15,7 +15,11 @@ mod rebuild;
 #[path = "maintenance/reindex.rs"]
 mod reindex;
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use axum::Router;
 use gobby_core::{family::FamilyContext, postgres_pool::FenceCapture};
@@ -32,6 +36,7 @@ use crate::{
         VectorRepairError, mark_recreated, rebuild_links, reconcile_vector, repair_vector,
     },
 };
+pub(crate) use http::{invalidate_claims, invalidate_router};
 
 /// Points deleted under one confirmation. A lease lost after it costs at most this many.
 const DELETE_BATCH: usize = 500;
@@ -56,7 +61,9 @@ pub struct MaintenanceCoordination {
     graph_exclusion: Arc<tokio::sync::Mutex<()>>,
 }
 
-struct Maintenance {
+pub(crate) type MaintenanceBinding = Arc<OnceLock<Arc<Maintenance>>>;
+
+pub(crate) struct Maintenance {
     store: MemoryStore,
     context: FamilyContext,
     jobs: Arc<Jobs>,
@@ -65,7 +72,7 @@ struct Maintenance {
 }
 
 impl Maintenance {
-    fn new(context: &FamilyContext) -> Option<Arc<Self>> {
+    pub(crate) fn new(context: &FamilyContext) -> Option<Arc<Self>> {
         let store = MemoryStore::new(context.serve_pool()?, context.clone());
         let coordination = context
             .extension::<MaintenanceCoordination>()

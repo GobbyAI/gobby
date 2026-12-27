@@ -52,6 +52,7 @@ use tower::ServiceExt;
 
 const PROJECT: &str = "00000000-0000-4000-8000-0000000000a1";
 const FOREIGN_PROJECT: &str = "00000000-0000-4000-8000-0000000000b1";
+const INVALIDATE: &str = "/api/memories/invalidate";
 const REBUILD: &str = "/api/memories/graph/rebuild";
 const REBUILD_STATUS: &str = "/api/memories/graph/rebuild/status";
 const OWN_MEMORY: &str = "00000000-0000-4000-8000-000000000001";
@@ -271,6 +272,78 @@ async fn answer(response: Response) -> (StatusCode, Value) {
         parts.status,
         serde_json::from_slice(&bytes).expect("memory JSON response"),
     )
+}
+
+#[test]
+fn native_serve_claims_only_post_for_invalidate() {
+    let native = MemoryFamily::serve_records(true);
+    let proxy = MemoryFamily::serve_records(false);
+    let native: &dyn RouteFamily<()> = &native;
+    let proxy: &dyn RouteFamily<()> = &proxy;
+    let (get, _) = Request::get(INVALIDATE).body(()).unwrap().into_parts();
+    let (post, _) = Request::post(INVALIDATE).body(()).unwrap().into_parts();
+
+    assert!(!native.claims(&get));
+    assert!(!proxy.claims(&post));
+    assert!(
+        native.claims(&post),
+        "Native serve must own POST invalidate before readiness"
+    );
+}
+
+#[tokio::test]
+async fn native_serve_invalidate_checks_operator_before_readiness() {
+    let family = MemoryFamily::serve_records(true);
+    let family: &dyn RouteFamily<()> = &family;
+    let router = family.router();
+    let path = format!("{INVALIDATE}?project_id={PROJECT}&project_id={FOREIGN_PROJECT}");
+    for (label, caller, expected_status, expected_code) in [
+        (
+            "anonymous",
+            Admission::Unauthenticated,
+            StatusCode::UNAUTHORIZED,
+            "missing_auth",
+        ),
+        (
+            "agent",
+            agent_caller(),
+            StatusCode::UNAUTHORIZED,
+            "route_not_permitted",
+        ),
+        (
+            "confined browser",
+            confined_browser(),
+            StatusCode::FORBIDDEN,
+            "browser_authority_refused",
+        ),
+        (
+            "break-glass operator",
+            Admission::Admitted(Caller::BreakGlass),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory_unavailable",
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(&path)
+                    .extension(caller)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status, "{label} status");
+        let (_, body) = answer(response).await;
+        assert_eq!(body["code"], expected_code, "{label} response code");
+        if expected_status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(
+                body,
+                json!({"code": "memory_unavailable", "detail": "Memory service unavailable"}),
+                "{label} response body"
+            );
+        }
+    }
 }
 
 async fn retained_job(router: &Router, job_id: &str) -> Value {
@@ -958,7 +1031,6 @@ mod internal_errors_are_safe_and_waived {
     const FIXTURE_PASSWORD: &str = "mem2-test-only";
     const REINDEX: &str = "/api/memories/embeddings/reindex";
     const RECONCILE: &str = "/api/memories/reconcile";
-    const INVALIDATE: &str = "/api/memories/invalidate";
 
     enum ReadSource {
         Memories,

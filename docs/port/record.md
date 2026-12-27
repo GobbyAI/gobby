@@ -11280,3 +11280,7 @@ Before publishing discovered tool inventory, verify that the connection spec gen
 - Before activating dormant hub launch, put its worker call under a bounded exchange and reconcile `InDoubt` without respawning. A written launch can outlive the caller deadline.
 
 The agents cut binds the native completion port once during startup, before families, listeners or workers serve. It keeps that binding for the lifetime of the daemon. Before activation, verify a handoff whose old worker call was still in flight when the new daemon delivered the same run, asserting one delivery and no second wake.
+
+### Native memory binding (#27473)
+
+Python dream status returns the stored run options and exposes the saved planner profile and candidates on Rust-written runs, while Rust omits the internal `_admitted_planner` field from public dream responses.

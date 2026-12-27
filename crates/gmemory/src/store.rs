@@ -143,6 +143,10 @@ impl MemoryStore {
         &self.pool
     }
 
+    pub(crate) fn family_context(&self) -> &FamilyContext {
+        &self.context
+    }
+
     pub(crate) fn lease_state(&self) -> Option<LeaseState> {
         self.context.lease_state()
     }

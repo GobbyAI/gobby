@@ -401,6 +401,17 @@ where
             supervisor.worker_ops(),
             broker.clone(),
         );
+        let memory_http_native = bootstrap.front_door.routes.get("memory") == Some(&RouteBackend::Native);
+        let memory_mcp_native = native_tools.iter().any(|key| {
+            matches!(key.server.as_str(), "gobby-memory" | "gobby-review-learning")
+        });
+        let bind_memory = memory_http_native || memory_mcp_native;
+        #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+        let bind_memory = bind_memory && !matches!(fixture, Some(ServeFixture::MemoryRecords));
+        if bind_memory {
+            let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(memory_http_native)));
+            extensions.insert(mcp::registry_hook::ServeMemory(memory));
+        }
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -617,6 +628,10 @@ where
             families,
             &bootstrap.front_door.routes,
         );
+        let mut lifecycle_routes = bootstrap.front_door.routes.clone();
+        if bind_memory {
+            lifecycle_routes.insert("memory".to_owned(), RouteBackend::Native);
+        }
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -627,7 +642,7 @@ where
                 prepare: crate::family_start::PrepareInputs {
                     serve_pool: Some(Arc::clone(&pool)),
                     home: home.to_owned(),
-                    routes: bootstrap.front_door.routes.clone(),
+                    routes: lifecycle_routes,
                     publisher: Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
                     backend: Some(state.backend.clone()),
                     lease: state.lease_state.clone(),
