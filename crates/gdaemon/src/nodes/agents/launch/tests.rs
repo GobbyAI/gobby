@@ -929,7 +929,8 @@ fn private_stdin_wrapper_child(home: &Path) -> ! {
         .arg(&input)
         .current_dir(home);
     if let Err(reason) = exec_with_private_stdin(&input, &mut child) {
-        eprintln!("{reason}");
+        use std::io::Write as _;
+        writeln!(std::io::stderr().lock(), "{reason}").expect("write wrapper diagnostic");
         std::process::exit(1);
     }
     panic!("wrapper returned without replacing the process");
