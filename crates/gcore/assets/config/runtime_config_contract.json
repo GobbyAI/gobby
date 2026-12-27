@@ -2634,6 +2634,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 50,
+      "description": "Maximum milliseconds to wait for native shell output to close after stopping",
+      "key": "cron.shell_pipe_drain_grace_ms",
+      "machineExport": false,
+      "namespace": "cron",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 120,
       "description": "Additional grace before running cron records are considered stale",
       "key": "cron.stale_run_grace_seconds",

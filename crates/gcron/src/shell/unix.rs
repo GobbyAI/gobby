@@ -93,6 +93,8 @@ pub(super) async fn run(
     files: &OutputFiles,
     run_id: Uuid,
     mut stop: watch::Receiver<bool>,
+    drain_grace: Duration,
+    stop_deadline: watch::Receiver<Option<std::time::Instant>>,
 ) -> Result<ShellResult, DomainError> {
     if *stop.borrow() {
         return Err(cancelled());
@@ -110,12 +112,13 @@ pub(super) async fn run(
         ShellTimeout::Unlimited => (None, None),
         ShellTimeout::InvalidType(kind) => (None, Some(End::InvalidTimeout(kind))),
     };
-    let (interrupt_reader, reader_stop) = watch::channel(false);
+    let (interrupt_reader, reader_stop) = watch::channel(None);
     let capture_files = files.clone();
     let input = PipeInput {
         reader,
         runtime: Handle::current(),
         stop: reader_stop,
+        stop_deadline,
         drain: PipeDrain::Reading,
     };
     let mut captured = tokio::task::spawn_blocking(move || capture_files.capture(run_id, input));
@@ -154,7 +157,8 @@ pub(super) async fn run(
     let capture = match capture {
         Some(result) => result,
         None => {
-            interrupt_reader.send_replace(true);
+            // Start the grace here so queued capture work uses the same deadline.
+            interrupt_reader.send_replace(Some(Instant::now() + drain_grace));
             captured
                 .await
                 .map_err(internal)
@@ -301,13 +305,14 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
 struct PipeInput {
     reader: Receiver,
     runtime: Handle,
-    stop: watch::Receiver<bool>,
+    stop: watch::Receiver<Option<Instant>>,
+    stop_deadline: watch::Receiver<Option<std::time::Instant>>,
     drain: PipeDrain,
 }
 
 enum PipeDrain {
     Reading,
-    Buffered(usize),
+    Buffered { remaining: usize, deadline: Instant },
     Incomplete,
 }
 
@@ -321,17 +326,27 @@ impl Read for PipeInput {
             let received = self.runtime.block_on(async {
                 tokio::select! {
                     biased;
-                    _ = self.stop.wait_for(|stopping| *stopping) => None,
-                    result = self.reader.read(buffer) => Some(result),
+                    result = self.stop.wait_for(Option::is_some) => {
+                        Err(result.ok().and_then(|deadline| *deadline).unwrap_or_else(Instant::now))
+                    }
+                    result = self.reader.read(buffer) => Ok(result),
                 }
             });
-            if let Some(received) = received {
-                return received;
-            }
+            let deadline = match received {
+                Ok(received) => return received,
+                Err(deadline) => deadline,
+            };
             let available = rustix::io::ioctl_fionread(&self.reader)?;
-            self.drain = PipeDrain::Buffered(usize::try_from(available).map_err(io::Error::other)?);
+            self.drain = PipeDrain::Buffered {
+                remaining: usize::try_from(available).map_err(io::Error::other)?,
+                deadline,
+            };
         }
-        let PipeDrain::Buffered(remaining) = &mut self.drain else {
+        let PipeDrain::Buffered {
+            remaining,
+            deadline,
+        } = &mut self.drain
+        else {
             return Err(pipe_still_open());
         };
         if *remaining != 0 {
@@ -344,7 +359,8 @@ impl Read for PipeInput {
         let count = self.runtime.block_on(read_stopped_pipe_tail(
             &mut self.reader,
             &mut buffer[..1],
-            Instant::now(),
+            *deadline,
+            &mut self.stop_deadline,
         ))?;
         if count != 0 {
             self.drain = PipeDrain::Incomplete;
@@ -356,12 +372,42 @@ impl Read for PipeInput {
 async fn read_stopped_pipe_tail(
     reader: &mut Receiver,
     byte: &mut [u8],
-    _deadline: Instant,
+    deadline: Instant,
+    stop_deadline: &mut watch::Receiver<Option<std::time::Instant>>,
 ) -> io::Result<usize> {
     match read(reader.as_raw_fd(), byte) {
-        Ok(count) => Ok(count),
-        Err(Errno::EAGAIN) => Err(pipe_still_open()),
-        Err(error) => Err(error.into()),
+        Ok(count) => return Ok(count),
+        Err(Errno::EAGAIN) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let now = Instant::now();
+    if now >= deadline
+        || stop_deadline
+            .borrow()
+            .is_some_and(|stop| now >= Instant::from_std(stop))
+    {
+        return Err(pipe_still_open());
+    }
+    tokio::select! {
+        biased;
+        () = sleep_until(deadline) => Err(pipe_still_open()),
+        () = wait_for_stop_bound(stop_deadline) => Err(pipe_still_open()),
+        result = reader.read(byte) => result,
+    }
+}
+
+async fn wait_for_stop_bound(stop_deadline: &mut watch::Receiver<Option<std::time::Instant>>) {
+    loop {
+        let deadline = stop_deadline.borrow_and_update().map(Instant::from_std);
+        tokio::select! {
+            biased;
+            () = wait_for_deadline(deadline) => return,
+            result = stop_deadline.changed() => {
+                if result.is_err() {
+                    return wait_for_deadline(deadline).await;
+                }
+            }
+        }
     }
 }
 
@@ -486,13 +532,14 @@ mod tests {
         let expected = b"provable buffered output";
         writer.write_all(expected)?;
         let reader = Receiver::from_owned_fd(reader.into())?;
-        let (_stop, stop) = watch::channel(true);
+        let (_stop, stop) = watch::channel(Some(Instant::now()));
         let runtime = Handle::current();
         let (buffered, result) = tokio::task::spawn_blocking(move || {
             let mut input = PipeInput {
                 reader,
                 runtime,
                 stop,
+                stop_deadline: watch::channel(None).1,
                 drain: PipeDrain::Reading,
             };
             let mut buffered = Vec::new();
@@ -513,7 +560,8 @@ mod tests {
         let mut reader = Receiver::from_owned_fd(reader.into())?;
         let mut byte = [0];
         let deadline = Instant::now() + Duration::from_secs(5);
-        let read = read_stopped_pipe_tail(&mut reader, &mut byte, deadline);
+        let mut stop_deadline = watch::channel(None).1;
+        let read = read_stopped_pipe_tail(&mut reader, &mut byte, deadline, &mut stop_deadline);
         tokio::pin!(read);
 
         let first_poll =
@@ -537,7 +585,13 @@ mod tests {
         let mut reader = Receiver::from_owned_fd(reader.into())?;
         let mut byte = [0];
         let budget = Duration::from_millis(50);
-        let read = read_stopped_pipe_tail(&mut reader, &mut byte, Instant::now() + budget);
+        let mut stop_deadline = watch::channel(None).1;
+        let read = read_stopped_pipe_tail(
+            &mut reader,
+            &mut byte,
+            Instant::now() + budget,
+            &mut stop_deadline,
+        );
         tokio::pin!(read);
         let first_poll =
             std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await;
@@ -552,27 +606,81 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn lease_loss_shortens_an_open_pipe_wait_to_the_stop_bound() -> io::Result<()> {
+        let (reader, _writer) = io::pipe()?;
+        let mut reader = Receiver::from_owned_fd(reader.into())?;
+        let mut byte = [0];
+        let (limit, mut stop_deadline) = watch::channel(None);
+        let started = Instant::now();
+        let read = read_stopped_pipe_tail(
+            &mut reader,
+            &mut byte,
+            started + Duration::from_millis(250),
+            &mut stop_deadline,
+        );
+        tokio::pin!(read);
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending());
+
+        let bound = started + Duration::from_millis(10);
+        limit.send_replace(Some(bound.into_std()));
+        let error = tokio::time::timeout_at(bound + Duration::from_millis(2), read)
+            .await
+            .expect("pipe wait ends within the stop deadline")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "cron pipe outlived process teardown");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_pipe_grace_probes_without_waiting() -> io::Result<()> {
+        let (reader, writer) = io::pipe()?;
+        let mut reader = Receiver::from_owned_fd(reader.into())?;
+        let mut byte = [0];
+        let mut stop_deadline = watch::channel(None).1;
+        let now = Instant::now();
+        let error = read_stopped_pipe_tail(&mut reader, &mut byte, now, &mut stop_deadline)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(Instant::now(), now);
+        drop(writer);
+        assert_eq!(
+            read_stopped_pipe_tail(&mut reader, &mut byte, now, &mut stop_deadline).await?,
+            0
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stopped_pipe_keeps_only_one_byte_written_after_the_snapshot() -> io::Result<()> {
         let (reader, mut writer) = io::pipe()?;
         let reader = Receiver::from_owned_fd(reader.into())?;
-        let (_stop, stop) = watch::channel(true);
+        let (_stop, stop) = watch::channel(Some(Instant::now()));
         let runtime = Handle::current();
         let (buffered, result) = tokio::task::spawn_blocking(move || {
             let mut input = PipeInput {
                 reader,
                 runtime,
                 stop,
-                drain: PipeDrain::Buffered(0),
+                stop_deadline: watch::channel(None).1,
+                drain: PipeDrain::Buffered {
+                    remaining: 0,
+                    deadline: Instant::now() + Duration::from_millis(50),
+                },
             };
             writer.write_all(b"late bytes")?;
-            let mut buffered = Vec::new();
-            let result = input.read_to_end(&mut buffered);
-            Ok::<_, io::Error>((buffered, result))
+            let mut buffered = [0; 16];
+            let count = input.read(&mut buffered)?;
+            writer.write_all(b"still writing")?;
+            let result = input.read(&mut buffered[count..]);
+            Ok::<_, io::Error>((buffered, count, result))
         })
         .await
         .map_err(io::Error::other)??;
-        assert_eq!(buffered, b"l");
+        assert_eq!(&buffered[..count], b"l");
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         Ok(())
     }
