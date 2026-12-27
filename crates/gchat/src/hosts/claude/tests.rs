@@ -34,7 +34,8 @@ use crate::wire::{HistoryMessage, decode_optional_fields};
 use crate::ws_config::{ChatMode, LiveConfig};
 use crate::ws_heartbeat::ChatRuntime;
 use crate::ws_turn::{
-    TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
+    PreparationSelection, TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest,
+    TurnSession,
 };
 
 mod endpoints;
@@ -675,6 +676,29 @@ impl TurnHost for Recorder {
         self.hosts.prepare(request)
     }
 
+    fn prepare_with_host_status<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+    ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
+        self.hosts.prepare_with_host_status(request)
+    }
+
+    fn prepare_with_effort<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        effort: Option<&'a str>,
+    ) -> BoxFut<'a, Result<(TurnSession, bool), String>> {
+        self.hosts.prepare_with_effort(request, effort)
+    }
+
+    fn switch_turn_model<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.hosts.switch_turn_model(target, model)
+    }
+
     fn stream<'a>(
         &'a self,
         request: &'a TurnRequest,
@@ -699,6 +723,24 @@ impl TurnHost for Recorder {
 
     fn live_model(&self, target: &TurnIdentity) -> Option<String> {
         self.hosts.live_model(target)
+    }
+
+    fn preparation_selection(&self, target: &TurnIdentity) -> Option<PreparationSelection> {
+        self.hosts.preparation_selection(target)
+    }
+
+    fn cancel_preparation<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        selection: Option<&'a PreparationSelection>,
+        configuration_changed: bool,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.hosts
+            .cancel_preparation(target, selection, configuration_changed)
+    }
+
+    fn publish_preparation_model(&self, target: &TurnIdentity, model: &str) {
+        self.hosts.publish_preparation_model(target, model);
     }
 
     fn tool_policy(&self, target: &TurnIdentity) -> TurnPolicy {

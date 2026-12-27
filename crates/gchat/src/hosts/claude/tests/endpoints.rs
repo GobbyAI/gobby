@@ -349,6 +349,50 @@ async fn a_stop_ends_a_switch_that_loads_a_model() {
     assert_eq!(rig.models(), ["old", "old"]);
 }
 
+/// The user's own way: a message that selects the endpoint model, then the Stop button.
+#[tokio::test]
+async fn a_stop_from_the_browser_ends_a_message_that_loads_a_model() {
+    let rig = Rig::new(TURNS);
+    rig.turn("first").await;
+    rig.fake.state().script.prepare_held = true;
+    let message = json!({
+        "type": "chat_message", "conversation_id": ID, "request_id": "switched",
+        "content": "hello", "model": "endpoint:one/a",
+    });
+    let message = rig.runtime.handle(&rig.connection, "chat_message", message);
+    let stop = async {
+        assert!(rig.prepares("endpoint:one/a").await);
+        let stopped = tokio::time::timeout(PROMPT, rig.send("stop_chat", "stop")).await;
+        // A preparation that outlives the stop would go on from here.
+        rig.fake.release_prepare.notify_one();
+        stopped
+    };
+    let (sent, stopped) = tokio::join!(message, stop);
+    sent.unwrap();
+    assert_eq!(stopped, Ok(()), "the stop does not wait");
+    assert_eq!(rig.live_model().as_deref(), Some("old"));
+
+    rig.fake.state().script.prepare_held = false;
+    let second = rig.turn("second").await;
+    assert_eq!(second["done"], true);
+    assert_ne!(second["interrupted"], true);
+    let frames = rig.frames();
+    let ends: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["request_id"] == "switched")
+        .collect();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0]["done"], true);
+    assert_eq!(ends[0]["interrupted"], true);
+    assert_eq!(rig.results(), [None, None]);
+    // The stopped message reached no process.
+    assert_eq!(rig.logged("prompt").len(), 2);
+    // The switch had taken the first process, so the old model runs in a new one.
+    assert_eq!(rig.models(), ["old", "old"]);
+    assert!(rig.changes().is_empty());
+    assert_eq!(rig.live_model().as_deref(), Some("old"));
+}
+
 #[tokio::test]
 async fn a_caller_that_goes_away_ends_the_switch() {
     let rig = Rig::new(TURNS);
