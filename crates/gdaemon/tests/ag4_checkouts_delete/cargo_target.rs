@@ -26,6 +26,7 @@ fn arguments(fixture: &Fixture) -> Value {
 }
 
 async fn mark_expired(fixture: &Fixture) -> Result<()> {
+    let _fence_owner = crate::ag4_checkouts_fence::arm(&fixture._database, &fixture.pool).await?;
     let conn = fixture.pool.get().await?;
     conn.execute(
         "UPDATE worktrees SET status='merged', base_branch='main', task_id=$2,
