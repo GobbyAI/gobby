@@ -1,0 +1,102 @@
+use super::*;
+
+const SPEC: &str = include_str!("../../../../tests/contracts/fixtures/mcp/openapi_spec.json");
+
+#[derive(Default)]
+struct AfterReplies(std::sync::Mutex<Vec<Value>>);
+
+impl PostDispatch for AfterReplies {
+    fn after<'a>(
+        &'a self,
+        _context: &'a CallContext,
+        _call: &'a CanonicalCall,
+        result: &'a Value,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move { self.0.lock().unwrap().push(result.clone()) })
+    }
+}
+
+#[tokio::test]
+async fn the_gateway_repairs_only_declared_successful_replies() -> Result<()> {
+    let world = World::new().await?;
+    let peer = Arc::new(Peer::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/rpc", listener.local_addr()?);
+    let app = Router::new().fallback(handle).with_state(peer);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let spec = world.home.path().join("response-spec.json");
+    tokio::fs::write(&spec, SPEC).await?;
+    let template = Uuid::from_u128(904);
+    let id = world.server(SERVER, "http", Some(&url)).await?;
+    let pool = world.db.get().await?;
+    pool.execute(
+        "INSERT INTO mcp_server_templates (id, name, project_id, definition, definition_hash) \
+         VALUES ($1, 'repair-fixture', $2, $3, 'repair-fixture')",
+        &[&template, &PROJECT, &json!({"output_repair": true})],
+    )
+    .await?;
+    pool.execute(
+        "UPDATE mcp_servers SET template_id = $1 WHERE id = $2",
+        &[&template, &id],
+    )
+    .await?;
+    drop(pool);
+    let after = Arc::new(AfterReplies::default());
+    let entry = world.entry_with_post_dispatch(true, after.clone());
+    let mut replies = Vec::new();
+    for (mode, null_policy, source, tool) in [
+        ("off", "drop", spec.as_path(), "get_item"),
+        ("strict", "drop", spec.as_path(), "get_item"),
+        ("repair", "drop", spec.as_path(), "get_item"),
+        ("repair", "empty", spec.as_path(), "get_item"),
+        ("repair", "drop", spec.as_path(), "get_item_failure"),
+        ("repair", "drop", world.home.path(), "get_item"),
+    ] {
+        let values = json!({
+            "output_validation": mode,
+            "repair_null_policy": null_policy,
+            "spec_path": source,
+        });
+        world
+            .db
+            .get()
+            .await?
+            .execute(
+                "UPDATE mcp_servers SET template_values = $1 WHERE id = $2",
+                &[&values, &id],
+            )
+            .await?;
+        let answer = call(
+            &entry,
+            PROJECT,
+            SERVER,
+            tool,
+            json!({}),
+            None,
+            WAIT.as_secs_f64(),
+        )
+        .await;
+        assert!(matches!(answer.form, RestForm::ToolResult));
+        replies.push(answer.result);
+    }
+    world.backend.shutdown().await;
+    server.abort();
+    let [off, strict, dropped, empty, error, fall_open] = replies.as_slice() else {
+        unreachable!("test collects one reply per case");
+    };
+    assert_eq!(serde_json::to_vec(off)?, serde_json::to_vec(strict)?);
+    assert_eq!(serde_json::to_vec(off)?, serde_json::to_vec(fall_open)?);
+    assert_eq!(error["isError"], true);
+    assert_eq!(error["structuredContent"], off["structuredContent"]);
+    assert!(
+        dropped["structuredContent"].get("label").is_none(),
+        "declared repair did not drop a null string"
+    );
+    assert_eq!(empty["structuredContent"]["label"], "");
+    assert_eq!(
+        dropped["structuredContent"]["schema_deviations"][0]["path"],
+        "$.label"
+    );
+    assert_eq!(*after.0.lock().unwrap(), replies);
+    Ok(())
+}

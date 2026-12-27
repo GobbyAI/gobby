@@ -66,6 +66,9 @@ struct Peer {
     calls: AtomicUsize,
     list_started: Notify,
     list_released: Notify,
+    call_started: Notify,
+    initialized: AtomicUsize,
+    oauth_requests: AtomicUsize,
     late_id: Mutex<Option<Value>>,
     late_started: Notify,
     late_sent: Notify,
@@ -117,6 +120,20 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
     let wire_auth = path == "/wire-auth";
     let hang_connect = path == "/held-connect";
     let redact = path == "/redact";
+    if path == "/oauth-fixture" {
+        peer.oauth_requests.fetch_add(1, Ordering::Relaxed);
+        if !request
+            .headers()
+            .get("authorization")
+            .is_some_and(|value| value == oauth::FAKE_BEARER)
+        {
+            return response(
+                StatusCode::UNAUTHORIZED,
+                "text/plain",
+                "fixture token missing",
+            );
+        }
+    }
     if redact
         && !request
             .headers()
@@ -168,6 +185,7 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
             ));
         }
         Some("initialize") => {
+            peer.initialized.fetch_add(1, Ordering::Relaxed);
             answer["result"] = json!({
                 "protocolVersion": message["params"]["protocolVersion"],
                 "serverInfo": {"name": "local-test-peer", "version": "0.0.0"},
@@ -203,6 +221,14 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
                         answer.to_string(),
                     ));
                 }
+                Some("get_item" | "get_item_failure") => {
+                    let is_error = message["params"]["name"] == "get_item_failure";
+                    answer["result"] = json!({
+                        "content": [{"type": "text", "text": "{\"id\": 1, \"label\": null}"}],
+                        "structuredContent": {"id": 1, "label": null},
+                        "isError": is_error
+                    });
+                }
                 Some("success" | "application_error") if redact => {
                     let is_error = message["params"]["name"] == "application_error";
                     answer["result"] = json!({
@@ -216,7 +242,10 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
                         json!({"code": -32000, "message": RAW_DETAIL, "data": RAW_DETAIL});
                 }
                 Some("hang") if legacy => return response(StatusCode::ACCEPTED, "text/plain", ""),
-                Some("hang") => return std::future::pending().await,
+                Some("hang") => {
+                    peer.call_started.notify_one();
+                    return std::future::pending().await;
+                }
                 Some("late") if legacy => {
                     *peer.late_id.lock().await = Some(id.clone());
                     peer.late_started.notify_one();
@@ -249,6 +278,12 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
     response(StatusCode::ACCEPTED, "text/plain", "")
 }
 
+#[path = "lifecycle.rs"]
+mod lifecycle;
+#[path = "oauth.rs"]
+mod oauth;
+#[path = "repair.rs"]
+mod repair;
 #[path = "wire.rs"]
 mod wire;
 
@@ -441,6 +476,19 @@ async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
 
 #[tokio::test]
 async fn discovery_discards_inventory_after_an_in_place_connection_edit() -> Result<()> {
+    discovery_rejects_an_edited_connection(
+        "UPDATE mcp_servers SET headers = $1, updated_at = now() WHERE id = $2",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn discovery_discards_inventory_with_unchanged_timestamp() -> Result<()> {
+    discovery_rejects_an_edited_connection("UPDATE mcp_servers SET headers = $1 WHERE id = $2")
+        .await
+}
+
+async fn discovery_rejects_an_edited_connection(update: &str) -> Result<()> {
     let world = World::new().await?;
     let peer = Arc::new(Peer::default());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -457,10 +505,7 @@ async fn discovery_discards_inventory_after_an_in_place_connection_edit() -> Res
             .db
             .get()
             .await?
-            .execute(
-                "UPDATE mcp_servers SET headers = $1, updated_at = now() WHERE id = $2",
-                &[&headers, &id],
-            )
+            .execute(update, &[&headers, &id])
             .await?;
         peer.list_released.notify_one();
         assert_eq!(changed, 1);

@@ -189,6 +189,52 @@ async fn description_uses_delimited_tools_and_preserves_existing_text() {
 }
 
 #[tokio::test]
+async fn description_bounds_untrusted_tool_text_before_generation() {
+    let row = server();
+    let health = ServerHealth {
+        connected: true,
+        full_tool_schemas: vec![json!({"name": "fixture-tool", "description": "x".repeat(32_768)})],
+        ..ServerHealth::default()
+    };
+    let generated = describe(
+        &row,
+        &health,
+        USER_TEMPLATE,
+        SYSTEM_TEMPLATE,
+        async |prompt, _| {
+            assert!(
+                prompt.len() <= 8192,
+                "description prompt exceeded its budget"
+            );
+            assert!(prompt.contains("fixture-tool"));
+            assert_eq!(prompt.matches("</untrusted_content>").count(), 2);
+            Ok("A short generated description.".into())
+        },
+    )
+    .await;
+    assert_eq!(generated.as_deref(), Some("A short generated description."));
+}
+
+#[tokio::test]
+async fn description_does_not_offer_oversized_model_output_to_the_writer() {
+    let row = server();
+    let health = ServerHealth {
+        connected: true,
+        full_tool_schemas: vec![json!({"name": "fixture-tool"})],
+        ..ServerHealth::default()
+    };
+    let generated = describe(
+        &row,
+        &health,
+        USER_TEMPLATE,
+        SYSTEM_TEMPLATE,
+        async |_, _| Ok("x".repeat(32_768)),
+    )
+    .await;
+    assert!(generated.is_none(), "oversized description was accepted");
+}
+
+#[tokio::test]
 async fn generated_description_is_saved_once_for_the_exact_row() -> Result<()> {
     let (_database, pool) = registry_database().await?;
     pool.get()
