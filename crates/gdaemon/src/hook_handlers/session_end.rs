@@ -143,7 +143,8 @@ pub async fn session_end(
         match written {
             Some(SessionEndWrite::NotFoundInScope) => return Ok(written),
             Some(SessionEndWrite::TimedOut) => {
-                return Err(HandlerError::Handler {
+                // `Handler` would be answered as done; only this error keeps the hook queued.
+                return Err(HandlerError::SeamUnavailable {
                     message: "the session status write timed out".into(),
                 });
             }
