@@ -11307,3 +11307,9 @@ Before publishing discovered tool inventory, verify that the connection spec gen
 - Before activating dormant hub launch, put its worker call under a bounded exchange and reconcile `InDoubt` without respawning. A written launch can outlive the caller deadline.
 
 The agents cut binds the native completion port once during startup, before families, listeners or workers serve. It keeps that binding for the lifetime of the daemon. Before activation, verify a handoff whose old worker call was still in flight when the new daemon delivered the same run, asserting one delivery and no second wake.
+
+### #27396 Native plan review manifest recovery
+
+- Migration 472 requires both static seat IDs and a reviewer session for a bound review. A manual review row has no static seat IDs. Rust and Python check the binding before the review mode, so applying repairs to an unbound manual row returns retryable `binding_pending`.
+- Rust durably revokes a pending intent when it verifies that reviewed sections have changed. Python also revokes when reviewed-section validation fails for other reasons. Rust refuses an unreadable or unparseable plan and leaves its intent pending. Each later apply checks the guarded path and bytes again.
+- The seven native tools keep the `Proxy` route by default.
