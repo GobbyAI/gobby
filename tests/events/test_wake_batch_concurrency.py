@@ -19,9 +19,10 @@ import pytest
 
 from gobby.agents.idle_detector import ComposerRead
 from gobby.events import wake_batch
-from gobby.events.live_wake import TerminalActivity
+from gobby.events.live_wake import RETRYABLE_WAKE_SKIPS, TerminalActivity
 from gobby.events.wake import NativeWakeTarget, WakeDispatcher
 from gobby.sessions import daemon_notices
+from gobby.terminals.composer_lock import composer_action_lock
 from tests.terminals.fakes import MemoryTerminalStore, make_memory_terminal
 
 pytestmark = pytest.mark.unit
@@ -43,6 +44,7 @@ class _Session:
     agent_depth: int = 0
     status: str = "paused"
     source: str = "claude"
+    project_id: str | None = None
 
 
 async def _inline(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -61,12 +63,18 @@ def _dispatcher(session_ids: list[str], probe: Probe) -> tuple[WakeDispatcher, A
     sessions = {
         sid: _Session(id=sid, terminal_context=NATIVE_TERMINAL_CONTEXT) for sid in session_ids
     }
-    session_manager = MagicMock()
-    session_manager.get.side_effect = sessions.get
     store = MemoryTerminalStore()
     for sid in session_ids:
         row = replace(make_memory_terminal(backend="native"), session_id=sid)
         store.rows[row.id] = row
+    return _dispatcher_with_store(sessions, store, probe)
+
+
+def _dispatcher_with_store(
+    sessions: dict[str, _Session], store: MemoryTerminalStore, probe: Probe
+) -> tuple[WakeDispatcher, AsyncMock]:
+    session_manager = MagicMock()
+    session_manager.get.side_effect = sessions.get
     sender = AsyncMock(side_effect=_deliver)
     dispatcher = WakeDispatcher(
         session_manager=session_manager,
@@ -82,6 +90,62 @@ def _dispatcher(session_ids: list[str], probe: Probe) -> tuple[WakeDispatcher, A
 
 def _sent_session_ids(sender: AsyncMock) -> list[str]:
     return [target.session_id for call in sender.await_args_list for target in call.args[0]]
+
+
+class _ComposerLocks:
+    def __init__(self) -> None:
+        self.locks: dict[str, asyncio.Lock] = {}
+
+    def logical_action_lock(self, terminal_id: str) -> asyncio.Lock:
+        return self.locks.setdefault(terminal_id, asyncio.Lock())
+
+
+async def _empty_composer(_session: Any, _terminal: Any) -> TerminalActivity:
+    return TerminalActivity(ComposerRead("empty"))
+
+
+@pytest.mark.asyncio
+async def test_fallback_can_use_the_same_terminal_after_native_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    terminal = make_memory_terminal()
+    context = {**NATIVE_TERMINAL_CONTEXT, "gobby_terminal_id": terminal.id}
+    sessions = {
+        READY_ID: _Session(READY_ID, context, project_id=terminal.project_id),
+        SLOW_ID: _Session(SLOW_ID, context, agent_depth=1, project_id=terminal.project_id),
+    }
+    store = MemoryTerminalStore(terminal)
+    assert [store.resolve_live_for_session(session) for session in sessions.values()] == [
+        terminal,
+        terminal,
+    ]
+    locks = _ComposerLocks()
+    probed: list[str] = []
+
+    async def probe(session: _Session, row: Any) -> TerminalActivity:
+        assert row.id == terminal.id
+        assert locks.logical_action_lock(terminal.id).locked()
+        probed.append(session.id)
+        return await _empty_composer(session, row)
+
+    dispatcher, sender = _dispatcher_with_store(sessions, store, probe)
+    fallback = AsyncMock()
+    gate = AsyncMock(return_value=None)
+    monkeypatch.setattr("gobby.terminals.composer_lock._coordinator", locks)
+    monkeypatch.setattr("gobby.events.wake_batch.target_gate", gate)
+    monkeypatch.setattr("gobby.events.wake.target_gate", gate)
+    monkeypatch.setattr(dispatcher, "_terminal_sender", fallback)
+
+    results = await asyncio.wait_for(dispatcher.dispatch_live_wakes([READY_ID, SLOW_ID]), 2)
+
+    assert [(result["session_id"], result["delivered"]) for result in results] == [
+        (READY_ID, True),
+        (SLOW_ID, True),
+    ]
+    assert probed == [READY_ID, SLOW_ID]
+    assert [call.args[0] for call in gate.await_args_list] == [READY_ID, SLOW_ID]
+    assert _sent_session_ids(sender) == [READY_ID]
+    fallback.assert_awaited_once()
 
 
 class _HeldBatch:
@@ -119,6 +183,118 @@ class _HeldBatch:
         for _ in range(50):
             await asyncio.sleep(0)
         return list(self.gated)
+
+
+@pytest.mark.asyncio
+async def test_stuck_probe_is_withheld_and_releases_other_recipient(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    held = _HeldBatch()
+    monkeypatch.setattr("gobby.events.wake_batch.target_gate", held.gate)
+    monkeypatch.setattr("gobby.events.wake.target_gate", held.gate)
+    monkeypatch.setattr(held.dispatcher, "_schedule_composer_retry", MagicMock())
+    batch = held.start()
+    try:
+        await asyncio.wait_for(held.entered.wait(), 2)
+        later, results = await asyncio.wait_for(
+            asyncio.gather(held.dispatcher.dispatch_live_wake(READY_ID), asyncio.shield(batch)), 6
+        )
+    finally:
+        held.release.set()
+        await asyncio.wait_for(batch, 2)
+
+    slow, ready = results
+    assert slow["session_id"] == SLOW_ID
+    assert slow["delivered"] is False
+    assert slow["skipped"] in RETRYABLE_WAKE_SKIPS
+    assert not slow.get("indeterminate")
+    assert later["delivered"] or ready["delivered"]
+    assert SLOW_ID not in _sent_session_ids(held.sender)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["deadline", "caller-cancelled"])
+async def test_inflight_write_keeps_composer_locked_until_settlement(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    dispatcher, sender = _dispatcher([READY_ID], _empty_composer)
+    competitor_waiting = asyncio.Event()
+    competitor_entered = asyncio.Event()
+    release = asyncio.Event()
+    terminal_ids: asyncio.Queue[str] = asyncio.Queue()
+
+    async def write(targets: list[NativeWakeTarget]) -> list[dict[str, Any]]:
+        terminal_ids.put_nowait(targets[0].terminal_id)
+        await release.wait()
+        return await _deliver(targets)
+
+    async def competing_writer(terminal_id: str) -> None:
+        competitor_waiting.set()
+        async with composer_action_lock(terminal_id):
+            competitor_entered.set()
+
+    sender.side_effect = write
+    monkeypatch.setattr("gobby.terminals.composer_lock._coordinator", _ComposerLocks())
+    monkeypatch.setattr("gobby.events.wake_batch.target_gate", AsyncMock(return_value=None))
+    batch = asyncio.create_task(dispatcher.dispatch_live_wakes([READY_ID]))
+    terminal_id = await asyncio.wait_for(terminal_ids.get(), 2)
+    competitor = asyncio.create_task(competing_writer(terminal_id))
+    try:
+        await asyncio.wait_for(competitor_waiting.wait(), 2)
+        if cancel:
+            batch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(batch, 2)
+        else:
+            (outcome,) = await asyncio.wait_for(batch, 6)
+            assert outcome["delivered"] is False
+            assert outcome["indeterminate"] is True
+        assert not competitor_entered.is_set()
+    finally:
+        release.set()
+        await asyncio.wait_for(competitor, 2)
+
+    sender.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_batches_in_reverse_order_wake_each_recipient_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatcher, sender = _dispatcher([READY_ID, SLOW_ID], _empty_composer)
+    sent: set[str] = set()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def write(targets: list[NativeWakeTarget]) -> list[dict[str, Any]]:
+        entered.set()
+        await release.wait()
+        return await _deliver(targets)
+
+    async def should_send(session_id: str) -> bool:
+        return session_id not in sent
+
+    async def record(session_id: str, _submitted_at: object) -> None:
+        sent.add(session_id)
+
+    sender.side_effect = write
+    monkeypatch.setattr("gobby.terminals.composer_lock._coordinator", _ComposerLocks())
+    monkeypatch.setattr("gobby.events.wake_batch.target_gate", AsyncMock(return_value=None))
+    monkeypatch.setattr(dispatcher, "_should_send_live_wake", should_send)
+    monkeypatch.setattr(dispatcher, "_record_live_wake", record)
+    first = asyncio.create_task(dispatcher.dispatch_live_wakes([READY_ID, SLOW_ID]))
+    await asyncio.wait_for(entered.wait(), 2)
+    second = asyncio.create_task(dispatcher.dispatch_live_wakes([SLOW_ID, READY_ID]))
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.wait_for(asyncio.gather(first, second), 2)
+
+    assert [[item["session_id"] for item in batch] for batch in results] == [
+        [READY_ID, SLOW_ID],
+        [SLOW_ID, READY_ID],
+    ]
+    assert _sent_session_ids(sender) == [READY_ID, SLOW_ID]
+    sender.assert_awaited_once()
 
 
 def _assert_one_ordered_send(held: _HeldBatch, results: list[dict[str, Any]]) -> None:
