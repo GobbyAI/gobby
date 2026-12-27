@@ -307,7 +307,7 @@ async fn admitted_dream_keeps_its_planner_profile_and_candidates() {
             database.url(),
             PoolSettings {
                 max_size: 3,
-                application_name: "gobby-memory-planner-epoch-test".into(),
+                application_name: "gobby-gdaemon-memory-planner-epoch-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
         )

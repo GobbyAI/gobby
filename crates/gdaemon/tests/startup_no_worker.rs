@@ -1309,13 +1309,14 @@ fn no_worker_native_memory_accepts_published_omitted_settings() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "memory-recovery-fixture")]
 #[test]
 fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<()> {
     let mut preserved = Vec::new();
     for (label, state) in [
+        ("published", Some(memory_fixture_epoch())),
         ("missing", None),
         ("unreadable", Some(json!({"active_values": []}))),
-        ("published", Some(memory_fixture_epoch())),
     ] {
         let run = ready_database().context("dream recovery test requires the isolated hub")?;
         let mut database = client(run.url())?;
@@ -1350,7 +1351,11 @@ fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<
         if let Some(state) = state {
             persist_fixture_epoch(&mut database, &root, &state)?;
         }
-        let mut served = boot(&root, label);
+        // Ordinary Serve has no dream recovery until CP-WAVE3-CUT.
+        // The existing workerless fixture gives this test that recovery slot.
+        let mut served = boot_with(&root, label, &fixture_path(), |command| {
+            command.arg("--memory-recovery");
+        });
         assert!(wait_accept(&mut served, root.ports.http).accepted);
         wait_for_row_matching(&mut served, root.ports.http, BOOT_WAIT, |row| {
             row["restart_recovery_pending"] == false
