@@ -76,7 +76,7 @@ struct Hub {
 }
 
 impl Hub {
-    /// `None` when no test hub is configured.
+    /// Always `Some`: a missing hub panics.
     async fn open() -> Result<Option<Self>> {
         let Some(db) = Fixture::open().await? else {
             return Ok(None);

@@ -1669,8 +1669,7 @@ async fn a_preflight_on_mcp_gets_pythons_recorded_answer_on_the_native_mount() {
 /// The user that owns [`class_a_database`]'s class A session.
 pub(crate) const CLASS_A_USER: &str = "41000000-0000-4000-8000-000000000001";
 
-/// A run database with the schema, one user and a live class A session for `token`, or
-/// `None` after printing a skip line when no test hub is configured.
+/// A run database with the schema, one user and a live class A session for `token`.
 pub(crate) fn class_a_database(token: &str) -> RunDatabase {
     let url = database_url_for_tests().expect("set DATABASE_URL to the isolated test hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)

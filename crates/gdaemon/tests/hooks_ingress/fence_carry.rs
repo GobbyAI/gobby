@@ -6,7 +6,7 @@
 //! test revokes the pool's fence (a lifetime ends, the epoch unchanged), raises the epoch (a new
 //! lifetime owns the hub), or rebinds the pool to the raised epoch (the lease is reacquired).
 //! Each write records the epoch it committed under. Hub-backed: without DATABASE_URL naming the
-//! isolated test hub each row prints a skip line.
+//! isolated test hub each row fails.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;

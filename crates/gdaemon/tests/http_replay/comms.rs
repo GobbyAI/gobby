@@ -356,7 +356,7 @@ async fn operator_differential(
 }
 
 /// The recorded message list case `name` replayed through the native family over a fresh run
-/// database holding its seed rows. `None` when no test hub is configured.
+/// database holding its seed rows. Always `Some`: a missing hub panics.
 fn replay_message_list(name: &str) -> Option<Replayed> {
     let case = recorded_case(name);
     let raw = read_json(&format!("{name}.json"));

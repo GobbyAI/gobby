@@ -1,4 +1,4 @@
-//! Link and unlink admission (hub-backed; skipped without `DATABASE_URL`).
+//! Link and unlink admission (hub-backed).
 
 use std::path::Path;
 

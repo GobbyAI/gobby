@@ -5,7 +5,7 @@ use anyhow::Result;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::start_migrated_run_database;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio_postgres::NoTls;
@@ -250,16 +250,8 @@ fn rxy_a_step_built_from_lease_x_keeps_x_guard_after_lease_y_builds() -> Result<
 }
 
 #[test]
-#[allow(clippy::print_stderr)]
 fn enabled_claim_sweep_releases_stale_and_keeps_live_claim() -> Result<()> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
     let database = start_migrated_run_database(

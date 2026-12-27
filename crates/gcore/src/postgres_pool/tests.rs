@@ -35,17 +35,11 @@ fn database_url_comes_from_the_shared_entry() {
     ));
 }
 
-/// The isolated test hub, or `None` (skip) when the variable is unset. A URL
-/// naming anything but a `*_test` database is refused rather than used.
+/// The isolated test hub. Always `Some`: a missing hub panics, and so does a URL
+/// naming anything but a `*_test` database.
 fn test_database_url() -> Option<String> {
-    let database_url = match database_url_from(&|name| std::env::var(name).ok()) {
-        Ok(url) => url,
-        Err(gobby_test_support::hub_guard::DbUrlError::Unset) => {
-            eprintln!("DATABASE_URL is unset; skipping PostgreSQL pool test");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let database_url = gobby_test_support::hub_guard::database_url_for_tests()
+        .unwrap_or_else(|error| panic!("{error}"));
     let config: tokio_postgres::Config = database_url
         .parse()
         .expect("DATABASE_URL must be a PostgreSQL URL");

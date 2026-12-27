@@ -1,7 +1,7 @@
 //! Repair's backstop against the PostgreSQL test hub and the isolated graph store
 //! (`gobby_test_support::falkor_store`), run as the managed role of a maintenance principal so
 //! row-level security applies. The backstop takes no snapshot hold, so the store's save schedule is
-//! not touched. Skipped when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+//! not touched. Fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
 
 mod serial_db {
     use std::collections::{BTreeSet, HashMap};
@@ -33,12 +33,9 @@ mod serial_db {
         }
     }
 
-    /// The isolated store's config with a graph unique to this test, and a client on it, or
-    /// `None` when the isolated store is unconfigured and the test skips.
+    /// The isolated store's config with a graph unique to this test, and a client on it.
     fn live_graph(prefix: &str) -> anyhow::Result<Option<(FalkorConfig, LiveGraph)>> {
-        let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-            return Ok(None);
-        };
+        let store = gobby_test_support::falkor_store::isolated_falkor()?;
         let config = FalkorConfig {
             host: store.host,
             port: store.port,

@@ -79,10 +79,10 @@ impl fmt::Display for HubGuardError {
 
 impl std::error::Error for HubGuardError {}
 
-/// Why `database_url_for_tests` returned no URL.
+/// Why `database_url_with_env` returned no URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbUrlError {
-    /// `DATABASE_URL` is not set; Rust tests skip with a printed line.
+    /// `DATABASE_URL` is not set. A test that needs the hub fails on it.
     Unset,
     Refused(HubGuardError),
 }
@@ -309,8 +309,17 @@ pub fn operator_home() -> Option<PathBuf> {
 }
 
 /// `DATABASE_URL` from the process environment, accepted for a test that needs the test hub.
-pub fn database_url_for_tests() -> Result<String, DbUrlError> {
-    database_url_with_env(&|name| std::env::var(name).ok())
+///
+/// Panics when it is not set, so a test without its hub fails and never passes by returning early.
+#[track_caller]
+pub fn database_url_for_tests() -> Result<String, HubGuardError> {
+    match database_url_with_env(&|name| std::env::var(name).ok()) {
+        Ok(url) => Ok(url),
+        Err(DbUrlError::Refused(error)) => Err(error),
+        Err(DbUrlError::Unset) => {
+            panic!("DATABASE_URL is not set: this test needs the isolated test hub")
+        }
+    }
 }
 
 /// `database_url_for_tests` with an explicit environment.

@@ -3,7 +3,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
 use super::*;
 use crate::hosts::state::StorageRole;
@@ -15,12 +15,9 @@ mod terminal;
 
 pub(super) use terminal::{PANIC_AFTER_OUTPUT, PANIC_PAYLOAD};
 
+/// Always `Some`: a missing hub panics, and a refused one is an error.
 pub(super) async fn fixture() -> Result<Option<(RunDatabase, Pool)>> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = tokio::task::spawn_blocking(move || -> Result<_> {
         let identity = schema_identity();

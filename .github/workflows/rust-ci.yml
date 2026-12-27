@@ -7,6 +7,7 @@ on:
       - ".config/nextest.toml"
       - ".github/actions/test-falkordb/**"
       - ".github/actions/test-postgres/**"
+      - ".github/actions/test-qdrant/**"
       - ".github/workflows/rust-ci.yml"
       - ".github/workflows/release-gcode.yml"
       - ".github/workflows/release-gcore.yml"
@@ -26,6 +27,7 @@ on:
       - ".config/nextest.toml"
       - ".github/actions/test-falkordb/**"
       - ".github/actions/test-postgres/**"
+      - ".github/actions/test-qdrant/**"
       - ".github/workflows/rust-ci.yml"
       - ".github/workflows/release-gcode.yml"
       - ".github/workflows/release-gcore.yml"
@@ -67,6 +69,9 @@ jobs:
 
       - name: Start isolated graph store
         uses: ./.github/actions/test-falkordb
+
+      - name: Start isolated vector store
+        uses: ./.github/actions/test-qdrant
 
       - name: Install uv for Python interoperability tests
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
@@ -250,8 +255,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Every database-backed gcore and gcode test reads DATABASE_URL through the
-      # gtest-support hub guard (gobby_test user and database), and gcode's
-      # build.rs compiles its gcode_postgres_tests modules only when it is set.
+      # gtest-support hub guard (gobby_test user and database) and fails without it.
       # The service container below creates that identity before any test step.
       DATABASE_URL: postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test
       GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:60892/gobby
@@ -324,6 +328,9 @@ jobs:
       - name: Start isolated graph store
         uses: ./.github/actions/test-falkordb
 
+      - name: Start isolated vector store
+        uses: ./.github/actions/test-qdrant
+
       - name: Create the gcode test database and machine identity
         run: |
           docker exec gobby-postgres-ci psql -U gobby -d gobby -c "CREATE DATABASE gobby_gcode_test"
@@ -361,7 +368,6 @@ jobs:
           GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:60892/gobby_pool_test
         run: cargo nextest run --profile ci -p gobby-core --features postgres-pool -E 'test(postgres_pool)'
 
-      # The job's DATABASE_URL enables every gcode_postgres_tests module at build time.
       # Run all tests so new DB modules need no name-based CI allowlist, and
       # serialize nextest processes because they share one test database.
       - name: Test all gcode suites with PostgreSQL
@@ -401,6 +407,9 @@ jobs:
 
       - name: Start isolated graph store
         uses: ./.github/actions/test-falkordb
+
+      - name: Start isolated vector store
+        uses: ./.github/actions/test-qdrant
 
       - name: Install uv for Python interoperability tests
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2

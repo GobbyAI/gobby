@@ -1818,7 +1818,6 @@ async fn stored_targets_keep_python_shape() -> anyhow::Result<()> {
 /// S1 witness: on the test hub, setting and clearing a target leaves every other
 /// configuration key byte-equal, a secret-reference key included, and the conversation id
 /// reaches the server as data (a quote and a brace in it are stored as a literal key).
-/// Without a hub it returns early.
 #[tokio::test]
 async fn target_writes_leave_other_config_keys_byte_equal() -> anyhow::Result<()> {
     let Some(db) = hub::Fixture::open().await? else {
