@@ -11,11 +11,11 @@ use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
-use super::tests::RecordingTurns;
+use super::tests::{Op, RecordingTurns};
 use super::{Held, NewInteraction, PendingContext, PendingInteractionStore};
 
 pub(super) const SESSION: Uuid = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
-const OTHER_SESSION: Uuid = Uuid::from_u128(0x3333_3333_3333_4333_8333_3333_3333_3333);
+pub(super) const OTHER_SESSION: Uuid = Uuid::from_u128(0x3333_3333_3333_4333_8333_3333_3333_3333);
 
 /// baseline.sql `pending_interactions` with both of its indexes.
 const TABLE: &str = "CREATE TABLE pending_interactions ( \
@@ -493,6 +493,118 @@ async fn serial_db_cleanup_wakes_waiters_with_daemon_shutdown() -> Result<()> {
         json!({"decision": "deny", "reason": "unknown_interaction"})
     );
     assert_eq!(db.row(id).await?, ("pending".into(), None, None, false));
+    Ok(())
+}
+
+/// Waits until `count` callers queue on the store's turn gate.
+async fn queued(db: &Fixture, count: usize) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.store.gate_contenders() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("the callers queue on the turn gate")
+}
+
+async fn rows_of(db: &Fixture, session: Uuid) -> Result<i64> {
+    Ok(db
+        .admin
+        .query_one(
+            "SELECT count(*) FROM pending_interactions WHERE session_id = $1",
+            &[&session],
+        )
+        .await?
+        .try_get(0)?)
+}
+
+/// The stop takes its turn on the gate: a resolve already running finishes with its own answer,
+/// a create queued behind the stop stores nothing, and every other waiter is denied.
+#[tokio::test]
+async fn serial_db_stop_ends_running_work_and_refuses_later_work() -> Result<()> {
+    let db = Fixture::new().await?;
+    let answered = db.create(SESSION, "tool", 300).await?;
+    let open = db.create(SESSION, "ask_user", 300).await?;
+    let answered_wait = spawn_waiter(&db.store, answered).await;
+    let open_wait = spawn_waiter(&db.store, open).await;
+
+    let pause = db.turns.pause(Op::Resolve);
+    let store = Arc::clone(&db.store);
+    let resolving = tokio::spawn(async move { store.resolve(answered, "approve", None).await });
+    pause.arrived.notified().await;
+
+    let store = Arc::clone(&db.store);
+    let stopping = tokio::spawn(async move { store.stop(Duration::from_secs(5)).await });
+    queued(&db, 1).await?;
+    let store = Arc::clone(&db.store);
+    let late = tokio::spawn(async move {
+        let payload = json!({"tool_name": "Bash", "arguments": {}});
+        store
+            .create(NewInteraction {
+                session_id: OTHER_SESSION,
+                kind: "tool",
+                provider: "agy",
+                tool_name: Some("Bash"),
+                payload: &payload,
+                timeout_seconds: 300,
+            })
+            .await
+            .map(Held::detach)
+    });
+    queued(&db, 2).await?;
+    pause.release.notify_one();
+
+    assert!(resolving.await??, "the running resolve finishes");
+    stopping.await?;
+    assert!(late.await?.is_err(), "a create after the stop is refused");
+    assert_eq!(rows_of(&db, OTHER_SESSION).await?, 0);
+    assert_eq!(
+        answered_wait.await?,
+        json!({"decision": "approve", "response": null})
+    );
+    assert_eq!(
+        open_wait.await?,
+        json!({"decision": "deny", "reason": "daemon_shutdown"})
+    );
+    // A later answer changes nothing: the row keeps the state the stop left.
+    assert!(
+        !db.store
+            .resolve(open, "answer", None)
+            .await
+            .unwrap_or(false)
+    );
+    assert_eq!(db.row(open).await?.0, "pending");
+    Ok(())
+}
+
+/// Work that holds the gate past the bound does not hold the shutdown: the waiter is denied at
+/// the bound and the store stays closed.
+#[tokio::test]
+async fn serial_db_stop_returns_at_its_bound() -> Result<()> {
+    let db = Fixture::new().await?;
+    let held = db.create(SESSION, "tool", 300).await?;
+    let waiter = spawn_waiter(&db.store, held).await;
+    let pause = db.turns.pause(Op::Resolve);
+    let store = Arc::clone(&db.store);
+    let resolving = tokio::spawn(async move { store.resolve(held, "approve", None).await });
+    pause.arrived.notified().await;
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        db.store.stop(Duration::from_millis(50)),
+    )
+    .await
+    .context("the stop returns at its bound")?;
+    assert_eq!(
+        waiter.await?,
+        json!({"decision": "deny", "reason": "daemon_shutdown"})
+    );
+
+    pause.release.notify_one();
+    // The running resolve may still store its answer; only its waiter is already denied.
+    let _ = resolving.await?;
+    assert!(db.create(OTHER_SESSION, "tool", 300).await.is_err());
+    assert_eq!(rows_of(&db, OTHER_SESSION).await?, 0);
     Ok(())
 }
 

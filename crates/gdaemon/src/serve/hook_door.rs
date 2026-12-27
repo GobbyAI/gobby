@@ -36,7 +36,7 @@ use crate::front_door::hook_runtime::hook_extensions::{
 use crate::front_door::hook_runtime::observer_host::ObserverHost;
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
 use crate::hook_inbox_drain::{BARRIER_HARD_LIMIT, HubInboxDrain};
-use crate::lifecycle::ownership::ProcessorOwner;
+use crate::lifecycle::ownership::{ProcessorOwner, pending_interaction_cut};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
@@ -484,10 +484,19 @@ fn lifecycle_feeds(ctx: &FamilyContext, parts: &mut ContextParts, door: &HookDoo
     parts.extensions.insert(port);
 }
 
-/// The pending interactions the bound door holds open. Unbound: none.
+/// The pending interactions the bound door holds open. Unbound, or while the worker still serves
+/// them: none.
 async fn interactions(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+) -> Option<Arc<dyn Interactions>> {
+    interactions_with(ctx, parts, pending_interaction_cut(ctx)).await
+}
+
+async fn interactions_with(
     _ctx: &FamilyContext,
     _parts: &mut ContextParts,
+    _cut: bool,
 ) -> Option<Arc<dyn Interactions>> {
     None
 }

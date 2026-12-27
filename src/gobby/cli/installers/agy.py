@@ -212,6 +212,7 @@ def install_agy(
     mode: str = "global",
     *,
     hook_timeout_seconds: int = 120,
+    hold_answer_margin_seconds: float = 30.0,
 ) -> dict[str, Any]:
     """Install Gobby integration for AGY hooks and MCP registration."""
     hooks_installed: list[str] = []

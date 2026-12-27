@@ -8,10 +8,14 @@ use gobby_core::family::websocket::WsConnectionId;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-/// The conversation a connected client is bound to, as the chat runtime binds it on chat
-/// ingress (Python's `client_info["conversation_id"]`). `None` is unset.
+/// What the chat runtime knows of a connected client.
 pub trait ConversationLookup: Send + Sync {
+    /// The conversation the client is bound to, as the runtime binds it on chat ingress
+    /// (Python's `client_info["conversation_id"]`). `None` is unset.
     fn conversation(&self, connection: WsConnectionId) -> Option<String>;
+
+    /// Whether the client's caller may answer for `session`.
+    fn permits(&self, connection: WsConnectionId, session: Uuid) -> bool;
 }
 
 /// The web chat runtime's per-connection binding, whatever its project (B1: an empty
@@ -19,6 +23,10 @@ pub trait ConversationLookup: Send + Sync {
 impl ConversationLookup for gobby_chat::ws_heartbeat::ChatRuntime {
     fn conversation(&self, connection: WsConnectionId) -> Option<String> {
         self.connection_conversation_id(connection)
+    }
+
+    fn permits(&self, _connection: WsConnectionId, _session: Uuid) -> bool {
+        true
     }
 }
 

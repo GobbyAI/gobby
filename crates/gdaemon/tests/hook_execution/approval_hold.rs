@@ -537,6 +537,10 @@ impl gobby_daemon::hold_open_interactions::ConversationLookup for PendingFrame {
     fn conversation(&self, _: gobby_core::family::websocket::WsConnectionId) -> Option<String> {
         None
     }
+
+    fn permits(&self, _: gobby_core::family::websocket::WsConnectionId, _: uuid::Uuid) -> bool {
+        true
+    }
 }
 
 fn native_hold_with_lease(capture: LeaseCapture, hook: HoldRequest) -> Result<()> {

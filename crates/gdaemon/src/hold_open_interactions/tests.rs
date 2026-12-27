@@ -11,10 +11,10 @@ use gobby_agents::turn::{
     WaitResolution,
 };
 use gobby_chat::ws_heartbeat::{ChatRuntime, LiveConversation};
-use gobby_core::admission::Caller;
+use gobby_core::admission::{Caller, Confinement};
 use gobby_core::family::PublishRefused;
 use gobby_core::family::websocket::{
-    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsLifecyclePort, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
@@ -92,6 +92,10 @@ impl Bindings {
 impl ConversationLookup for Bindings {
     fn conversation(&self, connection: WsConnectionId) -> Option<String> {
         self.0.get(&connection).cloned()
+    }
+
+    fn permits(&self, _connection: WsConnectionId, _session: Uuid) -> bool {
+        true
     }
 }
 
@@ -413,7 +417,7 @@ impl WsSender for Discard {
     }
 }
 
-/// Binds `connection` to `conversation` the way a client's heartbeat does.
+/// Connects a client and binds it to `conversation` the way its heartbeat does.
 async fn heartbeat(runtime: &ChatRuntime, connection: WsConnectionId, conversation: &str) {
     runtime.register_conversation(
         conversation.to_owned(),
@@ -428,6 +432,7 @@ async fn heartbeat(runtime: &ChatRuntime, connection: WsConnectionId, conversati
         caller: Caller::BreakGlass,
         sender: Arc::new(Discard),
     };
+    assert!(runtime.connected(&connection).await.is_ok());
     runtime
         .handle(
             &connection,
@@ -438,12 +443,63 @@ async fn heartbeat(runtime: &ChatRuntime, connection: WsConnectionId, conversati
         .expect("heartbeat dispatch completes");
 }
 
+/// Connects a client that is bound to no conversation yet.
+async fn connect(runtime: &ChatRuntime, connection: WsConnectionId, caller: Caller) {
+    let connection = WsConnection {
+        id: connection,
+        caller,
+        sender: Arc::new(Discard),
+    };
+    assert!(runtime.connected(&connection).await.is_ok());
+}
+
+/// Unlike Python, which sends the frame to every unbound client: an unbound client gets a held
+/// tool's arguments only when it may answer for that project and session.
+#[tokio::test]
+async fn held_tool_frame_reaches_only_clients_that_may_answer() {
+    const PROJECT: &str = "10000000-0000-4000-8000-000000000001";
+    const OTHER_PROJECT: &str = "20000000-0000-4000-8000-000000000002";
+    let runtime = Arc::new(ChatRuntime::default());
+    runtime.register_conversation(
+        SESSION.to_string(),
+        LiveConversation {
+            project_id: PROJECT.to_owned(),
+            session_id: SESSION.to_string(),
+            last_activity: Utc::now(),
+        },
+    );
+    let confined = |project: &str| {
+        Caller::BrowserConfined(Confinement {
+            user_id: "user".to_owned(),
+            project_id: project.to_owned(),
+            session_id: None,
+            run_id: None,
+            expires_at: i64::MAX,
+        })
+    };
+    // The three clients of the broker double; none is bound to a conversation.
+    connect(&runtime, UNSET, Caller::BreakGlass).await;
+    connect(&runtime, EQUAL, confined(PROJECT)).await;
+    connect(&runtime, OTHER, confined(OTHER_PROJECT)).await;
+
+    let connections = Connections::new(false);
+    let lookup: Arc<dyn ConversationLookup> = runtime;
+    let frames = PendingToolFrames::new(connections.clone(), Some(lookup));
+    let frame = frame();
+    frames.publish(SESSION, &frame);
+    assert_eq!(
+        connections.published(),
+        vec![(frame.to_string(), vec![UNSET, EQUAL])]
+    );
+}
+
 /// B1 with the production lookup: the web chat runtime's bindings select Python's recipients.
 /// The unbound client and the one bound to the session receive the frame; the client bound to an
 /// empty conversation does not, because its conversation is `Some("")`, never unset.
 #[tokio::test]
 async fn chat_runtime_lookup_keeps_an_empty_conversation_out() {
     let runtime = Arc::new(ChatRuntime::default());
+    connect(&runtime, UNSET, Caller::BreakGlass).await;
     heartbeat(&runtime, EQUAL, &SESSION.to_string()).await;
     heartbeat(&runtime, OTHER, "").await;
     assert!(runtime.conversation(&SESSION.to_string()).is_some());

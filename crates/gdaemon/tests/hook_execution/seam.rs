@@ -550,7 +550,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
     for signature in [
         "fnrecovery_steps(_ctx:&FamilyContext,_parts:&mutContextParts,door:&HookDoor)->Option<Arc<HubInboxDrain>>{door.shared_drain()}",
         "fnlifecycle_feeds(ctx:&FamilyContext,parts:&mutContextParts,door:&HookDoor){",
-        "asyncfninteractions(_ctx:&FamilyContext,_parts:&mutContextParts)->Option<Arc<dynInteractions>>{None}",
+        "asyncfninteractions(ctx:&FamilyContext,parts:&mutContextParts)->Option<Arc<dynInteractions>>{interactions_with(ctx,parts,pending_interaction_cut(ctx)).await}",
         "asyncfnstop_recovery(drain:Option<Arc<HubInboxDrain>>)",
         "pub(super)fnbind(ctx:&FamilyContext)->Option<ServedDoor>",
         "pub(super)asyncfnshutdown(served:Option<ServedDoor>)",
