@@ -336,53 +336,64 @@ fn held_rows(fx: &Fixture) -> (Uuid, Value, Value) {
 }
 
 #[test]
-fn active_calls_cannot_write_after_lease_loss() {
-    for loss in [Loss::Superseded, Loss::Revoked, Loss::Regained] {
-        let Some(fx) = Fixture::new() else { return };
-        epoch(&fx, 1);
-        fx.pool.rebind_fence(WriteFence::new(LEASE, 1));
-        let definition = model::normalize(json!({
-            "name": "fixture-held",
-            "steps": [
-                {"id": "hold", "mcp": {"server": SERVER, "tool": "hold"}},
-                {"id": "unexpected", "mcp": {"server": SERVER, "tool": "echo"}},
-            ],
-        }))
-        .expect("valid blocking definition");
-        let Harness {
-            control,
-            shared,
-            waiter,
-            ..
-        } = compose(&fx, Loader::new(vec![definition]), None);
-        let pending = fx.run(async {
-            let run = Arc::clone(&control);
-            let pending =
-                tokio::spawn(async move { run.run_foreground(call("fixture-held")).await });
-            shared.hold_started.notified().await;
-            pending
-        });
-        let before = held_rows(&fx);
-        assert!(control.is_active(before.0), "{loss:?}");
-        match loss {
-            Loss::Superseded => epoch(&fx, 2),
-            Loss::Revoked => fx.pool.revoke_fence(),
-            Loss::Regained => {
-                fx.pool.revoke_fence();
-                epoch(&fx, 2);
-                fx.pool.rebind_fence(WriteFence::new(LEASE, 2));
-            }
+fn active_calls_cannot_write_after_lease_supersession() {
+    assert_active_call_cannot_write(Loss::Superseded);
+}
+
+#[test]
+fn active_calls_cannot_write_after_lease_revocation() {
+    assert_active_call_cannot_write(Loss::Revoked);
+}
+
+#[test]
+fn active_calls_cannot_write_after_lease_reacquisition() {
+    assert_active_call_cannot_write(Loss::Regained);
+}
+
+fn assert_active_call_cannot_write(loss: Loss) {
+    let Some(fx) = Fixture::new() else { return };
+    epoch(&fx, 1);
+    fx.pool.rebind_fence(WriteFence::new(LEASE, 1));
+    let definition = model::normalize(json!({
+        "name": "fixture-held",
+        "steps": [
+            {"id": "hold", "mcp": {"server": SERVER, "tool": "hold"}},
+            {"id": "unexpected", "mcp": {"server": SERVER, "tool": "echo"}},
+        ],
+    }))
+    .expect("valid blocking definition");
+    let Harness {
+        control,
+        shared,
+        waiter,
+        ..
+    } = compose(&fx, Loader::new(vec![definition]), None);
+    let pending = fx.run(async {
+        let run = Arc::clone(&control);
+        let pending = tokio::spawn(async move { run.run_foreground(call("fixture-held")).await });
+        shared.hold_started.notified().await;
+        pending
+    });
+    let before = held_rows(&fx);
+    assert!(control.is_active(before.0), "{loss:?}");
+    match loss {
+        Loss::Superseded => epoch(&fx, 2),
+        Loss::Revoked => fx.pool.revoke_fence(),
+        Loss::Regained => {
+            fx.pool.revoke_fence();
+            epoch(&fx, 2);
+            fx.pool.rebind_fence(WriteFence::new(LEASE, 2));
         }
-        shared.release_hold.notify_one();
-        let outcome = fx
-            .run(pending)
-            .expect("the call task returned")
-            .expect("started");
-        assert!(outcome.is_err(), "a stale write must fail after {loss:?}");
-        assert_eq!(held_rows(&fx), before, "{loss:?}");
-        assert!(shared.seen().is_empty(), "{loss:?}");
-        assert_eq!(waiter.notify(before.0, &Value::Null), 0, "{loss:?}");
     }
+    shared.release_hold.notify_one();
+    let outcome = fx
+        .run(pending)
+        .expect("the call task returned")
+        .expect("started");
+    assert!(outcome.is_err(), "a stale write must fail after {loss:?}");
+    assert_eq!(held_rows(&fx), before, "{loss:?}");
+    assert!(shared.seen().is_empty(), "{loss:?}");
+    assert_eq!(waiter.notify(before.0, &Value::Null), 0, "{loss:?}");
 }
 
 fn run_count(fx: &Fixture) -> i64 {
