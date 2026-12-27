@@ -1929,13 +1929,27 @@ fn a_changed_run_owner_invalidates_only_the_old_end() -> anyhow::Result<()> {
             owner["session"]["pending_session_end"],
             json!({"superseded_keys": [ENVELOPE]})
         );
-        let next = Lifetime::new(&fixture, None)?;
+        let processor = fixture
+            .lanes
+            .processor()
+            .context("the end lane's processor")?;
+        let session = uuid(SESSION);
+        processor
+            .register(session, &fixture.homes.transcript, "claude")
+            .await
+            .map_err(|error| anyhow::anyhow!("register the new owner: {error:?}"))?;
+        let registration = processor
+            .state(session)
+            .context("new owner's registration")?;
+        let handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
+        let next = Lifetime::over(&fixture, None, handles, Some(Arc::clone(processor)))?;
         next.pass().await?;
         let cleared = rows(&fixture).await?;
         assert_eq!(cleared["session"]["agent_run_id"], newer_run.to_string());
         assert_eq!(cleared["session"]["pending_session_end"], Value::Null);
         assert_eq!(cleared["run"], owner["run"]);
         assert_eq!(cleared["task"], owner["task"]);
+        assert_eq!(processor.state(session), Some(registration));
         assert_eq!(fixture.steps(SESSION).await?, 1);
         assert!(!queued.exists());
         assert_eq!(quarantined(&fixture)?, [json!("superseded_hook")]);
