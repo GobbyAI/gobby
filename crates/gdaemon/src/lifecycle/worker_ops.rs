@@ -55,6 +55,10 @@ pub const UNADMITTED_OPS: &[&str] = &["admit_managed_activation"];
 /// its deadline and retire the worker.
 pub const MIN_WRITE_BUDGET: Duration = Duration::from_millis(100);
 
+/// The class of a call the worker's full queue refused. Nothing was sent, and other refusals that
+/// answer [`OpError::Unwritten`] have their own class.
+pub(crate) const QUEUE_FULL: &str = "queue_full";
+
 pub(crate) enum NoticeWakeOp {
     Submit,
     Poll,
@@ -180,6 +184,19 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             .await
     }
 
+    /// [`Self::invoke`], with the fixed class name of the check that refused the call: for a
+    /// caller whose own answer hides the reason and who logs it instead, or who tries again on
+    /// [`QUEUE_FULL`] alone.
+    pub(crate) async fn invoke_classed(
+        &self,
+        op: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, (OpError, &'static str)> {
+        self.call_classed(op, params, deadline, Admission::Admitted)
+            .await
+    }
+
     /// Invokes `op` for a caller whose credential is not yet proven, answering by `deadline`.
     ///
     /// An op outside [`UNADMITTED_OPS`] is refused [`OpError::Inadmissible`] with no frame.
@@ -267,7 +284,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
             .client
             .try_request(request)
             .map_err(|error| match error {
-                ExchangeError::Busy => (OpError::Unwritten, "queue_full"),
+                ExchangeError::Busy => (OpError::Unwritten, QUEUE_FULL),
                 _ => (OpError::Channel, "exchange_not_open"),
             })?;
         let Ok(outcome) = timeout_at(deadline, reply).await else {
@@ -475,24 +492,6 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
         match self.current() {
             Some(client) => client.invoke(op, params, deadline).await,
             None => Err(OpError::NotServing),
-        }
-    }
-
-    /// [`Self::invoke`], with the fixed class name of the check that refused the call: for a
-    /// caller whose own answer hides the reason and who logs it instead.
-    pub(crate) async fn invoke_classed(
-        &self,
-        op: &str,
-        params: Value,
-        deadline: Instant,
-    ) -> Result<Value, (OpError, &'static str)> {
-        match self.current() {
-            Some(client) => {
-                client
-                    .call_classed(op, params, deadline, Admission::Admitted)
-                    .await
-            }
-            None => Err((OpError::NotServing, "no_worker_attached")),
         }
     }
 

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::http::request::Parts;
@@ -46,7 +47,7 @@ use super::{FrontDoorState, ws};
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, INVOKE_DEADLINE, Request};
 use crate::lifecycle::worker_handshake::WorkerChannel;
-use crate::lifecycle::worker_ops::WorkerOps;
+use crate::lifecycle::worker_ops::{QUEUE_FULL, WorkerOps};
 use crate::periodic::driver::Backoff;
 use crate::sessions_ports::{
     CheckoutCommitCountRead, PoolContextOverridesRead, PoolMemoryRead, PoolPipelinesRead,
@@ -478,6 +479,9 @@ impl TaskRead for PoolTaskRead {
     }
 }
 
+/// How long a composer release waits before it asks a full worker queue for a place again.
+const PLACE_WAIT: Duration = Duration::from_millis(50);
+
 struct WorkerComposer<C = WorkerLink> {
     pool: Arc<Pool>,
     worker: WorkerOps<C>,
@@ -498,19 +502,32 @@ impl<C: WorkerChannel + Send + Sync + 'static> ComposerRelease for WorkerCompose
     ) -> BoxFut<'a, Result<String, DomainError>> {
         Box::pin(async move {
             let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
-            let reply = self
-                .worker
-                .under_lease(&self.pool)
-                .invoke_classed("release_composer", params, Instant::now() + INVOKE_DEADLINE)
-                .await
-                .map_err(|(_, class)| {
-                    // The answer is the same for every cause, so the log names it.
-                    tracing::warn!(target: "gobby.daemon", class, "composer release refused");
-                    DomainError::new(
-                        DomainErrorClass::Unavailable,
-                        "Terminal manager not available",
-                    )
-                })?;
+            let deadline = Instant::now() + INVOKE_DEADLINE;
+            // Every try runs on this worker and under this lease, so neither can change in the wait.
+            let answer = match self.worker.under_lease(&self.pool).current() {
+                None => Err("no_worker_attached"),
+                Some(client) => loop {
+                    let tried = client
+                        .invoke_classed("release_composer", params.clone(), deadline)
+                        .await;
+                    let now = Instant::now();
+                    match tried {
+                        // Nothing was sent, so the release may ask again for a place.
+                        Err((_, QUEUE_FULL)) if now < deadline => {
+                            tokio::time::sleep_until(deadline.min(now + PLACE_WAIT)).await;
+                        }
+                        answer => break answer.map_err(|(_, class)| class),
+                    }
+                },
+            };
+            let reply = answer.map_err(|class| {
+                // The answer is the same for every cause, so the log names it.
+                tracing::warn!(target: "gobby.daemon", class, "composer release refused");
+                DomainError::new(
+                    DomainErrorClass::Unavailable,
+                    "Terminal manager not available",
+                )
+            })?;
             match serde_json::from_value(reply).map_err(DomainError::internal)? {
                 WorkerComposerResult::Released(terminal) => Ok(terminal),
                 WorkerComposerResult::Refused { error_code, error } => {
