@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use axum::body::{Body, to_bytes};
@@ -6,16 +6,104 @@ use axum::http::header::{ETAG, IF_NONE_MATCH};
 use axum::http::{Request, StatusCode, request::Parts};
 use axum::response::Response;
 use gobby_core::admission::{Admission, Caller};
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_daemon::front_door::auth::{AuthState, PostgresKeyResolver};
+use gobby_daemon::front_door::health::BackendState;
+use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
+use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::nodes::detection_manifests::serve;
+use gobby_daemon::nodes::{HubNodes, NativeRoutes};
 use serde_json::{Value, json};
 
+use super::common::{
+    channel::{KEY, channel_database},
+    refused_addr,
+};
 use super::fixture_database::ready_database;
 
 const HUB: &str = "10000000-0000-4000-8000-000000000001";
 const REMOTE: &str = "10000000-0000-4000-8000-000000000002";
 const ETAG_V1: &str = "\"9b1c53ff3f9e283d44d4ecbcbd3847afbf9445f7d92ba85db2bf889b910e3c08\"";
 const ETAG_V2: &str = "\"01f1113634435991a203c30710b590c7b2f644196fffc655437b55529a1aeef5\"";
+
+#[tokio::test]
+async fn nodehub_wave4_claims_native_routes_without_flipping_the_default() -> Result<()> {
+    channel_database(async |db| {
+        let pool = db.pool()?;
+        let mut state = FrontDoorState::new(
+            refused_addr().await,
+            BackendState::Down,
+            Arc::new(AuthState::new(
+                "test-secret".into(),
+                Some(Arc::new(PostgresKeyResolver::new(Arc::clone(&pool)))),
+                Default::default(),
+            )?),
+        );
+        state.native = NativeRoutes::Hub(Arc::new(HubNodes {
+            db: pool,
+            registry: Default::default(),
+            timing: Default::default(),
+        }));
+        let default_table = RouteTable::new(FAMILIES, &BTreeMap::new(), &state);
+        let selected = BTreeMap::from([("nodehub".to_owned(), RouteBackend::Native)]);
+        let native_table = RouteTable::new(FAMILIES, &selected, &state);
+        let proxy_door = FrontDoor::new(state.clone(), default_table);
+        let native_door = FrontDoor::new(state, native_table);
+        let peer = "127.0.0.1:1234".parse()?;
+        let cases = [
+            ("GET", "/api/nodes/detection-manifests"),
+            ("POST", "/api/nodes/checkouts"),
+            ("POST", "/api/nodes/runs/code-index-warning"),
+        ];
+
+        let mut admitted = Vec::new();
+        let mut refused = Vec::new();
+        for (method, path) in cases {
+            let keyed = || {
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {KEY}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+            };
+            let proxy = proxy_door.handle(keyed()?, peer, false).await;
+            assert_eq!(proxy.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            admitted.push(native_door.handle(keyed()?, peer, false).await);
+
+            let anonymous = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())?;
+            refused.push(native_door.handle(anonymous, peer, false).await);
+        }
+        assert_eq!(
+            admitted.iter().map(Response::status).collect::<Vec<_>>(),
+            [
+                StatusCode::OK,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ]
+        );
+        let mut admitted = admitted.into_iter();
+        let manifests = admitted.next().expect("detection manifest response");
+        assert!(manifests.headers().contains_key(ETAG));
+        assert!(json_body(manifests).await?["manifests"].is_array());
+        for response in admitted {
+            assert_eq!(json_body(response).await?["detail"], "invalid_body");
+        }
+        for response in refused {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                json_body(response).await?["detail"],
+                "node_identity_required"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
 
 fn api_key(machine_id: &str) -> Admission {
     Admission::Admitted(Caller::ApiKey {
