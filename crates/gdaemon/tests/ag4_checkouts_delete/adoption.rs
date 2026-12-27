@@ -184,7 +184,7 @@ async fn stale_lease_refuses_path_adoption() -> Result<()> {
     Ok(())
 }
 
-async fn rotate_during_removal(refuse: bool) -> Result<()> {
+async fn rotate_during_removal(refuse: bool) -> Result<(u16, Value)> {
     let effects = Arc::new(InspectionEffects::new(None, refuse));
     let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
     let owner = crate::ag4_checkouts_fence::arm(&fixture._database, &fixture.pool).await?;
@@ -210,21 +210,24 @@ async fn rotate_during_removal(refuse: bool) -> Result<()> {
     assert_eq!(row.get::<_, Option<Uuid>>(0), Some(fixture.id));
     assert_eq!(row.get::<_, Option<&str>>(1), Some(path));
     assert_eq!(row.get::<_, Option<&str>>(2), Some(path));
+    Ok((status, reply))
+}
+
+#[tokio::test]
+async fn stale_lease_refuses_delete_restore() -> Result<()> {
+    let (status, reply) = rotate_during_removal(true).await?;
     assert!(status >= 400, "{reply}");
     Ok(())
 }
 
 #[tokio::test]
-async fn stale_lease_refuses_delete_restore() -> Result<()> {
-    rotate_during_removal(true).await
-}
-
-#[tokio::test]
 async fn stale_lease_refuses_final_delete() -> Result<()> {
-    rotate_during_removal(false).await
+    let (status, reply) = rotate_during_removal(false).await?;
+    assert!(status >= 400, "{reply}");
+    Ok(())
 }
 
-async fn assert_unregistered_adoption(kind: Kind) -> Result<()> {
+async fn unregistered_adoption(kind: Kind) -> Result<Vec<Uuid>> {
     let fixture = Fixture::open(kind).await?;
     fixture.unregister().await?;
     assert!(fixture.records().await?.is_empty());
@@ -233,22 +236,23 @@ async fn assert_unregistered_adoption(kind: Kind) -> Result<()> {
         .adopted_id(&reply)
         .with_context(|| format!("adoption reply: {reply}"))?;
     fixture.assert_path_reply(&reply, id);
-    assert!(fixture.records().await?.is_empty());
     fixture.assert_deleted().await?;
-    Ok(())
+    fixture.records().await
 }
 
 #[tokio::test]
 async fn unregistered_worktree_adoption_deletes_checkout() -> Result<()> {
-    assert_unregistered_adoption(Kind::Worktree).await
+    assert!(unregistered_adoption(Kind::Worktree).await?.is_empty());
+    Ok(())
 }
 
 #[tokio::test]
 async fn unregistered_clone_adoption_deletes_checkout() -> Result<()> {
-    assert_unregistered_adoption(Kind::Clone).await
+    assert!(unregistered_adoption(Kind::Clone).await?.is_empty());
+    Ok(())
 }
 
-async fn assert_inspection_routing(kind: Kind) -> Result<()> {
+async fn inspect_and_remove(kind: Kind) -> Result<Vec<Uuid>> {
     let effects = Arc::new(InspectionEffects::new(None, false));
     let fixture = Fixture::open_with_effects(kind, Some(effects.clone())).await?;
     fixture.unregister().await?;
@@ -257,7 +261,7 @@ async fn assert_inspection_routing(kind: Kind) -> Result<()> {
         .adopted_id(&reply)
         .with_context(|| format!("adoption reply: {reply}"))?;
     fixture.assert_path_reply(&reply, id);
-    assert!(fixture.records().await?.is_empty());
+    let records = fixture.records().await?;
     let mode = match kind {
         Kind::Worktree => WorkspaceMode::Worktree,
         Kind::Clone => WorkspaceMode::Clone,
@@ -280,20 +284,22 @@ async fn assert_inspection_routing(kind: Kind) -> Result<()> {
     assert_eq!(removed[0].source_root, fixture.source);
     assert_eq!(removed[0].branch_name.as_deref(), Some(kind.branch()));
     assert_eq!(removed[0].base_branch.as_deref(), Some("main"));
-    Ok(())
+    Ok(records)
 }
 
 #[tokio::test]
 async fn worktree_adoption_inspects_and_removes_once() -> Result<()> {
-    assert_inspection_routing(Kind::Worktree).await
+    assert!(inspect_and_remove(Kind::Worktree).await?.is_empty());
+    Ok(())
 }
 
 #[tokio::test]
 async fn clone_adoption_inspects_and_removes_once() -> Result<()> {
-    assert_inspection_routing(Kind::Clone).await
+    assert!(inspect_and_remove(Kind::Clone).await?.is_empty());
+    Ok(())
 }
 
-async fn assert_synthetic_refusal(kind: Kind) -> Result<()> {
+async fn checkout_survives_inspection_refusal(kind: Kind) -> Result<bool> {
     let error = "fixture inspection refusal";
     let effects = Arc::new(InspectionEffects::new(Some(error), false));
     let fixture = Fixture::open_with_effects(kind, Some(effects.clone())).await?;
@@ -305,18 +311,19 @@ async fn assert_synthetic_refusal(kind: Kind) -> Result<()> {
     assert!(fixture.records().await?.is_empty());
     assert_eq!(effects.inspected.lock().unwrap().len(), 1);
     assert!(effects.removed.lock().unwrap().is_empty());
-    assert!(fixture.checkout.exists());
-    Ok(())
+    Ok(fixture.checkout.exists())
 }
 
 #[tokio::test]
 async fn worktree_inspection_refusal_does_not_register_or_remove() -> Result<()> {
-    assert_synthetic_refusal(Kind::Worktree).await
+    assert!(checkout_survives_inspection_refusal(Kind::Worktree).await?);
+    Ok(())
 }
 
 #[tokio::test]
 async fn clone_inspection_refusal_does_not_register_or_remove() -> Result<()> {
-    assert_synthetic_refusal(Kind::Clone).await
+    assert!(checkout_survives_inspection_refusal(Kind::Clone).await?);
+    Ok(())
 }
 
 #[tokio::test]
@@ -369,7 +376,7 @@ async fn worktree_adoption_persists_inspected_metadata_on_removal_refusal() -> R
     Ok(())
 }
 
-async fn assert_existing_row_reuse(kind: Kind) -> Result<()> {
+async fn delete_existing_row(kind: Kind) -> Result<Vec<Uuid>> {
     let fixture = Fixture::open(kind).await?;
     let reply = fixture.delete_path().await;
     let expected_artifacts = if matches!(kind, Kind::Worktree) { 1 } else { 0 };
@@ -380,19 +387,20 @@ async fn assert_existing_row_reuse(kind: Kind) -> Result<()> {
         Kind::Clone => json!({"message":format!("Deleted clone {}", fixture.id)}),
     };
     assert_eq!(reply, expected);
-    assert!(fixture.records().await?.is_empty());
     fixture.assert_deleted().await?;
-    Ok(())
+    fixture.records().await
 }
 
 #[tokio::test]
 async fn worktree_path_reuses_registered_row() -> Result<()> {
-    assert_existing_row_reuse(Kind::Worktree).await
+    assert!(delete_existing_row(Kind::Worktree).await?.is_empty());
+    Ok(())
 }
 
 #[tokio::test]
 async fn clone_path_reuses_registered_row() -> Result<()> {
-    assert_existing_row_reuse(Kind::Clone).await
+    assert!(delete_existing_row(Kind::Clone).await?.is_empty());
+    Ok(())
 }
 
 #[tokio::test]
@@ -471,7 +479,7 @@ async fn delete_path_as(fixture: &Fixture, user: Uuid) -> Value {
 
 // Native caller admission is required before adoption, which Python enters at
 // worktrees/_lifecycle.py:185-205 and _clones_operations.py:152-206.
-async fn assert_unauthorized_adoption(kind: Kind, checkout_context: bool) -> Result<()> {
+async fn unauthorized_adoption_reply(kind: Kind, checkout_context: bool) -> Result<Value> {
     let effects = Arc::new(InspectionEffects::new(Some("unexpected inspection"), true));
     let fixture = Fixture::open_with_effects(kind, Some(effects.clone())).await?;
     fixture.unregister().await?;
@@ -484,27 +492,32 @@ async fn assert_unauthorized_adoption(kind: Kind, checkout_context: bool) -> Res
         .await?;
     }
     let reply = delete_path_as(&fixture, Uuid::new_v4()).await;
-    assert_eq!(reply["structuredContent"]["class"], "forbidden");
     assert!(effects.inspected.lock().unwrap().is_empty());
     assert!(effects.removed.lock().unwrap().is_empty());
     assert!(fixture.records().await?.is_empty());
     assert!(fixture.checkout.exists());
-    Ok(())
+    Ok(reply)
 }
 
 #[tokio::test]
 async fn unauthorized_worktree_path_refuses_before_effects() -> Result<()> {
-    assert_unauthorized_adoption(Kind::Worktree, true).await
+    let reply = unauthorized_adoption_reply(Kind::Worktree, true).await?;
+    assert_eq!(reply["structuredContent"]["class"], "forbidden");
+    Ok(())
 }
 
 #[tokio::test]
 async fn unauthorized_clone_path_refuses_before_effects() -> Result<()> {
-    assert_unauthorized_adoption(Kind::Clone, true).await
+    let reply = unauthorized_adoption_reply(Kind::Clone, true).await?;
+    assert_eq!(reply["structuredContent"]["class"], "forbidden");
+    Ok(())
 }
 
 #[tokio::test]
 async fn unauthorized_path_without_checkout_context_is_forbidden() -> Result<()> {
-    assert_unauthorized_adoption(Kind::Worktree, false).await
+    let reply = unauthorized_adoption_reply(Kind::Worktree, false).await?;
+    assert_eq!(reply["structuredContent"]["class"], "forbidden");
+    Ok(())
 }
 
 // storage/worktrees.py:310-345 refuses a path belonging to another project.
@@ -667,7 +680,10 @@ async fn worktree_path_registered_on_another_machine_refuses() -> Result<()> {
 
 // worktrees/_helpers.py:63-89 resolves explicit project_path; native additionally
 // refuses mismatched project identity rather than switching the validated context.
-async fn assert_project_path_refusal(marker: Option<Uuid>, missing: bool) -> Result<()> {
+async fn checkout_survives_project_path_refusal(
+    marker: Option<Uuid>,
+    missing: bool,
+) -> Result<bool> {
     let effects = Arc::new(InspectionEffects::new(Some("unexpected inspection"), true));
     let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
     fixture.unregister().await?;
@@ -699,21 +715,23 @@ async fn assert_project_path_refusal(marker: Option<Uuid>, missing: bool) -> Res
     assert!(effects.inspected.lock().unwrap().is_empty());
     assert!(effects.removed.lock().unwrap().is_empty());
     assert!(fixture.records().await?.is_empty());
-    assert!(fixture.checkout.exists());
-    Ok(())
+    Ok(fixture.checkout.exists())
 }
 
 #[tokio::test]
 async fn explicit_project_path_missing_refuses() -> Result<()> {
-    assert_project_path_refusal(None, true).await
+    assert!(checkout_survives_project_path_refusal(None, true).await?);
+    Ok(())
 }
 
 #[tokio::test]
 async fn explicit_project_path_without_marker_refuses() -> Result<()> {
-    assert_project_path_refusal(None, false).await
+    assert!(checkout_survives_project_path_refusal(None, false).await?);
+    Ok(())
 }
 
 #[tokio::test]
 async fn explicit_project_path_other_project_is_forbidden() -> Result<()> {
-    assert_project_path_refusal(Some(Uuid::new_v4()), false).await
+    assert!(checkout_survives_project_path_refusal(Some(Uuid::new_v4()), false).await?);
+    Ok(())
 }
