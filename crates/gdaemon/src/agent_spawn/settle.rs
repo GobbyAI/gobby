@@ -20,9 +20,16 @@ use uuid::Uuid;
 use super::admission::{Attempt, Seat};
 use crate::wake_host::LaunchProof;
 
-#[derive(Debug, thiserror::Error)]
-#[error("launch prompt settlement binding changed")]
+#[derive(Debug)]
 struct PromptBindingChanged;
+
+impl std::fmt::Display for PromptBindingChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("launch prompt settlement binding changed")
+    }
+}
+
+impl std::error::Error for PromptBindingChanged {}
 
 pub(super) fn retry_prompt_settlement(error: &anyhow::Error) -> bool {
     let transaction = error.downcast_ref::<TransactionError>().or_else(|| {
