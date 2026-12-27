@@ -354,6 +354,11 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.additional_context_limit` | `integer` | `9950` | — | live | public | Default additionalContext character limit for hook injection. Claude Code / Agent SDK hard-truncates at 10K; keep the default slightly below that. Raise a provider override when its CLI limit grows. |
 | `hooks.blocking_call_reserve` | `number` | `2.0` | ≥ `0` | live | public | Seconds the native hook door keeps free at the end of adapter_timeout, so a required rule call that runs out of time still blocks instead of timing the hook out. Python's own dispatcher does not read it. The default was chosen, not measured. |
 | `hooks.claude_saved_result_bytes` | `integer` | `16777216` | > `0` | live | public | Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice. |
+| `hooks.codex_window_code_lifetime_seconds` | `number` | `10.0` | > `0`, ≤ `60` | live | public | Seconds a printed Codex window code may link its thread to a pane after it was made. Python does not read it. |
+| `hooks.codex_window_failed_proofs` | `integer` | `3` | > `0`, ≤ `100` | live | public | Failed links in a row after which a Codex thread gets no window code until it starts again. Python does not read it. |
+| `hooks.codex_window_panes_at_once` | `integer` | `4` | > `0`, ≤ `16` | live | public | Panes read at once while the daemon looks for a Codex window code. Python does not read it. |
+| `hooks.codex_window_screen_lines` | `integer` | `400` | > `0`, ≤ `10000` | live | public | Lines read from the end of each pane while the daemon looks for a Codex window code. Python does not read it. |
+| `hooks.codex_window_search_seconds` | `number` | `2.0` | > `0`, ≤ `10` | live | public | Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it. |
 | `hooks.compact_ghost_wait_seconds` | `number` | `5.0` | > `0`, ≤ `10` | live | public | Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it. |
 | `hooks.grok_pending_message_selection` | `integer` | `16` | > `0` | live | public | Maximum pending inter-session messages considered for one Native Grok briefing. |
 | `hooks.inline_mcp_credential_ttl_seconds` | `integer` | `30` | ≥ `1`, ≤ `60` | live | public | Lifetime in seconds of a per-call credential for inline MCP compatibility. |
@@ -702,6 +707,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `terminal_host.restart_max_attempts` | `integer` | `5` | ≥ `1` | live | public | Consecutive host restart failures before native launch is disabled. |
 | `terminal_host.shutdown_grace_seconds` | `number` | `10.0` | ≥ `0` | live | public | Grace period for host_shutdown and process-group reaping. |
 | `terminal_host.socket_dir` | `string` | `"~/.gobby"` | — | live | public | Directory for gterm sockets, pidfile, and control token. |
+| `terminal_host.write_ack_timeout_seconds` | `number` | `6.0` | > `0`, ≤ `30` | restart_required | public | Seconds allowed for admission and, separately, for a terminal host write acknowledgement before retiring the connection. |
 
 ### terminals
 
