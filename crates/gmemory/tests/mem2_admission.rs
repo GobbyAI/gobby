@@ -280,14 +280,8 @@ fn native_serve_claims_only_post_for_invalidate() {
     let proxy = MemoryFamily::serve_records(false);
     let native: &dyn RouteFamily<()> = &native;
     let proxy: &dyn RouteFamily<()> = &proxy;
-    let (get, _) = Request::get(INVALIDATE)
-        .body(Body::empty())
-        .unwrap()
-        .into_parts();
-    let (post, _) = Request::post(INVALIDATE)
-        .body(Body::empty())
-        .unwrap()
-        .into_parts();
+    let (get, _) = Request::get(INVALIDATE).body(()).unwrap().into_parts();
+    let (post, _) = Request::post(INVALIDATE).body(()).unwrap().into_parts();
 
     assert!(!native.claims(&get));
     assert!(!proxy.claims(&post));
@@ -1018,7 +1012,6 @@ mod internal_errors_are_safe_and_waived {
     const FIXTURE_PASSWORD: &str = "mem2-test-only";
     const REINDEX: &str = "/api/memories/embeddings/reindex";
     const RECONCILE: &str = "/api/memories/reconcile";
-    const INVALIDATE: &str = "/api/memories/invalidate";
 
     enum ReadSource {
         Memories,
