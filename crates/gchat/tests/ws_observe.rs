@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
 use gobby_chat::ws_heartbeat::{ChatRuntime, LiveConversation};
 use gobby_chat::ws_observe::{
@@ -11,7 +12,6 @@ use gobby_chat::ws_observe::{
 };
 use gobby_chat::ws_turn::{
     TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
-    TurnStreamError,
 };
 use gobby_core::admission::{Caller, Confinement};
 use gobby_core::family::websocket::{
