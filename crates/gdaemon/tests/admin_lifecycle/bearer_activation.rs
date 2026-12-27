@@ -7,7 +7,8 @@ use futures_util::future::BoxFuture;
 use gobby_core::admission::AgentClaims;
 use gobby_daemon::admin_lifecycle::native_activation::{NativeManagedActivation, SignedProof};
 use gobby_daemon::admin_lifecycle::ports::{
-    ActivationCapabilityPort, CapabilityDecision, PortUnavailable, VerifiedActivation,
+    ActivationCapabilityPort, CapabilityDecision, ManagedActivationPort, ManagedRequest,
+    ManagedVerdict, PortUnavailable, VerifiedActivation,
 };
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use serde_json::json;
@@ -17,6 +18,17 @@ use super::{
     Admission, Admitted, Caller, Case, MANAGED_ACTIVATION_REFUSED, RESTART_PATH,
     RESTART_SUPERVISOR, Script, peer, response_json,
 };
+
+struct ScriptedLegacy(Arc<dyn ManagedActivationPort>);
+
+impl ManagedActivationPort for ScriptedLegacy {
+    fn admit(
+        &self,
+        request: ManagedRequest,
+    ) -> BoxFuture<'_, Result<ManagedVerdict, PortUnavailable>> {
+        self.0.admit(request)
+    }
+}
 
 struct Liveness(bool);
 
@@ -69,7 +81,7 @@ fn case(capability: Option<Arc<Decide>>, live: bool) -> Case {
         ..SignedProof::runtime(case.home.path().to_owned(), Some(Arc::new(Liveness(live))))
     };
     case.ports.managed = Arc::new(NativeManagedActivation::new(
-        Arc::clone(&case.script),
+        ScriptedLegacy(Arc::clone(&case.ports.managed)),
         capability.map(|port| port as Arc<dyn ActivationCapabilityPort>),
         proof,
     ));
