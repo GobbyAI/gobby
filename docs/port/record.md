@@ -5517,6 +5517,8 @@ Before switching `wait_for_output` to its native route, recheck the caller's aut
 #### Debt not to port
 
 <!-- gport:kept debt:COMMS-2 -->
+- #27346 requires `operator_messaging: true` on the invoking execution's stored definition for daemon-run `send_attachment` and `send_message`. Python permits those generic sends without that grant. Generic daemon-run sends refuse the project's operator channel. Operator delivery uses `send_operator_attachment` with a report from the project's reports directory, with acknowledgement after the native sender confirms delivery.
+- #27346 limits stalled seats and task titles to the report's project. Python writes other projects' stalled seats and task titles into the report project's checkout. A native delta using a Python baseline omits stalled-seat removals because that baseline does not identify the seats' projects.
 <!-- gport:end debt:COMMS-2 -->
 
 ### MCP-FLIP: MCP front-door flip
