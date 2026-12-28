@@ -1,3 +1,5 @@
+mod tool_writer;
+
 use std::{
     collections::BTreeMap,
     path::Path as FsPath,
@@ -100,6 +102,29 @@ struct VectorFixture {
     tombstone_received: Notify,
     finish_tombstone: Notify,
     points: Mutex<Points>,
+}
+
+impl VectorFixture {
+    fn new(
+        scenario: Scenario,
+        pool: Arc<Pool>,
+        config: Arc<ConfigEpochPublisher>,
+        raw_tombstone: String,
+        points: Points,
+    ) -> Self {
+        Self {
+            scenario,
+            pool,
+            config,
+            tool_attempt: Notify::new(),
+            guard_checkpoint: Notify::new(),
+            writes: AtomicUsize::new(0),
+            raw_tombstone,
+            tombstone_received: Notify::new(),
+            finish_tombstone: Notify::new(),
+            points: Mutex::new(points),
+        }
+    }
 }
 
 async fn embeddings(Json(body): Json<Value>) -> Json<Value> {
@@ -446,17 +471,12 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(Strin
         active_values: Arc::new(values.as_object().unwrap().clone()),
     });
     let stale_tool = point_id(&rows.server.to_string(), "deleted_tool");
-    let fixture = Arc::new(VectorFixture {
+    let fixture = Arc::new(VectorFixture::new(
         scenario,
-        pool: Arc::clone(&pool),
-        config: Arc::clone(&config_publisher),
-        tool_attempt: Notify::new(),
-        guard_checkpoint: Notify::new(),
-        writes: AtomicUsize::new(0),
-        raw_tombstone: rows.deleted_tool.to_string(),
-        tombstone_received: Notify::new(),
-        finish_tombstone: Notify::new(),
-        points: Mutex::new(BTreeMap::from([
+        Arc::clone(&pool),
+        Arc::clone(&config_publisher),
+        rows.deleted_tool.to_string(),
+        BTreeMap::from([
             (
                 MEMORY_COLLECTION.to_owned(),
                 BTreeMap::from([(
@@ -477,33 +497,9 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(Strin
                     ),
                 ]),
             ),
-        ])),
-    });
-    let app = Router::new()
-        .route("/v1/embeddings", post(embeddings))
-        .route("/aliases", get(aliases))
-        .route(
-            "/collections/{collection}",
-            get(|| async {
-                Json(json!({"status": "ok", "result": {"config": {"params": {
-                    "vectors": {"size": 3, "distance": "Cosine"}
-                }}}}))
-            })
-            .put(|State(fixture): State<Arc<VectorFixture>>| async move {
-                fixture.writes.fetch_add(1, Ordering::Relaxed);
-                qdrant_ok()
-            }),
-        )
-        .route("/collections/{collection}/points", put(write_points))
-        .route(
-            "/collections/{collection}/points/delete",
-            post(delete_points),
-        )
-        .layer(from_fn_with_state(
-            Arc::clone(&fixture),
-            require_published_credentials,
-        ))
-        .with_state(Arc::clone(&fixture));
+        ]),
+    ));
+    let app = vector_app(&fixture);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let fence = arm_fence(&pool, 1).await;
     extensions.insert(NativeToolsSlot::default());
@@ -699,6 +695,34 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(Strin
         }
         acks
     }
+}
+
+fn vector_app(fixture: &Arc<VectorFixture>) -> Router {
+    Router::new()
+        .route("/v1/embeddings", post(embeddings))
+        .route("/aliases", get(aliases))
+        .route(
+            "/collections/{collection}",
+            get(|| async {
+                Json(json!({"status": "ok", "result": {"config": {"params": {
+                    "vectors": {"size": 3, "distance": "Cosine"}
+                }}}}))
+            })
+            .put(|State(fixture): State<Arc<VectorFixture>>| async move {
+                fixture.writes.fetch_add(1, Ordering::Relaxed);
+                qdrant_ok()
+            }),
+        )
+        .route("/collections/{collection}/points", put(write_points))
+        .route(
+            "/collections/{collection}/points/delete",
+            post(delete_points),
+        )
+        .layer(from_fn_with_state(
+            Arc::clone(fixture),
+            require_published_credentials,
+        ))
+        .with_state(Arc::clone(fixture))
 }
 
 #[test]

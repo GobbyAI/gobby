@@ -2,6 +2,11 @@
 
 pub(super) mod production;
 mod tool_rebuild;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the Wave 5 tool route will call this writer")
+)]
+pub(super) mod tool_writer;
 
 use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
