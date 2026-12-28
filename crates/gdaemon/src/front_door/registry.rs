@@ -102,6 +102,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &VOICE,
     &WebhooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &crate::mcp::bridge::MCP_BRIDGE,
+    &crate::mcp::operations::MCP_OPERATIONS,
     &crate::mcp::registry::management::MCP_REGISTRY,
 ];
 

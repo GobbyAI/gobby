@@ -22,7 +22,7 @@ use super::{
     BoxFut, EmbeddingGenerationState, EmbeddingServingBinding, Error, Pool, ServingConsumer,
     ServingSource, tool_fill::ToolEmbeddingFill, tool_rebuild::ToolCollectionRebuild,
 };
-use crate::mcp::registry_hook::NativeToolsSlot;
+use crate::mcp::{external::ToolVectors, registry_hook::NativeToolsSlot};
 
 const MEMORY_COLLECTION: &str = "memories";
 const TOOL_COLLECTION: &str = "tool_embeddings";
@@ -51,12 +51,14 @@ pub(in crate::serve) fn install(context: &FamilyContext, extensions: &mut Extens
     };
     let consumer = ServingConsumer::new(Arc::new(source));
     extensions.insert_shared(consumer.slot());
-    extensions.insert(ToolEmbeddingFill::new(
+    let fill = Arc::new(ToolEmbeddingFill::new(
         pool,
         consumer.slot(),
         context.config_publisher(),
         credentials,
     ));
+    extensions.insert_shared(Arc::clone(&fill));
+    extensions.insert(fill as Arc<dyn ToolVectors>);
     extensions.insert(consumer);
 }
 

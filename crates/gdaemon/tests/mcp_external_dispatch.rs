@@ -32,6 +32,8 @@ use tempfile::TempDir;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+#[path = "mcp_external_dispatch/operations.rs"]
+mod operations;
 #[path = "mcp_external_dispatch/remote.rs"]
 mod remote;
 #[path = "mcp_external_dispatch/resource.rs"]
@@ -546,6 +548,13 @@ async fn an_admitted_cancel_reaches_stdio_without_interrupting_another_server() 
     let world = World::new().await?;
     world.server(SERVER, "stdio", None).await?;
     world.server("other-fixture", "stdio", None).await?;
+    // Launching the processes can outlast the waits below, so connect both first.
+    for server in [SERVER, "other-fixture"] {
+        world
+            .backend
+            .refresh(PROJECT, server, Duration::from_secs(30))
+            .await?;
+    }
     let entry = world.entry(true);
     let scope = Scope::new(SESSION);
     let wait = call(
@@ -578,8 +587,8 @@ async fn an_admitted_cancel_reaches_stdio_without_interrupting_another_server() 
         wait_for_file(&world.home, "cancelled").await
     };
     let (answer, cancelled) = tokio::join!(wait, cancel);
-    assert_eq!(answer.result["error_code"], "CANCELLED");
     cancelled?;
+    assert_eq!(answer.result["error_code"], "CANCELLED");
     world.backend.shutdown().await;
     Ok(())
 }
@@ -589,11 +598,7 @@ async fn refresh_caches_complete_inventory_and_refuses_a_lost_lease() -> Result<
     let world = World::new().await?;
     let server = world.server(SERVER, "stdio", None).await?;
     assert!(
-        world
-            .backend
-            .refresh(PROJECT, SERVER, WAIT)
-            .await
-            .is_ok_and(|count| count > 0),
+        world.backend.refresh(PROJECT, SERVER, WAIT).await.is_ok(),
         "successful discovery should persist the complete inventory"
     );
     let query = "SELECT count(*) FROM tools WHERE mcp_server_id = $1";
