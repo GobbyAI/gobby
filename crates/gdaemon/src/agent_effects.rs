@@ -17,7 +17,7 @@ use gobby_agents::effects::{
     RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::{
-    git_child::{GitExit, GitOutput, run_git_for_local_removal},
+    git_child::{GitExit, GitOutput, run_git_for_local_removal_with_input},
     postgres_pool::Pool,
     route_family::BoxFut,
 };
@@ -933,7 +933,8 @@ fn removal_git(
 ) -> Option<GitOutput> {
     let remaining = deadline.checked_duration_since(Instant::now())?;
     let args = args.iter().copied().map(Into::into).collect::<Vec<_>>();
-    run_git_for_local_removal(root, &args, stdin, remaining.min(Duration::from_secs(30))).ok()
+    run_git_for_local_removal_with_input(root, &args, stdin, remaining.min(Duration::from_secs(30)))
+        .ok()
 }
 
 /// Remove only the admitted relative entry, using no-follow directory descriptors for every

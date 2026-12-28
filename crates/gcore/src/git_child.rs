@@ -62,7 +62,6 @@ pub fn run_git_without_fetching(
 pub fn run_git_for_local_removal(
     root: &Path,
     args: &[OsString],
-    stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOutput, GitChildError> {
     run_git_for_local_removal_with_input(root, args, None, timeout)
