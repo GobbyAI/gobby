@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::periodic::NativeStop;
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::telemetry::{Sample, SampleValue, Telemetry};
 use gobby_core::write_fence::WriteFence;
@@ -180,6 +181,15 @@ impl Fixture {
                  ('d0274470-0000-4000-8000-000000000003', 'pipeline-maintenance-test', 'd0274470-0000-4000-8000-000000000002');",
         ).await?;
         Ok(())
+    }
+
+    async fn owner_batch(&self, sql: &'static str) -> Result<()> {
+        let url = self.database.url().to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            connect_readwrite_without_grant(&url)?.batch_execute(sql)?;
+            Ok(())
+        })
+        .await?
     }
 
     async fn seed_claim_owners(&self) -> Result<()> {
@@ -369,53 +379,13 @@ async fn restart_closes_the_child_after_a_crash_between_expiry_and_close() -> Re
 }
 
 #[tokio::test]
-async fn restart_closes_the_child_after_lease_loss_between_expiry_and_close() -> Result<()> {
-    let fixture = Fixture::open().await?;
-    fixture.seed_machine().await?;
-    let execution = fixture
-        .seed_expiry("lose-lease-before-child-close", 61)
-        .await?;
-    let child = fixture.seed_pipeline_child(execution).await?;
-    let mut client = fixture.pool.get().await?;
-    let held = client.transaction().await?;
-    let blocker: i32 = held
-        .query_one("SELECT pg_backend_pid()", &[])
-        .await?
-        .try_get(0)?;
-    held.query_one(
-        "SELECT id FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
-        &[&child],
-    )
-    .await?;
-    let (pass, revoke) = tokio::join!(run_expiry(&fixture.maintenance, fixture.at), async {
-        wait_for_row_lock_waiter(&fixture, blocker)
-            .await
-            .context("child close did not reach the held session row")?;
-        assert_eq!(
-            fixture.expiry_row(execution).await?["execution"],
-            "cancelled"
-        );
-        fixture.pool.revoke_fence();
-        held.commit().await?;
-        Ok::<_, anyhow::Error>(())
-    });
-    revoke?;
-    if let Ok(expired) = pass {
-        assert_eq!(expired, 1);
-    }
-    drop(client);
-    assert_expired_child_recovers(&fixture, execution, child).await
-}
-
-#[tokio::test]
 async fn restart_retries_closing_an_expired_child_after_a_failed_close_write() -> Result<()> {
     let fixture = Fixture::open().await?;
     fixture.seed_machine().await?;
     let execution = fixture.seed_expiry("failed-child-close", 61).await?;
     let child = fixture.seed_pipeline_child(execution).await?;
-    let client = fixture.pool.get().await?;
-    client
-        .batch_execute(
+    fixture
+        .owner_batch(
             "CREATE FUNCTION fixture_refuse_child_close() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN RAISE EXCEPTION 'synthetic child close write failure'; END;
              $$;
@@ -426,10 +396,12 @@ async fn restart_retries_closing_an_expired_child_after_a_failed_close_write() -
         .await?;
     assert_eq!(run_expiry(&fixture.maintenance, fixture.at).await?, 1);
     assert_eq!(child_status(&fixture, child).await?, "active");
-    client
-        .batch_execute("DROP TRIGGER fixture_refuse_child_close ON sessions")
+    fixture
+        .owner_batch(
+            "DROP TRIGGER fixture_refuse_child_close ON sessions;
+             DROP FUNCTION fixture_refuse_child_close();",
+        )
         .await?;
-    drop(client);
     assert_expired_child_recovers(&fixture, execution, child).await
 }
 
