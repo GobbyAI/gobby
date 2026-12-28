@@ -11073,6 +11073,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - **The hold notice wakes nobody (#27488).** DAEMON HOLD is still stored for every live recipient and an active turn still reads it from its hook mailbox, but only DAEMON BACK types a wake. An idle seat with a pending handoff therefore hears of the restart from BACK alone. In the outcome log every stored HOLD recipient has the reason `queued`.
 - **Stored-pane fixture writes are guarded (#27087, landing 1505).** Candidate `db3f9527541cf764abd6deb589a14201a54ec04d` landed at `7e6ccf3e50260c400f2f1c6890649e3f9c5eaf64`. Fixture-only 5476 scopes the stored-pane test write under a guard. The coordinator recorded KBF-288 retired on the landed tip.
 - **Deterministic client-loop spawn and attach test (#27310).** The tests-only change landed at `3f0a3d23fbecf2e8e83e4d7e9f8be382319d4d11`. The closing receipt records all 113 client-loop rows passing on that commit.
+- **Droid compact confirmation in the native terminal owner (#27519).** Before submitting `/compress`, the native owner refuses an existing visible `Confirm /compress` match, including that text in ordinary output, and records `dispatch_failed`. The author can retrieve the failed handoff payload or clear the existing modal and stage again. Droid activation requires a supervised capture of the real dialog (#27325) and a check based on that capture that verifies both how the modal title is framed and where the confirming Enter will go.
 <!-- gport:end found:TERM-HOST -->
 
 ### AG-WAIT
