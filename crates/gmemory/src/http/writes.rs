@@ -3,8 +3,9 @@
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE, request::Parts},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{post, put},
 };
@@ -56,6 +57,14 @@ pub(super) fn router() -> Router<StoreState> {
         .route("/api/memories/{memory_id}/promote", post(promote))
         .route("/api/memories/{memory_id}/demote", post(demote))
         .route("/api/memories/{memory_id}/move", post(move_project))
+}
+
+pub(super) async fn admit_write(request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    match scope(&parts) {
+        Ok(_) => next.run(Request::from_parts(parts, body)).await,
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 async fn create(State(state): State<StoreState>, parts: Parts, body: Bytes) -> WriteReply {

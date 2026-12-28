@@ -38,6 +38,16 @@ pub(crate) fn directory(path: &Path) -> io::Result<impl Iterator<Item = io::Resu
     }
 }
 
+/// A marker guard that holds once the spool file at `path` is gone.
+pub(crate) fn spool_gone(path: &Path) -> impl FnOnce() -> io::Result<bool> + Send + 'static {
+    let path = path.to_owned();
+    move || match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Ok(_) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn hook_paths(inbox: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();

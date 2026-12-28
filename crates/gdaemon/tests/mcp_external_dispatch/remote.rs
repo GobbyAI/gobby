@@ -66,10 +66,14 @@ struct Peer {
     calls: AtomicUsize,
     list_started: Notify,
     list_released: Notify,
+    call_started: Notify,
+    initialized: AtomicUsize,
+    oauth_requests: AtomicUsize,
     late_id: Mutex<Option<Value>>,
     late_started: Notify,
     late_sent: Notify,
     connect_started: Notify,
+    connect_released: Notify,
 }
 
 fn response(status: StatusCode, kind: &str, body: impl Into<Body>) -> Response<Body> {
@@ -116,7 +120,22 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
     let legacy = path == "/messages";
     let wire_auth = path == "/wire-auth";
     let hang_connect = path == "/held-connect";
+    let delay_connect = path == "/delayed-connect";
     let redact = path == "/redact";
+    if path == "/oauth-fixture" {
+        peer.oauth_requests.fetch_add(1, Ordering::Relaxed);
+        if !request
+            .headers()
+            .get("authorization")
+            .is_some_and(|value| value == oauth::FAKE_BEARER)
+        {
+            return response(
+                StatusCode::UNAUTHORIZED,
+                "text/plain",
+                "fixture token missing",
+            );
+        }
+    }
     if redact
         && !request
             .headers()
@@ -168,6 +187,11 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
             ));
         }
         Some("initialize") => {
+            if delay_connect {
+                peer.connect_started.notify_one();
+                peer.connect_released.notified().await;
+            }
+            peer.initialized.fetch_add(1, Ordering::Relaxed);
             answer["result"] = json!({
                 "protocolVersion": message["params"]["protocolVersion"],
                 "serverInfo": {"name": "local-test-peer", "version": "0.0.0"},
@@ -203,6 +227,14 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
                         answer.to_string(),
                     ));
                 }
+                Some("get_item" | "get_item_failure") => {
+                    let is_error = message["params"]["name"] == "get_item_failure";
+                    answer["result"] = json!({
+                        "content": [{"type": "text", "text": "{\"id\": 1, \"label\": null}"}],
+                        "structuredContent": {"id": 1, "label": null},
+                        "isError": is_error
+                    });
+                }
                 Some("success" | "application_error") if redact => {
                     let is_error = message["params"]["name"] == "application_error";
                     answer["result"] = json!({
@@ -216,7 +248,10 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
                         json!({"code": -32000, "message": RAW_DETAIL, "data": RAW_DETAIL});
                 }
                 Some("hang") if legacy => return response(StatusCode::ACCEPTED, "text/plain", ""),
-                Some("hang") => return std::future::pending().await,
+                Some("hang") => {
+                    peer.call_started.notify_one();
+                    return std::future::pending().await;
+                }
                 Some("late") if legacy => {
                     *peer.late_id.lock().await = Some(id.clone());
                     peer.late_started.notify_one();
@@ -249,6 +284,12 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
     response(StatusCode::ACCEPTED, "text/plain", "")
 }
 
+#[path = "lifecycle.rs"]
+mod lifecycle;
+#[path = "oauth.rs"]
+mod oauth;
+#[path = "repair.rs"]
+mod repair;
 #[path = "wire.rs"]
 mod wire;
 
@@ -386,6 +427,15 @@ async fn sse_late_answer_does_not_complete_a_cancelled_or_subsequent_call() -> R
 
 #[tokio::test]
 async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
+    discovery_rejects_old_lease(true).await
+}
+
+#[tokio::test]
+async fn discovery_cannot_commit_after_local_lease_revocation() -> Result<()> {
+    discovery_rejects_old_lease(false).await
+}
+
+async fn discovery_rejects_old_lease(replace: bool) -> Result<()> {
     let world = World::new().await?;
     let peer = Arc::new(Peer::default());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -395,7 +445,7 @@ async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
     let id = world.server(SERVER, "http", Some(&url)).await?;
 
     let discover = world.backend.refresh(PROJECT, SERVER, WAIT);
-    let replace_lease = async {
+    let revoke_lease = async {
         tokio::time::timeout(WAIT, peer.list_started.notified()).await?;
         let idle = tokio::time::timeout(WAIT / 2, async {
             tokio::try_join!(
@@ -407,9 +457,11 @@ async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
         })
         .await??;
         drop(idle);
-        // Both operations must finish while the transport is waiting for its response.
+        // Revocation and the row write must finish while the transport waits for its response.
         world.db.revoke_fence();
-        world.hold_epoch(2).await?;
+        if replace {
+            world.hold_epoch(2).await?;
+        }
         world
             .db
             .get()
@@ -422,20 +474,72 @@ async fn discovery_cannot_commit_after_the_lease_is_reacquired() -> Result<()> {
         peer.list_released.notify_one();
         Ok::<_, anyhow::Error>(())
     };
-    let (stale, replaced) = tokio::join!(discover, replace_lease);
-    replaced?;
-    assert!(
-        stale.is_err(),
-        "an inventory from the old lease was committed"
-    );
+    let (stale, revoked) = tokio::join!(discover, revoke_lease);
+    revoked?;
     let query = "SELECT count(*) FROM tools WHERE mcp_server_id = $1";
     let row = world.db.get().await?.query_one(query, &[&id]).await?;
-    assert_eq!(row.get::<_, i64>(0), 0);
+    let stored_tools = row.get::<_, i64>(0);
+    assert!(
+        stale.is_err() && stored_tools == 0,
+        "an inventory from the old lease was committed (published count: {:?}, stored tools: {stored_tools})",
+        stale.ok()
+    );
 
+    if !replace {
+        world.hold_epoch(2).await?;
+    }
     peer.list_released.notify_one();
     assert_eq!(world.backend.refresh(PROJECT, SERVER, WAIT).await?, 1);
     world.backend.shutdown().await;
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_discards_inventory_after_an_in_place_connection_edit() -> Result<()> {
+    discovery_rejects_an_edited_connection(
+        "UPDATE mcp_servers SET headers = $1, updated_at = now() WHERE id = $2",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn discovery_discards_inventory_with_unchanged_timestamp() -> Result<()> {
+    discovery_rejects_an_edited_connection("UPDATE mcp_servers SET headers = $1 WHERE id = $2")
+        .await
+}
+
+async fn discovery_rejects_an_edited_connection(update: &str) -> Result<()> {
+    let world = World::new().await?;
+    let peer = Arc::new(Peer::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/rpc", listener.local_addr()?);
+    let app = Router::new().fallback(handle).with_state(peer.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let id = world.server(SERVER, "http", Some(&url)).await?;
+
+    let discover = world.backend.refresh(PROJECT, SERVER, WAIT);
+    let edit = async {
+        tokio::time::timeout(WAIT, peer.list_started.notified()).await?;
+        let headers = json!({"x-fixture-revision": "new"});
+        let changed = world
+            .db
+            .get()
+            .await?
+            .execute(update, &[&headers, &id])
+            .await?;
+        peer.list_released.notify_one();
+        assert_eq!(changed, 1);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (stale, edited) = tokio::join!(discover, edit);
+    edited?;
+    let query = "SELECT count(*) FROM tools WHERE mcp_server_id = $1";
+    let row = world.db.get().await?.query_one(query, &[&id]).await?;
+    world.backend.shutdown().await;
+    server.abort();
+    assert!(stale.is_err(), "discovery accepted a stale connection spec");
+    assert_eq!(row.get::<_, i64>(0), 0, "stale inventory was published");
     Ok(())
 }
 

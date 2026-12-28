@@ -47,9 +47,10 @@ impl Rig {
         }
     }
 
-    fn start(&self) {
+    async fn start(&self) {
         self.supervisor
             .start_lease_work()
+            .await
             .expect("periodic lease starts");
     }
 
@@ -151,7 +152,7 @@ async fn a_current_recovery_outcome_attaches_once() {
     let mut delayed = group(NATIVE_GROUP, vec![]);
     delayed.cadence.first_run = 2 * BOUND;
     let rig = Rig::new(RunnerMode::Rust, vec![delayed]);
-    rig.start();
+    rig.start().await;
     assert!(
         rig.attach(GENERATION, Some(EPOCH), &[], false),
         "current fenced recovery must attach"
@@ -178,7 +179,7 @@ async fn a_current_recovery_outcome_attaches_once() {
 async fn authority_needs_the_start_form_and_the_held_fence() {
     let mut worker = Rig::new(RunnerMode::Rust, vec![group(NATIVE_GROUP, vec![])]);
     worker.supervisor.spawns = true;
-    worker.start();
+    worker.start().await;
     assert!(
         !worker.attach(GENERATION, Some(EPOCH), &[], false),
         "worker start form"
@@ -186,14 +187,14 @@ async fn authority_needs_the_start_form_and_the_held_fence() {
     worker.end().await;
 
     let python = Rig::new(RunnerMode::Python, vec![group(NATIVE_GROUP, vec![])]);
-    python.start();
+    python.start().await;
     assert!(
         !python.attach(GENERATION, Some(EPOCH), &[], false),
         "Python runner"
     );
 
     let mut rig = Rig::new(RunnerMode::Rust, vec![group(NATIVE_GROUP, vec![])]);
-    rig.start();
+    rig.start().await;
     assert!(
         !rig.attach(GENERATION, Some(EPOCH - 1), &[], false),
         "stale lease"
@@ -230,7 +231,7 @@ async fn authority_needs_the_start_form_and_the_held_fence() {
     // Keep the same generation number to isolate the lease epoch check.
     rig.supervisor.fence = Some(WriteFence::new("no-worker-periodic-fixture", EPOCH + 1));
     rig.lease.send_replace(LeaseState::Active);
-    rig.start();
+    rig.start().await;
     assert!(
         !rig.attach(GENERATION, Some(EPOCH), &[], false),
         "the retired epoch cannot attach after reacquisition"
@@ -302,7 +303,7 @@ async fn check_retirement(revoke: Option<Revocation>) {
     rig.supervisor = rig
         .supervisor
         .with_periodic(move || Arc::clone(&built), HUB);
-    rig.start();
+    rig.start().await;
     assert!(rig.attach(GENERATION, Some(EPOCH), &[], false));
     assert!(wait_until(BOUND, || probe.runs.load(Ordering::SeqCst) == 1).await);
     rig.progress.send_replace(reached(GENERATION + 1, &[], &[]));
@@ -337,7 +338,7 @@ async fn a_lost_lease_or_committed_stop_prevents_attach() {
         Revocation::Superseded,
     ] {
         let rig = Rig::new(RunnerMode::Rust, vec![group(NATIVE_GROUP, vec![])]);
-        rig.start();
+        rig.start().await;
         revoke.apply(&rig);
         assert!(
             !rig.attach(GENERATION, Some(EPOCH), &[], false),
@@ -348,7 +349,7 @@ async fn a_lost_lease_or_committed_stop_prevents_attach() {
         rig.end().await;
 
         let rig = Rig::new(RunnerMode::Rust, vec![group(NATIVE_GROUP, vec![])]);
-        rig.start();
+        rig.start().await;
         assert!(rig.attach(GENERATION, Some(EPOCH), &[], false));
         revoke.apply(&rig);
         advance_and_settle(BOUND).await;
@@ -358,7 +359,7 @@ async fn a_lost_lease_or_committed_stop_prevents_attach() {
         let mut delayed = group(NATIVE_GROUP, vec![]);
         delayed.cadence.first_run = 2 * BOUND;
         let rig = Rig::new(RunnerMode::Rust, vec![delayed]);
-        rig.start();
+        rig.start().await;
         assert!(rig.attach(GENERATION, Some(EPOCH), &[], false));
         assert!(
             wait_until(BOUND, || rig
@@ -399,7 +400,7 @@ async fn only_the_final_outcome_admits_eligible_groups() {
             worker_row,
         ],
     );
-    rig.start();
+    rig.start().await;
     rig.progress.send_replace(reached(
         GENERATION,
         &[AgentLifecycleMonitor],
@@ -455,7 +456,7 @@ async fn the_no_worker_proof_is_bound_to_its_generation() {
     rig.supervisor = rig
         .supervisor
         .with_periodic(move || Arc::clone(&built), HUB);
-    rig.start();
+    rig.start().await;
     assert!(!rig.attach(GENERATION, Some(EPOCH + 1), &[], false));
     assert!(!rig.attach(GENERATION + 1, Some(EPOCH), &[], false));
     assert!(rig.attach(GENERATION, Some(EPOCH), &[], false));

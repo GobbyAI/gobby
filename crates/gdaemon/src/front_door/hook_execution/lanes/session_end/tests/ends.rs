@@ -21,6 +21,7 @@ use super::{
     record, uuid, worker,
 };
 use crate::front_door::hook_execution::lanes::Lanes;
+use crate::front_door::hook_execution::lanes::test_speech::EndlessSpeech;
 use crate::hook_handlers::composer::end_ports::NativeEnd;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::session_end::{SessionEndBinding, SessionEndStep, session_end};
@@ -89,6 +90,7 @@ struct Fixture {
     homes: Homes,
     pool: Arc<Pool>,
     lanes: Lanes,
+    database_url: String,
 }
 
 impl Fixture {
@@ -311,7 +313,12 @@ fn run(test: impl AsyncFnOnce(Fixture) -> anyhow::Result<()>) -> anyhow::Result<
                 Pool::build(database.url(), settings)?.with_fence(WriteFence::new(FENCE, 1)),
             );
             let lanes = Lanes::build(handles(Arc::clone(&pool), &homes), None);
-            let fixture = Fixture { homes, pool, lanes };
+            let fixture = Fixture {
+                homes,
+                pool,
+                lanes,
+                database_url: database.url().to_owned(),
+            };
             fixture
                 .sql(&format!(
                     "INSERT INTO deployment_runtime
@@ -1013,6 +1020,26 @@ fn processor_reads_no_transcript_outside_the_user_home() -> anyhow::Result<()> {
             "nothing outside the roots is mirrored"
         );
         assert!(!json!(seen).to_string().contains(PRIVATE));
+        Ok(())
+    })
+}
+
+#[test]
+fn session_end_stops_only_the_ended_sessions_speech() -> anyhow::Result<()> {
+    run(async |mut fixture| {
+        let speech = EndlessSpeech::new();
+        let mut handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
+        handles.attached_speech = Some(Arc::clone(&speech.voice));
+        fixture.lanes = Lanes::build(handles, None);
+        for (connection, session) in [(1, SESSION), (2, OTHER)] {
+            speech.listen(connection, session).await;
+            let voice = Arc::clone(&speech.voice);
+            tokio::spawn(async move { voice.speak_final_reply(session, "reply", "Done.").await });
+        }
+        speech.wait_spoken(2).await?;
+        fixture.end(Ended::new("exit")).await?;
+        speech.wait_ended(1).await?;
+        assert_eq!(speech.ended(), [(SESSION.to_owned(), "Done.".to_owned())]);
         Ok(())
     })
 }

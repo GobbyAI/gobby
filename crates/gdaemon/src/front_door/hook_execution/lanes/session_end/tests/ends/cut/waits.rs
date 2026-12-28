@@ -60,6 +60,29 @@ async fn lifetime(
     hangs: Hangs,
     reserve: Option<f64>,
 ) -> anyhow::Result<(Lifetime, Option<ExchangeDriver>)> {
+    let (handles, processor, driver) = lifetime_parts(fixture, hangs, reserve).await?;
+    let hold = hangs.count.then_some(Hold::Count);
+    let lifetime = Lifetime::over(fixture, hold, handles, processor)?;
+    Ok((lifetime, driver))
+}
+
+async fn queued_lifetime(
+    fixture: &Fixture,
+    hangs: Hangs,
+    reserve: Option<f64>,
+) -> anyhow::Result<(Lifetime, Option<ExchangeDriver>)> {
+    bind_replay_pane(fixture).await?;
+    let (handles, processor, driver) = lifetime_parts(fixture, hangs, reserve).await?;
+    let hold = hangs.count.then_some(Hold::Count);
+    let lifetime = dead_replay_lifetime(fixture, hold, handles, processor)?;
+    Ok((lifetime, driver))
+}
+
+async fn lifetime_parts(
+    fixture: &Fixture,
+    hangs: Hangs,
+    reserve: Option<f64>,
+) -> anyhow::Result<(LaneHandles, Option<Arc<Processor>>, Option<ExchangeDriver>)> {
     let mut handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
     if let Some(reserve) = reserve {
         handles.config = config_channel(ConfigEpoch {
@@ -82,9 +105,7 @@ async fn lifetime(
         live_message(&own, &fixture.homes).await?;
         (processor, driver) = (Some(own), Some(silent));
     }
-    let hold = hangs.count.then_some(Hold::Count);
-    let lifetime = Lifetime::over(fixture, hold, handles, processor)?;
-    Ok((lifetime, driver))
+    Ok((handles, processor, driver))
 }
 
 /// A managed run whose end has everything to clean up. `activity` is what its rows count.
@@ -152,7 +173,7 @@ async fn settles_in_one_pass(
 ) -> anyhow::Result<Value> {
     let logs = logs()?;
     let queued = spool(fixture)?;
-    let (lifetime, _driver) = lifetime(fixture, hangs, reserve).await?;
+    let (lifetime, _driver) = queued_lifetime(fixture, hangs, reserve).await?;
     let pass = lifetime.pass().await?;
     let logs = logged(&logs)?;
     assert_eq!(pass, (1, 0), "one pass settles the end");
@@ -261,7 +282,6 @@ fn a_cut_count_completes_a_run_that_left_a_result() -> anyhow::Result<()> {
 }
 
 async fn fails_with_activity_unknown(fixture: &Fixture, text: Option<&str>) -> anyhow::Result<()> {
-    seed(fixture, false, text).await?;
     let run = settles_in_one_pass(fixture, COUNT, None).await?;
     assert_eq!(run["status"], "error", "{run}");
     let error = error(&run);
@@ -277,13 +297,20 @@ async fn fails_with_activity_unknown(fixture: &Fixture, text: Option<&str>) -> a
 /// RED: the replay is cut in the count.
 #[test]
 fn a_cut_count_fails_a_run_without_a_result_as_unknown() -> anyhow::Result<()> {
-    run(async |fixture| fails_with_activity_unknown(&fixture, None).await)
+    run(async |fixture| {
+        seed(&fixture, false, None).await?;
+        fails_with_activity_unknown(&fixture, None).await
+    })
 }
 
 /// RED: the replay is cut in the count. An auth prompt is no result.
 #[test]
 fn a_cut_count_fails_a_run_at_an_auth_prompt_as_unknown() -> anyhow::Result<()> {
-    run(async |fixture| fails_with_activity_unknown(&fixture, Some("Please run /login")).await)
+    run(async |fixture| {
+        let prompt = Some("Please run /login");
+        seed(&fixture, false, prompt).await?;
+        fails_with_activity_unknown(&fixture, prompt).await
+    })
 }
 
 /// Control: the transcript holds no answer, and the count says so. The result text changes nothing.
@@ -311,7 +338,7 @@ fn an_unreadable_transcript_still_fails_a_replayed_run() -> anyhow::Result<()> {
         )?;
         let logs = logs()?;
         spool(&fixture)?;
-        let (lifetime, _driver) = lifetime(&fixture, Hangs::default(), None).await?;
+        let (lifetime, _driver) = queued_lifetime(&fixture, Hangs::default(), None).await?;
         let pass = lifetime.pass().await?;
         logged(&logs)?;
         assert_eq!(pass, (1, 0));

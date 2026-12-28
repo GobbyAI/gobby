@@ -56,8 +56,32 @@ pub async fn active_voice_audio_status(
     let active = active_state(pool, deployment_token)
         .await
         .map_err(|_| AudioConfigError::Unavailable)?;
-    let probe = || whisper_engine(home, search_path).is_ok_and(|engine| engine.is_available());
-    project_voice_audio_status(active.as_ref(), &probe)
+    let (home, search_path) = (home.to_owned(), search_path.to_owned());
+    probed_voice_audio_status(active.as_ref(), move || {
+        whisper_engine(&home, &search_path).is_ok_and(|engine| engine.is_available())
+    })
+    .await
+}
+
+/// Project Voice audio status. The probe searches the file system, so it runs off the
+/// async executor, and only when Voice and STT are enabled.
+pub async fn probed_voice_audio_status(
+    active: Option<&ActiveState>,
+    probe: impl Fn() -> bool + Send + 'static,
+) -> Result<VoiceAudioStatus, AudioConfigError> {
+    let lookup = {
+        let asked = std::cell::Cell::new(false);
+        let status = project_voice_audio_status(active, &|| {
+            asked.set(true);
+            false
+        })?;
+        if !asked.get() {
+            return Ok(status);
+        }
+        tokio::task::spawn_blocking(probe)
+    };
+    let available = lookup.await.map_err(|_| AudioConfigError::Unavailable)?;
+    project_voice_audio_status(active, &|| available)
 }
 
 fn project_voice_audio_status(

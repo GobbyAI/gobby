@@ -23,6 +23,7 @@ mod prune;
 mod search;
 
 pub(crate) use graph::falkor_config;
+pub(crate) use prune::prepare_prune;
 pub(crate) use prune::qdrant_config;
 pub(crate) use search::active_flag;
 

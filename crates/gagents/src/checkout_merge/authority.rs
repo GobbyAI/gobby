@@ -77,7 +77,7 @@ impl<'a> WorktreeAuthority<'a> {
                 let changed = tx
                     .execute(
                         "UPDATE worktrees SET status='merged',merged_at=now(),cleanup_after=now(), \
-                 updated_at=now() WHERE id=$1 AND machine_id=$2 AND project_id=$3 \
+                 cleanup_target_branch=NULL,updated_at=now() WHERE id=$1 AND machine_id=$2 AND project_id=$3 \
                  AND status IS DISTINCT FROM 'deleting' AND xmin::text=$4",
                         &[&self.worktree, &self.machine, &self.project, &self.version],
                     )

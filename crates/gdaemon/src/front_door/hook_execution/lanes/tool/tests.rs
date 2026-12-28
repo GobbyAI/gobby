@@ -605,7 +605,11 @@ fn unexpected<'a, T: 'a>() -> BoxFut<'a, anyhow::Result<T>> {
 }
 
 impl TurnComposer for RecordedTurns {
-    fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+    fn submitted<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         unexpected()
     }
 
@@ -617,7 +621,11 @@ impl TurnComposer for RecordedTurns {
         unexpected()
     }
 
-    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+    fn clear_submit<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         unexpected()
     }
 

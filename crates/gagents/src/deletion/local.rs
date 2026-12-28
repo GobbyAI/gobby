@@ -3,6 +3,34 @@
 use super::*;
 use gobby_core::checkout_admission::{Error as CheckoutError, Key};
 use gobby_core::postgres_pool::FenceCapture;
+use gobby_core::project_metadata;
+
+pub(super) fn validate_adoption_project_path(
+    project: Uuid,
+    project_path: &str,
+    source_root: &Path,
+) -> Result<Option<String>, DomainError> {
+    let requested = Path::new(project_path);
+    if !requested.exists() {
+        return Ok(Some(format!("Project path does not exist: {project_path}")));
+    }
+    let canonical = resolve_links(requested).map_err(|_| forbidden())?;
+    if resolve_links(source_root).ok().as_ref() != Some(&canonical) {
+        return Err(forbidden());
+    }
+    // The marker confirms the authorized registered root.
+    let marker_id = project_metadata::read(&canonical, project_metadata::MAX_LOCK_WAIT)
+        .ok()
+        .flatten()
+        .and_then(|marker| marker.get("id")?.as_str()?.trim().parse::<Uuid>().ok());
+    match marker_id {
+        Some(id) if id == project => Ok(None),
+        Some(_) => Err(forbidden()),
+        None => Ok(Some(format!(
+            "No .gobby/project.json found in {project_path}"
+        ))),
+    }
+}
 
 #[cfg(unix)]
 use gobby_core::checkout_admission::removal::{Receipt, Reservation, Witness};
@@ -63,12 +91,14 @@ pub(super) struct Selected {
     pub base: Option<String>,
     pub source: Option<String>,
     pub version: String,
+    pub cleanup_target: Option<String>,
 }
 
 pub(super) async fn select(
     pool: &Pool,
     kind: Kind,
     id: Uuid,
+    target_column: &str,
 ) -> Result<Option<Selected>, WriteError> {
     let table = kind.table();
     let column = kind.path_column();
@@ -77,7 +107,7 @@ pub(super) async fn select(
         .query_opt(
             &format!(
                 "SELECT w.project_id,w.machine_id,m.owner_user_id,w.{column},w.branch_name,
-                        w.base_branch,pc.root_path,w.xmin::text
+                        w.base_branch,pc.root_path,w.xmin::text,{target_column}
                  FROM {table} w JOIN machines m ON m.id=w.machine_id
                  LEFT JOIN project_checkouts pc ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
                  WHERE w.id=$1"
@@ -97,6 +127,7 @@ pub(super) async fn select(
         base: row.get(5),
         source: row.get(6),
         version: row.get(7),
+        cleanup_target: row.get(8),
     }))
 }
 
@@ -228,7 +259,9 @@ pub(super) async fn witness(kind: Kind, selected: &Selected, options: &Options) 
     let path = PathBuf::from(&selected.path);
     let source = PathBuf::from(selected.source.as_deref()?);
     let branch = selected.branch.clone();
-    let base = if options.force_delete_branch {
+    let base = if selected.cleanup_target.is_some() {
+        selected.cleanup_target.clone()
+    } else if options.force_delete_branch {
         None
     } else {
         options

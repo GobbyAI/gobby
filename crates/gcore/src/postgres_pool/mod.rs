@@ -220,7 +220,8 @@ impl Pool {
         self.inner.status()
     }
 
-    pub(crate) fn acquire_timeout(&self) -> Duration {
+    /// The configured time budget for acquiring a pool connection.
+    pub fn acquire_timeout(&self) -> Duration {
         self.acquire_timeout
     }
 

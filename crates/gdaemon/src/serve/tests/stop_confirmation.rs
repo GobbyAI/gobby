@@ -443,6 +443,7 @@ impl Fixture {
         let publisher = FamilyContext::unconfigured().publisher();
         extensions.insert(LaneHandles {
             comms_mirror_read: None,
+            attached_speech: None,
             transcripts,
             home: home.clone(),
             user_home,
