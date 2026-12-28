@@ -411,6 +411,7 @@ def test_op_table_at_this_head() -> None:
         "spawn_web_terminal",
         "terminate_terminal",
         "resize_terminal",
+        "terminal_focus_changed",
         "terminal_inventory_processes",
         "workspace_spawns_in_flight",
         "terminal_spawns_in_doubt",
