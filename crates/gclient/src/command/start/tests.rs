@@ -238,7 +238,7 @@ esac
         fs::remove_file(fixture.path("proof-refusal"))?;
         let actual = start(&[], &fixture.context, true).await;
         assert_eq!(actual.exit, 1, "{}", actual.stderr);
-        for dependency in ["git", "Node.js", "Impeccable"] {
+        for dependency in ["Git", "Node.js", "Impeccable"] {
             assert!(
                 actual.stderr.contains(dependency),
                 "missing diagnostic for {dependency}: {}",
