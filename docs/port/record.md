@@ -11799,3 +11799,16 @@ Native related-memory lookup requires the resolved dispatch project to match the
 - The host health block carries fixed failure names; the detail is in the daemon log. A terminal count that fails or takes longer than one second omits the block, because health clients give up after two.
 - The host is not upgraded in place. A new gterm binary takes effect once the old host has exited, as after a stop that drains the terminals.
 - The terminal turn observer stays off for viewers of an owned host until its own activation.
+
+### #27525 The WebSocket message `tool_call` (dormant)
+
+- `ToolCallWs` (`crates/gdaemon/src/mcp/ws_call.rs`) claims the message for the leg-free socket and runs the tool through the gateway's `CallEntry::call_rest`. Nothing registers it before the coordinator's cut. No sender of this message was found in this repository.
+- **Caller and scope:** only an API key or an unconfined browser session runs a tool, in the global project and with no session, as in Python. A frame field never selects the user, session, project or call identity. Every other caller class gets the refusal a confined browser gets, before the port and again in it.
+- **No policy pass:** Python runs none for this message, and the ruling on #27525 keeps it so. The older scope of #27427, with before and after rules on the gateway, does not apply here.
+- **No dispatch authority:** the socket keeps no verified credential. Nested calls and tools that need the memory write scope are refused.
+- **Differences from Python:**
+  - A failure of the port itself is the fixed text "Tool call failed", with no exception text in the frame or the log. A tool that panics gets the fixed failure "Tool call ended without a result", put in before the after-tool step. The other routes still name the panic text, as Python does.
+  - Results have the shape of the native REST route: a successful one carries no added top-level `success: true`.
+  - Arguments that do not match a tool's schema are refused with that schema.
+  - Only Native tools run. Any other target gets "Tool call failed" until external tools follow. `SERVER_NOT_FOUND` is answered only where no external or worker backend could know the server.
+- **Dropped connection:** a call that has started finishes after its socket is gone, and a frame queued behind it never runs.

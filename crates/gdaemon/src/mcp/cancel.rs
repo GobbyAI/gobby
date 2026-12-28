@@ -427,6 +427,11 @@ impl CallEntry {
         }
     }
 
+    /// The tools this entry dispatches to.
+    pub(super) fn tools(&self) -> &NativeTools {
+        &self.tools
+    }
+
     /// This call entry with each Native dispatch's metrics recorded in `pool`.
     pub fn with_metrics_pool(mut self, pool: Arc<Pool>) -> Self {
         self.metrics_pool = Some(pool);
@@ -901,8 +906,8 @@ impl CallEntry {
                 false,
             )
             .await;
-            let result = match invoked {
-                Invoked::Dispatched(result) => {
+            let result = match invoked.shown_on(leg.served, &leg.call) {
+                Invoked::Dispatched(result) | Invoked::Panicked(result) => {
                     completion::finish_native(hook, finish, result, armed).await
                 }
                 Invoked::Refused(refusal) => refusal,

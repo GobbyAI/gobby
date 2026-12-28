@@ -68,6 +68,8 @@ use super::error_code;
 use super::external::{self, GatewayCall};
 use super::guards::{self, Era, HostPolicy, Verdict};
 use super::in_process::{self, BoundDispatch};
+pub(super) use super::invoked::Invoked;
+use super::invoked::{failed, invalid_arguments, no_result};
 use super::metrics::Recorder;
 use super::preflight::Served;
 use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyCall, RestForm};
@@ -550,7 +552,7 @@ impl Call<'_> {
                     );
                     let (invoked, handler_reply) = dispatched.await;
                     let result = match invoked {
-                        Invoked::Dispatched(result) => {
+                        Invoked::Dispatched(result) | Invoked::Panicked(result) => {
                             completion::finish_native(hook, finish, result, armed).await
                         }
                         Invoked::Refused(refusal) => refusal,
@@ -582,16 +584,6 @@ impl Call<'_> {
             McpAnswer::ToolResult(result) => Some(sse(id, self.session, result)),
         }
     }
-}
-
-/// What [`invoke`] made of one call.
-pub(super) enum Invoked {
-    /// The call reached the dispatch, and this is what it answered, success or not. The
-    /// post-dispatch hook runs for it.
-    Dispatched(Value),
-    /// Python's own argument check refused the call before the dispatch, so no metrics are
-    /// recorded and no post-dispatch hook runs (tool_execution.py:520-543, 570-626).
-    Refused(Value),
 }
 
 /// Records the schema lease `result` unlocks for the caller session, while the MCP session
@@ -631,22 +623,6 @@ pub(super) async fn detached<T: Send + 'static>(
     running
         .await
         .map_err(|error| no_result(server, tool, &error))
-}
-
-/// The failure of a call whose task ended without a result.
-fn no_result(server: &str, tool: &str, error: &tokio::task::JoinError) -> Value {
-    let error_class = if error.is_panic() {
-        "panic"
-    } else {
-        "cancelled"
-    };
-    tracing::warn!(server, tool, error_class, "call ended without a result");
-    failed(
-        server,
-        tool,
-        "EXECUTION_ERROR",
-        "Tool call ended without a result".to_owned(),
-    )
 }
 
 /// Whether `result` latches the tool's schema lease for the caller session: an
@@ -809,9 +785,7 @@ pub(super) async fn invoke_with_result_shape(
             return (Invoked::Refused(refusal), false);
         }
     }
-    let (result, handler_reply) =
-        dispatched(registry, server, tool, context, arguments, metrics, direct).await;
-    (Invoked::Dispatched(result), handler_reply)
+    dispatched(registry, server, tool, context, arguments, metrics, direct).await
 }
 
 /// The result of the dispatch of a call past Python's check, recorded in `metrics_pool`.
@@ -823,7 +797,7 @@ async fn dispatched(
     arguments: Value,
     metrics: NativeCallMetrics<'_>,
     direct: bool,
-) -> (Value, bool) {
+) -> (Invoked, bool) {
     let recorder = metrics.pool.and_then(|pool| Recorder::new(pool, &context));
     let started = Instant::now();
     let call = AssertUnwindSafe(registry.call(server, tool, context, arguments)).catch_unwind();
@@ -856,7 +830,7 @@ async fn dispatched(
                     message.to_owned(),
                 )
             };
-            return (failure, false);
+            return (Invoked::Panicked(failure), false);
         }
     };
     let result = match result {
@@ -878,43 +852,7 @@ async fn dispatched(
         }
         Err(ToolError::Failed { code, message }) => failed(server, tool, &code, message),
     };
-    (result, handler_reply)
-}
-
-/// Python's schema guidance for an argument error (schema_guidance.py:68-96), with the
-/// tool's input schema when the registry holds the tool.
-fn invalid_arguments(registry: &ToolRegistry, server: &str, tool: &str, message: String) -> Value {
-    let schema = registry
-        .tool(server, tool)
-        .map(|registered| registered.input_schema().clone());
-    let mut payload = json!({
-        "success": false,
-        "error": message,
-        "error_code": "INVALID_ARGUMENTS",
-        "validation_errors": [message],
-        "server_name": server,
-        "tool_name": tool,
-        "hint": "Review the schema for the accepted arguments.",
-    });
-    if let (Some(schema), Value::Object(map)) = (schema, &mut payload) {
-        map.insert("schema".into(), schema);
-    }
-    if let Value::Object(map) = &mut payload {
-        map.insert("fallback_suggestions".into(), json!([]));
-    }
-    payload
-}
-
-/// Python's except-path payload for a tool call that raised.
-fn failed(server: &str, tool: &str, code: &str, error: String) -> Value {
-    json!({
-        "success": false,
-        "error": error,
-        "error_code": code,
-        "server_name": server,
-        "tool_name": tool,
-        "fallback_suggestions": [],
-    })
+    (Invoked::Dispatched(result), handler_reply)
 }
 
 #[cfg(test)]
