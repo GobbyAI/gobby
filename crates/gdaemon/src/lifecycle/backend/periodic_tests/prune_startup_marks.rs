@@ -468,8 +468,11 @@ fn prune_thread_hosts_failure_leaves_later_expiry_eligible() -> Result<()> {
             Some((true, "expire-pass"))
         );
         // This fixture activates hooks. The following sessions step still belongs to the worker.
-        assert!(step_owners(&group).windows(2).any(|window| window
-            == [(THREAD_HOST_STEP, true), ("expire-empty-sessions", false)]));
+        assert!(
+            step_owners(&group).windows(2).any(
+                |window| window == [(THREAD_HOST_STEP, true), ("expire-empty-sessions", false)]
+            )
+        );
         Ok(())
     })
 }
