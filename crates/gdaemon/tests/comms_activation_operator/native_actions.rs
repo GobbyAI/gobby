@@ -93,8 +93,20 @@ impl Native {
 
     /// With `chat_backend` behind its comms sessions.
     pub(super) async fn with_chat(
-        mut config: Map<String, Value>,
+        config: Map<String, Value>,
         chat_backend: Option<Arc<ChatRuntime>>,
+    ) -> Result<Self> {
+        let inputs = OperatorIoInputs {
+            chat_backend,
+            ..Default::default()
+        };
+        Self::with_inputs(config, inputs).await
+    }
+
+    /// With `inputs`, over the rig's own Telegram.
+    pub(super) async fn with_inputs(
+        mut config: Map<String, Value>,
+        inputs: OperatorIoInputs,
     ) -> Result<Self> {
         let loopback = TelegramLoopback::new().await?;
         config.extend(loopback.config());
@@ -107,8 +119,7 @@ impl Native {
                 telegram_adapter: Some(Arc::new(move |writer| {
                     TelegramAdapter::with_api_root(&root, writer)
                 })),
-                chat_backend,
-                ..Default::default()
+                ..inputs
             },
             Some(wakes.clone()),
         )

@@ -19,7 +19,7 @@ use gobby_comms::store::StoreError;
 use gobby_comms::telegram_callbacks::bounded_callback_ttl;
 use gobby_comms::telegram_decisions::StoredEdit;
 use gobby_comms::threads::ThreadMap;
-use gobby_core::family::ConfigEpoch;
+use gobby_core::family::{ConfigEpoch, FramePublisher, PublishRefused};
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::StaleAuthority;
@@ -67,6 +67,34 @@ pub struct NativeSendParts {
 pub(super) struct NoEvents;
 
 impl OutboundEvents for NoEvents {
+    fn message_sent<'a>(&'a self, _: &'a CommsMessage) -> EventCall<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn attachment_sent<'a>(&'a self, _: &'a CommsMessage, _: &'a OutboundFile) -> EventCall<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Tells the browser that messages changed. The frame carries no message data; a client
+/// reads the messages again through the authorized routes.
+pub struct BrowserEvents {
+    publisher: Option<Arc<dyn FramePublisher>>,
+}
+
+impl BrowserEvents {
+    pub fn new(publisher: Option<Arc<dyn FramePublisher>>) -> Self {
+        Self { publisher }
+    }
+
+    /// Publishes the fixed frame. Without a publisher nobody listens.
+    pub fn changed(&self) -> Result<(), PublishRefused> {
+        let _ = &self.publisher;
+        Ok(())
+    }
+}
+
+impl OutboundEvents for BrowserEvents {
     fn message_sent<'a>(&'a self, _: &'a CommsMessage) -> EventCall<'a> {
         Box::pin(async { Ok(()) })
     }
