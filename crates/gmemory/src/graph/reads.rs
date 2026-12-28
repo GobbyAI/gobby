@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use gobby_core::falkor::GraphClient;
+use gobby_core::{falkor::GraphClient, project::GLOBAL_PROJECT_ID};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -445,7 +445,12 @@ pub(crate) async fn search_in(
     let result = blocking(move || {
         let mut client = open_graph(&config, CONNECT_TIMEOUT).map_err(ReadError::Unreachable)?;
         let allowed = |row: &Value| {
-            row["project_id"].is_null() || row["project_id"].as_str() == project_id.as_deref()
+            let owner = row["project_id"].as_str();
+            match project_id.as_deref() {
+                Some(project) => row["project_id"].is_null() || owner == Some(project),
+                // With no dispatch project, both Cypher queries already require is_global.
+                None => owner == Some(GLOBAL_PROJECT_ID),
+            }
         };
         if let Some(embedding) =
             vector.and_then(|binding| embed(&binding.config, &query, binding.dim))
