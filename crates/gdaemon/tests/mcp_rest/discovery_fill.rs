@@ -1,6 +1,6 @@
 //! The two callers of the tool embedding fill: the embed route and the tool search.
 
-use super::discovery_vectors::{FOREIGN, LOCAL, Vectors, catalog};
+use super::discovery_vectors::{FOREIGN, LOCAL, Vectors, catalog, checkout};
 use super::*;
 use axum::{
     Json as AxumJson,
@@ -139,16 +139,6 @@ async fn cache_tool(hub: &Hub, project: &str, server: Uuid, name: &str) -> anyho
     Ok(())
 }
 
-fn checkout(project: &str) -> anyhow::Result<tempfile::TempDir> {
-    let root = tempfile::tempdir()?;
-    std::fs::create_dir(root.path().join(".gobby"))?;
-    std::fs::write(
-        root.path().join(".gobby/project.json"),
-        json!({"id": project}).to_string(),
-    )?;
-    Ok(root)
-}
-
 fn embedded(server: &str) -> Reply {
     ok(json!({"success": true, "stats": {
         "embedded": 1, "skipped": 0, "failed": 0, "errors": [],
@@ -157,8 +147,7 @@ fn embedded(server: &str) -> Reply {
 }
 
 #[test]
-fn embed_takes_an_agents_project_from_its_credential_and_an_operators_from_cwd()
--> anyhow::Result<()> {
+fn embed_takes_the_project_of_cwd_and_an_agents_own_without_it() -> anyhow::Result<()> {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         catalog(&hub).await?;
@@ -170,12 +159,6 @@ fn embed_takes_an_agents_project_from_its_credential_and_an_operators_from_cwd()
         let other = checkout(OTHER_PROJECT)?;
         let elsewhere = json!({"cwd": other.path()});
 
-        let refused = send(&active, &Req::post(EMBED, &elsewhere).agent()).await;
-        assert_eq!(refused.status, 403, "{refused:?}");
-        assert_eq!(
-            refused.body,
-            json!({"success": false, "error": "Agent project mismatch"})
-        );
         let forged = Req::post(EMBED, &json!({})).set("authorization", &agent_bearer(&FORGING_KEY));
         assert_eq!(send(&active, &forged).await.status, 401);
         assert!(store.tools().is_empty());
@@ -184,9 +167,12 @@ fn embed_takes_an_agents_project_from_its_credential_and_an_operators_from_cwd()
         assert_eq!(own, embedded("shared"));
         assert_eq!(store.tools(), ["inspect"]);
 
+        // As in Python, cwd chooses the project for every caller.
+        let agent = send(&active, &Req::post(EMBED, &elsewhere).agent()).await;
+        assert_eq!(agent, embedded("private"));
+        assert_eq!(store.tools().len(), 2);
         let operator = send(&active, &Req::post(EMBED, &elsewhere)).await;
         assert_eq!(operator, embedded("private"));
-        assert_eq!(store.tools().len(), 2);
         assert!(fixture.log.relays().is_empty());
         Ok(())
     })

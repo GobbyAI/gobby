@@ -179,8 +179,18 @@ pub(crate) fn hit(
     })
 }
 
+pub(crate) fn checkout(project: &str) -> anyhow::Result<tempfile::TempDir> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join(".gobby"))?;
+    std::fs::write(
+        root.path().join(".gobby/project.json"),
+        json!({"id": project}).to_string(),
+    )?;
+    Ok(root)
+}
+
 #[test]
-fn discovery_search_uses_the_verified_project_and_rechecks_returned_scope() -> anyhow::Result<()> {
+fn discovery_search_uses_the_project_of_cwd_and_rechecks_returned_scope() -> anyhow::Result<()> {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         catalog(&hub).await?;
@@ -193,13 +203,7 @@ fn discovery_search_uses_the_verified_project_and_rechecks_returned_scope() -> a
         .await?;
         let fixture = Fixture::new(&hub).await;
         let active = fixture.discovery_door_with_context(Some(vectors.context(&hub).await?));
-        let root = tempfile::tempdir()?;
-        let project_dir = root.path().join(".gobby");
-        std::fs::create_dir(&project_dir)?;
-        std::fs::write(
-            project_dir.join("project.json"),
-            json!({"id": CALLER_PROJECT}).to_string(),
-        )?;
+        let root = checkout(CALLER_PROJECT)?;
         let request = Req::post(
             SEARCH,
             &json!({
@@ -234,6 +238,14 @@ fn discovery_search_uses_the_verified_project_and_rechecks_returned_scope() -> a
         assert!(ids.contains(&json!(LOCAL)));
         assert!(!ids.contains(&json!(SHADOWED)));
         assert!(!ids.contains(&json!(FOREIGN)));
+        drop(searches);
+
+        // As in Python, the agent's cwd chooses the project.
+        let other = checkout(OTHER_PROJECT)?;
+        let elsewhere = json!({"query": "inspect", "cwd": other.path(), "server": "private"});
+        let response = send(&active, &Req::post(SEARCH, &elsewhere).agent()).await;
+        assert_eq!(response.body["total_results"], 1, "{response:?}");
+        assert_eq!(response.body["results"][0]["tool_name"], "foreign_tool");
         assert!(fixture.log.relays().is_empty());
         Ok(())
     })
