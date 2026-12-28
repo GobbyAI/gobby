@@ -541,11 +541,14 @@ fn expiry_removal_guard(
 
 fn remove_worktree(
     request: &LocalWorkspaceRemove,
-    deadline: Option<Instant>,
+    expiry_deadline: Option<Instant>,
     #[cfg(unix)] guard: Option<&retirement::Guard>,
 ) -> LocalRemoveOutcome {
     #[cfg(unix)]
-    let deadline = deadline.or_else(|| guard.map(|_| Instant::now() + Duration::from_secs(60)));
+    let deadline =
+        expiry_deadline.or_else(|| guard.map(|_| Instant::now() + Duration::from_secs(60)));
+    #[cfg(not(unix))]
+    let deadline = expiry_deadline;
     #[cfg(unix)]
     let retains_branch = guard.is_some_and(retirement::Guard::retains_branch);
     #[cfg(not(unix))]
@@ -599,13 +602,13 @@ fn remove_worktree(
         .split("\0\0")
         .find(|entry| entry.split('\0').any(|field| field == registration));
     let exists = request.path.exists();
-    if deadline.is_some() && !exists {
+    if expiry_deadline.is_some() && !exists {
         return refused(
             "Checkout path is absent. Use ordinary worktree deletion to resolve a partially removed checkout.",
             "checkout_expiry_unproven",
         );
     }
-    if deadline.is_some()
+    if expiry_deadline.is_some()
         && registered.is_some_and(|entry| {
             entry
                 .split('\0')
@@ -614,7 +617,7 @@ fn remove_worktree(
     {
         return refused("Worktree is locked", "worktree_locked");
     }
-    if deadline.is_some()
+    if expiry_deadline.is_some()
         && (request.merged_into.is_none() || request.force || request.force_delete_branch)
     {
         return refused("Landing branch unavailable", "merge_target_unresolvable");
@@ -818,7 +821,7 @@ fn remove_worktree(
             );
         }
     }
-    let expiry_branch = if let Some(deadline) = deadline {
+    let expiry_branch = if let Some(deadline) = expiry_deadline {
         match expiry_removal_guard(request, deadline) {
             Ok(expiry_safety::MergeProof(Some(proof))) => {
                 if !proof.branch_available(source, Some(&registration), deadline) {
