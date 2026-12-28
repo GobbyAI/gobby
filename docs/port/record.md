@@ -11666,6 +11666,8 @@ Native invalidate refuses an explicitly selected absent or deleted project with 
 
 Before the Memory cut (#26026), bind native Dream recovery for interrupted runs and include #27526 so the five remaining maintenance writes have a native owner on workerless daemons.
 
+Workerless Dream retention also needs every step in `session-expire` bound natively. The group is withheld while any Python step remains, including the sessions expiry prefix (`idle-inactive-sessions`, SES-3B at CP-WAVE2-CUT) and `prompt-file-cleanup` (#27404).
+
 Before enabling configured native backup destinations in #26026, keep confined callers on the managed project path and require verified operator authority outside the project's checkout. An export must preserve another project's backup. Verify this with two projects and one configured absolute path.
 
 Native related-memory lookup requires the resolved dispatch project to match the verified session or agent project. An unbound lookup requires a verified operator.

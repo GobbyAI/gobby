@@ -1641,7 +1641,7 @@ fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
 }
 
 #[test]
-fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
+fn no_worker_memory_retention_waits_for_the_full_session_expiry_group() -> Result<()> {
     let Some(run) = ready_database() else {
         anyhow::bail!("memory retention test requires the isolated hub");
     };
@@ -1652,7 +1652,6 @@ fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
         "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
         &[&project],
     )?;
-    let mut window = BOOT_WAIT;
     for native in [true, false] {
         let expired = Uuid::new_v4();
         database.execute(
@@ -1661,38 +1660,36 @@ fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
             &[&expired, &project],
         )?;
         let root = memory_fixture_root(run.url(), native)?;
+        let path = root.bootstrap_path();
+        let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        bootstrap["front_door"]["routes"]["health"] = "native".into();
+        std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
         persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
-        let started = Instant::now();
         let mut served = boot(&root, "memory-retention-composition");
         let port = root.ports.http;
-        let mut purged = || {
-            database
-                .query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])
-                .expect("read the isolated retention fixture")
-                .is_none()
-        };
-        let mut recovered = false;
-        let result = wait_for_row_matching(
-            &mut served,
-            port,
-            window.saturating_sub(started.elapsed()),
-            |row| {
-                recovered |= row["restart_recovery_pending"] == false;
-                recovered && purged()
-            },
+        let mut reason = Value::Null;
+        let result = wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+            if row["restart_recovery_pending"] != false {
+                return false;
+            }
+            let Some((200, health)) = get(port, "/api/health") else {
+                return false;
+            };
+            reason = health["gdaemon"]["periodic"]["withheld"]["session-expire"].clone();
+            reason
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("withheld:no_native_owner:"))
+        });
+        assert!(
+            result.is_ok(),
+            "Native {native}: session-expire withholding {reason}, startup {result:?}"
         );
-        if native {
-            assert!(
-                result.is_ok(),
-                "Native did not purge the due row: {result:?}"
-            );
-            let boot_to_purge = started.elapsed();
-            window = (boot_to_purge * 2).max(boot_to_purge + Duration::from_secs(2));
-        } else {
-            assert!(served.exited().is_none(), "{}", served.stderr());
-            assert!(recovered, "Proxy startup did not recover: {result:?}");
-            assert!(result.is_err() && !purged(), "Proxy purged the due row");
-        }
+        assert!(
+            database
+                .query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])?
+                .is_some(),
+            "Native {native}: workerless startup purged the due row"
+        );
     }
     Ok(())
 }
