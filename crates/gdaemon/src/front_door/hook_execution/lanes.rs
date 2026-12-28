@@ -80,6 +80,8 @@ mod session_end;
 mod session_start;
 mod session_start_response;
 mod stop;
+#[cfg(test)]
+mod test_speech;
 mod tool;
 mod tool_attribution;
 mod turns;
@@ -119,6 +121,8 @@ pub use worktree::WorktreeLane;
 pub struct LaneHandles {
     /// The published native transcript attachment reader when communications owns it.
     pub comms_mirror_read: Option<Arc<dyn gobby_core::comms_mirror_read::CommsMirrorRead>>,
+    /// Speaks final replies to attached listeners when Voice is native.
+    pub attached_speech: Option<Arc<gobby_voice::attached::AttachedSpeech>>,
     /// The serve pool.
     pub pool: Arc<Pool>,
     /// The Gobby home.
@@ -162,13 +166,22 @@ pub struct LaneHandles {
 /// The turn reducer and composer ledger half of each turn transition. Every write takes the
 /// admitted binding; a reducer error is logged and swallowed by the owner.
 pub trait TurnComposer: Send + Sync {
-    fn submitted<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
+    /// `at` is the hook's own time, for a record that must wait for a worker.
+    fn submitted<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        at: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>>;
     fn queued_submitted<'a>(
         &'a self,
         binding: WakeBinding<'a>,
         consumed_at: DateTime<Utc>,
     ) -> BoxFut<'a, anyhow::Result<()>>;
-    fn clear_submit<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
+    fn clear_submit<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        at: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>>;
     fn open_wait<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
     fn close_wait<'a>(
         &'a self,
@@ -495,12 +508,14 @@ pub struct Lanes {
     remaining_preparation: Arc<dyn PreparationOwner + Send + Sync>,
     observation: ObservationLane,
     end_services: Arc<dyn EndServices + Send + Sync>,
+    end_admissions: crate::hook_session_end::durable::Admissions,
     compaction: Arc<dyn CompactionPart>,
     stop_runtime: Option<Arc<StopRuntime>>,
     receipt_inbox: Option<PathBuf>,
     terminal_repair: TerminalRepair,
     worktree: WorktreeLane,
     start: StartLane,
+    pub(super) launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
 }
 
 impl Lanes {
@@ -570,6 +585,7 @@ impl Lanes {
             end_services: swap
                 .and_then(LaneOverrides::end_services)
                 .unwrap_or_else(|| session_end::end_services(&handles)),
+            end_admissions: Default::default(),
             compaction: swap.and_then(LaneOverrides::compaction).unwrap_or_else(|| {
                 compaction::part(&handles, Arc::clone(&turns), Arc::clone(&worker_handoff))
             }),
@@ -585,8 +601,17 @@ impl Lanes {
             worker_handoff,
             worktree,
             start,
+            launch_attention: None,
             handles,
         }
+    }
+
+    pub(crate) fn with_launch_attention(
+        mut self,
+        host: Option<Arc<crate::wake_host::NativeAttentionHost>>,
+    ) -> Self {
+        self.launch_attention = host;
+        self
     }
 
     /// The session-start admission lane.

@@ -420,16 +420,11 @@ fn config_mismatches(settings: &Settings) -> Value {
         .is_some()
     };
     let mut issues = Vec::new();
-    let claude_configured = settings
-        .0
-        .get("chat.candidates")
-        .and_then(Value::as_array)
-        .is_some_and(|candidates| {
-            candidates
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|candidate| candidate.split('/').next() == Some("claude"))
-        });
+    let claude_configured = settings.0.get("chat.candidates").is_some_and(|configured| {
+        gobby_ai::llm::chat_candidates(configured)
+            .iter()
+            .any(|candidate| candidate.provider == "claude")
+    });
     if claude_configured && !found("claude") {
         issues.push(json!({"subsystem": "Claude Code", "error": "chat candidates include Claude but claude CLI not in PATH"}));
     }

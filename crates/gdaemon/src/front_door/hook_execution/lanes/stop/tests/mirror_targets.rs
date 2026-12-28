@@ -7,6 +7,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
 mod owner;
+mod speech;
 use owner::LiveOwner;
 
 use crate::front_door::hook_execution::lanes::effects;

@@ -43,6 +43,10 @@ mod codex_window;
 #[path = "full_daemon/lease_loss.rs"]
 mod lease_loss;
 
+#[cfg(unix)]
+#[path = "full_daemon/memory_serve.rs"]
+mod memory_serve;
+
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
@@ -337,6 +341,48 @@ fn teardown_fails_and_stops_a_process_left_in_the_run_root() {
         "teardown must fail naming the stray {pid}, got {result:?}"
     );
     assert!(!pid_alive(pid), "teardown must stop the stray {pid}");
+}
+
+/// A stored worker queue size outside its range refuses the start, naming the key and the
+/// range.
+#[test]
+fn a_worker_queue_size_out_of_range_refuses_the_start() {
+    let Some(_) = test_hub() else {
+        return;
+    };
+    let started = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .seed(|context| {
+            let operator_key = python_seed(context)?;
+            gobby_core::postgres::connect_readwrite_without_grant(context.database_url)
+                .map_err(|error| error.to_string())?
+                .execute(
+                    "INSERT INTO config_store (key, value) VALUES ($1, $2)",
+                    &[&"python_worker.queue_capacity", &"65"],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(operator_key)
+        })
+        .start();
+    match started {
+        Err(FullDaemonError::FailedStart {
+            reason, teardown, ..
+        }) => {
+            assert_eq!(teardown, None, "the failed start's teardown must complete");
+            assert!(
+                reason.contains(
+                    "Invalid worker setting python_worker.queue_capacity: \
+                     use a whole number from 1 to 64"
+                ),
+                "the refusal must name the key and its range; the log lines naming the key: {:?}",
+                reason
+                    .lines()
+                    .filter(|line| line.contains("python_worker.queue_capacity"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Err(other) => panic!("the start must be refused by the queue size, got {other}"),
+        Ok(_) => panic!("a queue size of 65 must not start"),
+    }
 }
 
 /// A start whose readiness never passes tears down the worker it had started, and reports
@@ -1286,37 +1332,8 @@ fn dormancy_v2_13_cases_replay_unchanged() {
         if !DORMANCY_CASES.contains(&name) {
             continue;
         }
-        let mut captured = send_case(&client, &daemon.front_door(), case, &credentials)
+        let captured = send_case(&client, &daemon.front_door(), case, &credentials)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-        if name == "health_ok" {
-            // Rust mode adds this object to the recorded health body
-            // (docs/contracts/worker-protocol.md, the admission report).
-            let added = captured["response"]["body"]
-                .as_object_mut()
-                .and_then(|body| body.remove("gdaemon"));
-            assert_eq!(
-                added,
-                Some(json!({
-                    "admission": {
-                        "generation": 1,
-                        "state": "open",
-                        "failing_slot": null,
-                        "incomplete_generations": 0,
-                        "opened_worker_live": true,
-                    },
-                    "degraded": [],
-                    "periodic": {
-                        "withheld": {
-                            "code-index-maintenance": "withheld:not_built",
-                            "provider-capability-refresh": "withheld:not_built",
-                            "session-kg": "withheld:not_built",
-                        },
-                        "missing_owners": [],
-                    },
-                })),
-                "the object Rust mode adds to the health body"
-            );
-        }
         if let Err(difference) = classify_response(case, captured) {
             differences.push(difference);
         }

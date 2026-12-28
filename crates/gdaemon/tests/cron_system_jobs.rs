@@ -1,9 +1,13 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use gobby_cron::jobs::{Jobs, NewJob};
 use gobby_cron::model::{ActionType, RunStatus};
 use gobby_cron::schedule::ScheduleType;
 use gobby_cron::system_jobs::{FeedbackOutcome, SystemJobAction, recover_feedback_outcome};
 use gobby_daemon::cron_runtime::CronRuntime;
+use gobby_daemon::periodic::natives::registered;
+use gobby_daemon::periodic::{GroupOrigin, SegmentSpec};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -24,6 +28,33 @@ fn definition(project_id: Uuid, handler: &str) -> NewJob {
         action_config: [("handler".into(), json!(handler))].into_iter().collect(),
         enabled: true,
     }
+}
+
+#[test]
+fn prune_has_one_hourly_hub_generation_group() {
+    let mut entries = registered().filter(|entry| entry.step == "code-index-prune");
+    let entry = entries
+        .next()
+        .expect("hourly prune must have a native owner");
+    assert!(
+        entries.next().is_none(),
+        "hourly prune must have a single owner"
+    );
+    assert_eq!(entry.group, "code-index-prune");
+    assert_eq!(entry.family, Some("code_index"));
+    assert!(entry.hub_only);
+    assert_eq!(entry.cut.map(|cut| cut.id), Some("CP-WAVE3-CUT"));
+
+    let spec = (entry.spec.expect("prune has its own generation group"))();
+    assert_eq!(spec.group, entry.group);
+    assert_eq!(spec.origin, GroupOrigin::GenerationNative);
+    assert!(spec.hub_only);
+    assert!(matches!(
+        spec.segments.as_slice(),
+        [SegmentSpec::Native { step, .. }] if step == entry.step
+    ));
+    let hour = Duration::from_secs(3600);
+    assert_eq!((spec.cadence.first_run, spec.cadence.next), (hour, hour));
 }
 
 #[tokio::test]

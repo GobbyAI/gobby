@@ -240,6 +240,8 @@ pub struct ViewState {
     /// The gap row a section-height drag grabs, by the section above it
     /// (`SidebarSection::index`); `None` where no divider lies.
     pub sidebar_section_divider_hit_areas: [Option<Rect>; 3],
+    pub agent_sort_hit_area: Option<Rect>,
+    pub agent_sort_arrow_hit_area: Option<Rect>,
     pub status_count_hit_area: Option<Rect>,
     /// Settings popup including its border, while the overlay is drawn.
     pub settings_dialog_area: Option<Rect>,
@@ -290,6 +292,8 @@ impl ViewState {
         self.machine_hit_areas = sidebar.machines;
         self.sidebar_scrollbar_hit_areas = sidebar.scrollbars;
         self.sidebar_section_divider_hit_areas = sidebar.dividers;
+        self.agent_sort_hit_area = sidebar.agent_sort;
+        self.agent_sort_arrow_hit_area = sidebar.agent_sort_arrow;
         self.status_count_hit_area = status_count;
         self.toast_hit_area = toast;
         let (dialog, rows) = settings.map_or((None, Vec::new()), |s| (Some(s.dialog), s.rows));

@@ -192,14 +192,14 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
     /// misses `deadline` answers [`OpError::Deadline`] and retires nothing: the late op still
     /// reaches the ledger. The exchange holds the frame to
     /// [`UNADMITTED_BOUND`](super::worker_exchange::UNADMITTED_BOUND) and retires the generation
-    /// if it is still unanswered then.
+    /// if it is still unanswered then. A refusal names its fixed class.
     pub(crate) async fn invoke_composer(
         &self,
         op: ComposerOp,
         params: Value,
         deadline: Instant,
-    ) -> Result<Value, OpError> {
-        self.call(op.name(), params, deadline, Admission::Composer)
+    ) -> Result<Value, (OpError, &'static str)> {
+        self.call_observing(op.name(), params, deadline, Admission::Composer, None)
             .await
     }
 

@@ -21,6 +21,73 @@ const DELIVERED: &str = "_memory_review_stop_delivered";
 
 struct OwnStepPhase;
 
+struct SessionVariableWriter;
+
+impl DefinitionCapabilities for SessionVariableWriter {
+    fn holds<'a>(
+        &'a self,
+        session_id: Uuid,
+        capability: &'a str,
+    ) -> BoxFut<'a, Result<bool, DomainError>> {
+        Box::pin(
+            async move { Ok(session_id == SESSION && capability == "write_session_variables") },
+        )
+    }
+}
+
+#[test]
+fn operator_and_variable_writer_cannot_set_or_reset_chat_clear_marker() -> Result<()> {
+    const KEY: &str = "_web_chat_cleared";
+    with_session("active", async |pool| {
+        let write = async |definitions: &dyn DefinitionCapabilities, name: &str, value: Value| {
+            set_variable(
+                &pool,
+                definitions,
+                Some(SESSION),
+                VariableWrite {
+                    name,
+                    value,
+                    target: SESSION,
+                    scope: VariableScope::Session,
+                },
+            )
+            .await
+        };
+        let callers: [(&str, &dyn DefinitionCapabilities); 2] = [
+            ("default", &OwnStepPhase),
+            ("fixture-session-variable-writer", &SessionVariableWriter),
+        ];
+        for (role, definitions) in callers {
+            pool.get()
+                .await?
+                .execute(
+                    "UPDATE session_variables
+                     SET variables = variables || jsonb_build_object('_agent_type', $2::text)
+                     WHERE session_id = $1",
+                    &[&SESSION, &role],
+                )
+                .await?;
+            assert_eq!(
+                write(definitions, "fixture_writable", json!(true)).await?["success"],
+                true
+            );
+            let before = variables(&pool, SESSION).await?;
+            for value in [json!(true), Value::Null] {
+                let result = write(definitions, KEY, value).await?;
+                assert_eq!(result["success"], false, "{role}");
+                assert!(
+                    result["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("reserved variable")
+                );
+                assert_eq!(variables(&pool, SESSION).await?, before);
+            }
+        }
+        Ok(())
+    })
+}
+
 impl DefinitionCapabilities for OwnStepPhase {
     fn holds<'a>(
         &'a self,

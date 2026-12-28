@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub(crate) use path::default_backup_path;
-pub(crate) use restore::restore;
+pub(crate) use restore::{restore, restore_with_scope};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {

@@ -10,7 +10,7 @@ use gobby_test_support::{
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use time::OffsetDateTime;
 
-pub(super) fn event(event_type: HookEventType) -> HookEvent {
+pub(crate) fn event(event_type: HookEventType) -> HookEvent {
     HookEvent {
         event_type,
         session_id: "fixture-session".into(),

@@ -6,8 +6,6 @@
 use std::sync::Arc;
 
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-use anyhow::anyhow;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use gobby_agents::runs::completion::CompletionDelivery;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use gobby_agents::session_end_decision::SessionEndAction;
@@ -100,8 +98,7 @@ pub(crate) async fn complete_dead_run(
         held_terminals,
     } = services::LaneEnd::new(handles)
         .decision(owner, run.run_id, Some(attested_turns))
-        .await
-        .map_err(|error| anyhow!("the dead run could not be decided: {error}"))?;
+        .await?;
     let action = match &decision.action {
         SessionEndAction::Complete => EndedRunAction::Complete,
         SessionEndAction::Fail { reason } => EndedRunAction::Fail { reason },

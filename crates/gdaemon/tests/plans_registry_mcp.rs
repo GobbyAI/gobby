@@ -170,7 +170,9 @@ impl Fixture {
              VALUES ($1::text::uuid, $2::text::uuid, $3)",
             &[&SEED_MACHINE_ID, &project, &root_text],
         );
-        let session = Uuid::new_v4().to_string();
+        let session = case["fixture_session_id"]
+            .as_str()
+            .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
         hub.execute(
             "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, workspace_path)
              VALUES ($1::text::uuid, $1, $2::text::uuid, 'codex', $3::text::uuid, 'active', $4)",

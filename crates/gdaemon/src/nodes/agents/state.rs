@@ -33,6 +33,9 @@ pub struct RunRecord {
     pub accepted_at_ms: u64,
     pub workspace: Option<WorkspaceRecord>,
     pub host_terminal_id: Option<String>,
+    /// An exit report settled an attempt whose child may still hold a prompt artifact.
+    #[serde(default)]
+    pub prompt_exit_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,9 +153,18 @@ impl AgentState {
         if self
             .runs
             .get(run_id)
-            .is_some_and(|run| run.phase == RunPhase::Exited)
+            .is_some_and(|run| run.phase == RunPhase::Exited && !run.prompt_exit_pending)
         {
             self.runs.remove(run_id);
+        }
+    }
+
+    pub(super) fn resolve_prompt_exit(&mut self, run_id: &str) {
+        if let Some(run) = self.runs.get_mut(run_id) {
+            run.prompt_exit_pending = false;
+        }
+        if self.exits.iter().all(|report| report.exit.run_id != run_id) {
+            self.acknowledge_exit(run_id);
         }
     }
 
@@ -182,6 +194,7 @@ impl AgentState {
                 continue;
             };
             let terminal_id = run.terminal_id.clone();
+            let phase = run.phase;
             let launched_workspace = run.workspace.as_ref().map(WorkspaceRecord::report);
             let exit = match pending {
                 // A host exit seen before the commit reply means the child ran and ended. The
@@ -201,10 +214,17 @@ impl AgentState {
                         sandbox: None,
                     }
                 }
-                // Nothing launched: the tree stays on disk for its completion owner, and the
-                // exit names no workspace.
+                // The existing recovery report names no workspace. Keep preparing attempts
+                // as artifact owners until the native host proves the child is absent.
                 None => {
-                    self.runs.remove(&run_id);
+                    if phase == RunPhase::Preparing {
+                        if let Some(run) = self.runs.get_mut(&run_id) {
+                            run.phase = RunPhase::Exited;
+                            run.prompt_exit_pending = true;
+                        }
+                    } else {
+                        self.runs.remove(&run_id);
+                    }
                     ReportExit {
                         run_id,
                         terminal_id,

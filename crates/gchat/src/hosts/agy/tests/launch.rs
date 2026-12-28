@@ -246,6 +246,7 @@ impl HostPorts for FixturePorts {
                 project_root: Some(self.cwd.clone()),
                 approved_tools: Vec::new(),
                 ended: false,
+                cleared_external_id: None,
             }))
         })
     }
@@ -275,8 +276,16 @@ impl HostPorts for FixturePorts {
         })
     }
 
-    fn activate<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    fn activate<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn clear<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
     }
 
     fn persist_approval<'a>(
@@ -425,6 +434,52 @@ fn request() -> TurnRequest {
         live_config: None,
         injected_context: None,
     }
+}
+
+#[tokio::test]
+async fn cancelled_agy_start_retains_its_watchdog_until_reap() -> Result<()> {
+    use crate::hosts::tests::watchdog_fixture::{
+        CHECK_PENDING, HeldWatchdog, WATCHDOG_LIMIT, process_exists,
+    };
+    let mut fixture = Fixture::new("")?;
+    let host = Arc::get_mut(&mut fixture.host).expect("fixture owns AGY host");
+    let config = Arc::get_mut(&mut host.config).context("fixture owns AGY launch config")?;
+    let watchdog = HeldWatchdog::new(&config.watchdog_executable)?;
+    config.watchdog_executable = watchdog.executable();
+    let request = request();
+    let launch = || -> Result<ProviderLaunch> {
+        let mut launch = fixture.launch();
+        launch.agy_hook_proof = Some(fixture.proof(&request.target)?);
+        Ok(launch)
+    };
+    let pid = tokio::select! {
+        pid = watchdog.entered() => pid?,
+        _ = fixture.host.start(&request, launch()?) => {
+            anyhow::bail!("AGY connect finished before the watchdog acknowledgement")
+        }
+    };
+    assert!(
+        !matches!(
+            tokio::time::timeout(CHECK_PENDING, fixture.host.stop(&request.target)).await,
+            Ok(Ok(_))
+        ),
+        "AGY Stop confirmed before its watchdog was reaped"
+    );
+    assert!(process_exists(pid));
+    assert!(!matches!(
+        tokio::time::timeout(CHECK_PENDING, fixture.host.start(&request, launch()?)).await,
+        Ok(Ok(_))
+    ));
+
+    watchdog.release()?;
+    let stopped = tokio::time::timeout(WATCHDOG_LIMIT, fixture.host.stop(&request.target))
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    assert!(matches!(stopped, crate::hosts::StopOutcome::Stopped));
+    assert!(!process_exists(pid));
+    assert!(fixture.host.start(&request, launch()?).await.is_ok());
+    assert!(fixture.host.stop(&request.target).await.is_ok());
+    Ok(())
 }
 
 #[tokio::test]
