@@ -5,10 +5,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request};
+use axum::http::{Method, Request, request::Parts};
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::mcp::ToolRegistry;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
@@ -16,6 +17,8 @@ use gobby_daemon::mcp::dispatch::{
     CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
 };
 use gobby_daemon::mcp::external::ExternalBackend;
+use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
+use gobby_daemon::mcp::routing::BackendTable;
 use gobby_daemon::mcp_client::PoolConfig;
 use serde_json::{Map, Value};
 use tower_service::Service as _;
@@ -57,7 +60,6 @@ fn backend_dependent_routes_have_their_own_dormant_cut() -> Result<()> {
                 .as_str()
                 .context("refresh path")?,
         ),
-        (Method::POST, "/api/mcp/tools/embed"),
     ] {
         assert_eq!(default.claim_owner(&method, path, false), None, "{path}");
         assert_eq!(bridge.claim_owner(&method, path, false), None, "{path}");
@@ -88,6 +90,19 @@ impl PreDispatch for RefuseToolDispatch {
     }
 }
 
+struct NoCallers;
+
+impl CallerSessions for NoCallers {
+    fn resolve<'a>(
+        &'a self,
+        _inbound: &'a Parts,
+        _reference: &'a str,
+        _project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<CallContext>> {
+        Box::pin(async { None })
+    }
+}
+
 #[tokio::test]
 async fn refresh_of_an_unknown_server_matches_the_recording() -> Result<()> {
     let database = tokio::task::spawn_blocking(crate::fixture_database::ready_database)
@@ -113,7 +128,10 @@ async fn refresh_of_an_unknown_server_matches_the_recording() -> Result<()> {
     let mut state = state(epoch.clone())?;
     let (config_publisher, config) = config_channel(epoch);
     let mut extensions = Extensions::new();
-    extensions.insert(external.clone());
+    extensions.insert_shared(external.clone());
+    let registry = ToolRegistry::new(Vec::new())?;
+    let table = BackendTable::compiled_default(&registry);
+    extensions.insert(NativeTools::new(registry, table, Arc::new(NoCallers)));
     state.context = Arc::new(FamilyContext::new(ContextParts {
         publisher: state.context.publisher(),
         backend: None,

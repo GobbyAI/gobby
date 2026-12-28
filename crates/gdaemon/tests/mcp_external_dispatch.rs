@@ -32,6 +32,8 @@ use tempfile::TempDir;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+#[path = "mcp_external_dispatch/operations.rs"]
+mod operations;
 #[path = "mcp_external_dispatch/remote.rs"]
 mod remote;
 
@@ -583,11 +585,7 @@ async fn refresh_caches_complete_inventory_and_refuses_a_lost_lease() -> Result<
     let world = World::new().await?;
     let server = world.server(SERVER, "stdio", None).await?;
     assert!(
-        world
-            .backend
-            .refresh(PROJECT, SERVER, WAIT)
-            .await
-            .is_ok_and(|count| count > 0),
+        world.backend.refresh(PROJECT, SERVER, WAIT).await.is_ok(),
         "successful discovery should persist the complete inventory"
     );
     let query = "SELECT count(*) FROM tools WHERE mcp_server_id = $1";

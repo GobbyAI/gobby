@@ -14,6 +14,7 @@ use gobby_core::family::ConfigEpoch;
 use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::project::GLOBAL_PROJECT_ID;
+use gobby_core::route_family::BoxFut;
 use gobby_core::tool_results::envelope::ResultForm;
 use gobby_runtime::secrets::SecretStore;
 use serde_json::{Value, json};
@@ -50,6 +51,12 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_OPEN: u8 = 0;
 const CALL_CANCELLED: u8 = 1;
 const CALL_ANSWERED: u8 = 2;
+
+/// Writes the search vector of one stored external tool, behind the daemon-wide write permit.
+pub trait ToolVectors: Send + Sync {
+    /// Succeeds only once the vector is stored.
+    fn write(&self, project: Uuid, tool: Uuid) -> BoxFut<'_, anyhow::Result<()>>;
+}
 
 /// Optional external backend supplied to the native gateway.
 pub struct ExternalBackend {

@@ -44,7 +44,9 @@ use gobby_daemon::front_door::routes::RouteTable;
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::state::RuntimeState;
 use gobby_obs::hook_runtime;
-use gobby_obs::status::{CodeIndexVerification, GenerationEndpoints};
+use gobby_obs::status::{
+    CodeIndexVerification, ExternalMcpStatus, GenerationEndpoints, McpConnection,
+};
 use serde_json::{Value, json};
 use uuid::{Uuid, uuid};
 
@@ -160,6 +162,15 @@ impl GenerationEndpoints for Endpoints {
     }
 }
 
+/// A bound external MCP port with fixed connections.
+struct Connections(BTreeMap<Uuid, McpConnection>);
+
+impl ExternalMcpStatus for Connections {
+    fn connections(&self) -> BTreeMap<Uuid, McpConnection> {
+        self.0.clone()
+    }
+}
+
 struct Liveness(AtomicBool);
 
 impl CapabilityLiveness for Liveness {
@@ -176,6 +187,7 @@ impl CapabilityLiveness for Liveness {
 struct Ports {
     verification: Option<Arc<Verification>>,
     endpoints: Option<Arc<Endpoints>>,
+    mcp: Option<Arc<Connections>>,
 }
 
 /// A front door with OBS native over one isolated database, Python standing in through
@@ -216,6 +228,9 @@ impl StatusDoor {
         }
         if let Some(endpoints) = ports.endpoints {
             extensions.insert(endpoints as Arc<dyn GenerationEndpoints>);
+        }
+        if let Some(mcp) = ports.mcp {
+            extensions.insert(mcp as Arc<dyn ExternalMcpStatus>);
         }
         let ctx = FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
@@ -856,6 +871,7 @@ async fn status_takes_bound_ports_as_given() -> Result<()> {
         Ports {
             verification: Some(Arc::clone(&verification)),
             endpoints: Some(Arc::new(Endpoints(rows.clone()))),
+            ..Ports::default()
         },
     )
     .await?;
@@ -895,6 +911,127 @@ async fn status_takes_bound_ports_as_given() -> Result<()> {
         json!({"healthy": true})
     );
     assert_eq!(body["generation_endpoints"], json!(rows));
+    Ok(())
+}
+
+/// A bound connection port replaces Python's external rows with the hub's servers and their
+/// live state; Python's internal rows stay, and no configuration value reaches the body.
+#[tokio::test]
+async fn status_reports_the_bound_mcp_connections() -> Result<()> {
+    const MARKER: &str = "obs-status-configuration-marker";
+    let db = open_db().await?;
+    seed_operator(&db).await?;
+    let mut connections = BTreeMap::new();
+    let mut expected = serde_json::Map::new();
+    for (name, enabled, connection, state) in [
+        (
+            "obs-mcp-connected",
+            true,
+            Some(McpConnection {
+                connected: true,
+                ..Default::default()
+            }),
+            json!({"connected": true, "status": "connected", "health": "healthy",
+                "consecutive_failures": 0}),
+        ),
+        (
+            "obs-mcp-failed",
+            true,
+            Some(McpConnection {
+                failed_connects: 3,
+                ..Default::default()
+            }),
+            json!({"connected": false, "status": "failed", "health": "degraded",
+                "consecutive_failures": 3}),
+        ),
+        (
+            "obs-mcp-unconfigured",
+            true,
+            Some(McpConnection {
+                needs_configuration: true,
+                ..Default::default()
+            }),
+            json!({"connected": false, "status": "needs_configuration", "health": "unknown",
+                "consecutive_failures": 0}),
+        ),
+        (
+            "obs-mcp-pending",
+            true,
+            None,
+            json!({"connected": false, "status": "pending", "health": "unknown",
+                "consecutive_failures": 0}),
+        ),
+        (
+            "obs-mcp-disabled",
+            false,
+            None,
+            json!({"connected": false, "status": "disabled", "health": null,
+                "consecutive_failures": 0}),
+        ),
+    ] {
+        let id = Uuid::new_v4();
+        let marked = json!({ "FIXTURE": MARKER });
+        db.client
+            .execute(
+                "INSERT INTO mcp_servers
+                     (id, name, project_id, transport, enabled, command, args, env, headers, url)
+                 VALUES ($1, $2, $3, 'stdio', $4, $5, $6, $7, $7, $5)",
+                &[
+                    &id,
+                    &name,
+                    &db.project,
+                    &enabled,
+                    &MARKER,
+                    &json!([MARKER]),
+                    &marked,
+                ],
+            )
+            .await?;
+        db.client
+            .execute(
+                "INSERT INTO tools (id, mcp_server_id, name) VALUES ($1, $2, 'fixture-tool')",
+                &[&Uuid::new_v4(), &id],
+            )
+            .await?;
+        if let Some(connection) = connection {
+            connections.insert(id, connection);
+        }
+        let mut row = json!({"enabled": enabled, "transport": "stdio", "last_health_check": null,
+            "response_time_ms": null, "last_error": null, "tool_count": 1});
+        object_mut(&mut row).extend(object_mut(&mut state.clone()).clone());
+        expected.insert(name.to_owned(), row);
+    }
+    let door = StatusDoor::new(
+        &db,
+        Ports {
+            mcp: Some(Arc::new(Connections(connections))),
+            ..Ports::default()
+        },
+    )
+    .await?;
+
+    let internal = json!({"connected": true, "status": "connected", "internal": true});
+    let mut reply = python_reply();
+    object_mut(&mut reply["mcp_servers"]).insert("gobby-fixture".into(), internal.clone());
+    door.python.answer(&reply);
+    let body = door.status().await?;
+    let mut with_internal = expected.clone();
+    with_internal.insert("gobby-fixture".into(), internal);
+    assert_eq!(body["mcp_servers"], Value::Object(with_internal));
+    assert_eq!(body["internal_tools_count"], json!(11));
+    assert_eq!(
+        body["mcp_tools_cached"],
+        json!(16),
+        "11 internal, 5 external"
+    );
+    assert!(!body.to_string().contains(MARKER));
+
+    door.python
+        .set(Script::Fail(InternalCallError::Unavailable));
+    let body = door.status().await?;
+    assert_eq!(body["mcp_servers"], Value::Object(expected));
+    assert_eq!(body["mcp_tools_cached"], json!(5));
+    assert!(!body.to_string().contains(MARKER));
     Ok(())
 }
 

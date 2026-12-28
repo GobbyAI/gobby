@@ -4,7 +4,10 @@
 //! extensions. An unbound port leaves the block to Python's own status reply until the
 //! activation that binds it, and with no reply the block takes Python's empty default.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
+use uuid::Uuid;
 
 /// The code index BM25 start verification, which CIX-2 binds at its activation
 /// (`src/gobby/servers/routes/admin/_health.py:272-279`).
@@ -24,4 +27,20 @@ pub trait CodeIndexVerification: Send + Sync {
 pub trait GenerationEndpoints: Send + Sync {
     /// The endpoint health rows, in the coordinator's order.
     fn snapshot(&self) -> Vec<Value>;
+}
+
+/// The live connections of the external MCP servers. Configuration and tool counts stay in
+/// the hub.
+pub trait ExternalMcpStatus: Send + Sync {
+    /// Connection state by stored server ID; a server never tried has no entry.
+    fn connections(&self) -> BTreeMap<Uuid, McpConnection>;
+}
+
+/// What is known of one server's connection. It carries no text of a peer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct McpConnection {
+    pub connected: bool,
+    /// The last attempt was refused before connecting: a secret or an authorization is missing.
+    pub needs_configuration: bool,
+    pub failed_connects: u32,
 }
