@@ -264,6 +264,11 @@ impl BoundDispatch {
     pub(crate) fn authority(&self) -> &DispatchAuthority {
         &self.authority
     }
+
+    /// The caller this invocation was bound for.
+    pub(super) fn caller(&self) -> &ToolCaller {
+        &self.receipt.caller
+    }
 }
 
 /// Canonical agent identity carried by a verified native invocation.
