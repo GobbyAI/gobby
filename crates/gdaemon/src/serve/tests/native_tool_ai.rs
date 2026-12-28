@@ -53,7 +53,7 @@ async fn start(
     pool: &Arc<Pool>,
     home: &Path,
     extensions: Extensions,
-    epoch_source: Arc<dyn crate::family_start::ConfigEpochSource>,
+    epoch_source: &Arc<dyn crate::family_start::ConfigEpochSource>,
 ) -> Result<FamilyContext> {
     let started = prepare(PrepareInputs {
         serve_pool: Some(Arc::clone(pool)),
@@ -62,7 +62,7 @@ async fn start(
         publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
         backend: None,
         lease: None,
-        epoch_source,
+        epoch_source: Arc::clone(epoch_source),
         cpu_count: 4,
         families: Vec::new(),
         extensions,
@@ -127,7 +127,7 @@ async fn metrics_quota_replies(pool: Arc<Pool>, machine: Uuid) -> Result<(Value,
         home.path(),
         Some(&machine.to_string()),
     )?;
-    let context = start(&pool, home.path(), extensions, source).await?;
+    let context = start(&pool, home.path(), extensions, &source).await?;
     let ai = context
         .extension::<Arc<AiState>>()
         .context("native AI state")?;
@@ -255,7 +255,8 @@ async fn merge_start(
             token: deployment_token(&home),
         })
     };
-    let context = start(&pool, &home, extensions, source).await?;
+    // Serve keeps the source alive for the config poller. Native transport refuses a closed watch.
+    let context = start(&pool, &home, extensions, &source).await?;
     assert_eq!(
         context.config_epoch().revision,
         1,
