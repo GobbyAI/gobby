@@ -102,7 +102,8 @@ fn discovery_recommendation_renders_scoped_model_inputs_and_filters_model_output
         let config = AiConfigSnapshot::from_active(
             ActiveState { revision: 1, document },
             "mcp-discovery-fixture",
-        )?;
+        )
+        .expect("valid synthetic recommendation model configuration");
         let (_, config) = watch::channel(Some(Arc::new(config)));
         let host = Arc::new(Model::default());
         let model = TextGenerationService::new(AiState::new(
