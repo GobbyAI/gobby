@@ -15,6 +15,8 @@ use gobby_core::qdrant::{StatusCode, display_url, healthz};
 use gobby_runtime::secrets::SecretStore;
 use tokio::time::Instant;
 
+use crate::lifecycle::worker_queue::{CAPACITY_KEY, QueueCapacity};
+
 /// The daemon's log target: the start's stderr prints no record outside the `gobby` namespace.
 const TARGET: &str = "gobby.daemon";
 /// How long readiness keeps retrying before the last attempt's error ends the start.
@@ -257,6 +259,7 @@ pub struct StoredConfigReader {
     secrets: SecretStore,
     diagnostics: Option<super::diagnostics::StartupDiagnostics>,
     native_gateway: Option<Arc<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>>,
+    queue_capacity: Option<QueueCapacity>,
 }
 
 impl StoredConfigReader {
@@ -266,7 +269,14 @@ impl StoredConfigReader {
             secrets,
             diagnostics: None,
             native_gateway: None,
+            queue_capacity: None,
         }
+    }
+
+    /// Stores the worker's queue size of this start in `capacity`.
+    pub fn with_queue_capacity(mut self, capacity: QueueCapacity) -> Self {
+        self.queue_capacity = Some(capacity);
+        self
     }
 
     pub(crate) fn with_native_gateway(
@@ -305,6 +315,9 @@ impl StoredConfigReader {
         let mut keys = KEYS.to_vec();
         if self.native_gateway.is_some() {
             keys.extend(NATIVE_FAILURE_KEYS);
+        }
+        if self.queue_capacity.is_some() {
+            keys.push(CAPACITY_KEY);
         }
         for row in transaction.query(query, &[&keys]).await? {
             rows.insert(row.try_get("key")?, row.try_get("value")?);
@@ -373,6 +386,11 @@ impl ReadinessConfigReader for StoredConfigReader {
         } else {
             None
         };
+        if let Some(capacity) = &self.queue_capacity {
+            capacity
+                .store(rows.remove(CAPACITY_KEY).as_deref())
+                .map_err(|text| anyhow!(text))?;
+        }
         let mut decoded: BTreeMap<String, Option<String>> = rows
             .iter()
             .map(|(key, raw)| (key.clone(), decode_config_value(raw)))

@@ -590,8 +590,13 @@ async fn fenced_invoke_lend_writes_at_most_its_admitted_frame() {
     let (retire, _retires) = mpsc::unbounded_channel();
     let session = WorkerSession::new(GENERATION).expect("the generation is nonzero");
     let fence = StopFlag::new();
-    let (driver, client) =
-        ExchangeDriver::spawn_fenced(worker.clone(), session, retire.clone(), fence.clone());
+    let (driver, client) = ExchangeDriver::spawn_fenced(
+        worker.clone(),
+        session,
+        retire.clone(),
+        fence.clone(),
+        QUEUE_DEPTH,
+    );
     let ops = WorkerOpClient::new(client, driver.generation(), fence.clone(), retire);
     let admitted = spawn_invoke(&ops, "probe.admitted", FAR);
     assert!(

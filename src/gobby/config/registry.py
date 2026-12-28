@@ -794,6 +794,16 @@ def _supplemental_key_specs() -> tuple[ConfigKeySpec, ...]:
             8192,
             description="Maximum UTF-8 bytes in the native MCP description prompts combined.",
         ),
+        ConfigKeySpec(
+            "python_worker.queue_capacity",
+            Annotated[int, Field(ge=1, le=64)],
+            4,
+            activation=ActivationPolicy.RESTART_REQUIRED,
+            description=(
+                "Calls that can wait for the Python worker, from 1 to 64. The worker serves one "
+                "call at a time, so a longer queue adds waiting."
+            ),
+        ),
     )
     machine = (
         ConfigKeySpec(

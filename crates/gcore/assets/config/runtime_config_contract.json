@@ -5131,6 +5131,18 @@
       "visibility": "public"
     },
     {
+      "activation": "restart_required",
+      "daemonKey": false,
+      "default": 4,
+      "description": "Calls that can wait for the Python worker, from 1 to 64. The worker serves one call at a time, so a longer queue adds waiting.",
+      "key": "python_worker.queue_capacity",
+      "machineExport": false,
+      "namespace": "python_worker",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
       "activation": "live",
       "daemonKey": true,
       "default": [
