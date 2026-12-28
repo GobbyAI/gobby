@@ -3,7 +3,10 @@
 use super::operator::OperatorOutput;
 use super::operator_dispatch::{not_ported, OperatorContext};
 
-#[cfg(test)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "restart dispatch is still dormant")
+)]
 mod seat;
 #[cfg(test)]
 mod tests;
