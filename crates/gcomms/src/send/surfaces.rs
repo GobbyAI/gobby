@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::{CommsSend, SendError, SendOutcome, SendRequest};
 use crate::attachment_send::operator::{
     DIRECTORY_UNAVAILABLE, OperatorDirectory, operator_conversation, operator_destination,
+    require_daemon_non_operator_channel,
 };
 use crate::attachment_send::outbound_session;
 use crate::mcp::{CommsTools, SERVER_DESCRIPTION};
@@ -42,13 +43,22 @@ impl SendTools {
 
 impl ToolFamily for SendTools {
     fn server(&self) -> ToolServer {
-        let (pool, send) = (Arc::clone(&self.pool), Arc::clone(&self.send));
+        let (pool, send, directory) = (
+            Arc::clone(&self.pool),
+            Arc::clone(&self.send),
+            Arc::clone(&self.directory),
+        );
         let text = ToolDefinition::new(
             "send_message",
             "Send a message to a configured channel.",
             move |context: ToolContext, args: MessageArgs| {
-                let (pool, send) = (Arc::clone(&pool), Arc::clone(&send));
-                async move { Ok::<Value, ToolError>(send_message(&pool, &*send, context, args).await) }
+                let (pool, send, directory) =
+                    (Arc::clone(&pool), Arc::clone(&send), Arc::clone(&directory));
+                async move {
+                    Ok::<Value, ToolError>(
+                        send_message(&pool, &*send, &*directory, context, args).await,
+                    )
+                }
             },
         );
         let (directory, send) = (Arc::clone(&self.directory), Arc::clone(&self.send));
@@ -154,16 +164,22 @@ fn daemon_free_text_refusal() -> Value {
 async fn send_message(
     pool: &Pool,
     send: &dyn CommsSend,
+    directory: &dyn OperatorDirectory,
     context: ToolContext,
     args: MessageArgs,
 ) -> Value {
-    if matches!(context.caller, Some(ToolCaller::DaemonOwned { .. })) {
-        return daemon_free_text_refusal();
-    }
+    let daemon = matches!(context.caller, Some(ToolCaller::DaemonOwned { .. }));
     let session_id = match outbound_session(pool, &context, args.session_id.as_deref()).await {
         Ok(session_id) => session_id,
         Err(response) => return response,
     };
+    if daemon
+        && require_daemon_non_operator_channel(pool, directory, &context, &args.channel)
+            .await
+            .is_err()
+    {
+        return daemon_free_text_refusal();
+    }
     let mut metadata = Map::new();
     if let Some(thread_id) = args.thread_id.filter(|id| !id.is_empty()) {
         metadata.insert("thread_id".to_owned(), json!(thread_id));
@@ -189,7 +205,17 @@ async fn send_message(
         metadata: (!metadata.is_empty()).then_some(metadata),
         callback_project_id,
     };
-    tool_result(send.send(&request).await, true, false)
+    let result = send.send(&request).await;
+    if daemon
+        && matches!(
+            &result,
+            Ok(SendOutcome::Failed { .. } | SendOutcome::NotFound(_) | SendOutcome::Invalid { .. })
+                | Err(SendError::Raised(_))
+        )
+    {
+        return refusal("Message delivery failed");
+    }
+    tool_result(result, true, false)
 }
 
 async fn send_operator_message(

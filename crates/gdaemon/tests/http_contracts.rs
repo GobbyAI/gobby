@@ -1160,6 +1160,17 @@ fn every_native_family_has_corpus_cases() {
     {
         case_families.insert("mcp-bridge".to_owned());
     }
+    // The mux corpus records the MCP status and refresh routes.
+    if ["mux_status_after_first_connect", "mux_refresh_stdio"]
+        .iter()
+        .all(|name| {
+            v3_cases
+                .iter()
+                .any(|case| case.family == "mux" && case.name == *name)
+        })
+    {
+        case_families.insert("mcp-operations".to_owned());
+    }
     case_families.extend(v3_cases.into_iter().map(|case| case.family));
     // The v3 corpus records the Skills routes under its `catalog_skills` family.
     if case_families.contains("catalog_skills") {

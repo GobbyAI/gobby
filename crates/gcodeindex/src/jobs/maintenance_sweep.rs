@@ -140,22 +140,6 @@ impl GcodeCliSweepCommands {
     }
 }
 
-/// The longest child detail a sweep log line carries.
-const LOG_DETAIL_CAP: usize = 512;
-
-/// A failure's detail for a log line: the adapter already redacted it; this caps it.
-fn shown(failure: &ProjectionFailure) -> &str {
-    let detail = failure.detail.as_str();
-    if detail.len() <= LOG_DETAIL_CAP {
-        return detail;
-    }
-    let mut end = LOG_DETAIL_CAP;
-    while !detail.is_char_boundary(end) {
-        end -= 1;
-    }
-    &detail[..end]
-}
-
 /// Why a sweep child did not exit 0.
 enum ChildError {
     /// `code_project_no_longer_orphaned`: the orphan check found the project alive.
@@ -468,7 +452,9 @@ impl MaintenanceSweep {
             && let Err(error) =
                 log.record_failure(event, project_id, LoggedFailure { kind, message })
         {
-            log::warn!("Orphaned code-index project {project_id}: {error}");
+            tracing::warn!(
+                "Orphaned code-index project {project_id}: maintenance record could not be written: {error}"
+            );
         }
     }
 
@@ -523,7 +509,7 @@ impl MaintenanceSweep {
             let lease = match launch.open(&project_id, LAUNCH_TIMEOUT) {
                 Ok(lease) => lease,
                 Err(error) => {
-                    log::warn!(
+                    tracing::warn!(
                         "Orphaned code-index project {project_id} projection cleanup failed: its \
                          launch could not be opened; retaining for retry"
                     );
@@ -555,8 +541,10 @@ impl MaintenanceSweep {
             if stores.embedding && outcome == ClearOutcome::Cleared {
                 outcome = commands.vector_clear_orphan(&project_id, lease.env());
             }
-            if let Err(error) = lease.release() {
-                log::warn!("Orphaned code-index project {project_id}: {error}");
+            if lease.release().is_err() {
+                tracing::warn!(
+                    "Orphaned code-index project {project_id}: launch lease revocation failed"
+                );
             }
             match outcome {
                 ClearOutcome::Cleared => {}
@@ -575,10 +563,9 @@ impl MaintenanceSweep {
                     continue;
                 }
                 ClearOutcome::Failed(failure) => {
-                    log::warn!(
-                        "Orphaned code-index project {project_id} projection cleanup failed; \
-                         retaining for retry: {}",
-                        shown(&failure)
+                    tracing::warn!(
+                        "Orphaned code-index project {project_id} projection cleanup failed; retaining for retry: {}",
+                        failure.kind.log_label()
                     );
                     self.record(
                         MaintenanceEvent::OrphanProjectionCleanup,
@@ -600,7 +587,7 @@ impl MaintenanceSweep {
             }
             match self.store.purge_orphan(&project_id) {
                 Err(error) => {
-                    log::warn!(
+                    tracing::warn!(
                         "Orphaned code-index project {project_id} purge failed; retaining for retry"
                     );
                     self.record(
@@ -636,7 +623,7 @@ impl MaintenanceSweep {
             log::info!("Purged {purged} orphaned code-index project(s)");
         }
         if failed > 0 {
-            log::warn!(
+            tracing::warn!(
                 "{failed} orphaned code-index project(s) failed cleanup or purge this pass; \
                  retaining them for retry"
             );
@@ -681,9 +668,9 @@ impl MaintenanceSweep {
         };
         match commands.graph_projects(ListTarget::Root(root), env) {
             Ok(ids) => pass.listed = ids,
-            Err(failure) => log::warn!(
+            Err(failure) => tracing::warn!(
                 "Listing code-index graph projects failed; adopting none this pass: {}",
-                shown(&failure)
+                failure.kind.log_label()
             ),
         }
     }
@@ -751,12 +738,14 @@ impl MaintenanceSweep {
             }
             let Ok(lease) = launch.open(&project_id, LAUNCH_TIMEOUT) else {
                 gate().record_inconclusive();
-                log::warn!("Graph namespace listing launch failed for {project_id}");
+                tracing::warn!("Graph namespace listing launch failed for {project_id}");
                 continue;
             };
             let listed = commands.graph_projects(ListTarget::ProjectId(&project_id), lease.env());
-            if let Err(error) = lease.release() {
-                log::warn!("Graph namespace listing for {project_id}: {error}");
+            if lease.release().is_err() {
+                tracing::warn!(
+                    "Graph namespace listing launch lease could not be revoked for {project_id}"
+                );
             }
             return Ok(match listed {
                 Ok(ids) => {
@@ -769,10 +758,9 @@ impl MaintenanceSweep {
                     } else {
                         gate().record_inconclusive();
                     }
-                    log::warn!(
-                        "Listing code-index graph projects failed; adopting none this pass: \
-                             {}",
-                        shown(&failure)
+                    tracing::warn!(
+                        "Listing code-index graph projects failed; adopting none this pass: {}",
+                        failure.kind.log_label()
                     );
                     Vec::new()
                 }
@@ -788,7 +776,7 @@ impl MaintenanceSweep {
             return Vec::new();
         };
         lister().unwrap_or_else(|_| {
-            log::warn!("Listing code-index graph namespaces failed; adopting none this pass");
+            tracing::warn!("Listing code-index graph namespaces failed; adopting none this pass");
             Vec::new()
         })
     }

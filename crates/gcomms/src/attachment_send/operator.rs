@@ -2,18 +2,17 @@
 //! (`src/gobby/mcp_proxy/tools/communications.py`) and the manager's
 //! `resolve_operator_conversation` (`src/gobby/communications/manager.py`).
 //!
-//! The grant comes only from the caller's installed agent definition (the project row shadows
-//! the global one), named by the caller's `_agent_type` session variable, never from a tool
-//! argument. The destination comes only from the enrolled operator's recorded Telegram DM on
-//! the project's one project-bound Telegram channel; the tool takes no destination.
+//! Session callers get their grant from the installed agent definition named by `_agent_type`.
+//! A project definition shadows the global one. The operator destination is the enrolled
+//! operator's recorded Telegram DM on the project's one configured Telegram channel.
 //!
-//! Every lookup goes through [`OperatorDirectory`], so this crate reads no agent definition
-//! store itself. A failed lookup answers the fixed [`DIRECTORY_UNAVAILABLE`] text.
-//!
-//! Daemon-run execution (Python's `is_daemon_execution()`) is refused with
-//! [`DAEMON_RUN_REFUSED`] before any lookup until the status-report pair ports the report
-//! capture and acknowledgement it needs.
+//! [`OperatorDirectory`] supplies session and channel lookups. Daemon-run callers use a
+//! verified running step and its execution's own stored definition. Failed lookups return
+//! the fixed [`DIRECTORY_UNAVAILABLE`] text.
 
+use gobby_core::admission::verify_run_fact;
+use gobby_core::mcp::{ToolCaller, ToolContext};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -23,6 +22,62 @@ use crate::model::ChannelConfig;
 
 /// Python's refusal of a call with no registered calling session.
 pub const REGISTERED_CALLER_REQUIRED: &str = "Operator messaging requires a registered caller";
+
+/// Check the current invocation, using the invoking execution's own stored grant.
+pub async fn daemon_messaging_project(
+    pool: &Pool,
+    context: &ToolContext,
+) -> Result<Uuid, &'static str> {
+    let Some(ToolCaller::DaemonOwned { launcher }) = &context.caller else {
+        return Err(NOT_PERMITTED);
+    };
+    let fact = launcher.run_fact().ok_or(NOT_PERMITTED)?;
+    if context.project_id.as_deref() != Some(fact.project_id()) {
+        return Err(NOT_PERMITTED);
+    }
+    let current = verify_run_fact(pool, fact.run_id(), fact.step_row_id(), fact.project_id())
+        .await
+        .map_err(|_| DIRECTORY_UNAVAILABLE)?;
+    if current.as_ref() != Some(fact) {
+        return Err(NOT_PERMITTED);
+    }
+    let run = Uuid::parse_str(fact.run_id()).map_err(|_| NOT_PERMITTED)?;
+    let project = Uuid::parse_str(fact.project_id()).map_err(|_| NOT_PERMITTED)?;
+    let db = pool.get().await.map_err(|_| DIRECTORY_UNAVAILABLE)?;
+    let granted = db
+        .query_opt(
+            "SELECT 1 FROM pipeline_executions AS run
+         JOIN step_executions AS step ON step.execution_id = run.id
+         WHERE run.id = $1 AND run.project_id = $2 AND run.status = 'running'
+         AND step.id = $3::int8 AND step.step_id = $4 AND step.status = 'running'
+         AND run.definition_json -> 'operator_messaging' = 'true'::jsonb",
+            &[&run, &project, &fact.step_row_id(), &fact.step_id()],
+        )
+        .await
+        .map_err(|_| DIRECTORY_UNAVAILABLE)?;
+    granted.map(|_| project).ok_or(NOT_PERMITTED)
+}
+
+/// Daemon steps can only use generic sends on channels outside their operator route.
+pub async fn require_daemon_non_operator_channel(
+    pool: &Pool,
+    directory: &dyn OperatorDirectory,
+    context: &ToolContext,
+    channel: &str,
+) -> Result<(), &'static str> {
+    let project = daemon_messaging_project(pool, context).await?.to_string();
+    let channels = directory
+        .channels()
+        .await
+        .map_err(|_| DIRECTORY_UNAVAILABLE)?;
+    if channels
+        .iter()
+        .any(|candidate| candidate.name == channel && is_operator_channel(candidate, &project))
+    {
+        return Err(NOT_PERMITTED_ON_CHANNEL);
+    }
+    Ok(())
+}
 
 /// Python's refusal of a caller with no enabled installed definition.
 pub const NOT_PERMITTED: &str = "Caller is not permitted to message the operator";
@@ -202,15 +257,9 @@ pub async fn operator_channel(
         .channels()
         .await
         .map_err(|_| DIRECTORY_UNAVAILABLE.to_owned())?;
-    let mut permitted = channels.into_iter().filter(|configured| {
-        configured.enabled
-            && configured.channel_type == "telegram"
-            && configured
-                .config_json
-                .get("operator_project_id")
-                .and_then(Value::as_str)
-                == Some(project)
-    });
+    let mut permitted = channels
+        .into_iter()
+        .filter(|configured| is_operator_channel(configured, project));
     let (Some(permitted), None) = (permitted.next(), permitted.next()) else {
         return Err(ONE_PROJECT_CHANNEL_REQUIRED.to_owned());
     };
@@ -218,6 +267,16 @@ pub async fn operator_channel(
         return Err(NOT_PERMITTED_ON_CHANNEL.to_owned());
     }
     Ok(permitted)
+}
+
+fn is_operator_channel(channel: &ChannelConfig, project: &str) -> bool {
+    channel.enabled
+        && channel.channel_type == "telegram"
+        && channel
+            .config_json
+            .get("operator_project_id")
+            .and_then(Value::as_str)
+            == Some(project)
 }
 
 /// The recorded DM of an active Telegram channel's enrolled operator.

@@ -518,8 +518,8 @@ fn publish_session_deleted(transaction: &Transaction<'_>, row: &SessionRow, sink
     dispatch_after_commit(transaction, sink, effects);
 }
 
-/// The next free sequence number of `project_id`, under its sequence lock.
-pub(crate) async fn allocate_sequence(
+/// Read the next project session number while holding its sequence lock through commit.
+pub async fn allocate_sequence(
     transaction: &Transaction<'_>,
     project_id: Uuid,
 ) -> Result<i32, TransactionError> {

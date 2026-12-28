@@ -6,6 +6,7 @@ use gobby_comms::attachment_send::operator::{
 };
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::send::surfaces::SendTools;
+use gobby_core::admission::verify_run_fact;
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -123,6 +124,123 @@ async fn operator_channel(rig: &Rig, name: &str) -> Result<ChannelConfig> {
         json!({"operator_project_id": PROJECT, "allow_from": ["7"], "default_destination": "42"}),
     )
     .await
+}
+
+async fn pipeline_step(
+    rig: &Rig,
+    parent: Option<Uuid>,
+    grant: bool,
+) -> Result<(Uuid, ToolContext)> {
+    let run = Uuid::new_v4();
+    let project = Uuid::parse_str(PROJECT)?;
+    let db = rig.pool.get().await?;
+    db.execute(
+        "INSERT INTO pipeline_executions
+         (id, pipeline_name, project_id, status, session_id, parent_execution_id, definition_json)
+         VALUES ($1, 'synthetic-report-send', $2, 'running', $3, $4, $5)",
+        &[
+            &run,
+            &project,
+            &rig.session,
+            &parent,
+            &json!({"operator_messaging": grant}),
+        ],
+    )
+    .await?;
+    let step: i64 = db
+        .query_one(
+            "INSERT INTO step_executions (execution_id, step_id, status)
+             VALUES ($1, 'synthetic-send', 'running') RETURNING id::bigint",
+            &[&run],
+        )
+        .await?
+        .get(0);
+    drop(db);
+    let fact = verify_run_fact(&rig.pool, &run.to_string(), step, PROJECT)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("synthetic pipeline step was not verified"))?;
+    let mut context = daemon(rig.session);
+    context.caller = Some(ToolCaller::DaemonOwned {
+        launcher: LauncherScope::unbound().with_run_fact(fact),
+    });
+    Ok((run, context))
+}
+
+#[tokio::test]
+async fn daemon_text_admits_only_a_running_granted_step_and_a_non_operator_channel() -> Result<()> {
+    let rig = Rig::open(WAIT).await?;
+    let project = Uuid::parse_str(PROJECT)?;
+    let db = rig.pool.get().await?;
+    db.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'report-text-project')",
+        &[&project],
+    )
+    .await?;
+    db.execute(
+        "UPDATE sessions SET project_id = $1, last_activity = now() WHERE id = $2",
+        &[&project, &rig.session],
+    )
+    .await?;
+    drop(db);
+    let operator = operator_channel(&rig, "report-text-operator").await?;
+    let ordinary = rig
+        .channel(
+            "report-text-ordinary",
+            "telegram",
+            json!({"default_destination": "42"}),
+        )
+        .await?;
+    let directory = Directory {
+        channels: vec![operator.clone(), ordinary.clone()],
+        ..Directory::default()
+    };
+    let tools = tools(&rig, directory)?;
+    let (parent, admitted) = pipeline_step(&rig, None, true).await?;
+    let (_, nested) = pipeline_step(&rig, Some(parent), false).await?;
+    let (stopped, stale) = pipeline_step(&rig, None, true).await?;
+    rig.pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE pipeline_executions SET status = 'cancelled' WHERE id = $1",
+            &[&stopped],
+        )
+        .await?;
+    for (tool, caller, channel) in [
+        ("send_message", daemon(rig.session), &ordinary),
+        ("send_message", stale, &ordinary),
+        ("send_message", nested.clone(), &ordinary),
+        ("send_message", admitted.clone(), &operator),
+        ("send_message", nested.clone(), &operator),
+        ("send_operator_message", admitted.clone(), &operator),
+        ("send_operator_message", nested, &operator),
+    ] {
+        let answer = call(
+            &tools,
+            tool,
+            caller,
+            json!({"channel": channel.name, "content": "refuse daemon call"}),
+        )
+        .await?;
+        assert_eq!(answer["success"], false, "{tool}: {answer}");
+    }
+    assert!(rig.messages(&operator).await?.is_empty());
+    assert!(rig.messages(&ordinary).await?.is_empty());
+    assert_eq!(rig.peer.count(), 0);
+
+    let answer = call(
+        &tools,
+        "send_message",
+        admitted,
+        json!({"channel": ordinary.name, "content": "allowed daemon call"}),
+    )
+    .await?;
+    assert!(answer["message_id"].is_string(), "{answer}");
+    let stored = rig.message(&ordinary).await?;
+    assert_eq!(answer, json!({"message_id": stored["id"], "error": null}));
+    assert_eq!(stored["session_id"], json!(rig.session));
+    assert_eq!(rig.peer.count(), 1);
+    Ok(())
 }
 
 #[tokio::test]

@@ -1,7 +1,53 @@
 //! Whether a session is parked on a completion it subscribed to.
 
+use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use uuid::Uuid;
+
+use crate::stuck::STAGNATION_THRESHOLD;
+
+/// Whether the session awaits a completion it subscribed to: an agent run, a pipeline execution
+/// or an expansion run that can still end, or one that ended within the stagnation threshold
+/// before `now`, because its notice may not have arrived.
+///
+/// # Errors
+///
+/// The read failed.
+pub async fn awaits_completion(
+    pool: &Pool,
+    session_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<bool, TransactionError> {
+    let notified_by = now - STAGNATION_THRESHOLD;
+    pool.read_snapshot(async |tx| {
+        let row = tx
+            .query_one(
+                &format!(
+                    "SELECT EXISTS (
+                         SELECT 1
+                         FROM completion_subscribers AS subscribers
+                         LEFT JOIN agent_runs AS run ON run.id = subscribers.completion_id
+                         LEFT JOIN pipeline_executions AS pipeline
+                             ON pipeline.id = subscribers.completion_id
+                         LEFT JOIN expansion_runs AS expansion
+                             ON expansion.id = subscribers.completion_id
+                         WHERE subscribers.session_id = $1 AND (
+                             {CAN_STILL_END}
+                             OR pipeline.status IN ('pending', 'running', 'waiting_approval')
+                             OR expansion.status IN ('pending', 'running', 'compiled', 'applying')
+                             OR run.completed_at >= $2
+                             OR pipeline.completed_at >= $2
+                             OR expansion.completed_at >= $2
+                         )
+                     )"
+                ),
+                &[&session_id, &notified_by],
+            )
+            .await?;
+        Ok(row.get(0))
+    })
+    .await
+}
 
 /// The condition on an `agent_runs AS run` row that its run can still end.
 ///
@@ -46,26 +92,4 @@ pub async fn has_active_agent_wait(
         Ok(row.get(0))
     })
     .await
-}
-
-/// Whether a stuck finding is quiet because its session awaits a completion it subscribed to,
-/// as `LifecycleMonitor._parked_on_completion` decides it
-/// (`src/gobby/agents/lifecycle_monitor.py:705-721`).
-///
-/// A progress stagnation finding reads the in-memory waits. A tool loop finding whose details
-/// mark a passive wait reads the durable subscriptions, and a failed read answers not parked.
-/// No other finding is parked. A source is read only when the finding's layer needs it.
-pub async fn parked_on_completion<E>(
-    layer: &str,
-    details: &serde_json::Value,
-    awaiting_in_memory: impl FnOnce() -> bool,
-    durable: impl Future<Output = Result<bool, E>>,
-) -> bool {
-    match layer {
-        "progress_stagnation" => awaiting_in_memory(),
-        "tool_loop" if details.get("passive_wait") == Some(&serde_json::Value::Bool(true)) => {
-            durable.await.unwrap_or(false)
-        }
-        _ => false,
-    }
 }

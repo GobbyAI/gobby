@@ -28,6 +28,7 @@ pub mod native_write;
 pub mod reconcile;
 pub mod repository;
 pub mod session_links;
+pub mod settler;
 pub mod turn_observer;
 mod workspace;
 pub mod write;

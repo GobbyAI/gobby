@@ -113,7 +113,7 @@ fn seconds(delta: TimeDelta) -> f64 {
 }
 
 /// Python's `isoformat()` of an aware UTC time: `+00:00`, microseconds only when nonzero.
-fn isoformat(time: DateTime<Utc>) -> String {
+pub(crate) fn isoformat(time: DateTime<Utc>) -> String {
     let precision = if time.timestamp_subsec_micros() == 0 {
         SecondsFormat::Secs
     } else {

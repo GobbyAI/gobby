@@ -31,9 +31,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use gobby_code::node::hub::job_trigger::TriggerError;
-use gobby_code::node::hub::job_trigger::{batch_path, log_line, log_root, overlay_project_id};
-
-use super::child::redact;
+use gobby_code::node::hub::job_trigger::{batch_path, log_root, overlay_project_id};
 
 #[cfg(windows)]
 #[path = "trigger/windows.rs"]
@@ -255,7 +253,7 @@ impl EditTrigger {
     pub fn finish_at(&self, now: Instant, batch: Batch, result: RunResult) {
         let Batch { root, files } = batch;
         if let Err(error) = &result {
-            log::warn!("{}", batch_warning(&root, error));
+            tracing::warn!("{}", batch_warning(error));
         }
         let mut roots = self.roots();
         let state = roots.entry(root.clone()).or_default();
@@ -312,7 +310,9 @@ impl EditTrigger {
             });
         // A refused spawn drops the batch and requeues its files.
         spawned
-            .map_err(|error| log::warn!("Code index edit thread could not start: {error}"))
+            .map_err(|error| {
+                tracing::warn!("Code index edit thread could not start: {}", error.kind())
+            })
             .ok()
     }
 
@@ -350,14 +350,12 @@ impl EditTrigger {
     }
 }
 
-/// The warning a batch at `root` that indexed nothing logs: one line of bounded length,
-/// without credentials. The error is redacted whole and only then cut.
-pub(super) fn batch_warning(root: &Path, error: &TriggerError) -> String {
-    format!(
-        "Code index edit batch at {}: {}",
-        log_root(root),
-        log_line(&redact(&error.to_string()))
-    )
+/// The warning names the failure class without exposing checkout input or error details.
+pub(super) fn batch_warning(error: &TriggerError) -> &'static str {
+    match error {
+        TriggerError::Checkout(_) => "Code index edit batch failed: checkout unavailable",
+        TriggerError::Failed(_) => "Code index edit batch failed: indexing failed",
+    }
 }
 
 /// A started batch. Dropped without an outcome, by a panic or a thread that never started,

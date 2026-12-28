@@ -1,9 +1,9 @@
 //! Provider launch, exits and host reconciliation for node-local agent runs.
+#[cfg(unix)]
+#[path = "launch/artifacts.rs"]
+pub(super) mod artifacts;
 #[path = "launch/private_stdin.rs"]
 mod private_stdin;
-#[cfg(unix)]
-#[path = "launch/prompt_cleanup.rs"]
-pub(super) mod prompt_cleanup;
 
 pub use private_stdin::dispatch_private_stdin;
 #[cfg(all(test, unix))]
@@ -17,11 +17,11 @@ use super::{
     code_index,
     executable::find_on_path,
     provider_command::build_command,
-    provider_env::{EnvInputs, build_env},
+    provider_env::{EnvInputs, build_env, insert_identity, merge_spawn_path},
     repair::require_mcp,
     sandbox::{
-        PolicyInputs, operator_bootstrap_path,
-        runtime::{SandboxLaunch, prepare_launch_with},
+        PolicyInputs, explicit_provider_controls, operator_bootstrap_path,
+        runtime::{SandboxLaunch, preflight, prepare_launch_assets},
     },
     state::{AgentState, ExitRecord, RunPhase, WorkspaceRecord},
     trust::seed_trust,
@@ -258,20 +258,25 @@ pub(crate) fn prepare(
         )
         .map_err(prepare_error)?;
     }
-    let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
-    if private_prompt
-        && payload.provider == "droid"
-        && payload.droid_mode == crate::node_commands::DroidMode::Exec
-    {
-        return Err(LaunchFailure::new(
-            ExitReason::PrepareFailed,
-            "droid_exec_stdin_unverified",
-        ));
+    if let Some(refusal) = artifacts::droid_refusal(payload) {
+        return Err(LaunchFailure::new(ExitReason::PrepareFailed, refusal));
     }
     if payload.provider == "agy" {
         ensure_agy_support(&context.path_env, cwd)
             .map_err(|refusal| LaunchFailure::new(ExitReason::PrepareFailed, refusal))?;
     }
+    prepare_plan(gobby_home, context, run_id, payload, cwd)
+}
+
+#[cfg(unix)]
+fn prepare_plan(
+    gobby_home: &Path,
+    context: &LaunchContext,
+    run_id: &str,
+    payload: &SpawnPayload,
+    cwd: &Path,
+) -> Result<Prepared, LaunchFailure> {
+    let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
     if let Err(error) = seed_trust(&payload.provider, &context.home, cwd) {
         // A trust store that cannot be written only warns; the launch goes on.
         tracing::warn!(
@@ -281,22 +286,44 @@ pub(crate) fn prepare(
         );
     }
     let prompt_file = write_prompt_file(gobby_home, run_id, &payload.prompt)?;
-    let sandbox = prepare_sandbox(gobby_home, context, run_id, payload, cwd, &prompt_file)?;
-    let provider_env = build_env(
-        payload,
-        &EnvInputs {
-            cwd,
-            gobby_home,
-            front_door_url: &context.front_door_url,
-            prompt_file: &prompt_file,
-            cache_env: &context.cache_env,
-            sandbox_launch: &sandbox,
-            ambient: &context.ambient,
+    let inputs = policy_inputs(gobby_home, context, run_id, payload, cwd, &prompt_file);
+    let (sandbox, provider_env) = sandbox_from_inputs(
+        inputs,
+        &prompt_file,
+        &context.installation,
+        |sandbox| {
+            let provider_env = build_env(
+                payload,
+                &EnvInputs {
+                    cwd,
+                    gobby_home,
+                    front_door_url: &context.front_door_url,
+                    prompt_file: &prompt_file,
+                    cache_env: &context.cache_env,
+                    sandbox_launch: &sandbox,
+                    ambient: &context.ambient,
+                },
+            )
+            .map_err(prepare_error)?;
+            if payload.provider == "codex" && context.ambient.contains_key("CODEX_HOME") {
+                tracing::warn!(target: "gobby.nodes.agents", "Ambient CODEX_HOME is used only for sandbox policy");
+            }
+            preflight(&sandbox, cwd, &provider_env.env).map_err(|error| {
+                LaunchFailure::new(ExitReason::PrepareFailed, error.to_string())
+            })?;
+            Ok((sandbox, provider_env))
         },
-    )
-    .map_err(prepare_error)?;
+    )?;
     let mut command = build_command(payload, cwd, gobby_home, &sandbox, &provider_env.env)
         .map_err(prepare_error)?;
+    if artifacts::uses_droid_settings(payload) {
+        let unavailable =
+            || LaunchFailure::new(ExitReason::PrepareFailed, "droid_settings_file_unavailable");
+        let assets = sandbox.settings.parent().ok_or_else(unavailable)?;
+        let settings = artifacts::write_droid_settings(gobby_home, run_id, assets)
+            .map_err(|_| unavailable())?;
+        command.extend(["--settings".into(), settings]);
+    }
     if private_prompt
         && payload.provider == "grok"
         && payload.execution_mode.as_deref() != Some("interactive")
@@ -347,34 +374,22 @@ fn prepare_error(error: anyhow::Error) -> LaunchFailure {
     LaunchFailure::new(ExitReason::PrepareFailed, format!("{error:#}"))
 }
 
-/// Runs the chokepoint over the prompt file. The file leaves the node as soon as the chokepoint
-/// returns, whether it copied the prompt or refused the launch.
-#[cfg(unix)]
-fn prepare_sandbox(
-    gobby_home: &Path,
-    context: &LaunchContext,
-    run_id: &str,
-    payload: &SpawnPayload,
-    cwd: &Path,
-    prompt_file: &Path,
-) -> Result<SandboxLaunch, LaunchFailure> {
-    let inputs = policy_inputs(gobby_home, context, run_id, payload, cwd);
-    sandbox_from_inputs(inputs, prompt_file, &context.installation)
-}
-
-/// Launches the sandbox from the resolved policy inputs. The prompt file is removed on every path,
-/// including a failed input resolution, because it exists only for this preparation. A failed
+/// Keeps the original prompt through sandbox preparation and removes it before returning. A failed
 /// removal is appended to a preparation failure, which keeps its reason.
 #[cfg(unix)]
-fn sandbox_from_inputs(
+fn sandbox_from_inputs<T>(
     inputs: anyhow::Result<PolicyInputs>,
     prompt_file: &Path,
     installation: &SrtInstallation,
-) -> Result<SandboxLaunch, LaunchFailure> {
-    let prepared = inputs.map_err(prepare_error).and_then(|inputs| {
-        prepare_launch_with(&inputs, prompt_file, installation)
-            .map_err(|error| LaunchFailure::new(ExitReason::PrepareFailed, error.to_string()))
-    });
+    finish: impl FnOnce(SandboxLaunch) -> Result<T, LaunchFailure>,
+) -> Result<T, LaunchFailure> {
+    let prepared = inputs
+        .map_err(prepare_error)
+        .and_then(|inputs| {
+            prepare_launch_assets(&inputs, prompt_file, installation)
+                .map_err(|error| LaunchFailure::new(ExitReason::PrepareFailed, error.to_string()))
+        })
+        .and_then(finish);
     let removed =
         remove_prompt_file(prompt_file).map_err(|error| format!("remove prompt file: {error}"));
     match (prepared, removed) {
@@ -394,10 +409,23 @@ fn policy_inputs(
     run_id: &str,
     payload: &SpawnPayload,
     cwd: &Path,
+    prompt_file: &Path,
 ) -> anyhow::Result<PolicyInputs> {
-    // The cache variables name this run's caches, so they win over the ambient values.
+    // Keep ambient inputs available to policy resolution so it can protect configured paths.
     let mut env = context.ambient.clone();
     env.extend(context.cache_env.clone());
+    insert_identity(&mut env, payload, &context.front_door_url, prompt_file);
+    let extra_path = payload.extra_env.get("PATH");
+    anyhow::ensure!(
+        extra_path
+            .into_iter()
+            .chain(env.get("PATH"))
+            .any(|path| path.split(':').any(|entry| !entry.is_empty())),
+        "sandboxed spawn requires PATH"
+    );
+    if let Some(path) = extra_path {
+        merge_spawn_path(&mut env, path, gobby_home, &context.ambient);
+    }
     Ok(PolicyInputs {
         project_name: payload.project_name.clone(),
         provider: payload.provider.clone(),
@@ -415,6 +443,7 @@ fn policy_inputs(
             .map(PathBuf::from)
             .collect(),
         env,
+        explicit_provider_controls: explicit_provider_controls(&payload.extra_env)?,
         provider_executable: find_on_path(&context.path_env, &payload.provider),
         // Native launches are spawns and resumes, which the Python spawn path grants.
         allow_run_unix_sockets: true,
@@ -605,7 +634,7 @@ async fn record_launched(
         .get(run_id)
         .is_some_and(|run| run.phase == RunPhase::Exited)
     {
-        prompt_cleanup::retire_prompt(&agents.home, run_id);
+        artifacts::retire(&agents.home, run_id);
     }
     Ok(!cancelled)
 }
@@ -632,7 +661,7 @@ pub(super) async fn record_failure(
         return failure;
     }
     if !failure.maybe_launched {
-        prompt_cleanup::retire_prompt(&agents.home, run_id);
+        artifacts::retire(&agents.home, run_id);
     }
     // A commit whose outcome is unknown may have launched the child, so its tree is never queued
     // for removal. The run settles as launched and its tree stays with the completion owner.
@@ -735,7 +764,7 @@ fn write_private(directory: &Path, path: &Path, prompt: &str) -> std::io::Result
 
 #[cfg(unix)]
 fn private_stdin_path(home: &Path, run_id: &str) -> Option<PathBuf> {
-    prompt_cleanup::valid_artifact_id(run_id)
+    artifacts::valid_artifact_id(run_id)
         .then(|| home.join("node/prompts").join(format!("{run_id}.stdin")))
 }
 
@@ -838,7 +867,7 @@ async fn settle_exit(
                 next.commit(&agents.home, &agents.changed)?;
                 *state = next;
             }
-            prompt_cleanup::retire_prompt(&agents.home, &run_id);
+            artifacts::retire(&agents.home, &run_id);
             return Ok(());
         }
         RunPhase::Accepted => return Ok(()),
@@ -846,7 +875,7 @@ async fn settle_exit(
     next.commit(&agents.home, &agents.changed)?;
     *state = next;
     if phase == RunPhase::Launched {
-        prompt_cleanup::retire_prompt(&agents.home, &run_id);
+        artifacts::retire(&agents.home, &run_id);
     }
     Ok(())
 }
@@ -903,7 +932,7 @@ pub async fn reconcile(agents: &NodeAgents) -> anyhow::Result<()> {
         *state = next;
     }
     for (run_id, _) in absent {
-        prompt_cleanup::retire_prompt(&agents.home, &run_id);
+        artifacts::retire(&agents.home, &run_id);
     }
     Ok(())
 }

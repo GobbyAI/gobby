@@ -31,6 +31,7 @@ use uuid::Uuid;
 use crate::{
     config::GraphRead,
     dream::{recovery as dream_recovery, service::DreamBinding},
+    mcp::surface::class,
     search::{open_graph, run_cypher},
     store::{MemoryStore, RECORD, Result, StoreError, decode},
     write::projection::reconcile_vector,
@@ -123,6 +124,10 @@ impl Gate {
         self.admits_after(&[SLOT, dream_recovery::SLOT])
     }
 
+    pub(crate) fn admits_served_dreams(&self) -> bool {
+        matches!(self, Self::Recovery { .. }) && self.admits_dreams()
+    }
+
     fn admits_after(&self, slots: &[RecoverySlot]) -> bool {
         match self {
             Self::Ungated => true,
@@ -182,9 +187,9 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
             Ok(true) => vectors_repaired += 1,
             Ok(false) => {}
             Err(error) => {
-                log::warn!(
-                    "Memory vector scope repair failed for {}: {error}",
-                    row["id"].as_str().unwrap_or("?")
+                tracing::warn!(
+                    error_class = class(&error),
+                    "Memory vector scope repair failed"
                 );
                 failures += 1;
             }
@@ -200,11 +205,14 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
     let (memories, entities) = *graph.as_ref().unwrap_or(&(0, 0));
     if let Err(error) = &graph {
         // Python logs the graph failure and reports it; here it also keeps admission closed.
-        log::warn!("Memory graph scope repair failed: {error}");
+        tracing::warn!(
+            error_class = class(error),
+            "Memory graph scope repair failed"
+        );
         failures += 1;
     }
     let pending = pending_vectors(store).await?.len();
-    log::info!(
+    tracing::info!(
         "Memory projection scope repair: {vectors_repaired} vectors repaired, {pending} pending, \
          {memories} graph memories and {entities} graph entities repaired, {failures} failures"
     );

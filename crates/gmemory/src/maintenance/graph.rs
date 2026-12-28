@@ -59,7 +59,7 @@ impl Maintenance {
             }
             Err(error @ StoreError::Transaction(_)) => return Err(error),
             Err(_) => {
-                log::warn!("Memory graph reconciliation failed");
+                tracing::warn!("Memory graph reconciliation failed");
                 report["error"] = json!("Graph reconciliation failed");
             }
         }
@@ -95,7 +95,7 @@ impl Maintenance {
         }).await;
         let result = match (result, mode) {
             (Err(_), GraphClearMode::BestEffort) => {
-                log::warn!("Memory graph clear failed");
+                tracing::warn!("Memory graph clear failed");
                 None
             }
             (result, _) => Some(result?),

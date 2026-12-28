@@ -1,0 +1,24 @@
+{
+  "snapshot": {
+    "in_flight": {
+      "42": "{\"claimed_at\":\"2026-12-01T07:08:09+00:00\",\"evidence_at\":null,\"seq\":42,\"stage\":null,\"title\":\"Caf\\u00e9 \\ud83e\\uddea\"}",
+      "43": "{\"claimed_at\":\"2026-12-01T07:08:09.123456+00:00\",\"evidence_at\":null,\"seq\":43,\"stage\":null,\"title\":\"Fractional claim\"}"
+    },
+    "closed": {},
+    "escalated": {},
+    "landings": {},
+    "attention": {},
+    "decisions": {},
+    "stalled": {},
+    "worktrees": {},
+    "idle_holders": {},
+    "gaps": {},
+    "load": {
+      "load": "[72.5, 60.0]"
+    }
+  },
+  "changed_in_flight": 0,
+  "removed": [],
+  "unchanged_delta_load": null,
+  "destination_key": "[\"canal-\\u00e9 \\ud83e\\uddea\", \"700001\"]"
+}

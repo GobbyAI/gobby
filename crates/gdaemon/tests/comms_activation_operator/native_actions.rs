@@ -93,15 +93,23 @@ impl Native {
 
     /// With `chat_backend` behind its comms sessions.
     pub(super) async fn with_chat(
+        config: Map<String, Value>,
+        chat_backend: Option<Arc<ChatRuntime>>,
+    ) -> Result<Self> {
+        Self::with_chat_adapters(config, chat_backend, []).await
+    }
+
+    pub(super) async fn with_chat_adapters(
         mut config: Map<String, Value>,
         chat_backend: Option<Arc<ChatRuntime>>,
+        adapters: impl IntoIterator<Item = Arc<dyn gobby_comms::adapter::ChannelAdapter>>,
     ) -> Result<Self> {
         let loopback = TelegramLoopback::new().await?;
         config.extend(loopback.config());
         let root = loopback.root.clone();
         let wakes = Arc::new(Wakes::default());
         let rig = Rig::composed(
-            [],
+            adapters,
             config,
             OperatorIoInputs {
                 telegram_adapter: Some(Arc::new(move |writer| {

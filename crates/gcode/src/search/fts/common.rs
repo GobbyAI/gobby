@@ -83,8 +83,8 @@ where
 pub(super) fn push_id_param(params: &mut Vec<PgParam>, id: &str) -> String {
     match uuid::Uuid::parse_str(id) {
         Ok(id) => push_param(params, id),
-        Err(error) => {
-            log::warn!("non-uuid id `{id}` in FTS query matches no rows: {error}");
+        Err(_) => {
+            tracing::warn!("non-uuid id in FTS query matches no rows");
             push_param(params, Option::<uuid::Uuid>::None)
         }
     }
@@ -226,12 +226,12 @@ pub(super) fn push_path_filter(
 ) -> bool {
     let requires_post_filter = !paths.is_empty();
     let Some(prefixes) = path_like_prefixes(paths) else {
-        for path in paths
+        for _ in paths
             .iter()
             .filter(|path| glob_to_like_prefix(path).is_none())
         {
-            log::warn!(
-                "omitting SQL path filter for alias `{alias}` because path filter `{path}` cannot be converted to a LIKE prefix; relying on post-query glob matching",
+            tracing::warn!(
+                "path filter cannot be converted to a SQL LIKE prefix; relying on post-query glob matching"
             );
         }
         return requires_post_filter;
@@ -274,8 +274,8 @@ pub(super) fn symbols_matching_paths(
 ) -> Vec<Symbol> {
     let patterns = match compile_patterns(paths) {
         Ok(patterns) => patterns,
-        Err(error) => {
-            log::warn!("invalid post-query symbol path filter: {error}");
+        Err(_) => {
+            tracing::warn!("invalid post-query symbol path filter");
             return Vec::new();
         }
     };

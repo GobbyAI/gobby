@@ -88,7 +88,7 @@ async fn remove(
     let files = match opened {
         Ok(files) => files,
         Err(error) => {
-            log::warn!("attachment {} was not deleted: {error}", claimed.id);
+            tracing::warn!(attachment_id = %claimed.id, error_class = error.class(), "attachment was not deleted");
             return match error {
                 FilesHomeError::Unsupported => Err(Refused::Detail(
                     StatusCode::NOT_IMPLEMENTED,
@@ -102,7 +102,7 @@ async fn remove(
         .await
         .map_err(database)?
     {
-        log::warn!("attachment {} lost its deletion claim", claimed.id);
+        tracing::warn!(attachment_id = %claimed.id, "attachment lost its deletion claim");
         return Ok(false);
     }
     blocking(move || Ok(files.unlink())).await
@@ -137,7 +137,7 @@ impl OpenFiles {
             let outcome = self.home.unlink_if(path, file.identity());
             let is_gone = matches!(outcome, Ok(Unlinked::Removed | Unlinked::Missing));
             if !is_gone {
-                log::warn!("{} was not removed: {outcome:?}", path.as_str());
+                super::warn_unlink_refused(&outcome);
             }
             is_gone
         })

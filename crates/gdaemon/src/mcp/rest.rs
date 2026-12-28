@@ -29,7 +29,8 @@ use axum::http::header::CONTENT_LENGTH;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, response};
 use bytes::Bytes;
-use gobby_core::admission::{self, Admission, Refusal};
+use gobby_core::admission::{self, Admission, Caller, Refusal};
+use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::config::exact_key_default;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
@@ -55,7 +56,7 @@ use crate::front_door::{FrontDoorState, proxy};
 
 mod caller_context;
 pub use caller_context::ContextBarrier;
-use caller_context::{NoContext, resolve_context, resolve_operator_context};
+use caller_context::{NoContext, resolve_agent_context, resolve_context, resolve_operator_context};
 
 /// `GET /api/mcp/tools`.
 pub const TOOLS_PATH: &str = "/api/mcp/tools";
@@ -80,7 +81,7 @@ const FALLBACK_TOOL_TIMEOUT: f64 = 30.0;
 
 /// The tool timeout Python's REST call routes give a call (`_mcp_call_timeout`): the stored
 /// value, else the contract default, when it is a positive number, and 30 s otherwise.
-async fn tool_timeout(pool: &Pool) -> f64 {
+pub(super) async fn tool_timeout(pool: &Pool) -> f64 {
     let stored = match pool.get().await {
         Ok(client) => client
             .query_opt(
@@ -778,6 +779,12 @@ async fn dispatch_call(
             )
             .await,
         )
+    } else if (native || external)
+        && let Admission::Admitted(Caller::Agent(claims)) = admission::of(parts)
+        && claims.managed_execution_id.is_none()
+        && (claims.kind == SESSION_TOKEN_KIND || claims.agent_run_id.is_some())
+    {
+        Some(resolve_agent_context(state, ready.pool, claims, parts, &body, wrapper).await)
     } else if contextual || checked {
         let arguments = Value::Object(rest.arguments.clone());
         Some(resolve_context(state, ready.client, parts, arguments, &body).await)

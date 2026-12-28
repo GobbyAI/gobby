@@ -65,7 +65,10 @@ pub(crate) async fn retire_lesson(
         Ok(body) => body,
         Err(Failure::Message(message)) => error(&message),
         Err(Failure::Store(fault)) => {
-            log::error!("Review lesson retirement failed: {fault}");
+            tracing::error!(
+                error_class = super::surface::class(&fault),
+                "Review lesson retirement failed"
+            );
             error("Internal server error")
         }
     }

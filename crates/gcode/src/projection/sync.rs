@@ -359,7 +359,7 @@ where
                      backend — FalkorDB, Qdrant, or the embedding endpoint — is likely wedged)",
                     stall_timeout.as_secs(),
                 );
-                log::error!("{message}");
+                tracing::error!("{message}");
                 return Ok(degraded_projection_reports(
                     "projection_sync_timeout",
                     message,
@@ -370,7 +370,7 @@ where
                 if let Some(target) = active_target.take() {
                     progress.finish(target);
                 }
-                log::error!("projection sync worker exited without a result");
+                tracing::error!("projection sync worker exited without a result");
                 return Ok(degraded_projection_reports(
                     "projection_sync_worker_lost",
                     "projection sync worker exited without a result".to_string(),

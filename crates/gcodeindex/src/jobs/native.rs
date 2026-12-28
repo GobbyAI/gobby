@@ -713,7 +713,7 @@ impl Enrichment {
             return Ok(None);
         }
         let Some(service) = hub.family.extension::<TextGenerationService>() else {
-            log::warn!("Code index enrichment skipped: text generation is unavailable");
+            tracing::warn!("Code index enrichment skipped: text generation is unavailable");
             return Ok(None);
         };
         Ok(Some(Self {
@@ -751,9 +751,9 @@ impl Enrichment {
             );
             match outcome {
                 Ok(report) => log::info!("Symbol summary batch for {project_id}: {report:?}"),
-                Err(error) => log::warn!(
+                Err(error) => tracing::warn!(
                     "Symbol summary batch for {project_id}: {}",
-                    store_error(error)
+                    store_error(error).log_label()
                 ),
             }
         }
@@ -775,9 +775,9 @@ impl Enrichment {
             );
             match outcome {
                 Ok(report) => log::info!("Community label batch for {project_id}: {report:?}"),
-                Err(error) => log::warn!(
+                Err(error) => tracing::warn!(
                     "Community label batch for {project_id}: {}",
-                    store_error(error)
+                    store_error(error).log_label()
                 ),
             }
         }
@@ -836,7 +836,7 @@ async fn generate_batch<T: Send + 'static, F: Future<Output = Option<T>> + Send 
             _ = &mut deadline => break,
             next = running.join_next() => match next {
                 Some(Ok((index, result))) => results[index] = result,
-                Some(Err(_)) => log::warn!("Code index enrichment generation task failed"),
+                Some(Err(_)) => tracing::warn!("Code index enrichment generation task failed"),
                 None => return Some(results),
             },
         }

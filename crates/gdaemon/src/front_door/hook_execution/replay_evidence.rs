@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use gobby_agents::turn::KeylessBeginReplay;
 use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::admission::VerifiedSocketPeer;
@@ -169,6 +170,15 @@ impl AdmittedHookDelivery {
 
     pub(in crate::front_door::hook_execution) fn caller(&self) -> &DeliveryCaller {
         &self.caller
+    }
+
+    pub(in crate::front_door::hook_execution) fn live_prompt_occurrence(
+        &self,
+    ) -> Option<DateTime<Utc>> {
+        if self.detached_replay || self.route != HookRoute::Terminal || self.caller.peer.is_none() {
+            return None;
+        }
+        self.replay.enqueued_at.filter(|time| *time <= Utc::now())
     }
 
     /// The id the delivery's receipt goes under, when it has one.

@@ -40,7 +40,11 @@ async fn exchange(
         )
         .await?;
         let write = read_request(&mut stream, "write").await?;
-        assert_eq!(write["kind"], step.kind.as_str());
+        let kind = match step.kind {
+            Kind::Text => "paste",
+            kind => kind.as_str(),
+        };
+        assert_eq!(write["kind"], kind);
         assert_eq!(write["host_terminal_id"], "slot");
         let bytes = STANDARD.decode(write["data"].as_str().expect("host write data"))?;
         assert_eq!(bytes, step.payload.as_bytes());
@@ -74,13 +78,8 @@ async fn exchange(
     let writer = async {
         let mut client = ControlClient::new(client);
         client.hello("fixture").await?;
-        let request = WriteRequest {
-            host_terminal_id: "slot".into(),
-            kind: write_kind(step.kind),
-            data: step_bytes(step.kind, &step.payload)
-                .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.detail))?,
-            submit: (step.kind == Kind::Text).then_some(false),
-        };
+        let request = write_request("slot", step)
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.detail))?;
         NativeWrite::exchange_receipted(
             client,
             "epoch",

@@ -5,11 +5,14 @@ use std::path::PathBuf;
 use gobby_core::activation;
 
 use super::Caller;
-use crate::lifecycle::start_proof::prove_oneshot;
+use crate::lifecycle::start_proof::{prove_local_only, prove_oneshot};
 use crate::logging;
 
 #[derive(Debug, clap::Args)]
 pub struct Options {
+    /// Prove local prerequisites for cold start without reading the hub.
+    #[arg(long, requires = "checkout", conflicts_with_all = ["candidate", "expected_identity"])]
+    local_only: bool,
     /// Git checkout root whose schema pin should match the binary.
     #[arg(long)]
     checkout: Option<PathBuf>,
@@ -22,12 +25,18 @@ pub struct Options {
 }
 
 pub fn run(options: Options, caller: Caller) -> i32 {
+    let local_only = options.local_only;
     match dispatch(
         options,
         || activation::refusal("start", caller.agent_token_present()),
         prove,
     ) {
-        Ok(()) => 0,
+        Ok(()) => {
+            if local_only {
+                println!("Local-only start proof passed.");
+            }
+            0
+        }
         Err(message) => {
             logging::raw_stderr(&message);
             1
@@ -47,6 +56,9 @@ fn dispatch(
 }
 
 fn prove(options: Options) -> Result<(), String> {
+    if options.local_only {
+        return prove_local_only(options.checkout.as_deref().ok_or("checkout is required")?);
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -64,6 +76,7 @@ mod tests {
 
     fn options() -> Options {
         Options {
+            local_only: false,
             checkout: None,
             candidate: None,
             expected_identity: None,

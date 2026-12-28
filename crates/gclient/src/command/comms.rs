@@ -7,10 +7,10 @@ use gobby_core::redaction::{redact_and_bound, redact_for_attachment, MAX_LOG_ATT
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Map, Value};
 
+use super::click::{Arguments, Click, ValueOption};
 use super::operator::{
     escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply,
 };
-use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 mod prompt;
@@ -258,164 +258,58 @@ async fn dispatch(
 }
 
 impl Spec {
-    fn help(&self) -> String {
-        format!("Usage: gobby {} {}\n{}", self.path, self.options, self.help)
+    fn usage(&self) -> String {
+        format!("Usage: gobby {} {}\n", self.path, self.options)
     }
 
-    fn printed_help(&self) -> OperatorOutput {
-        OperatorOutput {
-            stdout: self.help(),
-            ..OperatorOutput::default()
-        }
-    }
-
-    /// A group's command and the words after it. A bare group prints its help as an error.
     fn subcommand<'a>(
         &self,
         arguments: &'a [String],
     ) -> Result<(&'a str, &'a [String]), OperatorOutput> {
-        let Some((name, rest)) = arguments.split_first() else {
-            return Err(OperatorOutput {
-                exit: 2,
-                stderr: self.help(),
-                ..OperatorOutput::default()
-            });
-        };
-        if is_option(name) {
-            self.check_option(name, &[], None)?;
-            return Err(self.printed_help());
+        Click {
+            command: self.path,
+            usage: &self.usage(),
         }
-        Ok((name, rest))
+        .subcommand(arguments, self.help)
     }
 
-    /// A command's arguments, parsed as Click parses them: `--help` and `flags` are the only
-    /// options, and `names` are the required arguments. Returns the arguments and whether a
-    /// flag was given. An unknown option is reported before help, and help before a missing
-    /// or extra argument.
     fn words<'a>(
         &self,
         arguments: &'a [String],
         flags: &[&str],
         names: &[&str],
     ) -> Result<(Vec<&'a str>, bool), OperatorOutput> {
-        let (positions, flagged, _) = self.parse(arguments, flags, None, names)?;
-        Ok((positions, flagged))
+        let parsed = self.parse(arguments, flags, &[], names)?;
+        let flagged = flags.iter().any(|flag| parsed.has(flag));
+        Ok((parsed.positions, flagged))
     }
 
-    /// [`Self::words`] with one more option, `valued`, that takes a value as its next word or
-    /// after `=`. Returns its last value too.
     fn parse<'a>(
         &self,
         arguments: &'a [String],
         flags: &[&str],
-        valued: Option<&str>,
+        values: &[ValueOption],
         names: &[&str],
-    ) -> Result<(Vec<&'a str>, bool, Option<&'a str>), OperatorOutput> {
-        let mut help = false;
-        let mut flagged = false;
-        let mut value = None;
-        let mut positions = Vec::new();
-        let mut words = arguments.iter().map(String::as_str);
-        while let Some(word) = words.next() {
-            if word == "--" {
-                positions.extend(words.by_ref());
-            } else if let Some(option) = valued.filter(|option| word == *option) {
-                let Some(given) = words.next() else {
-                    return Err(
-                        self.usage_error(&format!("Option '{option}' requires an argument."))
-                    );
-                };
-                value = Some(given);
-            } else if let Some(given) = valued
-                .and_then(|option| word.strip_prefix(option))
-                .and_then(|rest| rest.strip_prefix('='))
-            {
-                value = Some(given);
-            } else if is_option(word) {
-                self.check_option(word, flags, valued)?;
-                if word == "--help" {
-                    help = true;
-                } else {
-                    flagged = true;
-                }
-            } else {
-                positions.push(word);
-            }
-        }
-        if help {
-            return Err(self.printed_help());
-        }
-        if let Some(name) = names.get(positions.len()) {
-            return Err(self.usage_error(&format!("Missing argument '{name}'.")));
-        }
-        let extra = &positions[names.len()..];
-        if extra.is_empty() {
-            return Ok((positions, flagged, value));
-        }
-        let noun = if extra.len() == 1 {
-            "argument"
-        } else {
-            "arguments"
+    ) -> Result<Arguments<'a>, OperatorOutput> {
+        let click = Click {
+            command: self.path,
+            usage: &self.usage(),
         };
-        let extra = extra.join(" ");
-        Err(self.usage_error(&format!("Got unexpected extra {noun} ({extra})")))
-    }
-
-    /// `--help` and `flags` are the only options without a value; `valued` only joins the
-    /// suggestion's candidates. Click reports a short cluster by its first letter.
-    fn check_option(
-        &self,
-        word: &str,
-        flags: &[&str],
-        valued: Option<&str>,
-    ) -> Result<(), OperatorOutput> {
-        let known = |name: &str| name == "--help" || flags.contains(&name);
-        if known(word) {
-            return Ok(());
+        let parsed = click.parse_options(arguments, flags, values, true)?;
+        if parsed.has("--help") {
+            return Err(click.help(self.help));
         }
-        let name = if word.starts_with("--") {
-            word.split_once('=').map_or(word, |(name, _)| name)
-        } else {
-            word.char_indices()
-                .nth(2)
-                .map_or(word, |(end, _)| &word[..end])
-        };
-        if known(name) {
-            let name = escape_terminal_text(name);
-            return Err(OperatorOutput {
-                exit: 2,
-                stderr: format!("Error: Option '{name}' does not take a value.\n"),
-                ..OperatorOutput::default()
-            });
-        }
-        let long_options: Vec<&str> = std::iter::once("--help")
-            .chain(flags.iter().copied())
-            .chain(valued)
-            .filter(|option| option.starts_with("--"))
-            .collect();
-        Err(self.usage_error(&no_such_option(name, &long_options)))
+        click.exact_positions(&parsed.positions, names)?;
+        Ok(parsed)
     }
 
     fn no_such_command(&self, name: &str) -> OperatorOutput {
-        self.usage_error(&format!("No such command '{name}'."))
-    }
-
-    fn usage_error(&self, message: &str) -> OperatorOutput {
-        let message = escape_terminal_text(message);
-        let Self { path, options, .. } = self;
-        OperatorOutput {
-            exit: 2,
-            stderr: format!(
-                "Usage: gobby {path} {options}\nTry 'gobby {path} --help' for help.\n\n\
-                 Error: {message}\n"
-            ),
-            ..OperatorOutput::default()
+        Click {
+            command: self.path,
+            usage: &self.usage(),
         }
+        .unknown_command(name)
     }
-}
-
-fn is_option(word: &str) -> bool {
-    word.len() > 1 && word.starts_with('-')
 }
 
 async fn channels(client: &OperatorClient, subject: &str) -> Result<Vec<Value>, OperatorOutput> {
@@ -582,13 +476,17 @@ async fn attach(
     client: &OperatorClient,
     console: &mut Console,
 ) -> Result<OperatorOutput, OperatorOutput> {
-    let (positions, _, caption) = ATTACH.parse(
+    let parsed = ATTACH.parse(
         arguments,
         &[],
-        Some("--caption"),
+        &[ValueOption {
+            long: "--caption",
+            short: None,
+        }],
         &["CHANNEL_NAME", "FILENAME"],
     )?;
-    let (channel, filename) = (positions[0], positions[1]);
+    let caption = parsed.value("--caption");
+    let (channel, filename) = (parsed.positions[0], parsed.positions[1]);
     let input = console
         .rest(MAX_ATTACH_INPUT_BYTES)
         .map_err(|_| failed("Cannot read standard input as UTF-8 text."))?;

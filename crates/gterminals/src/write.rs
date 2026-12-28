@@ -18,7 +18,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +32,8 @@ use uuid::Uuid;
 use crate::leases::Registry;
 use crate::repository::{self, Backend, RepositoryError, Terminal};
 use crate::write_api::Fence;
+use held::require_row;
 pub use held::{AdmittedWrite, PromptIdentity, RowCheck};
-use held::{DeliveryMode, require_row};
 use wake_dispatch::dispatch_wake;
 
 mod held;
@@ -422,12 +421,7 @@ impl Coordinator {
     /// refusal that proves no byte was emitted.
     pub async fn write(&self, request: WriteRequest) -> Result<Outcome, Refusal> {
         let held = self.acquire(request.terminal_id).await;
-        match self.admit(&held, request, None).await? {
-            ControlFlow::Continue(admitted) => {
-                self.deliver(&held, admitted, DeliveryMode::Ordinary).await
-            }
-            ControlFlow::Break(outcome) => Ok(outcome),
-        }
+        self.write_held(&held, request).await
     }
 
     /// One logical action as ordered steps under the terminal lock. It stops

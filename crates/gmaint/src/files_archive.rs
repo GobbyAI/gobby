@@ -151,28 +151,56 @@ impl FilesArchiveError {
 /// here, so it cannot run under the claim of another one.
 pub struct HomeClaim {
     gobby_home: PathBuf,
-    _claim: PidFileClaim,
+    directory: OwnedFd,
+    claim: PidFileClaim,
 }
 
 impl HomeClaim {
     pub fn gobby_home(&self) -> &Path {
         &self.gobby_home
     }
+
+    pub(crate) fn holds_home(&self, home: &Path) -> bool {
+        let Ok(home) = home.canonicalize() else {
+            return false;
+        };
+        self.gobby_home == home
+            && same_directory(&home, &self.directory).unwrap_or(false)
+            && matches!(
+                require_maintenance_claim(&home.join("gobby.pid"), Some(&self.claim)),
+                Ok(MaintenanceAdmission::HeldByThisProcess)
+            )
+    }
 }
 
 /// Holds off the daemon and other maintenance of `gobby_home`. Keep it until the last write.
 /// A claim that this process already holds refuses as well, its own daemon claim included.
 pub fn maintenance_claim(gobby_home: &Path) -> Result<HomeClaim, FilesArchiveError> {
+    // A linked Gobby home is supported. Anchor the claim to its resolved directory.
+    let gobby_home = gobby_home
+        .canonicalize()
+        .map_err(|_| FilesArchiveError::ClaimUnavailable)?;
+    let directory = open_root(&gobby_home).map_err(|_| FilesArchiveError::ClaimUnavailable)?;
     match require_maintenance_claim(&gobby_home.join("gobby.pid"), None) {
-        Ok(MaintenanceAdmission::Acquired(claim)) => Ok(HomeClaim {
-            gobby_home: gobby_home.to_owned(),
-            _claim: claim,
-        }),
+        Ok(MaintenanceAdmission::Acquired(claim)) => {
+            if !same_directory(&gobby_home, &directory).unwrap_or(false) {
+                return Err(FilesArchiveError::ClaimUnavailable);
+            }
+            Ok(HomeClaim {
+                gobby_home,
+                directory,
+                claim,
+            })
+        }
         Ok(MaintenanceAdmission::HeldByThisProcess) | Err(MaintenanceClaimError::Busy(_)) => {
             Err(FilesArchiveError::Busy)
         }
         Err(MaintenanceClaimError::Unavailable) => Err(FilesArchiveError::ClaimUnavailable),
     }
+}
+
+fn same_directory(path: &Path, held: &OwnedFd) -> io::Result<bool> {
+    Ok(identity(&open_root(path)?)? == identity(held)?)
 }
 
 const DIRECTORY: OFlags = OFlags::RDONLY

@@ -104,12 +104,10 @@ pub trait ResponderComms: Send + Sync {
     /// The channel as it is configured now.
     fn channel(&self, id: Uuid) -> BoxFut<'_, Result<Option<ChannelConfig>, StoreError>>;
 
-    /// Sends `content` to a conversation of the named channel.
+    /// Sends a command or queue response to the admitted conversation.
     fn send<'a>(
         &'a self,
-        channel: &'a str,
-        conversation_id: &'a str,
-        session_id: Option<Uuid>,
+        context: &'a ResponderContext,
         content: &'a str,
     ) -> BoxFut<'a, Result<(), PlatformError>>;
 
@@ -251,14 +249,7 @@ impl Inner {
         let Some(reply) = reply.filter(|reply| !py_strip(reply).is_empty()) else {
             return Ok(());
         };
-        self.comms
-            .send(
-                &context.channel.name,
-                &context.conversation_id,
-                context.message.session_id,
-                &reply,
-            )
-            .await
+        self.comms.send(context, &reply).await
     }
 
     /// Sends what `act` answers, unless the lease it began under is over by then.
@@ -433,6 +424,9 @@ impl Inner {
 
     /// Whether the platform took the reaction.
     async fn react(&self, context: &ResponderContext, reaction: Option<&str>) -> bool {
+        if context.channel.channel_type != "telegram" {
+            return false;
+        }
         let Some(platform_id) = context.message.platform_message_id.as_deref() else {
             return false;
         };

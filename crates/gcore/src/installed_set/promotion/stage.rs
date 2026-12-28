@@ -187,9 +187,9 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
         // std's remove_dir_all removes a symbolic link itself and never follows one inside.
         match fs::remove_dir_all(&path) {
             Ok(()) => removed += 1,
-            Err(error) => log::warn!(
-                "could not sweep binary staging directory {}: {error}",
-                path.display()
+            Err(error) => tracing::warn!(
+                error_kind = ?error.kind(),
+                "could not sweep binary staging directory"
             ),
         }
     }
@@ -204,9 +204,9 @@ pub(super) fn sweep_stale_stages(_bin_dir: &Path, _now: SystemTime) -> io::Resul
 /// Sweep before staging; a sweep failure never blocks the promotion.
 pub(super) fn sweep_before_staging(bin_dir: &Path) {
     if let Err(error) = sweep_stale_stages(bin_dir, SystemTime::now()) {
-        log::warn!(
-            "could not sweep binary staging directories in {}: {error}",
-            bin_dir.display()
+        tracing::warn!(
+            error_kind = ?error.kind(),
+            "could not sweep binary staging directories"
         );
     }
 }
@@ -250,9 +250,9 @@ impl Drop for StagingDirectory {
         if let Err(error) = fs::remove_dir_all(&self.path)
             && error.kind() != io::ErrorKind::NotFound
         {
-            log::warn!(
-                "could not clean up binary staging directory {}: {error}",
-                self.path.display()
+            tracing::warn!(
+                error_kind = ?error.kind(),
+                "could not clean up binary staging directory"
             );
         }
     }

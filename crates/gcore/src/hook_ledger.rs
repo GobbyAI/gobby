@@ -325,11 +325,8 @@ impl Ledger {
             release_claims(
                 &directory,
                 |path| {
-                    read_marker(path, "").or_else(|error| {
-                        log::warn!(
-                            "skipping unreadable hook marker {}: {error}",
-                            path.display()
-                        );
+                    read_marker(path, "").or_else(|_| {
+                        tracing::warn!("skipping unreadable hook marker");
                         Ok(None)
                     })
                 },
@@ -526,8 +523,12 @@ impl Ledger {
         if !is_session_start(hook_type) {
             return;
         }
-        if let Err(error) = self.bump_stop_epoch_for_machine(scope.machine(), now).await {
-            log::warn!("skipping the STOP replay epoch update: {error}");
+        if self
+            .bump_stop_epoch_for_machine(scope.machine(), now)
+            .await
+            .is_err()
+        {
+            tracing::warn!("skipping the STOP replay epoch update");
         }
     }
 

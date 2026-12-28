@@ -34,8 +34,8 @@ pub(crate) async fn restore_with_scope(
     // A dropped caller must not abandon reconciliation after the SQL commit.
     tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
         let result = restore_owned(state, path, scope).await;
-        if let Err(error) = &result {
-            log::warn!("Memory backup restore failed: {error}");
+        if result.is_err() {
+            tracing::warn!("Memory backup restore failed");
         }
         result
     }))
