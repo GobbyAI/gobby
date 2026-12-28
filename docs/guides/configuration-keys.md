@@ -704,6 +704,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `terminal_host.binary_path` | `string or null` | `null` | — or null | live | public | Optional absolute gterm binary path. None uses resolve_native_bin. |
 | `terminal_host.commit_deadline_ms` | `integer` | `30000` | ≥ `1000` | live | public | Maximum wait for a prepared child to cross the exec-status barrier. |
+| `terminal_host.composer_ledger_save_interval_seconds` | `number` | `1.0` | ≥ `0.1`, ≤ `30` | restart_required | public | Seconds between native composer ledger save attempts. |
 | `terminal_host.enabled` | `boolean` | `true` | — | live | public | Enable gterm host supervision for native terminals. |
 | `terminal_host.frame_attach_ack_timeout_seconds` | `number` | `5.0` | > `0` | live | public | Maximum wait for the host to acknowledge a frame attachment. |
 | `terminal_host.health_interval_seconds` | `number` | `5.0` | > `0` | live | public | Seconds between control ping health checks. |

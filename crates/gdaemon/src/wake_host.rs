@@ -41,7 +41,7 @@ pub use production::{
 };
 pub use reconcile::{Armed, PolicySnapshot, RestartPolicy};
 pub(crate) use recovery_steps::{install_restart_reconciliation, restart_reconciliation_cut};
-pub(crate) use subscription::ComposerFeed;
+pub(crate) use subscription::{ComposerFeed, NativeComposerLedger};
 use terminal::PaneIdentity;
 pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
 pub use web_chat::NativeWebChatWake;
