@@ -991,6 +991,7 @@
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
           "socket_dir": "@mask@",
+          "wake_dispatch_timeout_ms": 4000,
           "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
@@ -2186,6 +2187,7 @@
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
           "socket_dir": "@mask@",
+          "wake_dispatch_timeout_ms": 4000,
           "write_ack_timeout_seconds": 6.0
         },
         "terminals": {

@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::adapters::Adapter;
-use crate::adapters::agy::{AgyAdapter, AgyAdmission, strip_unbudgeted_force_continue};
+use crate::adapters::agy::{AgyAdapter, AgyAdmission, strip_force_continue};
 use crate::adapters::capabilities::{ContextChannel, provider_capabilities};
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::{
@@ -33,7 +33,7 @@ use crate::pipeline::response::record_adapter_degradation;
 pub(crate) fn saved(source: &str, hook_type: &str, body: Value) -> Response<Body> {
     let body = match (source, hook_type, body) {
         ("agy", "Stop" | "PostInvocation", Value::Object(fields)) => {
-            Value::Object(strip_unbudgeted_force_continue(fields, None))
+            Value::Object(strip_force_continue(fields))
         }
         (_, _, body) => body,
     };

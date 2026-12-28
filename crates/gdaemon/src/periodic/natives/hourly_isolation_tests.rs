@@ -1144,8 +1144,8 @@ async fn missing_sweep_leaves_absent_deleting_worktree_for_recovery() -> Result<
     )
     .await?;
     conn.execute(
-        "INSERT INTO task_artifacts (task_id, worktree_id, worktree_path, base_commit_sha)
-         VALUES ($1, $2, $3, '0123456789abcdef0123456789abcdef01234567')",
+        "INSERT INTO task_artifacts (task_id, worktree_id, worktree_path, base_commit_sha, target_branch)
+         VALUES ($1, $2, $3, '0123456789abcdef0123456789abcdef01234567', 'main')",
         &[&task, &id, &path(&checkout)?],
     )
     .await?;
@@ -1203,6 +1203,18 @@ async fn missing_sweep_leaves_absent_deleting_worktree_for_recovery() -> Result<
     assert_eq!(recovery.completed, 1, "{recovery:?}");
     assert!(fixture.rows(Kind::Worktree).await?.is_empty());
     assert!(!target.exists());
+    let conn = fixture.pool.get().await?;
+    let artifact = conn
+        .query_one(
+            "SELECT worktree_id, worktree_path, base_commit_sha, target_branch
+             FROM task_artifacts WHERE task_id=$1",
+            &[&task],
+        )
+        .await?;
+    assert_eq!(artifact.get::<_, Option<Uuid>>(0), None);
+    assert_eq!(artifact.get::<_, Option<String>>(1), None);
+    assert_eq!(artifact.get::<_, Option<String>>(2), None);
+    assert_eq!(artifact.get::<_, String>(3), "main");
     Ok(())
 }
 

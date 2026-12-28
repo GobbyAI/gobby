@@ -60,7 +60,9 @@ impl<C: WorkerChannel + Send + 'static> CompactContinuation<'_, C> {
         let result = self
             .worker
             .under_lease(self.pool)
-            .invoke_bounded(
+            .current()
+            .ok_or_else(unavailable)?
+            .invoke_bounded_with_place(
                 "consume_and_schedule_handoff_compact_continuation",
                 json!({
                     "session_id": session,

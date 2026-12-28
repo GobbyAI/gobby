@@ -17,9 +17,10 @@ use gobby_ingress::adapters::droid::DroidAdapter;
 use gobby_ingress::adapters::git::GitAdapter;
 use gobby_ingress::adapters::grok::GrokAdapter;
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
-use gobby_ingress::adapters::{Adapter, unparsable_shell};
+use gobby_ingress::adapters::{Adapter, shell_error};
 use gobby_ingress::envelope::Envelope;
 use gobby_workflows::event::HookEvent;
+use gobby_workflows::normalize::ShellError;
 use gobby_workflows::seams::memory::ScriptedCheckout;
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
@@ -435,8 +436,9 @@ fn every_adapter_keeps_the_type_of_a_shell_error() {
         assert!(shell_call(provider, "echo ready").is_ok(), "{provider}");
         for (command, never_parses) in [("cat <(( )", true), (unreadable.as_str(), false)] {
             let error = shell_call(provider, command).expect_err(provider);
+            let shell = shell_error(error.as_ref()).expect(provider);
             assert_eq!(
-                unparsable_shell(error.as_ref()),
+                matches!(shell, ShellError::Parse(_)),
                 never_parses,
                 "{provider}: {error}"
             );
