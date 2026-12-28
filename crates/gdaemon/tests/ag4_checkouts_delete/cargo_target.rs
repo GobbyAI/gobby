@@ -95,7 +95,10 @@ async fn expired_worktree_retry_keeps_the_branch_for_an_ordinary_delete() -> Res
         &json!({"worktree_id": fixture.id, "merged_into": "main"}),
     )
     .await?;
-    assert_eq!(result.get("success"), Some(&Value::Bool(true)), "{result}");
+    assert_eq!(
+        result["event"]["event_type"], "worktree_deleted",
+        "{result}"
+    );
     assert!(fixture.records().await?.is_empty());
     assert!(git(&fixture.source, &["show-ref", "--verify", &branch]).is_err());
     Ok(())
