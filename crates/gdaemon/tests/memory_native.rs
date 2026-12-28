@@ -1166,6 +1166,10 @@ fn dependency_routes(vectors: Arc<Mutex<MemoryCollection>>) -> Router {
             get(|| async { Json(json!({"status": "ok", "result": {"collections": []}})) }),
         )
         .route(
+            "/aliases",
+            get(|| async { Json(json!({"status": "ok", "result": {"aliases": []}, "time": 0.0})) }),
+        )
+        .route(
             "/collections/{collection}/exists",
             get(
                 |State(vectors): State<Arc<Mutex<MemoryCollection>>>,
