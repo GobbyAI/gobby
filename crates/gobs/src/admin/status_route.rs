@@ -135,12 +135,14 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
         }
         let (mut servers, external_tools) =
             mcp_servers(rows.unwrap_or_default(), Some(&port.connections()));
-        // Python's reply still knows its internal servers.
-        if let Some(Value::Object(previous)) = body.remove("mcp_servers") {
+        // Python's reply still knows its internal servers. Read in place: a removal reorders
+        // the reply.
+        if let Some(Value::Object(previous)) = body.get("mcp_servers") {
             servers.extend(
                 previous
-                    .into_iter()
-                    .filter(|(_, row)| row["internal"] == Value::Bool(true)),
+                    .iter()
+                    .filter(|(_, row)| row["internal"] == Value::Bool(true))
+                    .map(|(name, row)| (name.clone(), row.clone())),
             );
         }
         let internal_tools = body
