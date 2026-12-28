@@ -500,23 +500,30 @@ async fn two_first_messages_at_once_store_one_chat() -> Result<()> {
     let sender = Uuid::new_v4();
     let (first, second) = tokio::join!(chat.says(sender, "one"), chat.says(sender, "two"));
     assert_eq!(chat.chats().await?.len(), 1);
-    // The responder never runs two turns of a conversation at once. Here the later one may
-    // interrupt the earlier, and nothing else may keep a turn from its answer.
-    let answered = match (&first, &second) {
-        (Ok(_), Ok(_)) => return Ok(()),
-        (Ok(_), Err(_)) => "one",
-        (Err(_), Ok(_)) => "two",
-        (Err(_), Err(_)) => "",
-    };
-    let ran = chat.host.ran();
-    let ran: Vec<_> = ran.iter().map(|ran| ran.content.as_str()).collect();
-    let told = format!(
-        "{first:?}, {second:?}, ran {ran:?}, told {:?}",
-        chat.comms.texts()
-    );
-    assert_eq!(chat.host.superseded.load(Ordering::SeqCst), 1, "{told}");
-    assert_eq!(ran.len(), 2, "{told}");
-    assert_eq!(ran[1], answered, "{told}");
+    // The later turn can interrupt the first before it reaches the host.
+    let mut expected = Vec::new();
+    if first.is_ok() {
+        expected.push("answer: one");
+    }
+    if second.is_ok() {
+        expected.push("answer: two");
+    }
+    assert!(!expected.is_empty(), "{first:?}, {second:?}");
+    let mut answers = chat.comms.texts();
+    answers.sort_unstable();
+    assert_eq!(answers, expected, "{first:?}, {second:?}");
+
+    // Hold a turn in the stream so this replacement must supersede an active turn.
+    let active = chat.waiting(sender).await?;
+    let superseded = chat.host.superseded.load(Ordering::SeqCst);
+    chat.says(sender, "replacement").await?;
+    assert_eq!(timeout(WAIT, active).await??, None);
+    assert_eq!(chat.host.superseded.load(Ordering::SeqCst), superseded + 1);
+    assert_eq!(chat.chats().await?.len(), 1);
+    let mut answers = chat.comms.texts();
+    assert_eq!(answers.pop().as_deref(), Some("answer: replacement"));
+    answers.sort_unstable();
+    assert_eq!(answers, expected);
     Ok(())
 }
 
