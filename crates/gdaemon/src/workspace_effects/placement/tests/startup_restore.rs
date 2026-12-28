@@ -17,6 +17,9 @@ use tokio::{
 use super::*;
 use crate::startup::workspace_occupancy;
 
+#[path = "launch_claims.rs"]
+mod launch_claims;
+
 const HOST_EPOCH: &str = "workspace-recovery-fixture";
 const HOSTED: Uuid = Uuid::from_u128(80);
 
@@ -184,7 +187,8 @@ async fn startup_keeps_both_owner_sets_closed_when_durable_recovery_is_incomplet
 }
 
 struct RecoveryHost {
-    supervisor: HostSupervisor,
+    supervisor: Arc<HostSupervisor>,
+    options: HostOptions,
     info: HostInfo,
     fence: WriteFence,
     server: JoinHandle<()>,
@@ -227,16 +231,17 @@ impl RecoveryHost {
                 peers.spawn(serve_recovery_peer(stream, pid));
             }
         });
-        let supervisor = HostSupervisor::new(
-            HostOptions {
-                socket_dir: dir.path().to_owned(),
-                binary_path: binary,
-                machine_id: MACHINE.to_string(),
-                health_interval: Duration::from_secs(60),
-                ..HostOptions::default()
-            },
+        let options = HostOptions {
+            socket_dir: dir.path().to_owned(),
+            binary_path: binary,
+            machine_id: MACHINE.to_string(),
+            health_interval: Duration::from_secs(60),
+            ..HostOptions::default()
+        };
+        let supervisor = Arc::new(HostSupervisor::new(
+            options.clone(),
             Arc::new(PostgresEpochAuthority::new(Fixture::connect(&fixture.db)?)),
-        );
+        ));
         let result = supervisor.start().await;
         if result.is_err() {
             server.abort();
@@ -245,6 +250,7 @@ impl RecoveryHost {
         fixture.pool.rebind_fence(fence.clone());
         Ok(Self {
             supervisor,
+            options,
             info,
             fence,
             server,

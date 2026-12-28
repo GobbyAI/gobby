@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use chrono::TimeDelta;
 use gobby_agents::runs::restart::{park_run_in, revoke_parked_run};
+use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_core::family::{FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction};
 use gobby_core::process_identity::group::{GroupSignal, GroupState, System, recorded_group};
@@ -14,6 +15,7 @@ use gobby_core::write_fence::WriteFence;
 use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::control::Inventory;
 use gobby_terminals::host::{EpochSnapshot, HostOptions, HostSupervisor, open_control};
+use gobby_terminals::local_spawn::Launching;
 use gobby_terminals::reconcile::{Effects, ProcessStatus};
 use gobby_terminals::repository::{State, Terminal};
 use gobby_terminals::settler::{HostEffects, Ready, Settler, clear_viewer_latches};
@@ -76,6 +78,8 @@ impl HostOwner {
                 sessions: gobby_sessions::status_sink(ctx),
                 viewers: ctx.extension::<TerminalHandle>(),
                 publisher: ctx.publisher(),
+                occupancy: ctx.extension::<SpawnOccupancy>(),
+                launching: Launching::default(),
             };
             let view = OwnerView {
                 supervisor: Arc::clone(&supervisor),
@@ -136,10 +140,27 @@ pub(super) struct OwnerEffects {
     sessions: StatusSink,
     viewers: Option<Arc<TerminalHandle>>,
     publisher: Arc<dyn FramePublisher>,
+    /// The claims of unfinished launches; absent unless native launches are installed.
+    occupancy: Option<Arc<SpawnOccupancy>>,
+    /// The launches this process is running right now.
+    launching: Launching,
 }
 
 #[cfg(test)]
 impl OwnerEffects {
+    /// These effects in a daemon that launches on the native host itself.
+    pub(crate) fn with_launches(
+        mut self,
+        options: HostOptions,
+        occupancy: Arc<SpawnOccupancy>,
+        launching: Launching,
+    ) -> Self {
+        self.options = options;
+        self.occupancy = Some(occupancy);
+        self.launching = launching;
+        self
+    }
+
     /// The effects of a daemon without viewers, over a supervisor that starts no host.
     pub(super) fn fixture(
         machine: Uuid,
@@ -156,6 +177,8 @@ impl OwnerEffects {
             sessions,
             viewers: None,
             publisher,
+            occupancy: None,
+            launching: Launching::default(),
         }
     }
 }
