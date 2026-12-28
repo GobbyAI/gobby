@@ -578,7 +578,7 @@ async fn external_http_and_sse_use_gateway_tool_result_and_failure_forms() -> Re
         let error = call(&entry, PROJECT, transport, "error", json!({}), None, 4.0).await;
         assert!(!matches!(error.form, RestForm::ToolResult));
         assert!(!error.result.to_string().contains(RAW_DETAIL));
-        let elapsed = call(&entry, PROJECT, transport, "hang", json!({}), None, 0.25).await;
+        let elapsed = call(&entry, PROJECT, transport, "hang", json!({}), None, 2.0).await;
         assert!(
             elapsed.result["error"]
                 .as_str()

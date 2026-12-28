@@ -544,6 +544,13 @@ async fn an_admitted_cancel_reaches_stdio_without_interrupting_another_server() 
     let world = World::new().await?;
     world.server(SERVER, "stdio", None).await?;
     world.server("other-fixture", "stdio", None).await?;
+    // Launching the processes can outlast the waits below, so connect both first.
+    for server in [SERVER, "other-fixture"] {
+        world
+            .backend
+            .refresh(PROJECT, server, Duration::from_secs(30))
+            .await?;
+    }
     let entry = world.entry(true);
     let scope = Scope::new(SESSION);
     let wait = call(
@@ -576,8 +583,8 @@ async fn an_admitted_cancel_reaches_stdio_without_interrupting_another_server() 
         wait_for_file(&world.home, "cancelled").await
     };
     let (answer, cancelled) = tokio::join!(wait, cancel);
-    assert_eq!(answer.result["error_code"], "CANCELLED");
     cancelled?;
+    assert_eq!(answer.result["error_code"], "CANCELLED");
     world.backend.shutdown().await;
     Ok(())
 }
