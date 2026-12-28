@@ -706,10 +706,11 @@ impl Runtime for NativeScript {
                     if let NativeMode::ReplaceComposer { reason, .. } = self.mode {
                         assert!(self.frame.lock().unwrap().is_none());
                         let started = self.wipe_started.lock().unwrap().take().unwrap();
-                        eprintln!(
-                            "{reason:?}: {} erase keys and empty proof took {:?}",
-                            write_count - 1,
-                            started.elapsed()
+                        tracing::info!(
+                            ?reason,
+                            erase_keys = write_count - 1,
+                            elapsed_seconds = started.elapsed().as_secs_f64(),
+                            "erase and empty proof"
                         );
                     }
                     *self.frame.lock().unwrap() = Some(step.payload.clone());
@@ -1198,6 +1199,14 @@ fn run_native_held_by(
 ) -> anyhow::Result<(TypedDelivery, Vec<Kind>)> {
     use gobby_terminals::write_api::{Route, TokenSlot};
 
+    let _timing_trace = matches!(mode, NativeMode::ReplaceComposer { .. }).then(|| {
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_test_writer()
+                .with_ansi(false)
+                .finish(),
+        )
+    });
     with_native(async |pool| {
         if holder != Some(SESSION) {
             let target = target();
@@ -1311,10 +1320,10 @@ fn run_native_held_by(
         let outcome = delivery.submit(&target(), PROMPT).await?;
         let writes = script.writes.lock().unwrap().clone();
         if let Some(started) = script.wipe_started.lock().unwrap().take() {
-            eprintln!(
-                "{} erase keys before refusal in {:?}",
-                writes.len(),
-                started.elapsed()
+            tracing::info!(
+                erase_keys = writes.len(),
+                elapsed_seconds = started.elapsed().as_secs_f64(),
+                "erase refused"
             );
         }
         Ok((outcome, writes))
