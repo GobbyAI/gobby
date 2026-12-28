@@ -100,7 +100,13 @@ async fn write(request: Request<'_>, kind: Kind, payload: &str) {
             };
             let lease = Arc::clone(lease);
             let connection = request.connection.id;
-            let observer = request.context.extension::<Arc<dyn TerminalTurnObserver>>();
+            let observer = lease.turn_observer().or_else(|| {
+                request
+                    .context
+                    .extension::<Arc<dyn TerminalTurnObserver>>()
+                    .as_deref()
+                    .cloned()
+            });
             // The socket can cancel its reply. An admitted effect still settles
             // its sequence and notifies the observer, even if that socket closes.
             let delivery = tokio::spawn(async move {

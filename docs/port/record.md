@@ -9231,6 +9231,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
   - **Limits of that try.** The seat was a script, so no real provider prompt was shown. The daemon did not contain this family, so the try covers gclient with Python's answer route and says nothing about the native one.
 
 - **#27404 temporary prompt symlinks.** The dormant native `session-expire/prompt-file-cleanup` step removes stale regular files from the machine's temporary prompt directory. Python follows a child symlink for its age check and can unlink the link based on the target's age. Native reads metadata without following the link and preserves links and their targets. The leased mailbox cleanup steps retain the worker's 48-hour zombie TTL and 30-day delivered retention. Native retention uses the scheduler's pass time. At `CP-WAVE2-CUT`, each step must have exactly one scheduler owner. Before selecting native delivered-mailbox retention, prove that the cutoff crosses the worker boundary in any mixed pass, or switch the mailbox and communications retention steps together so they share the native pass clock.
+- **Native terminal turn observer (#25999).** The native terminal turn observer remains disabled. The 11 passing cases cover relay and observer behavior with an injected observer. Activation requires a separate witness of the production lease-owned binding.
 <!-- gport:end found:AG-3 -->
 
 ### ACP-CLIENTS
