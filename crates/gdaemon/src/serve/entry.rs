@@ -253,6 +253,73 @@ mod tests {
     }
 
     #[test]
+    fn production_tasks_selectors_match_the_reviewed_reads_and_writes() {
+        let profile: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/contracts/fixtures/b0_read/activation.json"
+        ))
+        .expect("parse the reviewed Tasks read profile");
+        let mut expected: Vec<_> = profile["mcp"]
+            .as_array()
+            .expect("MCP read profiles")
+            .iter()
+            .map(|row| {
+                row.as_str()
+                    .and_then(|row| row.strip_prefix("MCP "))
+                    .expect("MCP parity key")
+                    .to_owned()
+            })
+            .collect();
+        for (server, tools) in [
+            (
+                "gobby-tasks",
+                &[
+                    "add_label",
+                    "backup_tasks",
+                    "claim_task",
+                    "create_task",
+                    "de_escalate_task",
+                    "delegate_task",
+                    "delete_task",
+                    "escalate_task",
+                    "hand_off_task_claim",
+                    "link_task_to_session",
+                    "release_task_claim",
+                    "remove_label",
+                    "reopen_task",
+                    "update_observed_files",
+                    "update_task",
+                ][..],
+            ),
+            (
+                "gobby-tasks-ops",
+                &[
+                    "append_description_section",
+                    "clear_isolation_pair",
+                    "doctor_tasks",
+                    "get_task_stats",
+                    "get_validation_history",
+                    "reindex_tasks",
+                    "restore_tasks",
+                    "set_affected_files",
+                    "set_artifact",
+                    "set_artifacts_atomic",
+                ][..],
+            ),
+        ] {
+            expected.extend(tools.iter().map(|tool| format!("{server}:{tool}")));
+        }
+        expected.sort_unstable();
+
+        let mut selected: Vec<_> = PRODUCTION_NATIVE_TOOLS
+            .iter()
+            .filter(|key| matches!(key.server.as_str(), "gobby-tasks" | "gobby-tasks-ops"))
+            .map(|key| format!("{}:{}", key.server, key.tool))
+            .collect();
+        selected.sort_unstable();
+        assert_eq!(selected, expected);
+    }
+
+    #[test]
     fn runtime_family_compiles_native_by_default() {
         let home = tempfile::tempdir().expect("isolated runtime home");
         let family = RuntimeFamily::without_service(home.path().to_owned());
