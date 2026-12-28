@@ -103,7 +103,7 @@ impl CronLease {
         }
         tokio::select! {
             biased;
-            _ = stop.wait_for(|stopping| *stopping) => {
+            () = async { let _ = stop.wait_for(|stopping| *stopping).await; } => {
                 control.stop_scheduled(&started).await;
                 return Ok(());
             }
