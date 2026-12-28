@@ -176,7 +176,12 @@ async fn list_resolves_an_explicit_project_name() {
         200,
         json!([{"id": PROJECT, "name": "memory fixture"}]),
     );
-    daemon.enqueue("GET", LIST, 200, json!([seeded_record()]));
+    daemon.enqueue(
+        "GET",
+        LIST,
+        200,
+        json!({"memories": [seeded_record()], "total_memories": 1}),
+    );
 
     let result = invoke(&daemon, &["memory", "list", "--project", "memory fixture"]).await;
     assert_exit(&result, 0);
