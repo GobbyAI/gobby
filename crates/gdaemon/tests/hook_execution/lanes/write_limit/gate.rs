@@ -255,8 +255,9 @@ fn a_denial_stands_while_its_context_queue_is_held() -> Result<()> {
 }
 
 /// A pass that asks, rewrites its tool's input and carries two pages of context. It leaves the
-/// session's queue of further pages unreadable, so that context cannot go out.
-struct AsksRewritten(Arc<Pool>);
+/// session's queue of further pages unreadable, so that context cannot go out. Only the owner of
+/// the hub at this URL may do that.
+struct AsksRewritten(String);
 
 impl RuleDriver for AsksRewritten {
     fn evaluate<'a>(
@@ -264,11 +265,14 @@ impl RuleDriver for AsksRewritten {
         _: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
-            let renamed: Result<u64, TransactionError> = self
-                .0
-                .transaction(None, async |txn| txn.execute(NO_VARIABLES, &[]).await)
-                .await;
-            renamed.expect("the queue becomes unreadable");
+            let url = self.0.clone();
+            tokio::task::spawn_blocking(move || {
+                connect_readwrite_without_grant(&url)?.batch_execute(NO_VARIABLES)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .expect("the rename ran")
+            .expect("the queue becomes unreadable");
             let mut outcome = carrying(staging(), two_pages())?;
             outcome.response = HookResponse {
                 context: outcome.response.context,
@@ -303,7 +307,9 @@ fn context_that_cannot_go_out_leaves_the_rest_of_an_ask() -> Result<()> {
             config: config(),
             interactions: Some(Arc::new(Scripted::default())),
             receipts: Some(receipts.clone()),
-            ..Parts::with(&Arc::new(AsksRewritten(Arc::clone(&claimed.hub.pool))))
+            ..Parts::with(&Arc::new(AsksRewritten(
+                claimed.hub.database.url().to_owned(),
+            )))
         },
     );
     let delivery = read(&claimed, BEFORE_TOOL);

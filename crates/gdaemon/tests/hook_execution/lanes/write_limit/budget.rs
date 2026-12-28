@@ -75,9 +75,10 @@ async fn act(pool: &Pool, step: Step) -> (Done, Duration) {
     (done, started.elapsed())
 }
 
-/// Whether a step was stored, how long it took, and how long its delivery had run before the
-/// first step. The delivery's own transactions in that time count against the same budget.
-type Ran = (bool, Duration, Duration);
+/// Whether a step was stored, else its error's class, how long it took, and how long its delivery
+/// had run before the first step. The delivery's own transactions in that time count against the
+/// same budget.
+type Ran = (Result<(), &'static str>, Duration, Duration);
 /// The steps of one hook.
 type Took = Vec<Ran>;
 
@@ -105,7 +106,7 @@ impl RuleDriver for Script {
             let mut took = Took::new();
             for step in self.steps {
                 let (done, elapsed) = act(&self.pool, *step).await;
-                took.push((done.is_ok(), elapsed, before));
+                took.push((done.map_err(|error| error.log_class()), elapsed, before));
             }
             if let Ok(mut hooks) = self.hooks.lock() {
                 hooks.push(took);
@@ -173,7 +174,7 @@ fn ended_at((stored, took, before): Ran, limit: Duration) {
     /// More than this before the first step leaves too little of the budget to measure.
     const MOST: Duration = Duration::from_millis(1500);
     println!("held for {took:?} of {limit:?}, {before:?} after the delivery began");
-    assert!(!stored, "guard: the write was not held");
+    assert!(stored.is_err(), "guard: the write was not held");
     assert!(
         before <= MOST,
         "guard: the first step came after {before:?}"
@@ -210,7 +211,11 @@ fn a_later_step_gets_what_the_earlier_ones_left() -> Result<()> {
 #[test]
 fn a_nested_transaction_counts_once() -> Result<()> {
     let took = while_held(&[Step::Nested, Step::Held], RESERVE)?;
-    ensure!(took[0].0, "guard: the nested transaction failed");
+    let (stored, _, before) = took[0];
+    ensure!(
+        stored.is_ok(),
+        "guard: the nested transaction failed: {stored:?}, the first step came after {before:?}"
+    );
     ended_at(took[1], LIMIT - Duration::from_secs(1));
     Ok(())
 }
@@ -220,7 +225,7 @@ fn a_nested_transaction_counts_once() -> Result<()> {
 #[test]
 fn parallel_transactions_count_both() -> Result<()> {
     let took = while_held(&[Step::Parallel, Step::Held], Duration::from_millis(100))?;
-    ensure!(took[0].0, "guard: a parallel transaction failed");
+    ensure!(took[0].0.is_ok(), "guard: a parallel transaction failed");
     ended_at(took[1], LIMIT - Duration::from_secs(2));
     Ok(())
 }
@@ -238,7 +243,7 @@ fn time_outside_a_transaction_costs_nothing() -> Result<()> {
 fn a_tighter_deadline_wins_after_a_used_up_budget() -> Result<()> {
     let took = while_held(&[Step::Held, Step::Tight], RESERVE)?;
     let (stored, tight, _) = took[1];
-    ensure!(!stored, "guard: the write was not held");
+    ensure!(stored.is_err(), "guard: the write was not held");
     assert!(tight < RESERVE, "the minimum won: {tight:?}");
     Ok(())
 }
@@ -250,7 +255,7 @@ fn without_a_reserve_a_used_up_budget_refuses_before_a_connection() -> Result<()
     let took = while_held(&[Step::Held, Step::FreeWithoutConnection], Duration::ZERO)?;
     ended_at(took[0], LIMIT);
     let (stored, refused, _) = took[1];
-    assert!(!stored, "the used-up budget still wrote");
+    assert!(stored.is_err(), "the used-up budget still wrote");
     assert!(refused < SLACK, "it waited for a connection: {refused:?}");
     Ok(())
 }
