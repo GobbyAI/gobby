@@ -259,6 +259,7 @@ async fn messages_seeded_matches_recorded_cli() {
         json!({"status": "success", "format": "flat", "messages": [], "total_count": 0}),
     );
     replay(&case, &daemon).await;
+    assert_eq!(daemon.http_request_count(), 2);
     assert_message_window(
         &daemon,
         SESSION,
