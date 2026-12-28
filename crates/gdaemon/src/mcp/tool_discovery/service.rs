@@ -119,7 +119,7 @@ async fn read(
 }
 
 fn legacy_ranking(epoch: &ConfigEpoch) -> bool {
-    match epoch.active_values.get("decisions.tool_rerank.mode") {
+    match epoch.active_values.get("ai.decisions.tool_rerank.mode") {
         None | Some(Value::Null) => true,
         Some(Value::String(mode)) => mode == "off",
         Some(_) => false,

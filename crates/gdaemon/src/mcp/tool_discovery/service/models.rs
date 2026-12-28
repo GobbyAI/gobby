@@ -189,9 +189,6 @@ async fn generate(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default(),
-        total_timeout_seconds: active
-            .get("recommend_tools.timeout")
-            .and_then(Value::as_f64),
         caller: Some(setting.caller.to_owned()),
         ..TextGenerationRequest::default()
     };
