@@ -87,7 +87,7 @@ pub fn open_exclusive_binary(path: &Path) -> io::Result<File> {
 pub(super) fn create_artifact(root: &Path, path: &str) -> io::Result<File> {
     let path = root.join(path);
     #[cfg(unix)]
-    open_or_create_parent(parent_and_name(&path)?.0)?;
+    open_backup_parent(parent_and_name(&path)?.0, true)?;
     open_exclusive_binary(&path)
 }
 
