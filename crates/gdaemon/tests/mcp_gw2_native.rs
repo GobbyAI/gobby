@@ -95,13 +95,21 @@ fn serve_external_mcp_scopes_cancellation_before_and_after_send() {
     assert_eq!(reply["error_code"], "CANCELLED", "{reply}");
     assert_eq!(counts(&harness, &before), NOTHING);
 
+    assert_completed(
+        &call_recording(&harness, &agent, "warmup", "start the child"),
+        "start the child",
+    );
+    let handled = harness.recorded_calls().len();
     let (reply, own_cancel) = std::thread::scope(|scope| {
         let held = harness.hold_recording_tool();
         let running = scope.spawn(|| call_recording(&harness, &agent, "running", "hold"));
-        poll_fixture(Instant::now() + Duration::from_secs(5), || {
-            (!harness.recorded_calls().is_empty()).then_some(())
+        poll_fixture(Instant::now() + Duration::from_secs(30), || {
+            (harness.recorded_calls().len() > handled || running.is_finished()).then_some(())
         })
         .expect("the child received the call");
+        if running.is_finished() {
+            panic!("the call did not stay held: {:?}", running.join());
+        }
         assert_eq!(
             cancel(&harness, &other, "running"),
             (200, json!({"cancelled": true})),
