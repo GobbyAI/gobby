@@ -243,7 +243,7 @@ fn git_hooks(output: &mut String, report: &Value) {
     if rows.is_empty() {
         return;
     }
-    rows.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    rows.sort_unstable_by_key(|(root, _)| *root);
     output.push_str("Git hooks:\n");
     for (root, hooks) in rows {
         let names = items(hooks).filter_map(text).collect::<Vec<_>>().join(", ");
