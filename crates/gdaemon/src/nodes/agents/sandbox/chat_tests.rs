@@ -23,12 +23,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 
-use super::super::{monitor, verify::SRT_RELEASE};
-use super::*;
-use super::{
+use super::super::{
+    monitor,
     paths::{expand_user, resolve_nonstrict, subtree_prefix},
     tables::SRT_DEFAULT_WRITE_PATHS,
+    verify::SRT_RELEASE,
 };
+use super::*;
 use crate::chat_hosts::claude::ClaudeChatPort;
 use crate::sessions_ports::PoolContextOverridesRead;
 use crate::sessions_windows::AiModelWindows;
