@@ -246,9 +246,11 @@ fn with_fixture(test: impl AsyncFnOnce(Fixture) -> Result<()>) -> Result<()> {
 fn liveness_expires_lost_processes_once_and_cleans_their_own_rows() -> Result<()> {
     with_fixture(async |mut fixture| {
         let reusable = Uuid::from_u128(20);
-        let external = Uuid::from_u128(21);
+        let managed = Uuid::from_u128(21);
         let reusable_terminal = Uuid::from_u128(22);
-        let external_terminal = Uuid::from_u128(23);
+        let managed_terminal = Uuid::from_u128(23);
+        let finished_run = Uuid::from_u128(24);
+        let unrelated = Uuid::from_u128(25);
         let root = tempfile::tempdir()?;
         let transcript = root.path().join("session.jsonl");
         let processor = Arc::new(Processor::new(
@@ -262,22 +264,36 @@ fn liveness_expires_lost_processes_once_and_cleans_their_own_rows() -> Result<()
         processor.register(reusable, &transcript, "codex").await?;
         assert!(processor.state(reusable).is_some());
         fixture.monitor.processor = Some(processor.clone());
-        for id in [reusable, external] {
+        for id in [reusable, managed] {
             fixture
                 .session(id, MACHINE, "active", json!({"parent_pid": 321}))
                 .await?;
         }
         fixture
+            .session(unrelated, MACHINE, "active", json!({}))
+            .await?;
+        fixture
             .terminal(reusable_terminal, reusable, "live", "gobby")
             .await?;
         fixture
-            .terminal(external_terminal, external, "live", "external")
+            .terminal(managed_terminal, managed, "live", "gobby")
             .await?;
         let db = fixture.monitor.pool.get().await?;
         db.execute(
+            "INSERT INTO agent_runs (id, parent_session_id, machine_id, provider, prompt, status)
+             VALUES ($1, $2, $3, 'codex', 'fixture', 'success')",
+            &[&finished_run, &managed, &MACHINE],
+        )
+        .await?;
+        db.execute(
+            "UPDATE terminals SET agent_run_id = $1 WHERE id = $2",
+            &[&finished_run, &managed_terminal],
+        )
+        .await?;
+        db.execute(
             "INSERT INTO hook_force_continue_budgets (session_id, execution_num, count)
-             VALUES ($1, 1, 1), ($2, 1, 1)",
-            &[&reusable, &external],
+             VALUES ($1, 1, 1), ($2, 1, 1), ($3, 1, 1)",
+            &[&reusable, &managed, &unrelated],
         )
         .await?;
         drop(db);
@@ -289,18 +305,19 @@ fn liveness_expires_lost_processes_once_and_cleans_their_own_rows() -> Result<()
                 .await?;
         }
         assert_eq!(fixture.status(reusable).await?, "expired");
-        assert_eq!(fixture.status(external).await?, "expired");
+        assert_eq!(fixture.status(managed).await?, "expired");
+        assert_eq!(fixture.status(unrelated).await?, "active");
         assert!(processor.state(reusable).is_none());
         assert_eq!(fixture.effects.lock().unwrap().len(), 2);
         let mut summarized = fixture.summaries.0.lock().unwrap().clone();
         summarized.sort_unstable();
-        assert_eq!(summarized, [reusable, external]);
+        assert_eq!(summarized, [reusable, managed]);
         let db = fixture.monitor.pool.get().await?;
-        let remaining: i64 = db
-            .query_one("SELECT count(*) FROM hook_force_continue_budgets", &[])
+        let remaining: Uuid = db
+            .query_one("SELECT session_id FROM hook_force_continue_budgets", &[])
             .await?
             .try_get(0)?;
-        assert_eq!(remaining, 0);
+        assert_eq!(remaining, unrelated);
         let reusable = db
             .query_one(
                 "SELECT state, session_id FROM terminals WHERE id = $1",
@@ -309,13 +326,13 @@ fn liveness_expires_lost_processes_once_and_cleans_their_own_rows() -> Result<()
             .await?;
         assert_eq!(reusable.try_get::<_, String>(0)?, "live");
         assert_eq!(reusable.try_get::<_, Option<Uuid>>(1)?, None);
-        let external = db
+        let managed = db
             .query_one(
                 "SELECT state FROM terminals WHERE id = $1",
-                &[&external_terminal],
+                &[&managed_terminal],
             )
             .await?;
-        assert_eq!(external.try_get::<_, String>(0)?, "exited");
+        assert_eq!(managed.try_get::<_, String>(0)?, "exited");
         Ok(())
     })
 }
