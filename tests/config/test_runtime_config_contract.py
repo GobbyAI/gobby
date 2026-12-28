@@ -25,6 +25,7 @@ from gobby.hooks.pending_messages import (
     PENDING_MESSAGE_CONTEXT_BUDGET,
     PENDING_MESSAGE_INLINE_LIMIT,
 )
+from gobby.storage.config_mutations import ConfigMutations, ConfigValidationError
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = REPOSITORY_ROOT / "scripts" / "generate_runtime_config_contract.py"
@@ -99,6 +100,16 @@ def test_spawn_cap_default_and_minimum() -> None:
         DaemonConfig(max_active_agents=1001)
     with pytest.raises(ValidationError, match="max_active_agents"):
         DaemonConfig(max_active_agents=0)
+
+
+@pytest.mark.parametrize("limit", ["description_prompt_bytes", "description_output_bytes"])
+def test_mcp_description_limits_require_positive_bytes(limit: str) -> None:
+    key = f"mcp_client_proxy.{limit}"
+    spec = CONFIG_REGISTRY.resolve(key)
+    assert ConfigMutations._validate_value(spec, key, 1) == 1
+    for invalid in (0, -1):
+        with pytest.raises(ConfigValidationError, match=limit):
+            ConfigMutations._validate_value(spec, key, invalid)
 
 
 def test_workflow_tdd_skill_default_matches_native_contract() -> None:

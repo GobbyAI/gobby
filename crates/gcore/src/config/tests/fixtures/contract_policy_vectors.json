@@ -2538,6 +2538,22 @@
     },
     {
       "activation": "live",
+      "export": "skip",
+      "identityField": null,
+      "key": "mcp_client_proxy.description_output_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "skip",
+      "identityField": null,
+      "key": "mcp_client_proxy.description_prompt_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
       "export": "plain",
       "identityField": null,
       "key": "mcp_client_proxy.enabled",

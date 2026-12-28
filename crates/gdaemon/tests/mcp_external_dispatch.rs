@@ -16,7 +16,8 @@ use gobby_daemon::front_door::internal_call::VerifiedCredential;
 use gobby_daemon::mcp::authority::EffectAuthority;
 use gobby_daemon::mcp::cancel::{CallEntry, Registry, RestEntryCall, Scope, Upstream};
 use gobby_daemon::mcp::dispatch::{
-    CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
+    CallContext, CanonicalCall, NoPostDispatch, PolicyError, PolicyOutcome, PostDispatch,
+    PreDispatch,
 };
 use gobby_daemon::mcp::external::{ExternalBackend, authorize_fixture_scope};
 use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
@@ -202,9 +203,18 @@ impl World {
     }
 
     fn entry(&self, external: bool) -> FixtureEntry {
+        self.entry_with_post_dispatch(external, Arc::new(NoPostDispatch))
+    }
+
+    fn entry_with_post_dispatch(
+        &self,
+        external: bool,
+        post_dispatch: Arc<dyn PostDispatch>,
+    ) -> FixtureEntry {
         let registry = ToolRegistry::new(Vec::new()).unwrap();
         let table = BackendTable::compiled_default(&registry);
-        let tools = NativeTools::new(registry, table, Arc::new(Unused));
+        let tools =
+            NativeTools::new(registry, table, Arc::new(Unused)).with_post_dispatch(post_dispatch);
         let tools = if external {
             tools.with_external(self.backend.clone())
         } else {
@@ -303,6 +313,12 @@ async fn dispatch_refuses_a_replaced_policy_row_or_lost_preparation_lease() -> R
         let (reply, changed) = tokio::join!(invoke, change);
         changed?;
         assert!(!matches!(reply.form, RestForm::ToolResult), "{mutation}");
+        let code = if mutation == "lose lease" {
+            "BACKEND_UNAVAILABLE"
+        } else {
+            "SERVER_UNAVAILABLE"
+        };
+        assert_eq!(reply.result["error_code"], code, "{mutation}");
         assert!(!world.home.path().join("launches").exists(), "{mutation}");
         world.backend.shutdown().await;
     }
@@ -341,6 +357,39 @@ async fn call(
     identity: Option<(&Scope, &str)>,
     timeout: f64,
 ) -> RestAnswer {
+    let caller = Caller::Agent(AgentClaims {
+        kind: "session".into(),
+        session_id: SESSION.into(),
+        project_id: project.to_string(),
+        machine_id: Uuid::from_u128(903).to_string(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    });
+    call_with_admission(
+        entry,
+        project,
+        caller,
+        CanonicalCall {
+            server: server.into(),
+            tool: tool.into(),
+            arguments: arguments.as_object().unwrap().clone(),
+        },
+        identity,
+        timeout,
+    )
+    .await
+}
+
+async fn call_with_admission(
+    entry: &FixtureEntry,
+    project: Uuid,
+    caller: Caller,
+    call: CanonicalCall,
+    identity: Option<(&Scope, &str)>,
+    timeout: f64,
+) -> RestAnswer {
     let (mut parts, ()) = Request::new(()).into_parts();
     let mut bound = HeaderMap::new();
     bound.insert("x-gobby-session-id", HeaderValue::from_static(SESSION));
@@ -349,22 +398,12 @@ async fn call(
         bound,
     });
     let project = project.to_string();
-    parts
-        .extensions
-        .insert(Admission::Admitted(Caller::Agent(AgentClaims {
-            kind: "session".into(),
-            session_id: SESSION.into(),
-            project_id: project.clone(),
-            machine_id: Uuid::from_u128(903).to_string(),
-            agent_run_id: None,
-            managed_execution_id: None,
-            iat: 0,
-            exp: i64::MAX,
-        })));
+    parts.extensions.insert(Admission::Admitted(caller));
     let authority = EffectAuthority::from_verified(&parts, &entry.db)
         .await
         .unwrap();
     let context = CallContext::new(SESSION, Some(project)).with_authority(authority);
+    let caller_server = call.server.clone();
     entry
         .entry
         .call_rest(RestEntryCall {
@@ -379,12 +418,8 @@ async fn call(
             intent: None,
             timeout: Some(timeout),
             body: &Value::Null,
-            call: CanonicalCall {
-                server: server.into(),
-                tool: tool.into(),
-                arguments: arguments.as_object().unwrap().clone(),
-            },
-            caller_server: server.into(),
+            call,
+            caller_server,
         })
         .await
 }
@@ -430,19 +465,24 @@ async fn stdio_gateway_checks_scope_and_keeps_default_dormant() -> Result<()> {
         assert!(!matches!(refused.form, RestForm::ToolResult));
     }
     assert!(!world.home.path().join("launches").exists());
-    echo(
-        call(
-            &entry,
-            PROJECT,
-            SERVER,
-            "echo",
-            json!({"text": "visible"}),
-            None,
-            4.0,
-        )
-        .await,
-        "visible",
+    let visible = call(
+        &entry,
+        PROJECT,
+        SERVER,
+        "echo",
+        json!({"text": "visible"}),
+        None,
+        4.0,
+    )
+    .await;
+    let launched = world.home.path().join("launches").exists();
+    let connected = world.backend.status().iter().any(|row| row.connected);
+    assert!(
+        matches!(visible.form, RestForm::ToolResult),
+        "admitted stdio call returned {} (fixture launched: {launched}, connected: {connected})",
+        visible.result["error_code"],
     );
+    echo(visible, "visible");
     assert!(
         world
             .backend

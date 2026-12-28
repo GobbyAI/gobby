@@ -4102,6 +4102,30 @@
     },
     {
       "activation": "live",
+      "daemonKey": false,
+      "default": 1024,
+      "description": "Maximum UTF-8 bytes accepted from the native MCP description model.",
+      "key": "mcp_client_proxy.description_output_bytes",
+      "machineExport": false,
+      "namespace": "mcp_client_proxy",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": false,
+      "default": 8192,
+      "description": "Maximum UTF-8 bytes in the native MCP description prompts combined.",
+      "key": "mcp_client_proxy.description_prompt_bytes",
+      "machineExport": false,
+      "namespace": "mcp_client_proxy",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
       "daemonKey": true,
       "default": true,
       "description": "Enable MCP client proxy for downstream MCP servers",

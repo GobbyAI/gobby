@@ -176,6 +176,10 @@ impl Http {
         protocol: HeaderMap,
         body: Bytes,
     ) -> Result<Response, HttpError> {
+        if self.headers.contains_key(reqwest::header::AUTHORIZATION) && !same_origin(&self.url, url)
+        {
+            return Err(HttpError::Failed);
+        }
         let mut url = url.clone();
         let mut followed = 0;
         loop {
@@ -196,7 +200,13 @@ impl Http {
                 return Err(HttpError::Unauthorized(challenge));
             }
             match redirected(&method, &url, &response) {
-                Some(next) if followed < MAX_REDIRECTS => url = next,
+                Some(next)
+                    if followed < MAX_REDIRECTS
+                        && (!self.headers.contains_key(reqwest::header::AUTHORIZATION)
+                            || same_origin(&self.url, &next)) =>
+                {
+                    url = next
+                }
                 _ => return Ok(response),
             }
             followed += 1;

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::write_fence::WriteFence;
 use gobby_runtime::secrets::SecretStore;
 use reqwest::header::{AUTHORIZATION, HOST, HeaderMap, HeaderValue};
@@ -509,4 +509,31 @@ fn access<'a>(target: &OAuthTarget, state: &'a Record, time: f64) -> Result<&'a 
             !token.access_token.is_empty() && token.token_type.eq_ignore_ascii_case("bearer")
         })
         .ok_or(OAuthError::AuthorizationRequired)
+}
+
+/// Reads a current bearer for an already admitted operator and the exact stored target.
+/// The MCP transport owns submission and never replays an upstream tool call here.
+pub(super) async fn stored_bearer(
+    secrets: &SecretStore,
+    target: &OAuthTarget,
+) -> Result<String, OAuthError> {
+    let state = store::load_record(secrets, target).await?;
+    Ok(access(target, &state, now())?.access_token.clone())
+}
+
+pub(super) async fn stored_bearer_in(
+    tx: &Transaction<'_>,
+    secrets: &SecretStore,
+    target: &OAuthTarget,
+) -> Result<String, OAuthError> {
+    let value = gobby_runtime::secret_write::get_scoped(
+        tx,
+        secrets,
+        &target.record_name(),
+        Some(target.project),
+    )
+    .await
+    .map_err(|_| OAuthError::Storage)?;
+    let state = store::decode_record(value)?;
+    Ok(access(target, &state, now())?.access_token.clone())
 }

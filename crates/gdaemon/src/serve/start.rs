@@ -439,7 +439,7 @@ where
             policy_worker(),
             mcp::serve_compat_client(target, Arc::clone(&auth), form),
         ));
-        extensions.insert(tools);
+        extensions.insert(mcp::runtime::attach_external(tools, &extensions));
         extensions.insert(crate::front_door::sessions::status_worker(
             supervisor.exchange_watch(),
         ));
@@ -558,6 +558,11 @@ where
         } else {
             ai::install(&mut extensions, &pool, home)
         };
+        if let Some(backend) = extensions.get::<mcp::external::ExternalBackend>()
+            && let Some(model) = extensions.get::<gobby_ai::llm::TextGenerationService>()
+        {
+            backend.bind_description_model(model);
+        }
         let families = ai::bind_routes(
             &mut extensions,
             &pool,
