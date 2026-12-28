@@ -1660,7 +1660,7 @@ pub fn seed_recording_template(context: &SeedContext<'_>) -> Result<(), String> 
         .map_err(|error| format!("build the template sync's runtime: {error}"))?
         .block_on(async {
             let settings = PoolSettings {
-                max_size: 1,
+                max_size: 2,
                 application_name: "gobby-gdaemon-gw2-template".into(),
                 acquire_timeout: Duration::from_secs(5),
             };
