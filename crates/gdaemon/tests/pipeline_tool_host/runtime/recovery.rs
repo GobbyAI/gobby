@@ -33,7 +33,7 @@ fn approve_without_dispatch(fx: &Fixture, control: &RunControl, project: Uuid) -
     let Err(ExecError::ApprovalRequired(approval)) = paused else {
         panic!("expected a durable approval gate, got {paused:?}");
     };
-    let store = ExecutionStore::new(Arc::clone(&fx.pool), Some(project)).on_machine(MACHINE);
+    let store = ExecutionStore::new(Arc::clone(&fx.pool), Some(project));
     let row = fx
         .run(approve_step(
             &store,
