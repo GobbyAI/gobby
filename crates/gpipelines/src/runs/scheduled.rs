@@ -69,9 +69,11 @@ impl RunControl {
                     })
                     .await
                     .map_err(|_| {
-                        RunStartError::Storage(DomainError::internal(format!(
-                            "pipeline '{}' could not create its cron session",
-                            prepared.input.pipeline_name
+                        RunStartError::Storage(DomainError::internal(std::io::Error::other(
+                            format!(
+                                "pipeline '{}' could not create its cron session",
+                                prepared.input.pipeline_name
+                            ),
                         )))
                     })?;
                 prepared.input.session_id = Some(session.id);
@@ -113,7 +115,7 @@ impl RunControl {
                 let child = self
                     .child_session(execution_id)
                     .await
-                    .map_err(DomainError::internal)?;
+                    .map_err(|error| DomainError::internal(std::io::Error::other(error)))?;
                 self.executor
                     .close_pipeline_session(child, row.and_then(|row| row.session_id))
                     .await;
