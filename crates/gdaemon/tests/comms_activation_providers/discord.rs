@@ -574,6 +574,62 @@ impl HeldLock {
 }
 
 #[tokio::test]
+async fn discord_gateway_stores_inbound_after_a_sustained_outage() -> Result<()> {
+    let rest = Rest::start().await?;
+    let mut gateway = Gateway::start().await?;
+    let rig = rig(&rest, &gateway)?;
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| anyhow::anyhow!("synthetic key"))?;
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| anyhow::anyhow!("synthetic key pair"))?;
+    rig.seed_secret(TOKEN_NAME, TOKEN).await?;
+    rig.seed_secret(KEY_NAME, &hex(key.public_key().as_ref()))
+        .await?;
+    let fixture = discord_channel(NAME);
+    rig.seed_channel(&fixture).await?;
+    let channel = gobby_comms::store::channel_by_name(&rig.pool, NAME)
+        .await?
+        .context("seeded Discord channel is readable by the product")?;
+    assert_eq!(channel.id, fixture.id);
+    assert_eq!(channel.channel_type, fixture.channel_type);
+    assert_eq!(channel.enabled, fixture.enabled);
+    assert_eq!(channel.config_json, fixture.config_json);
+    assert_eq!(channel.webhook_secret, fixture.webhook_secret);
+
+    let runtime = rig.activation.runtime();
+    runtime.activate(&channel).await?;
+    for attempt in 1..=9 {
+        let (mut socket, auth) = identified(&mut gateway).await.with_context(|| {
+            format!("published Discord gateway must retry on attempt {attempt}")
+        })?;
+        assert_eq!(auth["op"], 2);
+        // The provider cannot establish the session yet. It never sends READY during the outage.
+        frame(&mut socket, json!({"op": 9, "d": false})).await?;
+        assert!(next_op(&mut socket).await?.is_none());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::resume();
+    }
+
+    let (mut recovered, auth) = identified(&mut gateway)
+        .await
+        .context("published Discord gateway must recover without reactivation")?;
+    assert_eq!(auth["op"], 2);
+    ready(&mut recovered, 1).await?;
+    frame(&mut recovered, chat(2, "a6-outage-recovered")).await?;
+    eventually_stored(&rig, &channel, "a6-outage-recovered").await?;
+    runtime.stop().await;
+    assert_eq!(stored_ids(&rig, &channel).await?, ["a6-outage-recovered"]);
+    assert_eq!(
+        rest.discoveries(),
+        1,
+        "the published gateway retains its endpoint"
+    );
+    assert_eq!(gateway.untaken().await?, 0, "no overlapping dial");
+    Ok(())
+}
+
+#[tokio::test]
 async fn discord_gateway_is_owned_by_the_published_generation() -> Result<()> {
     let logs = tempfile::tempdir()?;
     install_process_logger(logs.path())?;
