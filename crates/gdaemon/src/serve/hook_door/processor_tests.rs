@@ -17,10 +17,12 @@ use gobby_ingress::family::HooksFamily;
 use gobby_sessions::processor::{
     LiveLedger, Processor, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal,
 };
+use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use super::processor_registration_tests::{DEPLOYMENT, registration_database};
 use super::*;
 use crate::front_door::FrontDoorState;
 use crate::front_door::hook_execution::HookExecution;
@@ -145,23 +147,27 @@ struct Fixture {
 
 impl Fixture {
     async fn new(backend: RouteBackend) -> Result<Self> {
-        Self::with_processor_override(backend, true).await
+        Self::with_processor_override(backend, true, None).await
     }
 
     async fn with_processor_override(
         backend: RouteBackend,
         override_processor: bool,
+        database: Option<&RunDatabase>,
     ) -> Result<Self> {
         let pool = Arc::new(
             Pool::build(
-                "postgresql://test@127.0.0.1:1/test",
+                database.map_or("postgresql://test@127.0.0.1:1/test", RunDatabase::url),
                 PoolSettings {
                     max_size: 2,
                     application_name: "gobby-gdaemon-processor-fixture".into(),
                     acquire_timeout: Duration::from_secs(1),
                 },
             )?
-            .with_fence(WriteFence::new("processor-test", 1)),
+            .with_fence(WriteFence::new(
+                database.map_or("processor-test", |_| DEPLOYMENT),
+                1,
+            )),
         );
         Self::with_pool(pool, backend, override_processor).await
     }
@@ -412,6 +418,18 @@ fn served_status_line_flushes_the_generation_processor() -> Result<()> {
     })
 }
 
+fn with_registration_database(test: impl AsyncFnOnce(&RunDatabase) -> Result<()>) -> Result<()> {
+    let database = registration_database()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(test(&database));
+    drop(runtime);
+    result?;
+    database.teardown()?;
+    Ok(())
+}
+
 // Rust readiness requires the agent monitor and its recovery prerequisites.
 static ORDER: LazyLock<Vec<SlotSpec>> = LazyLock::new(|| {
     RECOVERY_ORDER
@@ -616,67 +634,72 @@ async fn disabled_tracking_never_starts_a_pump() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn native_processor_owns_cold_start_and_worker_respawn() -> Result<()> {
-    for recovery in [false, true] {
-        let backend = RouteBackend::Native;
-        let mut fixture = Fixture::new(backend).await?;
-        fixture.register().await?;
-        fixture.host.release.notify_one();
-        let native = processor_requested(&fixture.parts, backend, true);
-        publish_door(fixture.served, &mut fixture.parts, native).await;
-        let ctx = FamilyContext::new(fixture.parts);
-        let supervisor = supervisor(fixture.home.path(), &ctx, backend, recovery)?;
-        attach(&supervisor, 1, true, recovery).await?;
-        assert!(fixture.processor.is_running());
-        tokio::time::timeout(Duration::from_secs(5), fixture.host.idle.notified()).await?;
-        let registered = fixture
-            .processor
-            .state(SESSION)
-            .context("registered session")?;
-        assert!(registered.caught_up);
-        attach(&supervisor, 2, true, recovery).await?;
-        assert!(fixture.processor.is_running());
-        assert_eq!(fixture.processor.state(SESSION), Some(registered));
-        shutdown(bind(&ctx)).await;
-        assert_eq!(fixture.host.completed.load(Ordering::SeqCst), 1);
-        assert!(!fixture.processor.is_running());
-    }
-    Ok(())
+#[test]
+fn native_processor_owns_cold_start_and_worker_respawn() -> Result<()> {
+    with_registration_database(async |database| {
+        for recovery in [false, true] {
+            let backend = RouteBackend::Native;
+            let mut fixture =
+                Fixture::with_processor_override(backend, true, Some(database)).await?;
+            fixture.register().await?;
+            fixture.host.release.notify_one();
+            let native = processor_requested(&fixture.parts, backend, true);
+            publish_door(fixture.served, &mut fixture.parts, native).await;
+            let ctx = FamilyContext::new(fixture.parts);
+            let supervisor = supervisor(fixture.home.path(), &ctx, backend, recovery)?;
+            attach(&supervisor, 1, true, recovery).await?;
+            assert!(fixture.processor.is_running());
+            tokio::time::timeout(Duration::from_secs(5), fixture.host.idle.notified()).await?;
+            let registered = fixture
+                .processor
+                .state(SESSION)
+                .context("registered session")?;
+            assert!(registered.caught_up);
+            attach(&supervisor, 2, true, recovery).await?;
+            assert!(fixture.processor.is_running());
+            assert_eq!(fixture.processor.state(SESSION), Some(registered));
+            shutdown(bind(&ctx)).await;
+            assert_eq!(fixture.host.completed.load(Ordering::SeqCst), 1);
+            assert!(!fixture.processor.is_running());
+        }
+        Ok(())
+    })
 }
 
-#[tokio::test]
-async fn native_processor_and_hook_execution_share_the_registered_lanes() -> Result<()> {
-    let Fixture {
-        home: _home,
-        mut parts,
-        served,
-        ..
-    } = Fixture::with_processor_override(RouteBackend::Native, false).await?;
-    let requested = processor_requested(&parts, RouteBackend::Native, true);
-    assert!(requested);
-    publish_door(served, &mut parts, requested).await;
+#[test]
+fn native_processor_and_hook_execution_share_the_registered_lanes() -> Result<()> {
+    with_registration_database(async |database| {
+        let Fixture {
+            home: _home,
+            mut parts,
+            served,
+            ..
+        } = Fixture::with_processor_override(RouteBackend::Native, false, Some(database)).await?;
+        let requested = processor_requested(&parts, RouteBackend::Native, true);
+        assert!(requested);
+        publish_door(served, &mut parts, requested).await;
 
-    let lanes = parts
-        .extensions
-        .get::<Lanes>()
-        .context("registered lanes")?;
-    let owner = parts
-        .extensions
-        .get::<ProcessorOwner>()
-        .context("processor owner")?;
-    let ProcessorOwner::Native(processor) = owner.as_ref() else {
-        anyhow::bail!("the native processor owns this generation");
-    };
-    let ctx = FamilyContext::new(parts);
-    let execution = HookExecution::new(ctx.clone());
-    let shared_lanes = execution.shares_lanes(&lanes);
-    let shared_processor = Arc::ptr_eq(processor, lanes.processor().context("lane processor")?);
-    let served = bind(&ctx).context("published hook door")?;
-    shutdown(Some(served)).await;
-    assert!(shared_lanes);
-    assert!(shared_processor);
-    Ok(())
+        let lanes = parts
+            .extensions
+            .get::<Lanes>()
+            .context("registered lanes")?;
+        let owner = parts
+            .extensions
+            .get::<ProcessorOwner>()
+            .context("processor owner")?;
+        let ProcessorOwner::Native(processor) = owner.as_ref() else {
+            anyhow::bail!("the native processor owns this generation");
+        };
+        let ctx = FamilyContext::new(parts);
+        let execution = HookExecution::new(ctx.clone());
+        let shared_lanes = execution.shares_lanes(&lanes);
+        let shared_processor = Arc::ptr_eq(processor, lanes.processor().context("lane processor")?);
+        let served = bind(&ctx).context("published hook door")?;
+        shutdown(Some(served)).await;
+        assert!(shared_lanes);
+        assert!(shared_processor);
+        Ok(())
+    })
 }
 
 #[tokio::test]
@@ -727,67 +750,69 @@ async fn missing_door_inputs_refuse_native_worker_startup() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn processor_joins_before_serve_pool_release() -> Result<()> {
-    let backend = RouteBackend::Native;
-    let mut missing = Fixture::new(backend).await?;
-    missing.parts.serve_pool = None;
-    assert!(
-        install_processor(&mut missing.served, &mut missing.parts)
-            .await
-            .is_err(),
-        "a missing pool must refuse startup"
-    );
-    assert!(!missing.processor.is_running());
-    shutdown(Some(missing.served)).await;
+#[test]
+fn processor_joins_before_serve_pool_release() -> Result<()> {
+    with_registration_database(async |database| {
+        let backend = RouteBackend::Native;
+        let mut missing = Fixture::new(backend).await?;
+        missing.parts.serve_pool = None;
+        assert!(
+            install_processor(&mut missing.served, &mut missing.parts)
+                .await
+                .is_err(),
+            "a missing pool must refuse startup"
+        );
+        assert!(!missing.processor.is_running());
+        shutdown(Some(missing.served)).await;
 
-    let mut unarmed = Fixture::new(backend).await?;
-    unarmed.parts.serve_pool.as_ref().unwrap().revoke_fence();
-    assert!(
-        install_processor(&mut unarmed.served, &mut unarmed.parts)
-            .await
-            .is_err(),
-        "a revoked fence must refuse startup"
-    );
-    assert!(!unarmed.processor.is_running());
-    shutdown(Some(unarmed.served)).await;
+        let mut unarmed = Fixture::new(backend).await?;
+        unarmed.parts.serve_pool.as_ref().unwrap().revoke_fence();
+        assert!(
+            install_processor(&mut unarmed.served, &mut unarmed.parts)
+                .await
+                .is_err(),
+            "a revoked fence must refuse startup"
+        );
+        assert!(!unarmed.processor.is_running());
+        shutdown(Some(unarmed.served)).await;
 
-    let mut incomplete = Fixture::new(backend).await?;
-    incomplete.parts.extensions = Extensions::default();
-    assert!(
-        install_processor(&mut incomplete.served, &mut incomplete.parts)
-            .await
-            .is_err(),
-        "missing processor ports must refuse startup"
-    );
-    assert!(!incomplete.processor.is_running());
-    shutdown(Some(incomplete.served)).await;
+        let mut incomplete = Fixture::new(backend).await?;
+        incomplete.parts.extensions = Extensions::default();
+        assert!(
+            install_processor(&mut incomplete.served, &mut incomplete.parts)
+                .await
+                .is_err(),
+            "missing processor ports must refuse startup"
+        );
+        assert!(!incomplete.processor.is_running());
+        shutdown(Some(incomplete.served)).await;
 
-    let mut fixture = Fixture::new(backend).await?;
-    fixture.register().await?;
-    publish_door(fixture.served, &mut fixture.parts, true).await;
-    let ctx = FamilyContext::new(fixture.parts);
-    let served = bind(&ctx).context("published processor door")?;
-    assert!(bind(&ctx).is_none(), "only one handoff per generation");
-    tokio::time::timeout(Duration::from_secs(5), fixture.host.entered.notified()).await?;
-    let stop = shutdown(Some(served));
-    tokio::pin!(stop);
-    assert!(
-        futures_util::poll!(&mut stop).is_pending(),
-        "the busy pass must finish first"
-    );
-    fixture.host.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), stop).await?;
-    assert_eq!(fixture.host.completed.load(Ordering::SeqCst), 1);
-    assert!(!fixture.processor.is_running());
-    let flush = fixture
-        .processor
-        .flush(SESSION)
-        .await
-        .expect("flush result");
-    assert!(!flush.flushed);
-    assert_eq!(fixture.host.completed.load(Ordering::SeqCst), 1);
-    let pool = ctx.serve_pool().context("pool retained through shutdown")?;
-    assert!(pool.capture_fence().is_armed_for(&pool));
-    Ok(())
+        let mut fixture = Fixture::with_processor_override(backend, true, Some(database)).await?;
+        fixture.register().await?;
+        publish_door(fixture.served, &mut fixture.parts, true).await;
+        let ctx = FamilyContext::new(fixture.parts);
+        let served = bind(&ctx).context("published processor door")?;
+        assert!(bind(&ctx).is_none(), "only one handoff per generation");
+        tokio::time::timeout(Duration::from_secs(5), fixture.host.entered.notified()).await?;
+        let stop = shutdown(Some(served));
+        tokio::pin!(stop);
+        assert!(
+            futures_util::poll!(&mut stop).is_pending(),
+            "the busy pass must finish first"
+        );
+        fixture.host.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), stop).await?;
+        assert_eq!(fixture.host.completed.load(Ordering::SeqCst), 1);
+        assert!(!fixture.processor.is_running());
+        let flush = fixture
+            .processor
+            .flush(SESSION)
+            .await
+            .expect("flush result");
+        assert!(!flush.flushed);
+        assert_eq!(fixture.host.completed.load(Ordering::SeqCst), 1);
+        let pool = ctx.serve_pool().context("pool retained through shutdown")?;
+        assert!(pool.capture_fence().is_armed_for(&pool));
+        Ok(())
+    })
 }

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use gobby_core::{
     postgres_pool::Pool,
     session_variables::{SessionVariableMutation, mutate_in},
@@ -6,6 +8,7 @@ use gobby_ingress::handlers::agent::grok_pending::state::{
     BRIEFING_VARIABLE, DELIVERY_VARIABLE, GROK_PENDING_KEYS, PendingState, TURN_CONTEXT_VARIABLE,
 };
 use gobby_ingress::seams::HandlerError;
+use gobby_projects::user_document::read_user_profile;
 use serde_json::{Map, Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -14,6 +17,19 @@ use super::StartEffect;
 
 pub trait UserProfileReader: Sync {
     fn read(&self) -> StartEffect<'_, String>;
+}
+
+/// The user profile a session start seeds, read from the hub's files owner.
+pub(crate) struct HubProfile<'a>(pub(crate) &'a Path);
+
+impl UserProfileReader for HubProfile<'_> {
+    fn read(&self) -> StartEffect<'_, String> {
+        Box::pin(async move {
+            read_user_profile(self.0)
+                .await
+                .map_err(|message| HandlerError::SeamUnavailable { message })
+        })
+    }
 }
 
 pub async fn seed_user_profile(

@@ -365,6 +365,8 @@ async fn prune_empty(tx: &Transaction<'_>) -> Result<Vec<Row>, TransactionError>
     let eligible = format!(
         "status = 'expired' AND source <> 'system' AND COALESCE(message_count, 0) = 0
                AND transcript_path IS NULL AND updated_at < NOW() - INTERVAL '1 hour'
+               AND (pending_session_end IS NULL
+                    OR pending_session_end - 'superseded_keys' = '{{}}'::jsonb)
                AND NOT EXISTS (SELECT 1 FROM sessions ref WHERE ref.parent_session_id = sessions.id)
                AND NOT EXISTS (SELECT 1 FROM tasks ref
                    WHERE ref.created_in_session_id = sessions.id

@@ -4132,6 +4132,10 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:SES-3B -->
+- #27298 measured startup transcript registration for 1,001 rows at 48.755 s,
+  46.931 s, 34.055 s, and 55.902 s across four isolated Mac runs. These timings
+  cover registration and exclude fixture setup and transcript seeding. Review
+  the startup cost before enabling the native processor. The cut remains off.
 <!-- gport:end debt:SES-3B -->
 
 ### AG-4: Worktrees and clones
@@ -10689,6 +10693,9 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   - **Run without a sweep.** Spawning always stores the terminal together with the pid. Only a project purge can leave a running run with a pid but no terminal and no timeout, and neither sweep reaches such a run.
   - **Same-turn compact replay.** A compact SessionEnd that is queued and replayed in the same turn can set a working seat to `awaiting_handoff`, like the PreCompact above. Python does the same.
   - **Shared-host Codex thread.** An end for a thread on a shared Codex host with no recorded process follows today's Python fences, so it can expire the session early. P3's binding of the thread to its pane (#27203) closes this gap, together with P4's SessionEnd (#27204).
+- **SessionEnd replay lock bound (#27478).** Only the serial inbox drain rechecks host presence while it holds the run, terminal and session row locks. The host listing has 2.5 seconds after a separate nonlocking pool read, and the five-second replay barrier bounds the whole attempt.
+  A queued end and a concurrent start can still contend in opposite order for a run-owned pane. A `40P01` rolls back the interrupted end transaction before any retry. For an extra pane without a run, the end and the start both lock the session before the pane.
+  When archival leaves settlement to the unhealthy-run sweep, that sweep can expire the session and record an error where a proven-dead SessionEnd replay would record success. The fallback keeps the task claim and planning label and skips the normal SessionEnd delivery to the parent, auto-link, summary and planning label release.
 - **Native hook session registration (#27277).**
 - **Native hook summary providers (#27320).** SessionEnd and PreCompact use the configured generation chain through an isolated summary host that resolves Claude and Codex on absolute directories from the daemon's startup PATH. Both CLIs disable Gobby hooks and strip the agent token. Codex's read-only sandbox permits file reads. All Rust generation services for the same daemon share the configured cold CLI admission limit. A missing, refused, or failed provider can give way to the next configured candidate. The native transcript pass can fill a missing summary on an eligible expired row. PreCompact has no corresponding retry pass.
 - **Safe hook binding read errors (#27155).** Candidate `2e42c644ea33f75e1e0409e68f46c1473add8770` landed at `424ec8e8260956a954b22c1f0b8defc9b9675d1a`. The hook reports binding read failures without database details. RED witnesses are `f2a41dfc24` and `9e85831ded`.

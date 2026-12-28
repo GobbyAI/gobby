@@ -56,13 +56,25 @@ tokio::task_local! {
 struct ReplayContext {
     deadline: std::time::Instant,
     binding: Option<(Uuid, HookMutationScope)>,
+    spool_key: String,
     report: Arc<ReplayReport>,
 }
 
 #[derive(Default)]
 struct ReplayReport {
+    archive: OnceLock<&'static str>,
     binding_changed: AtomicBool,
     adapter_succeeded: AtomicBool,
+}
+
+pub(crate) fn replay_spool_key() -> Option<String> {
+    DETACHED_REPLAY
+        .try_with(|context| context.spool_key.clone())
+        .ok()
+}
+
+pub(crate) fn archive_replay_end(reason: &'static str) {
+    let _ = DETACHED_REPLAY.try_with(|context| context.report.archive.set(reason));
 }
 
 pub(crate) fn replay_binding_changed() {
@@ -136,6 +148,7 @@ impl InboxReplay {
     ) -> DispatchOutcome {
         let report = Arc::<ReplayReport>::default();
         let adapter_report = Arc::clone(&report);
+        let spool_key = envelope_id.to_owned();
         let capture =
             FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
         let outcome = capture
@@ -156,6 +169,7 @@ impl InboxReplay {
                         let context = ReplayContext {
                             deadline: delivery.deadline,
                             binding: binding.mutation_scope(),
+                            spool_key,
                             report: Arc::clone(&adapter_report),
                         };
                         let result = DETACHED_REPLAY
@@ -171,7 +185,9 @@ impl InboxReplay {
                                 .binding_changed
                                 .store(true, Ordering::Relaxed);
                         }
-                        if adapter_report.binding_changed.load(Ordering::Relaxed) {
+                        if let Some(&code) = adapter_report.archive.get() {
+                            Err(AdapterExecutionError::Forbidden { code })
+                        } else if adapter_report.binding_changed.load(Ordering::Relaxed) {
                             Err(AdapterExecutionError::Forbidden {
                                 code: BINDING_CHANGED,
                             })
@@ -197,6 +213,9 @@ impl InboxReplay {
             ReplayOutcome::Duplicate => DispatchOutcome::Duplicate,
             ReplayOutcome::AdapterTimeout => DispatchOutcome::AdapterTimeout,
             ReplayOutcome::MachineMismatch => DispatchOutcome::MachineMismatch,
+            ReplayOutcome::Failed if report.archive.get().is_some() => DispatchOutcome::Archived(
+                report.archive.get().copied().unwrap_or("superseded_hook"),
+            ),
             ReplayOutcome::Failed if report.binding_changed.load(Ordering::Relaxed) => {
                 DispatchOutcome::BindingChanged
             }
@@ -222,6 +241,42 @@ impl Detached {
 }
 
 impl ReplayDispatch for InboxReplay {
+    fn recover_end(
+        &self,
+        pending: crate::hook_inbox_drain::session_end::PendingEnd,
+    ) -> BoxFut<'_, DispatchOutcome> {
+        Box::pin(async move {
+            let Some(execution) = self.execution.get().and_then(Weak::upgrade) else {
+                return DispatchOutcome::Failed;
+            };
+            let Some(door) = execution.door() else {
+                return DispatchOutcome::Failed;
+            };
+            #[cfg(not(test))]
+            let budget = BARRIER_BUDGET;
+            #[cfg(test)]
+            let budget = self.test_budget;
+            let deadline = tokio::time::Instant::now() + budget;
+            let session = pending.session.to_string();
+            let Some(_admission) = self
+                .door
+                .admission()
+                .acquire(&session, budget, deadline)
+                .await
+            else {
+                return DispatchOutcome::Duplicate;
+            };
+            let capture =
+                FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
+            tokio::time::timeout_at(
+                deadline,
+                capture.scope(door.lanes.recover_pending_session_end(pending)),
+            )
+            .await
+            .unwrap_or(DispatchOutcome::Failed)
+        })
+    }
+
     fn dispatch<'a>(
         &'a self,
         envelope_id: &'a str,
@@ -604,29 +659,39 @@ impl HookExecution {
         let completion = self
             .context
             .extension::<std::sync::Arc<dyn gobby_agents::runs::completion::CompletionDelivery>>();
-        let dispatched = door
-            .lanes
-            .dispatch(
-                DoorPass {
-                    delivery: binding.delivery,
-                    skipped_begin: &skipped_begin,
-                    manager: &door.manager,
-                    pass: binding.pass,
-                    rows: binding.rows,
-                    project,
-                    row: row.as_ref(),
-                    adopts: row.is_none()
-                        && binding.header.is_none()
-                        && binding.scope == EpochScope::Local,
-                    picked: &picked,
-                    agent: binding.agent,
-                    matches_no_row: binding.matches_no_row,
-                    scope: binding.scope,
-                    deadline: binding.deadline,
-                    completion: completion.as_deref().map(AsRef::as_ref),
-                },
-                event,
-                admission,
+        let end_proof = crate::hook_session_end::durable::EndProof {
+            progress: self
+                .context
+                .extension::<crate::startup::progress::StartupProgress>(),
+            host: self
+                .context
+                .extension::<crate::periodic::unhealthy_agents::SweepHost>(),
+        };
+        let dispatched = crate::hook_session_end::durable::END_PROOF
+            .scope(
+                end_proof,
+                door.lanes.dispatch(
+                    DoorPass {
+                        delivery: binding.delivery,
+                        skipped_begin: &skipped_begin,
+                        manager: &door.manager,
+                        pass: binding.pass,
+                        rows: binding.rows,
+                        project,
+                        row: row.as_ref(),
+                        adopts: row.is_none()
+                            && binding.header.is_none()
+                            && binding.scope == EpochScope::Local,
+                        picked: &picked,
+                        agent: binding.agent,
+                        matches_no_row: binding.matches_no_row,
+                        scope: binding.scope,
+                        deadline: binding.deadline,
+                        completion: completion.as_deref().map(AsRef::as_ref),
+                    },
+                    event,
+                    admission,
+                ),
             )
             .await;
         if DETACHED_REPLAY

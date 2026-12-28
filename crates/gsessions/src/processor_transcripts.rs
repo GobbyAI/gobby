@@ -11,10 +11,11 @@ use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
 use gobby_core::domain_error::DomainError;
+use gobby_core::postgres_pool::FenceCapture;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::processor::{ProcessorEvent, ProcessorHost, QuotaSignal};
+use crate::processor::{ProcessorEvent, ProcessorHost, QuotaSignal, check_generation};
 use crate::processor_effects::{self, Eligibility, Published};
 use crate::processor_usage::{
     LiveWrite, SubagentCursors, fresh_records, ingest_subagents, observe_quota, plan_live,
@@ -109,12 +110,13 @@ impl Progress {
         cache_dir: &Path,
         source: &str,
         session_id: Uuid,
-    ) -> Self {
-        let Ok(primary) = ConfinedPrimary::new(path.to_path_buf(), roots) else {
-            return Self::default();
-        };
-        let Some(metadata) = regular_file_metadata(path) else {
-            return Self::default();
+        require_readable: bool,
+    ) -> Option<Self> {
+        let primary = ConfinedPrimary::new(path.to_path_buf(), roots).ok()?;
+        let metadata = if require_readable {
+            primary.open().ok()?.metadata().ok()?
+        } else {
+            regular_file_metadata(path)?
         };
         let mut progress = Self::starting_at(metadata.len());
         progress.file_state = Some(FileState::of(&metadata));
@@ -124,7 +126,7 @@ impl Progress {
         {
             progress.resume(resume);
         }
-        progress
+        Some(progress)
     }
 
     fn resume(&mut self, resume: ResumePoint) {
@@ -199,20 +201,25 @@ pub(crate) async fn run_pass(
     cache_dir: &Path,
     registration: &std::sync::Arc<Registration>,
     at_eof: bool,
+    fence: Option<&FenceCapture>,
 ) -> Result<PassOutcome, DomainError> {
     let (file_state, offset) = {
         let progress = registration.progress();
         (progress.file_state, progress.offset.unwrap_or(0))
     };
     let (path, roots) = (registration.path.clone(), host.transcript_roots());
+    let read_fence = fence.cloned();
     let opened = blocking(move || {
-        let primary = ConfinedPrimary::new(path, &roots).ok()?;
-        let batch = read_batch(primary.file(), file_state, offset, at_eof).ok()?;
-        Some((primary, batch))
+        check_generation(read_fence.as_ref())?;
+        Ok::<_, DomainError>(ConfinedPrimary::new(path, &roots).ok().and_then(|primary| {
+            let batch = read_batch(primary.file(), file_state, offset, at_eof).ok()?;
+            Some((primary, batch))
+        }))
     });
-    let Some((primary, batch)) = opened.await? else {
+    let Some((primary, batch)) = opened.await?? else {
         return Ok(PassOutcome::IDLE);
     };
+    check_generation(fence)?;
     processor_effects::before_read(host, registration).await;
     let session_id = registration.session_id;
     let format = cli_format(&registration.source);
@@ -238,7 +245,12 @@ pub(crate) async fn run_pass(
     if batch.reset {
         let (path, cache) = (registration.path.clone(), cache_dir.to_path_buf());
         // A leftover index no longer matches the replaced file, so a failure is harmless.
-        let _ = blocking(move || discard_index_sidecar(&path, &cache)).await?;
+        let index_fence = fence.cloned();
+        let _ = blocking(move || {
+            check_generation(index_fence.as_ref())?;
+            Ok::<_, DomainError>(discard_index_sidecar(&path, &cache))
+        })
+        .await??;
     }
     let interrupted_turn = |cursor| ProcessorEvent::EndInterruptedTurn {
         session_id,
@@ -394,13 +406,23 @@ pub(crate) async fn run_pass(
         }
         completed_turn
     };
+    check_generation(fence)?;
     processor_effects::publish(host, registration, parsed.published).await;
     if end == metadata.len() {
         let (cache, session) = (cache_dir.to_path_buf(), session_id.to_string());
         // Without a current index a restart reads the transcript again.
-        let _ =
-            blocking(move || persist_index_at(primary.file(), &cache, format, &session, &metadata))
-                .await?;
+        let index_fence = fence.cloned();
+        let _ = blocking(move || {
+            check_generation(index_fence.as_ref())?;
+            Ok::<_, DomainError>(persist_index_at(
+                primary.file(),
+                &cache,
+                format,
+                &session,
+                &metadata,
+            ))
+        })
+        .await??;
     }
     Ok(PassOutcome {
         caught_up,
