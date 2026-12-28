@@ -46,19 +46,23 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
     if parsed.has("--help") {
         return Err(CLICK.help(HELP));
     }
-    let limit = integer(parsed.value("--limit"), 50, "'-n' / '--limit'")?;
+    let limit = integer(
+        parsed.value("--limit"),
+        50,
+        "'--limit' / '-n'",
+        "integer range",
+    )?;
     if limit < 1 {
         return Err(CLICK.usage_error(&format!(
-            "Invalid value for '-n' / '--limit': '{}' is not in the range x>=1.",
-            parsed.value("--limit").unwrap_or_default()
+            "Invalid value for '--limit' / '-n': {limit} is not in the range x>=1."
         )));
     }
     let role = parsed
         .value("--role")
-        .map(|role| choice(role, &["user", "assistant", "tool"], "'-r' / '--role'"))
+        .map(|role| choice(role, &["user", "assistant", "tool"], "'--role' / '-r'"))
         .transpose()
         .map_err(|error| CLICK.usage_error(&error))?;
-    let offset = integer(parsed.value("--offset"), 0, "'-o' / '--offset'")?;
+    let offset = integer(parsed.value("--offset"), 0, "'--offset' / '-o'", "integer")?;
     CLICK.exact_positions(&parsed.positions, &["SESSION_ID"])?;
     Ok(Options {
         reference: parsed.positions[0],
@@ -69,11 +73,16 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, OperatorOutput> {
     })
 }
 
-fn integer(value: Option<&str>, default: i64, flags: &str) -> Result<i64, OperatorOutput> {
+fn integer(
+    value: Option<&str>,
+    default: i64,
+    flags: &str,
+    kind: &str,
+) -> Result<i64, OperatorOutput> {
     value.map_or(Ok(default), |value| {
         value.trim().parse().map_err(|_| {
             CLICK.usage_error(&format!(
-                "Invalid value for {flags}: '{value}' is not a valid integer."
+                "Invalid value for {flags}: '{value}' is not a valid {kind}."
             ))
         })
     })
