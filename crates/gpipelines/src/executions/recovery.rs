@@ -13,6 +13,8 @@ use super::{
 const RESTART_ERROR: &str = "Daemon restarted before or during pipeline execution";
 const RESTART_OUTPUTS: &str =
     r#"{"error": "Daemon restarted before or during pipeline execution"}"#;
+const SNAPSHOT_UNUSABLE: &str = "definition_snapshot_unusable";
+const SNAPSHOT_UNUSABLE_OUTPUTS: &str = r#"{"error":"definition_snapshot_unusable"}"#;
 const LOCAL_RUN: &str = "(
     execution.launch_scope->>'machine_id' = $2::uuid::text
     OR (execution.launch_scope IS NULL AND (
@@ -48,14 +50,20 @@ impl ExecutionStore {
         rows.iter().map(|row| column(row, "id")).collect()
     }
 
-    pub(crate) async fn interrupt_recovery_run(
+    pub(crate) async fn settle_stale_run(
         &self,
         execution: &PipelineExecution,
         cutoff: DateTime<Utc>,
+        unusable_snapshot: bool,
     ) -> Result<(), DomainError> {
         let machine = self
             .machine_id
             .ok_or_else(|| validation("Missing recovery machine"))?;
+        let (status, outputs, failure) = if unusable_snapshot {
+            ("failed", SNAPSHOT_UNUSABLE_OUTPUTS, Some(SNAPSHOT_UNUSABLE))
+        } else {
+            ("interrupted", RESTART_OUTPUTS, None)
+        };
         self.pool
             .transaction(None, async |tx| {
                 self.check_run_lease().map_err(TxnError)?;
@@ -67,8 +75,11 @@ impl ExecutionStore {
                 .await?;
                 let sql = format!(
                     "UPDATE pipeline_executions execution
-                SET status = 'interrupted', outputs_json = $5::text::jsonb,
-                    failure_error = NULL, updated_at = clock_timestamp()
+                SET status = $5, outputs_json = $6::text::jsonb,
+                    failure_error = $7,
+                    completed_at = CASE WHEN $7::text IS NOT NULL THEN clock_timestamp()
+                                        ELSE completed_at END,
+                    updated_at = clock_timestamp()
                 WHERE {STALE_RUN} AND {LOCAL_RUN} AND NOT {UNDISPATCHED_APPROVAL}
                   AND execution.id = $3 AND execution.updated_at = $4"
                 );
@@ -80,19 +91,22 @@ impl ExecutionStore {
                             &machine,
                             &execution.id,
                             &execution.updated_at,
-                            &RESTART_OUTPUTS,
+                            &status,
+                            &outputs,
+                            &failure,
                         ],
                     )
                     .await?
                     != 0
                 {
-                    tx.execute(
-                        "UPDATE step_executions SET status = 'failed', error = 'Daemon restarted',
-                            completed_at = transaction_timestamp()
-                            WHERE execution_id = $1 AND status = 'running'",
-                        &[&execution.id],
-                    )
-                    .await?;
+                    if !unusable_snapshot {
+                        tx.execute(
+                            "UPDATE step_executions SET status = 'failed', error = 'Daemon restarted',
+                                completed_at = transaction_timestamp()
+                                WHERE execution_id = $1 AND status = 'running'",
+                            &[&execution.id],
+                        ).await?;
+                    }
                     tx.execute(
                         "DELETE FROM task_dispatch_mutex WHERE run_id = $1",
                         &[&execution.id],
@@ -129,14 +143,24 @@ impl ExecutionStore {
         &self,
         cutoff: DateTime<Utc>,
     ) -> Result<Vec<Uuid>, DomainError> {
+        let machine = self
+            .machine_id
+            .ok_or_else(|| validation("Missing recovery machine"))?;
         let sql = format!(
             "SELECT execution.id FROM pipeline_executions execution
              WHERE execution.created_at < $1 AND execution.updated_at < $1
                AND execution.status IN ('waiting_approval', 'running')
+               AND CASE WHEN pg_input_is_valid(execution.launch_scope->>'machine_id', 'uuid')
+                    THEN (execution.launch_scope->>'machine_id')::uuid = $2
+                    ELSE EXISTS (
+                        SELECT 1 FROM sessions owner WHERE owner.id = execution.session_id
+                          AND owner.project_id = execution.project_id AND owner.machine_id = $2
+                    )
+               END
                AND {UNDISPATCHED_APPROVAL}
              ORDER BY execution.created_at, execution.id"
         );
-        let rows = self.read(&sql, &[&cutoff]).await?;
+        let rows = self.read(&sql, &[&cutoff, &machine]).await?;
         rows.iter().map(|row| column(row, "id")).collect()
     }
 

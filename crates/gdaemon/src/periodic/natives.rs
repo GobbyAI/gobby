@@ -9,7 +9,7 @@ mod memory_background;
 mod model_metadata;
 mod observability;
 mod pipeline_maintenance;
-pub(crate) use pipeline_maintenance::recover_expired_pipeline_children;
+pub(crate) use pipeline_maintenance::recover_closed_pipeline_children;
 mod provider_capabilities;
 mod skills_retention;
 mod workflow_audit_retention;

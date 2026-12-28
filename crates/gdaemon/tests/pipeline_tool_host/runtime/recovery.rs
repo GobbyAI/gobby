@@ -71,7 +71,19 @@ fn cutoff(fx: &Fixture) -> DateTime<Utc> {
 #[test]
 fn recovery_uses_a_strict_cutoff_and_replays_durable_interruption_notices() {
     let Some(fx) = Fixture::new() else { return };
-    let loader = Loader::new(Vec::new());
+    let opted_in = |name: &str| {
+        model::normalize(json!({
+            "name": name,
+            "resume_on_restart": true,
+            "steps": [{"id": "step", "mcp": {"server": SERVER, "tool": "echo"}}],
+        }))
+        .expect("valid opted-in definition")
+    };
+    let resumable = opted_in("fixture-stale");
+    let loader = Loader::new(vec![
+        resumable.clone(),
+        opted_in("fixture-unusable-snapshot"),
+    ]);
     let store = ExecutionStore::new(Arc::clone(&fx.pool), Some(PROJECT));
     let subscribers = CompletionSubscriberStore::new(Arc::clone(&fx.pool));
     let boundary = cutoff(&fx);
@@ -100,6 +112,22 @@ fn recovery_uses_a_strict_cutoff_and_replays_durable_interruption_notices() {
         before,
     );
     let stale = seed("fixture-stale", ExecutionStatus::Running, before);
+    fx.query(
+        "UPDATE pipeline_executions SET definition_json = $2 WHERE id = $1 RETURNING id",
+        &[&stale, &resumable],
+    );
+    assert_eq!(
+        fx.run(store.get_execution(stale))
+            .unwrap()
+            .unwrap()
+            .definition_json,
+        Some(resumable)
+    );
+    let unusable = seed(
+        "fixture-unusable-snapshot",
+        ExecutionStatus::Running,
+        before,
+    );
     let untouched = seed("fixture-at-cutoff", ExecutionStatus::Running, boundary);
     let pending_boundary = boundary - TimeDelta::seconds(120);
     let pending_equal = seed(
@@ -123,11 +151,25 @@ fn recovery_uses_a_strict_cutoff_and_replays_durable_interruption_notices() {
         .unwrap();
     fx.run(subscribers.add_completion_subscribers(untouched, &[FIRST]))
         .unwrap();
+    fx.run(subscribers.add_completion_subscribers(unusable, &[FIRST]))
+        .unwrap();
 
     for attempt in 0..2 {
         let restarted = compose(&fx, Arc::clone(&loader), None);
         fx.run(restarted.control.recover_previous_runs(boundary))
             .expect("recover the old runs");
+        let failed = fx.run(store.get_execution(unusable)).unwrap().unwrap();
+        assert_eq!(failed.status, ExecutionStatus::Failed);
+        assert_eq!(
+            failed.outputs_json,
+            Some(json!({"error":"definition_snapshot_unusable"}))
+        );
+        assert!(
+            fx.run(subscribers.get_completion_subscribers(unusable))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(restarted.shared.seen().is_empty());
         for id in [interrupted, stale] {
             let row = fx.run(store.get_execution(id)).unwrap().unwrap();
             assert_eq!(row.status, ExecutionStatus::Interrupted);
@@ -327,6 +369,19 @@ fn recovery_persists_one_redacted_attention_item_across_starts() {
     let loader = Loader::new(vec![definition()]);
     let initial = compose(&fx, Arc::clone(&loader), None);
     let id = approve_without_dispatch(&fx, &initial.control, PROJECT);
+    let scope: Value = fx.query(
+        "SELECT launch_scope FROM pipeline_executions WHERE id = $1",
+        &[&id],
+    )[0]
+    .get(0);
+    let foreign = approve_without_dispatch(&fx, &initial.control, PROJECT);
+    let mut foreign_scope = scope.clone();
+    foreign_scope["machine_id"] = json!(Uuid::new_v4());
+    fx.query(
+        "UPDATE pipeline_executions SET launch_scope = $2 WHERE id = $1 RETURNING id",
+        &[&foreign, &foreign_scope],
+    );
+    let foreign_before = execution_snapshot(&fx, foreign);
     corrupt_scope(&fx, id);
     let before = execution_snapshot(&fx, id);
     drop(initial);
@@ -352,4 +407,35 @@ fn recovery_persists_one_redacted_attention_item_across_starts() {
     assert_eq!(first["payload"], json!({"execution_id": id}));
     assert!(!first.to_string().contains("synthetic-private-scope-marker"));
     assert_eq!(recover(2), first);
+    fx.query(
+        "UPDATE pipeline_executions SET launch_scope = $2 WHERE id = $1 RETURNING id",
+        &[&id, &scope],
+    );
+    epoch(&fx, 3);
+    fx.pool.rebind_fence(WriteFence::new(LEASE, 3));
+    let restarted = compose(&fx, loader, None);
+    fx.run(recover_approval_continuations(
+        &fx.pool,
+        &restarted.control,
+        &attention(&fx),
+        cutoff(&fx),
+    ))
+    .expect("recovery clears the repaired approval's blocked attention");
+    assert!(
+        fx.query(
+            "SELECT 1 FROM attention_states WHERE state = 'blocked'",
+            &[]
+        )
+        .is_empty()
+    );
+    assert_eq!(execution_snapshot(&fx, foreign), foreign_before);
+    let durable = CompletionReads::native(Arc::clone(&fx.pool));
+    let repaired = fx
+        .run(
+            restarted
+                .waiter
+                .wait(id, Some(Duration::from_secs(10)), &durable),
+        )
+        .unwrap();
+    assert_eq!(repaired["status"], "completed");
 }

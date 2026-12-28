@@ -8,7 +8,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::telemetry::{Sample, SampleValue, Telemetry};
 use gobby_core::write_fence::WriteFence;
-use gobby_pipelines::executions::{ExecutionStore, StepStatus};
+use gobby_pipelines::executions::{ExecutionStatus, ExecutionStore, StepStatus};
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -375,7 +375,29 @@ async fn restart_closes_the_child_after_a_crash_between_expiry_and_close() -> Re
     let store = ExecutionStore::new(Arc::clone(&fixture.pool), Some(PROJECT));
     // Leave the durable state at the boundary between expiry and session closure.
     store.expire_approval_timeout(step, execution).await?;
-    assert_expired_child_recovers(&fixture, execution, child).await
+    assert_expired_child_recovers(&fixture, execution, child).await?;
+
+    let interrupted = fixture.seed_expiry("interrupted-child", 61).await?;
+    let interrupted_child = fixture.seed_pipeline_child(interrupted).await?;
+    store
+        .update_execution_status(interrupted, ExecutionStatus::Interrupted, None, None)
+        .await?;
+    assert_eq!(
+        fixture.expiry_row(interrupted).await?["execution"],
+        "interrupted"
+    );
+    assert_eq!(child_status(&fixture, interrupted_child).await?, "active");
+    let fence = WriteFence::new(DEPLOYMENT, 2);
+    let restarted = Maintenance::new(Arc::clone(&fixture.pool), &fence).context("restart lease")?;
+    let sink: gobby_sessions::mutate::StatusSink = Arc::new(|_| {});
+    assert_eq!(
+        restarted
+            .recover_closed_children(fixture.at, MACHINE, &sink)
+            .await?,
+        1
+    );
+    assert_eq!(child_status(&fixture, interrupted_child).await?, "deleted");
+    Ok(())
 }
 
 #[tokio::test]
@@ -411,7 +433,7 @@ async fn restart_closes_the_child_after_lease_loss_before_close_admission() -> R
     assert!(
         fixture
             .maintenance
-            .recover_expired_children(fixture.at, MACHINE, &sink)
+            .recover_closed_children(fixture.at, MACHINE, &sink)
             .await
             .is_err()
     );
@@ -457,7 +479,7 @@ async fn restart_preserves_a_child_that_becomes_active_during_the_lock_wait() ->
     let (recovery, refresh) = tokio::join!(
         fixture
             .maintenance
-            .recover_expired_children(fixture.at, MACHINE, &sink),
+            .recover_closed_children(fixture.at, MACHINE, &sink),
         async {
             wait_for_row_lock_waiter(&fixture, blocker)
                 .await
@@ -541,21 +563,21 @@ async fn assert_expired_child_recovers(
     let sink: gobby_sessions::mutate::StatusSink = Arc::new(|_| {});
     assert_eq!(
         restarted
-            .recover_expired_children(fixture.at, OTHER_MACHINE, &sink)
+            .recover_closed_children(fixture.at, OTHER_MACHINE, &sink)
             .await?,
         0
     );
     assert_eq!(child_status(fixture, child).await?, "active");
     assert_eq!(
         restarted
-            .recover_expired_children(fixture.at, MACHINE, &sink)
+            .recover_closed_children(fixture.at, MACHINE, &sink)
             .await?,
         1
     );
     assert_eq!(child_status(fixture, child).await?, "deleted");
     assert_eq!(
         restarted
-            .recover_expired_children(fixture.at, MACHINE, &sink)
+            .recover_closed_children(fixture.at, MACHINE, &sink)
             .await?,
         0
     );

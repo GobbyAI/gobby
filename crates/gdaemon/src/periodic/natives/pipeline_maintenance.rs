@@ -30,19 +30,24 @@ pub(super) const APPROVAL_EXPIRY: &str = "approval-timeout-expiry";
 pub(super) const PIPELINE_MAINTENANCE: &str = "pipeline-maintenance";
 const APPROVAL_BATCH: i64 = 100;
 const STALL_SECONDS: i64 = 120;
-const EXPIRED_CHILDREN: &str = "
+const CLOSED_PIPELINE_CHILDREN: &str = "
     SELECT pe.id, s.id FROM pipeline_executions pe
     JOIN sessions s ON s.id = pe.session_id AND s.project_id = pe.project_id
-    WHERE pe.status = 'cancelled' AND pe.completed_at < $1 AND pe.updated_at < $1
-      AND s.machine_id = $2 AND s.status = ANY($3) AND s.last_activity < $1
+    WHERE pe.created_at < $1 AND s.last_activity < $1
+      AND s.machine_id = $2 AND s.status = ANY($3)
       AND s.source = 'pipeline' AND s.session_type = 'terminal'
       AND s.external_id = 'pipeline-' || pe.id::text
       AND ($4::uuid IS NULL OR pe.id = $4) AND ($5::uuid IS NULL OR s.id = $5)
-      AND EXISTS (SELECT 1 FROM step_executions step WHERE step.execution_id = pe.id
-                    AND step.status = 'failed' AND step.error = 'Approval timed out'
-                    AND step.completed_at < $1)";
+      AND (
+          pe.status = 'interrupted'
+          OR (pe.status = 'failed' AND pe.failure_error = 'definition_snapshot_unusable')
+          OR (pe.status = 'cancelled' AND pe.completed_at < $1 AND pe.updated_at < $1
+              AND EXISTS (SELECT 1 FROM step_executions step WHERE step.execution_id = pe.id
+                            AND step.status = 'failed' AND step.error = 'Approval timed out'
+                            AND step.completed_at < $1))
+      )";
 
-pub(crate) async fn recover_expired_pipeline_children(
+pub(crate) async fn recover_closed_pipeline_children(
     pool: Arc<Pool>,
     fence: &WriteFence,
     cutoff: DateTime<Utc>,
@@ -51,7 +56,7 @@ pub(crate) async fn recover_expired_pipeline_children(
 ) -> Result<()> {
     let maintenance = Maintenance::new(pool, fence).context("Pipeline recovery lost its lease")?;
     maintenance
-        .recover_expired_children(cutoff, machine, sink)
+        .recover_closed_children(cutoff, machine, sink)
         .await?;
     Ok(())
 }
@@ -209,8 +214,8 @@ impl Maintenance {
         }).await
     }
 
-    /// Recover children whose approval expiry committed before daemon startup.
-    pub(super) async fn recover_expired_children(
+    /// Close children of interrupted runs and recheck incomplete approval-expiry cleanup.
+    pub(super) async fn recover_closed_children(
         &self,
         cutoff: DateTime<Utc>,
         machine: Uuid,
@@ -219,10 +224,10 @@ impl Maintenance {
         self.fenced(async {
             let statuses = TERMINAL_OWNER_STATUSES.as_slice();
             let candidates = self.lease.pool().get().await?.query(
-                EXPIRED_CHILDREN,
+                CLOSED_PIPELINE_CHILDREN,
                 &[&cutoff, &machine, &statuses, &None::<Uuid>, &None::<Uuid>],
             ).await?;
-            let lock_candidate = format!("{EXPIRED_CHILDREN} FOR NO KEY UPDATE OF s FOR SHARE OF pe");
+            let lock_candidate = format!("{CLOSED_PIPELINE_CHILDREN} FOR NO KEY UPDATE OF s FOR SHARE OF pe");
             let mut closed = 0;
             for row in candidates {
                 self.check_running(None)?;
@@ -243,7 +248,7 @@ impl Maintenance {
                     Ok(true) => closed += 1,
                     Ok(false) => (),
                     Err(error) => tracing::warn!(target: "gobby.workflows", execution_id = %execution,
-                        error_class = error_class(&error), "could not recover expired pipeline child"),
+                        error_class = error_class(&error), "could not close recovered pipeline child"),
                 }
             }
             Ok(closed)

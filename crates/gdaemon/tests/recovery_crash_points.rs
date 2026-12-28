@@ -84,8 +84,7 @@ struct OwnedLater {
 /// The cases a later chunk owns. None remain: the terminal-backed cases run against a real pane
 /// that the bootstrap opens on the started terminal host, so the corpus records them.
 const OWNED_LATER: [OwnedLater; 0] = [];
-/// The checkpoint-3 cases: the 26 planned cases the corpus records and the two no-live-transport
-/// cases (the raise case and its recorded control), 28 in all.
+/// The checkpoint-3 cases, including the no-live-transport and pipeline delivery cases.
 const CHECKPOINT_3_CASES: usize = 30;
 /// The stale pending run every barrier raise case seeds for the sweep: the monitor's 60-minute
 /// pending timeout has passed for a run created two hours before seeding.

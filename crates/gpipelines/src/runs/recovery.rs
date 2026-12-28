@@ -2,6 +2,8 @@
 
 use chrono::{DateTime, Utc};
 
+use crate::executions::launch_scope;
+
 use super::*;
 
 impl RunControl {
@@ -10,7 +12,7 @@ impl RunControl {
         self.run_lease()?.scope(async {
             for id in self.store.stale_recovery_candidates(cutoff).await? {
                 self.store.check_run_lease()?;
-                if let Err(error) = self.reconcile_stale_run(id, cutoff).await {
+                if let Err(error) = self.recover(id, cutoff, false).await {
                     self.store.check_run_lease()?;
                     tracing::warn!(target: "gobby.workflows", execution_id = %id,
                         error_class = error.class().as_str(), "could not reconcile stale pipeline");
@@ -49,25 +51,6 @@ impl RunControl {
             .await
     }
 
-    async fn reconcile_stale_run(
-        &self,
-        id: Uuid,
-        cutoff: DateTime<Utc>,
-    ) -> Result<(), DomainError> {
-        if self.recover(id, cutoff, false).await? {
-            return Ok(());
-        }
-        let _turn = self.turn(id).await;
-        if !self.is_active(id)
-            && let Some(execution) = self.store.get_execution(id).await?
-        {
-            self.store
-                .interrupt_recovery_run(&execution, cutoff)
-                .await?;
-        }
-        Ok(())
-    }
-
     async fn recover(
         &self,
         id: Uuid,
@@ -81,40 +64,75 @@ impl RunControl {
         let Some(execution) = self.store.get_execution(id).await? else {
             return Ok(false);
         };
-        if execution.created_at >= cutoff
-            || execution.updated_at >= cutoff
-            || !(execution.status == ExecutionStatus::Running
-                || approval && execution.status == ExecutionStatus::WaitingApproval)
-        {
+        if execution.created_at >= cutoff || execution.updated_at >= cutoff {
+            return Ok(false);
+        }
+        let eligible = match execution.status {
+            ExecutionStatus::Running => true,
+            ExecutionStatus::WaitingApproval => approval,
+            ExecutionStatus::Pending if !approval => {
+                self.store
+                    .settle_stale_run(&execution, cutoff, false)
+                    .await?;
+                return Ok(false);
+            }
+            _ => false,
+        };
+        if !eligible {
             return Ok(false);
         }
         let live = self
             .loader
             .load_pipeline(&execution.pipeline_name, execution.project_id)
-            .await
-            .map_err(|_| recovery_refused())?;
-        let Some(live) = live.filter(|live| live["enabled"] != false) else {
-            return if approval {
-                Err(recovery_refused())
-            } else {
-                Ok(false)
-            };
-        };
-        if !approval && live["resume_on_restart"] != true {
+            .await;
+        if live.is_err() && !approval {
+            tracing::warn!(target: "gobby.workflows", execution_id = %id,
+                "could not load pipeline definition for restart");
+        }
+        let can_resume = live.ok().flatten().is_some_and(|live| {
+            live.is_object()
+                && live["enabled"] != false
+                && (approval || live["resume_on_restart"] == true)
+        });
+        if !can_resume {
+            if approval {
+                return Err(recovery_refused());
+            }
+            self.store
+                .settle_stale_run(&execution, cutoff, false)
+                .await?;
             return Ok(false);
         }
-        let pipeline = execution
+        let Some(pipeline) = execution
             .definition_json
             .clone()
             .filter(Value::is_object)
             .and_then(|snapshot| model::normalize(snapshot).ok())
-            .ok_or_else(recovery_refused)?;
-        let Some(launcher) = self
+        else {
+            if approval {
+                return Err(recovery_refused());
+            }
+            self.store
+                .settle_stale_run(&execution, cutoff, true)
+                .await?;
+            return Ok(false);
+        };
+        let launcher = match self
             .store
             .claim_recovery(&execution, cutoff, approval)
-            .await?
-        else {
-            return Ok(false);
+            .await
+        {
+            Ok(Some(launcher)) => launcher,
+            Ok(None) => return Ok(false),
+            Err(error) if !approval && launch_scope::is_unavailable(&error) => {
+                tracing::warn!(target: "gobby.workflows", execution_id = %id,
+                    "pipeline launch scope unavailable for restart");
+                self.store
+                    .settle_stale_run(&execution, cutoff, false)
+                    .await?;
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         };
         let inputs = match execution.inputs_json {
             Some(Value::Object(inputs)) => inputs,

@@ -15,7 +15,7 @@ use serde_json::json;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use crate::periodic::natives::recover_expired_pipeline_children;
+use crate::periodic::natives::recover_closed_pipeline_children;
 
 pub(crate) const FAMILY: &str = "pipelines";
 
@@ -85,7 +85,20 @@ impl Recover {
         lease
             .clone()
             .scope(async {
-                recover_expired_pipeline_children(
+                let approvals = recover_approval_continuations(
+                    &self.pool,
+                    &self.control,
+                    &self.attention,
+                    self.cutoff,
+                )
+                .await
+                .map_err(|_| startup_error("Pipeline approval recovery could not complete"));
+                let runs = self
+                    .control
+                    .recover_previous_runs(self.cutoff)
+                    .await
+                    .map_err(|_| startup_error("Pipeline run recovery could not complete"));
+                let children = recover_closed_pipeline_children(
                     Arc::clone(&self.pool),
                     &fence,
                     self.cutoff,
@@ -93,20 +106,10 @@ impl Recover {
                     &sink,
                 )
                 .await
-                .map_err(|_| startup_error("Expired pipeline children could not be recovered"))?;
-                recover_approval_continuations(
-                    &self.pool,
-                    &self.control,
-                    &self.attention,
-                    self.cutoff,
-                )
-                .await
-                .map_err(|_| startup_error("Pipeline approval recovery could not complete"))?;
-                self.control
-                    .recover_previous_runs(self.cutoff)
-                    .await
-                    .map_err(|_| startup_error("Pipeline run recovery could not complete"))?;
-                check_lease(&lease).map_err(|_| startup_error("Pipeline recovery lost its lease"))
+                .map_err(|_| startup_error("Pipeline children could not be recovered"));
+                check_lease(&lease)
+                    .map_err(|_| startup_error("Pipeline recovery lost its lease"))?;
+                approvals.and(runs).and(children)
             })
             .await
     }
@@ -133,14 +136,22 @@ pub async fn recover_approval_continuations(
             let mut attention_error = None;
             for id in control.approval_recovery_candidates(cutoff).await? {
                 check_lease(&lease)?;
-                if control.recover_approved(id, cutoff).await.is_ok() {
-                    continue;
-                }
+                let recovered = match control.recover_approved(id, cutoff).await {
+                    Ok(false) => continue,
+                    Ok(true) => true,
+                    Err(_) => false,
+                };
                 check_lease(&lease)?;
                 let entry_id = format!("pipeline-approval-recovery:{id}");
                 let payload = json!({"execution_id": id});
-                if let Err(error) = attention
-                    .transition(AttentionTransition {
+                let transition = if recovered {
+                    AttentionTransition {
+                        entry_id: &entry_id,
+                        expected_fingerprint: Some(&entry_id),
+                        ..Default::default()
+                    }
+                } else {
+                    AttentionTransition {
                         entry_id: &entry_id,
                         state: Some("blocked"),
                         reason: Some("Pipeline approval could not be recovered"),
@@ -148,9 +159,9 @@ pub async fn recover_approval_continuations(
                         fingerprint: Some(&entry_id),
                         payload: Some(&payload),
                         ..Default::default()
-                    })
-                    .await
-                {
+                    }
+                };
+                if let Err(error) = attention.transition(transition).await {
                     attention_error.get_or_insert(error);
                 }
             }
