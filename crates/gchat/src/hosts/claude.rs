@@ -595,6 +595,14 @@ async fn emit(output: &mut TurnOutput<'_>, event: TurnEvent) -> Result<(), TurnS
 }
 
 impl ProviderHost for Host {
+    fn sync_mode<'a>(&'a self, target: &'a TurnIdentity, mode: ChatMode) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            if let Some(chat) = self.chat(target) {
+                chat.sync_mode(mode).await;
+            }
+        })
+    }
+
     fn mode_context(
         &self,
         mode: ChatMode,

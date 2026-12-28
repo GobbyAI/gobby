@@ -18,6 +18,10 @@ pub(crate) const fn config_claim(message_type: &'static str) -> WsClaim {
     }
 }
 
+pub fn supported_provider(provider: &str) -> bool {
+    crate::ws_turn::PROVIDERS.contains(&provider)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChatMode {
     Normal,
@@ -27,7 +31,7 @@ pub enum ChatMode {
 }
 
 impl ChatMode {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "normal" | "accept_edits" => Some(Self::Normal),
             "bypass" => Some(Self::Bypass),

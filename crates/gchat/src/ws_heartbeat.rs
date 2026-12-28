@@ -265,11 +265,7 @@ impl WsClaimPort for ChatRuntime {
     }
 }
 
-pub(crate) fn caller_permits(
-    caller: &Caller,
-    project: Option<&str>,
-    session: Option<&str>,
-) -> bool {
+pub fn caller_permits(caller: &Caller, project: Option<&str>, session: Option<&str>) -> bool {
     match caller {
         Caller::BrowserConfined(scope) => {
             project == Some(scope.project_id.as_str())

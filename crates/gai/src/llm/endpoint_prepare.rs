@@ -77,19 +77,80 @@ pub struct PreparedEndpoint {
 impl PreparedEndpoint {
     /// The route as Python stores it in a session variable, without the key.
     pub fn stored_route(&self) -> Option<Value> {
-        let route = self.route.as_ref()?;
-        Some(json!({
-            "machine_id": route.machine_id,
-            "endpoint_id": route.endpoint_id,
-            "configuration_fingerprint": route.fingerprint,
-            "provider": route.protocol,
-            "protocol": route.protocol,
-            "model_id": route.model_id,
-            "instance_id": route.instance_id,
-            "api_base": route.api_base,
-            "is_local": route.is_local,
-        }))
+        self.route.as_ref().map(stored_route)
     }
+}
+
+fn stored_route(route: &LocalContextRoute) -> Value {
+    json!({
+        "machine_id": route.machine_id,
+        "endpoint_id": route.endpoint_id,
+        "configuration_fingerprint": route.fingerprint,
+        "provider": route.protocol,
+        "protocol": route.protocol,
+        "model_id": route.model_id,
+        "instance_id": route.instance_id,
+        "api_base": route.api_base,
+        "is_local": route.is_local,
+    })
+}
+
+/// Observe the local context of the model a chat selected, without changing its provider model.
+/// Codex can use Responses endpoints, so this does not do Claude's CLI endpoint preparation.
+pub async fn observe_selected(
+    state: Option<&AiState>,
+    machine: &str,
+    selector: &str,
+) -> Result<Option<(Value, Value)>, &'static str> {
+    let Some((name, selected)) =
+        parse_endpoint_model_selector(selector.trim()).map_err(|_| SELECTOR)?
+    else {
+        return Ok(None);
+    };
+    let state = state.ok_or(UNKNOWN)?;
+    let config = state.config().ok_or(UNKNOWN)?;
+    let endpoint = config.generation_endpoints().remove(&name).ok_or(UNKNOWN)?;
+    let selected = named(selected.unwrap_or_else(|| endpoint.model.trim().to_owned()))?;
+    // Codex owns model discovery. A route observation needs its resolved model name.
+    if selected == AUTO {
+        return Ok(None);
+    }
+    let address = Url::parse(endpoint.api_base.trim()).map_err(|_| ADDRESS)?;
+    if !address.username().is_empty()
+        || address.password().is_some()
+        || address.query().is_some()
+        || address.fragment().is_some()
+        || !state.host().allows_generation(&config, &name)
+    {
+        return Err(ADDRESS);
+    }
+    let expected = identity(&config, &name, &endpoint);
+    let key = config
+        .generation_endpoint_key(&name, state.secrets())
+        .await
+        .map_err(|_| CREDENTIAL)?;
+    let credential = key.as_deref().and_then(LocalContextCredential::from_key);
+    let Some(route) = LocalContextRoute::from_endpoint(
+        machine,
+        &name,
+        &endpoint,
+        &selected,
+        None,
+        credential.as_ref(),
+    )
+    .filter(|route| route.is_local) else {
+        return Ok(None);
+    };
+    let observed = if let Some(service) = state.local_context() {
+        service.refresh(route.clone()).await;
+        service.get_observation(&route).await
+    } else {
+        None
+    };
+    if current_identity(state, selector) != Some(expected) {
+        return Err(ADDRESS);
+    }
+    Ok(Some((stored_route(&route), json!(observed))))
 }
 
 impl fmt::Debug for PreparedEndpoint {

@@ -2,6 +2,10 @@
 
 pub mod claude;
 
+mod context_route;
+#[cfg(test)]
+mod persona;
+
 #[cfg(test)]
 mod config;
 #[cfg(test)]

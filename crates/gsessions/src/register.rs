@@ -263,7 +263,7 @@ pub async fn register_local_session_in(
     }
 }
 
-pub(crate) fn web_chat_bootstrap_id() -> String {
+pub fn web_chat_bootstrap_id() -> String {
     format!("web-chat-bootstrap:{}", Uuid::new_v4())
 }
 

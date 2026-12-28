@@ -31,6 +31,7 @@ use gobby_sessions::variables::stored_or_default;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::context_route::{self, ChatOwner};
 use crate::nodes::agents::executable::find_on_path;
 use crate::nodes::agents::provider_env::allowed_ambient;
 
@@ -51,10 +52,6 @@ pub const NOT_PAGED: &str = "The chat's context could not be split into pages";
 const PROMPT: &str = "You are Gobby, a helpful AI coding assistant.";
 /// The label of every context part. Python names some of them.
 const PART: &str = "response.context";
-/// Where the session keeps the local endpoint its model runs on, and what was observed there.
-const LOCAL_ROUTE: &str = "_local_context_route";
-const LOCAL_OBSERVATION: &str = "_local_context_observation";
-
 pub struct ClaudeChatPort {
     pub pool: Arc<Pool>,
     pub status: StatusSink,
@@ -318,34 +315,13 @@ impl ClaudeChatPort {
     /// Stores the local route and its observation, or removes both. The chat runs without them,
     /// so a failure is only logged.
     async fn store_route(&self, target: &TurnIdentity, context: Option<(Value, Value)>) {
-        let lease = self.pool.capture_fence();
-        // The pool would run an unarmed transaction without its fence.
-        if !lease.is_armed_for(&self.pool) {
-            return;
-        }
-        let Some((session, scope)) = self.session(target) else {
+        let Some(owner) = ChatOwner::from_turn(target, self.machine_id) else {
             return;
         };
-        let change = self.pool.fenced_transaction(None, async |tx| {
-            if !owns(tx, session, scope).await? {
-                return Ok::<_, SessionVariableError>(());
-            }
-            let keys = [LOCAL_ROUTE, LOCAL_OBSERVATION];
-            mutate_in(tx, session, &keys, false, |variables| match &context {
-                Some((route, observation)) => {
-                    variables.insert(LOCAL_ROUTE.into(), route.clone());
-                    variables.insert(LOCAL_OBSERVATION.into(), observation.clone());
-                    ((), true)
-                }
-                None => {
-                    let route = variables.remove(LOCAL_ROUTE);
-                    let observation = variables.remove(LOCAL_OBSERVATION);
-                    ((), route.is_some() || observation.is_some())
-                }
-            })
+        if context_route::settle(&self.pool, owner, "claude", context)
             .await
-        });
-        if lease.scope(change).await.is_err() {
+            .is_err()
+        {
             tracing::warn!("The chat's local model route could not be stored");
         }
     }

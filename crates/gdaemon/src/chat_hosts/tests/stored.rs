@@ -8,7 +8,7 @@ use super::*;
 use crate::chat_hosts::stored::StoredPorts;
 
 fn ports(pool: Arc<Pool>, config: watch::Receiver<ConfigEpoch>) -> StoredPorts {
-    StoredPorts::new(pool, MACHINE, config, Arc::new(|_| {}))
+    StoredPorts::new(pool, MACHINE, config, Arc::new(|_| {}), None)
 }
 
 pub(super) fn unpublished(pool: Arc<Pool>) -> StoredPorts {

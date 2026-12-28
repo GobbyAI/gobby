@@ -194,6 +194,29 @@ pub(super) struct Pending {
     token: Arc<()>,
 }
 
+impl ChatHosts {
+    pub async fn release_plan_as_changes(&self, target: &TurnIdentity) {
+        let _gate = self.registry.lock(target).await;
+        let Some(session) = self.session(target) else {
+            return;
+        };
+        let mut state = session.state();
+        let mut released = false;
+        for (_, decision) in state
+            .pending
+            .extract_if(|_, pending| matches!(pending.kind, Kind::Plan(_)))
+        {
+            released |= decision
+                .reply
+                .send(Reply::Plan(PlanOutcome::Changes(None)))
+                .is_ok();
+        }
+        if released {
+            state.plan.request_changes(None);
+        }
+    }
+}
+
 struct Registration<'a> {
     session: &'a Session,
     id: &'a str,

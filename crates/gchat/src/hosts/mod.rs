@@ -43,6 +43,10 @@ pub trait ProviderHost: Send + Sync {
         false
     }
 
+    fn sync_mode<'a>(&'a self, _target: &'a TurnIdentity, _mode: ChatMode) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// Render mode context while the chat state is locked. Implementations must
     /// be pure and include supplied feedback whenever they return context.
     fn mode_context(
@@ -357,6 +361,23 @@ impl ChatHosts {
 
     pub async fn switch_model(&self, target: &TurnIdentity, model: &str) -> Result<(), String> {
         self.switch_model_inner(target, model, false).await
+    }
+
+    pub async fn sync_live_mode(&self, target: &TurnIdentity, mode: ChatMode) {
+        let _gate = self.registry.lock(target).await;
+        let Some(session) = self.session(target) else {
+            return;
+        };
+        {
+            let mut state = session.state();
+            if let Some(started) = &mut state.started
+                && started.config.mode != mode
+            {
+                started.config.mode = mode;
+                state.plan.set_mode(mode);
+            }
+        }
+        session.provider.sync_mode(target, mode).await;
     }
 
     async fn switch_model_inner(
