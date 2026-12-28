@@ -1064,7 +1064,7 @@ fn hold_status_escapes_the_stored_values() {
         rollback(bin.path(), &["hold", "status"]),
         printed(&format!(
             "Hold (active) for task t\\u{{1b}}1 by session s\\u{{7}}1, \
-             set {NOW_TEXT}\\u{{d}}, expires {FUTURE_TEXT}\\u{{a}}.\n"
+             set {NOW_TEXT}\\r, expires {FUTURE_TEXT}\\n.\n"
         )),
     );
     assert_eq!(
@@ -1074,7 +1074,7 @@ fn hold_status_escapes_the_stored_values() {
         ),
         failed(
             1,
-            &format!("Error: hold is already set by task t\\u{{1b}}1 until {FUTURE_TEXT}\\u{{a}}\n")
+            &format!("Error: hold is already set by task t\\u{{1b}}1 until {FUTURE_TEXT}\\n\n")
         ),
     );
 }
