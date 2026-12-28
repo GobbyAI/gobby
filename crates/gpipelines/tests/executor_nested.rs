@@ -38,7 +38,12 @@ fn parent(invoke: Value) -> Value {
 }
 
 fn request(definition: Value) -> ExecuteRequest {
-    ExecuteRequest::new(definition, object(json!({})), PROJECT)
+    ExecuteRequest::new(
+        definition,
+        object(json!({})),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    )
 }
 
 /// `(pipeline_name, status, outputs_json)` of every execution row, oldest first.

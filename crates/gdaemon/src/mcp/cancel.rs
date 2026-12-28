@@ -536,6 +536,13 @@ impl CallEntry {
         Some(self.native(context, leg, running).await)
     }
 
+    pub(crate) fn pipeline_tool_route(&self, server: &str, tool: &str) -> (String, bool) {
+        let table = self.tools.table();
+        let server = routed(table, server, tool);
+        let native = matches!(table.resolved_dispatch(&server, tool), Dispatch::Native(_));
+        (server, native)
+    }
+
     /// The result of `call`, made in process by daemon-owned execution.
     ///
     /// The call carries its authority, so its authorized scope is built here from that

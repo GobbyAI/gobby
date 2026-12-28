@@ -278,12 +278,23 @@ struct Launchers {
 }
 
 impl RunLaunchers for Launchers {
-    fn launcher(&self, execution_id: Uuid) -> BoxFut<'_, Result<Caller, LauncherUnread>> {
+    fn launcher(
+        &self,
+        execution_id: Uuid,
+        _: Uuid,
+    ) -> BoxFut<'_, Result<LauncherScope, LauncherUnread>> {
         self.asked
             .lock()
             .expect("the asked runs")
             .push(execution_id);
-        let answer = self.answer.clone().ok_or(LauncherUnread);
+        let answer = match self
+            .answer
+            .as_ref()
+            .map(|caller| Caller::daemon_owned(Some(caller), None, None))
+        {
+            Some(Caller::DaemonOwned { launcher, .. }) => Ok(launcher),
+            _ => Err(LauncherUnread),
+        };
         Box::pin(async move { answer })
     }
 }
@@ -306,6 +317,24 @@ struct Gateway {
 
 impl Gateway {
     fn new(fx: &Fixture, launcher: Option<Caller>) -> Self {
+        let (entry, shared) = Self::entry();
+        let launchers = Arc::new(Launchers {
+            answer: launcher,
+            asked: Mutex::new(Vec::new()),
+        });
+        let host = PipelineToolHost::new(
+            entry,
+            Arc::clone(&fx.pool),
+            Arc::clone(&launchers) as Arc<dyn RunLaunchers>,
+        );
+        Self {
+            host,
+            shared,
+            launchers,
+        }
+    }
+
+    fn entry() -> (Arc<CallEntry>, Arc<Shared>) {
         let shared = Arc::new(Shared::default());
         let registry = ToolRegistry::new(vec![
             Box::new(StepTools(Arc::clone(&shared))) as Box<dyn ToolFamily>,
@@ -329,21 +358,7 @@ impl Gateway {
             Arc::new(Registry::new()),
             Arc::new(NoUpstream),
         ));
-        let launchers = Arc::new(Launchers {
-            answer: launcher,
-            asked: Mutex::new(Vec::new()),
-        });
-        let host = PipelineToolHost::new(
-            entry,
-            Arc::clone(&fx.pool),
-            Arc::clone(&launchers) as Arc<dyn RunLaunchers>,
-            None,
-        );
-        Self {
-            host,
-            shared,
-            launchers,
-        }
+        (entry, shared)
     }
 
     fn call(&self, fx: &Fixture, call: ToolCall) -> Result<ToolReply, ToolCallFailure> {
