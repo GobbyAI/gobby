@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
+use futures_util::StreamExt as _;
 use gobby_core::protocol_text::sanitize_visible;
 use gobby_core::route_family::BoxFut;
 use gobby_core::voice::VoiceError;
@@ -9,6 +10,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::attached::ReplySpeech;
+use crate::engine::SpeechEngine;
 use crate::local_engine::{LocalEngine, SpeakRequest};
 use crate::text::{SentenceBuffer, normalize_tts_text};
 
@@ -61,6 +63,12 @@ pub struct EngineSpeech {
 /// The reply's sink, called only under its lock and emptied on drop.
 type Sink = Arc<StdMutex<Option<Box<dyn ReplyAudio>>>>;
 
+/// What turns one reply's sentences into audio.
+enum Source {
+    Supervised(Arc<Mutex<LocalEngine>>, Arc<SpeechVoice>),
+    Selected(Arc<dyn SpeechEngine>),
+}
+
 impl EngineSpeech {
     /// Start speech for one reply. Call inside the Tokio runtime.
     pub fn new(
@@ -68,10 +76,25 @@ impl EngineSpeech {
         voice: Arc<SpeechVoice>,
         audio: Box<dyn ReplyAudio>,
     ) -> Self {
+        let max_chunk_chars = voice.max_chunk_chars;
+        Self::start(Source::Supervised(engine, voice), max_chunk_chars, audio)
+    }
+
+    /// Start speech for one reply over the selected engine, which holds its own
+    /// reference voice. Call inside the Tokio runtime.
+    pub fn with_engine(
+        engine: Arc<dyn SpeechEngine>,
+        max_chunk_chars: usize,
+        audio: Box<dyn ReplyAudio>,
+    ) -> Self {
+        Self::start(Source::Selected(engine), max_chunk_chars, audio)
+    }
+
+    fn start(source: Source, max_chunk_chars: usize, audio: Box<dyn ReplyAudio>) -> Self {
         let (queue, sentences) = mpsc::unbounded_channel();
-        let buffer = SentenceBuffer::new(MIN_SENTENCE_CHARS, voice.max_chunk_chars);
+        let buffer = SentenceBuffer::new(MIN_SENTENCE_CHARS, max_chunk_chars);
         let audio: Sink = Arc::new(StdMutex::new(Some(audio)));
-        let worker = tokio::spawn(speak_all(engine, voice, Arc::clone(&audio), sentences));
+        let worker = tokio::spawn(speak_all(source, Arc::clone(&audio), sentences));
         Self {
             sentences: buffer,
             queue: Some(queue),
@@ -150,8 +173,7 @@ fn speakable(sentence: &str) -> Option<String> {
 }
 
 async fn speak_all(
-    engine: Arc<Mutex<LocalEngine>>,
-    voice: Arc<SpeechVoice>,
+    source: Source,
     audio: Sink,
     mut sentences: mpsc::UnboundedReceiver<String>,
 ) -> SpeechOutcome {
@@ -160,7 +182,11 @@ async fn speak_all(
         if outcome == SpeechOutcome::Failed {
             continue;
         }
-        if speak(&engine, &voice, &audio, text).await.is_err() {
+        let spoken = match &source {
+            Source::Supervised(engine, voice) => speak(engine, voice, &audio, text).await,
+            Source::Selected(engine) => synthesize(engine.as_ref(), &audio, &text).await,
+        };
+        if spoken.is_err() {
             outcome = SpeechOutcome::Failed;
             deliver(&audio, |sink| sink.finish(outcome));
         }
@@ -169,6 +195,15 @@ async fn speak_all(
         deliver(&audio, |sink| sink.finish(outcome));
     }
     outcome
+}
+
+async fn synthesize(engine: &dyn SpeechEngine, audio: &Sink, text: &str) -> Result<(), ()> {
+    let mut chunks = engine.synthesize(text).await.map_err(drop)?;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(drop)?;
+        deliver(audio, |sink| sink.audio(chunk.sample_rate, &chunk.pcm));
+    }
+    Ok(())
 }
 
 async fn speak(

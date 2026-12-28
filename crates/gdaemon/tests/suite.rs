@@ -700,6 +700,7 @@ mod ui_lifecycle;
 
 mod voice_cutover;
 mod voice_registration;
+mod voice_speech;
 
 #[cfg(unix)]
 mod voice_vocab;
