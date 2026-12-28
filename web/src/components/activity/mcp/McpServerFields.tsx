@@ -47,7 +47,6 @@ async function noTemplates(): Promise<void> {}
 const TRANSPORT_OPTIONS = [
   { value: "http", label: "HTTP" },
   { value: "stdio", label: "stdio" },
-  { value: "websocket", label: "WebSocket" },
   { value: "sse", label: "SSE" },
 ];
 
@@ -59,9 +58,7 @@ const OAUTH_PROVIDER_OPTIONS = [
 ];
 
 function transportUsesUrl(transport: string): boolean {
-  return (
-    transport === "http" || transport === "websocket" || transport === "sse"
-  );
+  return transport === "http" || transport === "sse";
 }
 
 export function McpServerFields({
@@ -110,11 +107,25 @@ export function McpServerFields({
     onDiscard?.();
   }, [draftState, onDiscard, source?.template]);
 
-  if (!draft) {
+  const unsupportedTransport = source?.transport === "websocket";
+  if (!draft || unsupportedTransport) {
     return (
       <div className="flex min-h-0 flex-[1_1_auto] flex-col overflow-hidden bg-[var(--bg-primary)]">
-        <div className="min-h-0 flex-[1_1_auto] overflow-auto p-3 text-[length:var(--text-sm)] text-[var(--text-secondary)]">
-          Select an MCP server.
+        {unsupportedTransport && (
+          <DetailPaneHeader
+            title={source.name || "MCP server"}
+            dirty={false}
+            onSave={() => void draftState.save()}
+            onDiscard={handleDiscard}
+          />
+        )}
+        <div
+          role={unsupportedTransport ? "status" : undefined}
+          className="min-h-0 flex-[1_1_auto] overflow-auto p-3 text-[length:var(--text-sm)] text-[var(--text-secondary)]"
+        >
+          {unsupportedTransport
+            ? "WebSocket transport is no longer supported."
+            : "Select an MCP server."}
         </div>
       </div>
     );
