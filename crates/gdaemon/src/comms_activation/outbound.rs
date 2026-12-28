@@ -290,8 +290,7 @@ impl NativeSend {
     pub(super) async fn edit(&self, channel: &ActiveChannel, edit: StoredEdit<'_>) -> bool {
         let parts = &self.0;
         if !parts.wait_for_turn(&channel.config).await
-            || parts.confirm_lease().await.is_err()
-            || !parts.is_current(channel)
+            || !parts.admits(channel).await.unwrap_or(false)
         {
             return false;
         }
@@ -334,24 +333,14 @@ impl NativeSendParts {
             }
         }
         let result = if self.wait_for_turn(&channel.config).await {
-            // The final guarded read admits the stored binding after the limiter wait.
-            // An edit committed before that read is visible; a later edit may overlap the send.
-            // After the transaction, check the lease and active adapter before calling the provider.
-            let checked = self
-                .pool
-                .transaction(None, async |tx| {
-                    stored_channel_matches(tx, &channel.config).await
-                })
-                .await
-                .and_then(|binding| self.still_leased().map(|()| binding));
-            let still_bound = match checked {
-                Ok(binding) => binding,
+            let admitted = match self.admits(channel).await {
+                Ok(admitted) => admitted,
                 Err(error) => {
                     self.withhold(&mut message, &error).await;
                     return Err(Unsent::Unavailable);
                 }
             };
-            if !still_bound || !self.is_current(channel) {
+            if !admitted {
                 Err(INACTIVE)
             } else if outgoing.proactive && channel.config.channel_type != "teams" {
                 Err(UNSUPPORTED)
@@ -400,17 +389,18 @@ impl NativeSendParts {
         self.limiter.wait_if_needed(channel.id).await.is_ok()
     }
 
-    /// Any failure of this empty guarded transaction, or a lease the pool gave up since, stops
-    /// the send.
-    async fn confirm_lease(&self) -> Result<(), StoreError> {
-        self.pool
-            .transaction(None, async |_| Ok::<_, StoreError>(()))
+    /// The last check before the provider is called, after the limiter wait: the stored, enabled
+    /// channel still has this id, the lease holds, and the adapter is the active one. A change
+    /// committed before the guarded read is visible; a later one may overlap the call.
+    async fn admits(&self, channel: &ActiveChannel) -> Result<bool, StoreError> {
+        let stored = self
+            .pool
+            .transaction(None, async |tx| {
+                stored_channel_matches(tx, &channel.config).await
+            })
             .await?;
-        self.still_leased()
-    }
-
-    fn still_leased(&self) -> Result<(), StoreError> {
-        still_leased(&self.pool)
+        still_leased(&self.pool)?;
+        Ok(stored && self.is_current(channel))
     }
 
     /// Whether the channel is still active with the same id and adapter.
