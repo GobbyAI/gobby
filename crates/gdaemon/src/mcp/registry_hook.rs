@@ -328,13 +328,15 @@ impl MergeResolver for MergeModel {
     fn resolve(&self, prompt: String) -> gobby_core::route_family::BoxFut<'_, Option<String>> {
         Box::pin(async move {
             self.0
-                .generate_result(gobby_ai::llm::TextGenerationRequest {
-                    prompt,
-                    profile: Some("merge_resolution".into()),
-                    caller: Some("merge_resolve".into()),
-                    total_timeout_seconds: Some(90.0),
-                    ..Default::default()
-                })
+                .generate_feature_result(
+                    "merge_resolution",
+                    gobby_ai::llm::TextGenerationRequest {
+                        prompt,
+                        caller: Some("merge_resolve".into()),
+                        total_timeout_seconds: Some(90.0),
+                        ..Default::default()
+                    },
+                )
                 .await
                 .ok()
                 .map(|result| result.text)

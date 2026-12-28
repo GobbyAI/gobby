@@ -80,6 +80,18 @@ impl AiConfigSnapshot {
             .collect()
     }
 
+    /// The effective profile and candidates of a validated top-level feature section.
+    pub(crate) fn generation_feature(
+        &self,
+        section: &str,
+    ) -> Option<(&str, Vec<GenerationCandidate>)> {
+        let feature = field(&self.tree, section);
+        Some((
+            text(field(feature, "profile"))?,
+            profile_candidates(field(feature, "candidates"))?,
+        ))
+    }
+
     /// Endpoint settings with credential access kept on the separate key accessor.
     pub fn generation_endpoints(&self) -> BTreeMap<String, GenerationEndpoint> {
         self.generation_endpoints_in_order().into_iter().collect()

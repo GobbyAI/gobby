@@ -261,6 +261,15 @@ async fn merge_start(
         1,
         "load the fixture AI configuration"
     );
+    if install_ai {
+        ensure!(
+            context
+                .extension::<Arc<AiState>>()
+                .and_then(|state| state.config())
+                .is_some(),
+            "publish the validated fixture AI snapshot"
+        );
+    }
 
     let app = Router::new().route(
         "/v1/chat/completions",
@@ -334,7 +343,11 @@ async fn seed_merge(
             "ai.generation.endpoints.synthetic.api_base": format!("http://{endpoint}/v1"),
             "ai.generation.endpoints.synthetic.model": "fixture-model",
             "ai.generation.endpoints.synthetic.protocol": "openai-compatible",
-            "ai.generation.profile_defaults.merge_resolution": ["endpoint:synthetic/fixture-model"],
+            "ai.generation.profile_defaults.feature_low": [],
+            "ai.generation.profile_defaults.feature_mid": [],
+            "ai.generation.profile_defaults.feature_high": [],
+            "merge_resolution.profile": "feature_low",
+            "merge_resolution.candidates": ["endpoint:synthetic/fixture-model"],
         },
         "desired_overrides": {},
         "pending_restart_keys": [],
