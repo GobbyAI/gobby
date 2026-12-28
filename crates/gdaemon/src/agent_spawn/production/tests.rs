@@ -82,6 +82,55 @@ async fn compensation_keeps_worktree_until_login_revocation() -> Result<()> {
     result
 }
 
+#[tokio::test]
+async fn a_launch_records_or_withdraws_its_socket_root() -> Result<()> {
+    let database = tokio::task::spawn_blocking(test_database).await??;
+    let result = exercise_socket_root(database.url()).await;
+    tokio::task::spawn_blocking(move || database.teardown()).await??;
+    result
+}
+
+async fn exercise_socket_root(url: &str) -> Result<()> {
+    const ROOT: &str = "/synthetic/gobby-aaaa1111";
+    let pool = test_pool(url)?;
+    let [machine, project, user, run, child] = [(); 5].map(|()| Uuid::new_v4());
+    let worktree = WorkspaceRecord {
+        mode: WorkspaceMode::Worktree,
+        path: "/synthetic/seat".into(),
+        branch_name: "synthetic-seat".into(),
+        base_branch: Some("main".into()),
+        source_root: "/synthetic/source".into(),
+        reused: false,
+        created: false,
+        removal_witness: None,
+    };
+    seed_worktree(&pool, machine, project, user, run, child, &worktree).await?;
+    pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
+
+    assert!(record_socket_root(&pool, child, Some(ROOT)).await.is_some());
+    assert_eq!(socket_root(&pool, child).await?.as_deref(), Some(ROOT));
+    assert!(record_socket_root(&pool, child, None).await.is_some());
+    assert_eq!(socket_root(&pool, child).await?, None);
+
+    // No session holds this id, so the write fails and the launch has no plan.
+    let unknown = record_socket_root(&pool, Uuid::new_v4(), Some(ROOT)).await;
+    assert!(unknown.is_none(), "a failed write must refuse the launch");
+    Ok(())
+}
+
+async fn socket_root(pool: &Pool, session: Uuid) -> Result<Option<String>> {
+    Ok(pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT variables ->> '_agent_srt_socket_root' FROM session_variables
+             WHERE session_id = $1",
+            &[&session],
+        )
+        .await?
+        .and_then(|row| row.get(0)))
+}
+
 fn test_database() -> Result<RunDatabase> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
