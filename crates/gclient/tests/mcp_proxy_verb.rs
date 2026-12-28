@@ -46,6 +46,15 @@ fn registered() -> Reply {
     )
 }
 
+fn healthy() -> Reply {
+    (
+        "GET",
+        "/api/health".to_owned(),
+        200,
+        json!({"status": "ok"}),
+    )
+}
+
 async fn run_with(
     arguments: &[String],
     cwd: &Path,
@@ -163,6 +172,107 @@ async fn usage_cases_match_recorded_cli_without_a_request() {
             targets(&requests)
         );
     }
+}
+
+#[tokio::test]
+async fn group_option_terminator_preserves_recorded_subcommand_usage() {
+    let golden = CliGolden::load("cli_v5b_mcp_proxy_get_schema_missing_tool")
+        .expect("recorded missing-tool case");
+    let mut arguments = words(&["--"]);
+    arguments.extend(golden.invocation.argv.iter().skip(1).cloned());
+    let checkout = marked(PROJECT);
+    let (output, requests) = run_with(&arguments, checkout.path(), Vec::new()).await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    assert!(requests.is_empty());
+}
+
+#[tokio::test]
+async fn call_tool_matches_recorded_output_with_the_retained_long_option() {
+    let case = "cli_v5b_mcp_proxy_call_tool";
+    let golden = CliGolden::load(case).expect("recorded call-tool case");
+    let result: Value = serde_json::from_str(&golden_stdout(case)).expect("recorded tool result");
+    let checkout = marked(PROJECT);
+    let (output, requests) = run_words(
+        &["call-tool", SERVER, "echo", "--arg", "text=cli-v5b"],
+        checkout.path(),
+        vec![
+            healthy(),
+            registered(),
+            (
+                "POST",
+                "/api/mcp/tools/call".to_owned(),
+                200,
+                json!({"success": true, "result": result}),
+            ),
+        ],
+    )
+    .await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    assert_eq!(
+        targets(&requests),
+        [
+            "GET /api/health".to_owned(),
+            format!("GET /api/projects/{PROJECT}"),
+            "POST /api/mcp/tools/call".to_owned(),
+        ]
+    );
+    assert_eq!(
+        requests[2].body,
+        Some(json!({
+            "server_name": SERVER, "tool_name": "echo", "project_id": PROJECT,
+            "arguments": {"text": "cli-v5b"},
+        }))
+    );
+}
+
+#[tokio::test]
+async fn malformed_call_tool_argument_matches_the_recording_without_a_request() {
+    let golden = CliGolden::load("cli_v5b_mcp_proxy_call_tool_bad_argument")
+        .expect("recorded bad-argument case");
+    let checkout = marked(PROJECT);
+    let (output, requests) = run_words(
+        &["call-tool", SERVER, "echo", "--arg=text"],
+        checkout.path(),
+        Vec::new(),
+    )
+    .await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    assert!(requests.is_empty());
+}
+
+#[tokio::test]
+async fn call_tool_raw_disables_offloading_and_repeated_args_override_json() {
+    let checkout = marked(PROJECT);
+    let reply = json!({"success": true, "result": "echoed"});
+    let (output, requests) = run_words(
+        &[
+            "call-tool",
+            "--json-args={\"count\":1,\"keep\":null}",
+            "--arg=count=2",
+            "--arg",
+            "enabled=true",
+            "--raw",
+            "--",
+            SERVER,
+            "echo",
+        ],
+        checkout.path(),
+        vec![
+            healthy(),
+            registered(),
+            ("POST", "/api/mcp/tools/call".to_owned(), 200, reply.clone()),
+        ],
+    )
+    .await;
+    let expected = serde_json::to_string_pretty(&reply).expect("raw reply JSON");
+    printed(&output, &format!("{expected}\n"));
+    assert_eq!(
+        requests.last().and_then(|request| request.body.as_ref()),
+        Some(&json!({
+            "server_name": SERVER, "tool_name": "echo", "project_id": PROJECT,
+            "offload": false, "arguments": {"count": 2, "keep": null, "enabled": true},
+        }))
+    );
 }
 
 #[tokio::test]
