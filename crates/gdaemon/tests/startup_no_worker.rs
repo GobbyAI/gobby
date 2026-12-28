@@ -1,4 +1,4 @@
-//! The no-worker form end to end. Each test boots the `no_worker_serve_fixture` example in a child
+//! The no-worker form end to end. Tests boot the real serve entry in a child
 //! built by the shared isolation builder, on its own run database on the isolated test hub, and
 //! checks the built command's isolation before the child starts. Every wait is bounded, and every
 //! child is stopped when its test ends.
@@ -42,6 +42,9 @@ use uuid::Uuid;
 #[cfg(feature = "memory-recovery-fixture")]
 #[path = "startup_no_worker/memory_coordination.rs"]
 mod memory_coordination;
+
+#[path = "startup_no_worker/memory_reads.rs"]
+mod memory_reads;
 
 use super::common::fixture_isolation::{
     ALLOWLIST, FixtureRoot, MACHINE_ID, assert_fixture_isolation, fixture_command,
