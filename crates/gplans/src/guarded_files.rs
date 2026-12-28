@@ -94,25 +94,7 @@ impl PlanCheckout {
     }
 
     pub fn relative(&self, input: &Path) -> Result<PathBuf, FileError> {
-        let relative = if input.is_absolute() {
-            input
-                .strip_prefix(&self.root)
-                .map_err(|_| FileError::Outside)?
-        } else {
-            input
-        };
-        let mut normalized = PathBuf::new();
-        for part in relative.components() {
-            match part {
-                Component::Normal(name) => normalized.push(name),
-                Component::CurDir => {}
-                _ => return Err(FileError::Outside),
-            }
-        }
-        if normalized.as_os_str().is_empty() {
-            return Err(FileError::Outside);
-        }
-        Ok(normalized)
+        relative_to_checkout(&self.root, input)
     }
 
     pub fn read(&self, relative: &Path) -> Result<Vec<u8>, FileError> {
@@ -139,18 +121,24 @@ impl PlanCheckout {
     pub fn into_plan_folder(self, create: bool) -> Result<PlanFolder, FileError> {
         self.verify()?;
         let held = OwnedFd::from(self.checkout.try_clone()?);
-        if create {
-            let gobby = Target::below(&held, Path::new(".gobby"))
+        let open_plans = || {
+            Target::below(&held, Path::new(PLAN_FOLDER))
                 .and_then(Target::directory)
-                .map_err(|error| path_error(error, &self.root.join(".gobby")))?;
-            match fs::mkdirat(&gobby, "plans", Mode::from_raw_mode(0o700)) {
-                Ok(()) | Err(Errno::EXIST) => {}
-                Err(error) => return Err(io::Error::from(error).into()),
+                .map_err(|error| path_error(error, &self.root.join(PLAN_FOLDER)))
+        };
+        let plans = match open_plans() {
+            Err(FileError::Missing(_)) if create => {
+                let gobby = Target::below(&held, Path::new(".gobby"))
+                    .and_then(Target::directory)
+                    .map_err(|error| path_error(error, &self.root.join(".gobby")))?;
+                match fs::mkdirat(&gobby, "plans", Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(error) => return Err(io::Error::from(error).into()),
+                }
+                open_plans()?
             }
-        }
-        let plans = Target::below(&held, Path::new(PLAN_FOLDER))
-            .and_then(Target::directory)
-            .map_err(|error| path_error(error, &self.root.join(PLAN_FOLDER)))?;
+            result => result?,
+        };
         Ok(PlanFolder {
             root: self.root,
             project_id: self.project_id,
@@ -205,6 +193,14 @@ impl PlanFolder {
         Path::new(PLAN_FOLDER).join(relative)
     }
 
+    pub fn checkout_relative(&self, path: &Path) -> Result<PathBuf, FileError> {
+        relative_to_checkout(&self.root, path)
+    }
+
+    pub fn archive_destination(source: &Path) -> PathBuf {
+        Path::new("completed").join(source.strip_prefix(PLAN_FOLDER).unwrap_or(source))
+    }
+
     /// Git identity from the same checkout descriptor as the metadata and plan file reads.
     pub fn checkout_identity(&self) -> Option<CheckoutIdentity> {
         self.verify_folder().ok()?;
@@ -227,7 +223,7 @@ impl PlanFolder {
         &self.root
     }
 
-    /// Read a review citation beneath the same held checkout without following links.
+    /// Read a plan or review citation beneath the held checkout without following links.
     pub fn read_review_source(&self, relative: &Path) -> Result<Vec<u8>, FileError> {
         self.verify_folder()?;
         read_checkout_source(&self.checkout, &self.root, relative)
@@ -297,10 +293,10 @@ impl PlanFolder {
         completed: &Path,
         bytes: &[u8],
     ) -> Result<ArchiveMove, FileError> {
-        self.verify_source(source, bytes)?;
-        let (from, name) = self.parent(source, false)?;
+        self.verify_checkout_source(source, bytes)?;
+        let (from, name) = self.checkout_parent(source)?;
         let (to, destination) = self.parent(completed, true)?;
-        self.verify_source(source, bytes)?;
+        self.verify_checkout_source(source, bytes)?;
         let original =
             fs::statat(&from, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
         if fs::FileType::from_raw_mode(original.st_mode) != fs::FileType::RegularFile {
@@ -330,36 +326,56 @@ impl PlanFolder {
 
     /// Settle a committed archive that still has its source link after an interrupted cleanup.
     pub fn finish_archive(&self, completed: &Path) -> Result<(), FileError> {
-        let source = completed
+        let suffix = completed
             .strip_prefix("completed")
             .map_err(|_| FileError::Outside)?;
-        if source.as_os_str().is_empty() {
+        if suffix.as_os_str().is_empty() {
             return Err(FileError::Outside);
         }
-        let (from, name) = match self.parent(source, false) {
+        let (to, destination) = match self.parent(completed, false) {
             Ok(opened) => opened,
             Err(FileError::Missing(_)) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let original = match fs::statat(&from, &name, AtFlags::SYMLINK_NOFOLLOW) {
+        let current = match fs::statat(&to, &destination, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
             Err(Errno::NOENT) => return Ok(()),
             Err(error) => return Err(io::Error::from(error).into()),
         };
-        let (to, destination) = self.parent(completed, false)?;
-        let current =
-            fs::statat(&to, &destination, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
-        if !same_file(&original, &current) {
-            return Err(FileError::ArchiveExists(self.absolute(completed)));
+        if fs::FileType::from_raw_mode(current.st_mode) != fs::FileType::RegularFile {
+            return Err(FileError::Changed);
         }
-        let archive = ArchiveMove {
-            from,
-            name,
-            to,
-            destination,
-            original,
-        };
-        archive.finish()?;
+        // The archived row records only its destination. Match the retained link by inode.
+        let managed = Self::stored_path(suffix);
+        let mut source = None;
+        for candidate in [managed.as_path(), suffix] {
+            if candidate == suffix && suffix.starts_with(PLAN_FOLDER) {
+                continue;
+            }
+            let (from, name) = match self.checkout_parent(candidate) {
+                Ok(opened) => opened,
+                Err(FileError::Missing(_) | FileError::Symlink) => continue,
+                Err(error) => return Err(error),
+            };
+            let original = match fs::statat(&from, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(io::Error::from(error).into()),
+            };
+            if same_file(&original, &current) && source.replace((from, name, original)).is_some() {
+                return Err(FileError::Changed);
+            }
+        }
+        if let Some((from, name, original)) = source {
+            ArchiveMove {
+                from,
+                name,
+                to,
+                destination,
+                original,
+            }
+            .finish()?;
+        }
         Ok(())
     }
 
@@ -432,14 +448,10 @@ impl PlanFolder {
         plan: &Path,
         plan_bytes: &[u8],
     ) -> Result<(), FileError> {
-        if self.read_review_source(plan)?.as_slice() != plan_bytes {
-            return Err(FileError::Changed);
-        }
+        self.verify_checkout_source(plan, plan_bytes)?;
         let (parent, name) = self.parent(path, true)?;
         let staged = StagedFile::new(parent, bytes, Mode::from_raw_mode(0o600))?;
-        if self.read_review_source(plan)?.as_slice() != plan_bytes {
-            return Err(FileError::Changed);
-        }
+        self.verify_checkout_source(plan, plan_bytes)?;
         if self.optional(path)?.as_deref() != previous {
             return Err(FileError::Changed);
         }
@@ -467,6 +479,21 @@ impl PlanFolder {
         Ok((directory, name))
     }
 
+    fn checkout_parent(&self, path: &Path) -> Result<(OwnedFd, OsString), FileError> {
+        self.verify_folder()?;
+        let checkout = OwnedFd::from(self.checkout.try_clone()?);
+        Target::below(&checkout, path)
+            .and_then(Target::parent)
+            .map_err(|error| path_error(error, &self.root.join(path)))
+    }
+
+    pub fn verify_checkout_source(&self, path: &Path, bytes: &[u8]) -> Result<(), FileError> {
+        if self.read_review_source(path)?.as_slice() != bytes {
+            return Err(FileError::Changed);
+        }
+        Ok(())
+    }
+
     fn verify_folder(&self) -> Result<(), FileError> {
         let checkout = held_directory::still_names(&self.root, &self.checkout);
         let metadata = self
@@ -485,6 +512,26 @@ impl PlanFolder {
         }
         Ok(())
     }
+}
+
+fn relative_to_checkout(root: &Path, input: &Path) -> Result<PathBuf, FileError> {
+    let relative = if input.is_absolute() {
+        input.strip_prefix(root).map_err(|_| FileError::Outside)?
+    } else {
+        input
+    };
+    let mut normalized = PathBuf::new();
+    for part in relative.components() {
+        match part {
+            Component::Normal(name) => normalized.push(name),
+            Component::CurDir => {}
+            _ => return Err(FileError::Outside),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(FileError::Outside);
+    }
+    Ok(normalized)
 }
 
 fn read_checkout_source(checkout: &File, root: &Path, path: &Path) -> Result<Vec<u8>, FileError> {

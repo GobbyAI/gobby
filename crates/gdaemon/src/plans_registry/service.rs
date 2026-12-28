@@ -333,9 +333,14 @@ async fn guarded_folder(
     context: &ToolContext,
     project: Uuid,
     overlay: Option<&str>,
+    create: bool,
 ) -> Result<Arc<PlanFolder>, Refusal> {
     let root = checkout(tx, context, project, overlay).await?;
-    blocking(move || Ok(Arc::new(PlanFolder::open(root, &project.to_string())?))).await
+    blocking(move || {
+        let source = PlanCheckout::open(root, &project.to_string())?;
+        Ok(Arc::new(source.into_plan_folder(create)?))
+    })
+    .await
 }
 
 async fn blocking<T: Send + 'static>(
@@ -354,12 +359,12 @@ struct PlanInput {
 
 impl PlanInput {
     async fn load(folder: Arc<PlanFolder>, path: &str) -> Result<Self, Refusal> {
-        let path = folder.relative(Path::new(path))?;
+        let path = folder.checkout_relative(Path::new(path))?;
         blocking(move || {
-            let bytes = folder.read(&path)?.into();
+            let bytes = folder.read_review_source(&path)?.into();
             Ok(Self {
                 folder,
-                path: PlanFolder::stored_path(&path),
+                path,
                 bytes,
             })
         })
@@ -379,13 +384,7 @@ impl PlanInput {
         let folder = Arc::clone(&self.folder);
         let path = self.path.clone();
         let bytes = Arc::clone(&self.bytes);
-        blocking(move || {
-            if folder.read_review_source(&path)?.as_slice() != bytes.as_ref() {
-                return Err(FileError::Changed.into());
-            }
-            Ok(())
-        })
-        .await
+        blocking(move || Ok(folder.verify_checkout_source(&path, &bytes)?)).await
     }
 }
 
@@ -468,7 +467,7 @@ async fn write(
                 .await?
                 .ok_or_else(|| Refusal::Missing(selector.to_owned()))?;
             if matches!(verb, Verb::Archive) && record.state == "archived" {
-                let folder = guarded_folder(tx, context, record.project_id, None).await?;
+                let folder = guarded_folder(tx, context, record.project_id, None, false).await?;
                 lock_current(tx, &record).await?;
                 let path = folder.relative(Path::new(&record.plan_path))?;
                 let row = record.clone();
@@ -492,20 +491,37 @@ async fn write(
             let overlay = matches!(verb, Verb::Regenerate | Verb::UpdateHash)
                 .then(|| text(args, "project"))
                 .flatten();
-            let folder = guarded_folder(tx, context, record.project_id, overlay).await?;
+            if matches!(verb, Verb::UpdateHash) && record.plan_kind == "strategy" {
+                let root = checkout(tx, context, record.project_id, overlay).await?;
+                let (source, path, bytes) =
+                    load_checkout_source(root, record.project_id, &record.plan_path).await?;
+                lock_current(tx, &record).await?;
+                let hash =
+                    draft_hash(source.root().join(&path), Arc::clone(&bytes), "strategy").await?;
+                let _source = verify_checkout_source(source, &path, &bytes).await?;
+                let (record, _) = registry::set_hash(tx, record, &hash).await?;
+                return Ok((json!({"ok": true, "plan": record.answer()}), Effect::None));
+            }
+            let folder = guarded_folder(
+                tx,
+                context,
+                record.project_id,
+                overlay,
+                matches!(verb, Verb::Archive),
+            )
+            .await?;
             lock_current(tx, &record).await?;
             match verb {
                 Verb::Archive => {
                     let input = PlanInput::load(Arc::clone(&folder), &record.plan_path).await?;
-                    let source = folder.relative(&input.path)?;
-                    let destination = Path::new("completed").join(&source);
+                    let destination = PlanFolder::archive_destination(&input.path);
                     let stored = PlanFolder::stored_path(&destination);
                     let archive_path = stored.to_str().ok_or(FileError::Outside)?;
                     let updated = registry::archive(tx, &record, archive_path).await?;
                     let moved = blocking(move || {
                         Ok(input
                             .folder
-                            .stage_archive(&source, &destination, &input.bytes)?)
+                            .stage_archive(&input.path, &destination, &input.bytes)?)
                     })
                     .await?;
                     pending_archive = Some(PendingArchive {
@@ -623,14 +639,7 @@ async fn create(
         .await?
         .ok_or(Refusal::ProjectRequired)?;
     let root = checkout(tx, context, project, None).await?;
-    let input = PathBuf::from(path);
-    let (source, stored, bytes) = blocking(move || {
-        let source = PlanCheckout::open(root, &project.to_string())?;
-        let stored = source.relative(&input)?;
-        let bytes = Arc::<[u8]>::from(source.read(&stored)?);
-        Ok((source, stored, bytes))
-    })
-    .await?;
+    let (source, stored, bytes) = load_checkout_source(root, project, path).await?;
     let Some(reference) = text(args, "root_task_ref")
         .filter(|root| !root.is_empty())
         .or(inferred)
@@ -657,15 +666,7 @@ async fn create(
     if !matches!(found, ScopedRefResolution::Found(_)) {
         return Err(Refusal::Invalid(format!("Task not found: {reference}")));
     }
-    let checked_path = stored.clone();
-    let checked_bytes = Arc::clone(&bytes);
-    let source = blocking(move || {
-        if source.read(&checked_path)?.as_slice() != checked_bytes.as_ref() {
-            return Err(FileError::Changed.into());
-        }
-        Ok(source)
-    })
-    .await?;
+    let source = verify_checkout_source(source, &stored, &bytes).await?;
     let record = registry::register(
         tx,
         Registration {
@@ -694,6 +695,37 @@ async fn create(
         Effect::None
     };
     Ok((answer, effect))
+}
+
+async fn load_checkout_source(
+    root: PathBuf,
+    project: Uuid,
+    path: &str,
+) -> Result<(PlanCheckout, PathBuf, Arc<[u8]>), Refusal> {
+    let input = PathBuf::from(path);
+    blocking(move || {
+        let source = PlanCheckout::open(root, &project.to_string())?;
+        let relative = source.relative(&input)?;
+        let bytes = Arc::from(source.read(&relative)?);
+        Ok((source, relative, bytes))
+    })
+    .await
+}
+
+async fn verify_checkout_source(
+    source: PlanCheckout,
+    path: &Path,
+    bytes: &Arc<[u8]>,
+) -> Result<PlanCheckout, Refusal> {
+    let path = path.to_path_buf();
+    let bytes = Arc::clone(bytes);
+    blocking(move || {
+        if source.read(&path)?.as_slice() != bytes.as_ref() {
+            return Err(FileError::Changed.into());
+        }
+        Ok(source)
+    })
+    .await
 }
 
 fn root_from_metadata(bytes: &[u8]) -> Option<&str> {
