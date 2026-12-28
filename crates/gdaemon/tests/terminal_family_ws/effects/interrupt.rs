@@ -112,27 +112,35 @@ impl TurnReducer for Reducer {
 
 #[tokio::test]
 async fn agy_socket_interrupt_settles_once() {
-    exercise_interrupt(OperatorWriteOutcome::Delivered, false, true).await;
+    let settlements = exercise_interrupt(OperatorWriteOutcome::Delivered, false).await;
+    assert_eq!(settlements.len(), 1, "{settlements:?}");
+    let (session, disposition, evidence) = &settlements[0];
+    assert_eq!(*session, SESSION);
+    assert_eq!(*disposition, TurnDisposition::UserInterrupted);
+    assert_eq!(evidence.generation, Some(4));
+    assert_eq!(evidence.provider_turn_key.as_deref(), Some("fixture-turn"));
 }
 
 #[tokio::test]
 async fn agy_socket_refused_interrupt_does_not_settle() {
-    exercise_interrupt(
+    let settlements = exercise_interrupt(
         OperatorWriteOutcome::Refused {
             reason: "fixture_refusal".into(),
         },
         false,
-        false,
     )
     .await;
+    assert!(settlements.is_empty(), "{settlements:?}");
 }
 
 #[tokio::test]
 async fn agy_socket_output_gap_breaks_split_confirmation() {
-    exercise_interrupt(OperatorWriteOutcome::Delivered, true, false).await;
+    let settlements = exercise_interrupt(OperatorWriteOutcome::Delivered, true).await;
+    assert!(settlements.is_empty(), "{settlements:?}");
 }
 
-async fn exercise_interrupt(outcome: OperatorWriteOutcome, gap: bool, settles: bool) {
+async fn exercise_interrupt(outcome: OperatorWriteOutcome, gap: bool) -> Vec<Settlement> {
+    let repeat_confirmation = outcome == OperatorWriteOutcome::Delivered && !gap;
     let expected_outcome = match &outcome {
         OperatorWriteOutcome::Delivered => "delivered",
         OperatorWriteOutcome::Refused { .. } => "refused",
@@ -190,15 +198,19 @@ async fn exercise_interrupt(outcome: OperatorWriteOutcome, gap: bool, settles: b
     assert_eq!(history["type"], "terminal_attach_history");
     client
         .send(Message::text(
-            json!({ "type": "terminal_take_control", "attachment_id": attachment }).to_string(),
+            json!({
+                "type": "terminal_take_control", "terminal_id": TERMINAL,
+                "attachment_id": attachment,
+            })
+            .to_string(),
         ))
         .await;
     let control: Value = serde_json::from_str(&client.text("control").await).unwrap();
-    assert_eq!(control["granted"], true);
+    assert_eq!(control["granted"], true, "{control}");
     client
         .send(Message::text(
             json!({
-                "type": "terminal_input", "attachment_id": attachment,
+                "type": "terminal_input", "terminal_id": TERMINAL, "attachment_id": attachment,
                 "client_write_seq": 1, "data": "\u{3}",
             })
             .to_string(),
@@ -206,7 +218,7 @@ async fn exercise_interrupt(outcome: OperatorWriteOutcome, gap: bool, settles: b
         .await;
     let write: Value = serde_json::from_str(&client.text("write outcome").await).unwrap();
     assert_eq!(write["type"], "terminal_write_outcome");
-    assert_eq!(write["outcome"], expected_outcome);
+    assert_eq!(write["outcome"], expected_outcome, "{write}");
 
     let (first, last) = CONFIRMATION.split_at("Interrup".len());
     output.send(first.as_bytes().to_vec()).await.unwrap();
@@ -223,24 +235,24 @@ async fn exercise_interrupt(outcome: OperatorWriteOutcome, gap: bool, settles: b
     let suffix: Value = serde_json::from_str(&client.text("confirmation suffix").await).unwrap();
     assert_eq!(suffix["data"], last);
 
-    if settles {
-        let (session, disposition, evidence) = within("settled interrupt", settlements.recv())
+    let mut observed = Vec::new();
+    if repeat_confirmation {
+        let settlement = within("settled interrupt", settlements.recv())
             .await
             .unwrap();
-        assert_eq!(session, SESSION);
-        assert_eq!(disposition, TurnDisposition::UserInterrupted);
-        assert_eq!(evidence.generation, Some(4));
-        assert_eq!(evidence.provider_turn_key.as_deref(), Some("fixture-turn"));
+        observed.push(settlement);
         output.send(CONFIRMATION.as_bytes().to_vec()).await.unwrap();
         let repeated: Value =
             serde_json::from_str(&client.text("repeated confirmation").await).unwrap();
         assert_eq!(repeated["data"], CONFIRMATION);
     }
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), settlements.recv())
-            .await
-            .is_err()
-    );
-    bridge.shutdown(1).await;
+    if let Ok(settlement) =
+        tokio::time::timeout(Duration::from_millis(200), settlements.recv()).await
+    {
+        observed.push(settlement.expect("observer must stay alive until shutdown"));
+    }
     consumer.abort();
+    assert!(consumer.await.unwrap_err().is_cancelled());
+    bridge.shutdown(1).await;
+    observed
 }
