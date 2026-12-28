@@ -5705,6 +5705,7 @@ Differences from Python's `embed_all_tools`:
 #### Debt not to port
 
 <!-- gport:kept debt:V1B -->
+- `gobby ui sign-in-link` stays dormant until the daemon listener identity proof used by #27368 guards its credentialed mint request. A loopback address alone does not establish listener identity.
 <!-- gport:end debt:V1B -->
 
 ### V2: Verbs 3: tasks and plans

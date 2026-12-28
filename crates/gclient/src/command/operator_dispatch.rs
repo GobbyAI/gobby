@@ -175,6 +175,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "status" => status::run(rest, context).await,
         "stop" => stop::run(rest, context).await,
         "tokens" => super::tokens::run(rest, context).await,
+        "ui" => super::ui::run(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
         "variables" => super::variables::run(rest, context).await,
         "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "plans" | "projects" | "rules"
