@@ -5,11 +5,21 @@
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
-use gobby_sessions::progress::{ProgressEvent, ProgressKind};
+use gobby_sessions::progress::{ProgressEvent, ProgressKind, is_stagnant, recent_events};
 use serde_json::Value;
 use uuid::Uuid;
+
+use crate::parked::{awaits_completion, has_active_agent_wait};
+
+/// A run without a progress event for longer is stagnant.
+pub(crate) const STAGNATION_THRESHOLD: TimeDelta = TimeDelta::seconds(600);
+const TASK_LOOP_THRESHOLD: u32 = 3;
+const TASK_WINDOW: u32 = 10;
+const TOOL_LOOP_THRESHOLD: u32 = 5;
+const TOOL_WINDOW: u32 = 20;
 
 /// What a stuck session is stuck in.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,24 +42,56 @@ pub enum Stuck {
 ///
 /// A read failed.
 pub async fn find_stuck(
-    _pool: &Pool,
-    _session_id: Uuid,
-    _run_since: DateTime<Utc>,
-    _now: DateTime<Utc>,
-    _awake: impl Fn(DateTime<Utc>) -> f64,
-) -> Result<Option<Stuck>, TransactionError> {
-    Ok(None)
+    pool: &Pool,
+    session_id: Uuid,
+    run_since: DateTime<Utc>,
+    now: DateTime<Utc>,
+    awake: impl Fn(DateTime<Utc>) -> f64,
+) -> Result<Option<Stuck>, DomainError> {
+    let task_loop = pool
+        .read_snapshot(async |tx| {
+            task_loop(tx, session_id, now.into(), TASK_WINDOW, TASK_LOOP_THRESHOLD).await
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    if let Some(found) = task_loop {
+        return Ok(Some(Stuck::TaskLoop(found)));
+    }
+    let events = recent_events(pool, session_id, TOOL_WINDOW).await?;
+    let last = events.first();
+    if is_stagnant(
+        last,
+        Some(run_since),
+        STAGNATION_THRESHOLD.as_seconds_f64(),
+        &awake,
+    ) {
+        let baseline = last.map_or(run_since, |event| event.recorded_at.max(run_since));
+        return Ok(Some(Stuck::Stagnation {
+            seconds: awake(baseline),
+        }));
+    }
+    Ok(tool_loop(&events, TOOL_LOOP_THRESHOLD).map(Stuck::ToolLoop))
 }
 
 /// Whether `stuck` is quiet because the session waits (`LifecycleMonitor._parked_on_completion`,
-/// `src/gobby/agents/lifecycle_monitor.py:705-721`). A failed read counts as not waiting.
-pub async fn is_quiet(
-    _pool: &Pool,
-    _session_id: Uuid,
-    _stuck: &Stuck,
-    _now: DateTime<Utc>,
-) -> bool {
-    false
+/// `src/gobby/agents/lifecycle_monitor.py:705-721`): stagnation for any completion, a passive
+/// tool loop for an agent run. A failed read counts as not waiting.
+pub async fn is_quiet(pool: &Pool, session_id: Uuid, stuck: &Stuck, now: DateTime<Utc>) -> bool {
+    let waits = match stuck {
+        Stuck::Stagnation { .. } => awaits_completion(pool, session_id, now).await,
+        Stuck::ToolLoop(found) if found.passive_wait => {
+            has_active_agent_wait(pool, session_id).await
+        }
+        Stuck::ToolLoop(_) | Stuck::TaskLoop(_) => return false,
+    };
+    waits.unwrap_or_else(|error| {
+        tracing::warn!(
+            %session_id,
+            error_class = error.log_class(),
+            "Could not read a session's completion waits"
+        );
+        false
+    })
 }
 
 /// A task-loop finding: the details `StuckDetector.detect_task_loop` reports.
