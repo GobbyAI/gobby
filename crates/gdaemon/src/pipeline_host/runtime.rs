@@ -3,6 +3,7 @@ use std::sync::Arc;
 use gobby_agents::completion_wait::CompletionWaiter;
 use gobby_agents::messaging::Mailbox;
 use gobby_ai::llm::TextGenerationService;
+use gobby_core::family::FamilyContext;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::webhook_transport::Resolver;
 use gobby_pipelines::executions::{ExecutionStore, PipelineExecution};
@@ -71,7 +72,10 @@ pub struct PipelineRuntime {
 }
 
 impl PipelineRuntime {
-    pub fn native(pool: Arc<Pool>, ports: NativeRuntimePorts) -> Self {
+    /// Compose against the daemon's serving pool and shared completion waiter.
+    pub fn native(context: &FamilyContext, ports: NativeRuntimePorts) -> Option<Self> {
+        let pool = context.serve_pool()?;
+        let waiter = context.extension::<CompletionWaiter>()?;
         let machine = ports.run_services.machine_id;
         let sessions = NativePipelineSessions::new(
             Arc::clone(&pool),
@@ -88,8 +92,9 @@ impl PipelineRuntime {
             Some(compat) => tools.with_compat(compat),
             None => tools,
         };
-        Self::new(
+        Some(Self::new(
             Arc::clone(&pool),
+            waiter,
             RuntimePorts {
                 machine_id: machine,
                 system_session_id: ports.system_session_id,
@@ -109,11 +114,10 @@ impl PipelineRuntime {
                 events: ports.events,
                 webhooks: ports.webhooks,
             },
-        )
+        ))
     }
 
-    pub fn new(pool: Arc<Pool>, ports: RuntimePorts) -> Self {
-        let waiter = Arc::new(CompletionWaiter::default());
+    pub fn new(pool: Arc<Pool>, waiter: Arc<CompletionWaiter>, ports: RuntimePorts) -> Self {
         let delivery = Arc::new(Delivery {
             completions: ExecutionCompletions::new(
                 Arc::clone(&pool),
