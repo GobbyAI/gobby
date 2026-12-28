@@ -122,7 +122,8 @@ async fn store_binding(fixture: &Fixture, execution: Uuid, mark: &str) -> Result
     Ok(())
 }
 
-/// Wait until `count` other connections of this database wait for a lock.
+/// Wait until `count` other connections of this database wait for a lock. The pool's runtime role
+/// may read `pg_blocking_pids`, but not another connection's `wait_event_type`.
 async fn lock_waiters(tx: &tokio_postgres::Transaction<'_>, count: i64) -> Result<()> {
     tokio::time::timeout(EFFECT_BOUND, async {
         loop {
@@ -130,7 +131,8 @@ async fn lock_waiters(tx: &tokio_postgres::Transaction<'_>, count: i64) -> Resul
             let waiting: i64 = tx
                 .query_one(
                     "SELECT count(*) FROM pg_stat_activity
-                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                     WHERE datname = current_database()
+                       AND cardinality(pg_blocking_pids(pid)) > 0",
                     &[],
                 )
                 .await?
@@ -347,7 +349,7 @@ async fn a_release_that_commits_first_stops_the_issue() -> Result<()> {
     assert_eq!(refused.code().map(|code| code.code()), Some("42501"));
     let bindings: i64 = issuer
         .query_one(
-            "SELECT count(*) FROM gobby_agent_auth.principal_bindings WHERE agent_run_id = $1",
+            "SELECT count(*) FROM gobby_agent_auth.unrevoked_run_bindings($1)",
             &[&RUN],
         )
         .await?

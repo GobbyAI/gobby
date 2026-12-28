@@ -41,9 +41,10 @@ from tests.storage.test_postgres_agent_authorization import (
     RUNTIME_ROLE,
     AuthorizationFixture,
     authorization_fixture,
+    fresh_authorization_fixture,
 )
 
-__all__ = ["authorization_fixture"]
+__all__ = ["authorization_fixture", "fresh_authorization_fixture"]
 
 ManagedKind = Literal["agent_run", "tool_chat"]
 _OPERATOR_TOKEN = "operator-token"
@@ -625,10 +626,10 @@ def test_managed_refresh_rejects_force_revoked_binding(
 @pytest.mark.parametrize("ended", ["run", "session"])
 def test_managed_refresh_rejects_ended_owner_after_revoke(
     ended: str,
-    authorization_fixture: AuthorizationFixture,
+    fresh_authorization_fixture: AuthorizationFixture,
     tmp_path: Path,
 ) -> None:
-    fixture = authorization_fixture
+    fixture = fresh_authorization_fixture
     execution_id = fixture.agent_run_id
     manager = _manager(fixture, tmp_path / ended)
     try:
