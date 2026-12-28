@@ -567,45 +567,49 @@ fn serial_db_continue_releases_local_terminal_before_converting_its_identity() -
     })
 }
 
+async fn native_release_fixture(f: &Fixture) -> Result<(NativeObserve, Arc<ReleaseHost>, Value)> {
+    let context = json!({"parent_pid": 1234, "gobby_terminal_id": TRACKED});
+    let client = f.pool.get().await?;
+    client
+        .execute(
+            "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+            &[&SOURCE, &context],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                    project_id, session_id, locator, locator_key, host_epoch, process)
+                 VALUES ($1, 'native', 'gobby', 'live', 'observe-fixture', $2, $3, $4,
+                    '{\"host_terminal_id\":\"observe-pane\"}'::jsonb,
+                    'native:observe-host:observe-pane', 'observe-host',
+                    '{\"pgid\":1234,\"start_time\":1700000000}'::jsonb)",
+            &[&TRACKED, &LOCAL, &PROJECT, &SOURCE],
+        )
+        .await?;
+    let host = Arc::new(ReleaseHost::default());
+    let terminal = Arc::new(NativeObserveTerminal {
+        pool: f.pool.clone(),
+        terminals: SessionTerminals::with_host(f.pool.clone(), host.clone()),
+    });
+    let observe = NativeObserve::new(
+        f.pool.clone(),
+        LOCAL,
+        Arc::new(|| Arc::from(POLICY)),
+        f.home.path().to_owned(),
+        terminal,
+        f.broker.clone(),
+    );
+    Ok((observe, host, context))
+}
+
 #[test]
 fn serial_db_continue_requires_the_lease_that_released_the_terminal() -> Result<()> {
     run(async |f| {
         let caller = confined();
         let source = SOURCE.to_string();
         let project = PROJECT.to_string();
-        let context = json!({"parent_pid": 1234, "gobby_terminal_id": TRACKED});
-        let client = f.pool.get().await?;
-        client
-            .execute(
-                "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
-                &[&SOURCE, &context],
-            )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
-                    project_id, session_id, locator, locator_key, host_epoch, process)
-                 VALUES ($1, 'native', 'gobby', 'live', 'observe-fixture', $2, $3, $4,
-                    '{\"host_terminal_id\":\"observe-pane\"}'::jsonb,
-                    'native:observe-host:observe-pane', 'observe-host',
-                    '{\"pgid\":1234,\"start_time\":1700000000}'::jsonb)",
-                &[&TRACKED, &LOCAL, &PROJECT, &SOURCE],
-            )
-            .await?;
-        drop(client);
-        let host = Arc::new(ReleaseHost::default());
-        let terminal = Arc::new(NativeObserveTerminal {
-            pool: f.pool.clone(),
-            terminals: SessionTerminals::with_host(f.pool.clone(), host.clone()),
-        });
-        let observe = NativeObserve::new(
-            f.pool.clone(),
-            LOCAL,
-            Arc::new(|| Arc::from(POLICY)),
-            f.home.path().to_owned(),
-            terminal,
-            f.broker.clone(),
-        );
+        let (observe, host, context) = native_release_fixture(&f).await?;
         result(observe.release_source(&caller, &source).await)?;
         assert_eq!(host.kills.load(Ordering::SeqCst), 1);
 
@@ -662,6 +666,46 @@ fn serial_db_continue_requires_the_lease_that_released_the_terminal() -> Result<
 
 const TRACKED: Uuid = Uuid::from_u128(0x7418000000004000800000000000000a);
 const REPLACEMENT: Uuid = Uuid::from_u128(0x7418000000004000800000000000000b);
+
+#[test]
+fn serial_db_continue_refuses_an_older_exit_after_an_untracked_resume() -> Result<()> {
+    run(async |f| {
+        let caller = confined();
+        let source = SOURCE.to_string();
+        let project = PROJECT.to_string();
+        let (observe, host, _) = native_release_fixture(&f).await?;
+        result(observe.release_source(&caller, &source).await)?;
+        let kills_before_resume = host.kills.load(Ordering::SeqCst);
+        assert_eq!(kills_before_resume, 1);
+
+        let untracked = json!({"parent_pid": 5678});
+        let client = f.pool.get().await?;
+        client
+            .execute(
+                "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+                &[&SOURCE, &untracked],
+            )
+            .await?;
+        drop(client);
+
+        assert!(observe.release_source(&caller, &source).await.is_err());
+        let request = continuation(&source, &project, &source, Some(&source));
+        assert!(observe.continue_session(&caller, request).await.is_err());
+        assert_eq!(host.kills.load(Ordering::SeqCst), kills_before_resume);
+        let client = f.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT s.session_type, s.terminal_context, t.state FROM sessions s
+                 JOIN terminals t ON t.session_id = s.id WHERE s.id = $1 AND t.id = $2",
+                &[&SOURCE, &TRACKED],
+            )
+            .await?;
+        assert_eq!(row.get::<_, String>(0), "terminal");
+        assert_eq!(row.get::<_, Value>(1), untracked);
+        assert_eq!(row.get::<_, String>(2), "exited");
+        Ok(())
+    })
+}
 
 #[test]
 fn serial_db_binding_and_in_place_conversion_exclude_each_other() -> Result<()> {

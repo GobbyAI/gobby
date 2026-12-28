@@ -1,0 +1,367 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use gobby_chat::hosts::ports::HostPorts;
+use gobby_chat::lifecycle::{
+    LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
+    LifecyclePort, LifecycleSession, PromptDelivery,
+};
+use gobby_chat::store::{NewMessage, history, save};
+use gobby_chat::ws_heartbeat::{ChatRuntime, LiveConversation};
+use gobby_core::admission::{Admission, Caller};
+use gobby_core::family::websocket::{
+    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value, json};
+use tower::Service;
+
+use super::super::stored::StoredPorts;
+use super::*;
+use crate::chat_hosts::runtime::{ChatSessionReads, publish};
+use crate::websocket::broker::BroadcastBroker;
+
+struct Lifecycle;
+
+impl LifecyclePort for Lifecycle {
+    fn evaluate<'a>(
+        &'a self,
+        _: &'a LifecycleSession,
+        _: LifecycleEvent,
+        _: Map<String, Value>,
+        _: Instant,
+    ) -> LifecycleFuture<'a, LifecyclePass> {
+        Box::pin(async {
+            LifecyclePass {
+                decision: LifecycleDecision::NoDecision,
+                prompt_delivery: None,
+                plan_write: None,
+            }
+        })
+    }
+
+    fn acknowledge_prompt<'a>(
+        &'a self,
+        _: &'a mut PromptDelivery,
+        _: Instant,
+    ) -> LifecycleFuture<'a, std::result::Result<(), LifecycleError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(Default)]
+struct Frames(Mutex<Vec<Value>>);
+
+impl WsSender for Frames {
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, std::result::Result<(), WsSendRefused>> {
+        let result = match frame {
+            WsFrame::Text(text) => serde_json::from_str(&text)
+                .map(|value| self.0.lock().expect("fixture frames").push(value))
+                .map_err(|_| WsSendRefused),
+            WsFrame::Binary(_) => Err(WsSendRefused),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn close(&self, _: u16, _: String) -> BoxFut<'_, std::result::Result<(), WsSendRefused>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn session_detail(mut reads: Router, session: Uuid) -> Result<Value> {
+    let request = Request::builder()
+        .uri(format!("/api/sessions/{session}"))
+        .extension(Admission::Admitted(Caller::BreakGlass))
+        .body(Body::empty())?;
+    let response = reads.call(request).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+struct ChatFixture {
+    home: tempfile::TempDir,
+    ports: Arc<StoredPorts>,
+    runtime: Arc<ChatRuntime>,
+    reads: Router,
+    frames: Arc<Frames>,
+    connection: WsConnection,
+}
+
+impl ChatFixture {
+    fn new(pool: &Arc<Pool>) -> Result<Self> {
+        let home = tempfile::tempdir()?;
+        let files = home.path().join("files");
+        fs::create_dir(&files)?;
+        fs::write(home.path().join("machine_id"), MACHINE.to_string())?;
+        fs::write(
+            home.path().join("bootstrap.yaml"),
+            format!("datastore_mode: local\nfiles_home: {}\n", json!(files)),
+        )?;
+        let ports = Arc::new(stored::unpublished(pool.clone()));
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let parts = |extensions| ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(pool.clone()),
+            config: config.clone(),
+            home: home.path().to_owned(),
+            degraded: Default::default(),
+            config_publisher: config_publisher.clone(),
+            startup: None,
+            extensions,
+        };
+        let ctx = FamilyContext::new(parts(Extensions::default()));
+        let mut extensions = Extensions::default();
+        extensions.insert(Arc::new(Lifecycle) as Arc<dyn LifecyclePort>);
+        extensions.insert(BroadcastBroker::default());
+        let mut parts = parts(extensions);
+        publish(&ctx, &mut parts)?;
+        let ctx = FamilyContext::new(parts);
+        let runtime = ctx
+            .extension::<ChatRuntime>()
+            .context("native chat runtime")?;
+        let reads = ctx
+            .extension::<ChatSessionReads>()
+            .context("native Sessions reads")?
+            .0
+            .clone();
+        let frames = Arc::new(Frames::default());
+        let connection = WsConnection {
+            id: WsConnectionId::new(1),
+            caller: Caller::BreakGlass,
+            sender: frames.clone(),
+        };
+        Ok(Self {
+            home,
+            ports,
+            runtime,
+            reads,
+            frames,
+            connection,
+        })
+    }
+
+    async fn send(&self, kind: &'static str, conversation: &str) -> Result<Value> {
+        self.runtime
+            .handle(
+                &self.connection,
+                kind,
+                json!({"type": kind, "conversation_id": conversation, "session_id": conversation}),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("native {kind} frame failed"))?;
+        let messages = std::mem::take(&mut *self.frames.0.lock().expect("fixture frames"));
+        assert_eq!(messages.len(), 1, "{kind}: {messages:?}");
+        messages.into_iter().next().context("native reply")
+    }
+
+    async fn status(&self, session: Uuid) -> Result<Value> {
+        Ok(session_detail(self.reads.clone(), session).await?["session"]["status"].clone())
+    }
+
+    async fn attachment(
+        &self,
+        pool: &Pool,
+        conversation: &str,
+        project: Uuid,
+    ) -> Result<(Uuid, PathBuf)> {
+        let id = Uuid::new_v4();
+        let prefix = id.to_string();
+        let relative = format!(
+            "_personal/attachments/{project}/{}/{id}/note.txt",
+            &prefix[..2]
+        );
+        let path = self.home.path().join("files").join(&relative);
+        fs::create_dir_all(path.parent().context("attachment directory")?)?;
+        fs::write(&path, "fixture")?;
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO chat_attachments (id, machine_id, project_id, conversation_id, filename,
+                     mime_type, size_bytes, local_path, published)
+                 VALUES ($1, $2, $3, $4, 'note.txt', 'text/plain', 7, $5, TRUE)",
+                &[&id, &MACHINE, &project, &conversation, &relative],
+            )
+            .await?;
+        Ok((id, path))
+    }
+}
+
+async fn store_answer(pool: &Pool, conversation: &str, content: &str) -> Result<()> {
+    save(
+        pool,
+        &NewMessage {
+            conversation_id: conversation,
+            role: "assistant",
+            content,
+            seq: None,
+            tool_calls: None,
+            content_blocks: None,
+            metadata: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn websocket_clear_removes_stored_messages_before_marker_consumption() -> Result<()> {
+    database(async |pool| {
+        let target = target(CHAT);
+        let conversation = &target.conversation_id;
+        let other = OTHER_CHAT.to_string();
+        let chat = ChatFixture::new(&pool)?;
+        store_answer(&pool, conversation, "old answer").await?;
+        store_answer(&pool, &other, "other answer").await?;
+        let (attachment, path) = chat.attachment(&pool, conversation, PROJECT).await?;
+        let (_, other_path) = chat.attachment(&pool, &other, OTHER_PROJECT).await?;
+        assert_eq!(
+            chat.send("clear_chat", conversation).await?,
+            json!({"type": "chat_cleared", "conversation_id": conversation})
+        );
+        assert_eq!(chat.status(CHAT).await?, "completed");
+        assert_eq!(chat.status(OTHER_CHAT).await?, "active");
+
+        assert!(
+            !chat
+                .ports
+                .activate(&target, Some("wrong-provider-id"))
+                .await
+                .map_err(anyhow::Error::msg)?
+        );
+        let cleared = chat
+            .ports
+            .read(conversation, None)
+            .await
+            .map_err(anyhow::Error::msg)?
+            .context("retained cleared session")?;
+        assert_eq!(
+            cleared.cleared_external_id.as_deref(),
+            Some("first-provider-id")
+        );
+        assert!(
+            history(&pool, conversation, 0, 10)
+                .await?
+                .messages
+                .is_empty(),
+            "clear must erase persisted history before any activation consumes its marker"
+        );
+        assert_eq!(history(&pool, &other, 0, 10).await?.messages.len(), 1);
+        assert!(!path.try_exists()?);
+        assert_eq!(fs::read_to_string(other_path)?, "fixture");
+        let client = pool.get().await?;
+        assert!(
+            client
+                .query_opt(
+                    "SELECT id FROM chat_attachments WHERE id = $1",
+                    &[&attachment]
+                )
+                .await?
+                .is_none()
+        );
+        drop(client);
+        assert!(
+            chat.ports
+                .activate(&target, cleared.cleared_external_id.as_deref())
+                .await
+                .map_err(anyhow::Error::msg)?
+        );
+        store_answer(&pool, conversation, "new answer").await?;
+        assert_eq!(history(&pool, conversation, 0, 10).await?.messages.len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn websocket_clear_rolls_back_history_when_the_marker_write_fails() -> Result<()> {
+    database(async |pool| {
+        let conversation = CHAT.to_string();
+        let chat = ChatFixture::new(&pool)?;
+        store_answer(&pool, &conversation, "old answer").await?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(
+                "CREATE FUNCTION reject_clear_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'fixture refuses clear status'; END $$;
+                 CREATE TRIGGER reject_clear_fixture BEFORE UPDATE OF status ON sessions
+                 FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION reject_clear_fixture()",
+            )
+            .await?;
+        drop(client);
+
+        assert_eq!(
+            chat.send("clear_chat", &conversation).await?["type"],
+            "error"
+        );
+        assert_eq!(chat.status(CHAT).await?, "active");
+        let row = chat
+            .ports
+            .read(&conversation, None)
+            .await
+            .map_err(anyhow::Error::msg)?
+            .context("the original session remains")?;
+        assert!(row.cleared_external_id.is_none());
+        assert_eq!(
+            history(&pool, &conversation, 0, 10).await?.messages.len(),
+            1
+        );
+
+        let client = pool.get().await?;
+        client
+            .batch_execute("DROP TRIGGER reject_clear_fixture ON sessions")
+            .await?;
+        drop(client);
+        assert_eq!(
+            chat.send("clear_chat", &conversation).await?["type"],
+            "chat_cleared"
+        );
+        assert!(
+            history(&pool, &conversation, 0, 10)
+                .await?
+                .messages
+                .is_empty()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn websocket_delete_expires_live_and_historical_chats_and_keeps_history() -> Result<()> {
+    database(async |pool| {
+        let chat = ChatFixture::new(&pool)?;
+        let live = CHAT.to_string();
+        let historical = OTHER_CHAT.to_string();
+        store_answer(&pool, &live, "live answer").await?;
+        store_answer(&pool, &historical, "historical answer").await?;
+        chat.runtime.register_conversation(
+            live.clone(),
+            LiveConversation {
+                project_id: PROJECT.to_string(),
+                session_id: live.clone(),
+                last_activity: chrono::Utc::now(),
+            },
+        );
+        assert_eq!(
+            chat.send("delete_chat", &live).await?["type"],
+            "chat_deleted"
+        );
+        assert_eq!(
+            chat.send("delete_chat", &historical).await?["type"],
+            "chat_deleted"
+        );
+        assert_eq!(chat.status(CHAT).await?, "expired");
+        assert_eq!(chat.status(OTHER_CHAT).await?, "expired");
+        assert_eq!(history(&pool, &live, 0, 10).await?.messages.len(), 1);
+        assert_eq!(history(&pool, &historical, 0, 10).await?.messages.len(), 1);
+        Ok(())
+    })
+}

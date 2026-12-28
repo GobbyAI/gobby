@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::hook_handlers::test_support::with_hook_database_on_prepared;
 
 mod config;
+mod lifecycle;
 mod stored;
 
 const OWNER: Uuid = Uuid::from_u128(1);
