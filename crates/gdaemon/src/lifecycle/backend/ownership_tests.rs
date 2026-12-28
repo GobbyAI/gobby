@@ -827,7 +827,7 @@ async fn the_dream_reconcile_cut_requires_native_memory_http() -> anyhow::Result
     };
     use gobby_core::admission::{Admission, Caller};
     use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
-    use tower::ServiceExt;
+    use tower_service::Service;
 
     use crate::mcp::registry_hook::ServeMemory;
 
@@ -927,7 +927,7 @@ async fn the_dream_reconcile_cut_requires_native_memory_http() -> anyhow::Result
             );
             let reply = family
                 .router()
-                .oneshot(Request::from_parts(parts, body))
+                .call(Request::from_parts(parts, body))
                 .await?;
             assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
             let body = to_bytes(reply.into_body(), 1024).await?;
