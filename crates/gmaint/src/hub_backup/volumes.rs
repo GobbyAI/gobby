@@ -17,9 +17,6 @@ use crate::services::lock;
 
 const ARCHIVE_LIMIT: Duration = Duration::from_secs(3600);
 const CONTROL_LIMIT: Duration = Duration::from_secs(15);
-const STOP_LIMIT: Duration = Duration::from_secs(60);
-const STOP_GRACE_SECONDS: &str = "45";
-const RESTART_LIMIT: Duration = Duration::from_secs(120);
 #[cfg(unix)]
 const BYTES_LIMIT: u64 = 32 * 1024 * 1024 * 1024;
 #[cfg(unix)]
@@ -83,10 +80,18 @@ fn validate_inputs(volumes: &[&str], image: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Caller-resolved service limits, in whole positive seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct ColdServiceLimits {
+    pub stop_grace_seconds: u32,
+    pub restart_health_seconds: u32,
+}
+
 /// The caller's admitted, full Docker IDs for the managed hub services.
 pub struct VolumeServices<'a> {
     pub home: &'a Path,
     pub containers: &'a [&'a str],
+    pub limits: ColdServiceLimits,
 }
 
 /// Archives volumes while their services are cold, then restores the prior running set.
@@ -100,6 +105,9 @@ pub async fn capture_cold(
     cancel: &CancelSignal,
 ) -> io::Result<(Vec<ArtifactRecord>, Map<String, Value>)> {
     validate_inputs(volumes, image)?;
+    if services.limits.stop_grace_seconds == 0 || services.limits.restart_health_seconds == 0 {
+        return Err(invalid("cold volume service limits must be positive"));
+    }
     if volumes.is_empty() {
         return capture(docker, environment, root, volumes, image, cancel).await;
     }
@@ -121,6 +129,7 @@ pub async fn capture_cold(
         docker,
         environment,
         home: services.home,
+        limits: services.limits,
     };
     let lock = lock::acquire(
         services.home,
@@ -209,6 +218,7 @@ impl RestoreServices<'_> {
         let docker = self.control.docker.clone();
         let environment = self.control.environment.clone();
         let home = self.control.home.to_owned();
+        let limits = self.control.limits;
         let ids: Vec<_> = self.running.iter().map(|id| (*id).to_owned()).collect();
         // Retain the running stop through cancellation or abandonment of capture.
         let pending = self.stop.insert(tokio::spawn(async move {
@@ -216,6 +226,7 @@ impl RestoreServices<'_> {
                 docker: &docker,
                 environment: &environment,
                 home: &home,
+                limits,
             };
             let ids: Vec<_> = ids.iter().map(String::as_str).collect();
             control.stop(&ids).await
@@ -244,6 +255,7 @@ impl Drop for RestoreServices<'_> {
         let docker = self.control.docker.clone();
         let environment = self.control.environment.clone();
         let home = self.control.home.to_owned();
+        let limits = self.control.limits;
         let ids: Vec<_> = self.running.iter().map(|id| (*id).to_owned()).collect();
         let stop = self.stop.take();
         // Keep the service lock until the compensating restart finishes.
@@ -261,6 +273,7 @@ impl Drop for RestoreServices<'_> {
                 docker: &docker,
                 environment: &environment,
                 home: &home,
+                limits,
             };
             let ids: Vec<_> = ids.iter().map(String::as_str).collect();
             if let Err(error) = control.restart(&ids).await {
@@ -274,6 +287,7 @@ struct ServiceControl<'a> {
     docker: &'a Docker,
     environment: &'a ProviderEnvironment,
     home: &'a Path,
+    limits: ColdServiceLimits,
 }
 
 #[derive(Deserialize)]
@@ -324,15 +338,17 @@ impl ServiceControl<'_> {
     }
 
     async fn stop(&self, ids: &[&str]) -> io::Result<()> {
-        let mut args = vec!["stop", "-t", STOP_GRACE_SECONDS];
+        let grace = self.limits.stop_grace_seconds.to_string();
+        let limit = Duration::from_secs(u64::from(self.limits.stop_grace_seconds)) + CONTROL_LIMIT;
+        let mut args = vec!["stop", "-t", grace.as_str()];
         args.extend_from_slice(ids);
         let cancel = CancelSignal::new();
-        let Err(first) = self.run_with_limit(&args, STOP_LIMIT, &cancel).await else {
+        let Err(first) = self.run_with_limit(&args, limit, &cancel).await else {
             return Ok(());
         };
         // A failed client may leave the engine stopping containers. Wait on
         // a second bounded stop before attempting to start them again.
-        match self.run_with_limit(&args, STOP_LIMIT, &cancel).await {
+        match self.run_with_limit(&args, limit, &cancel).await {
             Ok(_) => Err(first),
             Err(retry) => Err(io::Error::new(
                 first.kind(),
@@ -367,7 +383,8 @@ impl ServiceControl<'_> {
         if !failed.is_empty() {
             return Err(io::Error::other(failed.join(". ")));
         }
-        tokio::time::timeout(RESTART_LIMIT, async {
+        let limit = Duration::from_secs(u64::from(self.limits.restart_health_seconds));
+        tokio::time::timeout(limit, async {
             loop {
                 let mut healthy = true;
                 for id in ids {

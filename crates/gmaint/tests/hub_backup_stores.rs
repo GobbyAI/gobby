@@ -22,6 +22,10 @@ const WAIT: Duration = Duration::from_secs(5);
 const API_KEY: &str = "fixture-qdrant-key";
 const REDIS_SECRET: &str = "fixture; redis secret !";
 const IMAGE: &str = "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+const SERVICE_LIMITS: volumes::ColdServiceLimits = volumes::ColdServiceLimits {
+    stop_grace_seconds: 12,
+    restart_health_seconds: 4,
+};
 
 fn tempdir() -> io::Result<TempDir> {
     // The backup opens every component without following links. macOS puts
@@ -193,7 +197,7 @@ ps)
     exit 0
     ;;
 stop)
-    [ "$#" = 4 ] && [ "$2" = -t ] && [ "$3" = 45 ] && [ "$4" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ] || exit 69
+    [ "$#" = 4 ] && [ "$2" = -t ] && [ "$3" = 12 ] && [ "$4" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ] || exit 69
     : > "$FIXTURE_ROOT/services-stopped"
     exit 0
     ;;
@@ -1057,6 +1061,7 @@ async fn cold_volume_capture_restarts_services_even_on_failure()
                 volumes::VolumeServices {
                     home: fake.root.path(),
                     containers: &[service.as_str()],
+                    limits: SERVICE_LIMITS,
                 },
                 &CancelSignal::new(),
             ),
@@ -1119,6 +1124,7 @@ async fn cold_volume_capture_refuses_an_unclean_stop() -> Result<(), Box<dyn std
             volumes::VolumeServices {
                 home: fake.root.path(),
                 containers: &[service.as_str()],
+                limits: SERVICE_LIMITS,
             },
             &CancelSignal::new(),
         ),
@@ -1139,6 +1145,45 @@ async fn cold_volume_capture_refuses_an_unclean_stop() -> Result<(), Box<dyn std
         "{calls}"
     );
     assert!(!fake.root.path().join("services-stopped").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_capture_refuses_zero_service_limits() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let fake = volume_fixture(b"before");
+    let service = "a".repeat(64);
+    fs::write(fake.root.path().join("service-id"), format!("{service}\n"))?;
+    let docker = Docker::find(&fake.environment).ok_or("fake Docker was not found")?;
+    for limits in [
+        volumes::ColdServiceLimits {
+            stop_grace_seconds: 0,
+            ..SERVICE_LIMITS
+        },
+        volumes::ColdServiceLimits {
+            restart_health_seconds: 0,
+            ..SERVICE_LIMITS
+        },
+    ] {
+        let error = volumes::capture_cold(
+            &docker,
+            &fake.environment,
+            root.path(),
+            &["fixture_data"],
+            IMAGE,
+            volumes::VolumeServices {
+                home: fake.root.path(),
+                containers: &[service.as_str()],
+                limits,
+            },
+            &CancelSignal::new(),
+        )
+        .await
+        .expect_err("zero cannot be a service time limit");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("positive"), "{error}");
+    }
+    assert!(!fake.root.path().join("docker-argv").exists());
     Ok(())
 }
 
@@ -1176,6 +1221,7 @@ async fn cancel_during_cold_volume_tar_still_restarts_services()
             volumes::VolumeServices {
                 home: fake.root.path(),
                 containers: &services,
+                limits: SERVICE_LIMITS,
             },
             &cancel,
         ),

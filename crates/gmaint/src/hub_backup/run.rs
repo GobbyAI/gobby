@@ -47,6 +47,7 @@ pub struct RunRequest<'a> {
     pub falkordb_save_limit: Duration,
     pub volumes: &'a [&'a str],
     pub volume_containers: &'a [&'a str],
+    pub volume_service_limits: volumes::ColdServiceLimits,
     pub images: VerificationImages<'a>,
 }
 
@@ -99,6 +100,7 @@ pub async fn run(
         volumes::VolumeServices {
             home: claim.gobby_home(),
             containers: request.volume_containers,
+            limits: request.volume_service_limits,
         },
         cancel,
     )
