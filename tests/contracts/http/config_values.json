@@ -292,6 +292,7 @@
         "communications": {
           "attachment_max_bytes": 65536,
           "auto_create_sessions": true,
+          "chat_stop_timeout_seconds": 30,
           "enabled": false,
           "operator_alert_channel": "",
           "webhook_base_url": "",
@@ -1489,6 +1490,7 @@
         "communications": {
           "attachment_max_bytes": 65536,
           "auto_create_sessions": true,
+          "chat_stop_timeout_seconds": 30,
           "enabled": false,
           "operator_alert_channel": "",
           "webhook_base_url": "",
