@@ -53,12 +53,7 @@ impl ChatResumeReader {
             let current_hash = policy_hash();
             observations.policy_mismatches = rows
                 .iter()
-                .filter(|row| {
-                    row.session_type == "web_chat"
-                        && row.sandbox_policy_hash.as_deref().is_some_and(|stored| {
-                            !stored.is_empty() && stored != current_hash.as_ref()
-                        })
-                })
+                .filter(|row| web_chat_policy_mismatch(row, &current_hash))
                 .map(|row| row.id)
                 .collect();
             observations
@@ -102,6 +97,15 @@ impl WebChatRead for ChatResumeReader {
                 .collect())
         })
     }
+}
+
+/// A web chat under an older policy needs a fresh provider thread.
+pub fn web_chat_policy_mismatch(row: &SessionRow, current_hash: &str) -> bool {
+    row.session_type == "web_chat"
+        && row
+            .sandbox_policy_hash
+            .as_deref()
+            .is_some_and(|stored| !stored.is_empty() && stored != current_hash)
 }
 
 fn active_sessions(runtime: &ChatRuntime, rows: &[SessionRow]) -> BTreeSet<Uuid> {

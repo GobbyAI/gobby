@@ -235,8 +235,16 @@ pub async fn register_web_chat_in(
     tx: &Transaction<'_>,
     registration: WebChatRegistration<'_>,
 ) -> Result<Uuid, TransactionError> {
+    register_web_chat_with_id_in(tx, Uuid::new_v4(), registration).await
+}
+
+/// Register the durable web chat under its already chosen conversation ID.
+pub async fn register_web_chat_with_id_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    registration: WebChatRegistration<'_>,
+) -> Result<Uuid, TransactionError> {
     let sequence = allocate_sequence(tx, registration.project_id).await?;
-    let id = Uuid::new_v4();
     let external = web_chat_bootstrap_id();
     tx.execute(
         "INSERT INTO sessions (id, external_id, machine_id, project_id, source, model,
@@ -263,8 +271,14 @@ pub async fn register_local_session_in(
     }
 }
 
-pub(crate) fn web_chat_bootstrap_id() -> String {
-    format!("web-chat-bootstrap:{}", Uuid::new_v4())
+const WEB_CHAT_BOOTSTRAP_PREFIX: &str = "web-chat-bootstrap:";
+
+pub fn web_chat_bootstrap_id() -> String {
+    format!("{WEB_CHAT_BOOTSTRAP_PREFIX}{}", Uuid::new_v4())
+}
+
+pub fn is_web_chat_bootstrap_id(id: &str) -> bool {
+    id.starts_with(WEB_CHAT_BOOTSTRAP_PREFIX)
 }
 
 /// Run a registration's whole transaction once more when its session row went while it waited

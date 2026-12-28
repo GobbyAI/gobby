@@ -11639,3 +11639,9 @@ The agents cut binds the native completion port once during startup, before fami
 - The operator approved refusing public plaintext HTTP as a difference from Python. Native requests use the exact configured origin and dial only addresses from the shared destination check. Public HTTPS and private HTTPS use certificate verification. Private plaintext HTTP warns once per endpoint and configuration without logging its URL or credentials.
 - Only an operator may set or unset an `api_base` leaf through the HTTP or MCP configuration patch. A denied patch applies none of its changes.
 - Before a native CLI chat can launch against a plaintext model endpoint, check its configured destination. Launch with a checked literal address or with a provider that pins its connection to the checked peer. Otherwise refuse the hostname before launching. The activation test must show that the refusal starts no process.
+
+### #27498 Native chat observation and continuation
+
+- Detach removes both the exact session message selector and the provider hook selector for that observation. Python left the hook selector subscribed. The socket's other subscriptions keep their own lifecycle.
+- An in-place continuation keeps the terminal's durable session UUID. A different destination has its own UUID and can use private fallback context for its next turn. That context expires on clear, delete, or a project switch.
+- The resume reply reports whether the continuation kept a provider thread. The next provider launch confirms whether it can resume that thread. If a named transcript is missing, Python first tries to restore it from its backup. Native continuation uses a fresh thread immediately, with the requested private fallback.
