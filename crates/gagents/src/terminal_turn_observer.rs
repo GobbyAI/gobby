@@ -98,6 +98,16 @@ impl TerminalTurnObserver for MediatedInterruptObserver {
             );
         }
     }
+
+    fn output_gap(&self, terminal_id: Uuid, attachment_id: Uuid) {
+        self.submit(
+            terminal_id,
+            Event::Output {
+                attachment_id,
+                text: None,
+            },
+        );
+    }
 }
 
 enum Event {
