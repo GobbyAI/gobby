@@ -28,15 +28,17 @@ use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use crate::executions::{
-    CompletionSubscriberStore, CreateExecution, ExecutionStatus, ExecutionStore, PipelineExecution,
-    StepStatus, StepUpdate, check_lease,
+    CompletionSubscriberStore, ExecutionStatus, ExecutionStore, PipelineExecution, StepStatus,
+    StepUpdate, check_lease,
 };
 use crate::executor::{
     Approved, BoxFuture, CompletionDelivery, ExecError, ExecuteRequest, Executor, PipelineLoader,
     PipelineSessions, execution_missing, python_json, token_refused,
 };
 use crate::model;
-use crate::render::input_refusal;
+
+mod scheduled;
+pub use scheduled::{LaunchLink, ScheduledPipeline};
 
 /// An agent run a cancel would stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,47 +290,8 @@ impl RunControl {
         request: RunRequest,
         reply: Option<oneshot::Sender<RunResult>>,
     ) -> Result<Uuid, RunStartError> {
-        let RunRequest {
-            name,
-            inputs,
-            project_id,
-            session_id,
-            continuation_prompt,
-            launcher,
-        } = request;
-        let pipeline = self.enabled(&name, project_id).await?;
-        if let Some(refusal) = input_refusal(&pipeline, &inputs) {
-            return Err(RunStartError::Inputs(refusal));
-        }
-        let execution = self
-            .store
-            .launch_execution(
-                CreateExecution {
-                    pipeline_name: name,
-                    inputs_json: Some(python_json(&Value::Object(inputs.clone()))),
-                    session_id,
-                    continuation_prompt,
-                    definition_json: Some(python_json(&pipeline)),
-                    project_id: Some(project_id),
-                    ..CreateExecution::default()
-                },
-                &launcher,
-            )
-            .await
-            .map_err(RunStartError::Storage)?;
-        // A cancel that came before this turn has settled the row, and the run then claims nothing.
-        let _turn = self.turn(execution.id).await;
-        self.store
-            .check_run_lease()
-            .map_err(RunStartError::Storage)?;
-        self.store_subscription(execution.id, session_id).await;
-        self.store
-            .check_run_lease()
-            .map_err(RunStartError::Storage)?;
-        let mut request = ExecuteRequest::new(pipeline, inputs, project_id, launcher);
-        request.session_id = session_id;
-        self.execute(execution.id, request, reply);
-        Ok(execution.id)
+        let prepared = self.prepare_launch(request).await?;
+        self.admit_launch(prepared, reply, None).await
     }
 
     /// Resumes a failed execution from its failure point, on the definition it was launched with.
@@ -511,7 +474,11 @@ impl RunControl {
         Ok(self.store.for_project(Some(execution.project_id)))
     }
 
-    async fn wait_for_run(&self, id: Uuid, finished: oneshot::Receiver<RunResult>) -> RunResult {
+    async fn wait_for_run(
+        &self,
+        id: Uuid,
+        finished: impl Future<Output = Result<RunResult, oneshot::error::RecvError>>,
+    ) -> RunResult {
         if let Ok(result) = finished.await {
             return result;
         }
@@ -733,7 +700,7 @@ impl RunControl {
                 && !FenceCapture::current_refused()
                 && store.check_run_lease().is_ok()
             {
-                fail_unfinished(&store, execution_id, &error.to_string()).await;
+                let _ = fail_unfinished(&store, execution_id, &error.to_string()).await;
             }
             if let Some(reply) = reply {
                 let _ = reply.send(result);
@@ -896,12 +863,16 @@ impl RunControl {
 
 /// Marks a run failed whose executor refused it before it could mark it itself. Best effort:
 /// what stays running is left to restart recovery.
-async fn fail_unfinished(store: &ExecutionStore, execution_id: Uuid, error: &str) {
-    let Ok(Some(row)) = store.get_execution(execution_id).await else {
-        return;
+async fn fail_unfinished(
+    store: &ExecutionStore,
+    execution_id: Uuid,
+    error: &str,
+) -> Result<(), DomainError> {
+    let Some(row) = store.get_execution(execution_id).await? else {
+        return Ok(());
     };
     if terminal(row.status) {
-        return;
+        return Ok(());
     }
     for step in store
         .get_steps_for_execution(execution_id)
@@ -918,7 +889,8 @@ async fn fail_unfinished(store: &ExecutionStore, execution_id: Uuid, error: &str
         }
     }
     let outputs = python_json(&json!({"error": error}));
-    let _ = store
+    store
         .fail_execution(execution_id, Some(&outputs), error)
-        .await;
+        .await?;
+    Ok(())
 }

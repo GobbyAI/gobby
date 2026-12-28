@@ -10,6 +10,9 @@ use crate::model::{ChildType, CronRun, CronRunChild};
 use crate::output_files::{OutputFiles, remove_outputs};
 use crate::write::write;
 
+mod pipelines;
+pub use pipelines::PipelineOccurrence;
+
 const COUNT_RUNNING: &str = "SELECT COUNT(*) FROM cron_runs
                  WHERE machine_id = $1 AND status IN ('pending', 'running')";
 

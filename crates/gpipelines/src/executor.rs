@@ -303,6 +303,10 @@ impl Executor {
         self.run(request, &epoch).await
     }
 
+    pub(crate) fn system_session_id(&self) -> Uuid {
+        self.system_session_id
+    }
+
     /// Close a pipeline's child session: only when it differs from the caller's and a
     /// session manager is set; failures are ignored (`pipeline_executor_events.py:81-105`).
     /// Exposed for the job runner's cancellation cleanup.

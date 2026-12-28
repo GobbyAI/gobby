@@ -2,17 +2,21 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::json::{CANONICAL, Json};
 use gobby_core::mcp::LauncherScope;
-use gobby_core::postgres_pool::{FenceCapture, Pool, RowError, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, RowError, Transaction, TransactionError};
 use gobby_runtime::{json as python_json, pystr};
 use serde_json::Value;
+use tokio::time::Instant;
 use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, ToSql};
 use uuid::Uuid;
+
+use crate::runs::LaunchLink;
 
 mod history;
 pub(crate) mod launch_scope;
@@ -361,66 +365,83 @@ impl ExecutionStore {
         &self,
         input: CreateExecution,
     ) -> Result<PipelineExecution, DomainError> {
-        self.insert_execution(input, None).await
+        self.insert_execution(input, None, None).await
     }
 
     pub(crate) async fn launch_execution(
         &self,
         input: CreateExecution,
         launcher: &LauncherScope,
+        link: Option<LaunchLink>,
     ) -> Result<PipelineExecution, DomainError> {
-        self.insert_execution(input, Some(launcher)).await
+        self.insert_execution(input, Some(launcher), link).await
     }
 
     async fn insert_execution(
         &self,
         input: CreateExecution,
         launcher: Option<&LauncherScope>,
+        link: Option<LaunchLink>,
     ) -> Result<PipelineExecution, DomainError> {
         let project_id = input
             .project_id
             .or(self.project_id)
             .ok_or_else(|| validation("project_id is required"))?;
-        let status = ExecutionStatus::Pending.as_str();
-        let row = self
-            .pool
-            .transaction(None, async |txn| {
-                self.check_run_lease().map_err(TxnError)?;
-                let scope = match (self.machine_id, launcher) {
-                    (Some(machine), Some(launcher)) => Some(
-                        launch_scope::for_insert(txn, &input, project_id, machine, launcher)
-                            .await?,
-                    ),
-                    _ => None,
-                };
-                self.check_run_lease().map_err(TxnError)?;
-                let row = txn
-                    .query_one(
-                        "INSERT INTO pipeline_executions (
+        let scheduled = link.is_some();
+        let status = if scheduled {
+            ExecutionStatus::Running
+        } else {
+            ExecutionStatus::Pending
+        }
+        .as_str();
+        let insert = async |txn: &Transaction<'_>| {
+            self.check_run_lease().map_err(TxnError)?;
+            let scope = match (self.machine_id, launcher) {
+                (Some(machine), Some(launcher)) => Some(
+                    launch_scope::for_insert(txn, &input, project_id, machine, launcher).await?,
+                ),
+                _ => None,
+            };
+            self.check_run_lease().map_err(TxnError)?;
+            let row = txn
+                .query_one(
+                    "INSERT INTO pipeline_executions (
                             id, pipeline_name, project_id, status, inputs_json,
                             session_id, parent_execution_id, continuation_prompt,
-                            definition_json, launch_scope
+                            definition_json, launch_scope, started_at
                          )
                          VALUES (gen_random_uuid(), $1, $2, $3, $4::text::jsonb,
-                                 $5, $6, $7, $8::text::jsonb, $9)
+                                 $5, $6, $7, $8::text::jsonb, $9,
+                                 CASE WHEN $3 = 'running' THEN statement_timestamp() END)
                          RETURNING *",
-                        &[
-                            &input.pipeline_name,
-                            &project_id,
-                            &status,
-                            &input.inputs_json,
-                            &input.session_id,
-                            &input.parent_execution_id,
-                            &input.continuation_prompt,
-                            &input.definition_json,
-                            &scope,
-                        ],
-                    )
-                    .await?;
-                Ok::<_, TxnError>(row)
-            })
-            .await
-            .map_err(|error: TxnError| error.0)?;
+                    &[
+                        &input.pipeline_name,
+                        &project_id,
+                        &status,
+                        &input.inputs_json,
+                        &input.session_id,
+                        &input.parent_execution_id,
+                        &input.continuation_prompt,
+                        &input.definition_json,
+                        &scope,
+                    ],
+                )
+                .await?;
+            if let Some(link) = link {
+                self.check_run_lease().map_err(TxnError)?;
+                link(txn, column(&row, "id").map_err(TxnError)?)
+                    .await
+                    .map_err(TxnError)?;
+            }
+            Ok::<_, TxnError>(row)
+        };
+        let row = if scheduled {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            Box::pin(self.pool.fenced_transaction_bounded(deadline, None, insert)).await
+        } else {
+            self.pool.transaction(None, insert).await
+        }
+        .map_err(|error: TxnError| error.0)?;
         PipelineExecution::from_row(&row)
     }
 

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::family::LeaseState;
+use gobby_core::write_fence::WriteFence;
 use gobby_cron::runs::Runs;
 use gobby_pipelines::executions::{ExecutionStatus, ExecutionStore};
 use gobby_pipelines::executor::{
@@ -24,21 +25,13 @@ use tokio::time::{interval, timeout};
 use uuid::Uuid;
 
 use super::{
-    CronBinding, CronLease, CronSettings, MAX_DOMAIN_OP_REQUEST_BYTES, cron_fixture, machine,
-    read_frame, recovered_lease, worker_binding, worker_link,
+    CronLease, CronSettings, MAX_DOMAIN_OP_REQUEST_BYTES, cron_fixture, machine, read_frame,
+    recovered_lease, worker_binding, worker_link,
 };
 use executor_support::{CHILD, Delivery, Loader, Log, SYSTEM, pipeline, renderer};
 
 const NAME: &str = "catalog-cron-pipeline";
 const BOUND: Duration = Duration::from_secs(10);
-
-// The tests compile against the old binding with its worker path intact. When
-// the real binding owns this method, remove this tests-first signature.
-impl CronBinding {
-    fn with_native_pipeline_control(self, _: Arc<RunControl>) -> Self {
-        self
-    }
-}
 
 struct Sessions {
     cron: Uuid,
@@ -76,6 +69,13 @@ impl PipelineSessions for Sessions {
                 parent_session_id: Some(request.parent_session_id),
             })
         })
+    }
+
+    fn register_cron(
+        &self,
+        request: RegisterSession,
+    ) -> BoxFuture<'_, Result<SessionRecord, String>> {
+        self.register(request)
     }
 
     fn mark_pipeline_agent_type(&self, _: Uuid) -> BoxFuture<'_, Result<(), String>> {
@@ -207,15 +207,15 @@ async fn exercise(id: &str, behavior: Behavior, child_status: Option<&str>) -> R
     let project = fixture.project;
     let machine_id = machine(&fixture).await?;
     let cron_session = Uuid::new_v4();
-    for (id, source) in [
-        (SYSTEM, "system"),
-        (cron_session, "cron"),
-        (CHILD, "pipeline"),
+    for (id, source, parent) in [
+        (SYSTEM, "system", None),
+        (cron_session, "cron", Some(SYSTEM)),
+        (CHILD, "pipeline", Some(cron_session)),
     ] {
         db.execute(
-            "INSERT INTO sessions (id, external_id, project_id, machine_id, source)
-             VALUES ($1, $2, $3, $4, $5)",
-            &[&id, &id.to_string(), &project, &machine_id, &source],
+            "INSERT INTO sessions (id, external_id, project_id, machine_id, source, parent_session_id)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[&id, &id.to_string(), &project, &machine_id, &source, &parent],
         )
         .await?;
     }
@@ -260,25 +260,29 @@ async fn exercise(id: &str, behavior: Behavior, child_status: Option<&str>) -> R
         proceed: Notify::new(),
     });
     let store = || ExecutionStore::new(Arc::clone(&fixture.pool), Some(project));
-    let executor = Executor::new(
-        store(),
-        renderer(),
-        Arc::new(ApprovalManager::new(store())),
-        command.clone(),
-        SYSTEM,
-    )
-    .with_sessions(sessions.clone())
-    .with_delivery(delivery.clone());
-    let control = Arc::new(RunControl::new(
-        Arc::clone(&fixture.pool),
-        RunPorts {
-            executor,
-            loader: loader.clone(),
-            sessions: sessions.clone(),
-            delivery,
-            host: Arc::new(Host),
-        },
-    ));
+    let build_control = || {
+        let executor = Executor::new(
+            store(),
+            renderer(),
+            Arc::new(ApprovalManager::new(store())),
+            command.clone(),
+            SYSTEM,
+        )
+        .with_sessions(sessions.clone())
+        .with_delivery(delivery.clone());
+        Arc::new(RunControl::new(
+            Arc::clone(&fixture.pool),
+            RunPorts {
+                machine_id,
+                executor,
+                loader: loader.clone(),
+                sessions: sessions.clone(),
+                delivery: delivery.clone(),
+                host: Arc::new(Host),
+            },
+        ))
+    };
+    let control = build_control();
     let (retire, _retiring) = mpsc::unbounded_channel();
     let (driver, exchange, mut peer) = worker_link(1, retire)?;
     let (_publish, worker) = watch::channel(Some(exchange));
@@ -300,27 +304,36 @@ async fn exercise(id: &str, behavior: Behavior, child_status: Option<&str>) -> R
             if behavior != Behavior::Approval && child_status.is_some() {
                 command.entered.notified().await;
                 let row = db.query_one(
-                    "SELECT r.pipeline_execution_id, r.status, p.status
+                    "SELECT r.pipeline_execution_id, r.status, p.status, p.launch_scope
                      FROM cron_runs r JOIN pipeline_executions p ON p.id = r.pipeline_execution_id
                      WHERE r.cron_job_id = $1 AND p.project_id = $2",
                     &[&job, &project],
                 ).await?;
                 assert_eq!(row.get::<_, &str>(1), "dispatched", "first step started before the cron link was committed");
                 assert_eq!(row.get::<_, &str>(2), "running");
+                assert_eq!(
+                    row.get::<_, Value>(3),
+                    json!({"kind": "no_request", "project_id": project,
+                           "machine_id": machine_id, "session_id": cron_session}),
+                );
                 let execution: Uuid = row.get(0);
                 if behavior == Behavior::Cancel {
                     control.cancel(execution, None).await?;
                 }
                 if behavior.loses_lease() {
-                    if behavior != Behavior::Superseded {
+                    if behavior == Behavior::Superseded {
+                        db.execute(
+                            "UPDATE deployment_runtime SET fencing_epoch = fencing_epoch + 1",
+                            &[],
+                        ).await?;
+                    } else {
+                        fixture.pool.revoke_fence();
                         authority.send_replace(LeaseState::Lost);
-                    }
-                    db.execute(
-                        "UPDATE deployment_runtime SET fencing_epoch = fencing_epoch + 1",
-                        &[],
-                    ).await?;
-                    if behavior == Behavior::LostAndRegained {
-                        authority.send_replace(LeaseState::Active);
+                        if behavior == Behavior::LostAndRegained {
+                            // Rebinding the same persisted epoch creates a new local lease.
+                            fixture.pool.rebind_fence(WriteFence::new("cron-job-fence", 1));
+                            authority.send_replace(LeaseState::Active);
+                        }
                     }
                     command.proceed.notify_one();
                     let mut poll = interval(Duration::from_millis(20));
@@ -374,8 +387,9 @@ async fn exercise(id: &str, behavior: Behavior, child_status: Option<&str>) -> R
         control.stop().await;
         // A successor sees the durable link even when the previous dispatcher
         // ended before learning the child outcome. This tick is not due again.
+        let recovered_control = build_control();
         let binding =
-            worker_binding(&fixture, worker).with_native_pipeline_control(Arc::clone(&control));
+            worker_binding(&fixture, worker).with_native_pipeline_control(recovered_control);
         let (successor, settings) = recovered_lease(machine_id, binding).await?;
         assert_eq!(tick_at_catalog_time(&successor, &settings).await?, 0);
         successor.stop(BOUND).await;

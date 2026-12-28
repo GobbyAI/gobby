@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use gobby_core::hub_identity::system_session_id;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_pipelines::executor::{BoxFuture, PipelineSessions, RegisterSession, SessionRecord};
 use gobby_sessions::hook_rows::{
@@ -32,6 +33,47 @@ impl NativePipelineSessions {
 
     fn belongs_here(&self, row: &SessionRow) -> bool {
         row.machine_id == self.machine && row.source == "pipeline"
+    }
+
+    async fn register_source(
+        &self,
+        request: RegisterSession,
+        source: &str,
+    ) -> Result<SessionRecord, String> {
+        if request.source != source {
+            return Err("Pipeline session source was refused".to_owned());
+        }
+        check_lease(&self.pool.effective_capture())?;
+        let rows = self.rows();
+        let id = rows
+            .register_session(HookRegistration {
+                external_id: &request.external_id,
+                source,
+                project_id: Some(request.project_id),
+                machine_id: Some(self.machine),
+                parent: RegistrationParent::Explicit(Some(request.parent_session_id)),
+                transcript_path: None,
+                git_branch: None,
+                project_path: None,
+                terminal_context: None,
+                workflow_name: None,
+                agent_depth: request.agent_depth,
+                sandbox_enabled: None,
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Pipeline session registration was refused".to_owned())?;
+        rows.get(id)
+            .await
+            .map_err(|error| error.to_string())?
+            .filter(|row| row.machine_id == self.machine && row.source == source)
+            .filter(|row| {
+                source != "cron"
+                    || (row.project_id == request.project_id
+                        && row.parent_session_id == Some(request.parent_session_id))
+            })
+            .map(record)
+            .ok_or_else(|| "Pipeline session is unavailable".to_owned())
     }
 }
 
@@ -86,36 +128,18 @@ impl PipelineSessions for NativePipelineSessions {
     }
 
     fn register(&self, request: RegisterSession) -> BoxFuture<'_, Result<SessionRecord, String>> {
+        Box::pin(self.register_source(request, "pipeline"))
+    }
+
+    fn register_cron(
+        &self,
+        request: RegisterSession,
+    ) -> BoxFuture<'_, Result<SessionRecord, String>> {
         Box::pin(async move {
-            if request.source != "pipeline" {
-                return Err("Pipeline session source was refused".to_owned());
+            if request.parent_session_id != system_session_id(self.machine) {
+                return Err("Cron session parent was refused".to_owned());
             }
-            check_lease(&self.pool.effective_capture())?;
-            let rows = self.rows();
-            let id = rows
-                .register_session(HookRegistration {
-                    external_id: &request.external_id,
-                    source: &request.source,
-                    project_id: Some(request.project_id),
-                    machine_id: Some(self.machine),
-                    parent: RegistrationParent::Explicit(Some(request.parent_session_id)),
-                    transcript_path: None,
-                    git_branch: None,
-                    project_path: None,
-                    terminal_context: None,
-                    workflow_name: None,
-                    agent_depth: request.agent_depth,
-                    sandbox_enabled: None,
-                })
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "Pipeline session registration was refused".to_owned())?;
-            rows.get(id)
-                .await
-                .map_err(|error| error.to_string())?
-                .filter(|row| self.belongs_here(row))
-                .map(record)
-                .ok_or_else(|| "Pipeline session is unavailable".to_owned())
+            self.register_source(request, "cron").await
         })
     }
 
