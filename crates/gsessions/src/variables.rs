@@ -669,7 +669,7 @@ pub async fn mark_pipeline_agent_type(
         .map_err(DomainError::internal)?;
     if !marked {
         return Err(DomainError::new(
-            DomainErrorClass::NotFound,
+            DomainErrorClass::Missing,
             "Pipeline session is unavailable",
         ));
     }
