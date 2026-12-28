@@ -3135,6 +3135,48 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:A1-RUNTIME -->
+- #25977 reads activation ledger. A1-RUNTIME's D106 approval is attestation
+  `24033496-a577-46ef-89a2-daf858558760` on
+  `e4970b4cdfc9a96e3a3880bd50326f15102bc0b1`. The delegated rows describe
+  the reviewed candidate's compiled routes. Keep the accepted A1 config
+  answers and decisions in `tests/contracts/a1_config_parity_waivers.json`
+  and the below-surface vectors in `tests/contracts/config_known_bad.json`.
+  D84 cites the exact public cases and native answers below.
+
+| A1 decision | Public v3 evidence |
+| --- | --- |
+| `a1-config.patch.body-parse-422` | no public row |
+| `a1-config.template-put.body-parse-422` | [`catalog_tpl_http_template_put_invalid`](../../tests/contracts/v3/catalog_tpl_http_template_put_invalid.json) |
+| `a1-config.import.body-parse-422` | no public row |
+| `a1-config.patch.validation-detail` | [`a1_config_patch_invalid`](../../tests/contracts/v3/a1_config_patch_invalid.json) |
+| `a1-config.template-put.validation-detail` | [`a1_config_template_put_candidate_422`](../../tests/contracts/v3/a1_config_template_put_candidate_422.json) |
+| `a1-config.import.validation-detail` | [`a1_config_import_candidate_422`](../../tests/contracts/v3/a1_config_import_candidate_422.json) |
+| `a1-config.template-put.strict-candidate` | no public row |
+| `a1-config.import.strict-candidate` | no public row |
+| `a1-config.template-put.yaml-error-text` | no public row |
+| `a1-config.import.yaml-error-text` | no public row |
+| `a1-config.template-put.yaml-limits` | no public row |
+| `a1-config.import.yaml-limits` | no public row |
+| `a1-config.template-put.yaml-large-numbers` | no public row |
+| `a1-config.import.yaml-large-numbers` | no public row |
+| `a1-config.patch.body-limit-413` | no public row |
+| `a1-config.template-put.body-limit-413` | no public row |
+| `a1-config.import.body-limit-413` | no public row |
+| `a1-config.export.body-limit-413` | no public row |
+| `a1-config.patch.timezone-names` | no public row |
+| `a1-config.template-put.timezone-names` | no public row |
+| `a1-config.import.timezone-names` | no public row |
+| `a1-config.values.read-failure` | no public row |
+| `a1-config.ui-settings.read-failure` | no public row |
+| `a1-config.tool-approvals.read-failure` | no public row |
+| `a1-config.per-key.field-limits` | no difference in the recorded composer interval ceiling case. Both reject 30.1 with the same typed 422. No public row shows Python accepting what native refuses. |
+
+The four B0 project-confinement entries cite `test_b0_read_differential.py`
+and D106 attestation `86048dbe-4b5d-4c4f-9cc4-4299d64fa130` on `5f4d18b8ab8e3ac274c0177fdb0b6c9695afc3e9`.
+The comments and dependency cases were materialized from the existing test's
+observed Python and native answers. Direct replay of those three v3 files is due
+after the cut. The task-detail case reuses the existing browser recording.
+
 <!-- gport:end debt:A1-RUNTIME -->
 
 ### A1-CONFIG: A1-CONFIG: config model, reads and writes (#21559 P5a)

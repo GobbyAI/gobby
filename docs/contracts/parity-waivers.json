@@ -434,6 +434,62 @@
       "behaviour": "A memory prompt override outside the rendered template subset (Decision 12), such as a `{% if %}` block, is refused with a validation-class error naming the template path before any model call, where Python renders it with full Jinja and completes. The command prints the refusal through Python's error renderer.",
       "decision": ".gobby/plans/memory-family.md#7.2",
       "replacement": "Overrides inside the rendered subset and the bundled templates render as before, and trigger admission responses are unchanged. The refusal names the template to fix."
+    },
+    {
+      "id": "tasks.http-detail.foreign-object",
+      "surface": "HTTP GET /api/tasks/{task_id}",
+      "behaviour": "A browser confined to one project can read the detail of a task in another project in Python. Case: `tests/contracts/v3/tasks_http_get_browser_cross_project.json`.",
+      "decision": "#25970",
+      "replacement": "HTTP 404 with {\"detail\":\"Not Found\"} for the foreign task."
+    },
+    {
+      "id": "tasks.http-comments.foreign-object",
+      "surface": "HTTP GET /api/tasks/{task_id}/comments",
+      "behaviour": "A browser confined to one project can list comments on a task in another project in Python. Case: `tests/contracts/v3/tasks_http_comments_list_browser_cross_project.json`.",
+      "decision": "#25970",
+      "replacement": "HTTP 404 with {\"detail\":\"Not Found\"} for the foreign task."
+    },
+    {
+      "id": "tasks.http-dependencies.foreign-root",
+      "surface": "HTTP GET /api/tasks/{task_id}/dependencies",
+      "behaviour": "A browser confined to one project can read dependencies rooted at a task in another project in Python. Case: `tests/contracts/v3/tasks_http_dependencies_foreign_browser_root.json`.",
+      "decision": "#25970",
+      "replacement": "HTTP 404 with {\"detail\":\"Not Found\"} for the foreign root."
+    },
+    {
+      "id": "tasks.http-dependencies.foreign-branch",
+      "surface": "HTTP GET /api/tasks/{task_id}/dependencies",
+      "behaviour": "Python includes foreign nodes reachable from a local root through dependency edges when the browser is confined to the local project. Case: `tests/contracts/v3/tasks_http_dependencies_foreign_browser_branch.json`.",
+      "decision": "#25970",
+      "replacement": "HTTP 200 with the local root and the locally reachable nodes. Foreign nodes and their incident edges are excluded before traversal."
+    },
+    {
+      "id": "a1-config.template-put.body-parse-422",
+      "surface": "HTTP PUT /api/config/template",
+      "behaviour": "Python answers a malformed body with FastAPI's validation list. Case: `tests/contracts/v3/catalog_tpl_http_template_put_invalid.json`.",
+      "decision": "#25968",
+      "replacement": "422 {\"detail\":\"invalid config document request\"}"
+    },
+    {
+      "id": "a1-config.patch.validation-detail",
+      "surface": "HTTP PATCH /api/config/values",
+      "behaviour": "Python's per-key 422 message is str(exc), which shows the refused input. Case: `tests/contracts/v3/a1_config_patch_invalid.json`.",
+      "decision": "#25968",
+      "replacement": "The same 422 with the message in the ConfigMutations._validation_detail form, which shows no input."
+    },
+    {
+      "id": "a1-config.template-put.validation-detail",
+      "surface": "HTTP PUT /api/config/template",
+      "behaviour": "Python's candidate 422 message is str(exc), which shows the refused input. Case: `tests/contracts/v3/a1_config_template_put_candidate_422.json`.",
+      "decision": "#25968",
+      "replacement": "The same 422 with the message in the ConfigMutations._validation_detail form, which shows no input."
+    },
+    {
+      "id": "a1-config.import.validation-detail",
+      "surface": "HTTP POST /api/config/import",
+      "behaviour": "Python's candidate 422 message is str(exc), which shows the refused input. Case: `tests/contracts/v3/a1_config_import_candidate_422.json`.",
+      "decision": "#25968",
+      "replacement": "The same 422 with the message in the ConfigMutations._validation_detail form, which shows no input."
     }
   ]
 }

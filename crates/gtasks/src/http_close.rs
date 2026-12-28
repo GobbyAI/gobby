@@ -212,22 +212,24 @@ async fn close_inner(
     let evaluator = handles.closure.as_deref().ok_or(Failure::Unavailable)?;
     // The SHA is checked first, for a closed task too.
     let short = match (&input.commit_sha, &root) {
-        (Some(given), Some(root)) => {
+        (Some(given), Some((root, _))) => {
             normalize_commit_sha(&DaemonGit::new(), FsPath::new(root), given)
                 .await
                 .map_err(|_| unresolved(given))?
         }
         _ => String::new(),
     };
-    let commit = input
-        .commit_sha
-        .as_deref()
-        .zip(root.as_deref())
-        .map(|(given, root)| ClosingCommit {
-            given,
-            short: &short,
-            root: FsPath::new(root),
-        });
+    let commit =
+        input
+            .commit_sha
+            .as_deref()
+            .zip(root.as_ref())
+            .map(|(given, (root, machine_id))| ClosingCommit {
+                given,
+                short: &short,
+                root: FsPath::new(root),
+                machine_id,
+            });
     let request = CloseRequest {
         task_id: task_id.clone(),
         session_id,
@@ -277,11 +279,11 @@ async fn checkout(
     client: &tokio_postgres::Client,
     project: &str,
     given: &str,
-) -> Result<String, Failure> {
+) -> Result<(String, String), Failure> {
     let home = handles.home.as_deref().ok_or(Failure::Unavailable)?;
     let machine = read_machine_id_from_home(home).map_err(internal)?;
     match require_root(client, project, &machine).await {
-        Ok(Ok(root)) => Ok(root),
+        Ok(Ok(root)) => Ok((root, machine)),
         Ok(Err(RootError::Sentinel(_))) => Err(unresolved(given)),
         Ok(Err(missing @ RootError::NotFound)) => Err(Failure::Detail(
             StatusCode::CONFLICT,

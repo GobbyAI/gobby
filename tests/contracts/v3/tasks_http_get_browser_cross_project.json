@@ -106,5 +106,15 @@
       "owner_session_ref": null
     }
   },
-  "mask": []
+  "mask": [],
+  "waiver": "tasks.http-detail.foreign-object",
+  "native_response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Not Found"
+    }
+  }
 }
