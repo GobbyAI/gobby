@@ -798,23 +798,52 @@ async fn recoverable_unterminated_mime_delivers_nonempty_html() {
     assert_eq!(message.content_type, "text/html");
 }
 
-#[tokio::test]
-async fn recoverable_mime_beyond_128_parts_prefers_late_plain_text() {
+fn mime_with_late_plain(html_parts: usize) -> String {
     let mut raw = String::from(
         "From: Alice <alice@example.test>\r\n\
          Message-ID: <recovered@example.test>\r\n\
          MIME-Version: 1.0\r\n\
          Content-Type: multipart/alternative; boundary=fixture\r\n\r\n",
     );
-    for _ in 0..129 {
+    for _ in 0..html_parts {
         raw.push_str("--fixture\r\nContent-Type: text/html\r\n\r\n<b>Earlier fallback</b>\r\n");
     }
     raw.push_str(
         "--fixture\r\nContent-Type: text/plain\r\n\r\nPreferred plain body\r\n--fixture--\r\n",
     );
+    raw
+}
+
+#[tokio::test]
+async fn recoverable_mime_beyond_128_parts_prefers_late_plain_text() {
+    let raw = mime_with_late_plain(129);
     let message = store_and_acknowledge_mime_mail(raw.as_bytes()).await;
     assert_eq!(message.content.trim_end(), "Preferred plain body");
     assert_eq!(message.content_type, "text/plain");
+}
+
+#[tokio::test]
+async fn mime_over_parser_budget_stays_unseen_without_blocking_ordinary_mail() {
+    let raw = mime_with_late_plain(1024);
+    let peer = Peer::start(false, &[(7, raw.as_bytes()), (8, SECOND)]).await;
+    let email = adapter(128 * 1024);
+    connect(&email, &peer).await;
+    let fixture = Fixture::new("email", json!({}), false);
+
+    let messages = poll(&email).await;
+    assert_eq!(message_ids(&messages), ["second@example.test"]);
+    let stored = fixture
+        .sink
+        .handle_inbound(CHANNEL, messages)
+        .await
+        .unwrap();
+    email.acknowledge(&stored).await.unwrap();
+    assert_eq!(peer.seen(), [8]);
+    assert!(
+        poll(&email).await.is_empty(),
+        "over-budget retry ended up stored"
+    );
+    assert_eq!(peer.seen(), [8]);
 }
 
 #[tokio::test]
