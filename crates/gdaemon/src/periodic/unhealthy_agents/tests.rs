@@ -29,6 +29,7 @@ use crate::lifecycle::worker_ops::tests::{
     Answer, FakeWorker, Loss, Rig, call_around_loss, leased_pool, rig,
 };
 use crate::periodic::natives::NativeContext;
+use crate::run_cleanup::RunCleanup;
 use crate::workspace_effects::owners::CoexistingOwners;
 
 const RUN: Uuid = Uuid::from_u128(0x5139_0001);
@@ -67,6 +68,7 @@ pub(crate) struct Inputs {
     pub(crate) armed: bool,
     pub(crate) family: bool,
     pub(crate) host: bool,
+    pub(crate) cleanup: bool,
     pub(crate) machine_id: bool,
     pub(crate) worker_ops: bool,
 }
@@ -77,6 +79,7 @@ impl Inputs {
         armed: true,
         family: true,
         host: true,
+        cleanup: true,
         machine_id: true,
         worker_ops: true,
     };
@@ -117,6 +120,9 @@ impl SweepLease {
         let mut extensions = Extensions::new();
         if inputs.host {
             extensions.insert(sweep_host());
+        }
+        if inputs.cleanup {
+            extensions.insert(RunCleanup);
         }
         if inputs.worker_ops {
             extensions.insert(WorkerOps::<WorkerLink>::new(watch::channel(None).1));
@@ -199,6 +205,13 @@ fn the_step_refuses_a_lease_missing_any_other_input() {
             "no sweep host",
             Inputs {
                 host: false,
+                ..Inputs::ALL
+            },
+        ),
+        (
+            "no run cleanup",
+            Inputs {
+                cleanup: false,
                 ..Inputs::ALL
             },
         ),

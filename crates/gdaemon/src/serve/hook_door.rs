@@ -176,6 +176,7 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             crate::unhealthy_ports::install(&mut parts.extensions);
+            crate::run_cleanup::install(&mut parts.extensions);
             crate::codex_window_code::install::install(&mut parts.extensions);
         }
     }
