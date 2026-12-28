@@ -10,6 +10,8 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 
 #[cfg(unix)]
+mod native_tool_ai;
+#[cfg(unix)]
 mod stop_confirmation;
 #[cfg(unix)]
 mod summary_cli;
