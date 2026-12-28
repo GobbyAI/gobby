@@ -96,6 +96,72 @@ fn restart_recovers_an_approved_undispatched_step_under_the_original_launcher() 
 }
 
 #[test]
+fn another_restart_recovers_a_claim_interrupted_before_step_dispatch() {
+    let Some(fx) = Fixture::new() else { return };
+    let (id, token, cutoff, original) = approve_without_dispatch(&fx);
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let events = executor_support::Events::hooked("pipeline_started", {
+        let reached = Arc::clone(&reached);
+        Arc::new(move |execution_id| {
+            let reached = Arc::clone(&reached);
+            Box::pin(async move {
+                assert_eq!(execution_id, id);
+                reached.notify_one();
+                std::future::pending::<()>().await;
+            })
+        })
+    });
+    let tools = Arc::new(Tools::default());
+    let live = steps(NAME, json!([tool_step("gate", "changed-tool")]));
+    let recovering = rig_with_events(
+        &fx,
+        std::slice::from_ref(&live),
+        Runner::new(),
+        Arc::clone(&tools),
+        local(),
+        Some(events),
+    );
+    assert!(
+        fx.run(recovering.control.recover_approved(id, cutoff))
+            .expect("first recovery admission")
+    );
+    fx.run(async { tokio::time::timeout(Duration::from_secs(10), reached.notified()).await })
+        .expect("recovery reached the event before step dispatch");
+    assert_eq!(fx.execution(id).unwrap().status, ExecutionStatus::Running);
+    assert_eq!(
+        step_states(&fx, id),
+        [("gate".to_owned(), StepStatus::Pending)]
+    );
+    assert!(tools.called.lock().unwrap().is_empty());
+    fx.run(recovering.control.stop());
+    assert!(!recovering.control.is_active(id));
+    assert_eq!(fx.execution(id).unwrap().status, ExecutionStatus::Running);
+    assert_eq!(
+        step_states(&fx, id),
+        [("gate".to_owned(), StepStatus::Pending)]
+    );
+    drop(recovering);
+
+    let next_cutoff = fx.query_one("SELECT clock_timestamp()", &[]).get(0);
+    let restarted = rig(&fx, live, Runner::new(), Arc::clone(&tools));
+    assert!(
+        fx.run(restarted.control.recover_approved(id, next_cutoff))
+            .expect("recover the durable claim that never dispatched")
+    );
+    until(&fx, "the recovered execution finishes", || {
+        fx.execution(id).unwrap().status == ExecutionStatus::Completed
+    });
+    assert_eq!(*tools.called.lock().unwrap(), ["original-tool"]);
+    assert_eq!(*tools.launchers.lock().unwrap(), [(id, original)]);
+    fx.run(
+        restarted
+            .control
+            .approve(&token, None, LauncherScope::unbound()),
+    )
+    .expect_err("the second restart must not revive a consumed token");
+}
+
+#[test]
 fn restart_refuses_an_approved_continuation_without_persisted_authority() {
     let Some(fx) = Fixture::new() else { return };
     let (id, _, cutoff, _) = approve_without_dispatch(&fx);

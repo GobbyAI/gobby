@@ -191,6 +191,17 @@ fn rig_with(
     tools: Arc<Tools>,
     host: Host,
 ) -> Rig {
+    rig_with_events(fx, definitions, runner, tools, host, None)
+}
+
+fn rig_with_events(
+    fx: &Fixture,
+    definitions: &[Value],
+    runner: Arc<Runner>,
+    tools: Arc<Tools>,
+    host: Host,
+    events: Option<Arc<executor_support::Events>>,
+) -> Rig {
     let loader = Loader::with(definitions);
     let sessions = Arc::new(Sessions {
         found: Some(LIVE_CHILD),
@@ -206,6 +217,10 @@ fn rig_with(
         .with_sessions(sessions.clone())
         .with_delivery(delivery.clone())
         .with_tool_host(tools);
+    let executor = match events {
+        Some(events) => executor.with_events(events),
+        None => executor,
+    };
     let ports = RunPorts {
         machine_id: MACHINE,
         executor,
