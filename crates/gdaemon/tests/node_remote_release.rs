@@ -349,7 +349,7 @@ async fn a_release_that_commits_first_stops_the_issue() -> Result<()> {
     assert_eq!(refused.code().map(|code| code.code()), Some("42501"));
     let bindings: i64 = issuer
         .query_one(
-            "SELECT count(*) FROM gobby_agent_auth.principal_bindings WHERE agent_run_id = $1",
+            "SELECT count(*) FROM gobby_agent_auth.unrevoked_run_bindings($1)",
             &[&RUN],
         )
         .await?
