@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const GROUP: &str = "session-expire";
 const STEP: &str = "prune-startup-marks";
+const THREAD_HOST_STEP: &str = "prune-thread-hosts";
 const LAZY_URL: &str = "postgresql://127.0.0.1:1/startup_marks_test";
 const TOKEN: &str = "0123456789abcdef";
 const ANCHOR_SECS: u64 = 1_769_817_600; // 2026-01-31 00:00:00 UTC
@@ -89,7 +90,7 @@ async fn prune_startup_marks_binds_at_the_worker_slot() -> Result<()> {
         == [
             ("retire-hook-effects", true),
             (STEP, true),
-            ("prune-thread-hosts", false),
+            (THREAD_HOST_STEP, true),
         ]));
     assert_eq!(
         slots
@@ -313,8 +314,161 @@ fn prune_startup_marks_warns_and_continues_after_store_failure() -> Result<()> {
         assert!(
             step_owners(&expiry_group(registry.groups())?)
                 .windows(2)
-                .any(|window| window == [(STEP, true), ("prune-thread-hosts", false)])
+                .any(|window| window == [(STEP, true), (THREAD_HOST_STEP, true)])
         );
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn prune_thread_hosts_owns_the_existing_slot_only_on_a_native_hub() -> Result<()> {
+    let base = expiry_group(crate::periodic::steps::groups())?;
+    let base_slots = step_owners(&base);
+    let expected_order: Vec<_> = base_slots.iter().map(|(name, _)| *name).collect();
+    for (hub, backend, native) in [
+        (true, RouteBackend::Native, true),
+        (true, RouteBackend::Proxy, false),
+        (true, RouteBackend::Compare, false),
+        (false, RouteBackend::Native, false),
+    ] {
+        let (registry, _) = bind(LAZY_URL, hub, backend)?;
+        let group = expiry_group(registry.groups())?;
+        let slots = step_owners(&group);
+        assert_eq!(group.cadence, base.cadence);
+        assert_eq!(
+            slots.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            expected_order
+        );
+        assert_eq!(
+            slots
+                .into_iter()
+                .filter(|(name, _)| *name == THREAD_HOST_STEP)
+                .collect::<Vec<_>>(),
+            [(THREAD_HOST_STEP, native)],
+            "hub={hub} {backend:?}"
+        );
+        assert_eq!(registry.native(THREAD_HOST_STEP).is_some(), native);
+        assert_eq!(
+            registry
+                .advertised_natives(1)
+                .iter()
+                .filter(|name| name.as_str() == THREAD_HOST_STEP)
+                .count(),
+            usize::from(native)
+        );
+    }
+    Ok(())
+}
+
+fn seed_thread_hosts(admin: &mut postgres::Client) -> Result<()> {
+    admin.batch_execute(
+        "CREATE TABLE codex_thread_hosts (
+             machine_id text NOT NULL,
+             external_id text PRIMARY KEY,
+             seen_at timestamptz NOT NULL
+         );
+         CREATE TABLE sessions (
+             machine_id text NOT NULL,
+             external_id text NOT NULL,
+             source text NOT NULL,
+             session_type text NOT NULL,
+             status text NOT NULL
+         );
+         GRANT SELECT, DELETE ON codex_thread_hosts TO gobby_daemon_runtime;
+         GRANT SELECT ON sessions TO gobby_daemon_runtime;
+         INSERT INTO codex_thread_hosts VALUES
+             ('one', 'orphan',       '2026-01-23 23:59:59.999999+00'),
+             ('one', 'cutoff',       '2026-01-24 00:00:00+00'),
+             ('one', 'fresh',        '2026-01-24 00:00:00.000001+00'),
+             ('one', 'live',         '2026-01-23 00:00:00+00'),
+             ('two', 'cross-machine','2026-01-23 00:00:00+00'),
+             ('one', 'ended',        '2026-01-23 00:00:00+00'),
+             ('one', 'non-terminal', '2026-01-23 00:00:00+00'),
+             ('two', 'other-source', '2026-01-23 00:00:00+00');
+         INSERT INTO sessions VALUES
+             ('one', 'live',          'codex',  'terminal', 'waiting'),
+             ('one', 'cross-machine', 'codex',  'terminal', 'active'),
+             ('one', 'ended',         'codex',  'terminal', 'completed'),
+             ('one', 'non-terminal',  'codex',  'web',      'active'),
+             ('two', 'other-source',  'claude', 'terminal', 'active');",
+    )?;
+    Ok(())
+}
+
+fn thread_hosts(admin: &mut postgres::Client) -> Result<Vec<String>> {
+    Ok(admin
+        .query(
+            "SELECT external_id FROM codex_thread_hosts ORDER BY external_id",
+            &[],
+        )?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
+#[test]
+fn prune_thread_hosts_uses_the_attempt_cutoff_and_live_codex_terminal_guard() -> Result<()> {
+    with_bound_pruner(|admin, runtime, registry, _| {
+        let step = registry
+            .native(THREAD_HOST_STEP)
+            .context("native thread-host prune")?;
+        seed_thread_hosts(admin)?;
+        let outcome = execute(runtime, &step);
+        assert!(outcome.ok, "{outcome:?}");
+        assert_eq!(thread_hosts(admin)?, ["cutoff", "fresh", "live"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn prune_thread_hosts_preserves_rows_after_lease_loss_or_replacement() -> Result<()> {
+    with_bound_pruner(|admin, runtime, registry, pool| {
+        let step = registry
+            .native(THREAD_HOST_STEP)
+            .context("native thread-host prune")?;
+        seed_thread_hosts(admin)?;
+        let before = thread_hosts(admin)?;
+        admin.execute("UPDATE deployment_runtime SET fencing_epoch = 2", &[])?;
+        let outcome = execute(runtime, &step);
+        assert!(!outcome.ok, "replaced authority: {outcome:?}");
+        assert_eq!(thread_hosts(admin)?, before);
+
+        admin.execute("UPDATE deployment_runtime SET fencing_epoch = 1", &[])?;
+        pool.revoke_fence();
+        let outcome = execute(runtime, &step);
+        assert!(!outcome.ok, "revoked authority: {outcome:?}");
+        assert_eq!(thread_hosts(admin)?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn prune_thread_hosts_failure_leaves_later_expiry_eligible() -> Result<()> {
+    with_bound_pruner(|admin, runtime, registry, _| {
+        let step = registry
+            .native(THREAD_HOST_STEP)
+            .context("native thread-host prune")?;
+        seed_thread_hosts(admin)?;
+        let before = thread_hosts(admin)?;
+        admin.batch_execute(
+            "CREATE FUNCTION reject_thread_host_prune() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'thread-host-prune-private-sentinel'; END;
+             $$;
+             CREATE TRIGGER reject_thread_host_prune BEFORE DELETE ON codex_thread_hosts
+                 FOR EACH STATEMENT EXECUTE FUNCTION reject_thread_host_prune();",
+        )?;
+        let (outcome, log) = execute_with_log(runtime, &step)?;
+        assert!(outcome.ok && outcome.error.is_none(), "{outcome:?}");
+        assert_eq!(thread_hosts(admin)?, before);
+        assert!(log.contains("WARN"), "{log}");
+        assert!(!log.contains("thread-host-prune-private-sentinel"), "{log}");
+        let group = expiry_group(registry.groups())?;
+        assert_eq!(
+            group.native_error_rule(THREAD_HOST_STEP),
+            Some((true, "expire-pass"))
+        );
+        assert!(step_owners(&group).windows(2).any(|window| window
+            == [(THREAD_HOST_STEP, true), ("expire-empty-sessions", true)]));
         Ok(())
     })
 }
