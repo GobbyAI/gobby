@@ -1,5 +1,5 @@
 //! Lease-owned replacements for the hooks family's receipt retention and the expiry group's
-//! hook-effect retirement and startup-mark pruning worker steps.
+//! hook-effect retirement, startup-mark pruning and Codex thread-host pruning worker steps.
 //!
 //! These steps run the SQL already ported in `gobby_ingress::maintenance` through the admitted
 //! serve pool under the lease fence, at the lease's clock.
@@ -13,7 +13,7 @@ use gobby_core::periodic::{
     AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
 };
 use gobby_ingress::maintenance::{
-    HOOK_RECEIPT_PRUNE_MAX_ENTRIES, prune_hook_receipts, prune_startup_marks,
+    HOOK_RECEIPT_PRUNE_MAX_ENTRIES, prune_hook_receipts, prune_startup_marks, prune_thread_hosts,
     retire_expired_session_hook_effects,
 };
 
@@ -22,6 +22,7 @@ use crate::periodic::run_lease::RunLease;
 pub(super) const RECEIPT_RETENTION: &str = "hook-receipt-retention";
 pub(super) const RETIRE_HOOK_EFFECTS: &str = "retire-hook-effects";
 pub(super) const PRUNE_STARTUP_MARKS: &str = "prune-startup-marks";
+pub(super) const PRUNE_THREAD_HOSTS: &str = "prune-thread-hosts";
 pub(super) const CUT: &str = "CP-WAVE4-CUT";
 
 /// Accepts only [`CUT`]. It adds no second switch: the hooks family's Native mode is the
@@ -35,6 +36,7 @@ enum Kind {
     ReceiptRetention,
     RetireEffects,
     PruneStartupMarks,
+    PruneThreadHosts,
 }
 
 pub(super) fn receipt_retention(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
@@ -47,6 +49,10 @@ pub(super) fn retire_effects(context: &NativeContext<'_>) -> io::Result<Arc<dyn 
 
 pub(super) fn startup_marks(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     build(context, Kind::PruneStartupMarks)
+}
+
+pub(super) fn thread_hosts(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+    build(context, Kind::PruneThreadHosts)
 }
 
 fn build(context: &NativeContext<'_>, kind: Kind) -> io::Result<Arc<dyn NativeStep>> {
@@ -120,6 +126,15 @@ impl NativeStep for HookMaintenance {
                         tracing::warn!(
                             target: "gobby.daemon",
                             "Failed to prune unconsumed session startup marks"
+                        );
+                    }
+                    None
+                }
+                Kind::PruneThreadHosts => {
+                    if prune_thread_hosts(pool, now).await.is_err() {
+                        tracing::warn!(
+                            target: "gobby.daemon",
+                            "Failed to prune stale Codex thread registrations"
                         );
                     }
                     None
