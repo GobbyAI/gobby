@@ -34,6 +34,8 @@ use uuid::Uuid;
 
 #[path = "mcp_external_dispatch/remote.rs"]
 mod remote;
+#[path = "mcp_external_dispatch/resource.rs"]
+mod resource;
 
 const PROJECT: Uuid = Uuid::from_u128(901);
 const FOREIGN: Uuid = Uuid::from_u128(902);
