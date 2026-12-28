@@ -355,6 +355,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
             "session_start",
             "session_start_response",
             "stop",
+            "test_speech",
             "tool",
             "tool_attribution",
             "turns",
