@@ -371,9 +371,10 @@ impl ProcessLiveness for NoTerminal {
 }
 
 #[cfg(unix)]
-fn check_family_warning<F: std::future::Future<Output = ()>>(
+fn assert_family_warning<F: std::future::Future<Output = ()>>(
     test: &str,
     message: &str,
+    excluded: &[&str],
     exercise: impl FnOnce(std::path::PathBuf) -> F,
 ) {
     const CHILD_HOME: &str = "GOBBY_LOGGING_TEST_FAMILY_CHILD_HOME";
@@ -404,16 +405,19 @@ fn check_family_warning<F: std::future::Future<Output = ()>>(
     for file in ["daemon.log", "errors.log"] {
         let log = read(&home.path().join("logs"), file);
         assert_eq!(log.matches(message).count(), 1, "{message} in {file}");
-        assert!(!log.contains("missing-log-fixture-backup.jsonl"));
+        for &text in excluded {
+            assert!(!log.contains(text), "{text} reached {file}");
+        }
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn project_files_home_warning_reaches_daemon_logs() {
-    check_family_warning(
+    assert_family_warning(
         "logging::tests::routing::project_files_home_warning_reaches_daemon_logs",
         "USER.md refused: files_home is not configured",
+        &[],
         |home| async move {
             assert_eq!(
                 gobby_projects::user_document::read_user_profile(&home).await,
@@ -424,11 +428,13 @@ fn project_files_home_warning_reaches_daemon_logs() {
 }
 
 #[cfg(unix)]
-async fn exercise_memory_restore_warning(home: std::path::PathBuf) {
+async fn exercise_memory_restore_warning(
+    home: std::path::PathBuf,
+) -> Result<usize, gobby_memory::BackupFixtureError> {
     use gobby_core::family::{ContextParts, Extensions, FamilyContext};
     use gobby_core::postgres_pool::{Pool, PoolSettings};
     use gobby_core::route_family::RouteFamily;
-    use gobby_memory::{BackupFixtureError, MemoryFamily};
+    use gobby_memory::MemoryFamily;
 
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -461,21 +467,83 @@ async fn exercise_memory_restore_warning(home: std::path::PathBuf) {
     RouteFamily::<()>::start(&memory, &context)
         .await
         .expect("start isolated memory fixture");
-    assert_eq!(
-        memory
-            .restore_file_fixture(&home.join("missing-log-fixture-backup.jsonl"))
-            .await,
-        Err(BackupFixtureError::Failed)
-    );
+    memory
+        .restore_file_fixture(&home.join("missing-log-fixture-backup.jsonl"))
+        .await
 }
 
 #[cfg(unix)]
 #[test]
 fn memory_restore_warning_reaches_daemon_logs() {
-    check_family_warning(
+    assert_family_warning(
         "logging::tests::routing::memory_restore_warning_reaches_daemon_logs",
         "Memory backup restore failed",
-        exercise_memory_restore_warning,
+        &["missing-log-fixture-backup.jsonl"],
+        |home| async {
+            assert_eq!(
+                exercise_memory_restore_warning(home).await,
+                Err(gobby_memory::BackupFixtureError::Failed)
+            );
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn code_graph_adoption_warning_reaches_daemon_logs() {
+    const MALFORMED: &str = "untrusted-graph-project-marker";
+    assert_family_warning(
+        "logging::tests::routing::code_graph_adoption_warning_reaches_daemon_logs",
+        "Skipped 1 graph project id(s) that are not canonical UUIDs",
+        &[MALFORMED],
+        |_| async {
+            tokio::task::spawn_blocking(|| {
+                use gobby_code::node::hub::job_maintenance::adopt_unknown_graph_projects;
+                use gobby_test_support::database::start_run_database;
+                use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+
+                let url = database_url_for_tests().expect("isolated test hub URL");
+                let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+                    .expect("verify isolated test hub");
+                let database = start_run_database(&guard).expect("isolated run database");
+                let mut conn =
+                    gobby_core::postgres::connect_readwrite_without_grant(database.url())
+                        .expect("connect to isolated run database");
+                let adopted = adopt_unknown_graph_projects(&mut conn, &[MALFORMED.to_owned()]);
+                drop(conn);
+                database.teardown().expect("drop isolated run database");
+                assert!(
+                    adopted
+                        .expect("ignore the malformed graph project ID")
+                        .is_empty()
+                );
+            })
+            .await
+            .expect("complete graph project adoption");
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn code_index_breaker_warning_reaches_daemon_logs() {
+    const NAME: &str = "untrusted-breaker-name-marker";
+    const OPERATION: &str = "untrusted-breaker-operation-marker";
+    assert_family_warning(
+        "logging::tests::routing::code_index_breaker_warning_reaches_daemon_logs",
+        "breaker open",
+        &[NAME, OPERATION],
+        |_| async {
+            use gobby_codeindex::jobs::breaker::{BreakerLimits, BreakerState, SyncCircuitBreaker};
+
+            let limits = BreakerLimits {
+                failure_threshold: 1,
+                ..BreakerLimits::default()
+            };
+            let mut breaker = SyncCircuitBreaker::new(NAME, "fixture", OPERATION, limits);
+            breaker.record_failure();
+            assert_eq!(breaker.state(), BreakerState::Open);
+        },
     );
 }
 
