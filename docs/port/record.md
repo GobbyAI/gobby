@@ -11318,3 +11318,5 @@ Before activating the native graph queue alongside Memory routes, verify that a 
 Native invalidate reports a safe `graph_error` when a configured graph credential cannot be resolved or the graph clear fails. It omits the graph success count in those cases and reports independently completed stores and cross-reference work. Before switching to Native, verify that the live graph credential resolves from the published configuration. A configured graph with an unresolved credential leaves startup recovery pending.
 
 Python dream status returns the stored run options and exposes the saved planner profile and candidates on Rust-written runs, while Rust omits the internal `_admitted_planner` field from public dream responses.
+
+Native memory reads over REST still depend on Python for verified Session caller context until #27503 lands.

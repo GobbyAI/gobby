@@ -142,6 +142,9 @@ async fn call(
         return write(memory, tool, context, arguments).await;
     }
     let reply = match tool {
+        "get_related_memories" | "search_knowledge_graph" => {
+            return memory.dispatch_mem2_read(tool, context, arguments).await;
+        }
         // These take the whole verified context, not only the caller's project.
         "get_memory"
         | "review_task_memories"
@@ -153,9 +156,6 @@ async fn call(
                 .read_tool_fixture(tool, context.project_id.as_deref(), arguments)
                 .await
         }
-        // The graph and index tools are not connected here yet, whether or not records are
-        // bound: their handlers need a family context. They stay on Proxy at activation until
-        // they are connected.
         _ => None,
     };
     reply.ok_or_else(inactive)
