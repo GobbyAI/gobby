@@ -342,6 +342,35 @@ esac
                     .is_err()
             );
 
+            let pid_file = fixture.path("gobby.pid");
+            fs::write(fixture.path("allow-pid-only"), [])?;
+            timeout(WAIT, async {
+                while !pid_file.is_file() {
+                    assert!(
+                        !pending.is_finished(),
+                        "start returned before the PID-only phase"
+                    );
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            assert!(matches!(
+                gobby_core::pid_file::probe_daemon_lock(&pid_file)?,
+                gobby_core::pid_file::ProbeState::LiveReservation
+            ));
+            assert!(
+                timeout(Duration::from_millis(150), &mut pending)
+                    .await
+                    .is_err(),
+                "start returned with only the child PID"
+            );
+            assert!(
+                timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err(),
+                "start probed readiness before the child adopted the reservation"
+            );
+
             fs::write(fixture.path("allow-record"), [])?;
             answer(&listener, false).await?;
             assert!(fixture.path("gobby.pid").is_file());
@@ -451,6 +480,7 @@ esac
         ensure!(home.join("fixture-start-home").is_file());
         ensure!(std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"));
         let deadline = Instant::now() + 2 * WAIT;
+        let pid_file = home.join("gobby.pid");
         while !home.join("allow-record").is_file() {
             if !home.is_dir()
                 || home.join("release-fixture").is_file()
@@ -458,9 +488,15 @@ esac
             {
                 return Ok(());
             }
+            if home.join("allow-pid-only").is_file() && !pid_file.exists() {
+                // Model a PID file written before the production reservation is adopted.
+                let staged_pid = home.join("fixture-pid");
+                fs::write(&staged_pid, std::process::id().to_string())?;
+                fs::rename(staged_pid, &pid_file)?;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let _claim = gobby_core::pid_file::claim_from_environment(&home.join("gobby.pid"))?
+        let _claim = gobby_core::pid_file::claim_from_environment(&pid_file)?
             .context("fixture adopted its exact launch reservation")?;
         std::io::stdout().flush()?;
         while home.is_dir() && !home.join("release-fixture").is_file() && Instant::now() < deadline
