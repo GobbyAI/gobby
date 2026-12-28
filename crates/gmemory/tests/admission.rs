@@ -301,6 +301,7 @@ async fn reads_answer_every_caller_class_as_python() {
         format!("/api/memories/stats?project_id={PROJECT}"),
         format!("/api/memories/{FOREIGN_MEMORY}"),
         "/api/memories/f1c532a9".into(),
+        format!("/api/memories/{MEMORY}"),
         format!("/api/memories/{MEMORY}?project_id={PROJECT}"),
     ];
     let forbidden = answer(Refusal::new(StatusCode::FORBIDDEN, None).into_response()).await;
@@ -355,21 +356,34 @@ async fn reads_answer_every_caller_class_as_python() {
         let operator =
             stable(read(family, path, Some(Admission::Admitted(Caller::BreakGlass))).await);
         assert_eq!(operator.0, StatusCode::OK, "{path}");
-        for (name, admission) in [
-            ("api key", api_key()),
-            ("browser", browser()),
-            ("managed browser", managed_browser()),
-        ] {
+        for (name, admission) in [("api key", api_key()), ("browser", browser())] {
             assert_eq!(
                 stable(read(family, path, Some(admission)).await),
                 operator,
                 "{name} reads {path} as Python shows it"
             );
         }
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let scoped_path = if path.contains("project_id=") {
+            path.clone()
+        } else {
+            format!("{path}{separator}project_id={PROJECT}")
+        };
+        assert_eq!(
+            stable(read(family, path, Some(managed_browser())).await),
+            stable(
+                read(
+                    family,
+                    &scoped_path,
+                    Some(Admission::Admitted(Caller::BreakGlass))
+                )
+                .await
+            ),
+            "managed browser reads {path} in its verified project"
+        );
     }
 
-    // Python's visibility: no selector shows every project; the own selector narrows to that
-    // project plus global memories; a short id resolves across projects.
+    // The verified project applies to unfiltered lists and to full and short IDs.
     let ids = |body: &Value| -> Vec<String> {
         body["memories"]
             .as_array()
@@ -378,8 +392,8 @@ async fn reads_answer_every_caller_class_as_python() {
             .map(|row| row["id"].as_str().expect("an id").to_owned())
             .collect()
     };
-    let (_, all) = read(family, "/api/memories", Some(managed_browser())).await;
-    assert_eq!(ids(&all), [FOREIGN_MEMORY, MEMORY]);
+    let (_, defaulted) = read(family, "/api/memories", Some(managed_browser())).await;
+    assert_eq!(ids(&defaulted), [MEMORY]);
     let (_, own) = read(
         family,
         &format!("/api/memories?project_id={PROJECT}"),
@@ -387,11 +401,30 @@ async fn reads_answer_every_caller_class_as_python() {
     )
     .await;
     assert_eq!(ids(&own), [MEMORY]);
-    let (status, short) = read(family, "/api/memories/f1c532a9", Some(managed_browser())).await;
-    assert_eq!(
-        (status, short["id"].clone()),
-        (StatusCode::OK, json!(FOREIGN_MEMORY))
-    );
+    for id in [FOREIGN_MEMORY, "f1c532a9"] {
+        assert_eq!(
+            read(
+                family,
+                &format!("/api/memories/{id}"),
+                Some(managed_browser())
+            )
+            .await,
+            (StatusCode::NOT_FOUND, json!({"detail": "Memory not found"})),
+        );
+    }
+    execute(
+        &db,
+        format!("UPDATE memories SET is_global = true WHERE id = '{FOREIGN_MEMORY}'"),
+    )
+    .await;
+    let (status, global) = read(
+        family,
+        &format!("/api/memories/{FOREIGN_MEMORY}"),
+        Some(managed_browser()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(global["id"], FOREIGN_MEMORY);
 }
 
 /// Stats keeps Python's collection-wide `vector_count` for a managed browser.
@@ -407,7 +440,7 @@ async fn managed_browser_stats_keep_the_vector_count() {
         .expect("start the record fixture");
     let operator = read(
         family,
-        "/api/memories/stats",
+        &format!("/api/memories/stats?project_id={PROJECT}"),
         Some(Admission::Admitted(Caller::BreakGlass)),
     )
     .await;
