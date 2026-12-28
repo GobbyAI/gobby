@@ -231,6 +231,12 @@ impl Hub {
         })
     }
 
+    /// Keeps the door and transcript reads on the same pool when a fixture adds a fence.
+    pub(crate) fn replace_pool(&mut self, pool: Pool) {
+        self.pool = Arc::new(pool);
+        self.transcripts = TranscriptHost::new(Arc::clone(&self.pool), self.home.clone());
+    }
+
     pub(crate) fn session(
         &self,
         id: &str,

@@ -395,7 +395,14 @@ async fn remove_with_services(
     }
     #[cfg(unix)]
     let witness = if selected.machine == local && !recovery {
-        let Some(witness) = local::witness(kind, &selected, &options).await else {
+        let Some(witness) = local::witness(
+            kind,
+            &selected,
+            &options,
+            matches!(removal, Removal::Direct(_)),
+        )
+        .await
+        else {
             return Ok(Outcome::Refused(refusal("checkout_unresolved")));
         };
         Some(witness)

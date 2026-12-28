@@ -369,13 +369,15 @@ async fn serve(
     let mut handles = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished());
     let pool = database.pool()?;
     handles.serve_pool = Some(Arc::clone(&pool));
+    let mut extensions = Extensions::new();
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let memory = Arc::new(Mem2Tools::new(match store {
         Some(store) => {
             let mut memory = ContextHandles::new(None, ConfigEpoch::unpublished());
             memory.serve_pool = Some(store);
-            memory.context(Extensions::new())
+            memory.context(extensions)
         }
-        None => handles.context(Extensions::new()),
+        None => handles.context(extensions),
     }));
     let invoked = Arc::new(AtomicUsize::new(0));
     let registry = ToolRegistry::new(vec![Box::new(AllMemoryTools(

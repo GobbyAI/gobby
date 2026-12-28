@@ -11158,6 +11158,8 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 <!-- gport:kept found:COMMS-2 -->
 - **Dormant native transcript delivery (#27279).** The Telegram mirror uses the existing transcript delivery keys and queue, checks the attachment and write authority before each request, and checkpoints each confirmed part. A retry resumes the confirmed prefix only when it matches the stored render. If Telegram accepts a request and its acknowledgment never reaches the ledger, a bounded retry may repeat that part. #27264 owns publication of the native mirror to the transcript processor.
 
+- **Native Telegram chat activation (#27535).** Activate only after the runtime distinguishes a panicked turn task from an interrupted one.
+
 - **Dormant webhook verification (#26564).** Merge `1cb8251a5baa096e5dff47fa85c9841c06ede36c` landed at `7fa5a922fb828fce87cc62afe602a8169bc4da0d`. Order 4231 passed 75 tests. The verification core preserves Python's secret, raw-body and verifier order for Slack, Twilio, Telegram and Discord. Under coordinator `aea95c14`, native Slack timestamps must be finite and use ASCII digits. Python can parse non-ASCII decimal digits and its freshness comparison leaves NaN unchecked. Native still accepts surrounding whitespace and digit underscores. Live webhook mount remains separate.
 
 - **Dormant Telegram outbound formatting (#26607).** Candidate `506bf3ba3f7c9de3e4b7941073f94429107b1060` landed at `ff05d1114fa1c3d6a1647067fee55f37925b0ff8`. Rust uses Unicode 17.0 alphanumeric properties and NFKC normalization, versus Python 3.14 Unicode 16.0. Only codepoints first assigned in Unicode 17.0 can differ for those checks. Whitespace follows the fixed 29-codepoint Python set.
@@ -11663,6 +11665,16 @@ Before activating the native graph queue alongside Memory routes, verify that a 
 Native invalidate reports a safe `graph_error` when a configured graph credential cannot be resolved or the graph clear fails. It omits the graph success count in those cases and reports independently completed stores and cross-reference work. Before switching to Native, verify that the live graph credential resolves from the published configuration. A configured graph with an unresolved credential leaves startup recovery pending.
 
 Python dream status returns the stored run options and exposes the saved planner profile and candidates on Rust-written runs, while Rust omits the internal `_admitted_planner` field from public dream responses.
+
+Native invalidate refuses an explicitly selected absent or deleted project with HTTP 500 and no clear. Python reports a rebuild with HTTP 200 for that selection. Omitting the project still selects a global clear.
+
+Before the Memory cut (#26026), bind native Dream recovery for interrupted runs and include #27526 so the five remaining maintenance writes have a native owner on workerless daemons.
+
+Workerless Dream retention also needs every step in `session-expire` bound natively. The group is withheld while any Python step remains, including the sessions expiry prefix (`idle-inactive-sessions`, SES-3B at CP-WAVE2-CUT) and `prompt-file-cleanup` (#27404).
+
+Before enabling configured native backup destinations in #26026, keep confined callers on the managed project path and require verified operator authority outside the project's checkout. An export must preserve another project's backup. Verify this with two projects and one configured absolute path.
+
+Native related-memory lookup requires the resolved dispatch project to match the verified session or agent project. An unbound lookup requires a verified operator.
 
 ### #27345 The native Stop asks a model to confirm found work
 
