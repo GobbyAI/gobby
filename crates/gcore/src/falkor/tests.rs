@@ -356,14 +356,8 @@ fn stats() -> RedisValue {
 
 #[test]
 fn live_graph_read_is_env_gated() {
-    let Some((config, graph_name)) =
-        live_falkor_fixture().expect("the live fixture resolves the isolated store")
-    else {
-        eprintln!("skipping live FalkorDB read test: GOBBY_TEST_FALKOR_PASSWORD is unset");
-        return;
-    };
-
-    // With the password set, an unreachable isolated store is a failure, not a skip.
+    let (config, graph_name) =
+        live_falkor_fixture().expect("the live fixture resolves the isolated store");
     let mut client = GraphClient::from_config(&config, &graph_name)
         .expect("connect to the isolated FalkorDB store");
     let rows = client
@@ -402,12 +396,17 @@ fn live_fixture_refuses_live_port() {
     );
 }
 
-fn live_falkor_fixture() -> anyhow::Result<Option<(FalkorConfig, String)>> {
-    live_falkor_fixture_from(&|name| std::env::var(name).ok())
+/// Panics when the isolated store's password is not set.
+#[track_caller]
+fn live_falkor_fixture() -> anyhow::Result<(FalkorConfig, String)> {
+    let fixture = live_falkor_fixture_from(&|name| std::env::var(name).ok())?;
+    Ok(fixture
+        .expect("GOBBY_TEST_FALKOR_PASSWORD is not set: this test needs the isolated graph store"))
 }
 
 /// The live test's store and a graph unique to this run, resolved from `lookup` (an environment
-/// reader) through the isolated-store helper: `Ok(None)` skips, a live address is an error.
+/// reader) through the isolated-store helper: `Ok(None)` without a password, a live address is
+/// an error.
 fn live_falkor_fixture_from(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Option<(FalkorConfig, String)>> {
@@ -492,8 +491,7 @@ mod falkor_store {
     }
 
     fn pending_restore() -> anyhow::Result<(FalkorConfig, String, GraphClient, RestoreStore)> {
-        let (config, graph_name) = live_falkor_fixture()?
-            .expect("isolated FalkorDB is required for the live restore interleaving");
+        let (config, graph_name) = live_falkor_fixture()?;
         let mut conn = raw_connection(&config);
         let found_save = config_get_save(&mut conn);
         let saved_key_existed = exists(&mut conn, SAVED_KEY);
@@ -594,12 +592,8 @@ mod falkor_store {
     #[test]
     #[serial_test::serial(falkor_snapshot_suspension)]
     fn suspension_round_trip() {
-        let Some((config, _graph_name)) =
-            live_falkor_fixture().expect("the live fixture resolves the isolated store")
-        else {
-            eprintln!("skipping live suspension test: GOBBY_TEST_FALKOR_PASSWORD is unset");
-            return;
-        };
+        let (config, _graph_name) =
+            live_falkor_fixture().expect("the live fixture resolves the isolated store");
         let mut conn = raw_connection(&config);
         let found_save = config_get_save(&mut conn);
         let saved_key_existed = exists(&mut conn, SAVED_KEY);
@@ -646,12 +640,7 @@ mod falkor_store {
         };
         use std::time::{Duration, Instant};
 
-        let Some((config, graph_name)) = live_falkor_fixture()? else {
-            eprintln!(
-                "skipping bounded snapshot interleaving: GOBBY_TEST_FALKOR_PASSWORD is unset"
-            );
-            return Ok(());
-        };
+        let (config, graph_name) = live_falkor_fixture()?;
         let mut conn = raw_connection(&config);
         let found_save = config_get_save(&mut conn);
         let saved_key_existed = exists(&mut conn, SAVED_KEY);

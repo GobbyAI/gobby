@@ -1,8 +1,8 @@
 //! Reply speech over a scripted local speech engine; no model files.
 
-use std::fmt::Write as _;
+#![cfg(unix)]
+
 use std::num::NonZeroUsize;
-use std::process::{Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -11,21 +11,18 @@ use gobby_core::child::{ChildSpec, OwnerLoss};
 use gobby_voice::attached::ReplySpeech;
 use gobby_voice::local_engine::{EngineLimits, LocalEngine};
 use gobby_voice::reply_speech::{EngineSpeech, ReplyAudio, SpeechOutcome, SpeechVoice};
-use gobby_voice_wire::{
-    Command, Event, FailureClass, PROTOCOL_VERSION, read_command, write_command, write_event,
-};
-use tempfile::TempDir;
+use gobby_voice_wire::{Command, Event, FailureClass};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
-const RATE: u32 = 24_000;
-const TEST_BOUND: Duration = Duration::from_secs(8);
+#[path = "support/reply_child.rs"]
+mod reply_child;
+use reply_child::{
+    FIRST_PCM, FakeEngine, HANG, RATE, REFERENCE_TEXT, REFERENCE_WAV, SECOND_PCM, TEST_BOUND,
+    read_frame, ready, send_frame, shutdown, speak, spoken,
+};
+
 const STARTUP: Duration = Duration::from_secs(2);
-const FIRST_PCM: &[u8] = &[1, 0];
-const SECOND_PCM: &[u8] = &[2, 0];
-const REFERENCE_WAV: &str = "fixture-reference.wav";
-const REFERENCE_TEXT: &str = "fixture reference transcript";
-const HANG: &str = "exec /bin/sleep 30\n";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Heard {
@@ -69,19 +66,7 @@ impl ReplyAudio for Sink {
     }
 }
 
-struct FakeEngine {
-    dir: TempDir,
-    script: String,
-}
-
 impl FakeEngine {
-    fn new(body: &str) -> Self {
-        Self {
-            dir: tempfile::tempdir().unwrap(),
-            script: format!("printf '%s' \"$$\" > child.pid\n{body}"),
-        }
-    }
-
     async fn start(&self) -> Arc<Mutex<LocalEngine>> {
         self.start_with(NonZeroUsize::MIN).await
     }
@@ -108,31 +93,6 @@ impl FakeEngine {
         Arc::new(Mutex::new(engine))
     }
 
-    fn child_running(&self) -> bool {
-        let pid = std::fs::read_to_string(self.dir.path().join("child.pid")).unwrap();
-        ProcessCommand::new("/bin/kill")
-            .args(["-0", &pid])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    }
-
-    async fn wait_reaped(&self) {
-        timeout(TEST_BOUND, async {
-            while self.child_running() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("child must be reaped");
-    }
-
-    async fn command(&self, name: &str) -> Option<Command> {
-        let bytes = std::fs::read(self.dir.path().join(name)).unwrap();
-        read_command(&mut bytes.as_slice()).await.unwrap()
-    }
-
     async fn join(&self, engine: Arc<Mutex<LocalEngine>>) {
         let engine = Arc::into_inner(engine)
             .expect("speech released the engine")
@@ -146,53 +106,6 @@ impl FakeEngine {
             Some(Command::Shutdown)
         );
     }
-}
-
-fn speak(id: u64, text: &str) -> Command {
-    Command::Speak {
-        id,
-        text: text.into(),
-        reference_wav: REFERENCE_WAV.into(),
-        reference_text: REFERENCE_TEXT.into(),
-    }
-}
-
-async fn send_frame(event: Event) -> String {
-    let mut encoded = Vec::new();
-    write_event(&mut encoded, &event).await.unwrap();
-    let mut escaped = String::new();
-    for byte in encoded {
-        write!(escaped, "\\{byte:03o}").unwrap();
-    }
-    format!("printf '{escaped}'\n")
-}
-
-async fn read_frame(command: &Command, name: &str) -> String {
-    let mut bytes = Vec::new();
-    write_command(&mut bytes, command).await.unwrap();
-    format!("/bin/dd bs=1 count={} >{name} 2>/dev/null\n", bytes.len())
-}
-
-async fn ready() -> String {
-    send_frame(Event::Ready {
-        protocol: PROTOCOL_VERSION,
-        sample_rate: RATE,
-    })
-    .await
-}
-
-async fn spoken(id: u64, text: &str, name: &str, pcm: &[u8]) -> String {
-    read_frame(&speak(id, text), name).await
-        + &send_frame(Event::Pcm {
-            id,
-            samples: pcm.to_vec(),
-        })
-        .await
-        + &send_frame(Event::Done { id }).await
-}
-
-async fn shutdown() -> String {
-    read_frame(&Command::Shutdown, "shutdown.frame").await
 }
 
 fn voice() -> Arc<SpeechVoice> {
@@ -214,11 +127,59 @@ async fn flush(speech: &mut EngineSpeech) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+fn recorded_tts(id: &str) -> serde_json::Value {
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/contracts/voice/cases.json")).unwrap();
+    let rows: Vec<_> = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|case| case["kind"] == "tts")
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["tts_order", "tts_error"]
+    );
+    rows.into_iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+        .clone()
+}
+
 #[tokio::test]
 async fn sentences_stream_to_the_sink_in_order() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+
+    let case = recorded_tts("tts_order");
+    let trace = case["trace"].as_array().unwrap();
+    assert_eq!(trace.len(), 4);
+    let sentences = case["synthesized"].as_array().unwrap();
+    let [first, second] = sentences.as_slice() else {
+        panic!("expected two recorded sentences");
+    };
+    let first = first.as_str().unwrap();
+    let second = second.as_str().unwrap();
+    let pcm: Vec<_> = trace
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            assert_eq!(pair[0]["phase"], "tts_audio");
+            assert_eq!(pair[1]["phase"], "binary");
+            let bytes = STANDARD
+                .decode(pair[1]["base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(pair[1]["size"], bytes.len());
+            assert_eq!(pair[1]["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+            bytes
+        })
+        .collect();
     let script = ready().await
-        + &spoken(1, "First sentence.", "one.frame", FIRST_PCM).await
-        + &spoken(2, "Second sentence.", "two.frame", SECOND_PCM).await
+        + &spoken(1, first, "one.frame", &pcm[0]).await
+        + &spoken(2, second, "two.frame", &pcm[1]).await
         + &shutdown().await;
     let fake = FakeEngine::new(&script);
     let engine = fake.start().await;
@@ -226,28 +187,25 @@ async fn sentences_stream_to_the_sink_in_order() {
     let mut speech = speech(&engine, &sink);
 
     // A finished sentence is spoken while the reply is still streaming.
-    speech.feed("First sentence. Sec").unwrap();
+    let rate = |index: usize| trace[index]["payload"]["sample_rate"].as_u64().unwrap() as u32;
+    let text = case["request"]["text"].as_str().unwrap();
+    let (prefix, suffix) = text.split_at(first.len() + 4);
+    speech.feed(prefix).unwrap();
     sink.wait_for(1).await;
-    assert_eq!(sink.heard(), [Heard::Audio(RATE, FIRST_PCM.to_vec())]);
+    assert_eq!(sink.heard(), [Heard::Audio(rate(0), pcm[0].clone())]);
 
-    speech.feed("ond sentence. ").unwrap();
+    speech.feed(suffix).unwrap();
     assert_eq!(flush(&mut speech).await, Ok(()));
     assert_eq!(
         sink.heard(),
         [
-            Heard::Audio(RATE, SECOND_PCM.to_vec()),
+            Heard::Audio(rate(2), pcm[1].clone()),
             Heard::Finish(SpeechOutcome::Finished),
         ]
     );
     drop(speech);
-    assert_eq!(
-        fake.command("one.frame").await,
-        Some(speak(1, "First sentence."))
-    );
-    assert_eq!(
-        fake.command("two.frame").await,
-        Some(speak(2, "Second sentence."))
-    );
+    assert_eq!(fake.command("one.frame").await, Some(speak(1, first)));
+    assert_eq!(fake.command("two.frame").await, Some(speak(2, second)));
     fake.join(engine).await;
 }
 
@@ -278,34 +236,55 @@ async fn inline_wrapper_tags_are_never_spoken() {
 
 #[tokio::test]
 async fn failure_skips_later_sentences_and_reports_once() {
-    // Python tts_error: only the first sentence reaches synthesis.
+    let case = recorded_tts("tts_error");
+    let sentences = case["synthesized"].as_array().unwrap();
+    let [first] = sentences.as_slice() else {
+        panic!("expected one recorded sentence before failure");
+    };
+    let first = first.as_str().unwrap();
+    assert_eq!(case["trace"][0]["phase"], "tts_status:error");
     let script = ready().await
-        + &read_frame(&speak(1, "First sentence."), "one.frame").await
+        + &read_frame(&speak(1, first), "one.frame").await
         + &send_frame(Event::Failed {
             id: 1,
             class: FailureClass::InvalidReference,
         })
         .await
-        + HANG;
+        + &spoken(2, "Next sentence.", "two.frame", SECOND_PCM).await
+        + &shutdown().await;
     let fake = FakeEngine::new(&script);
     let engine = fake.start().await;
     let sink = Sink::default();
-    let mut speech = speech(&engine, &sink);
+    let mut failed_reply = speech(&engine, &sink);
 
-    speech.feed("First sentence. Second sentence. ").unwrap();
-    let error = flush(&mut speech).await.expect_err("speech failed");
+    failed_reply
+        .feed(case["request"]["text"].as_str().unwrap())
+        .unwrap();
+    let error = flush(&mut failed_reply).await.expect_err("speech failed");
     assert!(
         !error.contains(REFERENCE_WAV) && !error.contains(REFERENCE_TEXT),
         "failure text must not carry the reference: {error}"
     );
-    // One outcome: the skipped sentence is not tried against the stopped engine.
     assert_eq!(sink.heard(), [Heard::Finish(SpeechOutcome::Failed)]);
-    drop(speech);
-    // The engine stops its child on a failed reply.
-    fake.wait_reaped().await;
+    drop(failed_reply);
+    let next_sink = Sink::default();
+    let mut next = speech(&engine, &next_sink);
+    next.feed("Next sentence. ").unwrap();
+    flush(&mut next).await.unwrap();
     assert_eq!(
-        fake.command("one.frame").await,
-        Some(speak(1, "First sentence."))
+        next_sink.heard(),
+        [
+            Heard::Audio(RATE, SECOND_PCM.to_vec()),
+            Heard::Finish(SpeechOutcome::Finished),
+        ]
+    );
+    drop(next);
+    fake.join(engine).await;
+    fake.wait_reaped().await;
+    assert_eq!(fake.command("one.frame").await, Some(speak(1, first)));
+    assert_eq!(
+        fake.command("two.frame").await,
+        Some(speak(2, "Next sentence."))
     );
 }
 

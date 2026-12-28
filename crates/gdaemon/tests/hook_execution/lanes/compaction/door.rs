@@ -43,6 +43,8 @@ use crate::hook_execution::{
     allow, binding, codex_port, deny, hub_tool_call, run as run_door, session_text,
 };
 
+mod chat;
+
 /// Each CLI that sends a PreCompact, its hook name, and the trigger its own manual compact
 /// reports: Droid's reads `auto` (gingress adapters/droid.rs).
 const PRE: [(&str, &str, &str); 4] = [
@@ -736,10 +738,20 @@ impl LaneOverrides for HandoffOnly {
 /// A composer worker that cannot record the submit must not keep the seat from its continuation.
 /// The production composer logs its own failure and answers `Ok`. RED: the seat stays
 /// `interrupted`, with no submit tried.
+///
+/// Without a worker a submit waits for one outside the hook. A limit under a nanosecond leaves
+/// no wait, so this submit fails within the hook.
 #[test]
 fn a_failed_submit_still_hands_the_seat_off() -> Result<()> {
     let door = Door::adjusted("codex", allow, |parts, _, calls| {
         parts.lanes = Some(Arc::new(HandoffOnly(Arc::clone(calls))));
+        parts.config = ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(Map::from_iter([(
+                "hooks.composer_submit_wait_seconds".to_owned(),
+                json!(1e-12),
+            )])),
+        };
     })?;
     assert_eq!(
         compact_with_warnings(&door, "Turn composer op failed")?,

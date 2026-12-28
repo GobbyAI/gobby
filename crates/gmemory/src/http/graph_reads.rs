@@ -77,7 +77,7 @@ async fn memory_graph(
 }
 
 async fn counts(State(state): State<StoreState>, Query(query): Query<ProjectQuery>) -> Reply {
-    let (_, config) = graph_store(&state)?;
+    let (_, config) = graph_store(&state).await?;
     reads::counts(config, query.project_id)
         .await
         .map(Json)
@@ -105,7 +105,7 @@ async fn entities(State(state): State<StoreState>, Query(query): Query<EntityGra
         (Err(first), Err(second)) => return Err(invalid_query(vec![first, second])),
         (Err(detail), _) | (_, Err(detail)) => return Err(invalid_query(vec![detail])),
     };
-    let (store, config) = graph_store(&state)?;
+    let (store, config) = graph_store(&state).await?;
     let (entity_ceiling, relationship_ceiling) = store.graph_limits();
     reads::entities(
         store,
@@ -124,7 +124,7 @@ async fn neighbors(
     Path(key): Path<String>,
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
-    let (store, config) = graph_store(&state)?;
+    let (store, config) = graph_store(&state).await?;
     reads::neighbors(store, config, query.project_id, key)
         .await
         .map(Json)
@@ -139,10 +139,16 @@ fn bounded(requested: i64, ceiling: i64) -> i64 {
     }
 }
 
-fn graph_store(state: &StoreState) -> Result<(&MemoryStore, GraphRead), (StatusCode, Json<Value>)> {
+async fn graph_store(
+    state: &StoreState,
+) -> Result<(&MemoryStore, GraphRead), (StatusCode, Json<Value>)> {
     let not_configured = || error(StatusCode::NOT_FOUND, "FalkorDB not configured");
     let store = state.get().ok_or_else(not_configured)?;
     let graph = store.settings().graph_store().ok_or_else(not_configured)?;
+    let graph = graph
+        .resolve(store.family_context())
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "FalkorDB unreachable"))?;
     Ok((store, graph))
 }
 

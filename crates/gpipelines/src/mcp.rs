@@ -1,5 +1,7 @@
 //! Dormant MCP tools for pipeline definitions.
 
+pub mod executions;
+
 use std::sync::Arc;
 
 use gobby_core::domain_error::DomainError;

@@ -302,7 +302,10 @@ async fn register_session(
     });
     let session = match revive_registered(&pool, registered.row, caller, sink()).await {
         Ok(session) => session,
-        Err(error) => return Ok(register_failed(python_error_text(&error))),
+        Err(RegisterError::Storage(error)) => {
+            return Ok(register_failed(python_error_text(&error)));
+        }
+        Err(error) => return Ok(register_failed(error)),
     };
     let mut result = json!({
         "session_id": session.id,

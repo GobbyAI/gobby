@@ -17,7 +17,7 @@ use gobby_core::{
 };
 use gobby_test_support::{
     database::start_run_database,
-    hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
+    hub_guard::{check_test_hub, database_url_for_tests},
 };
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -27,14 +27,7 @@ const LEDGER_LOCK_CLASS: i32 = 0x474F4242;
 const LEDGER_LOCK_ID: i32 = 1;
 
 fn with_state(test: impl AsyncFnOnce(&Arc<Pool>, &EmbeddingGenerationState)) {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = start_run_database(&guard).expect("start an isolated run database");

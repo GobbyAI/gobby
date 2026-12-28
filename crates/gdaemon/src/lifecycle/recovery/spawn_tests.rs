@@ -26,7 +26,7 @@ use gobby_core::recovery_step::{
 };
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_test_support::database::start_run_database;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -1025,11 +1025,7 @@ impl NativeStep for ParksOnStop {
 
 #[tokio::test]
 async fn a_lost_lease_reports_recovery_pending_during_teardown() -> Result<()> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = start_run_database(&guard)?;
     let (client, connection) = tokio_postgres::connect(database.url(), NoTls).await?;

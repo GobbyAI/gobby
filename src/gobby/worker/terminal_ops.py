@@ -130,6 +130,44 @@ async def write_terminal(request: WriteRequest) -> WriteOutcome | dict[str, str]
         return {"code": exc.code, "error": str(exc)}
 
 
+async def terminal_focus_changed(
+    kind: Literal["refill_pending", "snapshot", "change"],
+    epoch: str,
+    generation: int,
+    sequence: int,
+    focused_terminals: tuple[str, ...] | None = None,
+    terminal_id: str | None = None,
+    focused: bool | None = None,
+) -> bool:
+    """Apply a Rust focus report received on the authenticated worker channel."""
+    from uuid import UUID
+
+    from gobby.runner_init.terminal_wiring import worker_terminal_focus
+
+    focus = worker_terminal_focus()
+    if focus is None:
+        return False
+    if kind == "change":
+        if terminal_id is None or focused is None or focused_terminals is not None:
+            return False
+        try:
+            terminal_id = str(UUID(terminal_id))
+        except ValueError:
+            return False
+        return focus.change(epoch, generation, sequence, terminal_id, focused)
+    if terminal_id is not None or focused is not None:
+        return False
+    if kind == "refill_pending":
+        return focused_terminals is None and focus.begin_refill(epoch, generation, sequence)
+    if focused_terminals is None:
+        return False
+    try:
+        terminals = tuple(str(UUID(item)) for item in focused_terminals)
+    except ValueError:
+        return False
+    return focus.replace(epoch, generation, sequence, terminals)
+
+
 async def terminal_operator_write(
     terminal_id: str,
     attachment_id: str,

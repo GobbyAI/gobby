@@ -120,10 +120,7 @@ fn path_returns_the_cli_response() {
 
 #[test]
 fn path_replays_the_recorded_direction() {
-    let Some(falkor) = isolated_falkor().expect("Falkor test guard") else {
-        eprintln!("directional replay requires GOBBY_TEST_FALKOR_PASSWORD");
-        return;
-    };
+    let falkor = isolated_falkor().expect("Falkor test guard");
     let fixture = Fixture::new();
     let project = fixture.projected_checkout(&falkor);
     let _projection = Projection::new(&project, falkor);

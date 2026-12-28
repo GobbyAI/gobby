@@ -148,8 +148,13 @@ impl RenderState {
     ) -> BTreeMap<usize, RenderedMessage> {
         let mut completed = BTreeMap::new();
         for record in records {
-            let TranscriptRecord::Message(message) = record else {
-                continue;
+            let message = match record {
+                TranscriptRecord::Message(message) => message,
+                TranscriptRecord::ToolEvent(_) => continue,
+                TranscriptRecord::GroupEnd => {
+                    completed.extend(self.close_current());
+                    continue;
+                }
             };
             if skip_render(&message.content_type)
                 || self.resolve_known_result(message, &mut completed, pre_window)

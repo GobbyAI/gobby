@@ -7,7 +7,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::admin_lifecycle::blockers::PgBlockerCounts;
 use gobby_daemon::admin_lifecycle::ports::{BlockerCounts, Blockers, PortUnavailable};
 use gobby_test_support::database::RunDatabase;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use uuid::Uuid;
 
 use crate::fixture_database::migrated_database;
@@ -18,11 +18,7 @@ const OWNER: Uuid = Uuid::from_u128(3);
 const PROJECT: Uuid = Uuid::from_u128(4);
 
 async fn fixture(seed: fn(&mut postgres::Client) -> Result<()>) -> Result<Option<RunDatabase>> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     ensure!(
         std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "blocker tests require the protected test hub"

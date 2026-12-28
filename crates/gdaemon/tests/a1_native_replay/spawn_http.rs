@@ -546,7 +546,15 @@ async fn blocked_by_fixture(db: &Client) -> Result<i64, tokio_postgres::Error> {
 }
 
 async fn wait_for_blocked(db: &Client, minimum: i64) -> Result<i64, String> {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    wait_for_blocked_with_timeout(db, minimum, Duration::from_secs(3)).await
+}
+
+async fn wait_for_blocked_with_timeout(
+    db: &Client,
+    minimum: i64,
+    limit: Duration,
+) -> Result<i64, String> {
+    tokio::time::timeout(limit, async {
         loop {
             let count = blocked_by_fixture(db)
                 .await

@@ -316,6 +316,7 @@ struct RequestCase {
     race: Option<Boundary>,
     no_route: bool,
     no_ledger: bool,
+    no_worker: bool,
     stale_epoch: bool,
     release_during_clear: bool,
     cancel_during_clear: bool,
@@ -336,6 +337,7 @@ impl RequestCase {
             race: None,
             no_route: false,
             no_ledger: false,
+            no_worker: false,
             stale_epoch: false,
             release_during_clear: false,
             cancel_during_clear: false,
@@ -442,7 +444,8 @@ async fn run(pool: &Arc<Pool>, ctx: ToolContext, input: RequestCase) -> Result<O
         Answer::Reply(Value::Null),
         Answer::Reply(json!({"_type":"Delivered"})),
     ]);
-    let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
+    let worker = (!input.no_worker).then(|| script.ops.clone());
+    let ops = WorkerOps::new(watch::channel(worker).1);
     let source: HubTranscriptsSource = Arc::new(|| None);
     let family = family_with_owner(
         Arc::clone(pool),

@@ -4,6 +4,7 @@
 mod channel_commits;
 mod channel_fixtures;
 mod channel_http;
+mod channel_recovery;
 mod channel_secrets;
 mod channel_tools;
 mod fixtures;

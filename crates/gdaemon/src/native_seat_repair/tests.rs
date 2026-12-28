@@ -342,6 +342,44 @@ fn bound(previous: Option<Uuid>) -> RepairOutcome {
     }
 }
 
+/// Open panes besides TERMINAL: SESSION's own, one of SESSION that an agent run owns, HOLDER's.
+const OPEN_PANES: [(Uuid, Uuid, Option<Uuid>); 3] = [
+    (Uuid::from_u128(20), SESSION, None),
+    (Uuid::from_u128(21), SESSION, Some(AGENT_RUN)),
+    (Uuid::from_u128(22), HOLDER, None),
+];
+
+impl Fixture {
+    /// Adds [`OPEN_PANES`]. The session HOLDER must exist.
+    async fn add_open_panes(&self) -> anyhow::Result<()> {
+        let client = self.pool.get().await?;
+        for (pane, holder, run) in OPEN_PANES {
+            client
+                .execute(
+                    "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                            project_id, locator, locator_key, host_epoch,
+                                            session_id, agent_run_id)
+                     VALUES ($1, 'native', 'gobby', 'live', $1::uuid::text, $2, $3, '{}',
+                             $1::uuid::text, 'epoch-2', $4, $5)",
+                    &[&pane, &MACHINE, &PROJECT, &holder, &run],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The holder of TERMINAL and of each of [`OPEN_PANES`], in that order.
+    async fn holders(&self) -> anyhow::Result<Vec<Option<Uuid>>> {
+        let rows = self
+            .pool
+            .get()
+            .await?
+            .query("SELECT session_id FROM terminals ORDER BY id", &[])
+            .await?;
+        rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
+    }
+}
+
 /// A before-lock hook that runs `sql` on its own connection.
 fn change_before_lock(pool: &Arc<Pool>, sql: String) -> BeforeLock {
     let pool = pool.clone();
@@ -820,6 +858,27 @@ fn repair_rebind_announces_the_holders_cleared_label() -> anyhow::Result<()> {
         assert!(
             announced.try_recv().is_err(),
             "a seat already bound clears no label"
+        );
+        Ok(())
+    })
+}
+
+/// The repair proves the seat, so it also releases the session's other open pane. A pane an
+/// agent run owns and another session's pane keep their holders.
+#[test]
+fn repair_releases_the_sessions_other_open_pane() -> anyhow::Result<()> {
+    let setup = format!(
+        "{}
+         UPDATE terminals SET session_id = NULL, last_bound_session_id = NULL;",
+        holder("active")
+    );
+    with_fixture(&setup, async |fixture| {
+        fixture.add_open_panes().await?;
+        let session = fixture.session().await?;
+        assert_eq!(fixture.repair().outcome(&session).await?, bound(None));
+        assert_eq!(
+            fixture.holders().await?,
+            [Some(SESSION), None, Some(SESSION), Some(HOLDER)]
         );
         Ok(())
     })

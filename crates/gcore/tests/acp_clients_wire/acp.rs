@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gobby_core::acp::{
-    AcpCallbacks, AcpClient, AcpEvent, CallbackError, PreToolCallback, PreToolDecision,
-    PromptInput, SandboxLaunch, SandboxOptions,
+    AcpCallbacks, AcpClient, AcpEvent, CallbackError, ClientError, PreToolCallback,
+    PreToolDecision, PromptInput, SandboxLaunch, SandboxOptions,
 };
 use serde_json::{Value, json};
 
@@ -358,6 +358,165 @@ select.select([sys.stdin], [], [], 20)
     }
     let starts = fs::read_to_string(fixture.cwd.join("checked-stop-starts")).unwrap();
     assert_eq!(starts.lines().count(), 1, "retry launched another provider");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_start_retains_only_an_unconfirmed_handshake_client() {
+    for lose_watchdog in [false, true] {
+        let fixture = Fixture::new("grok_handshake_prompt");
+        if lose_watchdog {
+            fs::write(fixture.cwd.join("lose-watchdog"), "").unwrap();
+        }
+        let options = crate::protocol::scripted_options(
+            &fixture,
+            r#"
+import json
+import os
+import select
+import signal
+import sys
+
+with open("checked-start-launches", "a") as starts:
+    starts.write(f"{os.getpid()}\n")
+request = json.loads(sys.stdin.readline())
+if os.path.exists("lose-watchdog"):
+    watchdog = os.getppid()
+    assert watchdog > 1
+    os.kill(watchdog, signal.SIGKILL)
+print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                  "error": {"code": -32603, "message": "fixture rejects initialize"}}), flush=True)
+select.select([sys.stdin], [], [], 5)
+"#,
+        );
+        let Err(failure) =
+            AcpClient::start_with_checked_cleanup(options, AcpCallbacks::default()).await
+        else {
+            panic!("the provider refuses the handshake");
+        };
+        assert!(matches!(
+            failure.error,
+            ClientError::Protocol { code: -32603, .. }
+        ));
+        if lose_watchdog {
+            let mut retained = failure
+                .unconfirmed
+                .expect("unconfirmed client must be retained");
+            for _ in 0..2 {
+                let stopped = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    retained.stop_checked(),
+                )
+                .await
+                .expect("checked stop returns without proof");
+                assert!(stopped.is_err());
+            }
+        } else {
+            assert!(failure.unconfirmed.is_none());
+        }
+        let starts = fs::read_to_string(fixture.cwd.join("checked-start-launches")).unwrap();
+        assert_eq!(starts.lines().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+fn initialize_notification_options(fixture: &Fixture) -> gobby_core::acp::AcpLaunchOptions {
+    let mut options = crate::protocol::scripted_options(
+        fixture,
+        r#"
+import json
+import os
+import signal
+import sys
+import time
+
+request = json.loads(sys.stdin.readline())
+if os.path.exists("lose-watchdog"):
+    watchdog = os.getppid()
+    assert watchdog > 1
+    os.kill(watchdog, signal.SIGKILL)
+count = 0
+while count < 2 or not os.path.exists("finish-initialize"):
+    print('{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"session_info_update"}}}', flush=True)
+    count += 1
+    if count == 1:
+        open("initialize-notified", "w").close()
+    time.sleep(0.1)
+print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1}}), flush=True)
+for _ in sys.stdin:
+    pass
+"#,
+    );
+    options.request_timeout = std::time::Duration::from_millis(750);
+    options.auto_session = false;
+    options
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_start_deadline_ends_initialize_notification_flood() {
+    assert!(!checked_start_notification_flood(false).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_start_deadline_retains_peer_without_exit_confirmation() {
+    assert!(checked_start_notification_flood(true).await);
+}
+
+#[cfg(unix)]
+async fn checked_start_notification_flood(lose_watchdog: bool) -> bool {
+    use std::time::Duration;
+
+    let fixture = Fixture::new("grok_handshake_prompt");
+    if lose_watchdog {
+        fs::write(fixture.cwd.join("lose-watchdog"), "").unwrap();
+    }
+    let mut start = Box::pin(AcpClient::start_with_checked_cleanup(
+        initialize_notification_options(&fixture),
+        AcpCallbacks::default(),
+    ));
+    let notified = fixture.cwd.join("initialize-notified");
+    let wait_for_notification = async {
+        while !notified.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut start => panic!("checked start returned before the first initialize notification"),
+        result = tokio::time::timeout(Duration::from_secs(12), wait_for_notification) => {
+            result.expect("fixture must send its first initialize notification");
+        }
+    }
+    let result = tokio::time::timeout(Duration::from_secs(16), &mut start).await;
+    fs::write(fixture.cwd.join("finish-initialize"), "").unwrap();
+    if result.is_err()
+        && let Ok(Ok(mut client)) = tokio::time::timeout(Duration::from_secs(3), start).await
+    {
+        let _ = client.stop_checked().await;
+    }
+    let Err(failure) = result.expect("initialize notifications must not extend the deadline")
+    else {
+        panic!("the continuously notifying peer never answered initialize");
+    };
+    assert!(notified.is_file());
+    assert!(matches!(failure.error, ClientError::Timeout(_)));
+    failure.unconfirmed.is_some()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_start_accepts_initialize_reply_after_notifications() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    fs::write(fixture.cwd.join("finish-initialize"), "").unwrap();
+    let mut client = AcpClient::start_with_checked_cleanup(
+        initialize_notification_options(&fixture),
+        AcpCallbacks::default(),
+    )
+    .await
+    .map_err(|failure| failure.error)
+    .unwrap();
+    assert!(client.stop_checked().await.is_ok());
 }
 
 #[tokio::test]

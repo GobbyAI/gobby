@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::project::find_project_root;
 use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
-use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
+use gobby_test_support::hub_guard::{DbUrlError, database_url_for_tests, database_url_with_env};
 use tempfile::TempDir;
 
 use super::common::fixture_isolation::{CHILD_PATH, isolated_command, outside_any_project};
@@ -397,21 +397,14 @@ fn is_invalid_password(error: &anyhow::Error) -> bool {
     })
 }
 
-/// The one environment read of this file: `DATABASE_URL` through the shared guard entry.
+/// `DATABASE_URL` from `env` through the shared guard entry.
 fn database_url_from(env: &dyn Fn(&str) -> Option<String>) -> Result<String, DbUrlError> {
     database_url_with_env(env)
 }
 
-/// The test hub from the process environment, or `None` after printing a skip line.
+/// The test hub from the process environment. Always `Some`: a missing or refused hub panics.
 fn test_database_url() -> Option<String> {
-    match database_url_from(&|name| env::var(name).ok()) {
-        Ok(url) => Some(url),
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            None
-        }
-        Err(error) => panic!("{error}"),
-    }
+    Some(database_url_for_tests().unwrap_or_else(|error| panic!("{error}")))
 }
 
 #[test]

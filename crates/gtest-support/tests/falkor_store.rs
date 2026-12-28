@@ -1,5 +1,5 @@
-//! The isolated FalkorDB helper: it refuses the live store's address and skips without a
-//! password. Every test drives the resolver with an explicit environment, never the process one.
+//! The isolated FalkorDB helper: it refuses the live store's address and answers `None`
+//! without a password. Every test drives the resolver with an explicit environment, never the process one.
 
 use std::collections::HashMap;
 
@@ -60,7 +60,7 @@ fn skips_without_password() {
     let result = resolve(&[("GOBBY_TEST_FALKOR_PORT", &ISOLATED_FALKOR_PORT.to_string())]);
     assert!(
         matches!(result, Ok(None)),
-        "an unset password skips the test, got {result:?}"
+        "an unset password resolves to no store, got {result:?}"
     );
 }
 

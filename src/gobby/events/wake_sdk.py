@@ -30,7 +30,10 @@ async def dispatch_sdk_wake(
     _, state_failure = await dispatcher._preflight_live_side_effect(session_id)
     if state_failure is not None:
         return state_failure
+    from gobby.events.wake_batch import mark_wake_dispatch
+
     try:
+        mark_wake_dispatch((session_id,))
         await asyncio.wait_for(
             dispatcher._sdk_resumer(sdk_session_id, f"{prompt}\n"),
             timeout=timeout_seconds,

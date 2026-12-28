@@ -8,6 +8,9 @@
 
 use super::common;
 
+#[path = "native_ws_transport/restamping.rs"]
+mod restamping;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};

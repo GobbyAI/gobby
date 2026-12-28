@@ -1,6 +1,6 @@
 //! Graph lifecycle commands against the PostgreSQL test hub and the isolated graph store
 //! (`gobby_test_support::falkor_store`). The snapshot hold is observed, never taken, so the
-//! store's save schedule is not touched. Skipped when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+//! store's save schedule is not touched. Fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -65,9 +65,7 @@ struct OrphanCase {
 }
 
 fn exercise_orphan_clear(case_name: &str) -> anyhow::Result<()> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(());
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let cases: Vec<OrphanCase> = serde_json::from_str(include_str!(
         "../../../../../tests/fixtures/code_index_orphan_cases.json"
     ))?;
@@ -261,13 +259,8 @@ fn scheduled_clear_needs_no_embedding_source() -> anyhow::Result<()> {
 fn exercise_vector_clear_without_embedding(entry: VectorClear) -> anyhow::Result<()> {
     let graph = match entry {
         VectorClear::Scheduled => {
-            // The scheduled clear covers the graph projection too, so this row fails rather
-            // than skips when the isolated graph store is absent.
-            let store = gobby_test_support::falkor_store::isolated_falkor()?.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "scheduled clear row requires the isolated graph store; isolated_falkor() found none"
-                )
-            })?;
+            // The scheduled clear covers the graph projection too.
+            let store = gobby_test_support::falkor_store::isolated_falkor()?;
             Some(FalkorConfig {
                 host: store.host,
                 port: store.port,
@@ -403,9 +396,7 @@ fn missing_embedding_config(result: &anyhow::Result<()>) -> bool {
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
 fn orphan_graph_reap_removes_only_the_retired_overlay() -> anyhow::Result<()> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(());
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let graph = FalkorConfig {
         host: store.host,
         port: store.port,
@@ -544,9 +535,7 @@ fn failed_worktree_insert_removes_the_new_parent() -> anyhow::Result<()> {
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
 fn rebuild_stops_before_the_next_file_when_the_hold_refresh_fails() -> anyhow::Result<()> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(());
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let graph = FalkorConfig {
         host: store.host,
         port: store.port,
@@ -673,9 +662,7 @@ fn namespace_node_count(client: &mut GraphClient, project_id: &str) -> anyhow::R
 #[cfg_attr(not(gcode_postgres_tests), ignore = "requires PostgreSQL")]
 #[serial_test::serial(serial_db)]
 fn graph_clear_resets_overlay_pins() -> anyhow::Result<()> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(());
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let graph = FalkorConfig {
         host: store.host,
         port: store.port,
@@ -761,9 +748,7 @@ fn graph_clear_resets_overlay_pins() -> anyhow::Result<()> {
 #[serial_test::serial(serial_db)]
 fn graph_clear_of_overlay_with_pins_succeeds_under_maintenance_grant_without_overlay_claim()
 -> anyhow::Result<()> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(());
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let graph = FalkorConfig {
         host: store.host,
         port: store.port,

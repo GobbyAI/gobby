@@ -355,6 +355,7 @@ impl Fixture {
         )
         .expect("bind isolated vector collection");
         let mut extensions = Extensions::new();
+        extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
         extensions.insert_shared(Arc::new(EmbeddingServingSlot::default()));
         let (config_publisher, config) = config_channel(epoch(snapshot.revision, &settings));
         let (lease, lease_state) = watch::channel(LeaseState::Active);
@@ -501,9 +502,14 @@ async fn an_applied_project_run_reconciles_once_and_stores_the_result() {
 
 #[tokio::test]
 async fn an_applied_nightly_run_reconciles_the_changed_scope_once() {
-    let fixture = Fixture::new("review", json!({})).await;
-    fixture.service.run_nightly().await.expect("nightly run");
-    assert!(fixture.older_is_hidden().await);
+    let fixture = Fixture::with_sql(
+        "review",
+        json!({}),
+        "UPDATE config_state SET revision = 1 WHERE id IS TRUE;",
+    )
+    .await;
+    let outcome = fixture.service.run_nightly().await.expect("nightly run");
+    assert!(fixture.older_is_hidden().await, "{outcome}");
     assert_eq!(fixture.requests.reconciles().len(), 1);
 }
 

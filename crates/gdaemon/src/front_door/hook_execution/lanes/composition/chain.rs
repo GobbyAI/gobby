@@ -32,7 +32,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::super::super::{
-    RulePass,
+    LaunchSubmission, RulePass,
     replay_evidence::{AdmittedHookDelivery, receipt_session},
     row_binding,
 };
@@ -47,7 +47,9 @@ use crate::hook_deferred_activation::StartupAdmission;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_dispatch_composition::LaneHookOwners;
 use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
+use crate::hook_handlers::session_start::terminal_owner::native::reported_pane::PaneProbe;
 use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
+use crate::native_seat_repair::SystemProbe;
 
 /// The help routing of a delivery that carries no prompt: the deferred start consults routing
 /// only for a prompt, so nothing here is ever asked.
@@ -162,6 +164,7 @@ impl HookHandlers for UnboundHandlers {
 pub(in crate::front_door::hook_execution) struct DoorPass<'a> {
     pub delivery: &'a AdmittedHookDelivery,
     pub skipped_begin: &'a OnceLock<()>,
+    pub launch_submission: &'a OnceLock<LaunchSubmission>,
     pub manager: &'a HookManager,
     pub pass: &'a RulePass,
     pub rows: &'a HookRows<'a>,
@@ -505,6 +508,7 @@ impl Lanes {
         let DoorPass {
             delivery,
             skipped_begin,
+            launch_submission,
             manager,
             pass,
             rows,
@@ -570,6 +574,7 @@ impl Lanes {
         let native = DoorHandlers {
             delivery,
             skipped_begin,
+            launch_submission,
             lanes: self,
             rows,
             bound: row,
@@ -612,6 +617,10 @@ impl Lanes {
         let pane = ProvenPane::new(
             self.session_start()
                 .terminal_store(status, self.turns_arc()),
+            PaneProbe::configured(
+                Arc::new(SystemProbe),
+                &handles.config.borrow().active_values,
+            ),
             peer.clone(),
             delivery.caller().revived,
         );
@@ -658,6 +667,7 @@ impl Lanes {
         let epoch = self.handles.config.borrow().clone();
         let folders = TranscriptFolders::new(&self.handles.user_home, Some(&epoch));
         let owners = LaneHookOwners {
+            route: delivery.route,
             // Only a local hook's transcript is this host's to read.
             processor: self
                 .processor()

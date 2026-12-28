@@ -14,13 +14,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use gobby_core::checkout_admission;
 use gobby_core::{
     domain_error::DomainError,
     family::FamilyContext,
     machine::read_machine_id_from_home,
     postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
 };
-use serde_json::json;
 use tokio::time::{Instant, timeout_at};
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
@@ -29,17 +29,14 @@ use crate::{
     deletion::{
         self, CLEANUP_TASK_CLOSED, Finalization, Kind, Outcome, RemovalIdentity, WriteError,
     },
-    effects::{
-        LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
-        PreparedLocalRemoval,
-    },
+    effects::{LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects},
     runs::RunReadError,
 };
 
 const LOCAL_EXPIRY_LIMIT: i64 = 50;
 const REGISTRY_SCAN_LIMIT: i64 = 1_000;
-// Durable deleting worktree rows belong to startup recovery, even if Git already removed the path.
-const MISSING_WORKTREE_STATUS: &str = "AND w.status IS DISTINCT FROM 'deleting'";
+// Durable deleting checkout rows belong to startup recovery even after the path disappears.
+const MISSING_STATUS: &str = "AND w.status IS DISTINCT FROM 'deleting'";
 type ExpiryCursor = (DateTime<Utc>, Uuid);
 
 /// One operation in the hourly isolation pass, in worker order.
@@ -64,6 +61,7 @@ pub(crate) struct Candidate {
     pub(super) machine: Uuid,
     path: String,
     source: Option<String>,
+    branch: Option<String>,
     pub(super) version: String,
     cleanup_after: Option<DateTime<Utc>>,
 }
@@ -173,14 +171,15 @@ async fn candidates(
 ) -> Result<Vec<Candidate>> {
     let table = kind.table();
     let path = kind.path_column();
+    let branch = match kind {
+        Kind::Worktree => "w.branch_name",
+        Kind::Clone => "NULL::text",
+    };
     let (predicate, order) = match selection {
         Selection::Missing => match kind {
-            Kind::Worktree => (
-                MISSING_WORKTREE_STATUS.to_owned(),
-                "w.created_at DESC, w.id",
-            ),
+            Kind::Worktree => (MISSING_STATUS.to_owned(), "w.created_at DESC, w.id"),
             Kind::Clone => (
-                String::new(),
+                MISSING_STATUS.to_owned(),
                 "(w.status='cleanup') DESC, w.created_at DESC, w.id",
             ),
         },
@@ -200,7 +199,7 @@ async fn candidates(
         .query(
             &format!(
                 "SELECT w.id, w.project_id, w.machine_id, w.{path}, pc.root_path, w.xmin::text,
-                        w.cleanup_after
+                        w.cleanup_after, {branch}
                  FROM {table} w LEFT JOIN project_checkouts pc
                       ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
                  WHERE w.machine_id=$1 {predicate}
@@ -221,6 +220,7 @@ async fn candidates(
                 source: row.try_get(4)?,
                 version: row.try_get(5)?,
                 cleanup_after: row.try_get(6)?,
+                branch: row.try_get(7)?,
             })
         })
         .collect()
@@ -359,8 +359,7 @@ async fn last_candidate_recheck(
     let path = candidate.kind.path_column();
     let expiry = match expected {
         Expected::Expired => "AND w.status='merged' AND w.cleanup_after < now()",
-        Expected::Missing if matches!(candidate.kind, Kind::Worktree) => MISSING_WORKTREE_STATUS,
-        Expected::Missing => "",
+        Expected::Missing => MISSING_STATUS,
     };
     let eligible = tx
         .query_opt(
@@ -394,6 +393,17 @@ async fn last_candidate_recheck(
     let Some(eligible) = eligible else {
         return Ok(false);
     };
+    if checkout_admission::occupied(
+        tx,
+        candidate.machine,
+        matches!(candidate.kind, Kind::Worktree).then_some(candidate.id),
+        None,
+        &candidate.path,
+    )
+    .await?
+    {
+        return Ok(false);
+    }
     // Do not wait on a task writer while holding a workspace row. Python also skips
     // tasks under mutation and holds closed tasks through the local removal.
     if let Some(task) = eligible.get::<_, Option<Uuid>>(0)
@@ -437,65 +447,44 @@ async fn last_candidate_recheck(
     Ok(true)
 }
 
-pub(crate) async fn finish_local_expiry(
-    tx: &Transaction<'_>,
-    candidate: &Candidate,
-    request: LocalWorkspaceRemove,
-    remove: PreparedLocalRemoval,
-) -> Result<Outcome, WriteError> {
-    let branch = request.branch_name.clone();
-    Ok(match remove(request).await {
-        LocalRemoveOutcome::Removed => {
-            let artifacts = deletion::finalize_removed(
-                tx,
-                candidate.identity(),
-                Some(&candidate.path),
-                Finalization::Hourly,
-            )
-            .await?;
-            Outcome::Removed {
-                id: candidate.id,
-                project: candidate.project,
-                machine: candidate.machine,
-                branch,
-                path: candidate.path.clone(),
-                artifacts,
-                remote: false,
-            }
-        }
-        LocalRemoveOutcome::Refused {
-            error, error_code, ..
-        } => Outcome::Refused(json!({"error": error, "error_code": error_code})),
-        LocalRemoveOutcome::Incomplete {
-            error, error_code, ..
-        } => Outcome::Incomplete(json!({"error": error, "error_code": error_code})),
-    })
-}
-
 async fn cleanup_absent_targets(effects: &dyn MachineEffects, candidate: &Candidate) -> bool {
     if !provably_absent(Path::new(&candidate.path)).await {
         return false;
     }
+    let source_root = match candidate.kind {
+        Kind::Worktree => candidate
+            .source
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        Kind::Clone => PathBuf::new(),
+    };
     let outcome = effects
         .local_workspace_remove(LocalWorkspaceRemove {
             project_id: candidate.project,
             mode: candidate.kind.mode(),
             path: PathBuf::from(&candidate.path),
-            branch_name: None,
-            source_root: PathBuf::new(),
+            branch_name: candidate.branch.clone(),
+            source_root,
             base_branch: None,
             force: false,
             force_delete_branch: false,
             merged_into: None,
             surface: LocalRemovalSurface::MissingRegistry,
-            recovery: None,
+            leaving_session: None,
+            #[cfg(unix)]
+            admission: None,
         })
         .await;
-    if !matches!(outcome, LocalRemoveOutcome::Removed) {
-        tracing::warn!(checkout_id = %candidate.id, error_kind = "target_cleanup", "Could not clean targets for absent checkout");
-        return false;
-    }
-    true
+    let error_kind = match &outcome {
+        LocalRemoveOutcome::Removed => return true,
+        LocalRemoveOutcome::Refused { error_code, .. } => {
+            error_code.as_deref().unwrap_or("target_cleanup")
+        }
+        LocalRemoveOutcome::Incomplete { error_code, .. } => error_code,
+    };
+    tracing::warn!(checkout_id = %candidate.id, error_kind, "Could not clean targets for absent checkout");
+    false
 }
 
 async fn purge_missing(
@@ -540,6 +529,9 @@ async fn missing_candidate_is_current(
     tx: &Transaction<'_>,
     candidate: &Candidate,
 ) -> Result<bool, WriteError> {
+    if !deletion::try_admission_key(tx, candidate.machine, &candidate.path).await? {
+        return Ok(false);
+    }
     let table = candidate.kind.table();
     let found = tx
         .query_opt(

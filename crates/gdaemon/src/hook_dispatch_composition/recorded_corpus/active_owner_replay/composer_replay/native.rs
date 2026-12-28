@@ -240,6 +240,7 @@ impl ReplayNative<'_> {
                 status: status.clone(),
                 processor: Arc::clone(self.processor),
                 terminal: terminal_host.clone(),
+                attached_speech: None,
                 resume_wake: terminal_host,
             }),
             binding: binding.map(|binding| StopBinding {

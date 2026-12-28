@@ -723,6 +723,38 @@ async def test_iter_json_equals_compact_json_dumps(value: Any) -> None:
     assert b"".join(compat._iter_json(value)) == _compact(value)
 
 
+async def test_compat_reply_streams_nested_json_in_bounded_chunks() -> None:
+    value = {
+        "result": {
+            "properties": {
+                f"setting-{index}": {"default": [E_ACUTE, CJK, NON_BMP, 'line\n\t"', False]}
+                for index in range(256)
+            },
+            "escaped": "\x01" * _SLICE,
+        },
+    }
+    expected = _compact(value)
+    response = compat._route_reply(value)
+    sizes: list[int] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        async def capture(message: Message) -> None:
+            if message["type"] == "http.response.body" and (body := message.get("body")):
+                sizes.append(len(body))
+            await send(message)
+
+        await response(scope, receive, capture)
+
+    reply = await _asgi(app, f"{PREFIX}/tools/call")
+
+    assert reply.status == 200
+    assert reply.body == expected
+    assert reply.headers["content-length"] == str(len(expected))
+    chunk_limit = 64 * 1024
+    assert max(sizes) <= chunk_limit
+    assert len(sizes) <= (len(expected) + chunk_limit - 1) // chunk_limit
+
+
 async def test_iter_json_lone_surrogate_raises_as_utf8_encoding_does() -> None:
     value = {"text": "lone \ud800 surrogate"}
     with pytest.raises(UnicodeEncodeError):

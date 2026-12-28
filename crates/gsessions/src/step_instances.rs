@@ -349,7 +349,7 @@ pub async fn compare_and_update_step(
 
 /// The stored policy of the session's instance. A disabled one has no installed workflow, because
 /// Python does not resolve its definition (`src/gobby/workflows/step_instances.py:214-216`).
-pub(crate) async fn step_policy(
+pub async fn step_policy(
     txn: &Transaction<'_>,
     session_id: Uuid,
     include_disabled: bool,

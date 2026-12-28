@@ -312,6 +312,7 @@ pub(super) async fn handle_live_action(
             chrome.mode = Mode::KeybindHelp;
         }
         Action::Settings => chrome.mode = Mode::Settings,
+        Action::OpenAgentSort => super::menu::open_agent_sort(workspace, chrome),
         Action::ResizeMode => chrome.mode = Mode::Resize,
         Action::TerminalPicker | Action::Goto => {
             chrome.navigator = NavigatorState {

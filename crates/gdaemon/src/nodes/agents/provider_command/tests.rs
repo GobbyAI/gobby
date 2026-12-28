@@ -50,19 +50,7 @@ fn a_codex_seat_never_joins_a_shared_host() -> Result<()> {
         "../../../../tests/fixtures/node_launch/corpus.json"
     ))?;
     let cases = corpus["cases"].as_array().context("the launch corpus")?;
-    let sandbox = SandboxLaunch {
-        node: "/fixture/node".into(),
-        runner: "/fixture/runner".into(),
-        settings: "/fixture/settings".into(),
-        policy_hash: String::new(),
-        violations: "/fixture/violations".into(),
-        provider_executable: "/fixture/codex".into(),
-        provider_args: vec![],
-        env: BTreeMap::new(),
-        read_paths: vec![],
-        write_paths: vec![],
-        deny_paths: vec![],
-    };
+    let sandbox = sandbox_fixture();
     for (name, resumed) in [("codex-fresh", false), ("codex-resume", true)] {
         let case = cases.iter().find(|case| case["name"] == name);
         let payload = &case.context("a Codex launch case")?["inputs"]["payload"];
@@ -74,6 +62,57 @@ fn a_codex_seat_never_joins_a_shared_host() -> Result<()> {
         assert_eq!(flags, 1, "{name}");
     }
     Ok(())
+}
+
+#[test]
+fn initial_and_resume_prompts_stay_out_of_native_launch_arguments() -> Result<()> {
+    const SENTINEL: &str = "native-launch-prompt-fixture-marker";
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/node_launch/corpus.json"
+    ))?;
+    let cases = corpus["cases"].as_array().context("the launch corpus")?;
+    assert!(!cases.is_empty(), "the launch corpus has test cases");
+    let (cwd, home) = (Path::new("/fixture/seat"), Path::new("/fixture/home"));
+    let sandbox = sandbox_fixture();
+    let env = BTreeMap::from([
+        ("GOBBY_IS_SPAWNED_AGENT".into(), "1".into()),
+        ("GOBBY_AGENT_RUN_ID".into(), "fixture-run".into()),
+        ("GOBBY_SESSION_ID".into(), "fixture-session".into()),
+        ("GOBBY_PROJECT_ID".into(), "fixture-project".into()),
+    ]);
+    let mut leaking = Vec::new();
+    for case in cases {
+        let name = case["name"].as_str().context("a launch case name")?;
+        let mut payload: SpawnPayload = serde_json::from_value(case["inputs"]["payload"].clone())?;
+        payload.prompt = format!("{SENTINEL}\nsecond line");
+        payload.prompt_transport = Some(crate::node_commands::PromptTransport::PrivateV1);
+        let argv = build_command(&payload, cwd, home, &sandbox, &env)?;
+        if argv.iter().any(|argument| argument.contains(SENTINEL)) {
+            leaking.push(name);
+        }
+    }
+    assert!(
+        leaking.is_empty(),
+        "launch arguments exposed the prompt in {leaking:?}"
+    );
+    Ok(())
+}
+
+fn sandbox_fixture() -> SandboxLaunch {
+    SandboxLaunch {
+        node: "/fixture/node".into(),
+        runner: "/fixture/runner".into(),
+        settings: "/fixture/settings".into(),
+        policy_hash: String::new(),
+        violations: "/fixture/violations".into(),
+        provider_executable: "/fixture/codex".into(),
+        provider_args: vec![],
+        env: BTreeMap::new(),
+        read_paths: vec![],
+        write_paths: vec![],
+        deny_paths: vec![],
+        run_socket_root: None,
+    }
 }
 
 #[test]

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 // Voice plan §7 pins the byte host returned by the upstream no-follow lookup.
-const WHISPER_BYTE_HOST: &str = "us.aws.cdn.hf.co";
+pub(super) const ARTIFACT_BYTE_HOST: &str = "us.aws.cdn.hf.co";
 
 /// Compare a reader's complete contents with a pinned lowercase SHA-256 digest.
 pub fn verify_sha256(mut reader: impl Read, expected_sha256: &str) -> io::Result<bool> {
@@ -45,12 +45,52 @@ pub fn verify_installed_artifact(mut file: File, expected_sha256: &str) -> io::R
 ///
 /// Other platforms return [`io::ErrorKind::Unsupported`] before accessing `path`.
 pub fn hold_artifact_cache(path: &Path) -> io::Result<HeldFolder> {
-    HeldFolder::hold_private(path).map_err(|error| match error {
+    HeldFolder::hold_private(path).map_err(cache_folder_error)
+}
+
+pub(super) fn cache_folder_error(error: FilesHomeError) -> io::Error {
+    match error {
         FilesHomeError::Untrusted(_) => io::Error::new(io::ErrorKind::PermissionDenied, error),
         FilesHomeError::Io(error) => error,
         FilesHomeError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, error),
         error => io::Error::other(error),
-    })
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn open_model_cache(path: &Path, leaf: &str, create: bool) -> io::Result<HeldFolder> {
+    let Some(home) = path
+        .parent()
+        .filter(|parent| parent.ends_with("models") && path.ends_with(leaf))
+        .and_then(Path::parent)
+    else {
+        return hold_artifact_cache(path);
+    };
+    let home = hold_artifact_cache(home)?;
+    let models = open_cache_child(&home, "models", HeldFolder::owned_folder, create)?;
+    open_cache_child(&models, leaf, HeldFolder::private_folder, create)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_cache_child(
+    parent: &HeldFolder,
+    name: &str,
+    open: fn(&HeldFolder, &OsStr) -> Result<HeldFolder, FilesHomeError>,
+    create: bool,
+) -> io::Result<HeldFolder> {
+    let name = OsStr::new(name);
+    match open(parent, name) {
+        Err(FilesHomeError::Io(error)) if create && error.kind() == io::ErrorKind::NotFound => {
+            match parent.create_private_folder(name) {
+                Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    open(parent, name)
+                }
+                result => result,
+            }
+        }
+        result => result,
+    }
+    .map_err(cache_folder_error)
 }
 
 /// Open a regular artifact entry below a held, trusted cache directory.
@@ -60,15 +100,32 @@ pub fn hold_artifact_cache(path: &Path) -> io::Result<HeldFolder> {
 pub fn open_cache_artifact(cache: &HeldFolder, filename: &str) -> io::Result<File> {
     cache
         .open(OsStr::new(filename))
-        .map_err(|error| match error {
-            FilesHomeError::Io(error) => error,
-            FilesHomeError::InvalidPath
-            | FilesHomeError::Symlink
-            | FilesHomeError::NotRegular
-            | FilesHomeError::HardLinked => io::Error::new(io::ErrorKind::InvalidInput, error),
-            FilesHomeError::Unsupported => io::Error::new(io::ErrorKind::Unsupported, error),
-            error => io::Error::other(error),
-        })
+        .map_err(cache_artifact_error)
+}
+
+/// Open an artifact from an owner-only cache with explicit file ownership checks.
+pub fn open_owned_cache_artifact(cache: &HeldFolder, filename: &str) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        cache
+            .open_owned(OsStr::new(filename))
+            .map_err(cache_artifact_error)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cache, filename);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn cache_artifact_error(error: FilesHomeError) -> io::Error {
+    match error {
+        FilesHomeError::InvalidPath
+        | FilesHomeError::Symlink
+        | FilesHomeError::NotRegular
+        | FilesHomeError::HardLinked => io::Error::new(io::ErrorKind::InvalidInput, error),
+        error => cache_folder_error(error),
+    }
 }
 
 /// Open and verify a pinned artifact through the supplied cache opener.
@@ -147,7 +204,7 @@ pub fn admit_byte_locator(locator: &str) -> Option<reqwest::Url> {
     // Check the raw authority before URL parsing can discard empty userinfo.
     let authority = remainder.split(['/', '?', '#']).next()?;
     let host = authority.strip_suffix(":443").unwrap_or(authority);
-    if !host.eq_ignore_ascii_case(WHISPER_BYTE_HOST) {
+    if !host.eq_ignore_ascii_case(ARTIFACT_BYTE_HOST) {
         return None;
     }
 
@@ -207,7 +264,7 @@ fn single_header(headers: &HeaderMap, name: impl AsHeaderName) -> Option<&str> {
 }
 
 /// Immutable upstream identity of a Whisper artifact.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedArtifact {
     /// Upstream repository on the approved model host.
     pub repository: &'static str,

@@ -14,9 +14,10 @@ const MACHINE: Uuid = Uuid::from_u128(0xd5000000_0000_4000_8000_000000000001);
 const IDLE: Uuid = Uuid::from_u128(0xd5000000_0000_4000_8000_000000000005);
 const ACTIVE: Uuid = Uuid::from_u128(0xd5000000_0000_4000_8000_000000000006);
 
+/// HOLD reaches every seat through its next hook, so it asks for no live wake.
 #[test]
 fn hold_persists_one_notice_for_each_local_live_session() -> Result<()> {
-    assert_mailbox_notice(
+    let wakes = mailbox_notice_wakes(
         Notice::Hold,
         concat!(
             "DAEMON HOLD: a daemon restart or cutover is in progress. ",
@@ -24,20 +25,30 @@ fn hold_persists_one_notice_for_each_local_live_session() -> Result<()> {
             "without waiting for DAEMON BACK. gobby-agents:wait_for_coordination and ",
             "gobby-agents:send_message stay allowed. Pause other task work until DAEMON BACK."
         ),
-    )
+    )?;
+    if let Some(wakes) = wakes {
+        assert_eq!(wakes, [false, false]);
+    }
+    Ok(())
 }
 
 #[test]
 fn back_persists_one_notice_for_each_local_live_session() -> Result<()> {
-    assert_mailbox_notice(
+    let wakes = mailbox_notice_wakes(
         Notice::Back,
         "DAEMON BACK: the daemon is healthy. Resume task work.",
-    )
+    )?;
+    if let Some(wakes) = wakes {
+        assert_eq!(wakes, [true, true]);
+    }
+    Ok(())
 }
 
-fn assert_mailbox_notice(notice: Notice, expected_text: &str) -> Result<()> {
+/// Sends `notice`, checks its rows and returns whether each one asks for a live wake; `None`
+/// without a test hub.
+fn mailbox_notice_wakes(notice: Notice, expected_text: &str) -> Result<Option<Vec<bool>>> {
     let Some(database) = crate::fixture_database::ready_database() else {
-        return Ok(());
+        return Ok(None);
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -70,13 +81,12 @@ fn assert_mailbox_notice(notice: Notice, expected_text: &str) -> Result<()> {
             .await?;
         let recipients: Vec<_> = rows.iter().map(|row| row.get::<_, Uuid>(1)).collect();
         assert_eq!(recipients, [IDLE, ACTIVE], "{notice:?} mailbox recipients");
-        for row in rows {
+        for row in &rows {
             assert_eq!(row.get::<_, Uuid>(0), system_session_id(MACHINE));
             assert_eq!(row.get::<_, String>(2), expected_text);
             assert_eq!(row.get::<_, String>(3), "normal");
-            assert!(row.get::<_, bool>(4), "{notice:?} must request live wake");
         }
-        Ok(())
+        Ok(Some(rows.iter().map(|row| row.get(4)).collect()))
     });
     database.teardown()?;
     result

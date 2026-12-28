@@ -35,7 +35,8 @@ INDEX_CACHE_MAX_ENTRIES = 16
 # Version 4 rebuilds assistant groups at native message ID boundaries.
 # Version 5 restores distinct user groups and persists rendered IDs for append resume.
 # Version 6 keeps whole assistant turns together across tool records.
-INDEX_SCHEMA_VERSION = 6
+# Version 7 ends the open group at a hidden prompt that starts a new turn.
+INDEX_SCHEMA_VERSION = 7
 INDEX_SIDECAR_SUFFIX = ".gobby-index.json"
 _SKIP_ADJUSTMENT_VALUE = object()
 
@@ -440,6 +441,7 @@ def _index_to_payload(
         "next_parser_index": index.next_parser_index,
         "next_raw_line_no": index.next_raw_line_no,
         "safe_to_start_event": index.safe_to_start_event,
+        "last_group_closed": index.last_group_closed,
         "logical_size": index.logical_size,
         "parser_state": index.parser_state,
         "post_pass_adjustments": [
@@ -496,7 +498,6 @@ def _payload_to_index(payload: dict[str, Any]) -> TranscriptIndex:
     next_raw_line_no = payload.get("next_raw_line_no", payload["raw_record_count"])
     if next_raw_line_no is None:
         next_raw_line_no = payload["raw_record_count"]
-    safe_to_start_event = payload.get("safe_to_start_event")
     boundaries = [
         GroupBoundary(
             group_index=int(item["group_index"]),
@@ -553,9 +554,8 @@ def _payload_to_index(payload: dict[str, Any]) -> TranscriptIndex:
         session_stats=session_stats,
         next_parser_index=int(next_parser_index),
         next_raw_line_no=int(next_raw_line_no),
-        safe_to_start_event=(
-            bool(safe_to_start_event) if safe_to_start_event is not None else True
-        ),
+        safe_to_start_event=payload.get("safe_to_start_event") is not False,
+        last_group_closed=payload["last_group_closed"],
         logical_size=(
             int(payload["logical_size"]) if payload.get("logical_size") is not None else None
         ),

@@ -7,7 +7,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use gobby_core::{
-    postgres_pool::{Pool, TransactionError},
+    postgres_pool::{DedicatedSession, Pool, TransactionError},
     write_fence::StaleAuthority,
 };
 use tokio::time::Instant;
@@ -19,6 +19,17 @@ const BUDGET: Duration = Duration::from_secs(5);
 /// Check the write fence before a write that has no transaction of its own.
 pub(super) async fn ensure_authority(pool: &Pool) -> Result<(), TransactionError> {
     pool.fenced_transaction_until(Instant::now() + BUDGET, None, async |_| {
+        Ok::<_, TransactionError>(())
+    })
+    .await?;
+    ensure_not_revoked(pool)
+}
+
+pub(super) async fn ensure_authority_on(
+    pool: &Pool,
+    session: &mut DedicatedSession,
+) -> Result<(), TransactionError> {
+    pool.fenced_transaction_on_until(session, Instant::now() + BUDGET, async |_| {
         Ok::<_, TransactionError>(())
     })
     .await?;

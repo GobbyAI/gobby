@@ -21,6 +21,7 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_daemon::lifecycle::worker_queue::{CAPACITY_KEY as QUEUE_KEY, QueueCapacity};
 use gobby_daemon::startup::readiness::{
     ProbeError, ProductionProbes, ReadinessConfig, ReadinessConfigReader, ReadinessProbes,
     RedactedSecret, StoredConfigReader, run_readiness, run_readiness_with_deadline,
@@ -52,8 +53,8 @@ const SENTINEL_QUERY: &str = "sentinel-query-3d";
 /// does not show it.
 const GRAPH_MARKER_NAME: &str = "graph-marker-sentinel-4e7c";
 
-/// A fresh run database on the test hub, or `None` after printing a skip line. The log capture is
-/// installed first, so every record a later read emits is captured.
+/// A fresh run database on the test hub. The log capture is installed first, so every record a
+/// later read emits is captured.
 fn run_database() -> Option<RunDatabase> {
     let _ = logs();
     ready_database()
@@ -100,6 +101,39 @@ fn put(client: &mut postgres::Client, key: &str, raw: &str) -> Result<()> {
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
         &[&key, &raw],
     )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_stored_worker_queue_size_is_taken_at_start() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let home = home(Kek::Vector);
+    let mut client = seeded(&run, &[(QUEUE_KEY, "6")])?;
+    let capacity = QueueCapacity::default();
+    let reader = reader(run.url(), home.path()).with_queue_capacity(capacity.clone());
+    block_on(reader.read())?;
+    assert_eq!(capacity.get(), 6);
+
+    for raw in ["0", "65", "-1", "\"4\""] {
+        put(&mut client, QUEUE_KEY, raw)?;
+        let fresh = QueueCapacity::default();
+        let refused = block_on(
+            self::reader(run.url(), home.path())
+                .with_queue_capacity(fresh)
+                .read(),
+        );
+        assert_eq!(
+            failure(&refused).as_deref(),
+            Some(
+                "Invalid worker setting python_worker.queue_capacity: \
+                 use a whole number from 1 to 64"
+            ),
+            "{raw}"
+        );
+    }
     Ok(())
 }
 
@@ -586,7 +620,7 @@ struct Refusal {
 }
 
 /// The refusal a start reaches for `rows` beside a password reference whose unseal would fail
-/// (the home's key file is not the vector's), or `None` when no test hub is configured.
+/// (the home's key file is not the vector's).
 fn refusal_for(rows: &[(&str, String)], key: &str, value: &str) -> Option<Refusal> {
     let run = run_database()?;
     let home = home(Kek::Wrong);

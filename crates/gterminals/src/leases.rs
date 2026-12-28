@@ -4,8 +4,11 @@ use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
-use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, mpsc, watch};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, broadcast, mpsc, watch};
 use uuid::Uuid;
+
+mod focus;
+pub use focus::{FocusChange, FocusSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Viewer {
@@ -126,6 +129,7 @@ pub struct Registry {
     state: Mutex<RegistryState>,
     terminals: StdMutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     focus_observer: StdMutex<Option<FocusObserver>>,
+    focus_changes: broadcast::Sender<FocusChange>,
 }
 
 /// Told the terminal whose last focused attachment stopped reporting focus. It is awaited
@@ -140,6 +144,7 @@ const MAX_CELLS: i64 = (2 * 1024 * 1024 - 64) / 96;
 struct RegistryState {
     terminals: BTreeMap<Uuid, Terminal>,
     sequence: u64,
+    focus_sequence: u64,
     attachment_generation: u64,
     faulted: bool,
     admission_closed: bool,
@@ -310,6 +315,7 @@ impl Registry {
     pub fn new(capacity: usize) -> (Self, mpsc::Receiver<LifecycleEvent>) {
         let (events, rx) = mpsc::channel(capacity);
         let (fault, _) = watch::channel(None);
+        let (focus_changes, _) = broadcast::channel(capacity);
         (
             Self {
                 epoch: Uuid::new_v4(),
@@ -318,6 +324,7 @@ impl Registry {
                 state: Mutex::new(RegistryState::default()),
                 terminals: StdMutex::default(),
                 focus_observer: StdMutex::default(),
+                focus_changes,
             },
             rx,
         )
@@ -675,13 +682,21 @@ impl Registry {
         &self,
         terminal: Uuid,
         held: bool,
-        state: MutexGuard<'_, RegistryState>,
+        mut state: MutexGuard<'_, RegistryState>,
         guard: OwnedMutexGuard<()>,
     ) {
-        let lost = held && !state.focus_held(terminal);
+        let focused = state.focus_held(terminal);
+        if held != focused {
+            state.focus_sequence += 1;
+            let _ = self.focus_changes.send(FocusChange {
+                sequence: state.focus_sequence,
+                terminal_id: terminal,
+                focused,
+            });
+        }
         drop(state);
         drop(guard);
-        if !lost {
+        if !held || focused {
             return;
         }
         let observer = self

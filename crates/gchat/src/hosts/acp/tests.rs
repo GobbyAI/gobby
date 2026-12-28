@@ -15,6 +15,8 @@ use uuid::Uuid;
 use super::permission_reply;
 use crate::turn_hooks::ToolInput;
 
+mod stop;
+
 const PEER: &str = include_str!("permission_peer.sh");
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -82,43 +84,15 @@ pub(in crate::hosts) async fn permission_exchanges(
     let peer = cwd.join("peer.sh");
     let response = cwd.join("permission.json");
     fs::write(&peer, PEER).expect("write fake provider script");
-    let supervisor = std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR")
-        .expect("nextest gcore-child-fixtures must provide the ACP supervisor");
-    let options = AcpLaunchOptions {
-        cli_name: "grok".into(),
-        display_name: "Grok fixture".into(),
-        cli_path: Some(PathBuf::from("/bin/sh")),
-        base_args: vec![
+    let options = peer_options(
+        cwd,
+        vec![
             peer.into_os_string(),
             response.clone().into_os_string(),
             if offer_once { "once" } else { "always" }.into(),
         ],
-        extra_args: Vec::new(),
-        base_env: [
-            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
-            (OsString::from("HOME"), cwd.clone().into_os_string()),
-        ]
-        .into(),
-        env_overrides: Default::default(),
-        required_env: Default::default(),
-        cwd: cwd.clone(),
-        roots: vec![cwd],
-        additional_directories: Vec::new(),
-        session_id: None,
-        request_timeout: TIMEOUT,
-        prompt_timeout: Some(prompt_timeout),
-        protocol_version: 1,
-        auto_session: true,
-        supports_cached_auth: false,
-        model: None,
-        reasoning_effort: None,
-        purpose: "host-permission-test".into(),
-        sandbox: None,
-        supervisor: SupervisorCommand {
-            executable: PathBuf::from(supervisor),
-            dispatch_arg: "--acp-supervisor".into(),
-        },
-    };
+        prompt_timeout,
+    );
     let mut client = AcpClient::start(options, AcpCallbacks::default())
         .await
         .expect("initialize local ACP peer");
@@ -146,6 +120,42 @@ pub(in crate::hosts) async fn permission_exchanges(
             reply["result"]["outcome"].clone()
         })
         .collect()
+}
+
+fn peer_options(cwd: PathBuf, args: Vec<OsString>, prompt_timeout: Duration) -> AcpLaunchOptions {
+    let supervisor = std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR")
+        .expect("nextest gcore-child-fixtures must provide the ACP supervisor");
+    AcpLaunchOptions {
+        cli_name: "grok".into(),
+        display_name: "Grok fixture".into(),
+        cli_path: Some(PathBuf::from("/bin/sh")),
+        base_args: args,
+        extra_args: Vec::new(),
+        base_env: [
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("HOME"), cwd.clone().into_os_string()),
+        ]
+        .into(),
+        env_overrides: Default::default(),
+        required_env: Default::default(),
+        cwd: cwd.clone(),
+        roots: vec![cwd],
+        additional_directories: Vec::new(),
+        session_id: None,
+        request_timeout: TIMEOUT,
+        prompt_timeout: Some(prompt_timeout),
+        protocol_version: 1,
+        auto_session: true,
+        supports_cached_auth: false,
+        model: None,
+        reasoning_effort: None,
+        purpose: "host-permission-test".into(),
+        sandbox: None,
+        supervisor: SupervisorCommand {
+            executable: PathBuf::from(supervisor),
+            dispatch_arg: "--acp-supervisor".into(),
+        },
+    }
 }
 
 async fn prompt(client: &mut AcpClient, callback: PreToolCallback) {
