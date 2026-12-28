@@ -239,9 +239,10 @@ async fn one(
     {
         MemoryLookup::Found(record) => Ok(Json(record)),
         MemoryLookup::Missing => Err(error(StatusCode::NOT_FOUND, "Memory not found")),
-        MemoryLookup::Ambiguous => {
-            Err(error(StatusCode::CONFLICT, "Memory reference is ambiguous"))
-        }
+        MemoryLookup::Ambiguous(candidates) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({"detail": "Memory reference is ambiguous", "candidates": candidates})),
+        )),
     }
 }
 
