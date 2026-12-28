@@ -8,13 +8,19 @@ use std::time::Instant;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch};
 use gobby_chat::hosts::ports::HostPorts;
+use gobby_chat::hosts::state::{Callbacks, StorageRole};
+use gobby_chat::hosts::{ChatHosts, ProviderHost, StopOutcome};
 use gobby_chat::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
 use gobby_chat::store::{NewMessage, history, save};
+use gobby_chat::turn_output::{TurnOutput, TurnStreamError};
+use gobby_chat::ws_config::LiveConfig;
 use gobby_chat::ws_heartbeat::{ChatRuntime, LiveConversation};
+use gobby_chat::ws_turn::{TurnChunk, TurnCompletion, TurnHost, TurnRequest, TurnSession};
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::family::websocket::{
     WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
@@ -24,6 +30,8 @@ use gobby_core::files_home::{Cancel, FilesHome, RelPath};
 use gobby_core::route_family::BoxFut;
 use gobby_projects::{ProjectServices, attachments};
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+use tokio::time::{Duration, timeout};
 use tower_service::Service;
 
 use super::super::stored::StoredPorts;
@@ -60,7 +68,7 @@ impl LifecyclePort for Lifecycle {
 }
 
 #[derive(Default)]
-struct Frames(Mutex<Vec<Value>>);
+struct Frames(Mutex<Vec<Value>>, Notify);
 
 impl WsSender for Frames {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, std::result::Result<(), WsSendRefused>> {
@@ -70,6 +78,7 @@ impl WsSender for Frames {
                 .map_err(|_| WsSendRefused),
             WsFrame::Binary(_) => Err(WsSendRefused),
         };
+        self.1.notify_one();
         Box::pin(async move { result })
     }
 
@@ -486,6 +495,228 @@ fn websocket_delete_expires_live_and_historical_chats_and_keeps_history() -> Res
         assert_eq!(chat.status(OTHER_CHAT).await?, "expired");
         assert_eq!(history(&pool, &live, 0, 10).await?.messages.len(), 1);
         assert_eq!(history(&pool, &historical, 0, 10).await?.messages.len(), 1);
+        Ok(())
+    })
+}
+
+struct ScriptedProvider;
+
+impl ProviderHost for ScriptedProvider {
+    fn start<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        launch: ProviderLaunch,
+    ) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            if request.request_id != "before-clear" {
+                assert!(launch.provider_resume_id.is_none());
+                assert!(matches!(launch.history, LaunchHistory::None));
+            }
+            if request.request_id == "refused-launch" {
+                return Err("scripted launch refusal".into());
+            }
+            Ok(TurnSession {
+                config: LiveConfig {
+                    mode: launch.permission_mode,
+                    provider: Some("claude".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: request
+                    .message_id
+                    .clone()
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                session_ref: "fixture#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        output: &'a mut TurnOutput<'_>,
+        _: Callbacks,
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
+        Box::pin(async move {
+            output
+                .chunk(TurnChunk {
+                    content: format!("answer: {}", request.content),
+                    content_blocks: vec![],
+                })
+                .await
+                .map_err(|_| TurnStreamError::OutputClosed)?;
+            Ok(TurnCompletion {
+                sdk_session_id: format!("provider-{}", request.request_id),
+                tool_calls_count: 0,
+                usage: None,
+                context_window: None,
+                duration_ms: None,
+            })
+        })
+    }
+
+    fn stop<'a>(
+        &'a self,
+        _: &'a gobby_chat::ws_turn::TurnIdentity,
+    ) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(async { Ok(StopOutcome::Stopped) })
+    }
+}
+
+async fn scripted_message(
+    chat: &ChatFixture,
+    conversation: &str,
+    request: &str,
+) -> Result<Vec<Value>> {
+    chat.runtime
+        .handle(
+            &chat.connection,
+            "chat_message",
+            json!({
+                "type": "chat_message", "conversation_id": conversation, "session_id": conversation,
+                "request_id": request, "content": request, "provider": "claude",
+            }),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("native chat_message frame failed"))?;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let changed = chat.frames.1.notified();
+            {
+                let mut frames = chat.frames.0.lock().expect("fixture frames");
+                if frames.iter().any(|frame| {
+                    frame["request_id"] == request
+                        && (frame["done"] == true
+                            || frame["type"] == "chat_error"
+                            || frame["type"] == "error")
+                }) {
+                    return std::mem::take(&mut *frames);
+                }
+            }
+            changed.await;
+        }
+    })
+    .await
+    .context("waiting for final WebSocket frame")
+}
+
+#[test]
+fn websocket_clear_refuses_a_late_provider_save_and_relaunches_without_old_history() -> Result<()> {
+    database(async |pool| {
+        let mut chat = ChatFixture::new(&pool)?;
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path().to_str().context("fixture workspace")?;
+        pool.get().await?.execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&MACHINE, &PROJECT, &root],
+        ).await?;
+        let (_publish, config) = config_channel(ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(
+                [("web_chat_sandbox.enabled".into(), json!(false))]
+                    .into_iter()
+                    .collect(),
+            ),
+        });
+        let ports = Arc::new(StoredPorts::new(
+            pool.clone(),
+            MACHINE,
+            config,
+            Arc::new(|_| {}),
+            None,
+            (1, 2),
+        ));
+        let hosts = Arc::new(ChatHosts::with_providers(
+            ports.clone(),
+            [(
+                "claude",
+                Arc::new(ScriptedProvider) as Arc<dyn ProviderHost>,
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        chat.runtime = Arc::new(
+            ChatRuntime::default()
+                .with_turn_host(hosts.clone())
+                .with_turn_storage(pool.clone(), None),
+        );
+        let target = target(CHAT);
+        let conversation = &target.conversation_id;
+
+        let first = scripted_message(&chat, conversation, "before-clear").await?;
+        assert!(
+            first
+                .iter()
+                .any(|frame| frame["content"] == "answer: before-clear"),
+            "{first:?}"
+        );
+        let late = hosts
+            .storage_owner(&target)
+            .context("original provider write owner")?;
+        assert_eq!(
+            chat.send("clear_chat", conversation).await?["type"],
+            "chat_cleared"
+        );
+        assert!(
+            history(&pool, conversation, 0, 10)
+                .await?
+                .messages
+                .is_empty()
+        );
+        assert!(
+            late.append(&pool, StorageRole::Assistant, "late provider output", None)
+                .await?
+                .is_none()
+        );
+
+        let failure = scripted_message(&chat, conversation, "refused-launch").await?;
+        assert!(
+            failure.iter().any(|frame| frame.get("error").is_some()),
+            "{failure:?}"
+        );
+        let row = ports
+            .read(conversation, None)
+            .await
+            .map_err(anyhow::Error::msg)?
+            .context("cleared row")?;
+        assert!(row.cleared_external_id.is_some());
+        assert!(
+            history(&pool, conversation, 0, 10)
+                .await?
+                .messages
+                .is_empty()
+        );
+
+        let next = scripted_message(&chat, conversation, "after-clear").await?;
+        assert!(
+            next.iter()
+                .any(|frame| frame["content"] == "answer: after-clear"),
+            "{next:?}"
+        );
+        assert!(
+            late.append(&pool, StorageRole::Assistant, "late provider output", None)
+                .await?
+                .is_none()
+        );
+        let history = history(&pool, conversation, 0, 10).await?;
+        let contents: Vec<_> = history
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, ["after-clear", "answer: after-clear"]);
+        assert!(
+            ports
+                .read(conversation, None)
+                .await
+                .map_err(anyhow::Error::msg)?
+                .context("relaunched row")?
+                .cleared_external_id
+                .is_none()
+        );
         Ok(())
     })
 }

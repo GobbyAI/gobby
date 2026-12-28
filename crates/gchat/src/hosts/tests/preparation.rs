@@ -869,6 +869,65 @@ async fn re_resolved_reset_successor_refusal(resolved: TurnIdentity) -> Result<V
     Ok(refusal)
 }
 
+#[tokio::test]
+async fn websocket_clear_and_delete_re_resolve_without_reusing_queued_plan() -> Result<()> {
+    for (kind, reply, reason) in [
+        ("clear_chat", "chat_cleared", TurnEnd::Clear),
+        ("delete_chat", "chat_deleted", TurnEnd::Delete),
+    ] {
+        for missing in [false, true] {
+            let rig = reset_after_refused_plan_save().await?;
+            assert_eq!(
+                rig.runtime
+                    .pending_configuration(ID)
+                    .and_then(|pending| pending.mode)
+                    .as_deref(),
+                Some("plan"),
+            );
+            let successor = TurnIdentity {
+                session_id: "second-session".into(),
+                ..target()
+            };
+            *rig.fake.row.lock().unwrap() = Some(successor.clone());
+            rig.fake.missing.store(missing, Ordering::SeqCst);
+            rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
+            rig.frames();
+
+            rig.send(kind, "re-resolved-teardown").await;
+            let frames = rig.frames();
+            assert_eq!(frames.len(), 1, "{kind}, missing={missing}: {frames:?}");
+            assert_eq!(
+                frames[0]["type"], reply,
+                "{kind}, missing={missing}: {frames:?}"
+            );
+            let expected = if missing {
+                vec![]
+            } else {
+                vec![(reason, successor)]
+            };
+            assert_eq!(*rig.fake.teardowns.lock().unwrap(), expected);
+            assert!(rig.runtime.pending_configuration(ID).is_none());
+
+            rig.fake.missing.store(false, Ordering::SeqCst);
+            rig.send("chat_message", "after-re-resolved-teardown").await;
+            tokio::time::timeout(WAIT, rig.fake.started.notified()).await?;
+            let live = rig
+                .runtime
+                .conversation(ID)
+                .context("resolved chat did not start")?;
+            assert_eq!(live.session_id, "second-session");
+            assert_eq!(
+                rig.runtime
+                    .live_configuration(ID)
+                    .context("new live mode")?
+                    .mode,
+                ChatMode::Bypass
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn refused_reset_successor(rig: &Rig, caller: &Caller) -> Result<Value> {
     let launches = rig.fake.launch_modes.lock().unwrap().len();
     let prompts = rig.fake.prompt_modes.lock().unwrap().len();

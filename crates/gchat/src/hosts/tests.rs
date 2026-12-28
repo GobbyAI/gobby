@@ -99,6 +99,7 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     rules: Mutex<Option<Value>>,
     row: Mutex<Option<TurnIdentity>>,
+    teardowns: Mutex<Vec<(TurnEnd, TurnIdentity)>>,
     extra_row: Mutex<Option<TurnIdentity>>,
     root: Mutex<Option<PathBuf>>,
     launch_resume_id: Mutex<Option<String>>,
@@ -275,8 +276,24 @@ impl HostPorts for Fake {
         })
     }
 
-    fn clear<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
-        Box::pin(async { Ok(true) })
+    fn clear<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async move {
+            self.teardowns
+                .lock()
+                .unwrap()
+                .push((TurnEnd::Clear, target.clone()));
+            Ok(true)
+        })
+    }
+
+    fn expire<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async move {
+            self.teardowns
+                .lock()
+                .unwrap()
+                .push((TurnEnd::Delete, target.clone()));
+            Ok(true)
+        })
     }
 
     fn persist_approval<'a>(
