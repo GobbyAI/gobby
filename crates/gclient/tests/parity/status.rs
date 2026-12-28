@@ -387,16 +387,15 @@ fn status_counts_every_agent_on_this_machine_by_class() {
         .expect("no live count");
     let no_live = u16::try_from(no_live).expect("no live column");
     let width = u16::try_from("✕ 1 no live agents".chars().count()).expect("no live width");
-    for x in no_live..no_live + width {
+    let p = &chrome.palette;
+    let secondary = p.band_ink.ink(p.subtext0);
+    assert_eq!(cell(&status, no_live, 0).fg, p.band_ink.ink(p.red));
+    for x in no_live + 1..no_live + width {
         assert_eq!(
             cell(&status, x, 0).fg,
-            chrome.palette.red,
-            "no live count, x={x}"
+            secondary,
+            "no live count words, x={x}"
         );
     }
-    assert_eq!(
-        cell(&status, 3, 0).fg,
-        chrome.palette.subtext0,
-        "count words"
-    );
+    assert_eq!(cell(&status, 3, 0).fg, secondary, "count words");
 }

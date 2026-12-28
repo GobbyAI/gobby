@@ -382,6 +382,7 @@ fn active_family(
 ) -> (FamilyContext, watch::Sender<LeaseState>, RecoveryProgress) {
     let progress = RecoveryProgress::new();
     extensions.insert(progress.clone());
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let (lease, lease_state) = watch::channel(LeaseState::Active);
     let (config_publisher, config) = config_channel(ConfigEpoch {
         revision: 1,

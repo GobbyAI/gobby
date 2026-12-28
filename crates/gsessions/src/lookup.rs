@@ -3,13 +3,14 @@
 
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Map, Value};
+use tokio_postgres::{Client, Error};
 use uuid::Uuid;
 
 use crate::model::{SessionRow, terminal_context};
 use crate::store::SELECT_SESSIONS;
 
-/// Python's `MAX_TERMINAL_SESSION_CANDIDATES`: the most recently updated active
-/// rows a terminal lookup scores.
+/// Python's `MAX_TERMINAL_SESSION_CANDIDATES`: the most recently updated rows a
+/// terminal lookup scores.
 const TERMINAL_CANDIDATES: i64 = 250;
 
 /// The context fields a terminal lookup compares when both sides set them.
@@ -71,29 +72,65 @@ pub async fn find_by_terminal_context(
         .await?;
     let empty = Map::new();
     let requested = context.unwrap_or(&empty);
-    let mut best: Option<(u64, Option<SessionRow>)> = None;
-    for row in rows {
+    Ok(unique_best(rows.into_iter().filter_map(|row| {
         let stored = terminal_context(row.terminal_context.as_ref());
         let stored = stored.as_ref().and_then(Value::as_object).unwrap_or(&empty);
-        let Some(score) = match_score(requested, stored, parent_pid) else {
-            continue;
-        };
+        match_score(requested, stored, Some(parent_pid)).map(|score| (score, row))
+    })))
+}
+
+/// Resolve a caller's terminal in its project. Active matches take precedence;
+/// ties at the best score in the preferred group leave the caller unresolved.
+pub async fn find_live_terminal_caller(
+    client: &Client,
+    project: Uuid,
+    requested: &Map<String, Value>,
+) -> Result<Option<Uuid>, Error> {
+    let rows = client
+        .query(
+            "SELECT id, status, terminal_context FROM sessions
+             WHERE project_id = $1 AND session_type = 'terminal' AND terminal_context IS NOT NULL
+               AND status IN ('active', 'paused', 'waiting', 'idle', 'interrupted',
+                              'awaiting_input', 'awaiting_approval', 'awaiting_handoff')
+             ORDER BY updated_at DESC LIMIT $2",
+            &[&project, &TERMINAL_CANDIDATES],
+        )
+        .await?;
+    let parent_pid = stored_parent_pid(requested.get("parent_pid"));
+    let empty = Map::new();
+    let mut matches = Vec::new();
+    for row in rows {
+        let stored: Value = row.try_get("terminal_context")?;
+        let stored = terminal_context(Some(&stored));
+        let stored = stored.as_ref().and_then(Value::as_object).unwrap_or(&empty);
+        if let Some(score) = match_score(requested, stored, parent_pid) {
+            let active = row.try_get::<_, &str>("status")? == "active";
+            matches.push(((active, score), row.try_get("id")?));
+        }
+    }
+    Ok(unique_best(matches))
+}
+
+fn unique_best<S: Ord, T>(matches: impl IntoIterator<Item = (S, T)>) -> Option<T> {
+    let mut best: Option<(S, Option<T>)> = None;
+    for (score, value) in matches {
         match &mut best {
             Some((top, _)) if score < *top => {}
             Some((top, winner)) if score == *top => *winner = None,
-            _ => best = Some((score, Some(row))),
+            _ => best = Some((score, Some(value))),
         }
     }
-    Ok(best.and_then(|(_, winner)| winner))
+    best.and_then(|(_, winner)| winner)
 }
 
 /// Python's `terminal_session_match_score`.
 fn match_score(
     requested: &Map<String, Value>,
     stored: &Map<String, Value>,
-    parent_pid: u64,
+    parent_pid: Option<u64>,
 ) -> Option<u64> {
-    let pid_match = stored_parent_pid(stored.get("parent_pid")) == Some(parent_pid);
+    let pid_match =
+        parent_pid.is_some() && stored_parent_pid(stored.get("parent_pid")) == parent_pid;
     let mut score = 0;
     for field in TERMINAL_FIELDS {
         let (Some(asked), Some(held)) = (text(requested, field), text(stored, field)) else {

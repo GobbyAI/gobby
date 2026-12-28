@@ -545,11 +545,11 @@ fn worktree_removal(entry: &mut Value, outcome: Outcome) -> bool {
         Outcome::Refused(error) => {
             entry["git_skipped"] = json!(true);
             let reason = match error["error_code"].as_str() {
-                Some("branch_not_merged_into_base" | "merge_state_unresolvable")
-                    if entry["reason"] == "expired" =>
-                {
-                    "Git no longer reports the branch as merged"
-                }
+                Some(
+                    "branch_not_merged_into_base"
+                    | "branch_not_merged_into_target"
+                    | "merge_state_unresolvable",
+                ) if entry["reason"] == "expired" => "Git no longer reports the branch as merged",
                 Some("worktree_status_unavailable") => "Could not verify worktree status",
                 _ if error["uncommitted_changes"] == true => "Worktree has uncommitted changes",
                 _ => error["error"]

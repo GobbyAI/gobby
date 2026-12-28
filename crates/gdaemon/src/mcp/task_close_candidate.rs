@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gobby_agents::messaging::mailbox::store_without_wake_fenced;
+use gobby_core::config::landing_worktree_limits::CheckoutExpiryOwner;
 use gobby_core::daemon_git::DaemonGit;
-use gobby_core::family::FramePublisher;
+use gobby_core::family::{ConfigEpoch, FramePublisher};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -104,6 +105,7 @@ pub fn landing_fragments(
     pool: Arc<Pool>,
     machine: Uuid,
     git: Arc<DaemonGit>,
+    config: tokio::sync::watch::Receiver<ConfigEpoch>,
     evaluator: Arc<dyn ClosureEvaluator>,
     index: Arc<dyn LandedIndex>,
     publisher: Option<Arc<dyn FramePublisher>>,
@@ -113,6 +115,8 @@ pub fn landing_fragments(
         pool,
         LandCandidateServices {
             git,
+            config,
+            checkout_expiry_owner: CheckoutExpiryOwner::current(),
             machine,
             evaluator,
             index,

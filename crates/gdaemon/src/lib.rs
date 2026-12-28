@@ -26,6 +26,7 @@ pub mod auth_family;
 mod casefold;
 #[cfg(unix)]
 pub mod chat_hosts;
+pub mod chat_launch;
 pub mod checkout_cargo_link;
 pub mod checkout_create_effects;
 pub mod closure_evaluator;
@@ -121,6 +122,7 @@ pub mod ui_serving;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod unhealthy_ports;
 pub mod voice_audio;
+pub mod voice_speech;
 pub mod wake_host;
 pub mod web_chat_health;
 pub mod websocket;

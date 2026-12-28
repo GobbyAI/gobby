@@ -491,6 +491,7 @@ async fn expire_and_retry(
         && let Some(context) = row.terminal_context.as_mut()
     {
         context.remove("gobby_terminal_id");
+        context.remove("gobby_pane_ref");
     }
     Ok(())
 }

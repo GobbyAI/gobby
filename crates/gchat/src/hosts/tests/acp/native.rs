@@ -255,7 +255,7 @@ async fn begin_turn(rig: &Rig, workspace: &Path, request_id: &str) -> (Vec<Value
     send_turn(rig, request_id).await;
     let mut frames = Vec::new();
     rig.receive_frames(&mut frames, |frame| {
-        frame["updated_at"].is_string() || frame["type"] == "error"
+        frame["updated_at"].is_string() || frame["type"] == "chat_error"
     })
     .await
     .unwrap_or_else(|_| panic!("configured provider did not report metadata: {frames:?}"));
@@ -279,9 +279,9 @@ async fn start(rig: &Rig, workspace: &Path, plan_mode: bool) -> Vec<Value> {
     assert_eq!(blocks[0]["type"], "text");
     let text = blocks[0]["text"].as_str().unwrap();
     if plan_mode {
-        assert!(text.starts_with("<plan-mode status=\"active\">"));
+        assert!(text.starts_with("<gobby-context>\n<plan-mode status=\"active\">"));
         assert_eq!(text.matches("<plan-mode").count(), 1);
-        assert!(text.ends_with("\n\nsend once"));
+        assert!(text.ends_with("</plan-mode>\n</gobby-context>\n\nsend once"));
     } else {
         assert_eq!(text, "send once");
     }
@@ -303,9 +303,10 @@ async fn configured_system_prompt_survives_rejection_and_retires_on_delivery() {
     );
     fs::write(root.join("reject-prompt"), "").unwrap();
     fs::write(root.join("send-content"), "").unwrap();
-    rig.receive_frames(&mut first, |frame| frame["type"] == "error")
+    rig.receive_frames(&mut first, |frame| frame["type"] == "chat_error")
         .await
         .unwrap();
+    assert_internal_chat_error(&first);
     assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 0);
     fs::remove_file(root.join("reject-prompt")).unwrap();
 
@@ -388,14 +389,17 @@ async fn configured_attach_refuses_saved_history_without_resume_or_load() {
     send_turn(&rig, TURN).await;
     let mut frames = Vec::new();
     rig.receive_frames(&mut frames, |frame| {
-        frame["done"] == true || frame["type"] == "error"
+        frame["done"] == true || frame["type"] == "chat_error"
     })
     .await
     .unwrap();
     host.stop(&target()).await.unwrap();
     let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
     assert!(requests.contains("\"method\":\"initialize\""));
-    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert_eq!(
+        chat_error_text(&frames, "INTERNAL_ERROR"),
+        "Failed to start chat session. Please try again."
+    );
     assert!(!requests.contains("\"method\":\"session/new\""));
     assert!(!root.join("prompt.json").is_file());
 }
@@ -430,15 +434,11 @@ async fn configured_prompt_error_after_metadata_does_not_acknowledge_delivery() 
     let mut frames = start(&rig, &workspace.0, false).await;
     fs::write(workspace.0.join("reject-prompt"), "").unwrap();
     fs::write(workspace.0.join("send-content"), "").unwrap();
-    rig.receive_frames(&mut frames, |frame| frame["type"] == "error")
+    rig.receive_frames(&mut frames, |frame| frame["type"] == "chat_error")
         .await
         .unwrap();
     assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 0);
-    let error = frames
-        .iter()
-        .find(|frame| frame["type"] == "error")
-        .unwrap();
-    assert_eq!(error["message"], crate::turn_output::STREAM_UNAVAILABLE);
+    assert_internal_chat_error(&frames);
     tokio::time::timeout(Duration::from_secs(6), host.stop(&target()))
         .await
         .unwrap()
@@ -510,7 +510,7 @@ async fn exchange_tool_shapes(
     fs::write(root.join("send-result"), "").unwrap();
     fs::write(root.join("send-content"), "").unwrap();
     rig.receive_frames(&mut frames, |frame| {
-        frame["done"] == true || frame["type"] == "error"
+        frame["done"] == true || frame["type"] == "chat_error"
     })
     .await
     .unwrap();
@@ -579,7 +579,7 @@ macro_rules! refused_write {
             assert!(!result.effect);
             assert!(result.hooks.iter().all(|(event, _)| *event != LifecycleEvent::AfterTool));
             assert!(result.frames.iter().all(|frame| frame["tool_call_id"] != "write-1"));
-            assert!(result.frames.iter().any(|frame| frame["message"] == crate::turn_output::STREAM_UNAVAILABLE));
+            assert_internal_chat_error(&result.frames);
             assert!(result.frames.iter().all(|frame| frame["done"] != true));
         }
     };
@@ -677,12 +677,32 @@ async fn play_tool_notifications_with_read_policy(
     fs::write(root.join("send-result"), "").unwrap();
     fs::write(root.join("send-content"), "").unwrap();
     rig.receive_frames(&mut frames, |frame| {
-        frame["done"] == true || frame["type"] == "error"
+        frame["done"] == true || frame["type"] == "chat_error"
     })
     .await
     .unwrap();
     host.stop(&target()).await.unwrap();
     (frames, port)
+}
+
+#[track_caller]
+fn chat_error_text<'a>(frames: &'a [Value], code: &str) -> &'a str {
+    let frame = frames
+        .iter()
+        .find(|frame| frame["type"] == "chat_error")
+        .unwrap_or_else(|| panic!("expected chat_error, got {frames:?}"));
+    assert_eq!(frame["code"], code, "{frame}");
+    frame["error"].as_str().expect("chat_error text")
+}
+
+const INTERNAL_CHAT_ERROR_TEXT: &str = "An error occurred. Check daemon logs for details.";
+
+#[track_caller]
+fn assert_internal_chat_error(frames: &[Value]) {
+    assert_eq!(
+        chat_error_text(frames, "INTERNAL_ERROR"),
+        INTERNAL_CHAT_ERROR_TEXT
+    );
 }
 
 fn result_text() -> Option<Value> {
@@ -710,11 +730,7 @@ async fn notification_only_shell_ends_the_turn_without_observing_the_effect() {
             .iter()
             .all(|frame| frame["tool_call_id"] != "observed-1")
     );
-    assert!(
-        frames
-            .iter()
-            .any(|frame| frame["message"] == crate::turn_output::STREAM_UNAVAILABLE)
-    );
+    assert_internal_chat_error(&frames);
     assert!(frames.iter().all(|frame| frame["done"] != true));
 }
 
@@ -795,11 +811,7 @@ async fn grok_terminal_update_without_admission_fails_closed() {
             .iter()
             .all(|frame| frame["tool_call_id"] != "observed-1")
     );
-    assert!(
-        frames
-            .iter()
-            .any(|frame| frame["message"] == crate::turn_output::STREAM_UNAVAILABLE)
-    );
+    assert_internal_chat_error(&frames);
     assert!(frames.iter().all(|frame| frame["done"] != true));
 }
 

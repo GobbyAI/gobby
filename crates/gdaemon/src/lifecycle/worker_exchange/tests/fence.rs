@@ -11,7 +11,7 @@ fn fenced_rig(worker: &FakeWorker, fence: StopFlag) -> FencedRig {
     let (retire, retires) = mpsc::unbounded_channel();
     let session = WorkerSession::new(worker.generation()).expect("the generation is nonzero");
     let (driver, client) =
-        ExchangeDriver::spawn_fenced(worker.clone(), session, retire, fence.clone());
+        ExchangeDriver::spawn_fenced(worker.clone(), session, retire, fence.clone(), QUEUE_DEPTH);
     FencedRig {
         rig: Rig {
             driver,

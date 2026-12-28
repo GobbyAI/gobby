@@ -1564,6 +1564,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "communications.chat_stop_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "communications.enabled",
       "public": "plain",
       "removed": false
@@ -2228,7 +2236,23 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.composer_submit_wait_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.grok_pending_message_selection",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.hold_answer_margin_seconds",
       "public": "plain",
       "removed": false
     },
@@ -2301,6 +2325,22 @@
       "export": "plain",
       "identityField": null,
       "key": "hooks.provider_timeout",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.terminal_probe_max_threads",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.terminal_probe_timeout_ms",
       "public": "plain",
       "removed": false
     },
@@ -2533,6 +2573,22 @@
       "export": "plain",
       "identityField": null,
       "key": "mcp_client_proxy.connect_timeout",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "skip",
+      "identityField": null,
+      "key": "mcp_client_proxy.description_output_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "skip",
+      "identityField": null,
+      "key": "mcp_client_proxy.description_prompt_bytes",
       "public": "plain",
       "removed": false
     },
@@ -3273,6 +3329,14 @@
       "removed": false
     },
     {
+      "activation": "restart_required",
+      "export": "skip",
+      "identityField": null,
+      "key": "python_worker.queue_capacity",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": "live",
       "export": "plain",
       "identityField": null,
@@ -3549,22 +3613,6 @@
       "export": "plain",
       "identityField": null,
       "key": "session_lifecycle.transcript_processing_interval_minutes",
-      "public": "plain",
-      "removed": false
-    },
-    {
-      "activation": "live",
-      "export": "plain",
-      "identityField": null,
-      "key": "session_lifecycle.wake_replay_delay.max_seconds",
-      "public": "plain",
-      "removed": false
-    },
-    {
-      "activation": "live",
-      "export": "plain",
-      "identityField": null,
-      "key": "session_lifecycle.wake_replay_delay.min_seconds",
       "public": "plain",
       "removed": false
     },
@@ -3901,6 +3949,14 @@
       "export": "plain",
       "identityField": null,
       "key": "terminal_host.commit_deadline_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "terminal_host.composer_ledger_save_interval_seconds",
       "public": "plain",
       "removed": false
     },

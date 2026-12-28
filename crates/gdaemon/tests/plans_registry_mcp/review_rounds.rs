@@ -69,6 +69,10 @@ struct ReviewFixture {
 
 impl ReviewFixture {
     fn create(hub: &Hub) -> Result<Self> {
+        Self::create_with_session(hub, None)
+    }
+
+    fn create_with_session(hub: &Hub, session: Option<Uuid>) -> Result<Self> {
         let sample = recording("get_plan_review_snapshot_ok")?;
         let file = sample["seed"]
             .as_array()
@@ -77,7 +81,11 @@ impl ReviewFixture {
             .find(|step| step.get("file").is_some())
             .context("recorded plan file")?;
         let project = Uuid::new_v4().to_string();
-        let seed = json!({"name": format!("review-fixture-{project}"), "seed": [file]});
+        let seed = json!({
+            "name": format!("review-fixture-{project}"),
+            "fixture_session_id": session,
+            "seed": [file]
+        });
         let checkout = Fixture::seed(&hub.harness, &project, &seed)?;
         let reviewer = checkout.context.session_id.clone().context("reviewer")?;
         let participants = [
@@ -207,14 +215,18 @@ fn recorded_start(hub: &Hub, fixture: &ReviewFixture, case: &Value, args: &Value
     let evidence = args["evidence_id"].as_str().context("recorded evidence")?;
     let captured = recording("get_plan_review_snapshot_ok")?;
     let expected = &captured["response"]["result"];
-    let append = called("append_plan_changelog_round");
+    let append = steps.iter().find_map(|step| {
+        let http = &step["http"];
+        (http["path"].as_str()?.rsplit('/').next() == Some("append_plan_changelog_round"))
+            .then_some(&http["body"]["round_result"])
+    });
     let mut sections = expected["sections"]
         .as_array()
         .context("recorded sections")?
         .clone();
     let plan = fixture.plan().canonicalize()?;
     let path = plan.to_str().context("plan path")?;
-    let snapshot = if append {
+    let snapshot = if append.is_some() {
         let text = steps
             .iter()
             .find_map(|step| step["file"]["text"].as_str())
@@ -233,7 +245,12 @@ fn recorded_start(hub: &Hub, fixture: &ReviewFixture, case: &Value, args: &Value
         }));
         text.as_bytes().to_vec()
     } else {
-        fs::read(&plan)?
+        let snapshot = fs::read(&plan)?;
+        let text = std::str::from_utf8(&snapshot)?;
+        let deliverable = text.find("### 1.1 ").context("recorded deliverable")?;
+        sections[2]["section_hash"] =
+            json!(format!("{:x}", Sha256::digest(&snapshot[deliverable..])));
+        snapshot
     };
     let hash = format!("{:x}", Sha256::digest(&snapshot));
     let sections = json!(sections).to_string();
@@ -261,18 +278,21 @@ fn recorded_start(hub: &Hub, fixture: &ReviewFixture, case: &Value, args: &Value
             &coordinator,
         ],
     );
-    if append {
+    if let Some(result) = append {
         let mut with_checkpoint = std::str::from_utf8(&snapshot)?
             .trim_end()
             .as_bytes()
             .to_vec();
-        with_checkpoint.extend(checkpoint(
-            evidence,
-            reviewer,
-            &json!(hash),
-            &args["round_result"],
-        )?);
+        with_checkpoint.extend(checkpoint(evidence, reviewer, &json!(hash), result)?);
         fs::write(plan, with_checkpoint)?;
+    }
+    if requested == "apply_plan_review_repairs" {
+        let result = append.context("recorded rejection checkpoint")?.to_string();
+        hub.harness.execute(
+            "UPDATE plan_review_evidence SET finalized_at = now(), round_result = $2::text::jsonb
+             WHERE evidence_id = $1::text::uuid",
+            &[&evidence, &result],
+        );
     }
     if requested == "checkpoint_plan_review_lesson_mint" {
         hub.harness.execute(
@@ -287,6 +307,9 @@ fn recorded_start(hub: &Hub, fixture: &ReviewFixture, case: &Value, args: &Value
     }
     Ok(())
 }
+
+#[path = "review_manifests.rs"]
+mod review_manifests;
 
 #[test]
 fn review_rounds_replay_python_replies_and_row_effects() -> Result<()> {

@@ -5817,12 +5817,20 @@
       "definition": "text|text|YES|'main'::text|NEVER"
     },
     {
+      "name": "worktrees.base_commit_sha",
+      "definition": "text|text|YES||NEVER"
+    },
+    {
       "name": "worktrees.branch_name",
       "definition": "text|text|YES||NEVER"
     },
     {
       "name": "worktrees.cleanup_after",
       "definition": "timestamp with time zone|timestamptz|YES||NEVER"
+    },
+    {
+      "name": "worktrees.cleanup_target_branch",
+      "definition": "text|text|YES||NEVER"
     },
     {
       "name": "worktrees.created_at",

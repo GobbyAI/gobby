@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use anyhow::Context as _;
 use gobby_core::falkor::suspension::SnapshotWaitDeferred;
-use postgres::Client;
+use postgres::{Client, GenericClient};
+use uuid::Uuid;
 
 use crate::config::{Context, ServiceConfigSelection};
 use crate::db;
@@ -13,6 +14,7 @@ use crate::graph::code_graph::{self, BatchOutcome, LazySnapshotHold};
 use crate::index::indexer::effective_excludes;
 use crate::index::walker::HistoryPathEligibility;
 use crate::index_lock::{IndexLockPolicy, ProjectIndexLock, lease_project_lock};
+use crate::node::hub::job_prune::PruneGuard;
 use crate::vector::code_symbols;
 
 mod history;
@@ -236,8 +238,16 @@ pub(super) fn prune_content_versions_locked(
     candidates: &[ContentGcCandidate],
     deadline: Option<Instant>,
     lock: &ProjectIndexLock,
+    guard: &mut PruneGuard<'_>,
 ) -> anyhow::Result<ContentGcTotals> {
-    prune_content_versions_with_snapshot(ctx, candidates, deadline, |_| Ok(ctx.clone()), Some(lock))
+    prune_content_versions_with_snapshot(
+        ctx,
+        candidates,
+        deadline,
+        |_| Ok(ctx.clone()),
+        Some(lock),
+        guard,
+    )
 }
 
 /// The production deletes and orphan sweeps, with the project service resolver injected. One
@@ -256,6 +266,7 @@ fn prune_content_versions_holding(
         deadline,
         resolve_project_services,
         None,
+        &mut PruneGuard::Operator,
     )
 }
 
@@ -265,6 +276,7 @@ fn prune_content_versions_with_snapshot(
     deadline: Option<Instant>,
     resolve_project_services: impl Fn(&str) -> anyhow::Result<Context>,
     project_lock: Option<&ProjectIndexLock>,
+    guard: &mut PruneGuard<'_>,
 ) -> anyhow::Result<ContentGcTotals> {
     let hold = RefCell::new(LazySnapshotHold::default());
     prune_content_versions_with_lock(
@@ -272,11 +284,12 @@ fn prune_content_versions_with_snapshot(
         candidates,
         || deadline.is_some_and(|deadline| Instant::now() >= deadline),
         resolve_project_services,
-        |ctx, candidate| {
+        |ctx, candidate, conn, guard| {
             if deletes_graph_version(ctx, candidate) {
+                guard.before_remote(conn)?;
                 hold.borrow_mut().ensure(ctx, deadline)?;
             }
-            delete_candidate_projections(ctx, candidate)
+            delete_candidate_projections_with(ctx, candidate, || guard.before_remote(conn))
         },
         |ctx| {
             code_graph::cleanup_orphans_gated(
@@ -285,7 +298,10 @@ fn prune_content_versions_with_snapshot(
                 deadline,
             )
         },
-        project_lock,
+        PruneScope {
+            project_lock,
+            guard,
+        },
     )
 }
 
@@ -300,7 +316,7 @@ fn prune_content_versions_with(
     candidates: &[ContentGcCandidate],
     deadline_reached: impl FnMut() -> bool,
     resolve_project_services: impl Fn(&str) -> anyhow::Result<Context>,
-    delete_projections: impl FnMut(&Context, &ContentGcCandidate) -> anyhow::Result<()>,
+    mut delete_projections: impl FnMut(&Context, &ContentGcCandidate) -> anyhow::Result<()>,
     sweep_graph_orphans: impl FnMut(&Context) -> anyhow::Result<BatchOutcome>,
 ) -> anyhow::Result<ContentGcTotals> {
     prune_content_versions_with_lock(
@@ -308,10 +324,18 @@ fn prune_content_versions_with(
         candidates,
         deadline_reached,
         resolve_project_services,
-        delete_projections,
+        |ctx, candidate, _, _| delete_projections(ctx, candidate),
         sweep_graph_orphans,
-        None,
+        PruneScope {
+            project_lock: None,
+            guard: &mut PruneGuard::Operator,
+        },
     )
+}
+
+struct PruneScope<'a, 'b> {
+    project_lock: Option<&'a ProjectIndexLock>,
+    guard: &'a mut PruneGuard<'b>,
 }
 
 fn prune_content_versions_with_lock(
@@ -319,9 +343,17 @@ fn prune_content_versions_with_lock(
     candidates: &[ContentGcCandidate],
     mut deadline_reached: impl FnMut() -> bool,
     resolve_project_services: impl Fn(&str) -> anyhow::Result<Context>,
-    mut delete_projections: impl FnMut(&Context, &ContentGcCandidate) -> anyhow::Result<()>,
+    mut delete_projections: impl FnMut(
+        &Context,
+        &ContentGcCandidate,
+        &mut Client,
+        &mut PruneGuard<'_>,
+    ) -> anyhow::Result<()>,
     mut sweep_graph_orphans: impl FnMut(&Context) -> anyhow::Result<BatchOutcome>,
-    project_lock: Option<&ProjectIndexLock>,
+    PruneScope {
+        project_lock,
+        guard,
+    }: PruneScope<'_, '_>,
 ) -> anyhow::Result<ContentGcTotals> {
     let mut conn = db::connect_readwrite(&services.database_url)?;
     // One lock session for the whole run: the project lock is leased per
@@ -398,7 +430,10 @@ fn prune_content_versions_with_lock(
             continue;
         }
 
-        if let Err(error) = delete_projections(ctx, candidate) {
+        if let Err(error) = delete_projections(ctx, candidate, &mut conn, guard) {
+            if PruneGuard::interrupted(&error) {
+                return Err(error);
+            }
             if SnapshotWaitDeferred::is_in(&error) {
                 // The snapshot hold met a BGSAVE still running at the deadline, so the budget is
                 // spent: this version and the rest wait for a later run with their rows intact.
@@ -427,7 +462,8 @@ fn prune_content_versions_with_lock(
             graph_dirty_projects.insert(candidate.project_id.clone());
         }
 
-        if delete_unreferenced_content_row(&mut conn, &candidate.id)? {
+        let id = db::id_param(&candidate.id)?;
+        if guard.write(&mut conn, |tx| delete_unreferenced_content_by_id(tx, id))? {
             totals.deleted_versions += 1;
             totals.deleted_symbols += candidate.symbol_ids.len();
         }
@@ -446,6 +482,7 @@ fn prune_content_versions_with_lock(
             totals.deferred_orphan_sweeps += 1;
             continue;
         }
+        guard.before_remote(&mut conn)?;
         match sweep_graph_orphans(ctx) {
             Ok(BatchOutcome::Done(_)) => {}
             Ok(BatchOutcome::Deferred(deleted)) => {
@@ -475,7 +512,16 @@ pub(super) fn delete_candidate_projections(
     ctx: &Context,
     candidate: &ContentGcCandidate,
 ) -> anyhow::Result<()> {
+    delete_candidate_projections_with(ctx, candidate, || Ok(()))
+}
+
+fn delete_candidate_projections_with(
+    ctx: &Context,
+    candidate: &ContentGcCandidate,
+    mut before_delete: impl FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     if deletes_graph_version(ctx, candidate) {
+        before_delete()?;
         code_graph::delete_content_version(ctx, &candidate.file_path, &candidate.content_hash)
             .with_context(|| {
                 format!(
@@ -485,6 +531,7 @@ pub(super) fn delete_candidate_projections(
             })?;
     }
     if let Some(qdrant) = ctx.qdrant.as_ref() {
+        before_delete()?;
         code_symbols::delete_symbol_vectors(qdrant, &candidate.project_id, &candidate.symbol_ids)
             .with_context(|| {
             format!(
@@ -496,12 +543,15 @@ pub(super) fn delete_candidate_projections(
     Ok(())
 }
 
-fn reset_candidate_sync_flags(conn: &mut Client, indexed_file_id: &str) -> anyhow::Result<()> {
+fn reset_candidate_sync_flags(
+    conn: &mut impl GenericClient,
+    indexed_file_id: Uuid,
+) -> Result<(), postgres::Error> {
     conn.execute(
         "UPDATE code_indexed_files
             SET graph_synced = false, vectors_synced = false
           WHERE id = $1",
-        &[&db::id_param(indexed_file_id)?],
+        &[&indexed_file_id],
     )?;
     Ok(())
 }
@@ -541,6 +591,16 @@ pub(super) fn delete_unreferenced_content_row(
     conn: &mut Client,
     indexed_file_id: &str,
 ) -> anyhow::Result<bool> {
+    Ok(delete_unreferenced_content_by_id(
+        conn,
+        db::id_param(indexed_file_id)?,
+    )?)
+}
+
+fn delete_unreferenced_content_by_id(
+    conn: &mut impl GenericClient,
+    indexed_file_id: Uuid,
+) -> Result<bool, postgres::Error> {
     let deleted = conn.execute(
         "DELETE FROM code_indexed_files f
          WHERE f.id = $1
@@ -556,7 +616,7 @@ pub(super) fn delete_unreferenced_content_row(
                  AND p.file_path = f.file_path
                  AND p.content_hash = f.content_hash
            )",
-        &[&db::id_param(indexed_file_id)?],
+        &[&indexed_file_id],
     )?;
     if deleted == 0 {
         // A new reference after projection deletion needs reconstruction.

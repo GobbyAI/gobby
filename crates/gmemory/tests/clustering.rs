@@ -124,6 +124,8 @@ impl Fixture {
             revision: 0,
             active_values: Arc::new(values.as_object().unwrap().clone()),
         });
+        let mut extensions = Extensions::new();
+        extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
         let context = FamilyContext::new(ContextParts {
             publisher: Arc::new(NoPublisher),
             backend: None,
@@ -135,7 +137,7 @@ impl Fixture {
             degraded: DegradedServices::default(),
             config_publisher,
             startup: None,
-            extensions: Extensions::new(),
+            extensions,
         });
         Self {
             graph,

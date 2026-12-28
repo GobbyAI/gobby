@@ -243,10 +243,16 @@ fn principal(
 /// Whether the row restarts the daemon: the restart route, or a shutdown that asks the
 /// supervisor to restart it.
 fn restart_intent(parts: &Parts) -> bool {
-    let path = parts.uri.path();
+    restart_intent_target(
+        parts.uri.path(),
+        parts.uri.query().unwrap_or_default().as_bytes(),
+    )
+}
+
+pub(super) fn restart_intent_target(path: &str, query: &[u8]) -> bool {
     path == RESTART_PATH
         || (path == SHUTDOWN_PATH
-            && query_arg(parts, "restart_supervisor")
+            && query_value(query, "restart_supervisor")
                 .as_deref()
                 .and_then(bool_value)
                 == Some(true))
@@ -393,7 +399,11 @@ fn signed_rejected() -> Response<Body> {
 
 /// FastAPI takes the last occurrence of a scalar query argument.
 pub(crate) fn query_arg<'a>(parts: &'a Parts, name: &str) -> Option<Cow<'a, str>> {
-    form_urlencoded::parse(parts.uri.query()?.as_bytes())
+    query_value(parts.uri.query()?.as_bytes(), name)
+}
+
+fn query_value<'a>(query: &'a [u8], name: &str) -> Option<Cow<'a, str>> {
+    form_urlencoded::parse(query)
         .filter_map(|(key, value)| (key == name).then_some(value))
         .last()
 }

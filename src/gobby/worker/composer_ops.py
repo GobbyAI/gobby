@@ -89,16 +89,36 @@ def _record_submit(ledger: ComposerLedger, terminal: Any) -> None:
 
 
 async def record_submit(
-    *, session_id: str, machine_id: str, project_id: str, source: str, external_id: str
+    *,
+    session_id: str,
+    machine_id: str,
+    project_id: str,
+    source: str,
+    external_id: str,
+    submitted_at: datetime | None = None,
 ) -> bool:
-    """A provider submit record: the composer input up to now was consumed."""
+    """A provider submit record: the composer input up to now was consumed.
+
+    A record that waited for this worker carries its aware ``submitted_at`` and settles
+    only an Enter no newer than that.
+    """
+    if submitted_at is None:
+        call = _record_submit
+    elif submitted_at.tzinfo is None or submitted_at.utcoffset() is None:
+        raise ValueError("late submit requires an aware submitted_at")
+    else:
+        late_at = submitted_at
+
+        def call(ledger: ComposerLedger, terminal: Any) -> None:
+            ledger.record_late_submit(terminal.id, submitted_at=late_at)
+
     return await _apply(
         session_id=session_id,
         machine_id=machine_id,
         project_id=project_id,
         source=source,
         external_id=external_id,
-        call=_record_submit,
+        call=call,
     )
 
 

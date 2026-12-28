@@ -62,7 +62,7 @@ async fn play_events(
         ));
     }
     rig.receive_frames(&mut frames, |frame| {
-        frame["done"] == true || frame["type"] == "error"
+        frame["done"] == true || frame["type"] == "chat_error"
     })
     .await
     .unwrap();
@@ -201,8 +201,9 @@ async fn terminal_initial_write_without_admission_is_refused_on_both_wires() {
             "kind": "edit", "status": "completed", "rawInput": {"file_path": "target.txt"}
         });
         let (frames, port) = play_events(provider, false, false, [call]).await;
-        assert!(
-            frames.iter().any(|frame| frame["type"] == "error"),
+        assert_eq!(
+            chat_error_text(&frames, "INTERNAL_ERROR"),
+            INTERNAL_CHAT_ERROR_TEXT,
             "{provider}"
         );
         assert!(frames.iter().all(|frame| frame["tool_call_id"] != TOOL_ID));
