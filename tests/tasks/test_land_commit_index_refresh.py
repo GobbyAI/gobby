@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -24,6 +24,7 @@ from gobby.code_index.trigger import CodeIndexTrigger
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.tasks.close_receipts import LANDING, list_close_receipts
 from tests.fixtures.landing_case import LandingCase, make_landing_case
+from tests.worker.op_invoke import invoke_op
 
 pytestmark = pytest.mark.unit
 
@@ -222,6 +223,43 @@ async def test_refresh_runs_under_the_managed_launch_env(case: LandingCase) -> N
     assert factory.opens == [(task.project_id, overlay_project_id_for_root(case.repo))]
     assert factory.exits == 1
     assert refreshes.envs == [{"GOBBY_LAUNCH_GRANT": "granted"}]
+
+
+@pytest.mark.parametrize("returncode", [0, 2], ids=["indexed", "queued-for-retry"])
+async def test_worker_refresh_preserves_the_landing(
+    case: LandingCase, caplog: pytest.LogCaptureFixture, returncode: int
+) -> None:
+    path = "src/landed.py"
+    sha = case.candidate("lane", {path: "landed = 1\n"})
+    task = case.reviewed(sha)
+    with patch.object(GcodeGateway, "incremental_index", autospec=True, side_effect=_Refreshes()):
+        landed = await case.land(task, sha)
+    assert landed["landed"] is True, landed
+    receipts = list_close_receipts(case.db, task.id)
+
+    repo = case.repo.resolve()
+    factory = _LaunchFactory()
+    trigger = MagicMock(spec=CodeIndexTrigger)
+    code_index = MagicMock(spec=CodeIndexContext, launch_factory=factory, index_trigger=trigger)
+    owner = SimpleNamespace(database=case.db, code_indexer=code_index)
+    refreshes = _Refreshes(returncode=returncode)
+    with patch.object(GcodeGateway, "incremental_index", autospec=True, side_effect=refreshes):
+        reply = await invoke_op(
+            owner,
+            "refresh_landed_index",
+            {"project_id": task.project_id, "commit": sha, "paths": [path]},
+        )
+
+    assert reply.error is None, reply
+    assert refreshes.calls == [(repo, {path})]
+    assert refreshes.locks == [GcodeIndexLock.WAIT]
+    assert factory.opens == [(task.project_id, overlay_project_id_for_root(repo))]
+    assert factory.exits == 1
+    expected_queue = [call(str(repo / path), task.project_id, str(repo))] if returncode else []
+    assert trigger.notify_file_changed.call_args_list == expected_queue
+    assert "index failed" not in caplog.text
+    assert case.git("rev-parse", "trunk") == sha
+    assert list_close_receipts(case.db, task.id) == receipts
 
 
 async def test_refresh_without_a_launch_factory_runs_unmanaged(case: LandingCase) -> None:

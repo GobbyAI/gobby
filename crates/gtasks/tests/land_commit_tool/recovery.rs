@@ -366,6 +366,7 @@ fn a_pending_receipt_keeps_its_original_lander() -> Result<()> {
         ] {
             world.fresh().await?;
             world.messages.stored.lock().unwrap().clear();
+            world.index.0.lock().unwrap().clear();
             let sha = world.candidate("lane", &[("docs/lane.md", "x\n")], &world.base)?;
             if moved {
                 world.direct(&[("docs/moved.md", "moved\n")])?;
@@ -388,6 +389,10 @@ fn a_pending_receipt_keeps_its_original_lander() -> Result<()> {
             assert_eq!(first.get("receipt_id"), None);
             assert!(world.receipts(&task).await?.is_empty());
             assert!(world.messages.stored.lock().unwrap().is_empty());
+            assert!(
+                world.index.0.lock().unwrap().is_empty(),
+                "a landing with no durable receipt cannot request index refresh"
+            );
             world.receipts_fail(false).await?;
 
             let answer = world.land_as(recoverer, &task, &sha).await?;
@@ -400,6 +405,12 @@ fn a_pending_receipt_keeps_its_original_lander() -> Result<()> {
             assert_eq!(replay["receipt_id"], json!(receipt.id));
             assert_eq!(replay["landed_by_session_id"], LANDER);
             assert_eq!(world.tip()?, tip);
+            let indexed = world.index.0.lock().unwrap();
+            let [(_, _, commit, paths)] = indexed.as_slice() else {
+                panic!("recovery should refresh once after committing the receipt: {indexed:?}");
+            };
+            assert_eq!(commit, &sha);
+            assert_eq!(paths, &BTreeSet::from(["docs/lane.md".to_owned()]));
         }
         Ok(())
     })

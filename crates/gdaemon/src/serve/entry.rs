@@ -188,14 +188,29 @@ mod tests {
     use crate::front_door::registry::{FAMILIES, activation_plan};
 
     #[test]
-    fn production_selects_only_the_verified_tasks_mcp_reads() {
-        let task_tools: Vec<_> = PRODUCTION_NATIVE_TOOLS
+    fn production_selects_the_reviewed_task_close_and_landing_tools() {
+        let mut task_tools: Vec<_> = PRODUCTION_NATIVE_TOOLS
             .iter()
-            .filter(|key| key.server == "gobby-tasks")
-            .map(|key| key.tool.as_str())
+            .filter(|key| matches!(key.server.as_str(), "gobby-tasks" | "gobby-tasks-ops"))
+            .map(|key| (key.server.as_str(), key.tool.as_str()))
             .collect();
-        assert_eq!(task_tools, ["get_task", "list_tasks"]);
-        assert!(FAMILIES.iter().all(|family| family.name() != "tasks"));
+        task_tools.sort_unstable();
+        assert_eq!(
+            task_tools,
+            [
+                ("gobby-tasks", "auto_link_commits"),
+                ("gobby-tasks", "close_task"),
+                ("gobby-tasks", "get_task"),
+                ("gobby-tasks", "link_commit"),
+                ("gobby-tasks", "list_attestations"),
+                ("gobby-tasks", "list_tasks"),
+                ("gobby-tasks", "record_attestation"),
+                ("gobby-tasks", "repair_closed_candidate"),
+                ("gobby-tasks", "unlink_commit"),
+                ("gobby-tasks-ops", "land_commit"),
+                ("gobby-tasks-ops", "set_landing_freeze"),
+            ]
+        );
     }
 
     /// HOOK-3 C2: the worker preflight answers no tool scope, so a memory tool production
@@ -239,16 +254,6 @@ mod tests {
                 .all(|(_, backend)| *backend == RouteBackend::Proxy),
             "tasks families {tasks:?} leave Proxy by default before #27103 (D41) binds native \
              closure evaluation"
-        );
-        assert!(
-            !PRODUCTION_NATIVE_TOOLS
-                .iter()
-                .any(|key| key.server == "gobby-tasks"
-                    && matches!(
-                        key.tool.as_str(),
-                        "close_task" | "repair_closed_candidate" | "record_attestation"
-                    )),
-            "a Tasks closure tool compiles Native"
         );
     }
 }
