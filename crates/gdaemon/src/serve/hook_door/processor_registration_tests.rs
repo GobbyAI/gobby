@@ -982,6 +982,7 @@ fn snapshot_failure_state(backend: RouteBackend, requested: bool) -> Result<(boo
         served,
         processor,
         mirror,
+        ..
     } = Fixture::new()?;
     connect_readwrite_without_grant(database.url())?
         .batch_execute("ALTER TABLE sessions RENAME TO unavailable_sessions")?;
