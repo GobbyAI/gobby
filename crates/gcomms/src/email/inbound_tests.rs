@@ -824,9 +824,11 @@ async fn recoverable_mime_beyond_128_parts_prefers_late_plain_text() {
 
 #[tokio::test]
 async fn mime_over_parser_budget_stays_unseen_without_blocking_ordinary_mail() {
-    let raw = mime_with_late_plain(1024);
+    let raw = mime_with_late_plain(10_000);
+    let wire_cap = 1024 * 1024;
+    assert!(raw.len() + SECOND.len() < wire_cap);
     let peer = Peer::start(false, &[(7, raw.as_bytes()), (8, SECOND)]).await;
-    let email = adapter(128 * 1024);
+    let email = adapter(wire_cap.try_into().unwrap());
     connect(&email, &peer).await;
     let fixture = Fixture::new("email", json!({}), false);
 

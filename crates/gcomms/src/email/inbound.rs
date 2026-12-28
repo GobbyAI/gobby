@@ -21,8 +21,6 @@ use crate::attachment_send::attachment_cap;
 
 /// Limit work in a cycle while allowing rotation to progress past rejected mail.
 const MAX_UIDS_PER_POLL: usize = 16;
-/// Bound MIME tree storage and processing even when the wire bytes fit the fetch budget.
-const MAX_MIME_PARTS: usize = 1024;
 /// Bound diagnostic state for a mailbox regardless of how long it stays connected.
 const MAX_REJECTION_DIAGNOSTIC_UIDS: usize = 256;
 
@@ -387,7 +385,6 @@ fn admit(
     file_budget: &mut usize,
 ) -> Result<(InboundMessage, BTreeMap<usize, RetainedFile>), &'static str> {
     let parsed = MessageParser::default()
-        .max_parts(MAX_MIME_PARTS)
         .parse(raw)
         .ok_or("malformed_mime")?;
     // Structural recovery can still produce usable parts. A parser limit leaves
