@@ -182,6 +182,9 @@ async fn agy_refuses_a_write_if_stale_stdout_arrives_after_prepare() -> Result<(
         loop {
             checks.tick().await;
             if fs::read(&marker).as_deref().ok() == Some(b"yes") {
+                // Let the runtime collect pipe readiness before the pre-write poll.
+                checks.reset();
+                checks.tick().await;
                 break;
             }
         }

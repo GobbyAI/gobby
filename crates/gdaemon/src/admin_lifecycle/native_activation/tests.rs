@@ -1,7 +1,6 @@
 //! The native signed activation (plan commit 28's reds; rulings 4fb7f84b and 105a24b3): the
 //! signed proof first, the nonce spent once, then the capability through its narrow port, which
-//! fails closed when unbound or unreachable. The interim binding asks the worker in bearer form,
-//! with identity headers taken only from the verified claims.
+//! fails closed when unbound or unreachable.
 
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
@@ -19,15 +18,11 @@ use gobby_runtime::signed::{MacFields, SignedRequests, request_key, request_mac}
 use hmac::{Hmac, Mac as _};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use tokio::sync::watch;
 
 use super::*;
 use crate::admin_lifecycle::RESTART_PATH;
-use crate::admin_lifecycle::bindings::WorkerManagedActivation;
 use crate::admin_lifecycle::ports::SignedHeaders;
 use crate::front_door::admission::agent::AuthorityUnavailable;
-use crate::lifecycle::worker_ops::WorkerOps;
-use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
 
 const KEY: [u8; 32] = [0x5a; 32];
 const SESSION: &str = "52800000-0000-4000-8000-000000000001";
@@ -158,7 +153,6 @@ impl Capability {
         VerifiedActivation {
             claims: self.claims.clone(),
             operation: "restart",
-            bearer: Some(self.bearer()),
         }
     }
 }
@@ -409,7 +403,7 @@ async fn signed_capable_admitted_after_proof() {
     let decide = Decide::answering(Ok(CapabilityDecision::Allowed));
     let rig = rigged(owned, Some(decide.clone()), live());
     let capability = Capability::new();
-    let request = capability.restart(rig.store, HeaderMap::new());
+    let request = capability.restart(rig.store, foreign_identity());
     assert_eq!(shown(rig.port.admit(request).await), Ok((200, Value::Null)));
     assert_eq!(decide.seen(), vec![capability.activation()]);
     assert_eq!(rig.worker.calls(), 0);
@@ -529,95 +523,7 @@ async fn nonce_issued_before_replacement_is_refused_after() {
     );
 }
 
-fn ops(rig: &Rig) -> WorkerOps<FakeWorker> {
-    WorkerOps::new(watch::channel(Some(rig.ops.clone())).1)
-}
-
-/// The header pairs the op was sent.
-fn sent_headers(params: &Value) -> Value {
-    let text = params["headers"].as_str().unwrap_or("null");
-    serde_json::from_str(text).expect("the op's headers are JSON text")
-}
-
-#[tokio::test]
-async fn branch_b_identity_headers_from_claims_only() {
-    let worker_rig = rig([Answer::Reply(json!({"admitted": true}))]);
-    let capability_port: Arc<dyn ActivationCapabilityPort> = Arc::new(
-        WorkerActivationCapability::new(WorkerManagedActivation::new(ops(&worker_rig))),
-    );
-    let rig = rigged(owned, Some(capability_port), live());
-    let capability = Capability::new();
-    // The caller sends another session's identity headers beside its own signed proof.
-    let request = capability.restart(rig.store, foreign_identity());
-    assert_eq!(shown(rig.port.admit(request).await), Ok((200, Value::Null)));
-    assert_eq!(
-        rig.worker.calls(),
-        0,
-        "the signed form never reaches the worker"
-    );
-    let frames = worker_rig.worker.frames();
-    let [(op, params)] = frames.as_slice() else {
-        panic!("one capability decision: {frames:?}")
-    };
-    assert_eq!(op, "admit_managed_activation");
-    assert_eq!(params["method"], "POST");
-    assert_eq!(params["raw_path"], RESTART_PATH);
-    assert_eq!(
-        sent_headers(params),
-        json!([
-            ["authorization", format!("Bearer {}", capability.bearer())],
-            ["x-gobby-caller-project-id", PROJECT],
-            ["x-gobby-project-id", PROJECT],
-            ["x-gobby-session-id", SESSION],
-            ["x-gobby-agent-run-id", RUN],
-        ]),
-        "only the verified capability and identity synthesized from its claims"
-    );
-}
-
-#[tokio::test]
-async fn branch_b_passes_the_workers_answer_as_the_decision() {
-    let refusal = json!({ "detail": REFUSED_DETAIL });
-    let worker_rig = rig([
-        Answer::Reply(json!({"admitted": true})),
-        Answer::Reply(json!({"admitted": false, "status": 403, "body": refusal})),
-    ]);
-    let port = WorkerActivationCapability::new(WorkerManagedActivation::new(ops(&worker_rig)));
-    let activation = Capability::new().activation();
-    assert_eq!(
-        port.decide(&activation).await,
-        Ok(CapabilityDecision::Allowed)
-    );
-    assert_eq!(port.decide(&activation).await, Ok(incapable()));
-}
-
-#[tokio::test]
-async fn branch_b_refuses_without_the_verified_bearer() {
-    let worker_rig = rig([Answer::Reply(json!({"admitted": true}))]);
-    let port = WorkerActivationCapability::new(WorkerManagedActivation::new(ops(&worker_rig)));
-    let activation = VerifiedActivation {
-        bearer: None,
-        ..Capability::new().activation()
-    };
-    assert_eq!(port.decide(&activation).await, Err(PortUnavailable));
-    assert_eq!(
-        worker_rig.worker.frames(),
-        vec![],
-        "no decision is asked without the verified capability"
-    );
-}
-
-#[test]
-fn verified_activation_debug_redacts_the_bearer() {
-    let capability = Capability::new();
-    let shown = format!("{:?}", capability.activation());
-    assert!(!shown.contains(&capability.bearer()), "{shown}");
-    assert!(!shown.contains(&capability.payload), "{shown}");
-    assert!(shown.contains("<redacted>"), "{shown}");
-}
-
-/// The worker request the interim binding sends carries the reconstructed bearer, so its
-/// Debug form shows only that one is present (gobby#23082's Low on c542e233).
+/// A managed admission request may carry a bearer. Its Debug shows only its presence.
 #[test]
 fn managed_request_debug_redacts_the_bearer() {
     let capability = Capability::new();

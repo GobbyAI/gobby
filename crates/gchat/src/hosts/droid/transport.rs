@@ -17,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::super::connect_task::ConnectCancel;
 use super::super::launch::{ProviderLaunch, SandboxPolicy};
 use super::wire;
 use crate::turn_output::TurnStreamError;
@@ -71,6 +72,7 @@ impl Connector {
         &self,
         launch: &ProviderLaunch,
         target: &TurnIdentity,
+        cancel: &ConnectCancel,
     ) -> Result<Connection, TurnStreamError> {
         if !self.program.is_absolute() || !self.watchdog.is_absolute() {
             return Err(TurnStreamError::Internal);
@@ -145,6 +147,9 @@ impl Connector {
             .stdin(StdioSpec::Piped)
             .stdout(StdioSpec::Piped)
             .stderr(StdioSpec::Null);
+        if cancel.is_cancelled() {
+            return Err(TurnStreamError::Connection);
+        }
         let mut child = OwnedChild::spawn(
             spec,
             OwnerLoss::ReapTree {
@@ -193,12 +198,13 @@ impl Connection {
         &mut self,
         launch: &ProviderLaunch,
         resume: Option<&str>,
+        model: Option<&str>,
     ) -> Result<(), TurnStreamError> {
         let mut params = json!({"machineId":"gobby-web-chat", "cwd":launch.cwd});
         if let Some(resume) = resume {
             params["sessionId"] = json!(resume);
         }
-        if let Some(model) = &launch.model {
+        if let Some(model) = model {
             params["modelId"] = json!(model);
         }
         if let Some(effort) = launch
@@ -221,7 +227,7 @@ impl Connection {
                 self.model = initialized
                     .model
                     .map(str::to_owned)
-                    .or_else(|| launch.model.clone());
+                    .or_else(|| model.map(str::to_owned));
                 return Ok(());
             }
         }

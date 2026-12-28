@@ -89,6 +89,7 @@ fn door_with_handles<D: RuleDriver + 'static>(
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     extensions.insert(LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         config: config.clone(),
         activity: Arc::new(pulse.clone()),
         ..handles

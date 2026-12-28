@@ -19,7 +19,9 @@ use uuid::Uuid;
 use super::{DoorHandlers, unbound, wake_binding};
 use crate::front_door::hook_execution::answer::bound_session;
 use crate::front_door::hook_execution::lanes::LaneHandles;
-use crate::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices, NativeEnd};
+use crate::hook_handlers::composer::end_ports::{
+    EndDecision, EndDecisionError, EndRun, EndServices, NativeEnd,
+};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::session_end::{
     SessionEndBinding, SessionEndStep, SessionEndTerminal, session_end,
@@ -27,6 +29,8 @@ use crate::hook_handlers::session_end::{
 use crate::hook_resume_finalize::ManagedResumeOwner;
 use crate::hook_session_end::{OwnerSessionEndReleases, SessionEndScope};
 use crate::nodes::agents::sandbox::reaper::SandboxReaper;
+
+mod durable;
 
 /// The lane's end services, with the run admitted from this delivery's event.
 struct DoorEnd<'d> {
@@ -37,6 +41,7 @@ struct DoorEnd<'d> {
     session: Option<&'d BoundSession>,
     run_id: Option<&'d str>,
     sandbox: &'d SandboxReaper,
+    admissions: &'d crate::hook_session_end::durable::Admissions,
     releases: OnceLock<OwnerSessionEndReleases<'d>>,
 }
 
@@ -62,6 +67,10 @@ impl EndServices for DoorEnd<'_> {
 
     fn wait_cutoff(&self) -> Option<Instant> {
         self.lane.wait_cutoff()
+    }
+
+    fn release_speech(&self, session: Uuid) {
+        self.lane.release_speech(session);
     }
 
     fn live_terminal<'a>(
@@ -115,7 +124,7 @@ impl EndServices for DoorEnd<'_> {
         owner: WakeBinding<'a>,
         run_id: Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
         self.lane.decision(owner, run_id, attested_turns)
     }
 }
@@ -166,6 +175,7 @@ impl DoorHandlers<'_> {
             session: session.as_ref(),
             run_id: run_id.as_deref(),
             sandbox: &sandbox,
+            admissions: &self.lanes.end_admissions,
             releases: OnceLock::new(),
         };
         let status = status_sink_from(
@@ -187,6 +197,13 @@ impl DoorHandlers<'_> {
             receipts: owners.as_ref().map(|owners| &owners.receipts),
             binding,
         };
+        let replay_key = crate::front_door::hook_execution::replay::replay_spool_key();
+        let live_key = self.delivery.spool_key().map(|key| key.as_str());
+        if let Some(response) =
+            durable::end(&ports, &services, event, replay_key.as_deref(), live_key).await?
+        {
+            return Ok(response);
+        }
         session_end(event, &ports).await
     }
 }

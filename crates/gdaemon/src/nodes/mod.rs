@@ -15,6 +15,7 @@ pub mod prompt_delivery_failure;
 pub mod registry;
 pub mod remote_reconcile;
 pub mod remote_reconcile_effects;
+pub(crate) mod remote_reconcile_job;
 pub mod report_inbox;
 pub mod reported_panes;
 #[cfg(any(unix, windows))]

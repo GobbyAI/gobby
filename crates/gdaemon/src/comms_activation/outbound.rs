@@ -169,6 +169,16 @@ impl NativeSend {
             .filter(|channel| channel.config.enabled)
     }
 
+    /// The thread the session last wrote from on the channel.
+    pub(super) fn tracked_thread(&self, channel: Uuid, session: Uuid) -> Option<String> {
+        self.0
+            .threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(channel, &session.to_string())
+            .map(str::to_owned)
+    }
+
     /// A caller's send: its session checked, the daemon's own keys dropped from its metadata,
     /// and its destination and thread resolved.
     async fn prepare(
@@ -210,12 +220,7 @@ impl NativeSend {
             facts.reference = identity_reference(&parts.pool, channel.id, session)
                 .await
                 .map_err(unread)?;
-            tracked = parts
-                .threads
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(channel.id, &session.to_string())
-                .map(str::to_owned);
+            tracked = self.tracked_thread(channel.id, session);
         }
         let metadata = effective_metadata(channel, &facts, agent_metadata(metadata, attachment));
         Ok(Outgoing::text(

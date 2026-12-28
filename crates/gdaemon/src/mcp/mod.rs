@@ -62,6 +62,7 @@ pub fn serve_compat_client(
 
 mod argument_check;
 pub mod authority;
+pub mod bridge;
 pub mod call_tool;
 pub mod caller_sessions;
 pub mod cancel;

@@ -228,6 +228,16 @@ pub trait ChannelAdapter: Send + Sync {
         Box::pin(async { Err(AdapterError::Unsupported) })
     }
 
+    /// Sets the bot's reaction on a message, or clears it (Python's `set_reaction`).
+    fn set_reaction<'a>(
+        &'a self,
+        _conversation: &'a str,
+        _platform_message_id: &'a str,
+        _reaction: Option<&'a str>,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
+    }
+
     /// Rewrites an existing stored message in place when the adapter supports it.
     fn edit_stored<'a>(&'a self, _edit: StoredEdit<'a>) -> BoxFut<'a, Result<(), EditError>> {
         Box::pin(async {

@@ -17,8 +17,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gobby_core::admission::py_strip;
+use gobby_core::config::landing_worktree_limits::CheckoutExpiryOwner;
 use gobby_core::daemon_git::DaemonGit;
-use gobby_core::family::FramePublisher;
+use gobby_core::family::{ConfigEpoch, FramePublisher};
 use gobby_core::json::{Json, PYTHON, dumps};
 use gobby_core::mcp::ToolError;
 use gobby_core::postgres_pool::{DedicatedSession, FenceCapture, Pool, TransactionError};
@@ -78,6 +79,9 @@ pub trait LandingMessages: Send + Sync {
 /// Local daemon dependencies for the dormant `land_commit` candidate.
 pub struct LandCandidateServices {
     pub git: Arc<DaemonGit>,
+    pub config: tokio::sync::watch::Receiver<ConfigEpoch>,
+    /// Production binding supplies the shared periodic checkout expiry owner.
+    pub checkout_expiry_owner: CheckoutExpiryOwner,
     pub machine: Uuid,
     pub evaluator: Arc<dyn ClosureEvaluator>,
     pub index: Arc<dyn LandedIndex>,

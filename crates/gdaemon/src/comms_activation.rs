@@ -4,6 +4,8 @@ pub mod attachment_delivery;
 mod channel_credentials;
 pub mod channel_owner;
 pub mod chat_backend;
+mod chat_comms;
+pub mod chat_sessions;
 pub mod chat_transport;
 mod inbound_store;
 pub mod ingress;
@@ -22,9 +24,11 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use gobby_agents::messaging::WakeDispatcher;
 use gobby_comms::adapter::{AdapterCall, AdapterError, ChannelAdapter, SecretLookup};
+use gobby_comms::answer_ledger::HubAnswerLedger;
 use gobby_comms::inbound::{HubInboundSink, InboundComms};
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::{DEFAULT_POLL_INTERVAL, InboundSink, PollingManager, SinkError};
+use gobby_comms::responder::CommunicationsResponder;
 use gobby_comms::runtime::{
     ActiveChannel, ActiveChannels, AdapterFactory, ChannelRuntime, Gate, RetryPolicy,
 };
@@ -40,6 +44,8 @@ use gobby_sessions::mutate::StatusSink;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use self::chat_comms::NativeChatComms;
+use self::chat_sessions::{ChatSessionBackend, ChatSessionParts};
 use self::inbound_store::{Answers, HubInboundStore};
 use self::native_actions::NativeActions;
 use self::operator_io::NativeOperator;
@@ -99,6 +105,7 @@ pub struct CommsActivation {
     store: Arc<HubInboundStore>,
     telegram: Arc<telegram::TelegramComms>,
     operator: Arc<NativeOperator>,
+    responder: Option<Arc<CommunicationsResponder>>,
 }
 
 impl CommsActivation {
@@ -134,15 +141,7 @@ impl CommsActivation {
         inputs: NativeCommsInputs,
         operator: OperatorIoInputs,
     ) -> Result<Option<Self>, SinkError> {
-        Self::compose_inner(
-            native_owner,
-            files_home,
-            config,
-            inputs,
-            operator,
-            None,
-            None,
-        )
+        Self::compose_inner(native_owner, files_home, config, inputs, operator, None)
     }
 
     /// Returns the operator port when it is available in the native composition.
@@ -161,14 +160,13 @@ impl CommsActivation {
         config: watch::Receiver<ConfigEpoch>,
         inputs: NativeCommsInputs,
         operator: OperatorIoInputs,
-        chat: Option<telegram::TelegramChatInputs>,
         decision_locks: Option<Arc<DecisionLocks>>,
     ) -> Result<Option<Self>, SinkError> {
         if !native_owner {
             return Ok(None);
         }
         let view = Arc::new(RuntimeView::default());
-        let context = match &inputs.actions {
+        let mut context = match &inputs.actions {
             CommsActions::Supplied(actions) => actions.decision_context().cloned(),
             // Without a chat behind the comms sessions, no press answers a decision.
             CommsActions::Native(_) => operator.chat_backend.is_some().then(|| {
@@ -197,15 +195,46 @@ impl CommsActivation {
             threads: Arc::clone(&threads),
             events: Arc::new(NoEvents),
         });
-        let telegram = Arc::new(telegram::TelegramComms::new(
-            Arc::clone(&inputs.pool),
-            inputs.machine_id,
-            view.clone(),
-            sender.clone(),
-            chat,
-            context,
-            locks,
-        ));
+        let telegram = |context| {
+            telegram::TelegramComms::new(
+                Arc::clone(&inputs.pool),
+                inputs.machine_id,
+                view.clone(),
+                sender.clone(),
+                context,
+                Arc::clone(&locks),
+            )
+        };
+        let responder = match (&inputs.actions, &operator.chat_backend, &mut context) {
+            (CommsActions::Native(_), Some(runtime), Some(context)) => {
+                let (pool, machine_id) = (&inputs.pool, inputs.machine_id);
+                let comms = Arc::new(NativeChatComms {
+                    pool: Arc::clone(pool),
+                    view: view.clone(),
+                    sender: sender.clone(),
+                    telegram: telegram(None),
+                    decisions: context.clone(),
+                });
+                let backend = ChatSessionBackend::new(ChatSessionParts {
+                    runtime: Arc::clone(runtime),
+                    comms: comms.clone(),
+                    pool: Arc::clone(pool),
+                    machine_id,
+                    config: config.clone(),
+                });
+                let responder = Arc::new(CommunicationsResponder::new(
+                    comms,
+                    Arc::new(backend),
+                    Arc::new(HubAnswerLedger::new(Arc::clone(pool), machine_id)),
+                    Arc::clone(pool),
+                    Uuid::new_v4(),
+                ));
+                context.responder = responder.clone();
+                Some(responder)
+            }
+            _ => None,
+        };
+        let telegram = Arc::new(telegram(context));
         let (operator, transcriber) = NativeOperator::new(
             &inputs,
             view.clone(),
@@ -223,6 +252,7 @@ impl CommsActivation {
                     view.clone(),
                     Arc::clone(&telegram),
                     operator.clone(),
+                    responder.clone(),
                     wakes,
                 ),
                 Arc::clone(&telegram),
@@ -234,6 +264,7 @@ impl CommsActivation {
             answers,
             Arc::clone(&telegram),
             operator.clone(),
+            responder.clone(),
             threads,
         ));
         let adapter_config = config.clone();
@@ -272,26 +303,8 @@ impl CommsActivation {
             store,
             telegram,
             operator,
+            responder,
         }))
-    }
-
-    /// Composes the dormant Telegram chat path that GREEN 5293 binds to ingress.
-    pub fn compose_with_telegram_chat(
-        native_owner: bool,
-        files_home: &Path,
-        config: watch::Receiver<ConfigEpoch>,
-        inputs: NativeCommsInputs,
-        chat: telegram::TelegramChatInputs,
-    ) -> Result<Option<Self>, SinkError> {
-        Self::compose_inner(
-            native_owner,
-            files_home,
-            config,
-            inputs,
-            Default::default(),
-            Some(chat),
-            None,
-        )
     }
 
     /// Composes the native owner with the decision locks supplied by its owner.
@@ -308,7 +321,6 @@ impl CommsActivation {
             config,
             inputs,
             Default::default(),
-            None,
             Some(decision_locks),
         )
     }
@@ -354,6 +366,12 @@ impl CommsActivation {
         &self,
     ) -> Option<Arc<gobby_comms::telegram_questions::TelegramQuestionController>> {
         self.store.questions()
+    }
+
+    /// Answers ordinary senders with chat turns; `None` without a chat runtime. The daemon gives
+    /// it each lease with `bind_lease`, and ends its turns with `lose_lease`.
+    pub fn responder(&self) -> Option<&CommunicationsResponder> {
+        self.responder.as_deref()
     }
 
     /// The decision port that GREEN 5293 binds to the native owner.
