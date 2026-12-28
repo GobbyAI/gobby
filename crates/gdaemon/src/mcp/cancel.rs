@@ -472,6 +472,7 @@ impl CallEntry {
                         cli_internal: false,
                         intent: None,
                         timeout: None,
+                        discovery: super::tool_discovery::selected(call.inbound),
                     },
                 )
                 .await
@@ -537,6 +538,7 @@ impl CallEntry {
             cli_internal: false,
             intent: None,
             bound,
+            discovery: None,
         };
         Some(self.native(context, leg, running).await)
     }
@@ -599,6 +601,7 @@ impl CallEntry {
             cli_internal: false,
             intent: None,
             bound,
+            discovery: None,
         };
         self.native(context, leg, running).await
     }
@@ -647,6 +650,7 @@ impl CallEntry {
                         cli_internal,
                         intent: intent.map(str::to_owned),
                         timeout,
+                        discovery: super::tool_discovery::selected(inbound),
                     },
                 )
                 .await;
@@ -819,6 +823,7 @@ impl CallEntry {
                     cli_internal,
                     intent: intent.map(str::to_owned),
                     bound,
+                    discovery: super::tool_discovery::selected(inbound),
                 };
                 RestAnswer::plain(self.native(context, leg, running).await)
             }
@@ -907,7 +912,14 @@ impl CallEntry {
             )
             .await;
             let result = match invoked.shown_on(leg.served, &leg.call) {
-                Invoked::Dispatched(result) | Invoked::Panicked(result) => {
+                Invoked::Dispatched(mut result) | Invoked::Panicked(mut result) => {
+                    super::tool_discovery::enrich_failure(
+                        leg.discovery.as_deref(),
+                        tools.registry(),
+                        &finish,
+                        &mut result,
+                    )
+                    .await;
                     completion::finish_native(hook, finish, result, armed).await
                 }
                 Invoked::Refused(refusal) => refusal,
@@ -981,6 +993,7 @@ struct NativeLeg {
     intent: Option<String>,
     /// The call's dispatch receipt, held until the handler's task completes.
     bound: Option<BoundDispatch>,
+    discovery: Option<Arc<gobby_core::family::FamilyContext>>,
 }
 
 #[cfg(test)]

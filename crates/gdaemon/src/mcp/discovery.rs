@@ -307,7 +307,7 @@ async fn fetch(call: &Call<'_>, arguments: &Map<String, Value>) -> Option<Value>
 
 /// The SDK's answer carrying discovery `payload`: the payload as indented JSON text,
 /// `isError` false, and the payload again as `structuredContent`.
-fn answer(id: &Value, session: &str, payload: Value) -> Response<Body> {
+pub(super) fn answer(id: &Value, session: &str, payload: Value) -> Response<Body> {
     let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
     sse(
         id,

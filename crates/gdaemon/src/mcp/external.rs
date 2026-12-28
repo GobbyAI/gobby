@@ -136,6 +136,7 @@ pub(super) struct Failure {
     code: &'static str,
     message: &'static str,
     auth_command: Option<String>,
+    connect_failed: bool,
 }
 
 impl fmt::Display for Failure {
@@ -174,6 +175,7 @@ impl Failure {
             code,
             message,
             auth_command: None,
+            connect_failed: false,
         }
     }
 
@@ -600,6 +602,7 @@ fn remaining_ms(deadline: Instant) -> u64 {
 }
 
 fn transport_failure(code: McpErrorCode) -> Failure {
+    let connect_failed = matches!(code, McpErrorCode::ConnectFailed);
     let (code, message) = match code {
         McpErrorCode::Timeout => return TIMEOUT,
         McpErrorCode::Cancelled => return CANCELLED,
@@ -622,7 +625,10 @@ fn transport_failure(code: McpErrorCode) -> Failure {
             "External MCP server could not be reached",
         ),
     };
-    Failure::new(code, message)
+    Failure {
+        connect_failed,
+        ..Failure::new(code, message)
+    }
 }
 
 fn oauth_command(row: &ServerRow) -> String {
@@ -639,6 +645,34 @@ fn oauth_target(row: &ServerRow) -> Result<OAuthTarget, Failure> {
     parse_transport(row).map_err(|_| REFUSED)?;
     OAuthTarget::from_config(row.project_id, row.id, row.url.as_deref().ok_or(REFUSED)?)
         .map_err(|_| REFUSED)
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_fallback_only_accepts_a_confirmed_connection_failure() {
+    let call = CanonicalCall {
+        server: "fixture-server".into(),
+        tool: "fixture-tool".into(),
+        arguments: Default::default(),
+    };
+    let refused = transport_failure(McpErrorCode::ConnectFailed);
+    assert!(refused.connect_failed);
+    assert_eq!(refused.reply(&call)["error_code"], "BACKEND_UNAVAILABLE");
+
+    for code in [
+        McpErrorCode::Timeout,
+        McpErrorCode::TransportClosed,
+        McpErrorCode::Cancelled,
+        McpErrorCode::CircuitOpen,
+        McpErrorCode::Unauthorized,
+    ] {
+        let failure = transport_failure(code);
+        assert!(!failure.connect_failed, "{failure:?}");
+        assert_eq!(failure.reply(&call)["fallback_suggestions"], json!([]));
+    }
+    for failure in [FENCED, PREPARE_TIMEOUT] {
+        assert!(!failure.connect_failed, "{failure:?}");
+    }
 }
 
 fn redact(value: &mut Value, secrets: &[String]) {
@@ -704,6 +738,7 @@ pub(super) struct GatewayCall {
     pub(super) cli_internal: bool,
     pub(super) intent: Option<String>,
     pub(super) timeout: Option<f64>,
+    pub(super) discovery: Option<Arc<gobby_core::family::FamilyContext>>,
 }
 
 pub(super) async fn dispatch(
@@ -793,14 +828,41 @@ async fn dispatch_bound(
             result: rest_shapes::request_too_large(&call.server, &call.tool, argument_bytes),
         };
     }
+    let deadline = attempt.deadline;
     let value = match external
         .invoke(context, original, &call, attempt, cancel)
         .await
     {
         Ok(value) => value,
-        Err(failure) => return RestAnswer::plain(failure.reply(&call)),
+        Err(failure) => {
+            let mut result = failure.reply(&call);
+            if failure.connect_failed
+                && let Some(scope) = context.authorized_scope.get()
+                && let Some(suggestions) = super::tool_discovery::remote_suggestions(
+                    leg.discovery.as_deref(),
+                    scope,
+                    &call,
+                    deadline,
+                )
+                .await
+            {
+                result["fallback_suggestions"] = suggestions;
+            }
+            return RestAnswer::plain(result);
+        }
     };
     let scope = context.authorized_scope.get();
+    let mut value = legacy_tool_result(value);
+    if let Some(scope) = scope {
+        super::tool_discovery::enrich_remote_failure(
+            leg.discovery.as_deref(),
+            scope,
+            &call,
+            deadline,
+            &mut value,
+        )
+        .await;
+    }
     let result = completion::finish(
         &**tools.post_dispatch(),
         Finish {
@@ -818,7 +880,7 @@ async fn dispatch_bound(
             intent: leg.intent.as_deref(),
             form: ResultForm::CallToolResult,
         },
-        legacy_tool_result(value),
+        value,
     )
     .await;
     let form = if result.get("content").is_some_and(Value::is_array)

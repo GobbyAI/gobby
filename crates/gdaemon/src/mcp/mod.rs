@@ -104,5 +104,6 @@ pub mod session;
 pub mod session_argument;
 pub mod surface;
 pub mod task_close_candidate;
+pub(crate) mod tool_discovery;
 pub mod variable_doors;
 pub mod ws_call;
