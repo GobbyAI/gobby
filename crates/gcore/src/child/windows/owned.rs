@@ -104,7 +104,7 @@ impl Watched {
             return Err(ChildError::AdmissionRefused.into());
         }
         let channel = File::from(pipe);
-        let reply = tokio::task::spawn_blocking(move || exchange(channel, &frame))
+        let reply = tokio::task::spawn_blocking(move || exchange(channel, &frame, false))
             .await
             .ok()
             .flatten();

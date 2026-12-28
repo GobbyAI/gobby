@@ -239,14 +239,18 @@ pub(crate) enum ShutdownStep {
 }
 
 /// EOF, wait, terminate, wait, kill, reap (`acp_client.py:945-975`).
-pub(crate) const SHUTDOWN_STEPS: [ShutdownStep; 6] = [
-    ShutdownStep::CloseStdin,
-    ShutdownStep::Wait(Some(STOP_GRACE)),
-    ShutdownStep::Terminate,
-    ShutdownStep::Wait(Some(STOP_GRACE)),
-    ShutdownStep::Kill,
-    ShutdownStep::Wait(None),
-];
+pub(crate) const SHUTDOWN_STEPS: [ShutdownStep; 6] = shutdown_steps(STOP_GRACE);
+
+pub(super) const fn shutdown_steps(stdin_grace: Duration) -> [ShutdownStep; 6] {
+    [
+        ShutdownStep::CloseStdin,
+        ShutdownStep::Wait(Some(stdin_grace)),
+        ShutdownStep::Terminate,
+        ShutdownStep::Wait(Some(STOP_GRACE)),
+        ShutdownStep::Kill,
+        ShutdownStep::Wait(None),
+    ]
+}
 
 /// The ladder's next step, or `None` once the process has exited or the steps are spent.
 pub(crate) fn next_shutdown_step(

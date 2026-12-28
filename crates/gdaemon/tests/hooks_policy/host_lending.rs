@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
+use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
@@ -20,7 +21,8 @@ use postgres::fallible_iterator::FallibleIterator;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Frames, GATEWAY_TOOL, MCP_SERVER, context, run, seams, seed_rule, session_variables, tool,
+    Frames, GATEWAY_TOOL, MCP_SERVER, context, run, seams, seams_with_config, seed_rule,
+    session_variables, tool,
 };
 use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
 
@@ -82,11 +84,11 @@ fn rule_pass_lends_stop_analysis_to_the_stop_rule() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn agy_post_invocation_binds_clean_stop_facts() -> Result<()> {
-    let hub = Hub::new(Some(HUB))?;
+/// An AGY session whose latest turn ends with a failed `cargo test`, and a Stop rule that blocks
+/// on it. Returns the path facts that lend the transcript.
+fn seed_failed_validation(hub: &Hub) -> Result<HubPathFacts> {
     hub.session(SESSION, EXTERNAL, HUB, "agy", PROJECT)?;
-    seed_empty_session_variables(&hub)?;
+    seed_empty_session_variables(hub)?;
     let project = Path::new(&hub.project_dir).canonicalize()?;
     let root = hub.home.canonicalize()?;
     let transcript_dir = root.join(".claude/projects/fixture");
@@ -117,6 +119,89 @@ fn agy_post_invocation_binds_clean_stop_facts() -> Result<()> {
         &[&transcript.to_str(), &uuid(SESSION)?],
     )?;
     seed_rule(
+        hub,
+        "fixture-stop-validation-block",
+        30,
+        json!({"event": "stop",
+            "when": "terminal_validation_failure and terminal_validation_failure_commands == ['cargo test']",
+            "effects": [{"type": "block", "reason": "Fixture cargo test failed"}],
+        }),
+    )?;
+    Ok(HubPathFacts {
+        home: root.clone(),
+        gobby_home: root.clone(),
+        claude_config_home: root.join(".claude"),
+        temp_dir: root.clone(),
+        cwd: root,
+        environment: HostEnvironment::new([]),
+    })
+}
+
+/// Whether the Stop rule blocked on the failed `cargo test` under the published `values`, and
+/// the log of that pass.
+fn stop_under_settings(values: Value) -> Result<(bool, String)> {
+    let hub = Hub::new(Some(HUB))?;
+    let paths = seed_failed_validation(&hub)?;
+    let (_publisher, config) = config_channel(ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(values.as_object().cloned().unwrap_or_default()),
+    });
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            hub_paths: Some(paths),
+            ..seams_with_config(&hub, config)
+        },
+    );
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let stop = super::fifo_delivery(&hub, "agy", "Stop", SESSION);
+    let log = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(Mutex::new(log.reopen()?))
+        .finish();
+    let outcome = tracing::subscriber::with_default(subscriber, || run(&port, &stop))?
+        .map_err(|error| anyhow!("the AGY Stop policy was unavailable: {error:?}"))?;
+    let blocked = outcome.response.get("decision") == Some(&json!("continue"));
+    Ok((blocked, std::fs::read_to_string(log.path())?))
+}
+
+#[test]
+fn the_stop_reads_the_published_validation_settings() -> Result<()> {
+    let (blocked, _) = stop_under_settings(json!({}))?;
+    ensure!(blocked, "the default settings recognize cargo test");
+    let (blocked, _) = stop_under_settings(json!({"validation_detection.enabled": false}))?;
+    ensure!(!blocked, "disabled detection finds no validation failure");
+    Ok(())
+}
+
+#[test]
+fn an_invalid_validation_setting_is_logged_and_keeps_the_stop_evidence() -> Result<()> {
+    let (blocked, log) =
+        stop_under_settings(json!({"validation_detection.enabled": "fixture-invalid-value"}))?;
+    ensure!(blocked, "the default settings still find the failure");
+    ensure!(
+        log.matches("Published validation_detection settings are invalid; Stop uses the defaults")
+            .count()
+            == 1,
+        "one fixed line names the invalid setting"
+    );
+    ensure!(
+        !log.contains("fixture-invalid-value"),
+        "the stored value stays out of the log"
+    );
+    Ok(())
+}
+
+#[test]
+fn agy_post_invocation_binds_clean_stop_facts() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let paths = seed_failed_validation(&hub)?;
+    seed_rule(
         &hub,
         "fixture-model-boundary-defaults",
         10,
@@ -135,29 +220,13 @@ fn agy_post_invocation_binds_clean_stop_facts() -> Result<()> {
             "effects": [{"type": "block", "reason": "Fixture stop analysis found a failure"}],
         }),
     )?;
-    seed_rule(
-        &hub,
-        "fixture-stop-validation-block",
-        30,
-        json!({"event": "stop",
-            "when": "terminal_validation_failure and terminal_validation_failure_commands == ['cargo test']",
-            "effects": [{"type": "block", "reason": "Fixture cargo test failed"}],
-        }),
-    )?;
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::new()));
     let passes = rule_pass(
         Arc::clone(&hub.pool),
         uuid(HUB)?,
         PolicySeams {
-            hub_paths: Some(HubPathFacts {
-                home: root.clone(),
-                gobby_home: root.clone(),
-                claude_config_home: root.join(".claude"),
-                temp_dir: root.clone(),
-                cwd: root,
-                environment: HostEnvironment::new([]),
-            }),
+            hub_paths: Some(paths),
             ..seams(&hub)
         },
     );

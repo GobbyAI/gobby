@@ -23,9 +23,7 @@ use gobby_core::{
 };
 use gobby_tasks::write::backup::{BackupFile, backup, restore};
 use gobby_test_support::database::start_migrated_run_database;
-use gobby_test_support::hub_guard::{
-    DbUrlError, GuardMode, HubGuard, check_test_hub, database_url_for_tests,
-};
+use gobby_test_support::hub_guard::{GuardMode, HubGuard, check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
@@ -98,14 +96,7 @@ fn admit_test_hub(url: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Hub
 
 /// Runs `test` on a fresh migrated database holding exactly the named seed blocks.
 fn with_blocks(blocks: &[&str], test: impl AsyncFnOnce(Client, Pool) -> Result<()>) -> Result<()> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = admit_test_hub(&url, &|name| std::env::var(name).ok())?;
     let identity = schema_identity();
     let database = start_migrated_run_database(

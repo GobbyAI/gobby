@@ -504,25 +504,11 @@ fn database_url_comes_from_the_shared_entry() {
     ));
 }
 
-/// The test hub from the process environment, or `None` after printing a skip line.
-#[cfg(feature = "postgres")]
-fn test_database_url() -> Option<String> {
-    match database_url_from(&|name| std::env::var(name).ok()) {
-        Ok(url) => Some(url),
-        Err(gobby_test_support::hub_guard::DbUrlError::Unset) => {
-            eprintln!("DATABASE_URL is unset; skipping revision cache test");
-            None
-        }
-        Err(error) => panic!("{error}"),
-    }
-}
-
 #[cfg(feature = "postgres")]
 #[test]
 fn fresh_effective_cache_drops_when_postgres_revision_differs() {
-    let Some(url) = test_database_url() else {
-        return;
-    };
+    let url = gobby_test_support::hub_guard::database_url_for_tests()
+        .unwrap_or_else(|error| panic!("{error}"));
     let config = url.parse::<postgres::Config>().expect("test DSN");
     struct RevisionSchema {
         conn: postgres::Client,

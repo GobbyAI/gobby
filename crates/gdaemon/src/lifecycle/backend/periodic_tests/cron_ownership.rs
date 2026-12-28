@@ -109,11 +109,12 @@ async fn manual_case(hub: &Hub) -> Result<bool> {
             Ok(CronSettings {
                 scheduler: SchedulerConfig::default(),
                 running_timeout: Duration::from_secs(60),
+                shell_pipe_drain_grace: Duration::ZERO,
                 check_interval_seconds: 1,
                 cleanup_after_days: 7,
             })
         },
-        move |claim, _, _| {
+        move |claim, _, _, _| {
             let _ = dispatch.send(claim.job.id);
             async { None }
         },

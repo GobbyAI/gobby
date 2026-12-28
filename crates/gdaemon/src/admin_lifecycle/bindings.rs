@@ -41,7 +41,7 @@ const MALFORMED_REPLY: &str = "malformed_reply";
 /// The Rust wait for the worker's managed activation answer.
 const MANAGED_WAIT: Duration = Duration::from_secs(5);
 /// The op's own budget, inside [`MANAGED_WAIT`].
-const MANAGED_BUDGET_MS: u64 = 4500;
+pub(super) const MANAGED_BUDGET_MS: u64 = 4500;
 /// The protected-runs read, its body included.
 pub(crate) const RUNS_WAIT: Duration = Duration::from_secs(5);
 const RUNS_LIMIT: usize = 1024 * 1024;

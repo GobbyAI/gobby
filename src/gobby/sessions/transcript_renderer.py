@@ -19,6 +19,7 @@ from gobby.sessions.transcript_render_models import (
 from gobby.sessions.transcript_tool_metadata import classify_tool, extract_result_metadata
 from gobby.sessions.transcripts.base import (
     UNMODELED_RECORD_CONTENT_TYPE,
+    ParsedGroupEnd,
     ParsedMessage,
     TranscriptParserErrorLog,
 )
@@ -87,7 +88,7 @@ def render_transcript(
 
 
 def render_incremental(
-    new_messages: list[ParsedMessage],
+    new_messages: Iterable[ParsedMessage | ParsedGroupEnd],
     pending_state: RenderState,
     session_id: str | None = None,
     error_log: TranscriptParserErrorLog | None = None,
@@ -98,7 +99,7 @@ def render_incremental(
     Process new messages and return completed turns.
 
     Args:
-        new_messages: Batch of new ParsedMessage objects.
+        new_messages: Batch of new ParsedMessage objects and the group ends between them.
         pending_state: Current accumulation state.
         session_id: Optional session identifier.
         error_log: Optional error log instance.
@@ -119,6 +120,12 @@ def render_incremental(
         observation_tracker = ObservationTracker()
 
     for msg in new_messages:
+        if isinstance(msg, ParsedGroupEnd):
+            if state.current_message:
+                append_completed(state.current_message)
+                state.current_message = None
+                state.seen_content.clear()
+            continue
         if msg.content_type == UNMODELED_RECORD_CONTENT_TYPE:
             # Genuinely-unknown record-level type: route to the T2 observation
             # worklist (telemetry) then skip — no card, no group. The real

@@ -1283,6 +1283,38 @@ async fn review_learning_routes_to_memory_handlers_only_when_selected_native() {
     );
 }
 
+#[tokio::test]
+async fn native_mem2_checks_the_caller_before_readiness() {
+    let memory: &'static Arc<MemoryFamily> =
+        Box::leak(Box::new(Arc::new(MemoryFamily::record_fixture())));
+    let registry = ToolRegistry::new(vec![Box::new(MemoryToolsFamily::new(memory))])
+        .expect("construct the Memory tools registry");
+    let mut differences = Vec::new();
+    for (tool, read_only, arguments) in [
+        (
+            "get_related_memories",
+            true,
+            json!({"memory_id": "00000000-0000-4000-8000-000000000001"}),
+        ),
+        ("search_knowledge_graph", true, json!({"query": "fixture"})),
+        ("densify_knowledge_graph_cooccurrence", false, json!({})),
+        ("rebuild_crossrefs", false, json!({})),
+        ("rebuild_knowledge_graph", false, json!({})),
+        ("recluster_knowledge_graph_entities", false, json!({})),
+        ("reindex_embeddings", false, json!({})),
+    ] {
+        let registration = registry.tool("gobby-memory", tool).expect("MEM-2 tool");
+        assert_eq!(registration.read_only(), read_only, "{tool}");
+        let answer = registry
+            .call("gobby-memory", tool, ToolContext::default(), arguments)
+            .await;
+        if !matches!(&answer, Err(ToolError::Failed { code, .. }) if code == "CALLER_REQUIRED") {
+            differences.push(format!("{tool}: {answer:?}"));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
 /// Production's Memory binds no records and no dream service, so each tool a harness selects
 /// Native refuses, through the gateway's own policy pass, without a store to reach.
 #[tokio::test]

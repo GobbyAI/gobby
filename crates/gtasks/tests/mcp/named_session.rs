@@ -445,9 +445,8 @@ fn masked_rows(rows: &[String], kept: &BTreeSet<String>) -> Vec<String> {
 /// The operator run answers and changes rows exactly as the session run does. With
 /// `changes`, the session run must change rows, so a refusal on both sides is not equivalence.
 fn assert_equivalent(label: &str, session: Option<Run>, operator: Option<Run>, changes: bool) {
-    // Both runs are skipped without a test hub.
     let (Some(session), Some(operator)) = (session, operator) else {
-        return;
+        panic!("{label}: both runs happened");
     };
     if changes {
         assert_ne!(

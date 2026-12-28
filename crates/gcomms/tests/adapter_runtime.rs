@@ -186,7 +186,7 @@ struct Harness {
 }
 
 impl Harness {
-    /// `None` when no test hub is configured.
+    /// Always `Some`: a missing hub panics.
     async fn open(policy: RetryPolicy, script: Vec<Step>) -> Result<Option<Self>> {
         let Some(db) = Fixture::open().await? else {
             return Ok(None);
@@ -1008,7 +1008,7 @@ fn assert_drained(drained: &Drained) {
 }
 
 /// Tear the runtime down while a retry's connect is in flight, then let the connect finish.
-/// `None` when no test hub is configured.
+/// Always `Some`: a missing hub panics.
 async fn teardown_during_a_retry_connect(stop: bool) -> Result<Option<Drained>> {
     let gate = Arc::new(Notify::new());
     let Some(h) = Harness::open(

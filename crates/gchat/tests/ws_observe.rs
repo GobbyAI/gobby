@@ -2,12 +2,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
 use gobby_chat::ws_heartbeat::{ChatRuntime, LiveConversation};
 use gobby_chat::ws_observe::{
     CliDelivery, CliMessage, CliReceipt, ContinueRequest, ContinuedSession, FallbackContext,
     ObservationBinding, ObserveError, ObserveHost, ObserveMetadata, ObservedSession,
     ObservedSessionType,
+};
+use gobby_chat::ws_turn::{
+    TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
 };
 use gobby_core::admission::{Caller, Confinement};
 use gobby_core::family::websocket::{
@@ -178,6 +182,7 @@ struct Host {
     subscriptions: Mutex<HashMap<WsConnectionId, String>>,
     events: Mutex<Vec<Event>>,
     delivery: Mutex<CliDelivery>,
+    carry: Option<String>,
 }
 
 impl Host {
@@ -220,6 +225,7 @@ impl Host {
             subscriptions: Mutex::new(HashMap::new()),
             events: Mutex::new(Vec::new()),
             delivery: Mutex::new(CliDelivery::Queued),
+            carry: None,
         }
     }
 
@@ -330,8 +336,9 @@ impl ObserveHost for Host {
                 model: request.model.map(str::to_owned),
                 reasoning_effort: request.reasoning_effort.map(str::to_owned),
                 mode: Some(ChatMode::Plan),
-                resumed: true,
+                resumed: self.carry.is_none(),
                 resume_notice: None,
+                injected_context: self.carry.clone(),
             })
         })
     }
@@ -378,6 +385,176 @@ impl ObserveHost for Host {
             })
         })
     }
+}
+
+#[derive(Default)]
+struct CarryTurns(Mutex<Vec<Option<String>>>);
+
+impl TurnHost for CarryTurns {
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move {
+            Ok(Some(TurnIdentity {
+                conversation_id: conversation.into(),
+                project_id: "fixture-project".into(),
+                session_id: conversation.into(),
+            }))
+        })
+    }
+
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            if request.request_id == "refused-start" {
+                return Err("fixture provider start refused".into());
+            }
+            Ok(TurnSession {
+                config: LiveConfig {
+                    provider: Some("claude".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: request.request_id.clone(),
+                session_ref: "fixture#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        _output: &'a mut TurnOutput<'_>,
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .expect("stream log")
+                .push(request.injected_context.clone());
+            Ok(TurnCompletion {
+                sdk_session_id: "fixture-provider-id".into(),
+                tool_calls_count: 0,
+                usage: None,
+                context_window: None,
+                duration_ms: None,
+            })
+        })
+    }
+
+    fn end<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn wait_for_frame(output: &Output, matches: impl Fn(&Value) -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if output.0.lock().expect("reply log").iter().any(&matches) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected WebSocket reply");
+}
+
+#[tokio::test]
+async fn continuation_context_survives_refused_start_and_is_consumed_once_by_its_destination() {
+    let mut observation = Host::captures();
+    observation
+        .sessions
+        .get_mut()
+        .expect("sessions")
+        .get_mut(SOURCE_SESSION)
+        .expect("source session")
+        .session_type = ObservedSessionType::WebChat;
+    observation.carry = Some("private continuation carryover".into());
+    let turns = Arc::new(CarryTurns::default());
+    let runtime = ChatRuntime::default()
+        .with_observe_host(Arc::new(observation))
+        .with_turn_host(turns.clone());
+    let (connection, output) = connect(17, Caller::BreakGlass);
+    dispatch(
+        &runtime,
+        &connection,
+        json!({
+            "type":"continue_in_chat", "source_session_id":SOURCE_SESSION,
+            "conversation_id":SOURCE_SESSION,
+        }),
+    )
+    .await;
+    let confirmation = replies(&output);
+    assert!(
+        confirmation
+            .iter()
+            .any(|frame| frame["type"] == "session_continued")
+    );
+    assert!(
+        confirmation
+            .iter()
+            .all(|frame| !frame.to_string().contains("private continuation carryover"))
+    );
+
+    for (request, conversation, explicit_context) in [
+        ("refused-start", SOURCE_SESSION, None),
+        ("other-chat", OBSERVED_SESSION, None),
+        ("successful-retry", SOURCE_SESSION, Some("explicit context")),
+        ("next-turn", SOURCE_SESSION, None),
+    ] {
+        dispatch(
+            &runtime,
+            &connection,
+            json!({
+                "type":"chat_message", "request_id":request, "conversation_id":conversation,
+                "content":"hello", "inject_context":explicit_context,
+            }),
+        )
+        .await;
+        wait_for_frame(&output, |frame| {
+            frame["request_id"] == request
+                && (frame["done"] == true
+                    || matches!(frame["type"].as_str(), Some("error" | "chat_error")))
+        })
+        .await;
+    }
+
+    let streams = turns.0.lock().expect("stream log");
+    assert_eq!(
+        streams.len(),
+        3,
+        "refused start must not reach the provider stream"
+    );
+    assert!(
+        streams[0].is_none(),
+        "unrelated chat must not receive carryover"
+    );
+    let retry = streams[1].as_deref().expect("retry context");
+    let carry = retry.find("private continuation carryover");
+    let explicit = retry.find("explicit context");
+    assert!(
+        carry
+            .zip(explicit)
+            .is_some_and(|(carry, explicit)| carry < explicit),
+        "private continuation context must precede the explicit frame context"
+    );
+    assert!(
+        streams[2].is_none(),
+        "carryover must be consumed after provider readiness"
+    );
+    assert!(
+        replies(&output)
+            .iter()
+            .all(|frame| !frame.to_string().contains("private continuation carryover"))
+    );
 }
 
 fn connect(id: u64, caller: Caller) -> (WsConnection, Arc<Output>) {

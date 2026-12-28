@@ -166,7 +166,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// `None` after a skip line when `DATABASE_URL` is unset.
+    /// Always `Some`: a missing hub panics.
     fn open() -> Option<Self> {
         let run = ready_database()?;
         let mut client =

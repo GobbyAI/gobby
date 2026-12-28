@@ -14,9 +14,9 @@
 
 use std::fmt;
 
-use gobby_core::json::{Json, python_float_repr};
+use gobby_core::json::{Json, python_float_repr, quote};
 use gobby_core::tool_error_text::{
-    bounded_identity, canonical_json, digest, extract_error_snippet,
+    bounded_identity, canonical_json, digest, extract_edited_error_snippet,
 };
 use gobby_sessions::open_tool_errors::normalize_open_tool_error_records;
 use serde_json::{Map, Value};
@@ -212,12 +212,63 @@ pub fn observe_tool_failure(event: &Value) -> ToolFailureObservation {
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let snippet_json = Json::from(&Value::Object(snippet_source));
-    let error = ErrorSnippet(extract_error_snippet(&snippet_json));
+    let input = data.get("tool_input");
+    let tokens = [input, input.and_then(|input| input.get("arguments"))].map(|arguments| {
+        arguments
+            .and_then(Value::as_object)
+            .and_then(token_argument)
+    });
+    let error = ErrorSnippet(extract_edited_error_snippet(&snippet_json, |text| {
+        redact_tokens(&text, tokens)
+    }));
     ToolFailureObservation::Failed {
         identity,
         error,
         public_diagnostics: public_diagnostic(data),
     }
+}
+
+/// The value of a call's `token` argument.
+pub fn token_argument(arguments: &Map<String, Value>) -> Option<&str> {
+    arguments.get("token")?.as_str()
+}
+
+/// `text` with `[REDACTED]` for every `tokens` value, plain or escaped as JSON once or twice.
+/// Overlapping values become one mark, so no part of either stays.
+pub fn redact_tokens<'a>(text: &str, tokens: impl IntoIterator<Item = Option<&'a str>>) -> String {
+    let forms: Vec<String> = tokens
+        .into_iter()
+        .flatten()
+        .filter(|token| !token.is_empty())
+        .flat_map(|token| {
+            let escape = |text: &str| {
+                let quoted = quote(text, false);
+                quoted[1..quoted.len() - 1].to_owned()
+            };
+            let once = escape(token);
+            let twice = escape(&once);
+            [token.to_owned(), once, twice]
+        })
+        .collect();
+    let mut kept = String::with_capacity(text.len());
+    let mut redacted_to = 0;
+    for (start, character) in text.char_indices() {
+        let longest = forms
+            .iter()
+            .filter(|form| text[start..].starts_with(form.as_str()))
+            .map(String::len)
+            .max();
+        if let Some(length) = longest {
+            if start >= redacted_to {
+                kept.push_str("[REDACTED]");
+            }
+            redacted_to = redacted_to.max(start + length);
+        }
+        if start >= redacted_to {
+            kept.push(character);
+        }
+    }
+    kept
 }
 
 /// tool_error_tracker.py:234-237, `is_wrapper_echo_event`.

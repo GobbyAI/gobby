@@ -7,8 +7,8 @@ use std::fs;
 mod serial_db;
 
 /// The graph store the projection tests reach, resolved from `lookup` (an environment reader)
-/// through the isolated-store helper, with a graph unique to this fixture. `Ok(None)` means the
-/// live projection tests skip. `serial_db::Fixture::enable_isolated_projections` takes its graph
+/// through the isolated-store helper, with a graph unique to this fixture. `Ok(None)` means its
+/// password is unset. `serial_db::Fixture::enable_isolated_projections` takes its graph
 /// store from here, so this is the fixture's own rule, not a copy.
 fn isolated_graph_config(
     lookup: &dyn Fn(&str) -> Option<String>,

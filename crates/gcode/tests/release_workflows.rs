@@ -156,6 +156,43 @@ fn release_gcore_uses_workspace_validation() {
     );
 }
 
+/// Rows that need a store fail without one, so a release starts its stores before its first test.
+/// Only the gcode rows, which release-gcore's workspace run includes, need the vector store.
+#[test]
+fn release_tests_start_their_stores_first() {
+    const GRAPH: &[&str] = &["test-postgres", "test-falkordb"];
+    const GRAPH_AND_VECTOR: &[&str] = &["test-postgres", "test-falkordb", "test-qdrant"];
+    for (name, workflow, stores) in [
+        (
+            "release-gcore",
+            include_str!("../../../.github/workflows/release-gcore.yml"),
+            GRAPH_AND_VECTOR,
+        ),
+        (
+            "release-gdaemon",
+            include_str!("../../../.github/workflows/release-gdaemon.yml"),
+            GRAPH,
+        ),
+        (
+            "release-gcode",
+            include_str!("../../../.github/workflows/release-gcode.yml"),
+            GRAPH_AND_VECTOR,
+        ),
+    ] {
+        let before_tests: Vec<_> = workflow
+            .lines()
+            .map(str::trim)
+            .take_while(|line| !line.starts_with("run: cargo nextest run"))
+            .collect();
+        for action in stores {
+            assert!(
+                before_tests.contains(&format!("uses: ./.github/actions/{action}").as_str()),
+                "{name}.yml runs its tests without {action}"
+            );
+        }
+    }
+}
+
 #[test]
 fn release_workflows_use_github_cli_release_creation() {
     for (tool, workflow) in RELEASE_WORKFLOWS {

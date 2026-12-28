@@ -14,6 +14,8 @@ mod provider_capabilities;
 mod skills_retention;
 mod workflow_audit_retention;
 
+pub(crate) use agent_cleanup::checkout_isolation_active;
+
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -437,6 +439,7 @@ impl NativeStep for CompactWorkflowPrune {
 
 /// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
+    crate::nodes::remote_reconcile_job::ENTRY,
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
     observability::TOOL_CLEANUP,
     observability::ARCHIVE,
@@ -652,7 +655,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         true,
         agent_cleanup::zombies,
     )
-    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    .cut(agent_cleanup::CUT, |_, _| checkout_isolation_active()),
     NativeEntry::existing(
         comms_retention::GROUP,
         agent_cleanup::MAILBOX_RETENTION,
@@ -660,7 +663,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         true,
         agent_cleanup::mailbox_retention,
     )
-    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    .cut(agent_cleanup::CUT, |_, _| checkout_isolation_active()),
     #[cfg(unix)]
     NativeEntry::existing(
         "session-expire",
@@ -669,7 +672,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         false,
         agent_cleanup::prompts,
     )
-    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    .cut(agent_cleanup::CUT, |_, _| checkout_isolation_active()),
     NativeEntry::existing(
         model_metadata::GROUP,
         model_metadata::FETCH,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -27,6 +28,9 @@ from .hook_commands import (
 from .mcp_config import configure_mcp_server_json, remove_mcp_server_json
 from .shared import install_cli_content, install_global_hooks, install_shared_content
 from .skill_install import install_router_skills_as_cli_skills
+
+# How long the daemon holds a web chat tool open for the user's answer.
+_TOOL_HOLD_SECONDS = 300
 
 
 def _global_hooks_dir() -> Path:
@@ -82,7 +86,9 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> str | None:
     return str(backup_path) if backup_path else None
 
 
-def _load_agy_hooks_template(hooks_dir: Path, *, hook_timeout_seconds: int) -> dict[str, Any]:
+def _load_agy_hooks_template(
+    hooks_dir: Path, *, hook_timeout_seconds: int, hold_answer_margin_seconds: float
+) -> dict[str, Any]:
     template_path = get_install_dir() / "agy" / "hooks-template.json"
     if not template_path.exists():
         raise FileNotFoundError(f"Missing hooks template: {template_path}")
@@ -98,7 +104,13 @@ def _load_agy_hooks_template(hooks_dir: Path, *, hook_timeout_seconds: int) -> d
     # (rewriting happens in place).
     wrapped = {"hooks": events}
     rewrite_hook_template_commands(wrapped, cli_name="agy", hooks_dir=hooks_dir)
-    set_gobby_hook_timeouts(wrapped, timeout=hook_timeout_seconds)
+    # ghook waits one margin past the hold, and AGY one more, so ghook's answer always arrives.
+    tool_timeout = math.ceil(_TOOL_HOLD_SECONDS + 2 * hold_answer_margin_seconds)
+    set_gobby_hook_timeouts(
+        wrapped,
+        timeout=hook_timeout_seconds,
+        hook_overrides={"PreToolUse": max(hook_timeout_seconds, tool_timeout)},
+    )
     return template
 
 
@@ -212,6 +224,7 @@ def install_agy(
     mode: str = "global",
     *,
     hook_timeout_seconds: int = 120,
+    hold_answer_margin_seconds: float = 30.0,
 ) -> dict[str, Any]:
     """Install Gobby integration for AGY hooks and MCP registration."""
     hooks_installed: list[str] = []
@@ -243,7 +256,9 @@ def install_agy(
     try:
         install_global_hooks()
         gobby_settings = _load_agy_hooks_template(
-            hooks_dir, hook_timeout_seconds=hook_timeout_seconds
+            hooks_dir,
+            hook_timeout_seconds=hook_timeout_seconds,
+            hold_answer_margin_seconds=hold_answer_margin_seconds,
         )
         existing_settings = _load_json_file(hooks_file)
         updated_settings = _merge_gobby_hooks(existing_settings, gobby_settings)

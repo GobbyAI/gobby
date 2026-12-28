@@ -47,13 +47,7 @@ fn raw_arg(bytes: &[u8]) -> OsString {
 
 impl Repo<'_> {
     fn request(&self, args: Vec<OsString>) -> GitRequest {
-        GitRequest {
-            args,
-            cwd: self.cwd.to_path_buf(),
-            timeout: self.timeout,
-            env: None,
-            stdin: None,
-        }
+        GitRequest::new(self.cwd, args, self.timeout)
     }
 
     /// `_run_git`: stream stdout to `consume`. Returns the exit code, which is nonzero only

@@ -528,6 +528,173 @@ async fn seed_compact_attempt(fixture: &Fixture) -> anyhow::Result<String> {
     Ok(attempt)
 }
 
+#[test]
+fn restart_recovers_dead_dispatch_and_unconfirmed_compact_without_a_draft() -> anyhow::Result<()> {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_sessions::handoff_dispatch::{
+        ClaimSite, claim_staged_compact, prepare_compact_continuation,
+    };
+    use gobby_terminals::family::{RouteLatch, WsRoutes};
+    use tokio::sync::Notify;
+
+    use crate::hook_handoff_delivery::{
+        ContinuationTarget, Owner as DeliveryOwner, StagedDelivery,
+        boundary::BoundaryBinding,
+        command::{CompactComposer, Renewal, Submission},
+    };
+
+    #[derive(Default)]
+    struct Composer {
+        draft: Mutex<String>,
+        submitted: Notify,
+    }
+
+    impl CompactComposer for Arc<Composer> {
+        fn renew(&self) -> BoxFut<'_, Renewal> {
+            Box::pin(async { Renewal::Renewed })
+        }
+
+        fn has_exact_command<'a>(&'a self, command: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(async move { self.draft.lock().unwrap().as_str() == command })
+        }
+
+        fn prepare<'a>(&'a self, _: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(async { false })
+        }
+
+        fn wipe(&self) -> BoxFut<'_, bool> {
+            Box::pin(async { panic!("the recovered command requires Enter alone") })
+        }
+
+        fn submit<'a>(&'a self, command: &'a str, enter_only: bool) -> BoxFut<'a, Submission> {
+            Box::pin(async move {
+                assert!(enter_only);
+                let mut draft = self.draft.lock().unwrap();
+                assert_eq!(draft.as_str(), command);
+                draft.clear();
+                self.submitted.notify_one();
+                Submission::Submitted
+            })
+        }
+    }
+
+    for expired in [false, true] {
+        with_fixture(async move |fixture| {
+            let attempt_id = seed_compact_attempt(&fixture).await?;
+            let dead = claim_staged_compact(
+                &fixture.pool,
+                SESSION,
+                &attempt_id,
+                Uuid::new_v4(),
+                ClaimSite::Stop,
+            )
+            .await?
+            .expect("the old owner claimed the attempt");
+            let connection = fixture.pool.get().await?;
+            connection
+                .execute(
+                    "UPDATE sessions SET source = 'claude' WHERE id = $1",
+                    &[&SESSION],
+                )
+                .await?;
+            if expired {
+                assert!(prepare_compact_continuation(&fixture.pool, &dead).await?);
+                let stale = Utc::now() - TimeDelta::minutes(31);
+                connection
+                    .execute(
+                        "UPDATE session_variables SET variables = jsonb_set(variables,
+                         '{set_handoff_pending,dispatch_started_at}', to_jsonb($2::timestamptz))
+                     WHERE session_id = $1",
+                        &[&SESSION, &stale],
+                    )
+                    .await?;
+                connection
+                    .execute(
+                        "UPDATE session_handoffs SET authored_at = $2 WHERE session_id = $1",
+                        &[&SESSION, &stale],
+                    )
+                    .await?;
+            }
+            drop(connection);
+
+            let composer = Arc::new(Composer::default());
+            if !expired {
+                *composer.draft.lock().unwrap() = CLAUDE_COMPACT.into();
+            }
+            let latch = RouteLatch::new(RouteBackend::Native, WsRoutes::Registered)?;
+            let owner = DeliveryOwner::bind(&latch).expect("fixture native owner");
+            let continuation = Arc::new(fixture.owner(&Arc::new(Ports::default())));
+            owner
+                .resume(
+                    &fixture.pool,
+                    SCOPE.machine_id,
+                    None,
+                    |session_id, attempt_id| {
+                        assert_eq!(session_id, SESSION);
+                        let composer = composer.clone();
+                        std::future::ready(StagedDelivery {
+                            binding: BoundaryBinding {
+                                session_id,
+                                machine_id: SCOPE.machine_id,
+                                project_id: Some(SCOPE.project_id),
+                                source: "claude".into(),
+                                external_id: SESSION.to_string(),
+                                process: None,
+                            },
+                            attempt_id,
+                            site: ClaimSite::Stop,
+                            composer: async move {
+                                assert!(
+                                    !expired,
+                                    "expired compact must never acquire the composer"
+                                );
+                                Some(composer)
+                            },
+                            observe_boundary: std::future::pending(),
+                            agy_observer: None,
+                            codex_readiness: None,
+                            continuation_owner: continuation.clone(),
+                            continuation_target: |_| async { None::<ContinuationTarget> },
+                            transcripts: None,
+                        })
+                    },
+                )
+                .await?;
+            if !expired {
+                tokio::time::timeout(Duration::from_secs(5), composer.submitted.notified()).await?;
+            }
+            owner.stop().await;
+
+            let variables: Value = fixture
+                .pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT variables FROM session_variables WHERE session_id = $1",
+                    &[&SESSION],
+                )
+                .await?
+                .get(0);
+            assert!(variables.get("set_handoff_pending").is_none());
+            assert_eq!(
+                variables["failed_handoff_attempt"]["attempt_id"],
+                attempt_id
+            );
+            if expired {
+                assert!(variables.get("context_compact_handoff_result").is_none());
+            } else {
+                assert_eq!(
+                    variables["context_compact_handoff_result"]["error_code"],
+                    "compact_unconfirmed"
+                );
+            }
+            assert!(composer.draft.lock().unwrap().is_empty());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum AgyCompactOutcome {
     Boundary,

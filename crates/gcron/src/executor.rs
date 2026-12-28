@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use serde_json::{Map, Value};
@@ -55,13 +55,41 @@ pub struct ShellResult {
     pub capture: CaptureFacts,
 }
 
+pub const DEFAULT_SHELL_PIPE_DRAIN_GRACE_MS: u64 = 50;
+pub const MAX_SHELL_PIPE_DRAIN_GRACE_MS: u64 = 250;
+
 pub async fn run_shell(
     config: &Value,
     files: &OutputFiles,
     run_id: Uuid,
     stop: watch::Receiver<bool>,
 ) -> Result<ShellResult, DomainError> {
-    crate::shell::run(config, files, run_id, stop).await
+    run_shell_with_drain_grace(
+        config,
+        files,
+        run_id,
+        stop,
+        Duration::from_millis(DEFAULT_SHELL_PIPE_DRAIN_GRACE_MS),
+        watch::channel(None).1,
+    )
+    .await
+}
+
+pub async fn run_shell_with_drain_grace(
+    config: &Value,
+    files: &OutputFiles,
+    run_id: Uuid,
+    stop: watch::Receiver<bool>,
+    drain_grace: Duration,
+    stop_deadline: watch::Receiver<Option<Instant>>,
+) -> Result<ShellResult, DomainError> {
+    if drain_grace > Duration::from_millis(MAX_SHELL_PIPE_DRAIN_GRACE_MS) {
+        return Err(DomainError::new(
+            DomainErrorClass::Validation,
+            "invalid cron.shell_pipe_drain_grace_ms",
+        ));
+    }
+    crate::shell::run(config, files, run_id, stop, drain_grace, stop_deadline).await
 }
 
 fn completed(output: String) -> ActionResult {

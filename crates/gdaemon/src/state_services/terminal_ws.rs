@@ -5,6 +5,8 @@ use crate::family_start::ProcessFamilies;
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
+use gobby_agents::terminal_turn_observer::{ObservedTerminalSession, observer_channel};
+use gobby_agents::turn::DatabaseTurnReducer;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::Pool;
 use gobby_terminals::control::Snapshot;
@@ -20,6 +22,9 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
+// Ownership switches only when the terminal observer activation is landed.
+const TERMINAL_TURN_OBSERVER_ACTIVE: bool = false;
+
 /// Whether this daemon serves the terminal WebSocket family beside Python's host owner.
 pub(super) fn serves_terminal_ws(families: &ProcessFamilies, mode: SupervisorMode) -> bool {
     mode != SupervisorMode::Owner
@@ -32,16 +37,62 @@ pub(super) fn serves_terminal_ws(families: &ProcessFamilies, mode: SupervisorMod
 pub(super) fn bind_terminal_ws(
     families: &ProcessFamilies,
     host: Option<HostAttach>,
+    turn_authority: Option<(Arc<Pool>, Uuid)>,
 ) -> Option<Arc<TerminalHandle>> {
     let handle = families.ctx.extension::<TerminalHandle>()?;
     let pool = families.ctx.serve_pool()?;
     let ops = families.ctx.extension::<WorkerOps>();
-    handle.bind(TerminalLease::new(Arc::new(TerminalWsEffects {
-        pool,
-        host,
-        ops,
-    })));
+    let effects = Arc::new(TerminalWsEffects { pool, host, ops });
+    let lease = if TERMINAL_TURN_OBSERVER_ACTIVE && let Some((pool, machine)) = turn_authority {
+        let lookup_pool = Arc::clone(&pool);
+        let (observer, consume) = observer_channel(
+            Arc::new(move |terminal| {
+                let pool = Arc::clone(&lookup_pool);
+                Box::pin(async move { observe_bound_session(&pool, machine, terminal).await })
+            }),
+            Arc::new(DatabaseTurnReducer::new(
+                pool,
+                gobby_sessions::status_sink(&families.ctx),
+            )),
+        );
+        TerminalLease::with_turn_observer(effects, Arc::new(observer), tokio::spawn(consume))
+    } else {
+        TerminalLease::new(effects)
+    };
+    handle.bind(lease);
     Some(handle)
+}
+
+async fn observe_bound_session(
+    pool: &Pool,
+    machine: Uuid,
+    terminal_id: Uuid,
+) -> Option<ObservedTerminalSession> {
+    pool.read_snapshot(async |tx| -> anyhow::Result<_> {
+        let Some(terminal) = repository::get(tx, terminal_id).await? else {
+            return Ok(None);
+        };
+        if terminal.machine_id != machine || terminal.state != repository::State::Live {
+            return Ok(None);
+        }
+        let Some(session_id) = terminal.session_id else {
+            return Ok(None);
+        };
+        let Some(session) = gobby_sessions::store::session_row(tx, session_id).await? else {
+            return Ok(None);
+        };
+        if session.machine_id != machine || session.project_id != terminal.project_id {
+            return Ok(None);
+        }
+        Ok(Some(ObservedTerminalSession {
+            session_id,
+            source: session.source,
+            active: session.status.as_deref() == Some("active"),
+        }))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// `ATTACH_HISTORY_LINES` in Python's `config/terminals.py`.

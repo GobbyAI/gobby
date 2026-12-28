@@ -7,11 +7,9 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any, cast
 
-from gobby.sessions.transcripts.base import ParsedMessage, ParsedToolEvent
+from gobby.sessions.transcripts.base import ParsedMessage, TranscriptRecord
 
 logger = logging.getLogger(__name__)
-
-TranscriptRecord = ParsedMessage | ParsedToolEvent
 
 MAX_TEXT_COLLECT_DEPTH = 50
 TRUNCATED_TEXT_MARKER = "[truncated]"

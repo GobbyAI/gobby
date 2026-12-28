@@ -12,8 +12,10 @@
 mod ledger;
 mod metrics;
 mod observations;
+mod prometheus;
 mod query;
 mod stats;
+pub(crate) use stats::TASK_STATE;
 mod status_route;
 mod tokens;
 mod traces;
@@ -41,6 +43,7 @@ const TIMESERIES: &str = "/api/admin/tokens/timeseries";
 const USAGE: &str = "/api/admin/usage";
 const LEDGER: &str = "/api/admin/usage/ledger";
 const CURRENT: &str = "/api/metrics/current";
+const PROMETHEUS: &str = "/api/admin/metrics";
 const SNAPSHOTS: &str = "/api/metrics/snapshots";
 const TRACES: &str = "/api/traces";
 const TRACE: &str = "/api/traces/{}";
@@ -66,6 +69,7 @@ pub(crate) const CLAIMS: &[RouteClaim] = &[
     get(PathMatch::Exact(USAGE)),
     get(PathMatch::Exact(LEDGER)),
     get(PathMatch::Exact(CURRENT)),
+    get(PathMatch::Exact(PROMETHEUS)),
     get(PathMatch::Exact(SNAPSHOTS)),
     get(PathMatch::Exact(TRACES)),
     get(PathMatch::Template(TRACE)),
@@ -92,7 +96,7 @@ impl BrowserScope for AdminScope {
         {
             return None;
         }
-        Some(if path == UNMODELED || path == STATUS {
+        Some(if matches!(path, UNMODELED | STATUS | PROMETHEUS) {
             ObjectScope::Refuse
         } else {
             ObjectScope::ProjectSelector
@@ -149,9 +153,15 @@ pub(crate) async fn serve(state: Option<&AdminState>, request: Request<Body>) ->
                 .ctx
                 .extension::<crate::MetricsStarted>()
                 .map_or(state.started, |started| started.0);
-            metrics::current(started)
+            metrics::current(
+                started,
+                state.pool.as_deref(),
+                crate::MetricsOwner::from_context(&state.ctx),
+            )
+            .await
         }
         SNAPSHOTS => metrics::snapshots(state.pool.as_deref(), &pairs).await,
+        PROMETHEUS => prometheus::serve(state, &parts).await,
         TRACES => traces::list(state.pool.as_deref(), reach, &pairs).await,
         UNMODELED => observations::unmodeled(state.pool.as_deref(), reach, &pairs).await,
         STATUS => status_route::serve(state, &parts, reach).await,

@@ -14,6 +14,7 @@ mod snapshot;
 
 use std::borrow::Cow;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -36,7 +37,8 @@ const HISTORY_CAP: u64 = 16 * 1024 * 1024;
 
 /// The read cannot answer: the checkout failed verification, holds metadata the snapshot does
 /// not carry, or Git failed or ran out of time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("checkout evidence is unavailable")]
 pub struct Unavailable;
 
 /// A no-follow observation of the Git metadata belonging to a held checkout directory.
@@ -48,6 +50,13 @@ pub struct CheckoutIdentity {
     own: Identity,
     common: Identity,
     linked: bool,
+}
+
+/// Digests of the effective repository-local files admitted for a removal.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemovalConfig {
+    common: [u8; 32],
+    worktree: Option<[u8; 32]>,
 }
 
 impl CheckoutIdentity {
@@ -73,6 +82,10 @@ impl CheckoutIdentity {
 
     pub fn is_current(&self) -> bool {
         Self::at_path(&self.root_path).ok().as_ref() == Some(self)
+    }
+
+    pub fn removal_config(&self) -> Result<RemovalConfig, Unavailable> {
+        snapshot::removal_config(self).map_err(|_| Unavailable)
     }
 
     /// The registered root owns this common directory through its own `.git` directory.
@@ -193,6 +206,15 @@ impl Checkout {
             self.run(&["check-ref-format", &reference], REF_TIMEOUT)
                 .await?,
         )?;
+        if self
+            .run(&["symbolic-ref", "--quiet", &reference], REF_TIMEOUT)
+            .await?
+            .status
+            .code()
+            != Some(1)
+        {
+            return Err(Unavailable);
+        }
         let commit = format!("{reference}^{{commit}}");
         let bytes = success(
             self.run(
@@ -205,6 +227,44 @@ impl Checkout {
         self.is_full_oid(oid)
             .then(|| oid.to_owned())
             .ok_or(Unavailable)
+    }
+
+    /// Prove that a recorded local branch is absent in the admitted checkout.
+    pub async fn local_branch_absent(&self, branch: &str) -> Result<bool, Unavailable> {
+        if branch.starts_with("refs/") {
+            return Err(Unavailable);
+        }
+        let reference = format!("refs/heads/{branch}");
+        success(
+            self.run(&["check-ref-format", &reference], REF_TIMEOUT)
+                .await?,
+        )?;
+        // Git can report a dangling symbolic ref as absent. Keep any exact loose ref
+        // entry in the private snapshot before asking Git about packed refs.
+        let loose = self.snapshot.path().join(&reference);
+        let metadata = tokio::time::timeout(REF_TIMEOUT, tokio::fs::symlink_metadata(loose))
+            .await
+            .map_err(|_| Unavailable)?;
+        match metadata {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(_) => return Err(Unavailable),
+        }
+        match self
+            .run(
+                &["show-ref", "--verify", "--quiet", &reference],
+                REF_TIMEOUT,
+            )
+            .await?
+            .status
+            .code()
+        {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(Unavailable),
+        }
     }
 
     /// Whether the clone holds a stash or a local branch or tag beyond the given commit.

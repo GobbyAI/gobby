@@ -28,7 +28,7 @@ pub(crate) fn collect_runs(
             .iter()
             .filter_map(|record| match record {
                 TranscriptRecord::Message(message) => grok_run(message, now),
-                TranscriptRecord::ToolEvent(_) => None,
+                TranscriptRecord::ToolEvent(_) | TranscriptRecord::GroupEnd => None,
             })
             .collect(),
         "droid" => droid_run(file, session_started_at).into_iter().collect(),

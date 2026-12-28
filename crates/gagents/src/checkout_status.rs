@@ -180,7 +180,8 @@ async fn run(
         };
         let updated = tx
             .execute(
-                "UPDATE worktrees SET status='merged',merged_at=now(),cleanup_after=now(),updated_at=now() \
+                "UPDATE worktrees SET status='merged',merged_at=now(),cleanup_after=now(), \
+                 cleanup_target_branch=NULL,updated_at=now() \
                  WHERE id=$1 AND machine_id=$2 AND status IS DISTINCT FROM 'deleting' \
                  AND branch_name=$3 AND base_branch IS NOT DISTINCT FROM $4 AND worktree_path IS NOT DISTINCT FROM $5",
                 &[&row.id, &gate.local, &merge.branch, &merge.base, &merge.path],
@@ -240,7 +241,8 @@ async fn update(
         ),
         Action::Reactivate => done(
             tx.execute(
-                "UPDATE worktrees SET status='active',merged_at=NULL,cleanup_after=NULL,updated_at=now() WHERE id=$1 AND machine_id=$2 AND status IS DISTINCT FROM 'deleting'",
+                "UPDATE worktrees SET status='active',merged_at=NULL,cleanup_after=NULL, \
+                 cleanup_target_branch=NULL,updated_at=now() WHERE id=$1 AND machine_id=$2 AND status IS DISTINCT FROM 'deleting'",
                 &[&id, &gate.local],
             )
             .await?,

@@ -76,7 +76,7 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::pass::Outcome;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::event::{HookDecision, HookEventType, HookResponse};
+use gobby_workflows::event::{HookDecision, HookEventType, HookLifecycle, HookResponse};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -319,6 +319,8 @@ type Reply = fn() -> Result<DriverOutcome, DriverError>;
 /// A rule pass that records its input and answers a fixed reply.
 struct Recorder {
     seen: Mutex<Option<Seen>>,
+    /// The turn and wait marks of the event the pass saw last.
+    marks: Mutex<Option<HookLifecycle>>,
     reply: Reply,
     release: bool,
 }
@@ -327,6 +329,7 @@ impl Recorder {
     fn new(reply: Reply) -> Arc<Self> {
         Arc::new(Self {
             seen: Mutex::new(None),
+            marks: Mutex::new(None),
             reply,
             release: false,
         })
@@ -335,6 +338,7 @@ impl Recorder {
     fn releasing(reply: Reply) -> Arc<Self> {
         Arc::new(Self {
             seen: Mutex::new(None),
+            marks: Mutex::new(None),
             reply,
             release: true,
         })
@@ -342,6 +346,10 @@ impl Recorder {
 
     fn seen(&self) -> Option<Seen> {
         self.seen.lock().ok().and_then(|seen| seen.clone())
+    }
+
+    fn marks(&self) -> Option<HookLifecycle> {
+        self.marks.lock().ok().and_then(|marks| marks.clone())
     }
 }
 
@@ -352,6 +360,9 @@ impl RuleDriver for Recorder {
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         if self.release {
             input.admission.release();
+        }
+        if let Ok(mut marks) = self.marks.lock() {
+            *marks = Some(input.event.lifecycle.clone());
         }
         if let Ok(mut seen) = self.seen.lock() {
             *seen = Some(Seen {
@@ -724,6 +735,7 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
             .unwrap_or_else(|| Arc::clone(&handles.attention));
         let handles = LaneHandles {
             comms_mirror_read: None,
+            attached_speech: None,
             status,
             stop,
             attention,
@@ -2086,13 +2098,19 @@ fn a_claude_node_tool_with_no_session_row_is_refused_before_the_pass() -> Result
         .find(|case| case["id"] == "claude-node-session-missing-row")
         .context("recorded Claude node missing-row case")?;
     let mut input = case["payload"].clone();
+    let external_id = case["payload"]["session_id"]
+        .as_str()
+        .context("recorded Claude external session ID")?;
     input["cwd"] = json!("/srv/node-app");
     input["machine_id"] = json!(NODE);
     let hub = Hub::new(Some(HUB))?;
     let pass = Recorder::new(allow);
     let delivery = Delivery::claude("pre-tool-use", node()?, input);
 
-    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    let receipts = Receipts::new(|| Ok(None));
+    let mut parts = Parts::with(&pass);
+    parts.receipts = Some(receipts.clone());
+    let outcome = run(&binding(&hub, parts), &delivery)?;
 
     assert_eq!(
         outcome,
@@ -2100,6 +2118,21 @@ fn a_claude_node_tool_with_no_session_row_is_refused_before_the_pass() -> Result
         "the claim answers before the session lookup can miss"
     );
     assert!(pass.seen().is_none(), "the rule pass must not run");
+    assert!(
+        receipts.seen().is_empty(),
+        "refusal must not prepare a receipt"
+    );
+    let row = connect_readwrite_without_grant(hub.database.url())?.query_one(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE source = 'claude' AND external_id = $1),
+                EXISTS (SELECT 1 FROM session_startup_marks
+                        WHERE source = 'claude' AND external_id = $1)",
+        &[&external_id],
+    )?;
+    assert_eq!(
+        (row.get::<_, bool>(0), row.get::<_, bool>(1)),
+        (false, false),
+        "the refused node delivery must leave neither a session nor a startup mark"
+    );
     Ok(())
 }
 

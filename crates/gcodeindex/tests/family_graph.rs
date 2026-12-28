@@ -173,10 +173,7 @@ fn graph_file_accepts_nested_paths_and_neighbors_refuse_decoded_slash() {
 
 #[test]
 fn graph_reads_replay_recorded_success_bodies() {
-    let Some(falkor) = isolated_falkor().expect("Falkor test guard") else {
-        eprintln!("projected graph test requires GOBBY_TEST_FALKOR_PASSWORD");
-        return;
-    };
+    let falkor = isolated_falkor().expect("Falkor test guard");
     let fixture = Fixture::new();
     let project = fixture.projected_checkout(&falkor);
     let _projection = Projection::new(&project, falkor);

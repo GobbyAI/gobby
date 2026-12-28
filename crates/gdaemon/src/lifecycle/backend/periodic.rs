@@ -36,6 +36,7 @@ use crate::lifecycle::worker_handshake::RunnerMode;
 #[cfg(unix)]
 use crate::lifecycle::worker_ops::StopFlag;
 use crate::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
+use crate::lifecycle::worker_queue::QueueCapacity;
 #[cfg(unix)]
 use crate::periodic::Attachment;
 use crate::periodic::driver::{DRAIN_BOUND, LEASE_LOSS_BOUND, NATIVE_STOP_BOUND};
@@ -116,6 +117,8 @@ pub(super) struct LeaseWork {
     /// The process's family context, which every native constructor receives.
     family: Option<FamilyContext>,
     embedding_serving: Option<ServingRegistration>,
+    /// The queue size of every generation's exchange.
+    queue_capacity: QueueCapacity,
 }
 
 impl LeaseWork {
@@ -137,6 +140,7 @@ impl LeaseWork {
             native_families: BTreeSet::new(),
             family: None,
             embedding_serving: None,
+            queue_capacity: QueueCapacity::default(),
         }
     }
 }
@@ -517,10 +521,32 @@ impl BackendSupervisor {
                 *lock(&self.lease_work.cron_lease) = Some(cron);
             }
         }
+        let report = self
+            .lease_work
+            .family
+            .as_ref()
+            .and_then(|family| family.extension::<periodic::owners::PeriodicHealth>())
+            .map(|health| {
+                let missing_slots = if self.spawns {
+                    Vec::new()
+                } else {
+                    self.recovery
+                        .as_ref()
+                        .map_or_else(Vec::new, |recovery| recovery.missing_periodic_slots())
+                };
+                registry.install_report(periodic::owners::ReportInputs {
+                    hub: deps.hub,
+                    no_worker: !self.spawns,
+                    missing_slots,
+                    lease: self.loss.as_ref().map(|loss| loss.watch()),
+                });
+                health.install(&registry)
+            });
         let started = match self.fence.as_ref().filter(|_| !self.spawns) {
             Some(fence) => Some(DriverHandle::spawn_fenced(registry, deps, fence.clone())),
             None => periodic::start(self.mode, registry, deps),
-        };
+        }
+        .map(|driver| driver.with_report(report));
         // A driver a previous lifetime did not end stops as its command channel closes.
         drop(std::mem::replace(
             &mut *lock(&self.lease_work.driver),
@@ -573,6 +599,7 @@ impl BackendSupervisor {
             session,
             self.lease_work.retire.clone(),
             flag.clone(),
+            self.lease_work.queue_capacity.get(),
         );
         if let Some(cron) = lock(&self.lease_work.cron_lease).as_ref()
             && let Some(owners) = self
@@ -602,6 +629,9 @@ impl BackendSupervisor {
             flag,
             self.lease_work.retire.clone(),
         )));
+        if let Some(focus) = &self.terminal_focus {
+            focus.forward(self.lease_work.ops.subscribe(), generation);
+        }
         let recovery = self.recovery_driver();
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
             let (succeeded, held) = recovery
@@ -822,6 +852,11 @@ impl BackendSupervisor {
     /// `None` after its Retire, after a lost lease and after the lease work ends.
     pub fn exchange_watch(&self) -> watch::Receiver<Option<ExchangeClient>> {
         self.lease_work.exchange.subscribe()
+    }
+
+    /// The queue size this supervisor's workers use, for startup readiness to store.
+    pub fn queue_capacity(&self) -> QueueCapacity {
+        self.lease_work.queue_capacity.clone()
     }
 
     /// The handle lifecycle callers invoke worker ops through: the current generation's op

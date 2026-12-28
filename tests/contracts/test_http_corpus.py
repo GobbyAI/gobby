@@ -25,6 +25,7 @@ from scripts.parity_waivers import (
     WaiverError,
     surface_matches,
 )
+from tests._timing import wait_for_condition
 from tests.contracts import http_corpus
 from tests.e2e import conftest as e2e_fixtures
 from tests.e2e import test_runtime_boundary as boundary_fixtures
@@ -52,6 +53,14 @@ RUST_MODE_HEALTH = {
         "opened_worker_live": True,
     },
     "degraded": [],
+    "periodic": {
+        "withheld": {
+            "code-index-maintenance": "withheld:not_built",
+            "provider-capability-refresh": "withheld:not_built",
+            "session-kg": "withheld:not_built",
+        },
+        "missing_owners": [],
+    },
 }
 
 
@@ -113,6 +122,15 @@ def _credentials(harness: BoundaryHarness) -> dict[str, dict[str, str]]:
 def _client(harness: BoundaryHarness) -> httpx.Client:
     """An unauthenticated client; each case's credential recipe supplies its headers."""
     return httpx.Client(base_url=harness.daemon.http_url, timeout=10.0)
+
+
+def _periodic_schedule_reported(client: httpx.Client) -> bool:
+    # The fixture disables code indexing. Its withheld row appears after schedule admission.
+    periodic = client.get("/api/health").json()["gdaemon"]["periodic"]
+    return (
+        isinstance(periodic, dict)
+        and periodic["withheld"].get("code-index-maintenance") == "withheld:not_built"
+    )
 
 
 def _write_corpus(
@@ -405,11 +423,19 @@ def test_case_replays_equal(boundary: BoundaryHarness) -> None:
     # processed envelope written by hooks_execute_ok earlier in manifest order.
     waivers = http_corpus.load_replay_waivers()
     with _client(boundary) as client:
+        rust_runner = _runs_rust_runner(boundary)
+        if rust_runner:
+            wait_for_condition(
+                lambda: _periodic_schedule_reported(client),
+                timeout=60.0,
+                interval=0.1,
+                description="the Rust periodic schedule to be reported",
+            )
         for case in PYTHON_CASES:
             result, actual = http_corpus.replay_case(
                 client, case, waivers=waivers, **_credentials(boundary)
             )
-            if case["name"] == "health_ok" and _runs_rust_runner(boundary):
+            if case["name"] == "health_ok" and rust_runner:
                 # Compared as JSON text, because Python's == takes 1 and 1.0 for true.
                 added = json.dumps(actual["body"].pop("gdaemon", None), sort_keys=True)
                 assert added == json.dumps(RUST_MODE_HEALTH, sort_keys=True)

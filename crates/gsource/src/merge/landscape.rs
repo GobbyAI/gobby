@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 use gobby_core::git_child::GitExit;
 use gobby_core::postgres_pool::Pool;
@@ -166,12 +166,14 @@ pub(super) async fn run(
     tool: &str,
     args: &Value,
 ) -> Result<Value> {
+    if tool == "verify_in_worktree" {
+        return super::verification::verify(pool, root, owner, id, args).await;
+    }
     let checkout = Checkout::open(pool, root, id, owner.project, Some(owner)).await?;
     checkout.transaction(async |tx| {
         let branch = checkout.lock(tx).await?;
         let repo = &checkout.repo;
         match tool {
-            "verify_in_worktree" => verify(repo,args).await,
             "inspect_merge_state" => {
                 let merge = repo.marker("MERGE_HEAD").await?;
                 let cherry = repo.marker("CHERRY_PICK_HEAD").await?;
@@ -293,113 +295,4 @@ pub(super) async fn run(
             _ => Err(Error::Refused),
         }
     }).await
-}
-
-async fn verify(repo: &Repository, args: &Value) -> Result<Value> {
-    let command = text(args, "command");
-    let Some(tokens) = shlex::split(command) else {
-        return Ok(verification_rejected(
-            "failed to parse command: No closing quotation",
-        ));
-    };
-    let mut argv = tokens.iter().map(String::as_str).collect::<Vec<_>>();
-    let wrapped = argv.first() == Some(&"env");
-    if wrapped {
-        argv.remove(0);
-    }
-    if let Some((name, _)) = argv.first().and_then(|arg| arg.split_once('=')) {
-        return Ok(verification_rejected(&format!(
-            "verification environment variable '{name}' is not permitted"
-        )));
-    }
-    if wrapped {
-        return Ok(verification_rejected(
-            "env wrapper requires KEY=VALUE assignments before the command",
-        ));
-    }
-    let git = match argv.as_slice() {
-        ["git", "status"] | ["git", "status", "--porcelain"] => &argv[1..],
-        ["git", "diff", flags @ ..] => {
-            if let Some(flag) = flags.iter().find(|flag| {
-                !matches!(
-                    **flag,
-                    "--stat"
-                        | "--check"
-                        | "--cached"
-                        | "--name-only"
-                        | "--exit-code"
-                        | "--quiet"
-                        | "--no-ext-diff"
-                        | "--no-textconv"
-                )
-            }) {
-                return Ok(verification_rejected(&format!(
-                    "git diff flag '{flag}' is not permitted for verification"
-                )));
-            }
-            &argv[1..]
-        }
-        ["git", subcommand, ..] => {
-            return Ok(
-                json!({"success":false,"error":format!("git subcommand '{subcommand}' is not permitted for verification"),"failure_category":"code"}),
-            );
-        }
-        ["pytest"] | ["cargo", "test"] | ["cargo", "nextest", "run"] => {
-            return Ok(verification_rejected(
-                "test verification must target a package, path, file, or filter",
-            ));
-        }
-        [_, ..] => {
-            return Ok(verification_rejected(&format!(
-                "verification command '{command}' is not a recognized validation command"
-            )));
-        }
-        [] => return Ok(verification_rejected("command is required")),
-    };
-    repo.config().await?;
-    repo.check_attrs(None).await?;
-    let mut safe = Vec::from(git);
-    if safe[0] == "diff" {
-        safe.extend(["--no-ext-diff", "--no-textconv"]);
-    }
-    let seconds = args["timeout"].as_u64().unwrap_or(300);
-    if !(1..=300).contains(&seconds) {
-        return Ok(verification_rejected(
-            "timeout must be between 1 and 300 seconds",
-        ));
-    }
-    let output = match tokio::time::timeout(Duration::from_secs(seconds), repo.run(&safe)).await {
-        Ok(output) => output?,
-        Err(_) => {
-            return Ok(
-                json!({"success":false,"error":format!("command timed out after {seconds}s"),
-            "exit_code":null,"timed_out":true,"failure_category":"timeout"}),
-            );
-        }
-    };
-    let GitExit::Code(code) = output.status else {
-        return Err(Error::Refused);
-    };
-    let stdout = String::from_utf8(output.stdout).map_err(|_| Error::Refused)?;
-    if !output.stderr.is_empty() {
-        return Err(Error::Refused);
-    }
-    let mut result = json!({"success":code==0,"exit_code":code,"stdout":stdout,"stderr":""});
-    if code != 0 {
-        result["failure_category"] = json!("code");
-    }
-    if code == 0 && args["final"] == true {
-        let dirty = repo.text(&["status", "--porcelain"]).await?;
-        if !dirty.is_empty() {
-            result["success"] = json!(false);
-            result["error"] = json!("final verification failed: worktree is dirty");
-            result["dirty_files"] = json!(dirty.lines().collect::<Vec<_>>());
-            result["failure_category"] = json!("code");
-        }
-    }
-    Ok(result)
-}
-
-fn verification_rejected(error: &str) -> Value {
-    json!({"success":false,"error":error,"failure_category":"code"})
 }

@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::model::CommsMessage;
 use crate::store::{self, StoreError};
 use crate::telegram_decisions::DecisionStore;
+use crate::telegram_press::{Press, permitted};
 
 /// Python's answer mark (`storage/communications.py:691-696`): a pending decision at the
 /// expected generation becomes `answered`, returning its asking session.
@@ -127,6 +128,7 @@ const RESTORED_KEYS: [&str; 3] = ["inline_keyboard", "callback_state", "callback
 pub struct HubDecisionStore {
     pool: Arc<Pool>,
     system_session_id: Uuid,
+    press: Option<Press>,
 }
 
 impl HubDecisionStore {
@@ -137,6 +139,16 @@ impl HubDecisionStore {
         Self {
             pool,
             system_session_id,
+            press: None,
+        }
+    }
+
+    /// The store as one press uses it: it answers or reissues a decision only while the press
+    /// is allowed, checked in the transaction that writes.
+    pub fn for_press(self, press: Press) -> Self {
+        Self {
+            press: Some(press),
+            ..self
         }
     }
 }
@@ -210,6 +222,9 @@ impl DecisionStore for HubDecisionStore {
             let system_session_id = self.system_session_id;
             self.pool
                 .transaction(None, async |tx| {
+                    if !permitted(self.press.as_ref(), tx).await? {
+                        return Ok(None);
+                    }
                     accept_in(tx, decision_id, expected, callback, system_session_id).await
                 })
                 .await
@@ -225,7 +240,8 @@ impl DecisionStore for HubDecisionStore {
     ) -> BoxFut<'_, Result<bool, StoreError>> {
         Box::pin(async move {
             let expected = bound(message_id, generation)?;
-            guarded(&self.pool, CLAIM, &[&message_id, &expected]).await
+            let press = self.press.as_ref();
+            guarded(&self.pool, press, CLAIM, &[&message_id, &expected]).await
         })
     }
 
@@ -244,6 +260,7 @@ impl DecisionStore for HubDecisionStore {
             let expected = bound(message_id, generation)?;
             guarded(
                 &self.pool,
+                None,
                 STAGE,
                 &[&content, &keyboard, &message_id, &expected],
             )
@@ -292,6 +309,7 @@ impl DecisionStore for HubDecisionStore {
             let restored = Value::Object(restored);
             guarded(
                 &self.pool,
+                None,
                 RESTORE,
                 &[&previous.content, &restored, &previous.id, &expected],
             )
@@ -319,13 +337,18 @@ fn bound_to_decision(callback: &CommsMessage, decision_id: Uuid) -> bool {
     names_decision && metadata.get("callback_answer_id").is_none()
 }
 
-/// One guarded statement ending `RETURNING id` in its own transaction; whether it matched.
+/// One guarded statement ending `RETURNING id` in its own transaction; whether it matched. A
+/// press no longer allowed matches nothing.
 pub(crate) async fn guarded(
     pool: &Pool,
+    press: Option<&Press>,
     statement: &str,
     params: &[&(dyn ToSql + Sync)],
 ) -> Result<bool, StoreError> {
     pool.transaction(None, async |tx| {
+        if !permitted(press, tx).await? {
+            return Ok(false);
+        }
         let row = tx.query_opt(statement, params).await?;
         Ok::<bool, StoreError>(row.is_some())
     })

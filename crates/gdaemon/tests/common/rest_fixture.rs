@@ -26,7 +26,7 @@ use gobby_core::admission::{
 };
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{
-    ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
+    RegisteredTool, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -446,6 +446,20 @@ async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
 /// The claim fixture's session is seeded active, so confirming its activity writes nothing.
 struct AlreadyActive;
 
+// The target-session tests also cover the coexistence path for caller context.
+struct LegacyCallerSessions(HubCallerSessions);
+
+impl CallerSessions for LegacyCallerSessions {
+    fn resolve<'a>(
+        &'a self,
+        inbound: &'a Parts,
+        reference: &'a str,
+        project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<gobby_daemon::mcp::dispatch::CallContext>> {
+        self.0.resolve(inbound, reference, project)
+    }
+}
+
 impl gobby_tasks::write::claims::SessionActivity for AlreadyActive {
     fn confirm(&self, _session: uuid::Uuid, _project: uuid::Uuid) -> BoxFut<'_, bool> {
         Box::pin(async { true })
@@ -464,6 +478,7 @@ enum Extra {
     TaskClaim,
     SessionArgument,
     Operator,
+    OperatorCaller,
 }
 
 /// The four operator tools an operating fixture composes Native on `gobby-tasks-ops`.
@@ -637,7 +652,9 @@ impl ToolFamily for Family {
             ]
             .into_iter()
             .chain(match self.1 {
-                Extra::None | Extra::TaskClaim | Extra::Operator => Vec::new(),
+                Extra::None | Extra::TaskClaim | Extra::Operator | Extra::OperatorCaller => {
+                    Vec::new()
+                }
                 Extra::ConfigWrite => vec![Family::tool(&self.0, CONFIG_WRITE, |_, principal| {
                     config_write(principal)
                 })],
@@ -752,7 +769,7 @@ impl AgentAuthority for EveryAgentLive {
 pub(crate) struct Hub {
     pub(crate) pool: Arc<Pool>,
     pub(crate) runtime: tokio::runtime::Runtime,
-    run: RunDatabase,
+    pub(crate) run: RunDatabase,
 }
 
 impl Hub {
@@ -968,6 +985,10 @@ impl Fixture {
         Self::built(hub, GatewayMount::Native, None, Extra::ConfigWrite).await
     }
 
+    pub(crate) async fn operator_caller(hub: &Hub) -> Self {
+        Self::built(hub, GatewayMount::Native, None, Extra::OperatorCaller).await
+    }
+
     /// The native mount with [`RELAY`] compiled Native.
     pub(crate) async fn relaying(hub: &Hub) -> Self {
         Self::built(hub, GatewayMount::Native, None, Extra::Relay).await
@@ -988,8 +1009,30 @@ impl Fixture {
         Self::built(hub, GatewayMount::Native, None, Extra::SessionArgument).await
     }
 
+    /// The native mount with every tool `families` contribute to `server` compiled Native, and
+    /// every probe answered.
+    pub(crate) async fn serving(
+        hub: &Hub,
+        server: &'static str,
+        families: Vec<Box<dyn ToolFamily>>,
+    ) -> Self {
+        let added = Some((server, families));
+        Self::composed(hub, GatewayMount::Native, None, Extra::None, added).await
+    }
+
     /// Opens the `/mcp` entry [`SESSION`] for the fixture's API key: whether one is held.
     pub(crate) fn open_mcp_entry(&self) -> bool {
+        self.open_mcp_entry_as(api_key_owner(KEY))
+    }
+
+    pub(crate) fn open_operator_mcp_entry(&self, token: &str) -> bool {
+        self.open_mcp_entry_as(gobby_daemon::mcp::session::OwnerKey::Browser {
+            user_id: CLASS_A_USER.into(),
+            cookie_session: token_hash(token),
+        })
+    }
+
+    fn open_mcp_entry_as(&self, owner: gobby_daemon::mcp::session::OwnerKey) -> bool {
         let Some(sessions) = self
             .state
             .context
@@ -1000,7 +1043,7 @@ impl Fixture {
         };
         if sessions.entry(SESSION).is_none() {
             let snapshot = sessions.snapshot();
-            sessions.admit(SESSION, api_key_owner(KEY), &snapshot);
+            sessions.admit(SESSION, owner, &snapshot);
         }
         sessions.entry(SESSION).is_some()
     }
@@ -1011,7 +1054,16 @@ impl Fixture {
         deadlines: Option<(Duration, Duration)>,
         extra: Extra,
     ) -> Self {
-        let config_write = extra == Extra::ConfigWrite;
+        Self::composed(hub, mount, deadlines, extra, None).await
+    }
+
+    async fn composed(
+        hub: &Hub,
+        mount: GatewayMount,
+        deadlines: Option<(Duration, Duration)>,
+        extra: Extra,
+        added: Option<(&'static str, Vec<Box<dyn ToolFamily>>)>,
+    ) -> Self {
         let log = Arc::new(Log::default());
         let worker = Worker {
             log: Arc::clone(&log),
@@ -1061,7 +1113,21 @@ impl Fixture {
                 gobby_tasks::mcp::operator_fragments(Arc::new(pool)),
             ));
         }
+        let answers_probes =
+            matches!(extra, Extra::SessionArgument | Extra::OperatorCaller) || added.is_some();
+        let added_server = added.map(|(server, added)| {
+            families.extend(added);
+            server
+        });
         let registry = ToolRegistry::new(families).expect("the fixture family composes");
+        let added_tools: Vec<_> = added_server
+            .into_iter()
+            .flat_map(|server| {
+                let key = move |tool: &RegisteredTool| ToolKey::new(server, tool.name());
+                registry.tools(server).map(key)
+            })
+            .map(|key| (key, Backend::Native))
+            .collect();
         let entries = [
             "native_tool",
             "large_tool",
@@ -1092,7 +1158,8 @@ impl Fixture {
                     let server = gobby_tasks::mcp::OPS_SERVER;
                     (ToolKey::new(server, tool), Backend::Native)
                 }),
-        );
+        )
+        .chain(added_tools);
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries build with the preflight bound")
@@ -1117,12 +1184,15 @@ impl Fixture {
             Some((slack, route)) => client.with_deadlines(slack, route),
             None => client,
         };
-        let sessions: Arc<dyn CallerSessions> = if extra == Extra::SessionArgument {
-            Arc::new(HubCallerSessions::new(Arc::clone(&hub.pool)))
-        } else {
-            Arc::new(crate::mcp_intercept::FixtureSessions)
+        let sessions: Arc<dyn CallerSessions> = match extra {
+            Extra::OperatorCaller => Arc::new(HubCallerSessions::new(Arc::clone(&hub.pool))),
+            _ if answers_probes => Arc::new(LegacyCallerSessions(HubCallerSessions::new(
+                Arc::clone(&hub.pool),
+            ))),
+            _ => Arc::new(crate::mcp_intercept::FixtureSessions),
         };
         let tools = NativeTools::new(registry, table, sessions)
+            .with_machine((extra == Extra::OperatorCaller).then(|| AGENT_MACHINE.to_owned()))
             .with_leases(Arc::new(Leases::new(Arc::new(CountingLeases(Arc::clone(
                 &log,
             ))))))
@@ -1134,7 +1204,7 @@ impl Fixture {
         let mut extensions = Extensions::new();
         extensions.insert(tools);
         extensions.insert(log.slot.clone());
-        if extra == Extra::SessionArgument {
+        if answers_probes {
             extensions.insert(Arc::new(PingAnswered) as Arc<dyn InternalCall>);
         }
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
@@ -1143,12 +1213,24 @@ impl Fixture {
         let context = handles.install(extensions, mount, no_node_name()).await;
         fill_native_tools(&context);
         let home = credential_home();
-        let state = state_over(
-            address,
-            Some(context),
-            &home,
-            config_write.then(|| Arc::new(SessionCookieVerifier::new(Arc::clone(&hub.pool)))),
-        );
+        let cookies = match extra {
+            Extra::ConfigWrite => Some(Arc::new(SessionCookieVerifier::new(Arc::clone(&hub.pool)))),
+            Extra::OperatorCaller => {
+                // Keep login verification working while the caller store pool is exhausted.
+                let pool = Pool::build(
+                    hub.run.url(),
+                    PoolSettings {
+                        max_size: 2,
+                        application_name: "gobby-gdaemon-operator-cookie-fixture".into(),
+                        acquire_timeout: Duration::from_secs(5),
+                    },
+                )
+                .expect("the operator login pool");
+                Some(Arc::new(SessionCookieVerifier::new(Arc::new(pool))))
+            }
+            _ => None,
+        };
+        let state = state_over(address, Some(context), &home, cookies);
         Self {
             door: door_with_state(state.clone(), Some(mount)),
             state,

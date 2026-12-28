@@ -359,8 +359,10 @@ fn a_wait_for_the_sessions_turn_spends_no_webhook_time() -> Result<()> {
         return Err(anyhow!("two blocking calls, got {}", seen.len()));
     };
     let left = waited.saturating_duration_since(released);
+    // A wait charged to the hook leaves at most 18 seconds: the budget of 20 less `BEHIND`.
+    // The rest of the margin is for a busy machine.
     assert!(
-        left > Duration::from_secs(19),
+        left > Duration::from_secs(18),
         "{left:?} left after the wait"
     );
     Ok(())

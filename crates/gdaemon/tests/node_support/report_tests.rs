@@ -212,6 +212,7 @@ impl Fixture {
                 accepted_at_ms: 1,
                 workspace,
                 host_terminal_id: (phase == RunPhase::Launched).then(|| format!("host-{id}")),
+                prompt_exit_pending: false,
             },
         );
         state.commit(self.home.path(), &self.node.agents.changed)
@@ -227,6 +228,8 @@ fn record(home: &Path, id: &str) -> WorkspaceRecord {
         source_root: home.join("source"),
         reused: false,
         created: true,
+        #[cfg(unix)]
+        removal_witness: None,
     }
 }
 
@@ -370,6 +373,7 @@ async fn exits_page_oldest_first_until_acknowledged() -> Result<()> {
                 accepted_at_ms: 0,
                 host_terminal_id: Some("fixture-host-terminal".into()),
                 workspace: Some(workspace.clone()),
+                prompt_exit_pending: false,
             },
         );
         state.commit(f.home.path(), &f.node.agents.changed)?;
@@ -579,8 +583,11 @@ async fn report_lists_accepted_and_live_agents() -> Result<()> {
 async fn report_tick_retries_removals() -> Result<()> {
     let mut f = Fixture::new(vec![]).await?;
     let workspace = record(f.home.path(), "pending-removal");
-    fs::create_dir_all(&workspace.path)?;
+    let source = super::source_repo(f.home.path())?;
+    super::clone_of(&source, &workspace.path)?;
+    super::git(&workspace.path, &["checkout", "-b", &workspace.branch_name])?;
     fs::write(workspace.path.join("marker"), "created by report test")?;
+    let workspace = super::created_workspace(workspace)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as u64;
@@ -661,6 +668,7 @@ async fn node_registers_report_job() -> Result<()> {
                 accepted_at_ms: 1,
                 workspace: None,
                 host_terminal_id: Some("fixture-host-terminal".into()),
+                prompt_exit_pending: false,
             },
         );
         state.commit(home.path(), &agents.changed)?;
@@ -766,6 +774,7 @@ async fn non_200_success_keeps_exits_until_200() -> Result<()> {
                 accepted_at_ms: 0,
                 host_terminal_id: Some("fixture-host-terminal".into()),
                 workspace: Some(workspace.clone()),
+                prompt_exit_pending: false,
             },
         );
         state.exits.push(ended("exit-0000", 1, Some(&workspace)));

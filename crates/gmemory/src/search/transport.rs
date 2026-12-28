@@ -225,6 +225,9 @@ pub(crate) fn open_graph(
     config: &GraphRead,
     connect_timeout: Duration,
 ) -> Result<GraphClient, GraphQueryError> {
+    if config.config.password.is_none() {
+        return Err(GraphQueryError::Unavailable);
+    }
     GraphClient::from_config_with_timeouts(
         &config.config,
         &config.name,

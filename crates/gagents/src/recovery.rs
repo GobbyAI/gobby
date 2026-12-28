@@ -1,13 +1,11 @@
-//! Start-time reconciliation of worktree rows left in the deleting state.
+//! Start-time reconciliation of checkout rows left in the deleting state.
 
-use crate::deletion::{self, Outcome};
+use crate::deletion::{self, Kind, Outcome};
 use gobby_core::{
     family::FamilyContext,
     machine::read_machine_id_from_home,
-    postgres_pool::{FenceCapture, Pool, TransactionError},
-    write_fence::StaleAuthority,
+    postgres_pool::{FenceCapture, TransactionError},
 };
-use std::fmt;
 use uuid::Uuid;
 
 /// Counts for one recovery pass, including refusals that retain deleting rows.
@@ -19,78 +17,7 @@ pub struct RecoveryReport {
     pub failed: usize,
 }
 
-/// A re-reserved worktree and the authority that captured it at startup.
-#[derive(Clone)]
-pub struct RecoveryReservation {
-    pub(crate) id: Uuid,
-    pub(crate) version: String,
-    pub(crate) authority: FenceCapture,
-}
-
-impl fmt::Debug for RecoveryReservation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RecoveryReservation")
-            .field("id", &self.id)
-            .field("version", &self.version)
-            .finish_non_exhaustive()
-    }
-}
-
-impl RecoveryReservation {
-    /// Called under the host removal lock. Pin the exact row through the Git effect,
-    /// checking the captured authority after the row wait without taking a deployment lock.
-    pub async fn with_current_row<T>(
-        &self,
-        pool: &Pool,
-        effect: impl FnOnce() -> T,
-    ) -> Result<Option<T>, TransactionError> {
-        self.authority
-            .clone()
-            .scope(async {
-                if FenceCapture::current_for(pool).is_none() {
-                    return Err(TransactionError::Unfenced);
-                }
-                let mut conn = pool.get().await?;
-                let tx = conn.transaction().await?;
-                tx.batch_execute(
-                    "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '5s'",
-                )
-                .await?;
-                let row = tx
-                    .query_opt(
-                        "SELECT 1 FROM worktrees WHERE id=$1 AND status='deleting'
-                         AND xmin::text=$2 FOR UPDATE",
-                        &[&self.id, &self.version],
-                    )
-                    .await?;
-                if row.is_none() {
-                    return Ok(None);
-                }
-                match pool.check_external_authority(&tx).await {
-                    // A dormant pool has no deployment epoch. The local check below
-                    // still requires its original binding to be current.
-                    Ok(()) | Err(TransactionError::Unfenced) => (),
-                    Err(error) => return Err(error),
-                }
-                require_current(&self.authority)?;
-                // This transaction has made no writes. Dropping it releases the row lock.
-                let outcome = effect();
-                drop(tx);
-                Ok(Some(outcome))
-            })
-            .await
-    }
-}
-
-pub(crate) fn require_current(authority: &FenceCapture) -> Result<(), TransactionError> {
-    if authority.is_current() {
-        return Ok(());
-    }
-    authority.note_refused();
-    Err(StaleAuthority::revoked().into())
-}
-
-/// Reconcile only this machine's deleting worktrees, without forcing removal.
+/// Reconcile only this machine's deleting checkouts, without forcing removal.
 pub async fn recover_deleting(context: &FamilyContext) -> RecoveryReport {
     match RecoveryBatch::capture(context).await {
         Ok(Some(batch)) => batch.run(context).await,
@@ -105,7 +32,15 @@ pub async fn recover_deleting(context: &FamilyContext) -> RecoveryReport {
 /// A startup sweep can only act on the exact rows seen before readiness.
 pub(crate) struct RecoveryBatch {
     authority: FenceCapture,
-    rows: Vec<(Uuid, String)>,
+    #[cfg(unix)]
+    machine: Uuid,
+    rows: Vec<CapturedCheckout>,
+}
+
+struct CapturedCheckout {
+    id: Uuid,
+    kind: Kind,
+    version: String,
 }
 
 impl RecoveryBatch {
@@ -142,33 +77,122 @@ impl RecoveryBatch {
         let conn = pool.get().await?;
         let rows = conn
             .query(
-                "SELECT id, xmin::text FROM worktrees WHERE machine_id=$1 AND status='deleting'
-                 ORDER BY created_at DESC, id",
+                "SELECT id, is_clone, version FROM (
+                     SELECT id, false AS is_clone, xmin::text AS version, created_at
+                     FROM worktrees WHERE machine_id=$1 AND status='deleting'
+                     UNION ALL
+                     SELECT id, true, xmin::text, created_at
+                     FROM clones WHERE machine_id=$1 AND status='deleting'
+                 ) deleting ORDER BY created_at DESC, id, is_clone",
                 &[&machine],
             )
             .await?
             .into_iter()
-            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .map(|row| {
+                Ok(CapturedCheckout {
+                    id: row.try_get(0)?,
+                    kind: if row.try_get(1)? {
+                        Kind::Clone
+                    } else {
+                        Kind::Worktree
+                    },
+                    version: row.try_get(2)?,
+                })
+            })
             .collect::<Result<_, tokio_postgres::Error>>()?;
-        Ok(Some(Self { authority, rows }))
+        Ok(Some(Self {
+            authority,
+            #[cfg(unix)]
+            machine,
+            rows,
+        }))
     }
 
     pub(crate) async fn run(self, context: &FamilyContext) -> RecoveryReport {
-        let Self { authority, rows } = self;
+        let Self {
+            authority,
+            #[cfg(unix)]
+            machine,
+            rows,
+        } = self;
         authority
             .clone()
             .scope(async {
                 let mut report = RecoveryReport::default();
-                for (id, version) in rows {
+                for CapturedCheckout { id, kind, version } in rows {
                     report.attempted += 1;
-                    match deletion::recover(context, id, &version, &authority).await {
+                    match deletion::recover(context, kind, id, &version, &authority).await {
                         Ok(Outcome::Removed { .. } | Outcome::Missing) => report.completed += 1,
-                        Ok(Outcome::Refused(_)) => report.refused += 1,
-                        Ok(Outcome::Incomplete(_)) | Err(_) => report.failed += 1,
+                        Ok(Outcome::Refused(reply)) => {
+                            report.refused += 1;
+                            let reason = match reply["error_code"].as_str() {
+                                Some("receipt_missing") => "receipt_missing",
+                                Some("receipt_invalid") => "receipt_invalid",
+                                Some("receipt_intent_unproven") => "receipt_intent_unproven",
+                                Some("receipt_version_changed") => "receipt_version_changed",
+                                _ if reply["uncommitted_changes"] == true => "checkout_recovery_dirty",
+                                _ => "checkout_recovery_refused",
+                            };
+                            tracing::warn!(checkout_id = %id, reason, "Checkout retirement needs attention");
+                        }
+                        Ok(Outcome::Incomplete(_)) | Err(_) => {
+                            report.failed += 1;
+                            tracing::warn!(checkout_id = %id, reason = "checkout_recovery_incomplete", "Checkout retirement needs attention");
+                        }
                     }
+                }
+                #[cfg(unix)]
+                if let Some(pool) = context.serve_pool() {
+                    remove_obsolete_receipts(&pool, context.home(), machine).await;
                 }
                 report
             })
             .await
+    }
+}
+
+#[cfg(unix)]
+async fn remove_obsolete_receipts(
+    pool: &gobby_core::postgres_pool::Pool,
+    home: &std::path::Path,
+    machine: uuid::Uuid,
+) {
+    use gobby_core::checkout_admission::{Kind as ReceiptKind, removal::Receipt};
+
+    let root = home.to_owned();
+    let Ok(receipts) =
+        tokio::task::spawn_blocking(move || Receipt::cleanup_candidates(&root, machine)).await
+    else {
+        return;
+    };
+    for receipt in receipts {
+        let reservation = &receipt.reservation;
+        let Some(path) = reservation.path.to_str() else {
+            continue;
+        };
+        let table = match reservation.kind {
+            ReceiptKind::Worktree => "worktrees",
+            ReceiptKind::Clone => "clones",
+        };
+        let obsolete = pool
+            .fenced_transaction_until(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+                None,
+                async |tx| -> Result<bool, deletion::WriteError> {
+                    if !deletion::try_admission_key(tx, machine, path).await? {
+                        return Ok(false);
+                    }
+                    Ok(tx.query_opt(
+                    &format!("SELECT 1 FROM {table} WHERE id=$1 AND machine_id=$2 AND project_id=$3
+                           AND status='deleting' AND xmin::text=$4"),
+                    &[&reservation.row, &machine, &reservation.project, &reservation.version],
+                ).await?.is_none())
+                },
+            )
+            .await;
+        if matches!(obsolete, Ok(true)) {
+            let home = home.to_owned();
+            let _ = tokio::task::spawn_blocking(move || receipt.remove_completed(&home)).await;
+        }
     }
 }

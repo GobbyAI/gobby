@@ -849,6 +849,7 @@ class WakeDispatcher:
         `send` is the composition root's wake sender: it resolves the row by
         identity and writes through the native terminal's write coordinator.
         """
+        from gobby.events.wake_batch import accept_terminal_wake, record_terminal_wake
         from gobby.terminals.runtime import AutomaticWriteDeclined, IndeterminateWrite
 
         terminal_id = str(terminal.id)
@@ -943,14 +944,12 @@ class WakeDispatcher:
                     error_code="terminal_wake_failed",
                     error_message=detail,
                 )
-        await self._record_live_wake(
-            session_id, submitted_at if isinstance(submitted_at, datetime) else utc_now()
+            result = {"session_id": session_id, "delivered": True, "method": "terminal"}
+            accept_terminal_wake(self, result)
+        await record_terminal_wake(
+            self, session_id, submitted_at if isinstance(submitted_at, datetime) else utc_now()
         )
-        return {
-            "session_id": session_id,
-            "delivered": True,
-            "method": "terminal",
-        }
+        return result
 
     async def _should_send_live_wake(self, session_id: str) -> bool:
         """Return False while the last delivered wake to this session is outstanding.

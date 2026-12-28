@@ -10,6 +10,7 @@ use gobby_core::periodic::{
     AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
 };
 use gobby_core::postgres_pool::Pool;
+use gobby_obs::MetricsOwner;
 use gobby_obs::maintenance::{self, IterationError};
 
 use super::{Construct, NativeEntry};
@@ -38,8 +39,14 @@ pub(super) const OBSERVATIONS: NativeEntry = dormant(
     true,
     observations,
 );
-pub(super) const SNAPSHOT: NativeEntry =
-    dormant("metric-snapshot", "metric-snapshot", WAVE5, true, snapshot);
+pub(super) const SNAPSHOT: NativeEntry = NativeEntry::existing(
+    "metric-snapshot",
+    "metric-snapshot",
+    Some("obs"),
+    true,
+    snapshot,
+)
+.cut(WAVE5, snapshot_owned);
 pub(super) const RESOURCES: NativeEntry = dormant(
     "resource-monitor",
     "resource-monitor",
@@ -62,6 +69,12 @@ const fn dormant(
 // /api/metrics/current away from reading the newest stored Python snapshot.
 fn cut_active(_id: &str, _context: &NativeContext<'_>) -> bool {
     false
+}
+
+fn snapshot_owned(_id: &str, context: &NativeContext<'_>) -> bool {
+    context
+        .family
+        .is_some_and(|ctx| MetricsOwner::from_context(ctx) == MetricsOwner::Native)
 }
 
 fn tool_cleanup(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {

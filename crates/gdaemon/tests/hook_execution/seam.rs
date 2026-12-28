@@ -226,6 +226,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "use DeliveryOwners",
         "use DoorRuleDriver",
         "trait HelpRoutingSource",
+        "struct HoldAdmission",
         "struct HoldInput",
         "trait HoldOpen",
         "trait HookBroadcast",
@@ -550,7 +551,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
     for signature in [
         "fnrecovery_steps(_ctx:&FamilyContext,_parts:&mutContextParts,door:&HookDoor)->Option<Arc<HubInboxDrain>>{door.shared_drain()}",
         "fnlifecycle_feeds(ctx:&FamilyContext,parts:&mutContextParts,door:&HookDoor){",
-        "asyncfninteractions(_ctx:&FamilyContext,_parts:&mutContextParts)->Option<Arc<dynInteractions>>{None}",
+        "asyncfninteractions(ctx:&FamilyContext,parts:&mutContextParts)->Option<Arc<dynInteractions>>{interactions_with(ctx,parts,pending_interaction_cut(ctx)).await}",
         "asyncfnstop_recovery(drain:Option<Arc<HubInboxDrain>>)",
         "pub(super)fnbind(ctx:&FamilyContext)->Option<ServedDoor>",
         "pub(super)asyncfnshutdown(served:Option<ServedDoor>)",
@@ -724,6 +725,7 @@ pub(crate) fn lane_handles(
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         pool: Arc::clone(pool),
         home: home.to_path_buf(),
         user_home: home.to_path_buf(),
@@ -853,11 +855,10 @@ fn production_lanes_answer_unbound_as_the_door_does_today() -> Result<()> {
         event.data.remove("attention_metadata");
 
         let turns = lanes.turns();
-        turns.submitted(binding).await?;
-        turns
-            .queued_submitted(binding, chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
-            .await?;
-        turns.clear_submit(binding).await?;
+        let at = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        turns.submitted(binding, at).await?;
+        turns.queued_submitted(binding, at).await?;
+        turns.clear_submit(binding, at).await?;
         turns.open_wait(binding).await?;
         turns.close_wait(binding, WaitResolution::Resumed).await?;
         turns.hold(binding, BlockReason::ProviderLimit).await?;

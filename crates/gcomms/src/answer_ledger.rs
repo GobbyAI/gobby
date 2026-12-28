@@ -27,6 +27,7 @@ use crate::decision_store::{bound, guarded};
 use crate::model::CommsMessage;
 use crate::store::{self, MESSAGE_COLUMNS, StoreError};
 use crate::telegram_decisions::AnswerLedger;
+use crate::telegram_press::{Press, permitted};
 
 /// The responder's answers owed to a session of machine `$1` (Python's `_ON_THIS_MACHINE`).
 const ON_THIS_MACHINE: &str = "\
@@ -126,13 +127,27 @@ pub trait AnswerTurns: AnswerLedger {
 pub struct HubAnswerLedger {
     pool: Arc<Pool>,
     machine_id: Uuid,
+    press: Option<Press>,
 }
 
 impl HubAnswerLedger {
     /// `machine_id` is this daemon's machine: claims, listings and sweeps cover only the
     /// answers its own sessions asked for.
     pub fn new(pool: Arc<Pool>, machine_id: Uuid) -> Self {
-        Self { pool, machine_id }
+        Self {
+            pool,
+            machine_id,
+            press: None,
+        }
+    }
+
+    /// The ledger as one press uses it: it retries an answer or reissues its button only while
+    /// the press is allowed, checked in the transaction that writes.
+    pub fn for_press(self, press: Press) -> Self {
+        Self {
+            press: Some(press),
+            ..self
+        }
     }
 
     /// This machine's answers in one of `outcomes`, oldest first.
@@ -198,6 +213,9 @@ impl AnswerLedger for HubAnswerLedger {
             });
             self.pool
                 .transaction(None, async |tx| {
+                    if !permitted(self.press.as_ref(), tx).await? {
+                        return Ok(None);
+                    }
                     let from = ["failed", "in_doubt"];
                     transition(tx, None, answer_id, attempt, &from, &changes).await
                 })
@@ -227,7 +245,8 @@ impl AnswerLedger for HubAnswerLedger {
     ) -> BoxFut<'_, Result<bool, StoreError>> {
         Box::pin(async move {
             let generation = bound(decision_id, generation)?;
-            guarded(&self.pool, ADVANCE, &[&decision_id, &generation]).await
+            let press = self.press.as_ref();
+            guarded(&self.pool, press, ADVANCE, &[&decision_id, &generation]).await
         })
     }
 }

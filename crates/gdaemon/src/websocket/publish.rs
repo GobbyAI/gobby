@@ -14,7 +14,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use super::broker::{Batch, ConnectionId, MAX_QUEUED_BYTES};
+use super::broker::{Batch, BatchTooLarge, ConnectionId, MAX_QUEUED_BYTES};
+use super::transport::restamp::{self, Restamper};
 use super::transport::{NativeWs, Op, Settings, Site};
 use super::transport_support::status_only;
 
@@ -139,32 +140,65 @@ async fn publish(
     let limit = native
         .frame_limit(&request.generation)
         .unwrap_or(MAX_QUEUED_BYTES);
-    let mut ops = Vec::with_capacity(request.ops.len());
-    for op in request.ops {
-        match op {
-            WireOp::Publish { filter, frames } => {
-                if frames.iter().any(|frame| frame.len() > limit) {
-                    return status_only(StatusCode::PAYLOAD_TOO_LARGE);
-                }
-                let Ok(batch) = Batch::new(frames) else {
-                    return status_only(StatusCode::PAYLOAD_TOO_LARGE);
-                };
-                ops.push(Op::Publish {
-                    filter: Value::Object(filter),
-                    batch,
-                });
-            }
-            WireOp::Subscribe { leg, events } => ops.push(Op::Subscribe {
-                leg: ConnectionId::new(leg),
-                events,
-            }),
+    // Every frame is measured before the first one can open or end a fragment set.
+    let oversized = request.ops.iter().any(|op| match op {
+        WireOp::Publish { frames, .. } => {
+            frames.iter().any(|frame| frame.len() > limit)
+                || frames.iter().map(String::len).sum::<usize>() > MAX_QUEUED_BYTES
         }
+        WireOp::Subscribe { .. } => false,
+    });
+    if oversized {
+        return status_only(StatusCode::PAYLOAD_TOO_LARGE);
     }
+    let restamper = match native.restamper(token, &request.generation) {
+        Ok(restamper) => restamper,
+        Err(refusal) => return status_only(refusal.status()),
+    };
+    let staged = match restamper {
+        // Rebuilding an event scales with the event, so it leaves the worker too.
+        Some(restamper) => {
+            let ops = request.ops;
+            match tokio::task::spawn_blocking(move || stage(ops, Some(&restamper))).await {
+                Ok(staged) => staged,
+                Err(_) => return status_only(StatusCode::INTERNAL_SERVER_ERROR),
+            }
+        }
+        None => stage(request.ops, None),
+    };
+    let Ok(ops) = staged else {
+        return status_only(StatusCode::PAYLOAD_TOO_LARGE);
+    };
     native.pass(Site::Publish).await;
     match native.commit_publish(token, &request.generation, ops) {
         Ok(()) => status_only(StatusCode::NO_CONTENT),
         Err(refusal) => status_only(refusal.status()),
     }
+}
+
+/// Turns wire operations into transport operations, in order. Without a restamper every
+/// frame passes unchanged.
+fn stage(ops: Vec<WireOp>, restamper: Option<&Restamper>) -> Result<Vec<Op>, BatchTooLarge> {
+    let mut staged = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            WireOp::Publish { filter, frames } => {
+                let filter = Value::Object(filter);
+                match restamper.filter(|_| restamp::stamps(&filter)) {
+                    Some(restamper) => restamper.stage(&filter, &frames, &mut staged),
+                    None => staged.push(Op::Publish {
+                        filter,
+                        batch: Batch::new(frames)?,
+                    }),
+                }
+            }
+            WireOp::Subscribe { leg, events } => staged.push(Op::Subscribe {
+                leg: ConnectionId::new(leg),
+                events,
+            }),
+        }
+    }
+    Ok(staged)
 }
 
 /// Parses one JSON object into `T`. Serde also reads a struct from a sequence,

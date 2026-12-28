@@ -6,7 +6,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::pending_tool_context::{ContextScope, PendingToolContexts};
-use gobby_runtime::classifier::ValidationDetectionConfig;
+use gobby_runtime::classifier::default_validation_detection_config;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::front_door::hook_execution::UnboundCheckoutBackend;
 use crate::front_door::hook_runtime::observer_host::archive_dir;
-use crate::hook_fact_reads::HookFactReads;
+use crate::hook_fact_reads::{HookFactReads, StopConfirmationModel, StopConfirmationSettings};
 
 pub(super) struct LendingDriver {
     pub driver: NativeRuleDriver<HubRuleSource, OwnedHubDriverStore>,
@@ -41,6 +41,8 @@ pub(super) struct LendingDriver {
     pub config: watch::Receiver<ConfigEpoch>,
     pub boot_at: OffsetDateTime,
     pub pending: Arc<PendingToolContexts>,
+    /// Without it a Stop asks no model.
+    pub stop_confirmation: Option<Arc<StopConfirmationModel>>,
 }
 
 impl LendingDriver {
@@ -74,29 +76,34 @@ impl LendingDriver {
         &self,
         reads: HookFactReads<UnboundCheckoutBackend>,
     ) -> HookFactReads<UnboundCheckoutBackend> {
-        let config = self
-            .config
-            .borrow()
-            .active_values
-            .get("validation_detection")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let Ok(settings) = serde_json::from_value::<ValidationDetectionConfig>(config) else {
-            return reads;
-        };
+        let config = self.config.borrow().clone();
+        let detection = Value::Object(config.section("validation_detection"));
+        let settings = serde_json::from_value(detection).unwrap_or_else(|_| {
+            tracing::warn!(
+                "Published validation_detection settings are invalid; Stop uses the defaults"
+            );
+            default_validation_detection_config()
+        });
         let roots: Vec<PathBuf> = self
             .paths
             .iter()
             .flat_map(|host| host.transcript_roots.iter().map(PathBuf::from))
             .collect();
-        let archive = archive_dir(&self.archive_dir, &self.config.borrow());
-        reads.with_stop_evidence(
+        let archive = archive_dir(&self.archive_dir, &config);
+        let reads = reads.with_stop_evidence(
             settings,
             TranscriptRoots {
                 transcript_roots: &roots,
                 archive_dir: &archive,
             },
-        )
+        );
+        let Some(model) = &self.stop_confirmation else {
+            return reads;
+        };
+        match StopConfirmationSettings::published(&config) {
+            Some(settings) => reads.with_stop_confirmation(Arc::clone(&model.0), settings),
+            None => reads,
+        }
     }
 }
 

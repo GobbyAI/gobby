@@ -373,6 +373,76 @@ async def test_tab_create_without_a_viewport_spawns_at_the_default(harness: _Har
     assert (request.rows, request.cols) == (24, 80)
 
 
+@pytest.mark.parametrize(
+    ("env_shell", "account_shell", "expected"),
+    [
+        ("env", "account", "env"),
+        (None, "account", "account"),
+        ("relative", "account", "account"),
+        ("missing", "account", "account"),
+        ("nonexecutable", "account", "account"),
+        ("relative", None, "/bin/sh"),
+        ("missing", None, "/bin/sh"),
+        (None, "relative", "/bin/sh"),
+        (None, "missing", "/bin/sh"),
+        (None, "nonexecutable", "/bin/sh"),
+        (None, "directory", "/bin/sh"),
+        (None, "nologin", "nologin"),
+        (None, None, "/bin/sh"),
+    ],
+)
+async def test_tab_create_defaults_to_a_trusted_usable_shell(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    env_shell: str | None,
+    account_shell: str | None,
+    expected: str,
+) -> None:
+    pwd = pytest.importorskip("pwd")
+    for name in ("env", "account"):
+        (tmp_path / name).symlink_to("/bin/sh")
+    (tmp_path / "nologin").symlink_to("/usr/bin/false")
+    (tmp_path / "nonexecutable").touch(mode=0o600)
+    (tmp_path / "directory").mkdir()
+    shells = {
+        name: str(tmp_path / name)
+        for name in ("env", "account", "missing", "nonexecutable", "directory", "nologin")
+    }
+    shells["relative"] = "sh"
+    if env_shell is None:
+        monkeypatch.delenv("SHELL", raising=False)
+    else:
+        monkeypatch.setenv("SHELL", shells[env_shell])
+
+    def account(_uid: int) -> SimpleNamespace:
+        if account_shell is None:
+            raise KeyError("fixture has no passwd entry")
+        return SimpleNamespace(pw_shell=shells[account_shell])
+
+    monkeypatch.setattr(pwd, "getpwuid", account)
+    workspace = await harness.ops.workspace_create(OPERATOR)
+    await harness.ops.tab_create(OPERATOR, workspace.id, harness.project_id)
+    request = harness.native.last_request
+    assert request is not None
+    assert request.command == [shells.get(expected, expected)]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("shell", "/tmp/client-shell"),
+        ("SHELL", "/tmp/client-shell"),
+        ("env", {"SHELL": "/tmp/client-shell"}),
+    ],
+)
+def test_workspace_ws_rejects_client_shell_fields(name: str, value: object) -> None:
+    args: dict[str, object] = {"workspace": "w#0", "project_id": str(uuid.uuid4()), name: value}
+    with pytest.raises(WorkspaceOpError, match=f"Unknown fields: {name}") as refused:
+        _arguments("tab_create", args, _OP_ENVELOPE)
+    assert refused.value.code == "invalid_op"
+
+
 @pytest.mark.parametrize(("rows", "cols"), [(30, None), (None, 100), (0, 100)])
 async def test_tab_create_refuses_a_partial_or_empty_viewport(
     harness: _Harness, rows: int | None, cols: int | None

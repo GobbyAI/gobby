@@ -188,7 +188,11 @@ impl<'a> Pulse<'a> {
                 output = &mut work => return output,
                 beaten = self.next() => {
                     if let Err(error) = beaten {
-                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");
+                        tracing::warn!(
+                            target: "gobby.lifecycle",
+                            class = %crate::lease::failure_class(&error),
+                            "backend lease lost before release"
+                        );
                         return work.await;
                     }
                 }
@@ -290,6 +294,38 @@ impl<'a> Pulse<'a> {
 
 #[cfg(unix)]
 fn lease_lost<T>(error: anyhow::Error) -> BetweenWorkers<T> {
-    tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+    tracing::warn!(
+        target: "gobby.lifecycle",
+        class = %crate::lease::failure_class(&error),
+        "backend lease lost"
+    );
     BetweenWorkers::Exit(SupervisorExit::LeaseLost)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn lost_heartbeat_warning_omits_internal_error_chain() -> anyhow::Result<()> {
+    let log = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log.reopen()?))
+        .finish();
+    let marker = "synthetic heartbeat driver detail";
+    let source = std::io::Error::other(marker);
+    let heartbeat = anyhow::Error::new(source).context("held connection heartbeat failed");
+
+    let result = tracing::subscriber::with_default(subscriber, || lease_lost::<()>(heartbeat));
+
+    assert!(matches!(
+        result,
+        BetweenWorkers::Exit(SupervisorExit::LeaseLost)
+    ));
+    let rendered = std::fs::read_to_string(log.path())?;
+    assert!(rendered.contains("gobby.lifecycle") && rendered.contains("backend lease lost"));
+    assert!(rendered.contains("I/O Other"));
+    assert!(
+        !rendered.contains(marker),
+        "warning exposed the heartbeat source"
+    );
+    Ok(())
 }

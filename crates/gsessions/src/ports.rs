@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::handoff_stage::{HandoffStageHost, HandoffTerminal, WebChatHandoff};
 use crate::model::{SessionRow, TaskRefs, terminal_context};
-use crate::register::recorded_process_runs;
+use crate::recorded_process::recorded_process_runs;
 use crate::terminal_kill::ExpiryTerminal;
 
 type Read<'a, T> = BoxFut<'a, Result<T, DomainError>>;

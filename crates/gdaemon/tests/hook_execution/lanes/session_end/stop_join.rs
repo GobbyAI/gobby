@@ -1,37 +1,29 @@
-//! A stop that ends the process waits for a session end past its first write, inside the stop's
-//! own bound, and refuses a later one before it writes anything.
+//! A stop that ends the process waits for an admitted session end inside the stop's own bound.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
-use gobby_core::bootstrap::{HubDatabaseBootstrap, RouteBackend, RunMode};
+use gobby_core::family::BackendStatus;
 use gobby_core::family::lifecycle::{Activation, HookError, StopFailure, StopMode};
-use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
-use gobby_core::postgres_pool::{PoolSettings, TransactionError};
 use gobby_core::route_family::RouteFamily;
-use gobby_daemon::family_start::{ConfigEpochSource, PrepareInputs, prepare};
+use gobby_daemon as daemon;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::hook_execution::HookExecution;
-use gobby_daemon::front_door::routes::terminal_route_latch;
-use gobby_daemon::lease::{ActiveDaemonLease, LeaseMode, NamedLock};
-use gobby_daemon::lifecycle::backend::{BackendConfig, BackendSupervisor};
-use gobby_daemon::lifecycle::pid_file::{Role, claim_pid_file};
 use gobby_daemon::lifecycle::shutdown_intent::MarkerIntent;
 use gobby_daemon::lifecycle::stop::budget::{T4_SERVICES, TEARDOWN, TEARDOWN_END};
-use gobby_daemon::lifecycle::stop::control::{MarkerSpec, StopControl, StopIntent, StopRequest};
-use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
-use gobby_daemon::state::RuntimeState;
-use gobby_daemon::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
-use gobby_ingress::adapter_execution::AdapterExecutionError;
+use gobby_daemon::lifecycle::stop::control::{MarkerSpec, StopIntent, StopRequest};
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, timeout};
 
 use super::*;
+use stop_runtime::{StopRuntime, fence_open};
+
+#[path = "stop_runtime.rs"]
+mod stop_runtime;
 
 /// A hang guard, far above what any step here takes.
 const PROMPT: Duration = Duration::from_secs(10);
@@ -84,7 +76,8 @@ fn step_snapshot() -> Result<Value> {
 fn managed(hub: Hub) -> Result<Hub> {
     let snapshot = step_snapshot()?;
     hub.session(SUCCESSOR, "end-run-parent", HUB, "claude", PROJECT)?;
-    connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+    let mut connection = connect_readwrite_without_grant(hub.database.url())?;
+    connection.batch_execute(&format!(
         "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider,
                                  prompt, status)
          VALUES ('{RUN}', '{HUB}', '{SUCCESSOR}', '{SESSION}', 'claude', 'Synthetic run', 'running');
@@ -105,6 +98,13 @@ fn managed(hub: Hub) -> Result<Hub> {
          INSERT INTO task_dispatch_mutex (task_id, lease_until, lease_holder, run_id, action_kind)
          VALUES ('{TASK}', now() + interval '1 hour', 'fixture-holder', '{RUN}', 'spawn');"
     ))?;
+    let input = managed_end(&hub).admitted().envelope.input_data;
+    let mut context = input["terminal_context"].clone();
+    context["cwd"] = input["cwd"].clone();
+    connection.execute(
+        "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+        &[&uuid::Uuid::parse_str(SESSION)?, &context],
+    )?;
     Ok(hub)
 }
 
@@ -142,8 +142,7 @@ impl CompletionDelivery for Deliveries {
     }
 }
 
-/// The lanes' own end services, whose run decision, the first call after the status write,
-/// waits for `resume` when it is `held`.
+/// The lanes' own end services, whose run decision waits for `resume` when it is held.
 struct HeldEnd {
     lanes: Lanes,
     held: AtomicBool,
@@ -206,7 +205,7 @@ impl EndServices for HeldEnd {
         owner: WakeBinding<'a>,
         run_id: uuid::Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
         Box::pin(async move {
             if self.held.swap(false, Ordering::SeqCst) {
                 self.reached.notify_one();
@@ -268,76 +267,16 @@ impl RouteFamily<FrontDoorState> for Service {
     }
 }
 
-struct NoStoredEpoch;
-
-impl ConfigEpochSource for NoStoredEpoch {
-    fn read(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ConfigEpoch>> + Send + '_>> {
-        Box::pin(async { Ok(ConfigEpoch::unpublished()) })
-    }
-}
-
-/// The managed end as ghook queued it, with the ledger and door that replay it.
-struct Queued {
-    ledger: Ledger,
-    ingress: Door,
-    envelope: Value,
-    machine: uuid::Uuid,
-    session: uuid::Uuid,
-}
-
-impl Queued {
-    fn new(hub: &Hub) -> Result<Arc<Self>> {
-        let mut envelope = queued_end(hub);
-        envelope["input_data"]["terminal_context"] = json!({"gobby_agent_run_id": RUN});
-        let inbox = hub.home.join("hook-inbox");
-        std::fs::create_dir_all(&inbox)?;
-        Ok(Arc::new(Self {
-            ledger: Ledger::new(inbox),
-            ingress: Door::default(),
-            envelope,
-            machine: uuid::Uuid::parse_str(HUB)?,
-            session: uuid::Uuid::parse_str(SESSION)?,
-        }))
-    }
-
-    async fn replay(&self, execution: Arc<HookExecution>) -> ReplayOutcome {
-        let replay = Replay {
-            ledger: &self.ledger,
-            envelope_id: ENVELOPE_ID,
-            envelope: &self.envelope,
-            hub: self.machine,
-            session: Some(self.session),
-            timeout: Duration::from_secs(5),
-        };
-        self.ingress
-            .replay(replay, |delivery| {
-                Box::pin(async move { execution.replay(delivery).await })
-            })
-            .await
-    }
-}
-
 /// One daemon lifetime over the hub's pool: the runtime owner with its lease, and the hook door
 /// sharing its stop control.
 struct Daemon {
+    runtime: StopRuntime,
     door: Arc<HookExecution>,
-    pass: Arc<Recorder>,
     end: Arc<HeldEnd>,
     summaries: Arc<FailedSummary>,
     service: &'static Service,
-    control: StopControl,
     worker: watch::Receiver<BackendStatus>,
-    owner: tokio::task::JoinHandle<Result<()>>,
-    shutdown: watch::Sender<bool>,
-    _home: tempfile::TempDir,
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        self.owner.abort();
-    }
+    _shutdown: watch::Sender<bool>,
 }
 
 impl Daemon {
@@ -353,47 +292,6 @@ impl Daemon {
         pauses: bool,
         worker: Option<&str>,
     ) -> Result<Self> {
-        let home = tempfile::tempdir()?;
-        let lease_pool = Arc::new(Pool::build(
-            hub.database.url(),
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-stop-join-test".to_owned(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )?);
-        let lease = ActiveDaemonLease::new(
-            lease_pool,
-            &uuid::Uuid::new_v4().to_string(),
-            HUB,
-            LeaseMode::Hub,
-        )?;
-        let observer = lease.subscribe();
-        let lease = Arc::new(NamedLock::new(lease));
-        let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
-            .context("test PID claim")?;
-        let config = BackendConfig::from_command_json(home.path(), worker)?;
-        let write_token = config.write_token.clone();
-        let mut supervisor = BackendSupervisor::with_runner(
-            Some(Arc::clone(&lease)),
-            claim,
-            config,
-            RunnerMode::Rust,
-        );
-        if worker.is_none() {
-            supervisor = supervisor.without_child();
-        }
-        let control = supervisor.stop_control();
-        let worker = supervisor.subscribe();
-        let state = RuntimeState {
-            mode: RunMode::Hub,
-            lease: Some(lease),
-            lease_state: Some(observer.clone()),
-            backend: supervisor.subscribe(),
-            backend_wait: supervisor.subscribe_wait(),
-            write_token,
-            terminal_route: Default::default(),
-        };
         let deliveries = Arc::new(Deliveries::default());
         let service: &'static Service = Box::leak(Box::new(Service {
             pool: Arc::clone(&hub.pool),
@@ -404,75 +302,32 @@ impl Daemon {
             pauses,
             proceed: Notify::new(),
         }));
-        let family: &'static dyn RouteFamily<FrontDoorState> = service;
-        let families = prepare(PrepareInputs {
-            serve_pool: Some(Arc::clone(&hub.pool)),
-            home: home.path().to_owned(),
-            routes: BTreeMap::from([(family.name().to_owned(), RouteBackend::Native)]),
-            publisher: Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default())),
-            backend: None,
-            lease: Some(observer),
-            epoch_source: Arc::new(NoStoredEpoch),
-            cpu_count: 8,
-            families: vec![family],
-            extensions: Extensions::new(),
-            startup: None,
-        })
-        .await
-        .map_err(|failure| anyhow!("{}: {}", failure.family, failure.message))?;
-        let bootstrap = HubDatabaseBootstrap {
-            mode: RunMode::Hub,
-            hub_daemon_url: None,
-            hub_cert: None,
-            database_url: None,
-            api_key: None,
-            daemon_url: None,
-            bind_host: "127.0.0.1".into(),
-            daemon_port: 0,
-            websocket_port: 0,
-            ui_port: 0,
-            lease_heartbeat_timeout: gobby_core::bootstrap::DEFAULT_LEASE_HEARTBEAT_TIMEOUT,
-            front_door: Default::default(),
-        };
-        let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
-        let (stop, shutdown) = watch::channel(false);
-        let owner_home = home.path().to_owned();
-        let owner = tokio::spawn(async move {
-            state
-                .run(
-                    supervisor,
-                    shutdown,
-                    bootstrap,
-                    terminals,
-                    owner_home,
-                    (families, Default::default()),
-                    None,
-                )
-                .await
-        });
-        timeout(PROMPT, service.activated.notified())
-            .await
-            .context("the lifetime was never admitted")?;
+        let (runtime, worker, shutdown) = StopRuntime::start(
+            hub.database.url(),
+            HUB,
+            &hub.pool,
+            service,
+            &service.activated,
+            worker,
+        )
+        .await?;
 
         let summaries = Arc::new(FailedSummary::default());
         let pass = Recorder::new(allow);
         let mut parts = Parts::with(&pass);
-        parts.stop = Some(control.clone());
+        parts.stop = Some(runtime.control.clone());
         parts.completion = Some(deliveries);
         parts.lanes = Some(Arc::new(EndServicesOverride(end.clone())));
         let model = SummaryModelPort(summaries.clone());
         let door = Arc::new(binding_with_summary_model(hub, parts, Some(model)));
         Ok(Self {
             door,
-            pass,
             end,
             summaries,
             service,
-            control,
+            runtime,
             worker,
-            owner,
-            shutdown: stop,
-            _home: home,
+            _shutdown: shutdown,
         })
     }
 
@@ -487,37 +342,29 @@ impl Daemon {
         }
     }
 
-    /// Delivers the managed end and returns once it is held after its status write.
+    /// Delivers the managed end and returns once its decision is held before the commit.
     async fn hold_an_end(&self, hub: &Hub) -> Result<tokio::task::JoinHandle<bool>> {
+        let before = rows(&hub.pool).await?;
+        let summaries = self.summaries.0.load(Ordering::SeqCst);
+        let deliveries = self.service.deliveries.0.lock().unwrap().len();
         let (door, delivery) = (Arc::clone(&self.door), managed_end(hub).admitted());
         let ending = tokio::spawn(async move { door.execute(delivery).await.is_ok() });
-        self.held(hub).await?;
-        Ok(ending)
-    }
-
-    /// Returns once an end is held after its status write.
-    async fn held(&self, hub: &Hub) -> Result<()> {
         timeout(PROMPT, self.end.reached.notified())
             .await
             .context("the end never reached its run's completion")?;
-        let (status, run_settled, ..) = settled(&hub.pool).await?;
         assert_eq!(
-            (status.as_str(), run_settled),
-            ("expired", false),
-            "the end is held between its status write and its run"
+            rows(&hub.pool).await?,
+            before,
+            "the held decision commits no part of the end"
         );
-        Ok(())
+        assert_eq!(self.summaries.0.load(Ordering::SeqCst), summaries);
+        assert_eq!(self.service.deliveries.0.lock().unwrap().len(), deliveries);
+        Ok(ending)
     }
 
     /// Commits a process-ending stop begun at `t0`.
     fn stop(&self, t0: Instant) -> Result<()> {
-        let request = StopRequest {
-            intent: StopIntent::Stop,
-            drain_terminals: false,
-            source: "http_shutdown",
-            marker: None,
-        };
-        self.commit(t0, request)
+        self.runtime.stop(t0)
     }
 
     /// Commits a restart. It replaces the worker and keeps this process, or ends it with none.
@@ -532,42 +379,22 @@ impl Daemon {
                 details: serde_json::Map::new(),
             }),
         };
-        self.commit(Instant::now(), request)
-    }
-
-    fn commit(&self, t0: Instant, request: StopRequest) -> Result<()> {
-        let reservation = (self.control.begin(t0)).map_err(|error| anyhow!("begin: {error:?}"))?;
-        let handed = reservation.hand_off(request);
-        ensure!(handed.is_ok(), "the running supervisor receives the stop");
-        Ok(())
+        self.runtime.commit(Instant::now(), request)
     }
 
     /// The stop has not reached its services after `waits`.
     async fn assert_waits(&self, waits: Duration) {
-        let reached = timeout(waits, self.service.stopping.notified()).await;
-        assert!(reached.is_err(), "the stop went past a held end");
+        self.runtime
+            .assert_waits(&self.service.stopping, waits)
+            .await;
     }
 
     async fn ended(&mut self, within: Duration) -> Result<()> {
-        timeout(within, &mut self.owner)
-            .await
-            .context("the stop did not end")??
+        self.runtime.ended(within).await
     }
 
     fn at_stop(&self) -> Option<(Settled, usize)> {
         self.service.at_stop.lock().unwrap().clone()
-    }
-}
-
-/// Whether the pool still takes a guarded write.
-async fn fence_open(pool: &Pool) -> Result<bool> {
-    let outcome: Result<u64, TransactionError> = pool
-        .transaction(None, async |tx| tx.execute("SELECT 1", &[]).await)
-        .await;
-    match outcome {
-        Ok(_) => Ok(true),
-        Err(TransactionError::Stale(_)) => Ok(false),
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -619,58 +446,6 @@ fn a_restart_without_a_worker_waits_for_a_held_end_before_it_revokes_the_fence()
         "the run, its releases and its hand-off precede the services' stop"
     );
     Ok(())
-}
-
-/// Row b.
-#[test]
-fn an_end_after_the_close_writes_nothing_and_replays_whole_in_the_next_lifetime() -> Result<()> {
-    let hub = managed_hub()?;
-    let queued = Queued::new(&hub)?;
-    runtime()?.block_on(async {
-        let before = rows(&hub.pool).await?;
-        // The service's stop is held, so the fence stays open and only the close can refuse.
-        let mut daemon = Daemon::start(&hub, HeldEnd::new(&hub, false, false)?, true).await?;
-        daemon.stop(Instant::now())?;
-        timeout(PROMPT, daemon.service.stopping.notified()).await?;
-        assert!(fence_open(&hub.pool).await?);
-
-        let late = daemon.door.execute(managed_end(&hub).admitted()).await;
-        assert!(
-            matches!(
-                late,
-                Err(AdapterExecutionError::Unavailable { .. }
-                    | AdapterExecutionError::DaemonNotReady { .. })
-            ),
-            "a late end gets the retry answer"
-        );
-        assert_eq!(daemon.pass.seen(), None, "a late end runs no rule");
-        assert_eq!(
-            queued.replay(Arc::clone(&daemon.door)).await,
-            ReplayOutcome::Failed,
-            "a late replay stays queued"
-        );
-        assert_eq!(daemon.pass.seen(), None, "a late replay runs no rule");
-        assert!(fence_open(&hub.pool).await?);
-        assert_eq!(*daemon.end.steps.lock().unwrap(), Vec::<String>::new());
-        assert_eq!(rows(&hub.pool).await?, before);
-        assert_eq!(daemon.summaries.0.load(Ordering::SeqCst), 0);
-        assert_eq!(daemon.service.deliveries.0.lock().unwrap().len(), 0);
-        daemon.service.proceed.notify_one();
-        daemon.ended(PROMPT).await?;
-
-        let next = Daemon::start(&hub, HeldEnd::new(&hub, false, false)?, false).await?;
-        assert_eq!(
-            queued.replay(Arc::clone(&next.door)).await,
-            ReplayOutcome::Settled
-        );
-        assert!(
-            next.pass.seen().is_some(),
-            "the next lifetime runs its rules"
-        );
-        assert_eq!(settled(&hub.pool).await?, whole());
-        assert_eq!(next.service.deliveries.0.lock().unwrap().len(), 1);
-        Ok(())
-    })
 }
 
 /// Row c.
@@ -782,68 +557,6 @@ fn a_restart_does_not_wait_for_the_end_it_admits() -> Result<()> {
 fn an_end_after_a_restart_runs_whole() -> Result<()> {
     assert_eq!(ends_around_a_restart(false)?, (whole(), 1));
     Ok(())
-}
-
-/// r8: the shutdown flag ends the process with no committed stop. The held end is cut at the
-/// teardown's bound and commits nothing once released. The next lifetime's door runs the same
-/// delivery whole, once. This row calls that door itself: the inbox drain asks the replay fence
-/// first, and the fence archives an end whose session is already terminal, as it is here.
-#[test]
-fn an_end_cut_without_a_committed_stop_writes_nothing_more_and_the_door_runs_it_once() -> Result<()>
-{
-    let hub = managed_hub()?;
-    let queued = Queued::new(&hub)?;
-    let logs = Logs::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _logging = tracing::subscriber::set_default(subscriber);
-    runtime()?.block_on(async {
-        let mut daemon = Daemon::start(&hub, HeldEnd::new(&hub, true, false)?, false).await?;
-        let (replayed, door) = (Arc::clone(&queued), Arc::clone(&daemon.door));
-        let ending = tokio::spawn(async move { replayed.replay(door).await });
-        daemon.held(&hub).await?;
-        let held = rows(&hub.pool).await?;
-
-        let ending_at = Instant::now();
-        daemon.shutdown.send_replace(true);
-        daemon.assert_waits(WAITS).await;
-        daemon.ended(PROMPT).await?;
-        let took = ending_at.elapsed();
-        assert!(took < TEARDOWN, "the process took {took:?} to end");
-        assert!(daemon.at_stop().is_some(), "the services still stopped");
-        let warned = (logs.lines().into_iter())
-            .filter(|line| {
-                line.contains("session ends outlasted the stop") && line.contains("held=1")
-            })
-            .count();
-        assert_eq!(warned, 1, "one count is logged when the bound runs out");
-
-        daemon.end.resume.notify_one();
-        assert_eq!(
-            timeout(PROMPT, ending).await??,
-            ReplayOutcome::Failed,
-            "a cut end stays queued"
-        );
-        assert_eq!(rows(&hub.pool).await?, held, "a cut end commits nothing");
-        assert_eq!(daemon.summaries.0.load(Ordering::SeqCst), 0);
-        assert_eq!(daemon.service.deliveries.0.lock().unwrap().len(), 0);
-
-        let next = Daemon::start(&hub, HeldEnd::new(&hub, false, false)?, false).await?;
-        for replay in ["first", "second"] {
-            assert_eq!(
-                queued.replay(Arc::clone(&next.door)).await,
-                ReplayOutcome::Settled,
-                "the {replay} replay"
-            );
-            assert_eq!(settled(&hub.pool).await?, whole());
-            assert_eq!(next.service.deliveries.0.lock().unwrap().len(), 1);
-        }
-        Ok(())
-    })
 }
 
 /// An end admitted under a lease that is gone, on a pool that was armed for it. Returns whether
