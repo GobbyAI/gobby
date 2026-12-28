@@ -634,6 +634,7 @@ _RESTART_NESTED_PATHS = frozenset(
         "ui.enabled",
         "ui.mode",
         "ui.web_dir",
+        "node_reports.reconcile_initial_delay_seconds",
         "terminal_host.wake_dispatch_timeout_ms",
         # Read once, when the periodic refresh task starts.
         "provider_capabilities.refresh_enabled",

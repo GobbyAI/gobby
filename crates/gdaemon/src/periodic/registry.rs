@@ -94,7 +94,11 @@ impl GroupSpec {
         let first_run = if rule.first_run_from_interval {
             rule.interval(epoch).unwrap_or(self.cadence.first_run)
         } else {
-            self.cadence.first_run
+            rule.initial_delay_key
+                .and_then(|key| epoch.active_values.get(key))
+                .and_then(serde_json::Value::as_u64)
+                .map(Duration::from_secs)
+                .unwrap_or(self.cadence.first_run)
         };
         Some(first_run)
     }
