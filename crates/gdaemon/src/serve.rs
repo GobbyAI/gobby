@@ -348,6 +348,8 @@ mod native_templates;
 mod owned;
 #[cfg(any(unix, windows))]
 mod routed;
+#[cfg(unix)]
+mod service_recovery;
 mod speech;
 #[cfg(any(unix, windows))]
 mod start;

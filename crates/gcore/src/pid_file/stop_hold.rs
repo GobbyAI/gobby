@@ -23,8 +23,12 @@ mod tests;
 use std::{
     fs::OpenOptions,
     io::{Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt,
     path::Path,
 };
+
+#[cfg(unix)]
+use uuid::Uuid;
 
 pub const UNSETTLED_SERVICE_STOP: &str = "Service stop incomplete: the stop is unsettled. Run `gobby stop` to check whether the hold can be cleared.";
 
@@ -129,11 +133,14 @@ impl PidFileClaim {
             .ok_or_else(|| invalid("service nonce path is not UTF-8"))?;
         // Python recognizes a transitioning reservation. The hold never issues a
         // nonce file, and native startup never expires it by time or boot ID.
-        let payload = json!({
+        let mut payload = json!({
             "backend": backend, "nonce": STOP_MARKER, "nonce_path": nonce_path,
             "issued_at": now(), "boot_id": current_boot_id(),
             "age_bound_seconds": i64::MAX, "stopped": stopped,
         });
+        if let Some(boot_session_id) = kernel_boot_session_id() {
+            payload["boot_session_id"] = json!(boot_session_id.to_string());
+        }
         let mut record = role_record("transitioning", &self.generation, Value::Null)?;
         record.insert(
             "reservation".into(),
@@ -230,13 +237,68 @@ pub fn recover_service_stop_hold(
     pid_file: &Path,
     settled: impl FnOnce(&str) -> io::Result<bool>,
 ) -> io::Result<ServiceStopRecovery> {
+    recover_stop_hold(pid_file, None, settled)
+}
+
+/// Recovers a previous boot's hold during a manager-owned daemon launch.
+/// The caller must verify the saved manager owns this exact starting process.
+#[cfg(unix)]
+pub fn recover_service_stop_hold_on_start(
+    pid_file: &Path,
+    settled: impl FnOnce(&str) -> io::Result<bool>,
+) -> io::Result<ServiceStopRecovery> {
+    recover_stop_hold(pid_file, Some(&kernel_boot_session_id), settled)
+}
+
+#[cfg(unix)]
+fn parse_boot_session_id(value: &str) -> Option<Uuid> {
+    let parsed = Uuid::parse_str(value).ok()?;
+    (!parsed.is_nil() && parsed.hyphenated().to_string().eq_ignore_ascii_case(value))
+        .then_some(parsed)
+}
+
+#[cfg(target_os = "macos")]
+fn kernel_boot_session_id() -> Option<Uuid> {
+    let mut bytes = [0_u8; 64];
+    let mut len = bytes.len();
+    // SAFETY: sysctlbyname writes into the sized stack buffer and updates len.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let value = bytes.get(..len)?.strip_suffix(&[0])?;
+    parse_boot_session_id(std::str::from_utf8(value).ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn kernel_boot_session_id() -> Option<Uuid> {
+    let value = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    parse_boot_session_id(value.trim_end_matches('\n'))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn kernel_boot_session_id() -> Option<Uuid> {
+    None
+}
+
+#[cfg(unix)]
+fn recover_stop_hold(
+    pid_file: &Path,
+    startup_boot: Option<&dyn Fn() -> Option<Uuid>>,
+    settled: impl FnOnce(&str) -> io::Result<bool>,
+) -> io::Result<ServiceStopRecovery> {
     use ServiceStopRecovery::{Cleared, NoHold, Unsettled};
 
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(suffixed(pid_file, ".lock"))
-    {
+    let lock_path = suffixed(pid_file, ".lock");
+    let mut file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
         Ok(file) => LockFile(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(NoHold),
         Err(error) => return Err(error),
@@ -278,12 +340,30 @@ pub fn recover_service_stop_hold(
         stopped,
         client,
     };
-    if !locked
-        || !hold.can_clear(&mut file, pid_file)?
-        || !settled(backend)?
-        || !hold.can_clear(&mut file, pid_file)?
-    {
+    if !locked || !hold.can_clear(&mut file, pid_file)? {
         return Ok(Unsettled);
+    }
+    if let Some(current_boot) = startup_boot {
+        let saved_boot = payload
+            .get("boot_session_id")
+            .and_then(Value::as_str)
+            .and_then(parse_boot_session_id);
+        if !matches!((saved_boot, current_boot()), (Some(saved), Some(current)) if saved != current)
+        {
+            return Ok(Unsettled);
+        }
+    }
+    if !settled(backend)? || !hold.can_clear(&mut file, pid_file)? {
+        return Ok(Unsettled);
+    }
+    if startup_boot.is_some() {
+        // An atomic path replacement can leave the locked inode's bytes intact.
+        let held = file.metadata()?;
+        if !std::fs::symlink_metadata(lock_path)
+            .is_ok_and(|current| current.dev() == held.dev() && current.ino() == held.ino())
+        {
+            return Ok(Unsettled);
+        }
     }
     write_role(
         &mut file,

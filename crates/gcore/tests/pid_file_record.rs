@@ -99,7 +99,10 @@ fn python_reads_the_stop_hold(boot_session_id: Option<&str>) -> anyhow::Result<(
         let mut record = decode_record(&bytes).expect("native stop hold must decode");
         let mut hold: serde_json::Value = serde_json::from_str(record["reservation"].get())?;
         hold["boot_session_id"] = json!(boot_session_id);
-        record.insert("reservation".into(), serde_json::value::to_raw_value(&hold)?);
+        record.insert(
+            "reservation".into(),
+            serde_json::value::to_raw_value(&hold)?,
+        );
         std::fs::write(&hold_file, encode_record(&record)?)?;
     } else {
         let hold = json!({

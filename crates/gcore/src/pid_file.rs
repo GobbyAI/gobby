@@ -33,7 +33,9 @@ pub use inheritance::{
 pub use record::ServiceReservation;
 pub use record::{PidRecord, ProbeState, Role, decode_record, encode_record};
 #[cfg(unix)]
-pub use stop_hold::{ServiceStopHold, recover_service_stop_hold};
+pub use stop_hold::{
+    ServiceStopHold, recover_service_stop_hold, recover_service_stop_hold_on_start,
+};
 pub use stop_hold::{ServiceStopRecovery, UNSETTLED_SERVICE_STOP};
 
 use std::fs::{self, File, OpenOptions};

@@ -2,23 +2,24 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output};
 
 use gobby_core::pid_file::{
-    cancel_service_reservation, claim_pid_file, convert_or_acquire_service_claim,
-    probe_daemon_lock, reservation_is_live, reserve_service_start, ProbeState, Role,
+    ProbeState, Role, cancel_service_reservation, claim_pid_file, convert_or_acquire_service_claim,
+    probe_daemon_lock, reservation_is_live, reserve_service_start,
 };
+use gobby_core::service_manager::{check_runtime_directory, systemd_runtime_dir};
 use serde::Deserialize;
 use tempfile::TempDir;
 
-use super::manager_route::{check_runtime_directory, systemd_runtime_dir, ManagerRoute};
+use super::manager_route::ManagerRoute;
 use super::{
-    admit, await_successor, check_loaded, check_unit, claim_stopped, control_with, execute, launch,
-    publish_unit, run_with, stop_client::gated_stop_output, unit_text, Backend, Control,
-    ServicePaths, StopDispatch, Verb, UNIT_HOME,
+    Backend, Control, ServicePaths, StopDispatch, UNIT_HOME, Verb, admit, await_successor,
+    check_loaded, check_unit, claim_stopped, control_with, execute, launch, publish_unit, run_with,
+    stop_client::gated_stop_output, unit_text,
 };
 use crate::command::operator_dispatch::OperatorContext;
 
@@ -494,7 +495,9 @@ fn an_ambiguous_home_refuses_without_manager_calls() -> io::Result<()> {
                 )
             }
             Backend::Systemd => {
-                format!("[Service]\nEnvironment=\"GOBBY_HOME={home}\"\nEnvironment=\"GOBBY_HOME={home}\"\n")
+                format!(
+                    "[Service]\nEnvironment=\"GOBBY_HOME={home}\"\nEnvironment=\"GOBBY_HOME={home}\"\n"
+                )
             }
         };
         fs::create_dir_all(path.parent().expect("unit parent"))?;
@@ -565,14 +568,16 @@ fn a_unit_changed_before_the_claim_refuses_without_manager_calls() -> io::Result
     let before = check_unit(backend, &unit, &fixture.paths)?.expect("unit should exist");
     fs::write(&unit, "[Service]\nExecStart=/other/gdaemon serve\n")?;
     let _guard = claim_stopped(&fixture.paths.pid_file()).map_err(io::Error::other)?;
-    assert!(check_loaded(
-        backend,
-        &unit,
-        &fixture.paths,
-        Some(&before.text),
-        &mut |_, _| { panic!("changed unit reached the manager") }
-    )
-    .is_err());
+    assert!(
+        check_loaded(
+            backend,
+            &unit,
+            &fixture.paths,
+            Some(&before.text),
+            &mut |_, _| { panic!("changed unit reached the manager") }
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -779,11 +784,10 @@ fn an_unsettled_stop_refuses_every_start() -> io::Result<()> {
         );
         assert!(reserve_service_start(&pid, "fixture").is_err());
         assert!(convert_or_acquire_service_claim(&pid, None).is_err());
-        assert!(convert_or_acquire_service_claim(
-            &pid,
-            Some(&pid.with_extension("pid.service-nonce"))
-        )
-        .is_err());
+        assert!(
+            convert_or_acquire_service_claim(&pid, Some(&pid.with_extension("pid.service-nonce")))
+                .is_err()
+        );
         assert!(error.to_string().contains("incomplete"));
     }
     Ok(())
@@ -950,7 +954,7 @@ fn a_hold_names_the_command_that_clears_it() -> io::Result<()> {
 
 #[test]
 fn a_started_process_and_bad_records_keep_the_stop_hold() -> io::Result<()> {
-    use gobby_core::pid_file::{current_boot_id, encode_record, CheckedDaemonIdentity};
+    use gobby_core::pid_file::{CheckedDaemonIdentity, current_boot_id, encode_record};
     use gobby_core::process_identity::process_birth_identity;
 
     let fixture = Fixture::new()?;
@@ -1708,10 +1712,12 @@ async fn both_systemd_call_paths_pass_only_the_fixed_manager_environment() -> io
         directory.path().as_os_str(),
     ];
     assert!(route.output(shell, &args).await?.status.success());
-    assert!(gated_stop_output(&route, shell, &args, |_, _| Ok(()))
-        .await?
-        .status
-        .success());
+    assert!(
+        gated_stop_output(&route, shell, &args, |_, _| Ok(()))
+            .await?
+            .status
+            .success()
+    );
 
     let unverified = gated_stop_output(&route, shell, &args, |_, _| {
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o750))

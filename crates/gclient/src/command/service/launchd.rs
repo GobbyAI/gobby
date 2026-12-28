@@ -3,22 +3,13 @@ use std::io;
 use std::path::Path;
 use std::process::Output;
 
-use super::unit_text::{invalid_value, is_home_setting, UnitHome};
+use gobby_core::service_manager::{LAUNCHCTL, launchd_domain as domain, launchd_target as target};
+
+use super::unit_text::{UnitHome, invalid_value, is_home_setting};
 use super::{Manager, Verb};
 
-const LABEL: &str = "com.gobby.daemon";
-
-fn domain() -> String {
-    // SAFETY: getuid takes no arguments and has no caller preconditions.
-    format!("gui/{}", unsafe { libc::getuid() })
-}
-
-fn target() -> String {
-    format!("{}/{LABEL}", domain())
-}
-
 fn run(manager: &mut Manager<'_>, args: &[&OsStr]) -> io::Result<Output> {
-    manager(Path::new("/bin/launchctl"), args)
+    manager(Path::new(LAUNCHCTL), args)
 }
 
 fn missing(output: &Output) -> bool {

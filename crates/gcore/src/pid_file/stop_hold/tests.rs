@@ -1,8 +1,11 @@
 use std::{fs, io, path::Path};
 
 use super::super::{
-    PidFileClaim, ProbeState, Role, claim_pid_file, convert_or_acquire_service_claim, decode_record,
-    encode_record, probe_daemon_lock,
+    PidFileClaim, ProbeState, Role, claim_pid_file, convert_or_acquire_service_claim,
+    decode_record, encode_record, probe_daemon_lock,
+};
+use super::{
+    ServiceStopRecovery, UNSETTLED_SERVICE_STOP, parse_boot_session_id, recover_stop_hold,
 };
 
 const BOOT: &str = "99999999-9999-4999-8999-999999999999";
@@ -39,12 +42,21 @@ fn hold_bytes(pid_file: &Path, boot_id: Option<&str>) -> io::Result<Vec<u8>> {
 
 fn autonomous_start(
     pid_file: &Path,
-    _boot: Option<&str>,
-    _manager_settled: impl FnOnce(&str) -> io::Result<bool>,
+    boot: Option<&str>,
+    manager_settled: impl FnOnce(&str) -> io::Result<bool>,
 ) -> io::Result<PidFileClaim> {
-    // Baseline manager-start admission. The production recovery seam will
-    // admit the boot observation and manager check before this conversion.
-    convert_or_acquire_service_claim(pid_file, Some(&pid_file.with_extension("pid.service-nonce")))
+    let boot = || boot.and_then(parse_boot_session_id);
+    if recover_stop_hold(pid_file, Some(&boot), manager_settled)? == ServiceStopRecovery::Unsettled
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            UNSETTLED_SERVICE_STOP,
+        ));
+    }
+    convert_or_acquire_service_claim(
+        pid_file,
+        Some(&pid_file.with_extension("pid.service-nonce")),
+    )
 }
 
 #[test]

@@ -80,6 +80,8 @@ pub mod project_metadata;
 pub mod pydantic_int;
 pub mod pyyaml;
 pub mod redaction;
+#[cfg(unix)]
+pub mod service_manager;
 pub mod session_credential;
 pub mod shell_credit;
 pub mod startup_step;
