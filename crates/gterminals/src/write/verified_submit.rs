@@ -651,38 +651,49 @@ impl VerifiedSubmitLease<'_> {
             .persist(id, &action, Origin::Daemon, Some(&digest), None)
             .await?;
 
-        // Match the bounded compact wipe without sending Enter or an interrupt.
-        let keys = std::iter::once("insert")
-            .chain((0..128).flat_map(|_| ["delete", "ctrl_k"]))
-            .chain((0..128).flat_map(|_| ["backspace", "ctrl_u"]));
-        for key in keys {
-            let step = Step {
-                kind: Kind::Key,
-                payload: key.into(),
-                submit: false,
-            };
-            let result = self
-                .dispatch(
-                    runtime,
-                    &terminal,
-                    step,
-                    VerifiedWrite::Drain,
-                    Some((guard, &terminal)),
-                )
-                .await;
-            match result {
-                Some(Ok(Delivery::Delivered)) => {}
-                None => {
-                    coordinator.clear(id, &action).await?;
-                    return Ok(false);
-                }
-                Some(Err(failure)) => {
-                    if failure.stage == Stage::None {
+        // Keep the compact wipe's bound of 128 pairs in each direction. A
+        // redraw may be unreadable, so only a readable empty frame ends rounds.
+        const ROUNDS: usize = 16;
+        for round in 0..ROUNDS {
+            let keys = (round == 0)
+                .then_some("insert")
+                .into_iter()
+                .chain((0..8).flat_map(|_| ["delete", "ctrl_k"]))
+                .chain((0..8).flat_map(|_| ["backspace", "ctrl_u"]));
+            for key in keys {
+                let step = Step {
+                    kind: Kind::Key,
+                    payload: key.into(),
+                    submit: false,
+                };
+                let result = self
+                    .dispatch(
+                        runtime,
+                        &terminal,
+                        step,
+                        VerifiedWrite::Drain,
+                        Some((guard, &terminal)),
+                    )
+                    .await;
+                match result {
+                    Some(Ok(Delivery::Delivered)) => {}
+                    None => {
                         coordinator.clear(id, &action).await?;
+                        return Ok(false);
                     }
-                    return Err(Refusal::Write(failure));
+                    Some(Err(failure)) => {
+                        if failure.stage == Stage::None {
+                            coordinator.clear(id, &action).await?;
+                        }
+                        return Err(Refusal::Write(failure));
+                    }
+                    Some(Ok(_)) => return Ok(false),
                 }
-                Some(Ok(_)) => return Ok(false),
+            }
+            if round + 1 < ROUNDS
+                && matches!(read_composer(probe, &terminal).await, ComposerState::Empty)
+            {
+                break;
             }
         }
 
