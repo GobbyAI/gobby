@@ -265,6 +265,7 @@ fn config_idle_project_move_rechecks_scope_and_preserves_same_project_approvals(
             .map_err(config_error)?;
         let same = session_row(&pool, CHAT).await?;
         assert_eq!(same.get::<_, Uuid>("project_id"), PROJECT);
+        assert_eq!(same.get::<_, i32>("seq_num"), 1);
         assert_eq!(same.get::<_, &str>("external_id"), "first-provider-id");
         assert_eq!(same.get::<_, Value>("approved_tools_json"), json!(["Read"]));
 
@@ -273,6 +274,7 @@ fn config_idle_project_move_rechecks_scope_and_preserves_same_project_approvals(
             .map_err(config_error)?;
         let moved = session_row(&pool, CHAT).await?;
         assert_eq!(moved.get::<_, Uuid>("project_id"), OTHER_PROJECT);
+        assert_eq!(moved.get::<_, i32>("seq_num"), 2);
         let moved_id = moved.get::<_, &str>("external_id");
         assert!(moved_id.starts_with("web-chat-bootstrap:"));
         assert_eq!(moved.get::<_, &str>("status"), "idle");
@@ -417,8 +419,9 @@ async fn bind_persona_terminal(pool: &Pool) -> Result<Uuid> {
         .await?
         .execute(
             "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
-                                    project_id, session_id)
-             VALUES ($1, 'native', 'gobby', 'live', 'persona-fixture', $2, $3, $4)",
+                                    project_id, session_id, locator, locator_key, host_epoch)
+             VALUES ($1, 'native', 'gobby', 'live', 'persona-fixture', $2, $3, $4,
+                     '{\"host_terminal_id\":\"fixture-host\"}', 'fixture-host', 'fixture-epoch')",
             &[&terminal, &MACHINE, &PROJECT, &TERMINAL],
         )
         .await?;

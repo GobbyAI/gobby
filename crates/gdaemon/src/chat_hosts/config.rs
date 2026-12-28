@@ -11,7 +11,7 @@ use gobby_core::admission::Caller;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
-use gobby_sessions::mutate::{StatusSink, update_status_in};
+use gobby_sessions::mutate::{SessionLock, StatusSink, allocate_sequence, update_status_in};
 use gobby_sessions::register::web_chat_bootstrap_id;
 use gobby_templates::{Definition, resolve_definition};
 use uuid::Uuid;
@@ -86,6 +86,18 @@ impl ConfigPorts {
                 };
                 if !permits(caller, owner.project, id) {
                     return Ok(false);
+                }
+                if let StoredEffect::Idle(IdleUpdate::Project { project_id, .. }) = effect {
+                    let Ok(project) = project_id.parse::<Uuid>() else {
+                        return Ok(false);
+                    };
+                    if !permits(caller, project, id) {
+                        return Ok(false);
+                    }
+                    if project != owner.project {
+                        // The project sequence lock precedes the session variable and row locks.
+                        tx.acquire_lock(&SessionLock::Sequence(project)).await?;
+                    }
                 }
                 let terminal = matches!(effect, StoredEffect::Mode { attached: true, .. })
                     && row.get::<_, &str>("session_type") == "terminal";
@@ -210,13 +222,19 @@ async fn persist_idle(
             {
                 return Ok(false);
             }
+            let sequence = if project == owner.project {
+                None
+            } else {
+                Some(allocate_sequence(tx, project).await?)
+            };
             let changed = tx.execute(
                 "UPDATE sessions SET project_id = $2, workspace_generation = $3,
                     workspace_path = CASE WHEN project_id <> $2 THEN NULL ELSE workspace_path END,
                     approved_tools_json = CASE WHEN project_id <> $2 THEN NULL ELSE approved_tools_json END,
-                    external_id = CASE WHEN project_id <> $2 THEN $4 ELSE external_id END, updated_at = now()
+                    external_id = CASE WHEN project_id <> $2 THEN $4 ELSE external_id END,
+                    seq_num = COALESCE($5, seq_num), updated_at = now()
                  WHERE id = $1 AND workspace_generation <= $3",
-                &[&owner.session, &project, &generation, &web_chat_bootstrap_id()],
+                &[&owner.session, &project, &generation, &web_chat_bootstrap_id(), &sequence],
             ).await?;
             return Ok(changed == 1);
         }

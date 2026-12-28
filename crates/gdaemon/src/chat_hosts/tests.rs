@@ -93,7 +93,7 @@ async fn session_row(pool: &Pool, session: Uuid) -> Result<tokio_postgres::Row> 
         .get()
         .await?
         .query_opt(
-            "SELECT s.status, s.external_id, s.approved_tools_json, s.chat_mode, s.project_id,
+            "SELECT s.status, s.external_id, s.approved_tools_json, s.chat_mode, s.project_id, s.seq_num,
                     s.source, s.workspace_path, s.workspace_generation,
                     COALESCE(v.variables, '{}'::jsonb) AS variables
              FROM sessions s LEFT JOIN session_variables v ON v.session_id = s.id
