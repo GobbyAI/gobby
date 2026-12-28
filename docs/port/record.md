@@ -11545,3 +11545,8 @@ The agents cut binds the native completion port once during startup, before fami
 
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
+
+### #26001 Node launches read project metadata under its guard
+
+- Workspace repair (`crates/gdaemon/src/nodes/agents/repair.rs`) and the sandbox's declared write roots (`crates/gdaemon/src/nodes/agents/sandbox/caches.rs`) read the checkout's `.gobby/project.json` through `gobby_core::project_metadata`. A pending recovery entry, a lock that stays held past the deadline, and malformed metadata refuse the launch. Repair reads the source before it writes anything to the target. The error names the checkout path and the refusal, never file content. A checkout without `project.json` behaves as before.
+- **Stricter than before, by review:** a launch is also refused when the source `project.json` is over 1 MiB, when it is a symlink or has several hard links, and when `.gobby` does not allow the sidecar lock file.
