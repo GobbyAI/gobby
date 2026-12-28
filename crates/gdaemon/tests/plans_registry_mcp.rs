@@ -413,6 +413,84 @@ fn assert_refused(reply: &Value, why: &str) {
 }
 
 #[test]
+fn plans_registry_registers_checkout_root_files_with_legacy_metadata() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("create_plan_ok")?;
+    let project = case["invocation"]["arguments"]["project"]
+        .as_str()
+        .context("fixture project")?;
+    let fixture = Fixture::seed(&hub.harness, project, &case)?;
+    fs::write(fixture.root().join("README.md"), "# Example checkout\n")?;
+    let call = |tool, args| {
+        hub.runtime
+            .block_on(registry.call(SERVER, tool, fixture.context.clone(), args))
+    };
+    let explicit = call(
+        "create_plan",
+        json!({"plan_id": "cli-v2-readme", "plan_path": "README.md",
+            "plan_kind": "strategy", "root_task_ref": "#1"}),
+    )?;
+    assert_eq!(explicit["ok"], true, "{explicit}");
+    assert_eq!(explicit["plan"]["plan_path"], "README.md");
+    assert_eq!(explicit["plan"]["root_task_ref"], "1");
+
+    fs::create_dir(fixture.root().join("docs"))?;
+    fs::write(
+        fixture.root().join("docs/roadmap.md"),
+        "---\nroot_task_ref: '#1'\n---\n# Roadmap\n",
+    )?;
+    let inferred = call(
+        "create_plan",
+        json!({"plan_id": "roadmap", "plan_path": "docs/roadmap.md", "plan_kind": "strategy"}),
+    )?;
+    assert_eq!(inferred["ok"], true, "{inferred}");
+    let stored = call("get_plan", json!({"plan_id_or_ref": "roadmap"}))?;
+    assert_eq!(stored["plan"]["plan_path"], "docs/roadmap.md", "{stored}");
+    assert_eq!(stored["plan"]["root_task_ref"], "1");
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn plans_registry_validates_checkout_root_with_standard_and_expansion_modes() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("validate_plan_valid")?;
+    let project = "041b5ff2-183a-5a19-816b-5397d33fe9d2";
+    let fixture = Fixture::seed(&hub.harness, project, &case)?;
+    let path = "cli-fixture-plan.md";
+    fs::copy(fixture.root().join(FILE), fixture.root().join(path))?;
+    let call = |args| {
+        hub.runtime
+            .block_on(registry.call(SERVER, "validate_plan", fixture.context.clone(), args))
+    };
+    let standard = call(json!({"plan_file": path, "mode": "standard"}))?;
+    assert_eq!(standard["valid"], true, "{standard}");
+    let expansion = call(json!({"plan_file": path, "mode": "expansion"}))?;
+    assert_eq!(expansion["valid"], false, "{expansion}");
+    assert_eq!(
+        expansion["symbol_validation"]["status"], "failed",
+        "{expansion}"
+    );
+    let selected = call(json!({"plan_file": path, "mode": "standard", "project": fixture.root()}))?;
+    assert_eq!(
+        selected["symbol_validation"]["status"], "failed",
+        "{selected}"
+    );
+
+    use std::os::unix::fs::symlink;
+    symlink(path, fixture.root().join("linked.md"))?;
+    let linked = call(json!({"plan_file": "linked.md", "mode": "standard"}))?;
+    assert_eq!(
+        linked["errors"],
+        json!(["Plan file path contains a symlink"])
+    );
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
 fn plans_registry_path_and_metadata_refusals_have_no_effects() -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, symlink};
 
