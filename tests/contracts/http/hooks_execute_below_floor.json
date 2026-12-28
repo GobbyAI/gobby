@@ -31,8 +31,8 @@
     "body": {
       "continue": true,
       "hookSpecificOutput": {
-        "hookEventName": "Notification",
-        "additionalContext": "Gobby hook error (non-fatal): hook-response capability below floor. Tool execution will proceed normally."
+        "additionalContext": "Gobby hook error (non-fatal): hook-response capability below floor. Tool execution will proceed normally.",
+        "hookEventName": "Notification"
       }
     }
   },

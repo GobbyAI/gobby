@@ -435,6 +435,91 @@ async fn insert_reference(
 }
 
 #[test]
+fn expiry_prune_keeps_a_pending_end_until_its_mark_is_cleared() -> Result<()> {
+    with_session("active", async |pool| {
+        let old =
+            |name: &str| json!({"name": name, "status": "expired", "updated_minutes_ago": 120});
+        let names = commit_seed(
+            &pool,
+            &json!({"sessions": [
+                old("pending-end"), old("keyless-end"), old("superseded"), old("empty-control")
+            ]}),
+        )
+        .await?;
+        let session = names["pending-end"];
+        let mark = json!({
+            "spool_key": "n-1767225600001-current-end",
+            "machine_id": MACHINE,
+            "project_id": null,
+            "run_id": null,
+            "attempt": null,
+            "superseded_keys": ["n-1767225600000-earlier-end"]
+        });
+        let client = pool.get().await?;
+        for (session, mark) in [
+            (session, &mark),
+            (names["keyless-end"], &json!({"run_id": null})),
+            (
+                names["superseded"],
+                &json!({"superseded_keys": ["n-1767225600000-earlier-end"]}),
+            ),
+        ] {
+            client
+                .execute(
+                    "UPDATE sessions SET pending_session_end = $2 WHERE id = $1",
+                    &[&session, mark],
+                )
+                .await?;
+        }
+        drop(client);
+
+        let sent = Sent::default();
+        let step = ExpiryStep::PruneEmpty;
+        let settings = settings(None);
+        let owner = Owner::default();
+        let count = run(&pool, step, &settings, &owner, &sent).await?;
+        assert_eq!(
+            statuses(&pool, &names).await?,
+            expected(&[
+                ("empty-control", "absent"),
+                ("keyless-end", "expired"),
+                ("pending-end", "expired"),
+                ("superseded", "absent")
+            ])
+        );
+        assert_eq!(count, 2);
+        let client = pool.get().await?;
+        let kept: Value = client
+            .query_one(
+                "SELECT pending_session_end FROM sessions WHERE id = $1",
+                &[&session],
+            )
+            .await?
+            .get(0);
+        assert_eq!(kept, mark);
+        client
+            .execute(
+                "UPDATE sessions SET pending_session_end = NULL WHERE id = $1",
+                &[&session],
+            )
+            .await?;
+        drop(client);
+
+        assert_eq!(run(&pool, step, &settings, &owner, &sent).await?, 1);
+        assert_eq!(
+            statuses(&pool, &names).await?,
+            expected(&[
+                ("empty-control", "absent"),
+                ("keyless-end", "expired"),
+                ("pending-end", "absent"),
+                ("superseded", "absent")
+            ])
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn expiry_keeps_guarded_and_retained_sessions() -> Result<()> {
     let cases = cases()?;
     with_session("active", async |pool| {
@@ -783,6 +868,48 @@ fn orphaned_handoff_reads_terminals_only_through_owner_api() -> Result<()> {
         assert_eq!(count, 0);
         assert_eq!(statuses(&pool, &names).await?, after);
         assert_eq!(sent.transitions(&names), []);
+        Ok(())
+    })
+}
+
+/// A session whose inherited pane was refused names no terminal. While its recorded CLI runs it
+/// still waits for its handoff; a reused pid with another start time does not hold it.
+#[test]
+fn orphaned_handoff_spares_a_running_cli_without_a_terminal() -> Result<()> {
+    with_session("active", async |pool| {
+        let pid = std::process::id();
+        let birth = process_birth_identity(pid)
+            .context("the test process has a birth")?
+            .created_at;
+        let waiting = |name: &str, birth: f64| {
+            json!({"name": name, "status": "awaiting_handoff", "updated_minutes_ago": 45,
+                   "terminal_context": {"parent_pid": pid, "parent_create_time": birth}})
+        };
+        let request = json!({"sessions": [
+            waiting("running", birth),
+            waiting("reused_pid", birth - 100.0),
+        ]});
+        let names = commit_seed(&pool, &request).await?;
+        let sent = Sent::default();
+
+        let count = run(
+            &pool,
+            ExpiryStep::OrphanedHandoffs,
+            &settings(Some(MACHINE)),
+            &Owner::default(),
+            &sent,
+        )
+        .await?;
+
+        assert_eq!(
+            statuses(&pool, &names).await?,
+            expected(&[("reused_pid", "expired"), ("running", "awaiting_handoff")])
+        );
+        assert_eq!(count, 1);
+        assert_eq!(
+            sent.transitions(&names),
+            [("reused_pid".to_owned(), "expired".to_owned())]
+        );
         Ok(())
     })
 }

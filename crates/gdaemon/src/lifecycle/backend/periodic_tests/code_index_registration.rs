@@ -11,8 +11,11 @@ use std::time::Duration;
 use gobby_codeindex::jobs::native as code_index;
 use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, Extensions, FamilyContext, LeaseState, config_channel,
+};
 use gobby_core::write_fence::WriteFence;
+use gobby_cron::jobs::CODE_INDEX_PRUNE_HANDLER;
 
 use super::{
     BackendConfig, BackendSupervisor, HUB_BOOTSTRAP, LEASE_DATABASE_URL, NODE_BOOTSTRAP,
@@ -23,6 +26,9 @@ use crate::lifecycle::ownership::{OwnerKey, OwnerRow, OwnerSnapshot};
 use crate::periodic::natives::{self, NativeEntry};
 use crate::periodic::registry::{BindRefused, GroupOrigin, Registry, SegmentSpec};
 use crate::periodic::steps::groups;
+
+#[path = "code_index_registration/prune_handoff.rs"]
+mod prune_handoff;
 
 fn registration(step: &str) -> &'static NativeEntry {
     let entries: Vec<_> = natives::registered()
@@ -127,22 +133,24 @@ fn edit_trigger_declares_its_own_hub_group_behind_the_cut() {
 const GENERATION: [&str; 2] = [code_index::SYNC_STEP, code_index::TRIGGER_STEP];
 
 /// A family context that holds everything the two generation steps' constructors read, over
-/// a locally fenced pool that never connects.
-fn served(home: &Path, fence: &WriteFence) -> FamilyContext {
+/// a pool that never connects and can be given a local write fence.
+fn served(home: &Path, fence: Option<&WriteFence>) -> FamilyContext {
     std::fs::write(
         home.join("machine_id"),
         "6f0b7a52-3c1e-4c55-9d1e-2b8f1c7d4a01",
     )
     .expect("the machine id");
     let pool = crate::native_pools::build_serve(LEASE_DATABASE_URL).expect("an unconnected pool");
-    pool.rebind_fence(fence.clone());
+    if let Some(fence) = fence {
+        pool.rebind_fence(fence.clone());
+    }
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = Extensions::new();
     extensions.insert(EditTrigger::new());
     FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,
-        lease: None,
+        lease: fence.map(|_| tokio::sync::watch::channel(LeaseState::Active).1),
         budget: None,
         serve_pool: Some(Arc::new(pool)),
         config,
@@ -162,7 +170,7 @@ fn production(mode: &str, routes: &BTreeMap<String, RouteBackend>) -> Arc<Regist
     let mut supervisor =
         BackendSupervisor::with_runner(None, claim(home.path()), config, RunnerMode::Rust)
             .with_native_families(
-                &served(home.path(), &fence),
+                &served(home.path(), Some(&fence)),
                 &activation_plan(FAMILIES, routes),
             );
     supervisor.fence = Some(fence);
@@ -179,6 +187,53 @@ fn declared(registry: &Registry) -> Vec<String> {
 
 fn native_code_index() -> BTreeMap<String, RouteBackend> {
     BTreeMap::from([(code_index::FAMILY.to_owned(), RouteBackend::Native)])
+}
+
+#[test]
+fn prune_worker_handoff_matches_the_bound_generation_step() {
+    use RouteBackend::{Native, Proxy};
+
+    let fence = WriteFence::new("hourly-prune-fixture", 2);
+    let standalone = "datastore_mode: local\nhub: false\n";
+    for (mode, index, cron, armed, expected) in [
+        (HUB_BOOTSTRAP, Native, Native, true, true),
+        (standalone, Native, Native, true, true),
+        (NODE_BOOTSTRAP, Native, Native, true, false),
+        (HUB_BOOTSTRAP, Proxy, Native, true, false),
+        (HUB_BOOTSTRAP, Native, Proxy, true, false),
+        (HUB_BOOTSTRAP, Native, Native, false, false),
+    ] {
+        let home = lease_home(mode);
+        let routes = BTreeMap::from([
+            (code_index::FAMILY.to_owned(), index),
+            ("cron".into(), cron),
+        ]);
+        let activation = activation_plan(FAMILIES, &routes);
+        let authority = armed.then_some(&fence);
+        let family = served(home.path(), authority);
+        let config = BackendConfig::from_command_json(home.path(), None).expect("fixture config");
+        let mut supervisor =
+            BackendSupervisor::with_runner(None, claim(home.path()), config, RunnerMode::Rust)
+                .with_native_families(&family, &activation)
+                .with_worker_owners(&family, &activation)
+                .expect("worker ownership");
+        supervisor.fence = authority.cloned();
+        let registry = supervisor.production_lease(cron == Native).0;
+        let owners = supervisor.owners.as_ref().expect("resolved ownership");
+        assert!(
+            !owners
+                .native_cron_handlers()
+                .contains(&CODE_INDEX_PRUNE_HANDLER)
+        );
+        let bound = registry
+            .bound_natives()
+            .iter()
+            .any(|step| step == "code-index-prune");
+        assert_eq!(
+            bound, expected,
+            "wrong owner for {mode:?}, {index:?}, {cron:?}, armed={armed}"
+        );
+    }
 }
 
 /// The production lease reads the generation list: at the cut a hub binds both groups, and a

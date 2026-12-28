@@ -1,7 +1,7 @@
 //! Turns the frames of one chat turn into one reply in the message's conversation
 //! (`src/gobby/communications/chat_transport.py`).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gobby_comms::responder::ResponderContext;
 use gobby_core::admission::py_strip;
@@ -26,7 +26,10 @@ struct Turn {
     /// The session that answers, which can differ from the message's.
     session_id: Option<Uuid>,
     text: String,
+    /// Whether the agent waited for an approval, which the conversation is not shown.
+    waited: bool,
     ended: bool,
+    stopped: bool,
 }
 
 /// How a turn ended, with the text it leaves to send.
@@ -52,18 +55,24 @@ impl Turn {
             // What the agent says before a tool call is not its answer.
             "tool_status" => {
                 self.text.clear();
+                self.waited |= frame["status"] == "pending_approval";
                 None
             }
-            "chat_stream" if frame["interrupted"] == true => {
-                self.ended = true;
+            "plan_pending_approval" => {
+                self.waited = true;
                 None
             }
             "chat_stream" => {
+                let interrupted = frame["interrupted"] == true;
                 self.text
                     .push_str(frame["content"].as_str().unwrap_or_default());
-                self.ended = frame["done"] == true;
+                self.ended = interrupted || frame["done"] == true;
                 let text = self.ended.then(|| std::mem::take(&mut self.text))?;
-                (!py_strip(&text).is_empty()).then_some(End::Reply(text))
+                if !interrupted && !py_strip(&text).is_empty() {
+                    return Some(End::Reply(text));
+                }
+                // Nobody here saw the wait, so its end is told.
+                self.waited.then(|| End::Error(String::new()))
             }
             "error" => {
                 self.ended = true;
@@ -80,13 +89,30 @@ impl ChatReplyTransport {
         let turn = Mutex::new(Turn {
             session_id: context.message.session_id,
             text: String::new(),
+            waited: false,
             ended: false,
+            stopped: false,
         });
         Self {
             comms,
             context,
             turn,
         }
+    }
+
+    /// Ends the turn from this side: nothing more is sent for it.
+    pub(super) fn stop(&self) {
+        let mut turn = self.turn();
+        turn.ended = true;
+        turn.stopped = true;
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.turn().stopped
+    }
+
+    fn turn(&self) -> MutexGuard<'_, Turn> {
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn finish(&self, end: End, session_id: Option<Uuid>) -> Result<(), WsSendRefused> {
@@ -143,7 +169,7 @@ impl WsSender for ChatReplyTransport {
         };
         let frame = serde_json::from_str(&frame).unwrap_or(Value::Null);
         let (end, session_id) = {
-            let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut turn = self.turn();
             (turn.take(&frame), turn.session_id)
         };
         Box::pin(async move {

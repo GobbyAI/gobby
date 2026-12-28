@@ -161,7 +161,7 @@ async fn handle(
     if let Err(reply) = validate(operation, &name, &values) {
         return respond(reply);
     }
-    let fallback = if actor == Actor::Operator
+    let fallback = if actor.is_operator()
         && value_text(&values, "project_id").is_none()
         && value_text(&values, "scope") != Some("global")
     {
@@ -182,6 +182,8 @@ async fn handle(
     let service = Service {
         pool,
         lifecycle: state.context.extension(),
+        external: state.context.extension(),
+        epoch: Some(state.context.config_epoch()),
         model: state.context.extension(),
         registry: state.context.extension(),
     };

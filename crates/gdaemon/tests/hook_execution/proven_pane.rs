@@ -28,6 +28,9 @@ use super::{
     codex_port, hub_tool_call, node, run, uuid,
 };
 
+#[path = "proven_pane/inherited.rs"]
+mod inherited;
+
 const PANE: &str = "71717171-2222-4333-8444-555555555555";
 const OTHER_SESSION: &str = "72727272-2222-4333-8444-555555555555";
 const OTHER_EXTERNAL: &str = "claude-external-2";
@@ -495,8 +498,8 @@ fn n4_a_peer_the_row_does_not_record_binds_nothing() -> Result<()> {
     assert_pane(&hub, "active", None)
 }
 
-/// N4b (PASS at RED). A token holder's body names another live CLI and that CLI's pane. The
-/// backfill stores both, and the attested peer still binds nothing.
+/// N4b. A token holder's body names another live CLI and that CLI's pane. The attested peer
+/// proves nothing about that pane, so the backfill does not store it and nothing is bound.
 #[test]
 fn n4b_a_body_that_names_another_clis_pane_binds_nothing() -> Result<()> {
     let (shell, attacker) = (Shell::spawn(true)?, Shell::spawn(true)?);
@@ -514,7 +517,7 @@ fn n4b_a_body_that_names_another_clis_pane_binds_nothing() -> Result<()> {
 
     let context = stored(&hub)?.1;
     assert_eq!(context["parent_pid"], json!(shell.cli.pid), "backfilled");
-    assert_eq!(context["gobby_terminal_id"], json!(PANE), "backfilled");
+    assert_eq!(context["gobby_terminal_id"], Value::Null, "unproven");
     assert_pane(&hub, "active", None)
 }
 

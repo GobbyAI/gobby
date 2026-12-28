@@ -10,10 +10,12 @@ use gobby_comms::inbound::{
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::polling::SinkError;
+use gobby_comms::responder::CommunicationsResponder;
 use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_actions::{
     ActionSession, OperatorConversation, TelegramActionController,
 };
+use gobby_comms::telegram_decisions::Responder;
 use gobby_comms::telegram_questions::TelegramQuestionController;
 use gobby_comms::threads::ThreadMap;
 use gobby_core::postgres_pool::Pool;
@@ -26,7 +28,7 @@ use super::operator_io::{NativeOperator, is_agent_command, is_agent_menu, is_que
 use super::telegram::TelegramComms;
 
 /// `gobby_core::project::PERSONAL_PROJECT_ID`, the project of an ordinary sender's session.
-const PERSONAL_PROJECT: Uuid = Uuid::from_u128(0x0006_0887);
+pub(super) const PERSONAL_PROJECT: Uuid = Uuid::from_u128(0x0006_0887);
 // Fixed texts: the cause can name a relation or the hub's address.
 const QUESTION_FAILED: &str = "the question answer could not be handled";
 const REGISTRATION_FAILED: &str = "the comms session could not be registered";
@@ -60,6 +62,8 @@ pub(super) struct HubInboundStore {
     answers: Answers,
     telegram: Arc<TelegramComms>,
     operator: Arc<NativeOperator>,
+    /// Answers what no action took.
+    responder: Option<Arc<CommunicationsResponder>>,
     threads: Arc<Mutex<ThreadMap>>,
 }
 
@@ -70,6 +74,7 @@ impl HubInboundStore {
         answers: Answers,
         telegram: Arc<TelegramComms>,
         operator: Arc<NativeOperator>,
+        responder: Option<Arc<CommunicationsResponder>>,
         threads: Arc<Mutex<ThreadMap>>,
     ) -> Self {
         Self {
@@ -78,6 +83,7 @@ impl HubInboundStore {
             answers,
             telegram,
             operator,
+            responder,
             threads,
         }
     }
@@ -325,7 +331,10 @@ impl InboundComms for HubInboundStore {
             if handled {
                 return Ok(true);
             }
-            self.telegram.dispatch_chat(channel, message).await
+            if let Some(responder) = &self.responder {
+                responder.handle_message(message.clone()).await;
+            }
+            Ok(false)
         })
     }
 

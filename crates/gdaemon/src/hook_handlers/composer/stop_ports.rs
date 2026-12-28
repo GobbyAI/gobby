@@ -83,6 +83,7 @@ pub struct StopRuntime {
     pub status: StatusSink,
     pub processor: Arc<Processor>,
     pub terminal: Arc<dyn StopTerminal>,
+    pub attached_speech: Option<Arc<gobby_voice::attached::AttachedSpeech>>,
     pub resume_wake: Arc<dyn ProviderResumeWake>,
 }
 
@@ -159,7 +160,12 @@ impl StopPorts for NativeStop {
                     return;
                 }
                 let comms = ports.comms_mirror_read.as_deref().unwrap_or(&Unbound);
-                let targets = resolve_mirror_targets(comms, &NoAttachedVoice, binding.session).await;
+                let speech = ports.runtime.attached_speech.as_ref();
+                let voice: &dyn AttachedVoice = match speech {
+                    Some(speech) => speech.as_ref(),
+                    None => &NoAttachedVoice,
+                };
+                let targets = resolve_mirror_targets(comms, voice, binding.session).await;
                 if !(targets.telegram || targets.voice) {
                     return;
                 }
@@ -167,7 +173,12 @@ impl StopPorts for NativeStop {
                 if !matches!(still_admitted(&ports.runtime.pool, binding).await, Ok(true)) {
                     return;
                 }
-                match ports.runtime.processor.complete_turn(session, expected.as_deref()).await {
+                let flush = ports.runtime.processor.complete_turn(session, expected.as_deref()).await;
+                if let Some(speech) = speech {
+                    let flushed = matches!(&flush, Ok(outcome) if outcome.flushed);
+                    speech.finish_turn(&binding.session.to_string(), flushed);
+                }
+                match flush {
                     Ok(outcome) if outcome.flushed => {}
                     Ok(outcome) if outcome.error.as_deref() == Some("processor is stopped") => {
                         tracing::debug!(%session, "Turn transcript flush skipped: processor is stopped");

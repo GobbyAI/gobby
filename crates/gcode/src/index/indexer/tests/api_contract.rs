@@ -118,6 +118,7 @@ fn primary_pipelines_reject_stale_checkout_roots() {
     let _cleanup = ContractProjectCleanup {
         database_url: database_url.clone(),
         project_id: project_id.clone(),
+        other_machine: None,
     };
     let committed_root = tempfile::tempdir().expect("create committed checkout");
     let stale_root = tempfile::tempdir().expect("create stale checkout");
@@ -184,6 +185,7 @@ fn refresh_project_stats_propagates_checkout_fence_failure() {
     let _cleanup = ContractProjectCleanup {
         database_url,
         project_id: project_id.clone(),
+        other_machine: None,
     };
     let committed_root = tempfile::tempdir().expect("create committed checkout");
     let stale_root = tempfile::tempdir().expect("create stale checkout");
@@ -254,6 +256,90 @@ fn refresh_project_stats_propagates_checkout_fence_failure() {
     ignore = "requires a PostgreSQL test database URL"
 )]
 #[serial_test::serial(serial_db)]
+fn refresh_project_stats_counts_selected_file_versions_without_reading_symbols() {
+    let (mut conn, database_url) = connect_contract_db();
+    let project_id = unique_contract_project_id("gcode-stats-file-count-contract");
+    let machine_id = gobby_core::machine::read_local_machine_id().expect("read machine id");
+    let machine_uuid = db::id_param(&machine_id).expect("machine uuid");
+    let other_machine = uuid::Uuid::new_v4();
+    let other_machine_id = other_machine.to_string();
+    let _cleanup = ContractProjectCleanup {
+        database_url,
+        project_id: project_id.clone(),
+        other_machine: Some(other_machine),
+    };
+    let root = tempfile::tempdir().expect("create checkout");
+    seed_contract_checkout(&mut conn, &project_id, root.path());
+    conn.execute(
+        "INSERT INTO machines (id, hostname, owner_user_id)
+         SELECT $1, 'stats-fixture', owner_user_id FROM machines WHERE id = $2",
+        &[&other_machine, &machine_uuid],
+    )
+    .expect("seed another machine");
+    for (machine, mode) in [
+        (&machine_id, api::IndexWriteMode::Primary),
+        (&other_machine_id, api::IndexWriteMode::Overlay),
+    ] {
+        api::upsert_project_seed(&mut conn, machine, &project_id, root.path(), mode)
+            .expect("seed machine-local project state");
+    }
+
+    // Seed only file metadata so a symbol-row count cannot satisfy the test.
+    let versions = [
+        ("changed.rs", "before", 2),
+        ("changed.rs", "after", 1),
+        ("empty.rs", "empty", 0),
+    ];
+    let [before, after, empty] = versions.map(|(path, hash, symbol_count)| {
+        let mut file = contract_file(&project_id, path, hash);
+        file.symbol_count = symbol_count;
+        api::upsert_file(&mut conn, &file).expect("seed indexed file version");
+        file
+    });
+    for (machine, file, mode) in [
+        (&machine_id, &before, api::IndexWriteMode::Primary),
+        (&machine_id, &after, api::IndexWriteMode::Primary),
+        (&machine_id, &empty, api::IndexWriteMode::Primary),
+        (&other_machine_id, &before, api::IndexWriteMode::Overlay),
+    ] {
+        api::file_state::upsert_file_state(&mut conn, machine, file, root.path(), mode)
+            .expect("select an indexed file version for this machine");
+    }
+
+    refresh_project_stats(
+        &mut conn,
+        &machine_id,
+        IndexTarget {
+            lease: None,
+            project_id: &project_id,
+            root_path: root.path(),
+            mode: api::IndexWriteMode::Primary,
+            head_blobs: &HeadBlobs::default(),
+            machine_id: &machine_id,
+        },
+        1,
+        None,
+        None,
+        true,
+    )
+    .expect("refresh from machine-local file metadata");
+    let project_uuid = db::id_param(&project_id).expect("project uuid");
+    let stats = conn
+        .query_one(
+            "SELECT total_files::bigint, total_symbols::bigint
+             FROM code_indexed_project_states WHERE machine_id = $1 AND project_id = $2",
+            &[&machine_uuid, &project_uuid],
+        )
+        .expect("read refreshed index stats");
+    assert_eq!((stats.get::<_, i64>(0), stats.get::<_, i64>(1)), (2, 1));
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
 fn primary_and_overlay_api_modes_enforce_checkout_contract() {
     let (mut conn, database_url) = connect_contract_db();
     let project_id = unique_contract_project_id("gcode-primary-api-contract");
@@ -263,10 +349,12 @@ fn primary_and_overlay_api_modes_enforce_checkout_contract() {
     let _primary_cleanup = ContractProjectCleanup {
         database_url: database_url.clone(),
         project_id: project_id.clone(),
+        other_machine: None,
     };
     let _overlay_cleanup = ContractProjectCleanup {
         database_url,
         project_id: overlay_id.clone(),
+        other_machine: None,
     };
     let primary_root = tempfile::tempdir().expect("create primary root");
     let overlay_root = tempfile::tempdir().expect("create overlay root");
@@ -458,6 +546,7 @@ fn primary_writer_rebind_code(writer: PrimaryWriter) -> Option<String> {
     let _cleanup = ContractProjectCleanup {
         database_url: database_url.clone(),
         project_id: project_id.clone(),
+        other_machine: None,
     };
     let old_root = tempfile::tempdir().expect("create old checkout");
     let new_root = tempfile::tempdir().expect("create new checkout");
@@ -701,12 +790,16 @@ fn unique_contract_project_id(prefix: &str) -> String {
 struct ContractProjectCleanup {
     database_url: String,
     project_id: String,
+    other_machine: Option<uuid::Uuid>,
 }
 
 impl Drop for ContractProjectCleanup {
     fn drop(&mut self) {
         if let Ok(mut conn) = gobby_core::postgres::connect_readwrite(&self.database_url) {
             let _ = cleanup_contract_project(&mut conn, &self.project_id);
+            if let Some(machine) = self.other_machine {
+                let _ = conn.execute("DELETE FROM machines WHERE id = $1", &[&machine]);
+            }
         }
     }
 }

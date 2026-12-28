@@ -345,11 +345,42 @@ async fn daemon_back_logs_one_outcome_per_accepted_recipient() -> Result<()> {
     Ok(())
 }
 
+/// HOLD wakes nobody: each recipient keeps one unread row, and its log line says so.
 #[tokio::test]
-async fn daemon_hold_logs_one_outcome_per_accepted_recipient() -> Result<()> {
-    if let Some(count) = logged_outcome_count(Notice::Hold, true).await? {
-        assert_eq!(count, 4);
-    }
+async fn daemon_hold_queues_one_row_per_accepted_recipient_without_a_wake() -> Result<()> {
+    let Some(rig) = Rig::open(false).await? else {
+        return Ok(());
+    };
+    let events = Events::default();
+    rig.send(Notice::Hold, Utc::now(), &StopFlag::new())
+        .with_subscriber(tracing_subscriber::registry().with(events.clone()))
+        .await;
+
+    assert!(rig.dispatcher.batches.lock().unwrap().is_empty());
+    let rows = rig.rows().await?;
+    assert_eq!(rows.keys().copied().collect::<Vec<_>>(), ACCEPTED);
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|(session, (message, delivered))| {
+            assert!(!delivered, "{session} must keep its notice unread");
+            (
+                session.to_string(),
+                message.to_string(),
+                "queued".to_owned(),
+            )
+        })
+        .collect();
+    let records = events.0.lock().unwrap();
+    let mut outcomes: Vec<_> = records
+        .iter()
+        .filter(|Fields(fields)| fields.contains_key("message_id"))
+        .map(|Fields(fields)| {
+            let field = |name: &str| fields[name].clone();
+            (field("session_id"), field("message_id"), field("reason"))
+        })
+        .collect();
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, expected, "{records:?}");
     Ok(())
 }
 

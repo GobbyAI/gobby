@@ -42,6 +42,9 @@ use crate::front_door::admission::cookie::{is_py_space, py_strip};
 use super::dispatch::CallContext;
 use super::intercept::CallerSessions;
 
+mod operator;
+pub(super) use operator::OperatorResolutionError;
+
 /// The request header naming the caller's own session.
 const SESSION_HEADER: &str = "x-gobby-session-id";
 /// The request header naming the caller's project.
@@ -60,6 +63,10 @@ impl HubCallerSessions {
 }
 
 impl CallerSessions for HubCallerSessions {
+    fn operator_store(&self) -> Option<&HubCallerSessions> {
+        Some(self)
+    }
+
     fn resolve<'a>(
         &'a self,
         inbound: &'a Parts,
@@ -208,7 +215,7 @@ async fn session_project(client: &Client, session_id: &str) -> Result<Option<Str
             &[&session_id],
         )
         .await?;
-    row.map(|row| row.try_get(0)).transpose()
+    Ok(row.map(|row| row.try_get(0)).transpose()?.flatten())
 }
 
 /// The caller's project as the request's headers name it: the project of the session the

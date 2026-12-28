@@ -33,6 +33,7 @@ async fn decide_in(
         .end_services()
         .decision(owner, uuid(RUN), turns)
         .await
+        .map_err(|error| error.handler())
 }
 
 async fn settle(fixture: &Fixture, turns: Option<u32>) -> anyhow::Result<EndDecision> {

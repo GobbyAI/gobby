@@ -33,11 +33,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
-use gobby_core::daemon_git::DaemonGit;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::{DedicatedSession, Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
+use gobby_core::{config::landing_worktree_limits::CheckoutExpiryOwner, daemon_git::DaemonGit};
 use gobby_tasks::closure::{
     ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
 };
@@ -346,7 +346,11 @@ struct World {
 }
 
 impl World {
-    async fn new(client: Client, url: &str) -> Result<Self> {
+    async fn new(
+        client: Client,
+        url: &str,
+        checkout_expiry_owner: CheckoutExpiryOwner,
+    ) -> Result<Self> {
         let temp = Arc::new(Temp::new()?);
         seed(&client).await?;
         let pool = Arc::new(pool(url)?.with_fence(WriteFence::new(LEASE, 1)));
@@ -359,6 +363,8 @@ impl World {
         let shim = Shim::new(&temp.0)?;
         let search = format!("{}:/usr/bin:/bin", shim.0.join("bin").display());
         let services = LandCandidateServices {
+            config: tokio::sync::watch::channel(gobby_core::family::ConfigEpoch::unpublished()).1,
+            checkout_expiry_owner,
             git: Arc::new(DaemonGit::with_environment([
                 ("PATH", search.as_str()),
                 ("HOME", temp.0.to_str().context("UTF-8")?),
@@ -832,8 +838,15 @@ async fn call(registry: &ToolRegistry, context: ToolContext, args: Value) -> Res
 }
 
 fn with_world(test: impl AsyncFnOnce(World) -> Result<()>) -> Result<()> {
+    with_expiry_owner(CheckoutExpiryOwner::Native, test)
+}
+
+fn with_expiry_owner(
+    owner: CheckoutExpiryOwner,
+    test: impl AsyncFnOnce(World) -> Result<()>,
+) -> Result<()> {
     with_database_url(async |client, url| {
-        let world = World::new(client, &url).await?;
+        let world = World::new(client, &url, owner).await?;
         // The row consumes its world; the directory stays for the last check of the shim.
         let temp = Arc::clone(&world.temp);
         test(world).await?;
@@ -845,6 +858,8 @@ fn with_world(test: impl AsyncFnOnce(World) -> Result<()>) -> Result<()> {
 fn unreachable_registry(others: bool) -> Result<ToolRegistry> {
     let pool = Arc::new(pool(UNREACHABLE)?);
     let services = LandCandidateServices {
+        config: tokio::sync::watch::channel(gobby_core::family::ConfigEpoch::unpublished()).1,
+        checkout_expiry_owner: CheckoutExpiryOwner::current(),
         git: Arc::new(DaemonGit::new()),
         machine: Uuid::parse_str(MACHINE)?,
         evaluator: Arc::new(Policy {
