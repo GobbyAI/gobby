@@ -1,21 +1,25 @@
 //! Tasks writes through the ordinary daemon, registry, and authenticated REST tool dispatch.
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::SinkExt;
 use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
 use gobby_test_support::full_daemon::{FullDaemon, FullDaemonError};
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{tungstenite::Message, tungstenite::client::IntoClientRequest};
 
 use crate::common::gw2_harness::POLICY_PROBE_BOOTSTRAP;
 
 use super::{
-    GDAEMON, MACHINE_ID, PROJECT_ID, REPO_ROOT, admission_open, agent, python_seed, test_hub,
-    wait_for,
+    GDAEMON, MACHINE_ID, PROJECT_ID, REPO_ROOT, admission_open, agent, python_seed,
+    terminal_ws_frame, test_hub, wait_for,
 };
 
 const SIGNING_KEY: [u8; 32] = [71; 32];
 const SESSION: &str = "91810000-0000-4000-8000-000000000001";
+const RUN: &str = "91810000-0000-4000-8000-000000000002";
 
 fn request(daemon: &FullDaemon, token: &str, tool: &str, arguments: Value) -> Value {
     agent()
@@ -65,6 +69,58 @@ fn call(daemon: &FullDaemon, token: &str, tool: &str, arguments: Value) -> Value
     assert_no_relay(daemon, before, tool);
     assert_eq!(body["success"], true, "{tool}: {body}");
     body["result"].clone()
+}
+
+fn assert_progress_frames(daemon: &FullDaemon, token: &str, task_id: &str) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the websocket runtime starts");
+    let mut socket = runtime.block_on(async {
+        let address = daemon.front_door().replace("http://", "");
+        let mut request = format!("ws://{address}/ws")
+            .into_client_request()
+            .expect("a websocket request");
+        request.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", daemon.operator_key())
+                .parse()
+                .expect("the operator key is a header value"),
+        );
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), async {
+            let stream = TcpStream::connect(&address).await?;
+            tokio_tungstenite::client_async(request, stream).await
+        })
+        .await
+        .expect("the websocket answers")
+        .expect("the websocket upgrades");
+        terminal_ws_frame(&mut socket, "connection_established", None).await;
+        socket
+            .send(Message::text(
+                json!({"type": "subscribe", "events": ["task_event"]}).to_string(),
+            ))
+            .await
+            .expect("subscribe to task frames");
+        let ack = terminal_ws_frame(&mut socket, "subscribe_success", None).await;
+        assert_eq!(ack["events"], json!(["task_event"]));
+        socket
+    });
+
+    for (tool, state) in [("escalate_task", "escalated"), ("de_escalate_task", "open")] {
+        let result = call(
+            daemon,
+            token,
+            tool,
+            json!({"task_id": task_id, "reason": "fixture"}),
+        );
+        assert_eq!(result, json!({}));
+        let progress = runtime.block_on(terminal_ws_frame(&mut socket, "task_event", None));
+        assert_eq!(progress["event"], "task_progress");
+        assert_eq!(progress["task_id"], task_id);
+        assert_eq!(progress["state"], state);
+        assert_eq!(progress["parent_session_id"], SESSION);
+        assert_eq!(progress["run_id"], RUN);
+    }
 }
 
 #[test]
@@ -146,20 +202,13 @@ fn production_mcp_create_claim_and_escalation_use_the_startup_bindings() {
         assert_eq!(stored.get::<_, Option<String>>(0).as_deref(), Some(SESSION));
     }
 
-    let escalated = call(
-        &daemon,
-        &token,
-        "escalate_task",
-        json!({"task_id": created_id, "reason": "fixture"}),
-    );
-    assert_eq!(escalated, json!({}));
-    let de_escalated = call(
-        &daemon,
-        &token,
-        "de_escalate_task",
-        json!({"task_id": created_id, "reason": "fixture resolved"}),
-    );
-    assert_eq!(de_escalated, json!({}));
+    db.execute(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, status, prompt, task_id)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, 'codex', 'running', 'fixture', $4::text::uuid)",
+        &[&RUN, &MACHINE_ID, &SESSION, &created_id],
+    )
+    .expect("seed the parent notification target for the claimed task");
+    assert_progress_frames(&daemon, &token, created_id);
 
     let before = backend_log(&daemon).len();
     let restore = agent()
@@ -217,8 +266,8 @@ fn production_mcp_task_writes_refuse_startup_without_a_machine_binding() {
             teardown: None,
             ..
         }) => assert!(
-            reason.contains("native task writes require a valid machine ID"),
-            "startup must name the missing Tasks write binding"
+            reason.contains("machine_id file is missing"),
+            "startup must refuse the missing machine identity"
         ),
         Err(error) => panic!("unexpected startup error: {error}"),
         Ok(daemon) => {
