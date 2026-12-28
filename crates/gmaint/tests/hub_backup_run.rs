@@ -2,6 +2,50 @@
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 #[test]
+fn an_unverified_backup_is_marked() -> Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+
+    use chrono::Utc;
+    use gobby_maintenance::{
+        files_archive::maintenance_claim,
+        hub_backup::{
+            integrity::{create_staging_directory, verify_artifacts},
+            manifest::{MANIFEST_NAME, VerificationState, load_manifest},
+            run::finish_backup,
+        },
+    };
+
+    use super::hub_backup_restore::fixture_manifest;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let home = root.join("home");
+    fs::create_dir(&home)?;
+    let claim = maintenance_claim(&home)?;
+    let output = root.join("backup");
+    let stage = create_staging_directory(&output)?;
+    let mut manifest = fixture_manifest(&stage, Utc::now())?;
+    manifest
+        .stores
+        .get_mut("qdrant")
+        .expect("fixture qdrant store")
+        .restore_verified = VerificationState {
+        verified: false,
+        method: None,
+        timestamp: None,
+    };
+
+    assert!(finish_backup(&claim, &stage, &output, &manifest).is_err());
+    assert!(!stage.exists(), "keep the backup at its published name");
+    let kept = load_manifest(&output.join(MANIFEST_NAME))?;
+    verify_artifacts(&output, &kept.artifacts)?;
+    assert!(!kept.stores["qdrant"].restore_verified.verified);
+    assert!(kept.stores["files"].restore_verified.verified);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[test]
 fn publishing_needs_trusted_parents() -> std::io::Result<()> {
     use std::{fs, io::Write, os::unix::fs::PermissionsExt};
 
