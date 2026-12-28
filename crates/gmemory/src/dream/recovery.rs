@@ -30,6 +30,11 @@ impl NativeRecoveryStep for Reconcile {
             let failed = || HookError::Ordinary {
                 message: "memory dream reconcile failed".to_owned(),
             };
+            if ctx.config_epoch().revision <= 0 {
+                return Err(HookError::Ordinary {
+                    message: "memory dream configuration is unavailable".to_owned(),
+                });
+            }
             let pool = ctx.serve_pool().ok_or_else(failed)?;
             let store = DreamStore::new(pool);
             let binding = self.0.upgrade();

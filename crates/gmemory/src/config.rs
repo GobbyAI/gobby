@@ -2,20 +2,23 @@ use std::time::Duration;
 
 use gobby_core::{
     config::{
-        ConfigSource, DaemonServedConfig, FalkorConfig, QdrantConfig, embedding_keys,
-        resolve_ai_setting, resolve_embedding_config, resolve_falkordb_config,
+        ConfigSource, DaemonServedConfig, FalkorConfig, QdrantConfig, contains_secret_marker,
+        embedding_keys, resolve_ai_setting, resolve_embedding_config, resolve_falkordb_config,
         resolve_qdrant_config,
     },
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingServingBinding,
         ProjectionSourceKind, serving_binding,
     },
-    family::ConfigEpoch,
+    family::{ConfigEpoch, FamilyContext},
     postgres_pool::Pool,
 };
+use gobby_runtime::active_credentials::ActiveCredentials;
 use serde_json::Value;
 
-use crate::graph::GraphTuning;
+use crate::{graph::GraphTuning, store::StoreError};
+
+const FALKOR_PASSWORD: &str = "databases.falkordb.password";
 
 pub(crate) struct VectorRead {
     pub qdrant: QdrantConfig,
@@ -31,6 +34,29 @@ pub(crate) struct GraphRead {
     pub traversal_timeout: Duration,
     pub expand_clusters: bool,
     pub tuning: GraphTuning,
+    credential_revision: Option<i64>,
+}
+
+impl GraphRead {
+    pub(crate) async fn resolve(mut self, context: &FamilyContext) -> Result<Self, StoreError> {
+        let Some(revision) = self.credential_revision.take() else {
+            return Ok(self);
+        };
+        let unavailable = || StoreError::Projection("Graph credential unavailable");
+        let credentials = context
+            .extension::<ActiveCredentials>()
+            .ok_or_else(unavailable)?;
+        let password = credentials
+            .resolve(revision, &[FALKOR_PASSWORD])
+            .await
+            .map_err(|_| unavailable())?
+            .remove(FALKOR_PASSWORD)
+            .flatten()
+            .filter(|password| !password.is_empty() && !contains_secret_marker(password))
+            .ok_or_else(unavailable)?;
+        self.config.password = Some(password);
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -147,7 +173,16 @@ impl SearchSettings {
     /// The graph that writes clean up, whether or not searches use it.
     pub fn graph_store(&mut self) -> Option<GraphRead> {
         let config = resolve_falkordb_config(&mut self.source)?;
-        config.password.as_ref()?;
+        let credential_revision = self
+            .epoch
+            .active_values
+            .get(FALKOR_PASSWORD)
+            .and_then(Value::as_str)
+            .filter(|password| contains_secret_marker(password))
+            .map(|_| self.epoch.revision);
+        if config.password.is_none() && credential_revision.is_none() {
+            return None;
+        }
         let edge_half_life_days = if self.boolean("memory.graph_edge_decay", false) {
             self.number("memory.edge_half_life_days", 30.0)
         } else {
@@ -167,6 +202,7 @@ impl SearchSettings {
                 edge_half_life_days,
                 ..GraphTuning::default()
             },
+            credential_revision,
         })
     }
 

@@ -99,6 +99,8 @@ pub(super) enum ServeFixture {
     PublishTemplates(TemplateFixture),
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
+    #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+    ObserveMemoryContext(fn(FamilyContext)),
 }
 
 #[cfg(all(unix, feature = "memory-recovery-fixture"))]
@@ -356,6 +358,7 @@ where
             Arc::clone(&pool),
         )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
+        extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
         #[cfg(unix)]
         crate::agent_spawn::production::Binding::install(&mut extensions, &path);
         crate::agent_spawn_http::install(&mut extensions);
@@ -403,6 +406,17 @@ where
             supervisor.worker_ops(),
             broker.clone(),
         );
+        let memory_http_native = bootstrap.front_door.routes.get("memory") == Some(&RouteBackend::Native);
+        let memory_mcp_native = native_tools.iter().any(|key| {
+            matches!(key.server.as_str(), "gobby-memory" | "gobby-review-learning")
+        });
+        let bind_memory = memory_http_native || memory_mcp_native;
+        #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+        let bind_memory = bind_memory && !matches!(fixture, Some(ServeFixture::MemoryRecords));
+        if bind_memory {
+            let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(memory_http_native)));
+            extensions.insert(mcp::registry_hook::ServeMemory(memory));
+        }
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
@@ -636,6 +650,10 @@ where
             &bootstrap.front_door.routes,
             home,
         )?;
+        let mut lifecycle_routes = bootstrap.front_door.routes.clone();
+        if bind_memory {
+            lifecycle_routes.insert("memory".to_owned(), RouteBackend::Native);
+        }
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -646,7 +664,7 @@ where
                 prepare: crate::family_start::PrepareInputs {
                     serve_pool: Some(Arc::clone(&pool)),
                     home: home.to_owned(),
-                    routes: bootstrap.front_door.routes.clone(),
+                    routes: lifecycle_routes,
                     publisher: Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
                     backend: Some(state.backend.clone()),
                     lease: state.lease_state.clone(),
@@ -741,6 +759,10 @@ where
         });
         let hook_door = started.as_ref().ok().and_then(|started| hook_door::bind(&started.ctx));
         if let Ok(started) = started.as_ref() {
+            #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+            if let Some(ServeFixture::ObserveMemoryContext(observe)) = fixture {
+                observe(started.ctx.clone());
+            }
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
             #[cfg(unix)]
             if writer.is_some() {

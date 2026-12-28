@@ -4,6 +4,7 @@ use axum::{
     Json, Router,
     extract::{Query, State},
     http::StatusCode,
+    middleware,
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -12,7 +13,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{GraphClearMode, Maintenance, jobs::Reservation, rebuild::GraphRun};
-use crate::{graph::prompts::PromptError, store::StoreError};
+use crate::{graph::prompts::PromptError, http::admission::admit_operator, store::StoreError};
 
 #[derive(Deserialize)]
 struct RebuildQuery {
@@ -30,6 +31,7 @@ pub(super) fn router(service: Arc<Maintenance>) -> Router {
     Router::new()
         .route("/api/memories/graph/rebuild", post(rebuild))
         .route("/api/memories/graph/clear", post(clear))
+        .route_layer(middleware::from_fn(admit_operator))
         .with_state(service)
 }
 
@@ -118,23 +120,28 @@ async fn clear(
         Ok(project) => project,
         Err(response) => return *response,
     };
-    if service.store.settings().graph_store().is_none() {
+    let Some(graph) = service.store.settings().graph_store() else {
         return detail(
             StatusCode::BAD_REQUEST,
             "KnowledgeGraphService not initialized",
         );
-    }
-    match service
-        .clear_graph_exclusive(project, GraphClearMode::Strict)
-        .await
-    {
-        Ok((mut report, pending)) => {
+    };
+    let result = match graph.resolve(&service.context).await {
+        Ok(graph) => {
+            service
+                .clear_graph_exclusive(graph, project, GraphClearMode::Strict)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok((Some(mut report), pending)) => {
             report["success"] = json!(true);
             report["memories_marked_pending"] = json!(pending);
             Json(report).into_response()
         }
-        Err(error) => {
-            log::warn!("Knowledge graph clear failed: {error}");
+        _ => {
+            log::warn!("Knowledge graph clear failed");
             detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Knowledge graph clear failed",

@@ -11645,6 +11645,16 @@ Before publishing discovered tool inventory, verify that the connection spec gen
 
 The agents cut binds the native completion port once during startup, before families, listeners or workers serve. It keeps that binding for the lifetime of the daemon. Before activation, verify a handoff whose old worker call was still in flight when the new daemon delivered the same run, asserting one delivery and no second wake.
 
+### Native memory binding (#27473)
+
+Native Memory maintenance requires one generation-owned `MaintenanceCoordination` in the serve context before composing HTTP, MCP and periodic surfaces. The graph queue and operator invalidate share graph exclusion, and the status handler sees the same job reservations. A context missing this binding refuses maintenance.
+
+Before activating the native graph queue alongside Memory routes, verify that a Memory request can obtain a connection while the queue holds its graph write at the default pool share of two. The graph queue uses its project-fence session for the row lock, the post-lock lease check, and fenced settlement. This leaves one checkout available during graph I/O.
+
+Native invalidate reports a safe `graph_error` when a configured graph credential cannot be resolved or the graph clear fails. It omits the graph success count in those cases and reports independently completed stores and cross-reference work. Before switching to Native, verify that the live graph credential resolves from the published configuration. A configured graph with an unresolved credential leaves startup recovery pending.
+
+Python dream status returns the stored run options and exposes the saved planner profile and candidates on Rust-written runs, while Rust omits the internal `_admitted_planner` field from public dream responses.
+
 ### #27345 The native Stop asks a model to confirm found work
 
 - `crates/gdaemon/src/hook_fact_reads/stop_confirmation.rs` asks the isolated generation service of #27320, which serve lends to the hook door. It reads the `gobby-tasks.validation` section at each Stop. All candidates and the wait for a CLI slot share one budget: the configured timeout, at most 8 seconds, and never past the hook's own deadline. A reply counts only as exactly a boolean `block` and a string `reason`; any other reply moves on to the next candidate. When no candidate answers, the fast-path verdict stands, as in Python.

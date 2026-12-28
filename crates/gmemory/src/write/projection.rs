@@ -90,7 +90,10 @@ pub(crate) async fn reconcile(
     let Some(snapshot) = Snapshot::of(record) else {
         return;
     };
-    let projector = Projector::new(store);
+    let mut projector = Projector::new(store);
+    if previous.is_some() && !payload_only {
+        projector.resolve_graph(store).await;
+    }
     let previous = previous.cloned();
     let converged = within(
         store.pool(),
@@ -159,7 +162,10 @@ pub(crate) async fn repair_vector(
         return Ok(false);
     }
     let deadline = Instant::now() + IO_BUDGET;
-    match projector.index(&snapshot, false, deadline).await {
+    match projector
+        .index(&mut session, &snapshot, false, deadline)
+        .await
+    {
         (VectorWrite::StoreFailed, _) => return Err(VectorRepairError::Upsert),
         (VectorWrite::Stopped, _) => return Err(VectorRepairError::Backfill),
         (VectorWrite::Written, _) if Instant::now() >= deadline => {
@@ -221,7 +227,8 @@ pub(crate) async fn rebuild_links(store: &MemoryStore, record: &Value) -> Result
 
 /// Remove a superseded memory's projections while it stays hidden.
 pub(crate) async fn purge_hidden(store: &MemoryStore, id: Uuid) {
-    let projector = Projector::new(store);
+    let mut projector = Projector::new(store);
+    projector.resolve_graph(store).await;
     within(store.pool(), id, SUPERSESSION_BUDGET, async move {
         let deadline = Instant::now() + SUPERSESSION_BUDGET;
         let mut session = projector.lock_memory(id, SUPERSESSION_BUDGET).await?;
@@ -254,7 +261,8 @@ pub(crate) async fn purge_hidden(store: &MemoryStore, id: Uuid) {
 /// Remove a deleted memory's projections. If a writer recreated it meanwhile, mark the new row
 /// for repair, because this removal may have taken its vector.
 pub(crate) async fn purge_deleted(store: &MemoryStore, id: Uuid, scope: &Scope) {
-    let projector = Projector::new(store);
+    let mut projector = Projector::new(store);
+    projector.resolve_graph(store).await;
     let scope = scope.clone();
     within(store.pool(), id, IO_BUDGET + SQL_BUDGET, async move {
         projector
@@ -294,7 +302,10 @@ pub(crate) async fn purge_deleted_batch(
     epoch: ConfigEpoch,
     deleted: Vec<(Uuid, Scope)>,
 ) {
-    let projector = Projector::with_settings(store, SearchSettings::from_epoch(epoch));
+    let mut projector = Projector::with_settings(store, SearchSettings::from_epoch(epoch));
+    if !deleted.is_empty() {
+        projector.resolve_graph(store).await;
+    }
     for (id, scope) in deleted {
         projector
             .remove(id, scope, Instant::now() + IO_BUDGET)
@@ -333,6 +344,45 @@ async fn within<T: Send + 'static>(
     }
 }
 
+/// Prove the captured daemon authority before starting an external vector batch.
+pub(crate) async fn write_vector_batch<T: Send + 'static>(
+    pool: &Pool,
+    authority: &FenceCapture,
+    session: Option<&mut DedicatedSession>,
+    deadline: Instant,
+    write: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    // Keep the transaction future out of the surrounding request's stack frame.
+    Box::pin(authority.clone().scope(async {
+        if let Some(session) = session {
+            pool.fenced_transaction_on(session, async |_| Ok::<_, TransactionError>(()))
+                .await
+        } else {
+            pool.fenced_transaction_until(deadline.into(), None, async |_| {
+                Ok::<_, TransactionError>(())
+            })
+            .await
+        }
+    }))
+    .await?;
+    let authority = authority.clone();
+    tokio::task::spawn_blocking(move || {
+        if Instant::now() >= deadline {
+            return Err(StoreError::Projection(
+                "Memory vector write deadline expired",
+            ));
+        }
+        // The blocking worker may have queued since the PostgreSQL proof.
+        if !authority.is_current() {
+            authority.note_refused();
+            return Err(StoreError::Projection("Memory vector write authority lost"));
+        }
+        write()
+    })
+    .await
+    .map_err(|_| StoreError::Projection("Memory vector write failed"))?
+}
+
 enum Serving {
     /// No embedding generation is published to this process.
     Absent,
@@ -343,6 +393,7 @@ enum Serving {
 
 struct Projector {
     pool: Arc<Pool>,
+    authority: FenceCapture,
     qdrant: Option<QdrantConfig>,
     graph: Option<GraphRead>,
     crossref: Option<CrossrefSettings>,
@@ -361,10 +412,20 @@ impl Projector {
         };
         Self {
             pool: store.shared_pool(),
+            authority: store.pool().effective_capture(),
             qdrant: settings.qdrant(),
             graph: settings.graph_store(),
             crossref: settings.crossref(),
             serving,
+        }
+    }
+
+    async fn resolve_graph(&mut self, store: &MemoryStore) {
+        if let Some(graph) = self.graph.take() {
+            match tokio::time::timeout(SQL_BUDGET, graph.resolve(store.family_context())).await {
+                Ok(Ok(graph)) => self.graph = Some(graph),
+                _ => log::warn!("Memory graph cleanup credential unavailable"),
+            }
         }
     }
 
@@ -385,7 +446,9 @@ impl Projector {
         }
 
         let deadline = Instant::now() + IO_BUDGET;
-        let (written, embedding) = self.index(snapshot, payload_only, deadline).await;
+        let (written, embedding) = self
+            .index(&mut session, snapshot, payload_only, deadline)
+            .await;
         let indexed = written == VectorWrite::Written;
         let mut links = None;
         if !payload_only {
@@ -407,6 +470,7 @@ impl Projector {
     /// ended, and the embedding if one was computed.
     async fn index(
         &self,
+        session: &mut DedicatedSession,
         snapshot: &Snapshot,
         payload_only: bool,
         deadline: Instant,
@@ -429,7 +493,7 @@ impl Projector {
             if payload_only {
                 let ids = [id];
                 let written = self
-                    .write_each(targets, deadline, move |collection| {
+                    .write_each(Some(session), targets, deadline, move |collection| {
                         qdrant::set_payload(&qdrant, collection, &ids, &payload).map(drop)
                     })
                     .await;
@@ -441,7 +505,7 @@ impl Projector {
             };
             let vector = embedding.clone();
             let written = self
-                .write_each(targets, deadline, move |collection| {
+                .write_each(Some(session), targets, deadline, move |collection| {
                     let point = UpsertRequest {
                         id: id.clone(),
                         vector: vector.clone(),
@@ -560,7 +624,7 @@ impl Projector {
             match self.targets().await {
                 Ok(targets) => {
                     let ids = [id.to_string()];
-                    self.write_each(targets, deadline, move |collection| {
+                    self.write_each(None, targets, deadline, move |collection| {
                         qdrant::delete_points(&qdrant, collection, &ids)
                     })
                     .await;
@@ -612,37 +676,49 @@ impl Projector {
     /// Run `write` on each collection, checking the lease and the deadline before each one.
     async fn write_each<E>(
         &self,
+        mut session: Option<&mut DedicatedSession>,
         targets: Vec<String>,
         deadline: Instant,
-        write: impl Fn(&str) -> std::result::Result<(), E> + Send + 'static,
+        write: impl Fn(&str) -> std::result::Result<(), E> + Send + Sync + 'static,
     ) -> VectorWrite {
         let lease = match &self.serving {
             Serving::Absent => None,
             Serving::Lost => return VectorWrite::Stopped,
             Serving::Current(serving) => Some(Arc::clone(&serving.lease)),
         };
-        tokio::task::spawn_blocking(move || {
-            for collection in &targets {
-                if lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.assert_serving().is_err())
-                {
-                    log::warn!("Memory vector write stopped: the serving lease was lost");
-                    return VectorWrite::Stopped;
-                }
-                if Instant::now() >= deadline {
-                    log::warn!("Memory vector write stopped: the deadline expired");
-                    return VectorWrite::Stopped;
-                }
-                if write(collection).is_err() {
-                    log::warn!("Memory vector write failed");
-                    return VectorWrite::StoreFailed;
-                }
+        let write = Arc::new(write);
+        for collection in targets {
+            let lease = lease.clone();
+            let write = Arc::clone(&write);
+            let result = write_vector_batch(
+                &self.pool,
+                &self.authority,
+                session.as_deref_mut(),
+                deadline,
+                move || {
+                    if lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.assert_serving().is_err())
+                    {
+                        return Ok(VectorWrite::Stopped);
+                    }
+                    if write(&collection).is_err() {
+                        log::warn!("Memory vector write failed");
+                        return Ok(VectorWrite::StoreFailed);
+                    }
+                    Ok(VectorWrite::Written)
+                },
+            )
+            .await
+            .unwrap_or_else(|_| {
+                log::warn!("Memory vector write stopped before submission");
+                VectorWrite::Stopped
+            });
+            if result != VectorWrite::Written {
+                return result;
             }
-            VectorWrite::Written
-        })
-        .await
-        .unwrap_or(VectorWrite::Stopped)
+        }
+        VectorWrite::Written
     }
 
     /// Hold the memory's advisory lock until the session drops, with no open transaction.

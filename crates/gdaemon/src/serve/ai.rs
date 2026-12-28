@@ -49,6 +49,15 @@ pub(super) fn bind_routes(
 ) -> anyhow::Result<&'static [&'static dyn RouteFamily<FrontDoorState>]> {
     let config = &bootstrap.front_door;
     let mut families = crate::front_door::registry::selectable(Some(pool), home);
+    if let Some(memory) = extensions.get::<crate::mcp::registry_hook::ServeMemory>() {
+        let slot = families
+            .iter_mut()
+            .find(|family| family.name() == "memory")
+            .ok_or_else(|| {
+                anyhow::anyhow!("Memory route installation requires the Memory family slot")
+            })?;
+        *slot = memory.0;
+    }
     let ai_native = config.routes.get("ai") == Some(&RouteBackend::Native);
     let voice_backend = families
         .iter()

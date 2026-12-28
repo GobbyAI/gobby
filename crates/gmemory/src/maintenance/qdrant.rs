@@ -1,12 +1,14 @@
 use std::{
     collections::{BTreeSet, HashSet},
+    future::Future,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gobby_core::{
     config::QdrantConfig,
     embedding_generation::{ProjectionSourceKind, ServingGeneration},
+    postgres_pool::FenceCapture,
     project_fence::ProjectWriteFence,
     qdrant,
 };
@@ -16,6 +18,7 @@ use uuid::Uuid;
 use crate::{
     dream::DreamStoredVectors,
     store::{MemoryStore, Result, StoreError},
+    write::projection::write_vector_batch,
 };
 
 const COLLECTION: &str = "memories";
@@ -28,6 +31,7 @@ pub(super) struct Vectors {
     config: QdrantConfig,
     generation: Arc<ServingGeneration>,
     collection: String,
+    authority: FenceCapture,
 }
 
 impl Vectors {
@@ -51,6 +55,7 @@ impl Vectors {
             config,
             generation,
             collection,
+            authority: store.pool().effective_capture(),
         }))
     }
 
@@ -82,19 +87,26 @@ impl Vectors {
         .await
     }
 
-    pub(super) async fn ensure(&self, store: &MemoryStore, project: Option<Uuid>) -> Result<()> {
-        self.write(store, project, |this| {
-            qdrant::ensure_collection(
-                &this.config,
-                &this.collection,
-                qdrant::VectorCollectionSchema {
-                    size: this.generation.binding.dim as usize,
-                    distance: "Cosine".into(),
-                },
-            )
-            .map(drop)
-            .map_err(|_| FAILED)
-        })
+    pub(super) async fn create_missing(
+        &self,
+        store: &MemoryStore,
+        project: Option<Uuid>,
+    ) -> Result<()> {
+        self.write(
+            store,
+            project,
+            self.write_batch(store, |this| {
+                qdrant::create_collection(
+                    &this.config,
+                    &this.collection,
+                    &qdrant::VectorCollectionSchema {
+                        size: this.generation.binding.dim as usize,
+                        distance: "Cosine".into(),
+                    },
+                )
+                .map_err(|_| FAILED)
+            }),
+        )
         .await
     }
 
@@ -104,20 +116,23 @@ impl Vectors {
         project: Option<Uuid>,
         ids: Vec<String>,
     ) -> Result<()> {
-        self.write(store, project, move |this| {
+        self.write(store, project, async {
             for batch in ids.chunks(SCROLL_PAGE) {
-                this.generation.lease.assert_serving()?;
-                let result = if let Some(project) = project {
-                    let mut filter = project_filter(project);
-                    filter["must"]
-                        .as_array_mut()
-                        .ok_or(FAILED)?
-                        .push(json!({"has_id": batch}));
-                    qdrant::delete_points_by_filter(&this.config, &this.collection, filter)
-                } else {
-                    qdrant::delete_points(&this.config, &this.collection, batch)
-                };
-                result.map_err(|_| FAILED)?;
+                let batch = batch.to_vec();
+                self.write_batch(store, move |this| {
+                    let result = if let Some(project) = project {
+                        let mut filter = project_filter(project);
+                        filter["must"]
+                            .as_array_mut()
+                            .ok_or(FAILED)?
+                            .push(json!({"has_id": batch}));
+                        qdrant::delete_points_by_filter(&this.config, &this.collection, filter)
+                    } else {
+                        qdrant::delete_points(&this.config, &this.collection, &batch)
+                    };
+                    result.map_err(|_| FAILED)
+                })
+                .await?;
             }
             Ok(())
         })
@@ -125,19 +140,27 @@ impl Vectors {
     }
 
     pub(super) async fn clear(&self, store: &MemoryStore, project: Option<Uuid>) -> Result<()> {
-        self.write(store, project, move |this| {
-            let result = if let Some(project) = project {
-                qdrant::delete_points_by_filter(
-                    &this.config,
-                    &this.collection,
-                    project_filter(project),
-                )
-            } else {
-                // Keep the serving collection and its generation identity available for readers.
-                qdrant::delete_points_by_filter(&this.config, &this.collection, json!({"must": []}))
-            };
-            result.map_err(|_| FAILED)
-        })
+        self.write(
+            store,
+            project,
+            self.write_batch(store, move |this| {
+                let result = if let Some(project) = project {
+                    qdrant::delete_points_by_filter(
+                        &this.config,
+                        &this.collection,
+                        project_filter(project),
+                    )
+                } else {
+                    // Keep the serving collection and its generation identity available for readers.
+                    qdrant::delete_points_by_filter(
+                        &this.config,
+                        &this.collection,
+                        json!({"must": []}),
+                    )
+                };
+                result.map_err(|_| FAILED)
+            }),
+        )
         .await
     }
 
@@ -158,15 +181,33 @@ impl Vectors {
         &self,
         store: &MemoryStore,
         project: Option<Uuid>,
-        task: impl FnOnce(Self) -> Result<()> + Send + 'static,
+        operation: impl Future<Output = Result<()>>,
     ) -> Result<()> {
         let fence = ProjectWriteFence::new(store.shared_pool());
-        let operation = self.read(task);
         match project {
             Some(project) => fence.writer(project, operation).await,
             None => fence.global_writer(operation).await,
         }
         .map_err(|_| FAILED)?
+    }
+
+    async fn write_batch(
+        &self,
+        store: &MemoryStore,
+        task: impl FnOnce(Self) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let vectors = self.clone();
+        write_vector_batch(
+            store.pool(),
+            &self.authority,
+            None,
+            Instant::now() + TIMEOUT,
+            move || {
+                vectors.generation.lease.assert_serving()?;
+                task(vectors)
+            },
+        )
+        .await
     }
 
     fn scroll(&self, project: Option<Uuid>) -> Result<BTreeSet<String>> {

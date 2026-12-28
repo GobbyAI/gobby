@@ -85,6 +85,8 @@ pub enum DreamStoreError {
     Database(#[from] tokio_postgres::Error),
     #[error("memory dream row contained invalid JSON")]
     Json(#[from] serde_json::Error),
+    #[error("memory dream planner settings are invalid")]
+    InvalidPlannerSettings,
     #[error("memory dream admission did not converge after 3 attempts")]
     AdmissionRace,
     #[error("offset must be nonnegative and limit must be between 1 and 100")]

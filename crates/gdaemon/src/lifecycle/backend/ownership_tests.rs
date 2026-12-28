@@ -779,6 +779,29 @@ fn start_web_chat_runtime_stays_worker_owned() {
 
 const DREAM_RECONCILE: OwnerKey = OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile);
 
+#[test]
+fn duplicate_memory_recovery_owner_is_refused_before_worker_start() {
+    // front_door.routes.memory and compiled MCP keys select routes and tools.
+    // Neither can supply duplicate owner rows. Inject that inconsistency at the
+    // same ownership seam the supervisor uses before spawning a worker.
+    let row = OwnerRow {
+        family: "memory",
+        cut: active_cut,
+        keys: &[DREAM_RECONCILE],
+    };
+    let duplicate = OwnerRow { ..row };
+    let home = tempfile::tempdir().expect("isolated supervisor home");
+    let refused = rust_mode_supervisor(&home).with_owner_table(
+        &[row, duplicate],
+        &memory_activation(RouteBackend::Native),
+        &FamilyContext::unconfigured(),
+    );
+    match refused {
+        Err(error) => assert!(error.to_string().contains("duplicate key"), "{error}"),
+        Ok(_) => panic!("front_door.routes.memory accepted duplicate recovery owners"),
+    }
+}
+
 fn memory_activation(backend: RouteBackend) -> [ActivationEntry<()>; 1] {
     [ActivationEntry {
         family: &gobby_memory::MEMORY,
