@@ -196,14 +196,7 @@ async fn install_with_processor(
     if let Some(door) = &served.door {
         lifecycle_feeds(ctx, parts, door);
     }
-    if waits && served.door.is_none() {
-        // [`bind`] keeps no door-less composition, so its delivery worker would not last.
-        parts.extensions.insert(WaitsOwner::Unavailable(
-            "coordination waits require a hook door",
-        ));
-    } else {
-        publish_waits(&mut served, parts, hub, waits);
-    }
+    publish_waits(&mut served, parts, hub, waits);
     publish_door(served, parts, native).await;
 }
 

@@ -295,6 +295,31 @@ async fn a_cut_door_without_its_pieces_reports_the_waits_unavailable() -> Result
     Ok(())
 }
 
+#[tokio::test]
+async fn a_cut_door_without_its_inputs_reports_the_waits_unavailable() -> Result<()> {
+    for requested in [false, true] {
+        let home = tempfile::tempdir()?;
+        let wakes = Arc::new(Wakes::default());
+        let mut parts = parts(home.path(), None, Some(&wakes));
+        let idle = Arc::strong_count(&wakes);
+
+        install_with_processor(&FamilyContext::unconfigured(), &mut parts, false, requested).await;
+
+        let refused = match parts.extensions.get::<WaitsOwner>().as_deref() {
+            Some(WaitsOwner::Unavailable(reason)) => Some(*reason),
+            Some(WaitsOwner::Native) => anyhow::bail!("a refused door owns the waits"),
+            None => None,
+        };
+        assert_eq!(
+            refused,
+            requested.then_some("coordination waits require complete hook door inputs")
+        );
+        assert_eq!(Arc::strong_count(&wakes), idle, "no worker started");
+        assert!(parts.extensions.get::<HookDoorHandoff>().is_none());
+    }
+    Ok(())
+}
+
 struct AgentsFamily;
 
 impl RouteFamily<()> for AgentsFamily {
