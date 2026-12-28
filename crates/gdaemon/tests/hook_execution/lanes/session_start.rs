@@ -45,6 +45,7 @@ use crate::hooks_ingress::{
 };
 
 pub(crate) mod admission;
+mod unfinished;
 
 const DEFERRED: &str = "_help_deferred_activation";
 /// The prompt's own deadline: far enough that the blocking budget of 20 seconds, extended
