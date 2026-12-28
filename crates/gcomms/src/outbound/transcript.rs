@@ -13,6 +13,9 @@ const ATTEMPT: &str = "transcript_delivery_attempt";
 const LEASE: &str = "transcript_lease_until";
 const RETRY: &str = "transcript_retry_at";
 const CLAIM: &str = "transcript_claim_id";
+const MANIFEST: &str = "transcript_render_manifest";
+const MANIFEST_VERSION: u64 = 1;
+const PART_IDS: &str = "platform_message_ids";
 
 #[derive(Debug)]
 pub enum Reservation {
@@ -240,28 +243,190 @@ pub enum PartProgress {
 
 /// Renew the current claim for this route and check its rendered payloads.
 pub async fn renew_parts(
-    _: &Pool,
-    _: &CommsMessage,
-    _: Uuid,
-    _: RenderManifest,
+    pool: &Pool,
+    reply: &CommsMessage,
+    claim: Uuid,
+    manifest: RenderManifest,
 ) -> Result<PartProgress, StoreError> {
-    Ok(PartProgress::Unavailable)
+    pool.fenced_transaction(None, async |tx| {
+        let Some(mut stored) = lock_reply(tx, reply.id).await? else {
+            return Ok(PartProgress::Unavailable);
+        };
+        let encoded = json!({
+            "version": MANIFEST_VERSION,
+            "digest": hex::encode(manifest.digest),
+            "part_count": manifest.part_count,
+        });
+        let confirmed = confirmed_prefix(&stored, manifest.part_count)
+            .filter(|ids| {
+                stored
+                    .metadata_json
+                    .get(MANIFEST)
+                    .map_or_else(|| ids.is_empty(), |previous| previous == &encoded)
+            })
+            .map(<[Value]>::len);
+        let (write, progress) = if let Some(confirmed) = confirmed {
+            stored.metadata_json[MANIFEST] = encoded;
+            (PartWrite::Pending, PartProgress::Ready { confirmed })
+        } else {
+            (PartWrite::Incompatible, PartProgress::Incompatible)
+        };
+        let updated = write_parts(tx, reply, claim, stored.metadata_json, write).await?;
+        Ok(if updated {
+            progress
+        } else {
+            PartProgress::Unavailable
+        })
+    })
+    .await
 }
 
 /// Record one confirmed Telegram part at the end of the durable prefix.
 pub async fn checkpoint_part(
-    _: &Pool,
-    _: &CommsMessage,
-    _: Uuid,
-    _: usize,
-    _: &str,
+    pool: &Pool,
+    reply: &CommsMessage,
+    claim: Uuid,
+    index: usize,
+    part_id: &str,
 ) -> Result<bool, StoreError> {
-    Ok(false)
+    if !valid_part_id(part_id) {
+        return Ok(false);
+    }
+    pool.fenced_transaction(None, async |tx| {
+        let Some(mut stored) = lock_reply(tx, reply.id).await? else {
+            return Ok(false);
+        };
+        let Some(part_count) = stored_part_count(&stored) else {
+            return Ok(false);
+        };
+        let Some(prefix) = confirmed_prefix(&stored, part_count) else {
+            return Ok(false);
+        };
+        if prefix.len() != index || index >= part_count {
+            return Ok(false);
+        }
+        let mut ids = prefix.to_vec();
+        ids.push(json!(part_id));
+        stored.metadata_json[PART_IDS] = Value::Array(ids);
+        write_parts(tx, reply, claim, stored.metadata_json, PartWrite::Pending).await
+    })
+    .await
 }
 
 /// Publish the original root once every part is confirmed.
-pub async fn finish_parts(_: &Pool, _: &CommsMessage, _: Uuid) -> Result<bool, StoreError> {
-    Ok(false)
+pub async fn finish_parts(
+    pool: &Pool,
+    reply: &CommsMessage,
+    claim: Uuid,
+) -> Result<bool, StoreError> {
+    pool.fenced_transaction(None, async |tx| {
+        let Some(stored) = lock_reply(tx, reply.id).await? else {
+            return Ok(false);
+        };
+        let Some(part_count) = stored_part_count(&stored) else {
+            return Ok(false);
+        };
+        let Some(root) = confirmed_prefix(&stored, part_count)
+            .filter(|ids| ids.len() == part_count)
+            .and_then(|ids| ids.first())
+            .and_then(Value::as_str)
+        else {
+            return Ok(false);
+        };
+        let root = root.to_owned();
+        write_parts(
+            tx,
+            reply,
+            claim,
+            stored.metadata_json,
+            PartWrite::Sent(&root),
+        )
+        .await
+    })
+    .await
+}
+
+fn stored_part_count(row: &CommsMessage) -> Option<usize> {
+    let manifest = &row.metadata_json[MANIFEST];
+    if manifest["version"].as_u64()? != MANIFEST_VERSION {
+        return None;
+    }
+    hex::decode_to_slice(manifest["digest"].as_str()?, &mut [0; 32]).ok()?;
+    usize::try_from(manifest["part_count"].as_u64()?).ok()
+}
+
+fn confirmed_prefix(row: &CommsMessage, part_count: usize) -> Option<&[Value]> {
+    if part_count == 0 || row.platform_message_id.is_some() {
+        return None;
+    }
+    let ids = match row.metadata_json.get(PART_IDS) {
+        None => return Some(&[]),
+        Some(ids) => ids.as_array()?,
+    };
+    (ids.len() <= part_count && ids.iter().all(|id| id.as_str().is_some_and(valid_part_id)))
+        .then_some(ids.as_slice())
+}
+
+fn valid_part_id(id: &str) -> bool {
+    id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|id| id > 0)
+}
+
+enum PartWrite<'a> {
+    Pending,
+    Sent(&'a str),
+    Incompatible,
+}
+
+/// Apply a change computed from the locked row, with the live claim and route checked by the write.
+async fn write_parts(
+    tx: &Transaction<'_>,
+    reply: &CommsMessage,
+    claim: Uuid,
+    mut metadata: Value,
+    write: PartWrite<'_>,
+) -> Result<bool, StoreError> {
+    let (status, error, root) = match write {
+        PartWrite::Pending => ("pending", None, None),
+        PartWrite::Sent(root) => ("sent", None, Some(root)),
+        PartWrite::Incompatible => {
+            metadata[ATTEMPT] = json!(MAX_ATTEMPTS);
+            (
+                "failed",
+                Some("Transcript render does not match its confirmed parts"),
+                None,
+            )
+        }
+    };
+    if status != "pending" {
+        metadata[LEASE] = json!(0);
+        metadata[RETRY] = json!(0);
+        if let Some(metadata) = metadata.as_object_mut() {
+            metadata.remove(CLAIM);
+        }
+    }
+    let changed = tx.execute(
+        "UPDATE comms_messages SET status = $10, error = $11, \
+            platform_message_id = COALESCE($12::text, platform_message_id), \
+            metadata_json = CASE WHEN $10 = 'pending' THEN $9::jsonb || jsonb_build_object(\
+                'transcript_lease_until', extract(epoch FROM clock_timestamp())::double precision \
+                    + $13::double precision) \
+              ELSE $9::jsonb END \
+         WHERE id = $1 AND channel_id = $2 AND platform_thread_id IS NOT DISTINCT FROM $3 \
+           AND session_id IS NOT DISTINCT FROM $4 AND direction = 'outbound' AND status = 'pending' \
+           AND metadata_json->'platform_destination' IS NOT DISTINCT FROM $5::jsonb \
+           AND metadata_json->'transcript_claim_id' = to_jsonb($6::uuid) \
+           AND metadata_json->'transcript_delivery_attempt' = to_jsonb($7::bigint) \
+           AND metadata_json->'transcript_message_id' = $8::jsonb \
+           AND CASE WHEN jsonb_typeof(metadata_json->'transcript_lease_until') = 'number' \
+                THEN (metadata_json->>'transcript_lease_until')::numeric > extract(epoch FROM clock_timestamp()) \
+                ELSE FALSE END",
+        &[
+            &reply.id, &reply.channel_id, &reply.platform_thread_id, &reply.session_id,
+            &reply.metadata_json.get("platform_destination"), &claim, &attempt(reply),
+            &reply.metadata_json["transcript_message_id"], &metadata, &status, &error, &root, &LEASE_SECONDS,
+        ],
+    ).await?;
+    Ok(changed == 1)
 }
 
 pub async fn retryable(pool: &Pool, session: Uuid) -> Result<Vec<CommsMessage>, StoreError> {
