@@ -12,7 +12,6 @@ use gobby_chat::resume_read::{
 };
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_core::admission::{self, Admission, Caller};
-use gobby_core::config::exact_key_default;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::ConfigEpoch;
 use gobby_core::machine::read_local_machine_id;

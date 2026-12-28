@@ -157,6 +157,8 @@ impl ChatSandbox {
             credential_authority_roots: self.credential_authority_roots.clone(),
             operator_bootstrap: operator_bootstrap_path().map_err(|_| unavailable())?,
             env,
+            // The Chat request carries a composed environment with no separate overrides.
+            explicit_provider_controls: BTreeMap::new(),
             provider_executable: Some(executable),
             allow_run_unix_sockets: false,
             daemon_port: request.daemon_port,
