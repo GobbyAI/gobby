@@ -189,7 +189,7 @@ async fn restore_help_matches_python_and_the_group_lists_restore() {
     let group = sessions::run(&["--help".into()], cwd.path(), &client).await;
     assert!(
         group.stdout.contains(
-            "\n  list                 List sessions with optional filtering.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 "
+            "\n  list                 List sessions with optional filtering.\n  messages             Show messages for a session.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 "
         ),
         "{}",
         group.stdout
