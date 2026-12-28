@@ -1,8 +1,8 @@
 //! A queued session end whose transcript flush or count does not finish (#27453).
 //!
-//! The replay cuts an end at its time limit. By then the session's status is written, so the next
-//! pass archives the end and the run is never settled. Both waits therefore end early enough for
-//! the rest of the end, and a count that was cut says nothing about the run's activity.
+//! The replay bounds both transcript waits so it can settle the run. If the replay deadline
+//! interrupts post-commit cleanup, the next pass finishes the recorded end without counting again.
+//! A count that was cut says nothing about the run's activity.
 
 use std::time::Instant;
 
@@ -62,6 +62,29 @@ async fn lifetime(
     hangs: Hangs,
     reserve: Option<f64>,
 ) -> anyhow::Result<(Lifetime, Option<ExchangeDriver>)> {
+    let (handles, processor, driver) = lifetime_parts(fixture, hangs, reserve).await?;
+    let hold = hangs.count.then_some(Hold::Count);
+    let lifetime = Lifetime::over(fixture, hold, handles, processor)?;
+    Ok((lifetime, driver))
+}
+
+async fn queued_lifetime(
+    fixture: &Fixture,
+    hangs: Hangs,
+    reserve: Option<f64>,
+) -> anyhow::Result<(Lifetime, Option<ExchangeDriver>)> {
+    bind_replay_pane(fixture).await?;
+    let (handles, processor, driver) = lifetime_parts(fixture, hangs, reserve).await?;
+    let hold = hangs.count.then_some(Hold::Count);
+    let lifetime = dead_replay_lifetime(fixture, hold, handles, processor)?;
+    Ok((lifetime, driver))
+}
+
+async fn lifetime_parts(
+    fixture: &Fixture,
+    hangs: Hangs,
+    reserve: Option<f64>,
+) -> anyhow::Result<(LaneHandles, Option<Arc<Processor>>, Option<ExchangeDriver>)> {
     let mut handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
     if let Some(reserve) = reserve {
         handles.config = config_channel(ConfigEpoch {
@@ -84,9 +107,7 @@ async fn lifetime(
         live_message(&own, &fixture.homes).await?;
         (processor, driver) = (Some(own), Some(silent));
     }
-    let hold = hangs.count.then_some(Hold::Count);
-    let lifetime = Lifetime::over(fixture, hold, handles, processor)?;
-    Ok((lifetime, driver))
+    Ok((handles, processor, driver))
 }
 
 /// A managed run whose end has everything to clean up. `activity` is what its rows count.
@@ -145,19 +166,43 @@ fn logged(logs: &tempfile::NamedTempFile) -> anyhow::Result<String> {
     Ok(logs)
 }
 
-/// One pass settles the queued end whole, with one warning for each wait that was cut. Answers the
-/// run's row.
-async fn settles_in_one_pass(
+/// The first pass settles the run. One later pass may finish durable cleanup for a cut wait.
+/// Check one warning per cut wait and return the settled run.
+async fn settles_after_bounded_waits(
     fixture: &Fixture,
     hangs: Hangs,
     reserve: Option<f64>,
 ) -> anyhow::Result<Value> {
     let logs = logs()?;
     let queued = spool(fixture)?;
-    let (lifetime, _driver) = lifetime(fixture, hangs, reserve).await?;
-    let pass = lifetime.pass().await?;
+    let (lifetime, _driver) = queued_lifetime(fixture, hangs, reserve).await?;
+    let first = lifetime.pass().await?;
+    let committed_run = if (hangs.flush || hangs.count) && first == (0, 1) {
+        assert!(queued.exists(), "the original end remains queued");
+        let committed = rows(fixture).await?;
+        assert_eq!(committed["session"]["status"], "expired");
+        assert_eq!(
+            committed["session"]["pending_session_end"]["spool_key"],
+            ENVELOPE
+        );
+        assert!(matches!(
+            committed["run"]["status"].as_str(),
+            Some("success" | "error")
+        ));
+        Some(committed["run"].clone())
+    } else {
+        assert_eq!(first, (1, 0), "the first pass settles the end");
+        None
+    };
+    if committed_run.is_some() {
+        assert_eq!(
+            lifetime.pass().await?,
+            (1, 0),
+            "one more pass finishes cleanup"
+        );
+    }
     let logs = logged(&logs)?;
-    assert_eq!(pass, (1, 0), "one pass settles the end");
+    assert_eq!(lifetime.end.decisions_started.load(Ordering::Relaxed), 1);
     assert!(!queued.exists());
     assert!(
         !inbox(fixture).join("quarantine").exists(),
@@ -166,6 +211,21 @@ async fn settles_in_one_pass(
 
     let settled = rows(fixture).await?;
     assert_eq!(settled["session"]["status"], "expired");
+    assert_eq!(settled["session"]["pending_session_end"], Value::Null);
+    if let Some(run) = committed_run {
+        for field in [
+            "status",
+            "result",
+            "error",
+            "tool_calls_count",
+            "turns_used",
+        ] {
+            assert_eq!(
+                settled["run"][field], run[field],
+                "cleanup preserves {field}"
+            );
+        }
+    }
     assert_eq!(settled["task"]["labels"], json!(["retained"]));
     assert_eq!(fixture.steps(SESSION).await?, 0);
     assert!(fixture.variables().await?[EPIC].is_null());
@@ -196,7 +256,7 @@ fn error(run: &Value) -> &str {
 fn a_queued_end_settles_its_run_and_cleans_up() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, true, Some("done")).await?;
-        let run = settles_in_one_pass(&fixture, Hangs::default(), None).await?;
+        let run = settles_after_bounded_waits(&fixture, Hangs::default(), None).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
@@ -204,10 +264,10 @@ fn a_queued_end_settles_its_run_and_cleans_up() -> anyhow::Result<()> {
 
 /// RED: the replay is cut in the count.
 #[test]
-fn a_queued_end_whose_count_hangs_settles_in_one_pass() -> anyhow::Result<()> {
+fn a_queued_end_whose_count_hangs_still_settles() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, true, Some("done")).await?;
-        let run = settles_in_one_pass(&fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
+        let run = settles_after_bounded_waits(&fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
@@ -220,7 +280,7 @@ fn a_queued_end_whose_flush_hangs_still_counts_the_transcript() -> anyhow::Resul
     run(async |fixture| {
         seed(&fixture, false, None).await?;
         // Shorter than OUTCOME_RESERVE: here the count must still finish before the cutoff.
-        let run = settles_in_one_pass(&fixture, FLUSH, Some(3.0)).await?;
+        let run = settles_after_bounded_waits(&fixture, FLUSH, Some(3.0)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
@@ -228,10 +288,10 @@ fn a_queued_end_whose_flush_hangs_still_counts_the_transcript() -> anyhow::Resul
 
 /// RED: the replay is cut in the flush. The two waits share one end.
 #[test]
-fn a_queued_end_whose_flush_and_count_hang_settles_in_one_pass() -> anyhow::Result<()> {
+fn a_queued_end_whose_flush_and_count_hang_still_settles() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, true, Some("done")).await?;
-        let run = settles_in_one_pass(&fixture, BOTH, Some(OUTCOME_RESERVE)).await?;
+        let run = settles_after_bounded_waits(&fixture, BOTH, Some(OUTCOME_RESERVE)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
@@ -243,7 +303,7 @@ fn a_queued_end_whose_flush_and_count_hang_settles_in_one_pass() -> anyhow::Resu
 fn a_reserve_of_the_whole_budget_leaves_the_end_its_time() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, true, Some("done")).await?;
-        let run = settles_in_one_pass(&fixture, BOTH, Some(WHOLE_BUDGET)).await?;
+        let run = settles_after_bounded_waits(&fixture, BOTH, Some(WHOLE_BUDGET)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
@@ -254,7 +314,7 @@ fn a_reserve_of_the_whole_budget_leaves_the_end_its_time() -> anyhow::Result<()>
 fn a_cut_count_completes_a_run_that_left_a_result() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, false, Some("done")).await?;
-        let run = settles_in_one_pass(&fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
+        let run = settles_after_bounded_waits(&fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
         assert_eq!(run["status"], "success", "{run}");
         assert_eq!(run["result"], "done", "{run}");
         assert_eq!(run["tool_calls_count"], 0, "{run}");
@@ -264,8 +324,7 @@ fn a_cut_count_completes_a_run_that_left_a_result() -> anyhow::Result<()> {
 }
 
 async fn fails_with_activity_unknown(fixture: &Fixture, text: Option<&str>) -> anyhow::Result<()> {
-    seed(fixture, false, text).await?;
-    let run = settles_in_one_pass(fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
+    let run = settles_after_bounded_waits(fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
     assert_eq!(run["status"], "error", "{run}");
     let error = error(&run);
     assert!(error.contains("could not be counted in time"), "{error}");
@@ -280,13 +339,20 @@ async fn fails_with_activity_unknown(fixture: &Fixture, text: Option<&str>) -> a
 /// RED: the replay is cut in the count.
 #[test]
 fn a_cut_count_fails_a_run_without_a_result_as_unknown() -> anyhow::Result<()> {
-    run(async |fixture| fails_with_activity_unknown(&fixture, None).await)
+    run(async |fixture| {
+        seed(&fixture, false, None).await?;
+        fails_with_activity_unknown(&fixture, None).await
+    })
 }
 
 /// RED: the replay is cut in the count. An auth prompt is no result.
 #[test]
 fn a_cut_count_fails_a_run_at_an_auth_prompt_as_unknown() -> anyhow::Result<()> {
-    run(async |fixture| fails_with_activity_unknown(&fixture, Some("Please run /login")).await)
+    run(async |fixture| {
+        let prompt = Some("Please run /login");
+        seed(&fixture, false, prompt).await?;
+        fails_with_activity_unknown(&fixture, prompt).await
+    })
 }
 
 /// Control: the transcript holds no answer, and the count says so. The result text changes nothing.
@@ -294,7 +360,7 @@ fn a_cut_count_fails_a_run_at_an_auth_prompt_as_unknown() -> anyhow::Result<()> 
 fn a_finished_count_of_nothing_still_fails_the_run() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, false, Some("done")).await?;
-        let run = settles_in_one_pass(&fixture, Hangs::default(), None).await?;
+        let run = settles_after_bounded_waits(&fixture, Hangs::default(), None).await?;
         assert_eq!(run["status"], "error", "{run}");
         assert!(error(&run).starts_with(NO_ACTIVITY), "{run}");
         Ok(())
@@ -314,7 +380,7 @@ fn an_unreadable_transcript_still_fails_a_replayed_run() -> anyhow::Result<()> {
         )?;
         let logs = logs()?;
         spool(&fixture)?;
-        let (lifetime, _driver) = lifetime(&fixture, Hangs::default(), None).await?;
+        let (lifetime, _driver) = queued_lifetime(&fixture, Hangs::default(), None).await?;
         let pass = lifetime.pass().await?;
         logged(&logs)?;
         assert_eq!(pass, (1, 0));

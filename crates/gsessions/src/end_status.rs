@@ -72,13 +72,36 @@ pub async fn end_session_status_in(
         .acquire_lock(&SessionVariableMutation { session_id })
         .await
         .map_err(unwritten)?;
+    end_session_status_locked_in(transaction, session_id, scope, disposition, sink)
+        .await
+        .map_err(|error| match error {
+            EndStatusError::Transition(error) => error,
+            EndStatusError::Transaction(error) => unwritten(error),
+        })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EndStatusError {
+    #[error(transparent)]
+    Transaction(#[from] TransactionError),
+    #[error(transparent)]
+    Transition(#[from] DomainError),
+}
+
+/// Write an end after the caller has acquired the session's variable lock.
+pub async fn end_session_status_locked_in(
+    transaction: &Transaction<'_>,
+    session_id: Uuid,
+    scope: HookMutationScope,
+    disposition: EndDisposition,
+    sink: StatusSink,
+) -> Result<EndStatusOutcome, EndStatusError> {
     let current = session_rows(
         transaction,
         SessionSelector::SessionIds(&[session_id]),
         RowLock::ForUpdate,
     )
-    .await
-    .map_err(unwritten)?
+    .await?
     .pop();
     let Some(current) = current.filter(|row| scope.matches(row)) else {
         return Ok(EndStatusOutcome::NotFoundInScope);
@@ -110,12 +133,8 @@ pub async fn end_session_status_in(
             "UPDATE sessions SET status = $2, updated_at = $3 WHERE id = $1",
             &[&session_id, &status, &now],
         )
-        .await
-        .map_err(unwritten)?;
-    let Some(row) = session_row(transaction, session_id)
-        .await
-        .map_err(unwritten)?
-    else {
+        .await?;
+    let Some(row) = session_row(transaction, session_id).await? else {
         return Ok(EndStatusOutcome::NotFoundInScope);
     };
     dispatch_after_commit(

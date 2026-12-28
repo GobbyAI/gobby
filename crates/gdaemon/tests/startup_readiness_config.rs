@@ -21,6 +21,7 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_daemon::lifecycle::worker_queue::{CAPACITY_KEY as QUEUE_KEY, QueueCapacity};
 use gobby_daemon::startup::readiness::{
     ProbeError, ProductionProbes, ReadinessConfig, ReadinessConfigReader, ReadinessProbes,
     RedactedSecret, StoredConfigReader, run_readiness, run_readiness_with_deadline,
@@ -100,6 +101,39 @@ fn put(client: &mut postgres::Client, key: &str, raw: &str) -> Result<()> {
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
         &[&key, &raw],
     )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_stored_worker_queue_size_is_taken_at_start() -> Result<()> {
+    let Some(run) = run_database() else {
+        return Ok(());
+    };
+    let home = home(Kek::Vector);
+    let mut client = seeded(&run, &[(QUEUE_KEY, "6")])?;
+    let capacity = QueueCapacity::default();
+    let reader = reader(run.url(), home.path()).with_queue_capacity(capacity.clone());
+    block_on(reader.read())?;
+    assert_eq!(capacity.get(), 6);
+
+    for raw in ["0", "65", "-1", "\"4\""] {
+        put(&mut client, QUEUE_KEY, raw)?;
+        let fresh = QueueCapacity::default();
+        let refused = block_on(
+            self::reader(run.url(), home.path())
+                .with_queue_capacity(fresh)
+                .read(),
+        );
+        assert_eq!(
+            failure(&refused).as_deref(),
+            Some(
+                "Invalid worker setting python_worker.queue_capacity: \
+                 use a whole number from 1 to 64"
+            ),
+            "{raw}"
+        );
+    }
     Ok(())
 }
 

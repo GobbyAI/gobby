@@ -22,6 +22,8 @@ CLI AI capability config resolves from daemon-served grant-backed keys. There is
 
 The daemon does not accept `ai.text_generate.*` writes in `config_store`; daemon text generation resolves providers from the daemon runtime config instead. Named endpoints live under `ai.generation.endpoints.<name>` and are selected with providers such as `endpoint:lm-studio`. The removed `ai.generation.local.*` namespace and `local:` selectors are rejected.
 
+Plain HTTP to a private model endpoint lets others on that network read your API key and prompts.
+
 Daemon-side transports are implementation details behind a capability binding. `openai_compatible_http` means the daemon proxies to an OpenAI-compatible endpoint. `daemon_native` is reserved for daemon-native implementations. For audio, `voice.openai_compatible_audio` is a list of bindings with unique provider IDs. Each binding has `provider`, `url`, `model`, optional `api_key`, `timeout_seconds`, `transcription_enabled`, and `translation_enabled`; see `OpenAICompatibleAudioBindingConfig` in `src/gobby/config/voice.py`.
 
 ## Capability Status Routes

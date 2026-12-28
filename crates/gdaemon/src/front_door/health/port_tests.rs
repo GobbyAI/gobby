@@ -285,7 +285,7 @@ async fn native_health_port_matches_ready_and_degraded_python_fields_for_each_ca
         })),
         "install_dir": install_dir,
         "restart_recovery_pending": false,
-        "gdaemon": {"admission": fixture.admission_report(), "degraded": []},
+        "gdaemon": {"admission": fixture.admission_report(), "degraded": [], "periodic": null},
     });
 
     fixture.wait_for_stamp(&expected["hook_runtime"]).await;
@@ -361,22 +361,22 @@ async fn native_health_port_reports_standby_and_lost_lease_as_unavailable() {
         let response = fixture
             .health(&door, false, StatusCode::SERVICE_UNAVAILABLE)
             .await;
+        let report = fixture.admission_report();
         #[cfg(unix)]
         let expected = json!({
             "error": "standby",
             "status": "unavailable",
             "state": "standby",
             "backend": {"state": "standby", "target": TARGET, "wait": WAIT},
+            "gdaemon": {"admission": report, "degraded": [], "periodic": null},
         });
-        #[cfg(windows)]
-        let report = fixture.admission_report();
         #[cfg(windows)]
         let expected = json!({
             "status": "unavailable",
             "backend": {
                 "state": "starting", "target": TARGET, "wait": WAIT, "admission": report,
             },
-            "gdaemon": {"admission": report, "degraded": []},
+            "gdaemon": {"admission": report, "degraded": [], "periodic": null},
         });
         assert_eq!(
             response, expected,

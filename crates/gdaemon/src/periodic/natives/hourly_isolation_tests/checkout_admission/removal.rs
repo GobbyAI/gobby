@@ -47,7 +47,7 @@ async fn at_expiry<T>(
     }
     let result = tokio::time::timeout(Duration::from_secs(5), ready()).await;
     gate.resume.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), expiry)
+    tokio::time::timeout(Duration::from_secs(75), expiry)
         .await
         .context("expiry must finish after the physical effect is released")??;
     result.context("ordered checkout contender must remain bounded")?

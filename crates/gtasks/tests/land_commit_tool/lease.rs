@@ -62,10 +62,18 @@ async fn worktree(world: &World, task: &Task, branch: &str) -> Result<String> {
         .execute(
             "INSERT INTO worktrees
                 (id, project_id, machine_id, task_id, branch_name, worktree_path, base_branch,
-                 status)
+                 status, base_commit_sha)
              VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4::text::uuid, $5, $6,
-                     'trunk', 'active')",
-            &[&id, &PROJECT, &MACHINE, &task.id, &branch, &path],
+                     'trunk', 'active', $7)",
+            &[
+                &id,
+                &PROJECT,
+                &MACHINE,
+                &task.id,
+                &branch,
+                &path,
+                &world.base,
+            ],
         )
         .await?;
     Ok(id)
@@ -216,12 +224,14 @@ fn process_alive(pid: u32) -> Result<bool> {
 
 fn runtime_teardown_during_reference_transaction(phase: &str) -> Result<()> {
     with_database_url(async |client, url| {
-        let world = World::new(client, &url).await?;
+        let world = World::new(client, &url, CheckoutExpiryOwner::Native).await?;
         let sha = world.candidate("lane", &[("docs/lane.md", "x\n")], &world.base)?;
         let task = world.task(&[&sha]).await?;
         let barrier = RefBarrier::install(&world, phase)?;
         let old_pool = Arc::new(pool(&url)?.with_fence(WriteFence::new(LEASE, 1)));
         let services = LandCandidateServices {
+            config: tokio::sync::watch::channel(gobby_core::family::ConfigEpoch::unpublished()).1,
+            checkout_expiry_owner: CheckoutExpiryOwner::Native,
             git: Arc::new(DaemonGit::with_environment([
                 ("PATH", "/usr/bin:/bin"),
                 ("HOME", world.temp.0.to_str().context("UTF-8")?),
@@ -535,23 +545,24 @@ fn a_landing_finishes_when_its_caller_goes_away() -> Result<()> {
         tokio::select! {
             answer = world.land(&task, &sha) => bail!("answered before git merge: {answer:?}"),
             waited = tokio::time::timeout(Duration::from_secs(20), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(10));
                 while !reached.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    poll.tick().await;
                 }
             }) => waited.context("the landing never ran git merge")?,
         }
 
         // The call is dropped here, with Git still running.
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let held = !world.lock().await?;
         fs::write(&go, "")?;
         ensure!(held, "the dropped call gave its lock back");
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !world.lock().await? {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            anyhow::Ok(())
-        })
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            world.client.query_one(
+                "SELECT pg_advisory_lock(hashtext($1))",
+                &[&format!("main_checkout_landing:{PROJECT}")],
+            ),
+        )
         .await
         .context("the landing never ended")??;
 

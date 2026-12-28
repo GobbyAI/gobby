@@ -35,6 +35,19 @@ impl Pool {
 }
 
 impl DedicatedSession {
+    /// Lock rows for an external effect without holding the deployment lock across I/O.
+    /// Check the external authority on the transaction after locking the rows. Persist any
+    /// resulting database changes in a separate fenced transaction.
+    pub async fn external_work_transaction(
+        &mut self,
+    ) -> Result<deadpool_postgres::Transaction<'_>, Error> {
+        self.client_mut()
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .await
+    }
+
     pub(crate) fn cancel_token(&self) -> tokio_postgres::CancelToken {
         self.client().cancel_token()
     }

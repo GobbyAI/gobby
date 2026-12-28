@@ -43,12 +43,41 @@ impl Pool {
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
+        self.fenced_transaction_on_with_deadline(session, None, f)
+            .await
+    }
+
+    /// Run a fenced transaction on an existing dedicated session with an absolute deadline.
+    pub async fn fenced_transaction_on_until<T, E, F>(
+        &self,
+        session: &mut DedicatedSession,
+        deadline: Instant,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.fenced_transaction_on_with_deadline(session, Some(deadline), f)
+            .await
+    }
+
+    async fn fenced_transaction_on_with_deadline<T, E, F>(
+        &self,
+        session: &mut DedicatedSession,
+        deadline: Option<Instant>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
         let fence = self.bound_fence(true)?;
-        let turn = self.limited_turn()?;
+        let (turn, deadline) = self.turn(deadline)?;
         let limit = turn.deadline();
         let terms = Terms {
             local: None,
-            deadline: limit,
+            deadline,
             limit,
             finalization: None,
             fence,

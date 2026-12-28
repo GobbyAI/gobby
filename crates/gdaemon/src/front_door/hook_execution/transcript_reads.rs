@@ -1,5 +1,4 @@
-//! The files a delivery's adapter may read: a saved Claude result, a Grok overflow file and a
-//! Droid or AGY transcript. Each is read only for a session the delivery has proven.
+//! Admission and read budgets for provider transcripts and saved tool results.
 
 use std::io::{self, ErrorKind};
 use std::path::{Component, PathBuf};
@@ -19,15 +18,12 @@ use serde_json::Value;
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
-use super::binding_reads::{bound_session, proven_session};
-use super::steps::{GrokOverflow, TranscriptRead};
-use super::{AgyBrainRoot, ClaudeProjectsRoot, DroidSessionsRoot, GrokSessionsRoot, HookExecution};
 use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
 
-/// The answer that leaves a saved result's notice as it arrived.
-pub(super) fn refused_read() -> io::Error {
-    ErrorKind::PermissionDenied.into()
-}
+use super::HookExecution;
+use super::binding_reads::{bound_session, proven_session};
+use super::ports::{AgyBrainRoot, ClaudeProjectsRoot, DroidSessionsRoot, GrokSessionsRoot};
+use super::steps::{GrokOverflow, TranscriptRead};
 
 impl HookExecution {
     /// The saved result a local post-tool delivery's notice names, read on the blocking pool
@@ -182,4 +178,9 @@ impl HookExecution {
             permit,
         ))
     }
+}
+
+/// The answer that leaves a saved result's notice as it arrived.
+pub(super) fn refused_read() -> io::Error {
+    ErrorKind::PermissionDenied.into()
 }

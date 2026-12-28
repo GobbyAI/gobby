@@ -40,7 +40,7 @@ use gobby_terminals::WorkspaceRead;
 use gobby_workflows::engine::driver::AdmissionRelease;
 use gobby_workflows::engine::eval_context::RuleConfig;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -51,7 +51,6 @@ use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 mod answer;
 mod archived_call;
 mod binding_reads;
-mod delivery_reads;
 mod failures;
 pub mod lanes;
 mod lifecycle_route;
@@ -63,11 +62,11 @@ mod replay_evidence;
 mod run_session;
 mod session_claim;
 mod steps;
+mod transcript_reads;
 mod window_notice;
 
 use answer::{LaneHold, broadcast};
 use binding_reads::bound_session;
-use delivery_reads::refused_read;
 pub use failures::project_error;
 use failures::{NO_ANSWER, answered, failed, failed_pass, registration_error, unavailable};
 use lanes::{ClearScan, LaneHandles, Lanes, SweepMode};
@@ -81,6 +80,7 @@ use replay::Detached;
 use session_claim::{Attribution, HookCaller, ProvenClaim, attributed_session, claim};
 pub(super) use steps::row_binding;
 use steps::{CodexReads, Translator, bare, forces_continue};
+use transcript_reads::refused_read;
 
 /// The adapter execution binding over the daemon's handles.
 pub struct HookExecution {
@@ -96,8 +96,14 @@ struct DoorLanes {
     manager: HookManager,
 }
 
-fn build_lanes(handles: &LaneHandles, labels: Option<Arc<WorkspaceRead>>) -> Lanes {
-    Lanes::build(handles.clone(), None).announcing_labels(labels)
+fn build_lanes(
+    handles: &LaneHandles,
+    labels: Option<Arc<WorkspaceRead>>,
+    launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
+) -> Lanes {
+    Lanes::build(handles.clone(), None)
+        .announcing_labels(labels)
+        .with_launch_attention(launch_attention)
 }
 
 /// Registers the door's lanes during serve startup when native processor ownership is selected.
@@ -109,7 +115,7 @@ pub(crate) fn registered_processor(
         let handles = extensions
             .get::<LaneHandles>()
             .ok_or("missing processor ports")?;
-        let lanes = build_lanes(&handles, extensions.get());
+        let lanes = build_lanes(&handles, extensions.get(), extensions.get());
         extensions.insert(lanes);
     }
     let lanes = extensions.get::<Lanes>().ok_or("missing processor lanes")?;
@@ -169,7 +175,11 @@ impl HookExecution {
             None => {
                 let handles = self.context.extension::<LaneHandles>()?;
                 return Some(self.door.get_or_init(|| DoorLanes {
-                    lanes: Arc::new(build_lanes(&handles, self.context.extension())),
+                    lanes: Arc::new(build_lanes(
+                        &handles,
+                        self.context.extension(),
+                        self.context.extension(),
+                    )),
                     manager: HookManager::default(),
                 }));
             }
@@ -329,6 +339,7 @@ impl HookExecution {
         // Python lets a replayed hook's rules call (recorded difference).
         let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
         let mut seat = None;
+        let mut launch_run = None;
         let scan = ClearScan::default();
         let Attribution {
             session: platform_session_id,
@@ -344,6 +355,25 @@ impl HookExecution {
                 let header = platform_session_id.as_deref();
                 let moved =
                     run_session::admit(&pool, &rows, &caller, agent, header, &envelope).await?;
+                if scope == EpochScope::Local
+                    && !replayed
+                    && peer.is_some()
+                    && moved.is_none()
+                    && crate::hook_inbox_drain::provider_session_id(Some(&envelope.input_data))
+                        .is_some()
+                {
+                    // Run admission has checked the named provider conversation against the
+                    // verified capability. A header without that capability contributes nothing.
+                    launch_run = agent.and_then(|claims| {
+                        Some(replay_evidence::AdmittedLaunchRun {
+                            run: claims.agent_run_id.as_ref()?.parse().ok()?,
+                            session: claims.session_id.parse().ok()?,
+                            machine: claims.machine_id.parse().ok()?,
+                            project: claims.project_id.parse().ok()?,
+                            source: envelope.source.clone(),
+                        })
+                    });
+                }
                 // Only Claude's compact start is held, under its conversation.
                 if let Some(moved) = moved
                     && kind == AdapterKind::ClaudeCode
@@ -459,6 +489,16 @@ impl HookExecution {
         .ok()
         .flatten();
         let (transcript, transcript_permit) = transcript.unzip();
+        let mut delivery_caller =
+            replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat, scan);
+        if scope == EpochScope::Local
+            && delivery_caller.peer.is_some()
+            && launch_run.is_none()
+            && let Some(claim) = proven.as_ref()
+        {
+            delivery_caller.cli_launch_run = claim.launch_run(&pool, &rows, hub).await;
+        }
+        delivery_caller.launch_run = launch_run;
         let adapter = Arc::new(Translator {
             kind,
             saved_result,
@@ -472,7 +512,7 @@ impl HookExecution {
             codex,
             hub,
             row: codex_row,
-            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat, scan),
+            caller: delivery_caller,
             telemetry: Telemetry::global(),
         });
         let empty = AdapterOutcome {
@@ -571,6 +611,7 @@ impl HookExecution {
             session: session_id,
             verdict,
             skipped_begin,
+            launch_submission,
             row,
             exported,
         } = self.pass(&binding, &mut event, &mut *admission).await?;
@@ -612,6 +653,7 @@ impl HookExecution {
         });
         // hook_manager.py:488-506, :759-760: a tool decision its own pass evaluated is a verdict.
         let evaluated = tool_decision && verdict.is_some();
+        let allowed = decision.decision == HookDecision::Allow;
         let bare_decision = bare(&decision);
         let answer = async {
             let mut mail = if let Some((recipient, _)) = recipient {
@@ -778,6 +820,22 @@ impl HookExecution {
                     interaction_authority,
                 )
                 .await;
+            if allowed
+                && !encodes_denial(&response)
+                && !skipped_begin
+                && hold.is_none()
+                && let Some(submission) = launch_submission
+                && let Some(host) = self
+                    .door()
+                    .and_then(|door| door.lanes.launch_attention.as_ref())
+            {
+                host.observe_launch_submit(
+                    submission.session,
+                    submission.project,
+                    &event,
+                    submission.run,
+                );
+            }
             Ok(AdapterOutcome {
                 response,
                 evaluated,
@@ -831,6 +889,7 @@ impl HookExecution {
 #[derive(Default)]
 struct Passed {
     skipped_begin: bool,
+    launch_submission: Option<LaunchSubmission>,
     response: HookResponse,
     staged: StagedEffects,
     /// The session the rules ran for.
@@ -841,6 +900,13 @@ struct Passed {
     row: Option<SessionRow>,
     /// What the feed shows of a hook that ran to its end.
     exported: Option<HookResponse>,
+}
+
+/// The native handler's authenticated binding, observed only after the live reply succeeds.
+struct LaunchSubmission {
+    session: Uuid,
+    project: Uuid,
+    run: Uuid,
 }
 
 /// What every rule pass of one delivery runs with.

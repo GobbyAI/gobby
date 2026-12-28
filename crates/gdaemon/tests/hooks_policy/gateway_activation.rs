@@ -53,7 +53,7 @@ pub(super) fn armed_hub(machine: &str) -> Result<Hub> {
             acquire_timeout: Duration::from_secs(5),
         },
     )?;
-    hub.pool = Arc::new(pool.with_fence(WriteFence::new(DEPLOYMENT, 1)));
+    hub.replace_pool(pool.with_fence(WriteFence::new(DEPLOYMENT, 1)));
     connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
         "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
          VALUES ('{DEPLOYMENT}', 1, 'synthetic')"

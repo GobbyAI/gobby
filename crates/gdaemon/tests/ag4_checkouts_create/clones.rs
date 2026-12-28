@@ -93,7 +93,7 @@ async fn recorded_clone_create_replays_schema_rows_and_git() -> Result<()> {
         let variant = case["variant"].as_str().context("recorded variant")?;
         let rows_before = fixture.rows().await?;
         assert_eq!(
-            rows_before,
+            crate::ag4_checkouts_sync::python_recorded_checkout_rows(rows_before),
             fixture.materialize(&recorded_rows(case, "before"), None)?
         );
         assert_eq!(
@@ -123,7 +123,7 @@ async fn recorded_clone_create_replays_schema_rows_and_git() -> Result<()> {
             }
         }
         let expected = fixture.materialize(&case["envelope"], id)?;
-        let rows = fixture.rows().await?;
+        let rows = crate::ag4_checkouts_sync::python_recorded_checkout_rows(fixture.rows().await?);
         let expected_rows = fixture.materialize(&recorded_rows(case, "after"), id)?;
         let expected_git = fixture.materialize(&recorded_git(&case["git"]["after"]), None)?;
         if id.is_some() && matches!(variant, "default" | "explicit") {

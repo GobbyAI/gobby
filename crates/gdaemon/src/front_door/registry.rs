@@ -23,6 +23,7 @@ use gobby_ingress::family::HooksFamily;
 use gobby_ingress::webhooks::WebhooksFamily;
 use gobby_memory::MEMORY;
 use gobby_obs::OBS;
+use gobby_obs::feedback::http::FeedbackFamily;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_sessions::SESSIONS;
@@ -39,7 +40,7 @@ use super::surfaces::{
     MachinesFamily, NodeChannelFamily, NodeInternalFamily, RuntimeChallengeFamily, WsBridgeFamily,
     WsNativeFamily,
 };
-use super::{FrontDoorState, health::HealthFamily, routes::TerminalFamily};
+use super::{FrontDoorState, health::HealthFamily, nodehub::NodeHubFamily, routes::TerminalFamily};
 use crate::admin_lifecycle::AdminLifecycleFamily;
 use crate::auth_family::AUTH;
 use crate::startup::family::StartupProgressFamily;
@@ -63,6 +64,8 @@ static TEMPLATES: TemplatesFamily = TemplatesFamily::new(cap_patterns);
 /// One value for the daemon, because it holds the lock that answers each entry once.
 static ATTENTION: MountedAttention<FrontDoorState> =
     MountedAttention::new(|state| state.context.as_ref());
+static OBS_FEEDBACK: FeedbackFamily<FrontDoorState> =
+    FeedbackFamily::new(|state| state.context.as_ref());
 static PIPELINES: workflow_reload::WorkflowReloadFamily = workflow_reload::WorkflowReloadFamily;
 
 /// Every route family, one per line, in alphabetical order.
@@ -81,8 +84,9 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &HealthFamily,
     &HooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &MEMORY,
+    &NodeHubFamily,
     &OBS,
-    &gobby_obs::feedback::http::FeedbackFamily::new(|state: &FrontDoorState| state.context.as_ref()),
+    &OBS_FEEDBACK,
     &PIPELINES,
     &PROJECTS,
     &PROVIDERS,
@@ -97,6 +101,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &UI,
     &VOICE,
     &WebhooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
+    &crate::mcp::bridge::MCP_BRIDGE,
     &crate::mcp::registry::management::MCP_REGISTRY,
 ];
 

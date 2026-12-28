@@ -68,6 +68,8 @@ pub enum Hit {
     GroupToggle(String),
     /// The `│` column between sidebar and content.
     SidebarDivider,
+    AgentSort,
+    AgentSortArrow,
     /// A sidebar section's label band, which drags its height against the
     /// section below; `index` is that section, `SidebarSection::index`.
     SidebarSectionDivider {
@@ -213,6 +215,18 @@ fn tab_bar_hit(view: &ViewState, at: Position) -> Hit {
 fn sidebar_hit(view: &ViewState, at: Position) -> Hit {
     if view.sidebar_divider_x == Some(at.x) {
         return Hit::SidebarDivider;
+    }
+    if view
+        .agent_sort_arrow_hit_area
+        .is_some_and(|rect| rect.contains(at))
+    {
+        return Hit::AgentSortArrow;
+    }
+    if view
+        .agent_sort_hit_area
+        .is_some_and(|rect| rect.contains(at))
+    {
+        return Hit::AgentSort;
     }
     // A section's label band is its resize handle; no row or lane covers a
     // band, so it is tested before them without stealing a click from one.

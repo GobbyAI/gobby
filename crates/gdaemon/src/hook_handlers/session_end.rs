@@ -242,7 +242,7 @@ pub async fn session_end(
     Ok(allow)
 }
 
-fn end_reason(value: Option<&Value>) -> SessionEndReason {
+pub(crate) fn end_reason(value: Option<&Value>) -> SessionEndReason {
     let Some(reason) = value.and_then(Value::as_str) else {
         return SessionEndReason::Other;
     };

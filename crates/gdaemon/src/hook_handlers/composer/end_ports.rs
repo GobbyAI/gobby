@@ -62,12 +62,14 @@ pub trait EndServices: Sync {
         owner: WakeBinding<'a>,
         run_id: Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>>;
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>>;
     /// When a queued end stops waiting for the transcript, so that its replay can still settle the
     /// run. A direct end has none.
     fn wait_cutoff(&self) -> Option<Instant> {
         None
     }
+    /// End the session's speech without waiting for it.
+    fn release_speech(&self, _session: Uuid) {}
 }
 
 /// The decided settlement of one admitted run, with the facts read before the run is locked.
@@ -76,6 +78,22 @@ pub struct EndDecision {
     pub sandbox_violations: Option<SandboxViolations>,
     /// Terminals another owner still holds. An uncertain answer is an error, never a guess.
     pub held_terminals: Vec<Uuid>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EndDecisionError {
+    #[error("the stored step workflow is invalid")]
+    InvalidStepSnapshot,
+    #[error("the session-end lane could not decide how the run ended")]
+    Unavailable,
+}
+
+impl EndDecisionError {
+    pub(crate) fn handler(self) -> HandlerError {
+        HandlerError::SeamUnavailable {
+            message: Self::Unavailable.to_string(),
+        }
+    }
 }
 
 pub struct EndRun<'a> {
@@ -126,6 +144,7 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
             match step {
                 SessionEndStep::UnregisterProcessor => {
                     unregister_session_end_processor(self.processor, session_id);
+                    self.services.release_speech(session_id);
                 }
                 SessionEndStep::CancelSpawnedClear => {
                     schedule_spawned_clear(
@@ -179,7 +198,8 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
                     } = self
                         .services
                         .decision(owner, run.admission.run_id(), attested_turns)
-                        .await?;
+                        .await
+                        .map_err(EndDecisionError::handler)?;
                     let action = match &decision.action {
                         SessionEndAction::Complete => EndedRunAction::Complete,
                         SessionEndAction::Fail { reason } => EndedRunAction::Fail { reason },
@@ -278,7 +298,11 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
 /// The decision reads the transcript's counts, so the unread tail is processed first. As in
 /// Python, a refused, failed or slow flush is only logged and the decision goes on. Before a
 /// cutoff it takes at most half of the time left, so the count keeps the rest.
-async fn flush_before_decision(processor: &Processor, session_id: Uuid, cutoff: Option<Instant>) {
+pub(crate) async fn flush_before_decision(
+    processor: &Processor,
+    session_id: Uuid,
+    cutoff: Option<Instant>,
+) {
     let bound = cutoff.map_or(FLUSH_BOUND, |cutoff| {
         FLUSH_BOUND.min(cutoff.saturating_duration_since(Instant::now()) / 2)
     });
