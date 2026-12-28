@@ -46,6 +46,7 @@ use super::{
     with_hub,
 };
 use crate::{
+    family_start::ConfigEpochSource,
     front_door::{
         FrontDoor, FrontDoorState,
         auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture},
@@ -367,7 +368,7 @@ async fn production_context(
     pool: Arc<Pool>,
     home: &Path,
     routes: &BTreeMap<String, RouteBackend>,
-) -> FamilyContext {
+) -> (FamilyContext, Arc<dyn ConfigEpochSource>) {
     let mut extensions = Extensions::new();
     let source = crate::serve::ai::install_for_routes(&mut extensions, &pool, home, None, routes)
         .expect("production AI composition");
@@ -379,7 +380,9 @@ async fn production_context(
         BackendTable::new([], None).unwrap(),
         Arc::new(HubCallerSessions::new(Arc::clone(&pool))),
     ));
-    compose_with_routes(pool, home, extensions, epoch, routes).await
+    let context = compose_with_routes(pool, home, extensions, epoch, routes).await;
+    // Keep the native AI host's configuration channel open for this serving lifetime.
+    (context, source)
 }
 
 async fn seed_extra_sources(pool: &Pool, rows: &Rows) -> (Uuid, Uuid, Uuid) {
@@ -469,7 +472,8 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         let (rows, _) = Rows::seed(&pool, &values).await;
         let (fenced_memory, fenced_tool, removed_tool) = seed_extra_sources(&pool, &rows).await;
         let token = publish_credentials(&pool, home.path(), &values).await;
-        let default = production_context(Arc::clone(&pool), home.path(), &BTreeMap::new()).await;
+        let (default, _default_source) =
+            production_context(Arc::clone(&pool), home.path(), &BTreeMap::new()).await;
         assert!(default.extension::<SwitchRouteInputs>().is_none());
         assert!(default.extension::<EmbeddingSwitchCoordinator>().is_none());
         let _first_fence = arm_fence(&pool, 1).await;
@@ -485,7 +489,8 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let context = production_context(first_pool, &first_home, &switch_routes()).await;
+                let (context, _source) =
+                    production_context(first_pool, &first_home, &switch_routes()).await;
                 let door = switch_door(context);
                 let result = switch_request(
                     &door,
@@ -568,8 +573,9 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         .unwrap();
 
         let restart_revision = active_state(&pool, &token).await.unwrap().unwrap().revision;
-        let door =
-            switch_door(production_context(Arc::clone(&pool), home.path(), &switch_routes()).await);
+        let (context, _source) =
+            production_context(Arc::clone(&pool), home.path(), &switch_routes()).await;
+        let door = switch_door(context);
         let (status, idle) = switch_request(&door, Method::GET, "status", None).await;
         assert_eq!(status, StatusCode::OK, "restarted switch status: {idle}");
         assert_eq!(idle["run_id"], run_id);
