@@ -203,13 +203,8 @@ impl Pass {
         match self.repair_inner(&project) {
             Ok(Some(())) => ProjectOutcome::Completed,
             Ok(None) => ProjectOutcome::Skipped,
-            Err(error) => {
-                log::warn!(
-                    "Nightly repair {} for {}: {}",
-                    self.run_id,
-                    project.id,
-                    redact(&error)
-                );
+            Err(_) => {
+                tracing::warn!("Nightly repair {} for {} failed", self.run_id, project.id);
                 ProjectOutcome::Failed
             }
         }
@@ -235,12 +230,11 @@ impl Pass {
         self.check_stop()?;
         let lease = self.launch.open(&project.id, self.settings.timeout)?;
         let result = self.repair_with_lease(&project.id, &root, lease.env());
-        if let Err(error) = lease.release() {
-            log::warn!(
-                "Nightly repair {} grant for {}: {}",
+        if let Err(_) = lease.release() {
+            tracing::warn!(
+                "Nightly repair {} grant for {} could not be revoked",
                 self.run_id,
-                project.id,
-                redact(&error)
+                project.id
             );
         }
         let (receipt, unconfirmed) = result?;
