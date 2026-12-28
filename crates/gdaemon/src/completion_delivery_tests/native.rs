@@ -16,12 +16,14 @@ use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use tokio::time::Instant;
-use tokio_postgres::NoTls;
+use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
 use super::{RUN, subscribers_database};
 use crate::completion_delivery::native::{NativeDelivery, NativePort, install};
 
+#[path = "remote_run.rs"]
+mod remote_run;
 #[path = "wake_intent.rs"]
 mod wake_intent;
 
@@ -251,6 +253,21 @@ impl Hub {
             .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
             .collect()
     }
+
+    /// Refuses every settlement until the returned owner connection drops the trigger.
+    async fn refuse_settlement(&self) -> Result<Client> {
+        let (owner, connection) = tokio_postgres::connect(self.database.url(), NoTls).await?;
+        tokio::spawn(connection);
+        owner
+            .batch_execute(
+                "CREATE FUNCTION refuse_native_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN RAISE EXCEPTION 'fixture refused settlement'; END $$;
+                 CREATE TRIGGER refuse_native_completion BEFORE DELETE ON completion_subscribers
+                     FOR EACH ROW EXECUTE FUNCTION refuse_native_completion();",
+            )
+            .await?;
+        Ok(owner)
+    }
 }
 
 fn oracle(case_id: &str) -> Value {
@@ -376,24 +393,30 @@ async fn native_delivery_matches_the_recorded_plain_and_signoff_notices() -> Res
 async fn native_delivery_recovers_a_terminal_run_after_restart_once() -> Result<()> {
     let hub = Hub::new().await?;
     let foreign = Uuid::new_v4();
-    let parked = Uuid::new_v4();
-    let running = Uuid::new_v4();
     hub.run(RUN, MACHINE, "error", None, &[FIRST, SECOND])
         .await?;
     hub.run(foreign, FOREIGN, "success", None, &[FIRST]).await?;
-    hub.run(parked, MACHINE, "cancelled", Some("daemon_stop"), &[FIRST])
-        .await?;
-    hub.run(running, MACHINE, "running", None, &[FIRST]).await?;
+    let mut untouched = Vec::new();
+    for machine in [MACHINE, FOREIGN] {
+        for (status, reason) in [("cancelled", Some("daemon_stop")), ("running", None)] {
+            let id = Uuid::new_v4();
+            hub.run(id, machine, status, reason, &[FIRST]).await?;
+            untouched.push(id);
+        }
+    }
 
     hub.delivery().recover().await?;
     hub.delivery().recover().await?;
     assert!(hub.subscribers(RUN).await?.is_empty());
     assert_eq!(hub.notices(RUN).await?.len(), 2);
+    // One wake covers both notices of the first session.
     assert_eq!(hub.wakes.sessions(), [FIRST, SECOND]);
-    for untouched in [foreign, parked, running] {
-        assert_eq!(hub.subscribers(untouched).await?, [FIRST]);
-        assert!(hub.notices(untouched).await?.is_empty());
+    for id in untouched {
+        assert_eq!(hub.subscribers(id).await?, [FIRST]);
+        assert!(hub.notices(id).await?.is_empty());
     }
+    assert!(hub.subscribers(foreign).await?.is_empty());
+    assert_eq!(hub.notices(foreign).await?.len(), 1);
     Ok(())
 }
 
@@ -418,16 +441,7 @@ async fn native_delivery_settles_a_preexisting_notice_without_a_second_wake() ->
 async fn native_delivery_retries_a_failed_settlement_without_an_extra_row() -> Result<()> {
     let hub = Hub::new().await?;
     hub.run(RUN, MACHINE, "success", None, &[FIRST]).await?;
-    let (owner, connection) = tokio_postgres::connect(hub.database.url(), NoTls).await?;
-    tokio::spawn(connection);
-    owner
-        .batch_execute(
-            "CREATE FUNCTION refuse_native_completion() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN RAISE EXCEPTION 'fixture refused settlement'; END $$;
-             CREATE TRIGGER refuse_native_completion BEFORE DELETE ON completion_subscribers
-                 FOR EACH ROW EXECUTE FUNCTION refuse_native_completion();",
-        )
-        .await?;
+    let owner = hub.refuse_settlement().await?;
     let delivery = hub.delivery();
     let failure = delivery.recover().await;
     assert!(failure.is_err());
