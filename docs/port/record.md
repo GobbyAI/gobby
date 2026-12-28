@@ -5391,6 +5391,12 @@ receipt that a transient failed offer retries the same committed message and pro
 wake. Ordinary deferrals leave the intent for the recipient's next eligible replay. The recipient's
 daemon owns that replay, including for mail committed by a run on another machine.
 
+- Known difference (completions of remote runs, #27516): native live delivery and startup recovery
+  settle ended runs of every machine, because nodes deliver nothing themselves and one hub daemon
+  holds the write fence. Python's startup recovery settles only its own machine's runs
+  (src/gobby/runner_lifecycle_agents.py:121). This meets the NODEHUB condition that a completion
+  handoff refused after committed run settlement is delivered by a later recovery.
+
 #### Restart reconciliation activation (#27434)
 
 Each periodic tick scans one page of up to 500 rows before classifying the inbox. The cursor
