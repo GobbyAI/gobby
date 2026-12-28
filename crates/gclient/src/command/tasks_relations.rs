@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use crate::command::click::Click;
 
 use super::{
-    escape_terminal_text, flag, required_text, resolve_task, server_error, text, CommandError,
-    OperatorClient, OperatorOutput, Resolution,
+    escape_terminal_text, flag, required_text, resolve_task, resolve_task_record, server_error,
+    text, CommandError, OperatorClient, OperatorOutput, Resolution,
 };
 
 const DEP: Click<'static> = Click {
@@ -155,7 +155,7 @@ async fn tree(
     cwd: &Path,
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let (task, project) = match resolve_task(reference.trim(), cwd, client, true).await? {
+    let (task, project) = match resolve_task(reference.trim(), cwd, client).await? {
         Resolution::Found { task, project } => (task, project),
         Resolution::Unresolved(output) => return Ok(output),
     };
@@ -231,7 +231,7 @@ async fn commits(
     cwd: &Path,
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let task = match resolve_task(reference.trim(), cwd, client, false).await? {
+    let task = match resolve_task_record(reference.trim(), cwd, client, false).await? {
         Resolution::Found { task, .. } => task,
         Resolution::Unresolved(mut output) => {
             output.exit = 1;

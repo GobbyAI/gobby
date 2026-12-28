@@ -298,7 +298,7 @@ async fn show(
     cwd: &Path,
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let (task, project) = match resolve_task(reference, cwd, client, true).await? {
+    let (task, project) = match resolve_task(reference, cwd, client).await? {
         Resolution::Found { task, project } => (task, project),
         Resolution::Unresolved(output) => return Ok(output),
     };
@@ -330,6 +330,14 @@ enum Resolution {
 }
 
 async fn resolve_task(
+    reference: &str,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<Resolution, CommandError> {
+    resolve_task_record(reference, cwd, client, true).await
+}
+
+async fn resolve_task_record(
     reference: &str,
     cwd: &Path,
     client: &OperatorClient,
