@@ -65,13 +65,17 @@ fn remote_reconcile_cadence_reads_startup_and_attempt_epochs() {
     let startup = ConfigEpoch {
         revision: 1,
         active_values: Arc::new(
-            [(FIRST_RUN.into(), json!(0)), (INTERVAL.into(), json!(40))].into(),
+            [(FIRST_RUN.into(), json!(0)), (INTERVAL.into(), json!(40))]
+                .into_iter()
+                .collect(),
         ),
     };
     let next_attempt = ConfigEpoch {
         revision: 2,
         active_values: Arc::new(
-            [(FIRST_RUN.into(), json!(0)), (INTERVAL.into(), json!(50))].into(),
+            [(FIRST_RUN.into(), json!(0)), (INTERVAL.into(), json!(50))]
+                .into_iter()
+                .collect(),
         ),
     };
     assert_eq!(group.native_first_run(&startup), Some(Duration::ZERO));
