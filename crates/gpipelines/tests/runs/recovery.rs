@@ -1,6 +1,7 @@
 //! Durable approved continuations left between token consumption and dispatch.
 
 use chrono::{DateTime, Utc};
+use gobby_pipelines::executions::ExecutionStore;
 use gobby_pipelines::executor::{ExecError, approve_step};
 
 use super::*;
@@ -21,7 +22,7 @@ fn approve_without_dispatch(fx: &Fixture) -> (Uuid, String, DateTime<Utc>, Launc
     let Err(ExecError::ApprovalRequired(approval)) = paused else {
         panic!("expected an unconsumed approval, got {paused:?}");
     };
-    let store = fx.store().for_project(Some(PROJECT)).on_machine(MACHINE);
+    let store = ExecutionStore::new(fx.pool(), Some(PROJECT));
     let waiting = fx
         .run(approve_step(
             &store,
