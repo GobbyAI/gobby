@@ -32,6 +32,7 @@ const EXISTING: Uuid = Uuid::from_u128(0x74180000000040008000000000000007);
 const OTHER: Uuid = Uuid::from_u128(0x74180000000040008000000000000008);
 const FOREIGN_TERMINAL: Uuid = Uuid::from_u128(0x74180000000040008000000000000009);
 const POLICY: &str = "fixture-active-web-policy";
+const DEPLOYMENT: &str = "chat-observe-test";
 
 #[derive(Clone, Copy, Default)]
 enum Release {
@@ -171,6 +172,11 @@ fn run(test: impl AsyncFnOnce(Fixture) -> Result<()>) -> Result<()> {
         .build()?;
     runtime.block_on(async {
         let client = pool.get().await?;
+        client.execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 1, 'fixture')",
+            &[&DEPLOYMENT],
+        ).await?;
         client
             .execute(
                 "INSERT INTO users (id, email, name, password_hash)
@@ -214,6 +220,7 @@ fn run(test: impl AsyncFnOnce(Fixture) -> Result<()>) -> Result<()> {
                 .await?;
         }
         drop(client);
+        pool.rebind_fence(gobby_core::write_fence::WriteFence::new(DEPLOYMENT, 1));
         test(Fixture {
             pool,
             home,

@@ -45,6 +45,7 @@ pub struct NativeObserve {
 
 /// Terminal effects owned by the daemon's terminal and messaging services.
 pub trait ObserveTerminal: Send + Sync {
+    /// Preserve the session row's `terminal_context` and return true for an already gone terminal so a retry can continue.
     fn release<'a>(&'a self, source: &'a SessionRow) -> BoxFut<'a, Result<bool, ObserveError>>;
 
     fn deliver<'a>(
@@ -167,7 +168,7 @@ impl NativeObserve {
             .map_err(|_| unavailable())?
             .remove(&source_id);
         let policy = (self.policy)();
-        self.pool.transaction(None, async |tx| {
+        self.pool.fenced_transaction(None, async |tx| {
             if tx.query_opt("SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR SHARE", &[&project]).await?.is_none() {
                 return Err(refused().into());
             }
@@ -246,7 +247,8 @@ impl NativeObserve {
             let parent = if source_id == destination_id { target.parent_session_id } else { Some(source_id) };
             let external = (!resumed && destination.is_some()).then(web_chat_bootstrap_id);
             let changed = tx.execute(
-                "UPDATE sessions SET source = $1, model = $2, chat_mode = $3, reasoning_effort = $4,
+                "UPDATE sessions SET source = $1, model = $2, chat_mode = COALESCE($3, chat_mode),
+                    reasoning_effort = COALESCE($4, reasoning_effort),
                     parent_session_id = $5, is_local = $6, status = 'active', session_type = 'web_chat',
                     terminal_context = CASE WHEN $7 THEN '{}'::jsonb ELSE terminal_context END,
                     sandbox_enabled = FALSE, sandbox_policy_hash = $8,

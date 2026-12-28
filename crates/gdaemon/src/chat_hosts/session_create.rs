@@ -127,7 +127,7 @@ impl SessionCreateHost for NativeSessionCreate {
             }
             let project = Uuid::parse_str(&input.project_id)
                 .map_err(|_| CreateError::InvalidValue("Invalid project ID".into()))?;
-            let row = self.pool.transaction(None, async |tx| {
+            let row = self.pool.fenced_transaction(None, async |tx| {
                 if tx.query_opt("SELECT id FROM machines WHERE id = $1 FOR KEY SHARE", &[&self.machine_id])
                     .await?.is_none()
                 {

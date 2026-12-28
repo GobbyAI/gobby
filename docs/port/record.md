@@ -11570,4 +11570,4 @@ The agents cut binds the native completion port once during startup, before fami
 
 - Detach removes both the exact session message selector and the provider hook selector for that observation. Python left the hook selector subscribed. The socket's other subscriptions keep their own lifecycle.
 - An in-place continuation keeps the terminal's durable session UUID. A different destination has its own UUID and can use private fallback context for its next turn. That context expires on clear, delete, or a project switch.
-- The resume reply reports whether the continuation kept a provider thread. The next provider launch confirms whether it can resume that thread. If a named transcript is missing, continuation uses a fresh thread and the requested private fallback.
+- The resume reply reports whether the continuation kept a provider thread. The next provider launch confirms whether it can resume that thread. If a named transcript is missing, Python first tries to restore it from its backup. Native continuation uses a fresh thread immediately, with the requested private fallback.
