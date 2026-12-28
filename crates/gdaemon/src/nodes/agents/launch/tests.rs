@@ -5,6 +5,7 @@ use super::{
 };
 use crate::node_commands::PromptTransport;
 use crate::nodes::agents::agy_gate::AGY_REQUIRED_VERSION;
+use crate::nodes::agents::repair::{RepairEnv, mcp_config};
 use crate::nodes::agents::state::RunRecord;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -290,14 +291,15 @@ fn sandboxed_spawn_drops_daemon_only_env_and_preserves_allowed_values() -> Resul
         .gobby_home
         .join("run/sandbox")
         .join(&fixture.payload.run_id);
-    for (key, relative) in [
-        ("TMPDIR", "tmp"),
-        ("UV_CACHE_DIR", "cache/uv-cache-dir"),
-        ("GOBBY_SRT_TMPDIR", "tmp"),
+    let run_tmp = PathBuf::from(fs::read_to_string(run_root.join("tmp-path"))?);
+    for (key, expected) in [
+        ("TMPDIR", &run_tmp),
+        ("UV_CACHE_DIR", &run_root.join("cache/uv-cache-dir")),
+        ("GOBBY_SRT_TMPDIR", &run_tmp),
     ] {
         assert_eq!(
             env.get(key).map(Path::new),
-            Some(run_root.join(relative).as_path()),
+            Some(expected.as_path()),
             "{key}"
         );
     }
@@ -411,6 +413,20 @@ fn provider_fixture_with_ambient_env(provider: &str) -> Result<DroidPlanFixture>
         &fixture.executable,
         fixture.executable.with_file_name(provider),
     )?;
+    let claude_json = fixture.context.home.join(".claude.json");
+    tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(mcp_config(
+            &fixture.workspace,
+            provider,
+            &RepairEnv {
+                home: &fixture.gobby_home,
+                hooks_dir: &fixture.gobby_home,
+                claude_json: &claude_json,
+                uv: None,
+                seed_timeout: std::time::Duration::from_secs(1),
+            },
+        ))?;
     Ok(fixture)
 }
 
@@ -575,7 +591,8 @@ fn sandboxed_codex_refuses_an_ambiguous_explicit_config_home() -> Result<()> {
         assert!(
             failure
                 .to_string()
-                .contains("explicit CODEX_HOME must name an absolute path")
+                .contains("explicit CODEX_HOME must name an absolute path"),
+            "{value:?}: {failure}"
         );
     }
     Ok(())
