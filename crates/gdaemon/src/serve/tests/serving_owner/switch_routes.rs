@@ -175,9 +175,9 @@ const TARGET_DIM: usize = 1024;
 #[derive(Default)]
 struct SwitchVectorStore {
     data: Mutex<SwitchVectorData>,
-    hold_probe: AtomicBool,
-    probe_held: Notify,
-    release_probe: Notify,
+    hold_memory_embedding: AtomicBool,
+    memory_embedding_held: Notify,
+    release_memory_embedding: Notify,
     hold_tool_upsert: AtomicBool,
     tool_upsert_held: Notify,
     release_tool_upsert: Notify,
@@ -192,6 +192,14 @@ struct SwitchVectorData {
 struct SwitchVectorCollection {
     vectors: Value,
     points: BTreeMap<String, Value>,
+}
+
+fn matches_vector_terms(point: &Value, terms: &Value) -> bool {
+    let terms = terms.as_array().expect("scoped vector terms");
+    assert!(!terms.is_empty());
+    terms
+        .iter()
+        .all(|term| point["payload"][term["key"].as_str().unwrap()] == term["match"]["value"])
 }
 
 async fn switch_vector_request(
@@ -225,10 +233,14 @@ async fn switch_vector_request(
             .as_array()
             .cloned()
             .unwrap_or_else(|| vec![body["input"].clone()]);
-        if inputs.iter().any(|input| input == "x") && store.hold_probe.swap(false, Ordering::AcqRel)
+        if inputs.iter().any(|input| {
+            input
+                .as_str()
+                .is_some_and(|text| text.contains("joint serving memory fixture"))
+        }) && store.hold_memory_embedding.swap(false, Ordering::AcqRel)
         {
-            store.probe_held.notify_one();
-            store.release_probe.notified().await;
+            store.memory_embedding_held.notify_one();
+            store.release_memory_embedding.notified().await;
         }
         assert_eq!(body["model"], TARGET_MODEL);
         let rows = inputs
@@ -325,17 +337,19 @@ async fn switch_vector_request(
                 for id in ids {
                     collection.points.remove(id.as_str().unwrap());
                 }
-            } else {
-                let terms = body["filter"]["must"].as_array().unwrap();
-                assert!(
-                    !terms.is_empty(),
-                    "switch replay must use a scoped selector"
-                );
-                collection.points.retain(|_, point| {
-                    !terms.iter().all(|term| {
-                        point["payload"][term["key"].as_str().unwrap()] == term["match"]["value"]
+            } else if let Some(selectors) = body["filter"]["should"].as_array() {
+                assert!(!selectors.is_empty());
+                collection.points.retain(|id, point| {
+                    !selectors.iter().any(|selector| {
+                        let exemptions = selector["must_not"][0]["has_id"].as_array().unwrap();
+                        matches_vector_terms(point, &selector["must"])
+                            && !exemptions.iter().any(|exempt| exempt == id.as_str())
                     })
                 });
+            } else {
+                collection
+                    .points
+                    .retain(|_, point| !matches_vector_terms(point, &body["filter"]["must"]));
             }
             json!({"status": "completed"})
         }
@@ -404,6 +418,18 @@ async fn seed_extra_sources(pool: &Pool, rows: &Rows) -> (Uuid, Uuid, Uuid) {
     (fenced_memory, fenced_tool, removed_tool)
 }
 
+async fn persisted_switch_value(pool: &Pool, key: &str) -> Value {
+    let value: String = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one("SELECT value FROM config_store WHERE key = $1", &[&key])
+        .await
+        .unwrap()
+        .get(0);
+    serde_json::from_str(&value).unwrap()
+}
+
 #[test]
 fn native_switch_resumes_a_held_run_through_the_front_door() {
     with_hub(async |pool, _| {
@@ -419,7 +445,7 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
             .fallback(switch_vector_request)
             .with_state(Arc::clone(&fixture));
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        fixture.hold_probe.store(true, Ordering::Release);
+        fixture.hold_memory_embedding.store(true, Ordering::Release);
         let values = json!({
             "ai.embeddings.api_base": api_base,
             "ai.embeddings.model": "fixture-incumbent",
@@ -435,6 +461,7 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         let default = production_context(Arc::clone(&pool), home.path(), &BTreeMap::new()).await;
         assert!(default.extension::<SwitchRouteInputs>().is_none());
         assert!(default.extension::<EmbeddingSwitchCoordinator>().is_none());
+        let _first_fence = arm_fence(&pool, 1).await;
 
         // Keep the hub and vector service alive while stopping the entire first serving runtime.
         let first_pool = Arc::clone(&pool);
@@ -442,44 +469,64 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         let (started_tx, started_rx) = oneshot::channel();
         let (stop_tx, stop_rx) = oneshot::channel();
         let first = tokio::task::spawn_blocking(move || {
-            tokio::runtime::Builder::new_current_thread()
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .unwrap()
-                .block_on(async {
-                    let context =
-                        production_context(first_pool, &first_home, &switch_routes()).await;
-                    let door = switch_door(context);
-                    let result = switch_request(
-                        &door,
-                        Method::POST,
-                        "start",
-                        Some(json!({
-                            "catalog_key": "qwen3-0.6b-q8",
-                            "provider": "vllm",
-                            "api_base": api_base,
-                            "model": TARGET_MODEL,
-                        })),
-                    )
-                    .await;
-                    let _ = started_tx.send(result);
-                    let _ = stop_rx.await;
-                });
+                .unwrap();
+            runtime.block_on(async {
+                let context = production_context(first_pool, &first_home, &switch_routes()).await;
+                let door = switch_door(context);
+                let result = switch_request(
+                    &door,
+                    Method::POST,
+                    "start",
+                    Some(json!({
+                        "catalog_key": "qwen3-0.6b-q8",
+                        "provider": "vllm",
+                        "api_base": api_base,
+                        "model": TARGET_MODEL,
+                    })),
+                )
+                .await;
+                let _ = started_tx.send(result);
+                let _ = stop_rx.await;
+            });
+            // The held blocking HTTP call only computes a vector. Dropping its async
+            // consumer prevents it from issuing a point write after runtime teardown.
+            runtime.shutdown_background();
         });
         let (status, started) = timeout(WATCHDOG, started_rx).await.unwrap().unwrap();
         assert_eq!(status, StatusCode::OK, "production switch start: {started}");
         assert_eq!(started["status"], "started");
         let run_id = started["run_id"].as_str().unwrap();
-        timeout(WATCHDOG, fixture.probe_held.notified())
+        timeout(WATCHDOG, fixture.memory_embedding_held.notified())
             .await
-            .expect("staging must reach the held probe");
-        assert!(fixture.data.lock().unwrap().aliases.is_empty());
+            .expect("building must reach the held memory embedding");
+        let tool_collection = format!("tool_embeddings@{run_id}");
+        let memory_collection = format!("memories@{run_id}");
+        let journal = persisted_switch_value(&pool, "ai.embeddings.switch_run").await;
+        assert_eq!(journal["run_id"], run_id);
+        assert_eq!(journal["phase"], "building");
+        assert_eq!(
+            journal["physical_names"],
+            json!({
+                "memories": memory_collection,
+                "tool_embeddings": tool_collection,
+            })
+        );
+        {
+            let vector = fixture.data.lock().unwrap();
+            assert!(vector.aliases.is_empty());
+            assert!(vector.collections[&memory_collection].points.is_empty());
+            assert!(vector.collections[&tool_collection].points.is_empty());
+        }
         stop_tx.send(()).unwrap();
         timeout(WATCHDOG, first)
             .await
             .expect("first runtime stops with the held request")
             .unwrap();
-        fixture.release_probe.notify_one();
+        fixture.release_memory_embedding.notify_one();
+        let _second_fence = arm_fence(&pool, 2).await;
 
         // Represent the normal configuration publisher catching up to the persisted journal revision.
         pool.get().await.unwrap().execute(
@@ -492,7 +539,11 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         let (status, idle) = switch_request(&door, Method::GET, "status", None).await;
         assert_eq!(status, StatusCode::OK, "restarted switch status: {idle}");
         assert_eq!(idle["run_id"], run_id);
-        assert_eq!(idle["status"], "staging");
+        assert_eq!(idle["status"], "building");
+        assert_eq!(
+            persisted_switch_value(&pool, "ai.embeddings.switch_run").await,
+            journal
+        );
         assert!(fixture.data.lock().unwrap().aliases.is_empty());
 
         fixture.hold_tool_upsert.store(true, Ordering::Release);
@@ -502,7 +553,6 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         timeout(WATCHDOG, fixture.tool_upsert_held.notified())
             .await
             .expect("resumed switch must build real tool points");
-        let tool_collection = format!("tool_embeddings@{run_id}");
         let canonical = point_id(&rows.server.to_string(), "removed_tool");
         let legacy = removed_tool.to_string();
         {
@@ -551,21 +601,10 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
             completed["status"], "not_found",
             "completed switch must retire its journal: {completed}"
         );
-        let receipt: String = pool
-            .get()
-            .await
-            .unwrap()
-            .query_one(
-                "SELECT value FROM config_store WHERE key = 'ai.embeddings.completed_switch'",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        let receipt = persisted_switch_value(&pool, "ai.embeddings.completed_switch").await;
         assert_eq!(receipt["run_id"], run_id);
         let vector = fixture.data.lock().unwrap();
-        assert_eq!(vector.aliases["memories"], format!("memories@{run_id}"));
+        assert_eq!(vector.aliases["memories"], memory_collection);
         let memories = &vector.collections[&vector.aliases["memories"]].points;
         assert!(memories.contains_key(&rows.memory.to_string()));
         assert!(!memories.contains_key(&fenced_memory.to_string()));
