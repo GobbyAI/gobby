@@ -261,6 +261,9 @@ fn dormant_writer_dual_writes_armed_switch() {
 #[test]
 fn dormant_writer_refuses_fenced_project() {
     with_hub(async |pool, instance| {
+        // The exclusive holder and the writer's owned task need independent
+        // fence sessions plus the pool's reserved ordinary connection.
+        pool.grow_at_startup(3).expect("two fence admission slots");
         let fixture = WriterFixture::start(pool, instance, None).await;
         let result = fixture
             .fence
