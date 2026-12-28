@@ -18,7 +18,10 @@ use super::chat_backend::{ChatComms, is_private};
 pub const GROUP_ERROR: &str = "The agent could not answer this message.";
 
 /// Routes a reply to its admitted conversation and thread.
-pub(super) fn reply_metadata(context: &ResponderContext, thread: Option<&str>) -> Map<String, Value> {
+pub(super) fn reply_metadata(
+    context: &ResponderContext,
+    thread: Option<&str>,
+) -> Map<String, Value> {
     let mut metadata = Map::new();
     metadata.insert(
         "platform_destination".into(),

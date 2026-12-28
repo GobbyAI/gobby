@@ -226,7 +226,8 @@ async fn fixture(
     adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
 ) -> Result<(Native, Arc<Host>)> {
     let host = Arc::new(Host::default());
-    let runtime = Arc::new(ChatRuntime::with_config_host(host.clone()).with_turn_host(host.clone()));
+    let runtime =
+        Arc::new(ChatRuntime::with_config_host(host.clone()).with_turn_host(host.clone()));
     let native = chatting_with_adapters(runtime, adapters).await?;
     host.pool
         .set(native.rig.pool.clone())
@@ -274,9 +275,11 @@ async fn native_chat_channels_admit_reply_command_and_queue_per_channel() -> Res
         native.start(&channel).await?;
         let initial_turns = host.ran().len();
 
-        row.deliver(&native, &channel, "unlisted", "ignore me").await?;
+        row.deliver(&native, &channel, "unlisted", "ignore me")
+            .await?;
         allow_only(&native, &channel, &[]).await?;
-        row.deliver(&native, &channel, row.sender, "empty list").await?;
+        row.deliver(&native, &channel, row.sender, "empty list")
+            .await?;
         drained(&native).await?;
         assert_eq!(host.ran().len(), initial_turns, "{}", row.kind);
         assert!(adapter.take().is_empty(), "{}", row.kind);
@@ -332,7 +335,8 @@ async fn native_chat_channels_admit_reply_command_and_queue_per_channel() -> Res
         }
         assert_eq!(host.ran().len(), initial_turns + 1, "{} commands", row.kind);
 
-        row.deliver(&native, &channel, row.sender, "wait to stop").await?;
+        row.deliver(&native, &channel, row.sender, "wait to stop")
+            .await?;
         host.started().await?;
         row.deliver(&native, &channel, row.sender, "/stop").await?;
         drained(&native).await?;
@@ -480,8 +484,16 @@ async fn a_teams_turn_with_no_originating_route_records_a_failed_reply() -> Resu
         rows[0].metadata_json.get("teams_reply_service_url"),
         Some(&Value::Null)
     );
-    assert_eq!(rows[0].metadata_json["platform_destination"], row.destination);
-    assert!(rows[0].error.as_deref().is_some_and(|error| !error.is_empty()));
+    assert_eq!(
+        rows[0].metadata_json["platform_destination"],
+        row.destination
+    );
+    assert!(
+        rows[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| !error.is_empty())
+    );
     native.rig.activation.runtime().stop().await;
     Ok(())
 }

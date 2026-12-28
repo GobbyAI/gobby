@@ -160,9 +160,9 @@ impl TeamsAdapter {
         let segment = conversation_segment(&message.platform_destination)?;
         let root = connection.route(&message.platform_destination)?;
         if let Some(origin) = message.metadata.get(TEAMS_REPLY_SERVICE_URL) {
-            let origin = origin
-                .as_str()
-                .ok_or_else(|| AdapterError::Config("Teams reply has no originating route".into()))?;
+            let origin = origin.as_str().ok_or_else(|| {
+                AdapterError::Config("Teams reply has no originating route".into())
+            })?;
             if service_root(origin)? != root {
                 return Err(AdapterError::Config("Teams reply route changed".into()));
             }

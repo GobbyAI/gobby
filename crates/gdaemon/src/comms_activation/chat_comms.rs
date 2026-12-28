@@ -46,7 +46,8 @@ impl NativeChatComms {
         mut metadata: Map<String, Value>,
     ) -> Result<(), PlatformError> {
         let channel = self.active(&original.name)?;
-        if channel.config.id != original.id || channel.config.channel_type != original.channel_type {
+        if channel.config.id != original.id || channel.config.channel_type != original.channel_type
+        {
             return Err(PlatformError);
         }
         let label = self
@@ -139,7 +140,8 @@ impl ResponderComms for NativeChatComms {
                 context.message.platform_thread_id.as_deref()
             };
             let metadata = reply_metadata(context, thread);
-            self.deliver(&context.channel, content, session_id, metadata).await
+            self.deliver(&context.channel, content, session_id, metadata)
+                .await
         })
     }
 
