@@ -1207,11 +1207,25 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                 }
             }
         }
-        let (status, body) = records()?;
+        // Startup progress can answer before the records route is admitted. Keep the Dream
+        // row locked throughout the probe so a 422 proves the records route opens independently.
+        let started = Instant::now();
+        let (status, body) = loop {
+            let (status, body) = records()?;
+            if !native
+                || status != 503
+                || body["code"] != "memory_unavailable"
+                || started.elapsed() >= BOOT_WAIT
+            {
+                break (status, body);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
         if native {
             if status != 422 {
                 differences.push(format!(
-                    "Native records with a locked Dream orphan: {status}"
+                    "Native records with a locked Dream orphan: {status}, memory_unavailable={}",
+                    body["code"] == "memory_unavailable"
                 ));
             }
         } else if status != 503 || body["backend"]["state"] != "down" {

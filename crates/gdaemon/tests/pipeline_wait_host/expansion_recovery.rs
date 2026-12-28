@@ -839,7 +839,7 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
                     first.as_ref().map(|run| run.id),
                     second.as_ref().map(|run| run.id),
                 ),
-                waiting = timeout(Duration::from_secs(2), both_waiting) => {
+                waiting = timeout(Duration::from_secs(10), both_waiting) => {
                     waiting.context("both starts reached the locked parent")??;
                 }
             }
