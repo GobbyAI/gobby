@@ -11,13 +11,15 @@ use super::*;
 use crate::front_door::hook_execution::lanes::LaneHandles;
 
 /// Registers the session and appends one answer that no pass has read.
-async fn unpolled_answer(fixture: &Fixture) -> anyhow::Result<(Arc<Processor>, LaneHandles)> {
+async fn unpolled_answer(
+    fixture: &Fixture,
+    worker: &Worker,
+) -> anyhow::Result<(Arc<Processor>, LaneHandles)> {
     fixture
         .sql(&format!(
             "UPDATE agent_runs SET provider = 'claude' WHERE id = '{RUN}'"
         ))
         .await?;
-    let worker = worker(None)?;
     let handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
     let processor = processor_with(&handles, worker.ops.clone()).context("the processor")?;
     live_message(&processor, &fixture.homes).await?;
@@ -52,7 +54,8 @@ async fn run_row(fixture: &Fixture) -> anyhow::Result<Value> {
 fn an_ended_run_completes_with_its_last_unpolled_answer() -> anyhow::Result<()> {
     run(async |fixture| {
         fixture.seed_run().await?;
-        let (processor, handles) = unpolled_answer(&fixture).await?;
+        let worker = worker(None)?;
+        let (processor, handles) = unpolled_answer(&fixture, &worker).await?;
         let deliveries = Arc::new(Deliveries::default());
         let (door, delivery) =
             hook_delivery(&fixture, handles, Some(Arc::clone(&processor)), &deliveries)?;
@@ -82,7 +85,8 @@ fn an_undecided_run_stays_open_until_the_end_can_be_retried() -> anyhow::Result<
                      '{{\"steps\": 7}}'::jsonb)"
             ))
             .await?;
-        let (processor, handles) = unpolled_answer(&fixture).await?;
+        let worker = worker(None)?;
+        let (processor, handles) = unpolled_answer(&fixture, &worker).await?;
         let deliveries = Arc::new(Deliveries::default());
         let (door, delivery) = hook_delivery(
             &fixture,

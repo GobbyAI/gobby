@@ -976,7 +976,8 @@ fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Re
                  '{PROJECT}', '{SESSION}', '{{\"host_terminal_id\":\"end-seat\"}}',
                  'end-seat', 'end-epoch');
          INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json)
-         VALUES (gen_random_uuid(), '{SESSION}', 'end-fixture', '{{\"steps\":[]}}');
+         VALUES (gen_random_uuid(), '{SESSION}', 'end-fixture',
+                 '{{\"steps\":[{{\"name\":\"finish\"}}],\"exit_condition\":\"true\"}}');
          INSERT INTO tasks (id, project_id, title, seq_num, labels, validation_criteria)
          VALUES ('{TASK}', '{PROJECT}', 'Synthetic planning', 7,
                  '[\"interactive:planning-in-progress:{SESSION}\",\"retained\"]', 'fixture');"
