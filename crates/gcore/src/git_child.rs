@@ -62,6 +62,15 @@ pub fn run_git_without_fetching(
 pub fn run_git_for_local_removal(
     root: &Path,
     args: &[OsString],
+    timeout: Duration,
+) -> Result<GitOutput, GitChildError> {
+    run_git_for_local_removal_with_input(root, args, None, timeout)
+}
+
+/// Use the same removal environment for a Git reference transaction on stdin.
+pub fn run_git_for_local_removal_with_input(
+    root: &Path,
+    args: &[OsString],
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOutput, GitChildError> {

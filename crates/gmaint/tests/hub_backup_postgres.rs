@@ -1,7 +1,7 @@
 //! The hub backup's PostgreSQL capture.
 //!
 //! `docker` is a script in the test's own directory, so no test reaches a container. Tests that
-//! read a database use their own one on the isolated test hub, and are skipped without it.
+//! read a database use their own one on the isolated test hub, and fail without it.
 #![cfg(unix)]
 
 use std::collections::BTreeSet;
@@ -23,7 +23,7 @@ use gobby_maintenance::hub_backup::postgres::{
 use gobby_maintenance::postgres_backup::PostgresBackup;
 use gobby_maintenance::postgres_backup::target::Target;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_postgres::{Client, Config, NoTls};
@@ -143,17 +143,11 @@ fn record(name: &str, root: &Path, path: &str) -> ArtifactRecord {
 }
 
 /// A migrated database of this test on the isolated hub.
+/// Always `Some`: a missing or refused hub panics.
 async fn run_database() -> Option<RunDatabase> {
     // The migration uses the blocking client, which cannot run on the test's runtime.
     tokio::task::spawn_blocking(|| {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => {
-                eprintln!("skipped: DATABASE_URL is not set");
-                return None;
-            }
-            Err(error) => panic!("{error}"),
-        };
+        let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("DATABASE_URL names the isolated test hub");
         let schema = schema_identity();

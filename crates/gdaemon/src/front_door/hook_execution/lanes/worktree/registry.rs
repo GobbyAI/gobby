@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gobby_agents::effects::CreateEffects;
+use gobby_agents::{HookCheckoutRemoval, remove_hook_checkout};
+use gobby_core::checkout_admission::{Error as CheckoutError, Key};
 use gobby_core::deployment::resolve_user_path;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::read_isolation_marker;
@@ -31,11 +33,23 @@ pub(super) struct PgWorktreeRegistry {
     home: PathBuf,
     /// This hub's machine.
     hub: Uuid,
+    checkout_admission: bool,
 }
 
 impl PgWorktreeRegistry {
     pub(super) fn new(pool: Arc<Pool>, home: PathBuf, hub: Uuid) -> Self {
-        Self { pool, home, hub }
+        Self {
+            pool,
+            home,
+            hub,
+            checkout_admission: crate::periodic::natives::checkout_isolation_active(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_checkout_admission(mut self) -> Self {
+        self.checkout_admission = true;
+        self
     }
 
     /// `get_by_path` (`storage/worktrees.py:271`).
@@ -265,6 +279,50 @@ async fn delete_row(
     Ok(())
 }
 
+async fn checkout_keys(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    path: &Path,
+    previous: Option<&Path>,
+) -> Result<(), Adoption> {
+    let paths = [Some(path.to_owned()), previous.map(Path::to_owned)];
+    let entered = paths.clone();
+    let roots = tokio::task::spawn_blocking(move || {
+        entered
+            .into_iter()
+            .flatten()
+            .map(|path| resolve_user_path(&path))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|_| Adoption::Refused("Checkout path is unavailable"))?;
+    let mut ordered: Vec<_> = roots.iter().collect();
+    ordered.sort_unstable();
+    ordered.dedup();
+    for root in ordered {
+        let key = Key::new(machine, root)
+            .map_err(|_| Adoption::Refused("Checkout path is unavailable"))?;
+        key.try_acquire(tx).await.map_err(|error| match error {
+            CheckoutError::Busy => Adoption::Refused("Checkout is busy"),
+            CheckoutError::Stale => Adoption::Refused("Checkout changed"),
+            CheckoutError::Transaction(error) => error.into(),
+        })?;
+    }
+    let stable = tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .flatten()
+            .zip(roots)
+            .all(|(path, root)| resolve_user_path(&path) == root)
+    })
+    .await
+    .map_err(|_| Adoption::Refused("Checkout path is unavailable"))?;
+    if !stable {
+        return Err(Adoption::Refused("Checkout changed"));
+    }
+    Ok(())
+}
+
 /// Wait for a registry read from the checkout effect, which holds its worker.
 fn wait<T>(work: impl Future<Output = T>) -> T {
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(work))
@@ -340,6 +398,50 @@ impl Registry for PgWorktreeRegistry {
         })
     }
 
+    fn remove_via_admission(
+        &self,
+        owner: Owner,
+        request: &crate::hook_handlers::worktree::RemoveCheckout<'_>,
+    ) -> Option<Effect<()>> {
+        if !self.checkout_admission {
+            return None;
+        }
+        let Some(record) = request.record else {
+            return Some(Err(WorktreeFailure(
+                "Checkout must be registered before removal".into(),
+            )));
+        };
+        if owner.machine != self.hub
+            || owner.project != record.project_id
+            || owner.session != request.leaving_session
+        {
+            return Some(Err(WorktreeFailure("Checkout scope changed".into())));
+        }
+        let effects = crate::agent_effects::AgentEffects::new(
+            self.home.clone(),
+            None,
+            Arc::clone(&self.pool),
+        );
+        Some(
+            wait(remove_hook_checkout(
+                &self.pool,
+                &effects,
+                &self.home,
+                HookCheckoutRemoval {
+                    machine: self.hub,
+                    project: owner.project,
+                    id: record.id,
+                    path: request.path,
+                    source: request.repo,
+                    leaving_session: request.leaving_session,
+                },
+            ))
+            .map_err(|_| {
+                WorktreeFailure("Checkout removal was refused or remains incomplete".into())
+            }),
+        )
+    }
+
     fn replace(
         &self,
         owner: Owner,
@@ -351,11 +453,31 @@ impl Registry for PgWorktreeRegistry {
         }
         let id = Uuid::new_v4();
         let path = text(request.path)?;
+        let previous = existing
+            .map(|record| text(&record.path).map(|path| (record.id, path)))
+            .transpose()?;
         let binding = replay_binding();
         wait(self.pool.transaction(None, async |txn| {
+            checkout_keys(
+                txn,
+                self.hub,
+                request.path,
+                previous.map(|(_, path)| Path::new(path)),
+            )
+            .await?;
             let project = lock_replay_owner(txn, binding, self.hub, Some(owner)).await?;
-            if let Some(record) = existing {
-                delete_row(txn, self.hub, record.id, project).await?;
+            if let Some((previous_id, previous_path)) = previous {
+                let current = txn
+                    .query_opt(
+                        "SELECT 1 FROM worktrees WHERE id=$1 AND machine_id=$2 AND project_id=$3
+                     AND worktree_path=$4 AND status IS DISTINCT FROM 'deleting' FOR UPDATE",
+                        &[&previous_id, &self.hub, &owner.project, &previous_path],
+                    )
+                    .await?;
+                if current.is_none() {
+                    return Err(Adoption::Refused("Checkout changed"));
+                }
+                delete_row(txn, self.hub, previous_id, project).await?;
             }
             txn.execute(
                 INSERT_ROW,
@@ -387,6 +509,7 @@ impl Registry for PgWorktreeRegistry {
         let path = text(request.path)?;
         let binding = replay_binding();
         let adopted = wait(self.pool.transaction(None, async |txn| {
+            checkout_keys(txn, self.hub, request.path, None).await?;
             lock_replay_owner(txn, binding, self.hub, Some(owner)).await?;
             let foreign: bool = txn
                 .query_one(
@@ -509,7 +632,30 @@ impl WorktreeServices for PgWorktreeRegistry {
         Box::pin(async move {
             self.pool
                 .transaction(None, async |txn| {
+                    let path = if self.checkout_admission {
+                        let Some(row) = txn
+                            .query_opt(
+                                "SELECT worktree_path FROM worktrees WHERE id=$1 AND machine_id=$2",
+                                &[&id, &self.hub],
+                            )
+                            .await?
+                        else {
+                            return Ok(());
+                        };
+                        let path: String = row.try_get(0)?;
+                        checkout_keys(txn, self.hub, Path::new(&path), None).await?;
+                        Some(path)
+                    } else {
+                        None
+                    };
                     let project = lock_replay_owner(txn, binding, self.hub, None).await?;
+                    if let Some(path) = path && txn.query_opt(
+                        "SELECT 1 FROM worktrees WHERE id=$1 AND machine_id=$2 AND worktree_path=$3
+                         AND status IS DISTINCT FROM 'deleting' FOR UPDATE",
+                        &[&id, &self.hub, &path],
+                    ).await?.is_none() {
+                        return Err(Adoption::Refused("Checkout changed"));
+                    }
                     delete_row(txn, self.hub, id, project).await?;
                     Ok::<_, Adoption>(())
                 })

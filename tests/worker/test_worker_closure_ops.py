@@ -4,7 +4,7 @@ The native closing transaction captures the snapshot, the caller's agent definit
 the effective rule rows under its own locks and sends them as JSON. The op rebuilds the
 ``ClosureSnapshot``, ``AgentDefinitionBody`` and ``RuleDefinitionRow`` values, runs
 ``evaluate_closure_policy`` and answers its ``ClosureDecision``. It runs no query and
-reads no owner state. Every value here is synthetic.
+reads no owner state. The tests cover synthetic inputs and recorded decisions.
 """
 
 from __future__ import annotations
@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -158,6 +160,24 @@ def test_op_answers_pythons_decision_with_ordered_blockers() -> None:
         "policy_revision": expected.policy_revision,
         "snapshot_revision": expected.snapshot_revision,
     }
+
+
+def test_op_replays_recorded_task_close_decisions() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    captures = repo_root / "crates/gworkflows/tests/fixtures/closure_capture"
+    replayed = 0
+
+    for path in sorted(captures.glob("closure_*.json")):
+        vector = json.loads(path.read_text(encoding="utf-8"))
+        if vector["snapshot"]["event"] != "task_close":
+            continue
+        answer = _call({key: vector[key] for key in ("snapshot", "agent", "rules")})
+        assert encode_value(answer) == {"_type": "ClosureDecision", **vector["expected"]}, vector[
+            "case_id"
+        ]
+        replayed += 1
+
+    assert replayed == 82
 
 
 def test_op_allows_when_no_selected_rule_blocks() -> None:

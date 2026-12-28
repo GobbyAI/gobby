@@ -37,6 +37,7 @@ use gobby_runtime::RuntimeFamily;
 use gobby_runtime::probe::Host;
 use gobby_runtime::secret_write;
 use gobby_runtime::secrets::SecretStore;
+use gobby_test_support::hub_guard::database_url_for_tests;
 use http_body_util::BodyExt;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -855,10 +856,7 @@ async fn run_case(
 /// revision, notifications and fake log.
 #[tokio::test]
 async fn cases_match_python() -> Result<()> {
-    if std::env::var("DATABASE_URL").is_err() {
-        eprintln!("DATABASE_URL unset; skipping the activation corpus");
-        return Ok(());
-    }
+    database_url_for_tests()?;
     let corpus = corpus()?;
     let python = python()?;
     let corpus = &corpus;
@@ -892,10 +890,7 @@ async fn cases_match_python() -> Result<()> {
 /// a percent-encoded name is claimed and written under its encoded segment.
 #[tokio::test]
 async fn path_segments_route_like_python() -> Result<()> {
-    if std::env::var("DATABASE_URL").is_err() {
-        eprintln!("DATABASE_URL unset; skipping the activation path cases");
-        return Ok(());
-    }
+    database_url_for_tests()?;
     let corpus = corpus()?;
     let python = python()?;
     database_case(async |db| {

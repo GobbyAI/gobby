@@ -1,6 +1,7 @@
 //! The native steps bound before admission at each lease's start.
 
 mod agent_cleanup;
+mod code_index_prune;
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
@@ -12,6 +13,8 @@ mod pipeline_maintenance;
 mod provider_capabilities;
 mod skills_retention;
 mod workflow_audit_retention;
+
+pub(crate) use agent_cleanup::checkout_isolation_active;
 
 use std::io;
 use std::sync::Arc;
@@ -652,7 +655,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         true,
         agent_cleanup::zombies,
     )
-    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    .cut(agent_cleanup::CUT, |_, _| checkout_isolation_active()),
     NativeEntry::existing(
         comms_retention::GROUP,
         agent_cleanup::MAILBOX_RETENTION,
@@ -660,7 +663,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         true,
         agent_cleanup::mailbox_retention,
     )
-    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    .cut(agent_cleanup::CUT, |_, _| checkout_isolation_active()),
     #[cfg(unix)]
     NativeEntry::existing(
         "session-expire",
@@ -669,7 +672,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         false,
         agent_cleanup::prompts,
     )
-    .cut(agent_cleanup::CUT, agent_cleanup::cut_active),
+    .cut(agent_cleanup::CUT, |_, _| checkout_isolation_active()),
     NativeEntry::existing(
         model_metadata::GROUP,
         model_metadata::FETCH,
@@ -763,6 +766,7 @@ pub static GENERATION_STEPS: &[NativeEntry] = &[
         code_index::trigger_step,
     )
     .cut(code_index::CUT, code_index::cut_active),
+    code_index_prune::ENTRY,
 ];
 
 /// Every registered native step: [`NATIVE_STEPS`], then [`GENERATION_STEPS`].

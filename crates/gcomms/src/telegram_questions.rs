@@ -476,7 +476,9 @@ impl TelegramQuestionController {
                     self.feedback(&channel, message, SELECT_FIRST).await;
                     return Ok(true);
                 }
-                state.answers.insert(key, json!(selected.join(", ")));
+                state
+                    .answers
+                    .insert(key.clone(), json!(selected.join(", ")));
             }
             Choice::Index(option) if option < options.len() => {
                 let label = options[option]["label"]
@@ -500,15 +502,19 @@ impl TelegramQuestionController {
                     self.feedback(&channel, message, &text).await;
                     return Ok(true);
                 }
-                state.answers.insert(key, json!(label));
+                state.answers.insert(key.clone(), json!(label));
             }
             _ => return Ok(true),
         }
         if state.other == Some(index) {
             state.other = None;
         }
-        let text = self.finish_answer(&prompt, &mut state).await?;
-        self.feedback(&channel, message, text).await;
+        let finished = self.finish_answer(&prompt, &mut state).await;
+        if finished.is_err() {
+            // Nothing was resolved, so the same button can be pressed again.
+            state.answers.remove(&key);
+        }
+        self.feedback(&channel, message, finished?).await;
         Ok(true)
     }
 

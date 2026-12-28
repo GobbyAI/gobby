@@ -15,6 +15,7 @@ from typing import Any, ClassVar
 from gobby.sessions.transcripts.base import (
     UNMODELED_RECORD_CONTENT_TYPE,
     BaseTranscriptParser,
+    ParsedGroupEnd,
     ParsedMessage,
     ParseEvent,
     RawLine,
@@ -789,12 +790,21 @@ class ClaudeTranscriptParser(BaseTranscriptParser):
         current_index = start_index
         for cur in raw_lines:
             start_idx = current_index
-            parsed = (
-                self._parse_data(cur.text, current_index)
-                if cur.record is None
-                else self._classify_data(cur.record)
-            )
-            expanded = self._expand_parsed(parsed, current_index)
+            data = cur.record
+            if data is None and cur.text.strip():
+                data = self._decode_record(cur.text, current_index)
+            if data is None:
+                continue
+            # Other hidden records are common inside a turn.
+            if data.get("isMeta") is True and data.get("promptSource") == "system":
+                yield ParseEvent(
+                    byte_offset=cur.byte_offset,
+                    raw_line_no=cur.raw_line_no,
+                    parsed_index=start_idx,
+                    records=[ParsedGroupEnd()],
+                )
+                continue
+            expanded = self._expand_parsed(self._classify_data(data), current_index)
             for msg in expanded:
                 msg.index = current_index
                 current_index += 1

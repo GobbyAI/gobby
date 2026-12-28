@@ -83,6 +83,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &MEMORY,
     &NodeHubFamily,
     &OBS,
+    &gobby_obs::feedback::http::FeedbackFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &PIPELINES,
     &PROJECTS,
     &PROVIDERS,
@@ -97,6 +98,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &UI,
     &VOICE,
     &WebhooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
+    &crate::mcp::bridge::MCP_BRIDGE,
     &crate::mcp::registry::management::MCP_REGISTRY,
 ];
 

@@ -72,6 +72,8 @@ pub struct StartDelivery<'a> {
     pub status: &'a StatusSink,
     pub projects: &'a dyn ProjectReads,
     pub turns: Arc<dyn TurnComposer>,
+    /// When the CLI raised the start.
+    pub raised_at: chrono::DateTime<chrono::Utc>,
     /// The caller's trusted terminal context.
     pub owner_context: &'a Map<String, Value>,
     /// The proven local CLI; without one the start owns no terminal.
@@ -168,7 +170,9 @@ impl StartLane {
                     tracing::warn!("A clear ends no session: no predecessor matches its window");
                 }
             }
-            let store = self.terminal_store(input.status.clone(), input.turns);
+            let store = self
+                .terminal_store(input.status.clone(), input.turns)
+                .raised_at(input.raised_at);
             let terminal = TerminalOwner::new(store, authority.cli());
             Ok(StartAdmissionParts {
                 scope: input.scope,

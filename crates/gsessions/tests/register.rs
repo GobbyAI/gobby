@@ -2,7 +2,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use gobby_sessions::register::{Registration, register_session_in};
+use gobby_sessions::register::{Registration, register_local_session_in, register_session_in};
 use uuid::Uuid;
 
 mod support;
@@ -78,6 +78,47 @@ fn registration_reuses_identity_and_moves_the_row_across_projects() -> Result<()
             .await?
             .get(0);
         assert_eq!(row_count, 1);
+        Ok(())
+    })
+}
+
+/// Only an identity that another machine owns is `None`. A machine that is not enrolled yet
+/// shares that refusal's error class, and must stay an error.
+#[test]
+fn only_an_identity_another_machine_owns_is_refused_for_good() -> Result<()> {
+    with_session("active", async |pool| {
+        let client = pool.get().await?;
+        let elsewhere = Uuid::new_v4();
+        let register = async |machine_id| {
+            pool.transaction(None, async |tx| -> Result<_> {
+                let registration = Registration {
+                    machine_id,
+                    ..root_session(PROJECT)
+                };
+                Ok(register_local_session_in(tx, &registration).await?)
+            })
+            .await
+        };
+        assert!(register(elsewhere).await.is_err(), "not enrolled");
+
+        client
+            .execute(
+                "INSERT INTO machines (id, hostname, owner_user_id)
+                 SELECT $1, 'fixture-elsewhere', owner_user_id FROM machines WHERE id = $2",
+                &[&elsewhere, &MACHINE],
+            )
+            .await?;
+        let own = register(MACHINE).await?.expect("this machine's session");
+        let refused = register(elsewhere).await?;
+        assert!(refused.is_none(), "another machine owns it");
+        let rows = client
+            .query(
+                "SELECT id, machine_id FROM sessions WHERE external_id = 'new-external'",
+                &[],
+            )
+            .await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].get(0), rows[0].get(1)), (own.id, MACHINE));
         Ok(())
     })
 }

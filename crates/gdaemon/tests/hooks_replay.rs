@@ -11,7 +11,7 @@
 //!
 //! One native difference is pinned here and in the record: a pending-delivery lookup that
 //! fails retains the envelope, with no fallback to the processed, live or fence decisions.
-//! The rows seed Python-shaped rows (D19) and skip when no test database URL is set.
+//! The rows seed Python-shaped rows (D19) and fail when no test database URL is set.
 
 use std::sync::Arc;
 use std::time::Duration;

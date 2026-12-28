@@ -1,5 +1,5 @@
-//! Task-evidence read authority: who may read, and which references resolve (hub-backed;
-//! skipped without `DATABASE_URL`, like every gtasks hub test).
+//! Task-evidence read authority: who may read, and which references resolve
+//! (hub-backed).
 
 use anyhow::{Result, ensure};
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext};

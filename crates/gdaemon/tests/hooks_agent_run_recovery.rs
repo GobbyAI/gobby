@@ -1,7 +1,7 @@
 //! The pooled [`AgentRunRecovery`] answers through `gobby_agents::session_port::recover_agent_run`
 //! with the machine, session and hint it is given, each in its own place. The lookup's own rules
 //! are pinned in `crates/gagents/tests/recover_agent_run.rs`; these rows tell a swapped or
-//! dropped argument apart. They skip when no test database URL is set.
+//! dropped argument apart. They fail when no test database URL is set.
 
 use std::{sync::Arc, time::Duration};
 

@@ -56,6 +56,13 @@ use super::admission_cookie::run_database;
 use super::common;
 use super::node_support::fake_hub::FakeHub;
 
+#[cfg(unix)]
+#[path = "project_admission/checkout_cookies.rs"]
+pub(crate) mod checkout_cookies;
+#[cfg(unix)]
+#[path = "project_admission/hub_cookies.rs"]
+mod hub_cookies;
+
 /// The hub's own machine: the machine the hub's own key is bound to.
 const HUB: &str = "6a3c0f1e-0000-4000-8000-00000000000a";
 /// A node's machine.

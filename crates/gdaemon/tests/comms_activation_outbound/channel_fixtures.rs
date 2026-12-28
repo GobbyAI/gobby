@@ -56,6 +56,7 @@ pub(super) struct Platform {
     seen: Mutex<Vec<Seen>>,
     failures: Mutex<HashMap<String, AdapterError>>,
     holds: Mutex<HashMap<String, Hold>>,
+    endings: Mutex<HashMap<Uuid, Hold>>,
 }
 
 impl Platform {
@@ -69,6 +70,14 @@ impl Platform {
     pub(super) fn hold(&self, name: &str) -> Hold {
         let hold = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         self.holds.lock().unwrap().insert(name.into(), hold.clone());
+        hold
+    }
+
+    /// [`Self::hold`] for the next disconnect of the channel `id`, which keeps the runtime's
+    /// transition lock until it goes on.
+    pub(super) fn hold_disconnect(&self, id: Uuid) -> Hold {
+        let hold = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        self.endings.lock().unwrap().insert(id, hold.clone());
         hold
     }
 
@@ -135,9 +144,15 @@ impl ChannelAdapter for Adapter {
 
     fn disconnect(&self) -> AdapterCall<'_, ()> {
         Box::pin(async move {
-            if let Some(id) = *self.channel.lock().unwrap() {
+            let id = *self.channel.lock().unwrap();
+            if let Some(id) = id {
                 let seen = Seen::Disconnect(id);
                 self.platform.seen.lock().unwrap().push(seen);
+                let hold = self.platform.endings.lock().unwrap().remove(&id);
+                if let Some((entered, resume)) = hold {
+                    entered.notify_one();
+                    resume.notified().await;
+                }
             }
             Ok(())
         })

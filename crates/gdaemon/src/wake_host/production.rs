@@ -49,6 +49,17 @@ impl SlotRoute {
 }
 
 impl TerminalRoute for SlotRoute {
+    fn capture_launch_route(
+        &self,
+    ) -> Option<(
+        Arc<gobby_terminals::write::Coordinator>,
+        gobby_terminals::write_api::Fence,
+    )> {
+        let slot = self.slot.read().unwrap_or_else(PoisonError::into_inner);
+        let route = slot.as_ref()?;
+        Some((Arc::clone(route.coordinator()), route.capture_fence()?))
+    }
+
     fn resolve(&self) -> Option<ResolvedRoute> {
         let route = self
             .slot
@@ -96,8 +107,34 @@ pub fn focus_observer(
     })
 }
 
-/// Reads the composer from the ledger snapshot. The daemon never saves it.
+/// Reads the current composer proof from the shared host ledger.
 pub struct LedgerProbe(pub Arc<Mutex<ComposerLedger>>);
+
+impl LedgerProbe {
+    pub(crate) async fn launch_prompt_ready(
+        &self,
+        launch: &crate::hub_launch::composition::LaunchIdentity,
+        authenticated_start: Option<&crate::hub_launch::composition::LaunchIdentity>,
+        terminal: &Terminal,
+    ) -> bool {
+        use gobby_terminals::repository::{Backend, Ownership, State};
+
+        authenticated_start == Some(launch)
+            && launch.terminal_id == Some(terminal.id)
+            && terminal.session_id == Some(launch.child_session_id)
+            && terminal.machine_id == launch.machine_id
+            && terminal.project_id == launch.project_id
+            && terminal.backend == Backend::Native
+            && terminal.ownership == Ownership::Gobby
+            && terminal.state == State::Live
+            && self
+                .0
+                .lock()
+                .await
+                .read_for_delivery(&terminal.id.to_string())
+                == ComposerRead::Empty
+    }
+}
 
 impl ComposerProbe for LedgerProbe {
     /// An empty composer reads empty and daemon-held text reads as that draft; anything else,
@@ -124,12 +161,11 @@ impl ComposerProbe for LedgerProbe {
 }
 
 /// The composer ledger snapshot under `home`, read once; a missing file reads as an empty
-/// ledger, and an unreadable one as an empty ledger awaiting its subscription.
+/// ledger, and an unreadable one as blocked.
 pub fn load_ledger(home: &Path) -> ComposerLedger {
-    ComposerLedger::load(&home.join("runtime/composer_ledger.json")).unwrap_or_else(|_| {
-        let mut ledger = ComposerLedger::default();
-        ledger.await_subscription();
-        ledger
+    ComposerLedger::load(&home.join("runtime/composer_ledger.json")).unwrap_or_else(|error| {
+        tracing::warn!(target: super::TARGET, kind = ?error.kind(), "Composer snapshot could not be recovered");
+        ComposerLedger::unreadable()
     })
 }
 

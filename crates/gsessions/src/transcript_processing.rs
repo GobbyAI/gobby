@@ -339,7 +339,7 @@ pub(crate) fn messages(
 ) -> impl DoubleEndedIterator<Item = &ParsedMessage> {
     records.iter().filter_map(|record| match record {
         TranscriptRecord::Message(message) => Some(message),
-        TranscriptRecord::ToolEvent(_) => None,
+        TranscriptRecord::ToolEvent(_) | TranscriptRecord::GroupEnd => None,
     })
 }
 

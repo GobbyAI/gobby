@@ -309,7 +309,7 @@ pub struct StatusHits {
     pub count: Option<Rect>,
 }
 
-/// Global status line on `surface0`. The left holds daemon reachability and
+/// Global status line on the inactive tab fill. The left holds daemon reachability and
 /// this machine's agents by legend class, the right end the prefix hint and
 /// the mode word. A pane's title and metadata live on its edges; the focused
 /// pane's metadata leads this line instead when no edge has room for it.
@@ -323,14 +323,16 @@ pub fn render_status_line<W: WorkspaceView>(
         return StatusHits::default();
     }
     let p = &chrome.palette;
-    let base = Style::default().bg(p.surface0);
+    let ink = &p.band_ink;
+    let base = Style::default().bg(p.band).fg(ink.text);
+    let secondary = base.fg(ink.ink(p.subtext0));
     let mut spans = vec![Span::styled(" ", base)];
     let mut left_width = 1_u16;
     let mut has_part = false;
     let mut append = |parts: Vec<Span<'static>>, separator: &'static str| {
         let first = !has_part;
         if has_part {
-            spans.push(Span::styled(separator, base.fg(p.subtext0)));
+            spans.push(Span::styled(separator, secondary));
             left_width = left_width.saturating_add(3);
         }
         let start = left_width;
@@ -344,36 +346,30 @@ pub fn render_status_line<W: WorkspaceView>(
     let mut hits = StatusHits::default();
 
     // Connection state and the needs-you count occupy the fixed slot, regardless of prefs.
+    let offline = !ws.daemon_ready();
+    let retry_at = chrome.connection.retry_at;
+    let error_glyph = || Span::styled("×", base.fg(ink.ink(p.red)));
     if let Some(DaemonError::Workspace(error)) = ws.daemon_error() {
-        append(
-            vec![Span::styled(error.reason.clone(), base.fg(p.red))],
-            " │ ",
-        );
-    } else if chrome.connection.retry_at.is_some()
-        || (!ws.daemon_ready() && ws.daemon_error().is_some())
-    {
-        let retry = match chrome.connection.retry_at {
+        append(vec![Span::styled(error.reason.clone(), base)], " │ ");
+    } else if retry_at.is_some() || offline {
+        let mut parts = vec![error_glyph(), Span::styled(" Daemon unreachable", base)];
+        let retry = match retry_at {
             Some(at) if at > chrome.connection.now => {
                 let remaining = at.duration_since(chrome.connection.now);
                 let seconds = remaining
                     .as_secs()
                     .saturating_add(u64::from(remaining.subsec_nanos() > 0));
-                format!(" · retrying in {seconds} s")
+                Some(format!(" · retrying in {seconds} s"))
             }
-            Some(_) | None => " · retrying".to_string(),
+            _ if retry_at.is_some() || ws.daemon_error().is_some() => {
+                Some(" · retrying".to_string())
+            }
+            _ => None,
         };
-        append(
-            vec![
-                Span::styled("× Daemon unreachable", base.fg(p.red)),
-                Span::styled(retry, base.fg(p.subtext0)),
-            ],
-            " │ ",
-        );
-    } else if !ws.daemon_ready() {
-        append(
-            vec![Span::styled("× Daemon unreachable", base.fg(p.red))],
-            " │ ",
-        );
+        if let Some(retry) = retry {
+            parts.push(Span::styled(retry, secondary));
+        }
+        append(parts, " │ ");
     }
     // A shown pane's direct writer refused its latest viewport: the resize
     // waits for the backlog, as status rather than a toast (#22573).
@@ -381,8 +377,11 @@ pub fn render_status_line<W: WorkspaceView>(
         let (glyph, _) = toast_cue(ToastKind::Warning);
         append(
             vec![
-                Span::styled(glyph, base.fg(toast_cue_color(ToastKind::Warning, p))),
-                Span::styled(" resize deferred: viewport backlog", base.fg(p.subtext0)),
+                Span::styled(
+                    glyph,
+                    base.fg(ink.ink(toast_cue_color(ToastKind::Warning, p))),
+                ),
+                Span::styled(" resize deferred: viewport backlog", secondary),
             ],
             " │ ",
         );
@@ -401,8 +400,8 @@ pub fn render_status_line<W: WorkspaceView>(
                 "need"
             }
         );
-        let mut glyph_style = base.fg(color);
-        let mut words_style = base.fg(p.subtext0);
+        let mut glyph_style = base.fg(ink.ink(color));
+        let mut words_style = secondary;
         if matches!(chrome.hover, Some(Hit::StatusCount)) {
             glyph_style = glyph_style.add_modifier(Modifier::UNDERLINED);
             words_style = words_style.add_modifier(Modifier::UNDERLINED);
@@ -417,46 +416,36 @@ pub fn render_status_line<W: WorkspaceView>(
         );
         hits.count = Some(Rect::new(area.x.saturating_add(start), area.y, width, 1));
     }
-    let mut optional_spans = 0;
+    let mut optional_groups = Vec::new();
     // Focused-pane overflow can name a pane's metadata. Let it take the left
     // slot before the informational counts on a narrow row. A count of zero
     // draws nothing.
     if focused_overflow(ws, chrome).is_none() {
         // Each count is named by its state label, the words the Help legend lists.
-        let (glyph, glyph_color) = state_dot(RowState::NoLive, p);
-        for (count, text, color) in [
-            (
-                counts.active,
-                format!("{} {}", counts.active, state_label(RowState::Working)),
-                p.subtext0,
-            ),
-            (
-                counts.paused,
-                format!("{} {}", counts.paused, state_label(RowState::Paused)),
-                p.subtext0,
-            ),
-            (
-                counts.no_live,
-                format!(
-                    "{glyph} {} {}",
-                    counts.no_live,
-                    state_label(RowState::NoLive)
-                ),
-                glyph_color,
-            ),
-            (
-                counts.blank,
-                format!("{} {}", counts.blank, state_label(RowState::Blank)),
-                p.subtext0,
-            ),
+        for (count, state) in [
+            (counts.active, RowState::Working),
+            (counts.paused, RowState::Paused),
+            (counts.no_live, RowState::NoLive),
+            (counts.blank, RowState::Blank),
         ] {
             if count > 0 {
-                let (_, first) = append(vec![Span::styled(text, base.fg(color))], " │ ");
-                optional_spans += if first { 1 } else { 2 };
+                let label = state_label(state);
+                let parts = if state == RowState::NoLive {
+                    let (glyph, color) = state_dot(state, p);
+                    vec![
+                        Span::styled(glyph, base.fg(ink.ink(color))),
+                        Span::styled(format!(" {count} {label}"), secondary),
+                    ]
+                } else {
+                    vec![Span::styled(format!("{count} {label}"), secondary)]
+                };
+                let span_count = parts.len();
+                let (_, first) = append(parts, " │ ");
+                optional_groups.push(span_count + usize::from(!first));
             }
         }
     }
-    let mut optional_started = optional_spans > 0;
+    let mut optional_started = !optional_groups.is_empty();
     for name in &chrome.prefs.status_left {
         let Some(segment) = StatusSegment::parse(name) else {
             continue;
@@ -464,30 +453,28 @@ pub fn render_status_line<W: WorkspaceView>(
         let Some(text) = segment_text(segment, ws, chrome) else {
             continue;
         };
-        let mut style = base.fg(p.subtext0);
-        if segment == StatusSegment::Focus {
-            if let Some(pane) = focused_overflow(ws, chrome) {
-                let corners = pane_corners(ws, chrome, pane, true);
-                style = base.fg(corners.tone.color(p)).add_modifier(Modifier::BOLD);
-            }
-        }
+        let style = if segment == StatusSegment::Focus && focused_overflow(ws, chrome).is_some() {
+            base.add_modifier(Modifier::BOLD)
+        } else {
+            secondary
+        };
         let (_, first) = append(
             vec![Span::styled(text, style)],
             if optional_started { " · " } else { " │ " },
         );
         optional_started = true;
-        optional_spans += if first { 1 } else { 2 };
+        optional_groups.push(1 + usize::from(!first));
     }
     // The prefix is the way into every chord, quit included, so the status
     // line always names it.
     // Drawn last, it keeps the right end when the row is too narrow for both.
     let mut hint = vec![Span::styled(
         format!("prefix {}", chrome.keymap.prefix_label),
-        base.fg(p.subtext0),
+        secondary,
     )];
     if let Some(name) = mode_name(chrome) {
-        hint.push(Span::styled(" │ ", base.fg(p.subtext0)));
-        hint.push(Span::styled(name, base.fg(p.text)));
+        hint.push(Span::styled(" │ ", secondary));
+        hint.push(Span::styled(name, base));
     }
     hint.push(Span::styled(" ", base));
     let hint = Line::from(hint);
@@ -514,25 +501,21 @@ pub fn render_status_line<W: WorkspaceView>(
     };
     let right_width = display_width_u16(&right).min(hint_area.x.saturating_sub(area.x));
     let right_area = Rect::new(hint_area.x - right_width, area.y, right_width, 1);
-    let fixed_spans = spans.len() - optional_spans;
     // Preserve the fixed connection and needs-you slots. Optional left
     // segments, the active, paused, no live and blank counts included, disappear whole
     // before the right slot.
     let left_limit = right_area.x.saturating_sub(area.x).saturating_sub(3);
-    while left_width > left_limit && spans.len() > fixed_spans {
-        let removed = spans.pop().expect("optional status segment");
-        left_width = left_width.saturating_sub(display_width_u16(removed.content.as_ref()));
-        if spans
-            .last()
-            .is_some_and(|span| span.content == " │ " || span.content == " · ")
-        {
-            spans.pop();
-            left_width = left_width.saturating_sub(3);
+    while left_width > left_limit {
+        let Some(count) = optional_groups.pop() else {
+            break;
+        };
+        for removed in spans.drain(spans.len() - count..) {
+            left_width = left_width.saturating_sub(display_width_u16(removed.content.as_ref()));
         }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base), area);
     if right_width > 0 {
-        frame.render_widget(Paragraph::new(right).style(base.fg(p.subtext0)), right_area);
+        frame.render_widget(Paragraph::new(right).style(secondary), right_area);
     }
     // Cells are patched, not replaced: the hint drops the modifiers of the
     // button words it covers.
@@ -677,7 +660,7 @@ mod tests {
         chrome.mode = Mode::Navigate;
 
         // The focused pane's border carries its title and metadata; the
-        // prefix and the mode word sit at the right end on surface0.
+        // prefix and the mode word sit at the right end on the band fill.
         let text = draw_status(&ws, &chrome);
         // One agent, and it needs you: no zero counts beside it.
         assert!(text.starts_with(" ⍾ 1 needs you  "), "{text}");
@@ -686,13 +669,18 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let p = &chrome.palette;
         for x in 0..80 {
-            assert_eq!(buffer[(x, 0)].bg, p.surface0, "x={x}");
+            assert_eq!(buffer[(x, 0)].bg, p.band, "x={x}");
         }
-        assert_eq!(buffer[(1, 0)].fg, p.peach, "attention marker");
-        assert_eq!(buffer[(3, 0)].fg, p.subtext0, "the count's words");
-        assert_eq!(buffer[(55, 0)].fg, p.subtext0, "the prefix hint");
+        let secondary = p.band_ink.ink(p.subtext0);
+        assert_eq!(
+            buffer[(1, 0)].fg,
+            p.band_ink.ink(p.peach),
+            "attention marker"
+        );
+        assert_eq!(buffer[(3, 0)].fg, secondary, "the count's words");
+        assert_eq!(buffer[(55, 0)].fg, secondary, "the prefix hint");
         for x in 71..79 {
-            assert_eq!(buffer[(x, 0)].fg, p.text, "the mode word, x={x}");
+            assert_eq!(buffer[(x, 0)].fg, p.band_ink.text, "the mode word, x={x}");
         }
         for pane_local in ["observe", "native", "Focused", "term-beta"] {
             assert!(
@@ -730,14 +718,12 @@ mod tests {
         );
         let terminal = status_terminal(&ws, &chrome);
         let buffer = terminal.backend().buffer();
-        assert_eq!(
-            buffer[(1, 0)].fg,
-            chrome.palette.red,
-            "the outage leads in red"
-        );
+        let p = &chrome.palette;
+        assert_eq!(buffer[(1, 0)].fg, p.band_ink.ink(p.red), "error symbol");
+        assert_eq!(buffer[(3, 0)].fg, p.band_ink.text, "error words");
         assert_eq!(
             buffer[(24, 0)].fg,
-            chrome.palette.subtext0,
+            p.band_ink.ink(p.subtext0),
             "the retry is dim"
         );
     }

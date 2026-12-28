@@ -1019,6 +1019,42 @@ async def test_lag_window_growth_extends_sidecar_without_full_rebuild(
 
 
 @pytest.mark.asyncio
+async def test_index_extended_after_a_hidden_system_prompt_starts_a_new_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The saved index remembers that the hidden prompt closed the group before it."""
+
+    def assistant(message_id: str) -> dict[str, Any]:
+        content = [{"type": "text", "text": message_id}]
+        return {"type": "assistant", "message": {"id": message_id, "content": content}}
+
+    hidden = {
+        "type": "user",
+        "isMeta": True,
+        "promptSource": "system",
+        "message": {"content": "Hidden text"},
+    }
+    timestamp = {"timestamp": "2026-01-02T03:04:05Z"}
+    first, prompt, second = (
+        json.dumps({**line, **timestamp}) + "\n"
+        for line in (assistant("first"), hidden, assistant("second"))
+    )
+    path = str(tmp_path / "claude-hidden.jsonl")
+
+    index, whole, builds = await _index_after_lag_growth(
+        monkeypatch, path, "claude", first + prompt, second
+    )
+
+    assert whole.total_groups == 2, "whole transcript"
+    assert whole.parsed_message_count == 2, "a hidden prompt is no message"
+    assert builds == 0
+    assert dataclasses.asdict(index) == dataclasses.asdict(whole)
+    window = render_window(path, "claude", SESSION, index, limit=2, offset=0)
+    assert [group.content for group in window.groups] == ["first", "second"]
+    clear_index_cache()
+
+
+@pytest.mark.asyncio
 async def test_lag_window_sidecar_ending_mid_line_rebuilds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

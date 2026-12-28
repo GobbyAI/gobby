@@ -735,26 +735,12 @@ fn provider_hook_row_and_mcp_row_resolve_to_one_session() -> Result<()> {
 }
 
 #[test]
-fn operator_draft_blocks_continuation_without_being_changed() -> Result<()> {
+fn untracked_composer_keeps_its_visible_draft() -> Result<()> {
     with_rig(async |rig| {
         rig.hook_pair(SESSION, EXTERNAL).await?;
-        assert!(
-            rig.provider
-                .ledger
-                .lock()
-                .await
-                .observe_write(
-                    &TERMINAL.to_string(),
-                    Origin::Operator,
-                    &Step {
-                        kind: Kind::Text,
-                        payload: DRAFT.into(),
-                        submit: false
-                    },
-                    true,
-                    0.0,
-                )
-                .is_none()
+        rig.provider.ledger.lock().await.block(
+            &TERMINAL.to_string(),
+            gobby_terminals::composer_ledger::BlockReason::Untracked,
         );
         *rig.provider.screen.lock().unwrap() = Some(DRAFT.into());
         let outcome = rig.submit(&target(SESSION, EXTERNAL), PROMPT).await?;

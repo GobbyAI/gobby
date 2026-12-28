@@ -383,6 +383,7 @@ fn an_archived_result_of_an_unparsable_command_is_archived_and_leaves_its_call_o
 }
 
 /// A command whose checkout cannot be read now may be readable later, so its hook stays queued.
+#[cfg(unix)]
 #[test]
 fn an_archived_result_whose_checkout_read_fails_stays_queued_until_it_reads() -> Result<()> {
     with_inbox(async |seat| {

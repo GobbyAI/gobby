@@ -26,6 +26,7 @@ fn arguments(fixture: &Fixture) -> Value {
 }
 
 async fn mark_expired(fixture: &Fixture) -> Result<()> {
+    let _fence_owner = crate::ag4_checkouts_fence::arm(&fixture._database, &fixture.pool).await?;
     let conn = fixture.pool.get().await?;
     conn.execute(
         "UPDATE worktrees SET status='merged', base_branch='main', task_id=$2,
@@ -91,10 +92,13 @@ async fn expired_worktree_retry_keeps_the_branch_for_an_ordinary_delete() -> Res
     let result = worktree_mcp(
         &fixture,
         "delete_worktree",
-        &json!({"worktree_path": fixture.checkout, "merged_into": "main"}),
+        &json!({"worktree_id": fixture.id, "merged_into": "main"}),
     )
     .await?;
-    assert_eq!(result.get("success"), Some(&Value::Bool(true)), "{result}");
+    assert_eq!(
+        result["event"]["event_type"], "worktree_deleted",
+        "{result}"
+    );
     assert!(fixture.records().await?.is_empty());
     assert!(git(&fixture.source, &["show-ref", "--verify", &branch]).is_err());
     Ok(())

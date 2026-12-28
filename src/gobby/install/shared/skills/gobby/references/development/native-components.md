@@ -59,8 +59,8 @@ guard. Point it at the isolated hub (`gobby_test`); gcode derives its
 compiled schema version and a 32-character schema root-hash prefix, enables
 `pg_search`, applies the schema in `public`, and seeds the fixture machine.
 Supply a temporary `GOBBY_HOME`/fixture machine identity. Keep DB modules named
-`serial_db` and gated on `gcode_postgres_tests` for nextest serialization and CI
-selection. Never reset Python's test database or prune shared cohorts. See
+`serial_db` for nextest serialization, and add no gate: without `DATABASE_URL`
+these tests must fail. Never reset Python's test database or prune shared cohorts. See
 [database fixtures](../../../../../../../../docs/guides/gcode-development-guide.md#contributor-database-fixtures).
 
 Managed macOS SRT runs permit sockets inside their canonical current-run temp
@@ -84,4 +84,4 @@ or any rule active. Template defaults are source evidence only. Native spawning
 requires an available host and has no silent fallback; use typed failures
 and the relevant agent/session recovery procedure.
 
-_Version: 1.1.4_
+_Version: 1.1.5_

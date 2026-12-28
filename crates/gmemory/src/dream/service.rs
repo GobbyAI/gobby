@@ -6,6 +6,7 @@ use std::{
 };
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use gobby_ai::llm::{FeatureRoutingError, validate_feature_routing};
 use gobby_core::{
     family::{FamilyContext, LeaseState},
     postgres_pool::{FenceCapture, Pool, TransactionError},
@@ -17,13 +18,15 @@ use tokio::{sync::Mutex, task::JoinSet};
 use uuid::Uuid;
 
 use super::{
-    ActiveRun, Admission, DreamApplyError, DreamPlanner, DreamRun, DreamScope, DreamStore,
-    DreamStoreError, DreamStoredVectors, DreamSweep, DreamSweepConfig, DreamSweepError,
-    DreamSweepMode, DreamSweepOptions, DreamSweepResult, RunEnding, aggregate, report,
+    ActiveRun, Admission, DreamApplyError, DreamPlanner, DreamPlannerSettings, DreamRun,
+    DreamScope, DreamStore, DreamStoreError, DreamStoredVectors, DreamSweep, DreamSweepConfig,
+    DreamSweepError, DreamSweepMode, DreamSweepOptions, DreamSweepResult, RunEnding, aggregate,
+    report,
 };
 use crate::graph::{GraphQueue, dream_vectors};
 
 pub(crate) const UNAVAILABLE: &str = "memory dream coordinator is unavailable";
+const ADMITTED_PLANNER: &str = "_admitted_planner";
 
 pub(crate) type DreamBinding = Arc<OnceLock<Arc<dyn DreamService>>>;
 
@@ -106,6 +109,9 @@ pub(crate) fn trigger_payload(result: Result<Admission, DreamServiceError>) -> V
             "success": false, "error": "a memory dream run is already active with incompatible options",
             "error_code": "dream_run_conflict", "conflict": active_payload(active),
         }),
+        Err(error @ DreamServiceError::InvalidPlannerRouting(_)) => {
+            json!({"success": false, "error_code": "unavailable", "error": error.to_string()})
+        }
         Err(
             error @ (DreamServiceError::Disabled
             | DreamServiceError::ConflictingScope
@@ -123,10 +129,17 @@ fn active_payload(active: ActiveRun) -> Value {
     json!({
         "run_id": active.run_id,
         "scope": active.scope,
-        "options": active.options,
+        "options": public_run_options(active.options),
         "phase": active.phase,
         "checkpoint": active.checkpoint,
     })
+}
+
+fn public_run_options(mut options: Value) -> Value {
+    if let Some(fields) = options.as_object_mut() {
+        fields.remove(ADMITTED_PLANNER);
+    }
+    options
 }
 
 pub(crate) fn status_payload(run: DreamRun) -> Value {
@@ -141,7 +154,7 @@ pub(crate) fn status_payload(run: DreamRun) -> Value {
         "project_id": run.project_id,
         "status": run.status,
         "dry_run": run.dry_run,
-        "options": run.options,
+        "options": public_run_options(run.options),
         "plan": run.plan,
         "summary": run.summary,
         "checkpoint": run.checkpoint,
@@ -229,6 +242,8 @@ impl Default for DreamServiceConfig {
 pub enum DreamServiceError {
     #[error(transparent)]
     Store(#[from] DreamStoreError),
+    #[error("memory.dream.{0}")]
+    InvalidPlannerRouting(FeatureRoutingError),
     #[error("memory dream is disabled")]
     Disabled,
     #[error("global_only and project_id are mutually exclusive")]
@@ -380,7 +395,14 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         if all_due && (request.project_id.is_some() || request.global_only) {
             return Err(DreamServiceError::InvalidAggregateScope);
         }
+        let planner = &config.sweep.planner;
+        if let Err(error) = validate_feature_routing(&planner.profile, &planner.candidates) {
+            let error = DreamServiceError::InvalidPlannerRouting(error);
+            log::warn!(target: "gobby.memory", "{error}");
+            return Err(error);
+        }
         let mut options = json!(request);
+        options[ADMITTED_PLANNER] = json!(planner);
         if request.project_id.is_some() {
             options["include_global"] = json!(
                 request
@@ -466,6 +488,25 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         request.dry_run = run.dry_run;
         let service = self.settings();
         let mut config = service.sweep.clone();
+        // Older runs have no saved planner settings and use the current settings.
+        if let Some(planner) = run.options.get(ADMITTED_PLANNER) {
+            config.planner = match serde_json::from_value::<DreamPlannerSettings>(planner.clone()) {
+                Ok(settings)
+                    if validate_feature_routing(&settings.profile, &settings.candidates)
+                        .is_ok() =>
+                {
+                    settings
+                }
+                _ => {
+                    return fail_scope(
+                        &self.store,
+                        id,
+                        &DreamSweepError::Store(DreamStoreError::InvalidPlannerSettings),
+                    )
+                    .await;
+                }
+            };
+        }
         let vectors = self.vectors(&config);
         let mut sweep = DreamSweep::new(&self.store, &self.planner);
         if let Some(context) = &self.context {

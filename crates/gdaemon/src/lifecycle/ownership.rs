@@ -3,11 +3,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::recovery_step::RecoverySlot;
+use gobby_cron::jobs::CODE_INDEX_PRUNE_HANDLER;
 use gobby_sessions::processor::Processor;
 
 use super::recovery::RECOVERY_ORDER;
@@ -97,6 +99,14 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "agents",
         cut: crate::completion_delivery::native::cut_active,
     },
+    OwnerRow {
+        keys: &[
+            OwnerKey::Recovery(RecoverySlot::AgentRunReconciliation),
+            OwnerKey::Recovery(RecoverySlot::RestartSessionReconciliation),
+        ],
+        family: "agents",
+        cut: crate::wake_host::restart_reconciliation_cut,
+    },
     // The web-chat start (#27031). Dormant: CP-WAVE3-CUT activates it, after #26936(b) registers
     // the native step; an active cut without that registration fails the slot (D-27031-2).
     OwnerRow {
@@ -163,7 +173,7 @@ fn dream_reconcile_cut(_ctx: &FamilyContext) -> bool {
 }
 
 /// CP-WAVE3-CUT has not flipped at this head.
-fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {
+pub(crate) fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {
     false
 }
 
@@ -195,10 +205,11 @@ struct ResolvedOwner {
     cohort: &'static [OwnerKey],
 }
 
-/// The immutable ownership decision for one daemon process.
+/// The process's route owners and the current lease's prune handoff.
 #[derive(Default)]
 pub struct OwnerSnapshot {
     owners: HashMap<OwnerKey, ResolvedOwner>,
+    code_index_prune_handoff: AtomicBool,
 }
 
 impl OwnerSnapshot {
@@ -349,8 +360,16 @@ impl OwnerSnapshot {
                 _ => None,
             })
             .collect();
+        if self.code_index_prune_handoff.load(Ordering::Acquire) {
+            handlers.push(CODE_INDEX_PRUNE_HANDLER);
+        }
         handlers.sort_unstable();
         handlers
+    }
+
+    pub(super) fn set_code_index_prune_handoff(&self, retired: bool) {
+        self.code_index_prune_handoff
+            .store(retired, Ordering::Release);
     }
 
     pub(super) fn cron_requires_worker_proof(&self) -> bool {
@@ -364,6 +383,13 @@ impl OwnerSnapshot {
     }
 
     pub(super) fn cron_handlers_proven(&self, generation: u64, proof: Option<&OwnerProof>) -> bool {
+        if self.code_index_prune_handoff.load(Ordering::Acquire)
+            && !proof.is_some_and(|proof| {
+                proof.proves(generation, OwnerKey::CronHandler(CODE_INDEX_PRUNE_HANDLER))
+            })
+        {
+            return false;
+        }
         // Cron reconciliation precedes schedule admission. Require the handler cohort's
         // startup omissions here, while periodic admission checks the schedule separately.
         self.owners

@@ -36,7 +36,7 @@ use gobby_ingress::{
     envelope::AdapterDelivery,
     pipeline::{
         DispatchError,
-        compaction::{SessionTranscriptReader, UnboundCompactionReader},
+        compaction::{HookRoute, SessionTranscriptReader, UnboundCompactionReader},
         health::{HealthMonitor, HealthStatus},
         ordering::{AdmittedDelivery, HookCallerScope, HookManager, ResponseObservers, Webhooks},
         project::{ProjectCheckout, ProjectReads, ProjectSession},
@@ -2144,6 +2144,7 @@ async fn dispatch_grok_startup_replay(
     };
     let grok = GrokPendingOwner::new(composition.pool);
     let ports = DispatchPorts {
+        route: HookRoute::Terminal,
         project_reads: composition.project_reads,
         hub_machine: &hub_machine,
         health: composition.health,
