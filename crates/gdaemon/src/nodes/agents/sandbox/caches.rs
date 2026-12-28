@@ -10,6 +10,7 @@ use super::{
 };
 use crate::node_commands::{Sandbox, SandboxBackend};
 use anyhow::{Result, anyhow, bail};
+use gobby_core::project_metadata;
 use std::{
     collections::BTreeMap,
     fs,
@@ -182,15 +183,9 @@ fn sandbox_write_paths(env: &BTreeMap<String, String>, inputs: &PolicyInputs) ->
 /// `get_project_sandbox_config(root).extra_write_paths`: the checkout's declared write
 /// roots, each resolved and required to be a strict descendant of the checkout.
 pub(super) fn project_write_paths(root: &Path) -> Result<Vec<String>> {
-    let config_path = root.join(".gobby").join("project.json");
-    if !config_path.is_file() {
-        return Ok(Vec::new());
-    }
-    let bytes = fs::read(&config_path)
-        .map_err(|error| anyhow!("cannot read {}: {error}", config_path.display()))?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| anyhow!("cannot parse {}: {error}", config_path.display()))?;
-    let Some(section) = value.get("sandbox") else {
+    let metadata = project_metadata::read(root, project_metadata::MAX_LOCK_WAIT)
+        .map_err(|refusal| anyhow!("project metadata of {} refused: {refusal:?}", text(root)))?;
+    let Some(section) = metadata.as_ref().and_then(|data| data.get("sandbox")) else {
         return Ok(Vec::new());
     };
     let invalid = || {
