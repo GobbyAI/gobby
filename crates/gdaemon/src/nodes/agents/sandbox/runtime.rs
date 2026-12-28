@@ -148,6 +148,16 @@ pub fn prepare_launch_with(
     prompt_file: &Path,
     installation: &SrtInstallation,
 ) -> Result<SandboxLaunch, SandboxError> {
+    prepare_launch_with_endpoint(inputs, prompt_file, installation, None)
+}
+
+#[cfg(unix)]
+pub(super) fn prepare_launch_with_endpoint(
+    inputs: &PolicyInputs,
+    prompt_file: &Path,
+    installation: &SrtInstallation,
+    endpoint_host: Option<&str>,
+) -> Result<SandboxLaunch, SandboxError> {
     require_managed_srt(&inputs.sandbox)?;
     if inputs.provider == "grok" && inputs.platform == "linux" {
         return Err(SandboxError::new(
@@ -224,6 +234,14 @@ pub fn prepare_launch_with(
     }
 
     let mut resolved = compiled.resolved;
+    if let Some(host) = endpoint_host {
+        if !resolved.allowed_domains.iter().any(|domain| domain == host) {
+            resolved.allowed_domains.push(host.to_owned());
+        }
+        for credential in &mut resolved.credential_env_vars {
+            credential.inject_hosts = vec![host.to_owned()];
+        }
+    }
     // Resolved like every compiled grant, as Python resolves them before rendering.
     resolved
         .read_paths
@@ -341,10 +359,7 @@ pub fn prepare_launch_with(
 
 /// Creates the run's directories, each private to the daemon user.
 #[cfg(unix)]
-pub(super) fn create_run_directories(
-    layout: &caches::RunLayout,
-    assets: &Path,
-) -> Result<(), SandboxError> {
+fn create_run_directories(layout: &caches::RunLayout, assets: &Path) -> Result<(), SandboxError> {
     let cargo_home = layout.cargo_home();
     let dirs = [
         layout.root.as_path(),

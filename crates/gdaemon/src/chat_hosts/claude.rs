@@ -15,7 +15,7 @@ use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy};
 use gobby_chat::ws_turn::TurnIdentity;
 use gobby_core::acp::ChildEnvironment;
 #[cfg(unix)]
-use gobby_core::acp::{SandboxOptions, SandboxRequest};
+use gobby_core::acp::SandboxRequest;
 use gobby_core::config::context_delivery::page_room;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -39,7 +39,7 @@ use crate::chat_launch::load_launch_history;
 use crate::nodes::agents::executable::find_on_path;
 use crate::nodes::agents::provider_env::allowed_ambient;
 #[cfg(unix)]
-use crate::nodes::agents::sandbox::chat::ChatSandbox;
+use crate::nodes::agents::sandbox::chat::{ChatSandbox, checked_policy};
 
 pub const NO_CLI: &str = "The Claude CLI was not found";
 pub const NO_GMCP: &str = "The managed gmcp helper was not found";
@@ -272,64 +272,40 @@ impl ClaudeChatPort {
         launch: &ProviderLaunch,
     ) -> Result<ClaudeProcess, &'static str> {
         let mut inputs = self.inputs(target, launch)?;
-        if let Some(model) = launch.model.as_deref() {
-            let (model, endpoint) = self.prepared(target, model).await?;
-            inputs.model = Some(model);
-            if let Some(endpoint) = &endpoint {
-                inputs.parent_env = child(self.environment(Some(endpoint)));
-            }
-        } else {
-            self.store_route(target, None).await;
-        }
         if let SandboxPolicy::Enabled(policy) = &launch.sandbox.policy {
             #[cfg(unix)]
-            self.prepare_sandbox(&mut inputs, launch, policy).await?;
+            {
+                checked_policy(policy).map_err(|_| SANDBOX)?;
+                inputs.sandbox_prepare = Some(self.sandbox.prepare());
+            }
             #[cfg(not(unix))]
             {
                 let _ = policy;
                 return Err(SANDBOX);
             }
         }
-        Ok(inputs)
-    }
-
-    #[cfg(unix)]
-    async fn prepare_sandbox(
-        &self,
-        inputs: &mut ClaudeProcess,
-        launch: &ProviderLaunch,
-        policy: &Value,
-    ) -> Result<(), &'static str> {
-        let mut env = inputs.parent_env.clone();
-        env.extend(inputs.env_overrides.clone());
-        env.extend(inputs.required_env.clone());
-        let request = SandboxRequest {
-            options: SandboxOptions {
-                policy: policy.clone(),
-                run_id: None,
-            },
-            provider: "claude".into(),
-            workspace: launch.cwd.clone(),
-            prompt_file: None,
-            daemon_port: launch.daemon_port,
-            websocket_port: launch.websocket_port,
-            api_base: None,
-            argv: vec![inputs.cli_path.clone().into()],
-            env,
-        };
-        let sandbox = self.sandbox.clone();
-        let native = tokio::task::spawn_blocking(move || sandbox.claude_settings(request))
-            .await
-            .map_err(|_| SANDBOX)?
-            .map_err(|_| SANDBOX)?;
-        if let Some(native) = native {
-            inputs.settings = Some(native.path);
-            inputs.sandbox_lists = Some(native.lists);
-            inputs.sandbox_prepare = Some(native.prepare);
+        if let Some(model) = launch.model.as_deref() {
+            let (model, endpoint) = self.prepared(target, model).await?;
+            inputs.model = Some(model);
+            if let Some(endpoint) = endpoint {
+                inputs.parent_env = child(self.environment(Some(&endpoint)));
+                #[cfg(unix)]
+                if let Some(prepare) = inputs.sandbox_prepare.take() {
+                    if endpoint.endpoint.key.is_some() && endpoint.child_base.starts_with("http://")
+                    {
+                        tracing::warn!(target: "gobby.chat", "The chat sandbox keeps the configured HTTP endpoint key masked");
+                    }
+                    let base = endpoint.child_base;
+                    inputs.sandbox_prepare = Some(Arc::new(move |mut request: SandboxRequest| {
+                        request.api_base = Some(base.clone());
+                        prepare(request)
+                    }));
+                }
+            }
         } else {
-            inputs.sandbox_prepare = Some(self.sandbox.prepare());
+            self.store_route(target, None).await;
         }
-        Ok(())
+        Ok(inputs)
     }
 
     /// Makes a model available and stores where it runs. A failure leaves the stored route

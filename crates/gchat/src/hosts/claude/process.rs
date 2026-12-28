@@ -15,7 +15,6 @@ use super::ports::{ClaudeProcess, SandboxLists};
 use crate::hosts::launch::{ProviderLaunch, SandboxPolicy};
 use crate::turn_output::TurnStreamError;
 use crate::ws_config::ChatMode;
-use crate::ws_turn::TurnIdentity;
 
 /// Longer than the 600 seconds a user has for a decision.
 const HOOK_TIMEOUT_SECONDS: u32 = 660;
@@ -55,7 +54,7 @@ impl Process {
     /// A failed or cancelled start leaves neither a process nor a prompt file.
     pub async fn start(
         inputs: ClaudeProcess,
-        target: &TurnIdentity,
+        chat: &super::Chat,
         launch: &ProviderLaunch,
         control: ClaudeControlCallback,
     ) -> Result<Self, StartError> {
@@ -94,7 +93,7 @@ impl Process {
                 let request = SandboxRequest {
                     options: SandboxOptions {
                         policy: policy.clone(),
-                        run_id: Some(target.session_id.clone()),
+                        run_id: Some(chat.target.session_id.clone()),
                     },
                     provider: "claude".into(),
                     workspace: launch.cwd.clone(),
@@ -105,7 +104,11 @@ impl Process {
                     argv: argv.clone(),
                     env,
                 };
-                let prepared = prepare(request).await.map_err(|_| internal())?;
+                let prepared = chat
+                    .unless_stopped(prepare(request))
+                    .await
+                    .ok_or_else(internal)?
+                    .map_err(|_| internal())?;
                 if prepared.argv == argv && !sandboxed_by_settings {
                     // Nothing would confine the process.
                     (prepared.cleanup)();
@@ -114,6 +117,12 @@ impl Process {
                 Some(prepared)
             }
         };
+        if chat.is_stopped() {
+            if let Some(prepared) = prepared_launch {
+                (prepared.cleanup)();
+            }
+            return Err(internal());
+        }
         let hooks: Map<String, Value> = HOOKS
             .iter()
             .map(|name| {

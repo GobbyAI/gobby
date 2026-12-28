@@ -276,6 +276,7 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         .find(|entry| entry["name"] == "ANTHROPIC_AUTH_TOKEN")
         .context("masked endpoint key")?;
     assert_eq!(token["injectHosts"], json!([ENDPOINT_HOST]));
+    assert_eq!(settings["credentials"]["allowPlaintextInject"], false);
     assert!(!settings.to_string().contains(ENDPOINT_KEY));
 
     fs::remove_file(&output)?;
@@ -319,7 +320,9 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [ -f "$settings" ] || exit 3
-/bin/cp "$settings" ./srt-settings.json || exit 4
+if [ "$2" != "-v" ]; then
+    /bin/cp "$settings" ./srt-settings.json || exit 4
+fi
 exec "$@"
 "#;
 

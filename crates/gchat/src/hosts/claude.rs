@@ -302,7 +302,7 @@ impl Chat {
         // Once the CLI starts, this call owns it through initialization and any teardown.
         let prepared = inputs.model.clone();
         let control = hooks::control(Arc::downgrade(self));
-        let process = Process::start(inputs, &self.target, launch, control).await?;
+        let process = Process::start(inputs, self, launch, control).await?;
         Ok((process, prepared))
     }
 

@@ -2,22 +2,17 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gobby_chat::hosts::claude::ports::SandboxLists;
 use gobby_core::acp::{
     CallbackError, ChildEnvironment, SandboxLaunch, SandboxPrepare, SandboxRequest,
 };
-use serde_json::json;
+use serde_json::Value;
 use uuid::Uuid;
 
-use super::{
-    PolicyInputs, caches, compile_policy, operator_bootstrap_path, paths, reaper::SandboxReaper,
-    runtime,
-};
-use crate::node_commands::{Sandbox, SandboxBackend};
+use super::{PolicyInputs, operator_bootstrap_path, paths, reaper::SandboxReaper, runtime};
+use crate::node_commands::Sandbox;
 
 #[cfg(test)]
 #[path = "chat_tests.rs"]
@@ -46,12 +41,6 @@ impl Drop for Run {
             tracing::warn!(target: "gobby.chat", "Chat sandbox cleanup failed");
         }
     }
-}
-
-pub(crate) struct ClaudeSettings {
-    pub path: PathBuf,
-    pub lists: SandboxLists,
-    pub prepare: SandboxPrepare,
 }
 
 impl ChatSandbox {
@@ -84,12 +73,32 @@ impl ChatSandbox {
     }
 
     fn wrap(&self, request: SandboxRequest) -> Result<SandboxLaunch, CallbackError> {
-        let (inputs, run) = self.inputs(&request)?;
+        let (mut inputs, run) = self.inputs(&request)?;
+        let endpoint_host = request.api_base.as_deref().map(endpoint_host).transpose()?;
+        if request.provider == "claude" {
+            inputs
+                .sandbox
+                .extra_deny_write_paths
+                .extend(paths::sensitive_roots(
+                    &inputs.gobby_home,
+                    &inputs.home,
+                    &inputs.env,
+                    &inputs.credential_authority_roots,
+                    inputs.operator_bootstrap.as_deref(),
+                ));
+        }
         let prompt = request
             .prompt_file
             .as_deref()
             .unwrap_or_else(|| Path::new(""));
-        let prepared = runtime::prepare_launch(&inputs, prompt).map_err(|_| unavailable())?;
+        let installation = self.installation()?;
+        let prepared = runtime::prepare_launch_with_endpoint(
+            &inputs,
+            prompt,
+            &installation,
+            endpoint_host.as_deref(),
+        )
+        .map_err(|_| unavailable())?;
         let mut argv: Vec<String> = request
             .argv
             .iter()
@@ -103,94 +112,17 @@ impl ChatSandbox {
         })
     }
 
-    /// Compile the same checked paths the managed wrapper uses. Claude's native settings use
-    /// the whole deny lists and leave its socket allowance empty.
-    pub(crate) fn claude_settings(
-        &self,
-        request: SandboxRequest,
-    ) -> Result<Option<ClaudeSettings>, CallbackError> {
-        let (inputs, run) = self.inputs(&request)?;
-        if inputs.sandbox.allow_network {
-            return Err(unavailable());
+    fn installation(&self) -> Result<runtime::SrtInstallation, CallbackError> {
+        #[cfg(test)]
+        if let Some(installation) = &self.fixture_installation {
+            return Ok(installation.clone());
         }
-        if !inputs.sandbox.denied_domains.is_empty()
-            || !inputs.sandbox.allow_unix_sockets.is_empty()
-        {
-            return if inputs.sandbox.backend == SandboxBackend::Srt {
-                Ok(None)
-            } else {
-                Err(unavailable())
-            };
-        }
-        let layout = caches::run_layout(&inputs, &inputs.env).map_err(|_| unavailable())?;
-        runtime::create_run_directories(&layout, &layout.root.join("assets"))
-            .map_err(|_| unavailable())?;
-        let compiled = compile_policy(&inputs, &[], &[]).map_err(|_| unavailable())?;
-        let protected = paths::sensitive_roots(
-            &inputs.gobby_home,
-            &inputs.home,
-            &compiled.env,
-            &inputs.credential_authority_roots,
-            inputs.operator_bootstrap.as_deref(),
-        );
-        let lists = SandboxLists {
-            deny_read: compiled.resolved.deny_read_paths,
-            deny_write: paths::dedupe(
-                compiled
-                    .resolved
-                    .deny_write_paths
-                    .into_iter()
-                    .chain(protected),
-            ),
-            allow_write: compiled.resolved.write_paths,
-            allowed_domains: compiled.resolved.allowed_domains,
-        };
-        let document = json!({
-            "allowManagedPermissionRulesOnly": true,
-            "sandbox": {
-                "enabled": true,
-                "autoAllowBashIfSandboxed": false,
-                "allowUnsandboxedCommands": false,
-                "network": {"allowedDomains": lists.allowed_domains, "allowUnixSockets": []},
-                "filesystem": {
-                    "denyRead": lists.deny_read,
-                    "denyWrite": lists.deny_write,
-                    "allowWrite": lists.allow_write,
-                },
-            },
-        });
-        let mut settings = tempfile::Builder::new()
-            .prefix("claude-chat-")
-            .suffix(".json")
-            .tempfile_in(&self.gobby_home)
-            .map_err(|_| unavailable())?;
-        serde_json::to_writer(settings.as_file_mut(), &document).map_err(|_| unavailable())?;
-        settings.flush().map_err(|_| unavailable())?;
-        let path = settings.path().to_owned();
-        let owned = Arc::new((run, settings));
-        let additions = environment_additions(compiled.env, &inputs.env);
-        let prepare: SandboxPrepare = Arc::new(move |request| {
-            let owned = owned.clone();
-            let environment_overlay = additions.clone();
-            Box::pin(async move {
-                Ok(SandboxLaunch {
-                    argv: request.argv,
-                    environment_overlay,
-                    cleanup: Box::new(move || drop(owned)),
-                })
-            })
-        });
-        Ok(Some(ClaudeSettings {
-            path,
-            lists,
-            prepare,
-        }))
+        runtime::verify_srt_installation(&self.gobby_home).map_err(|_| unavailable())
     }
 
     fn inputs(&self, request: &SandboxRequest) -> Result<(PolicyInputs, Run), CallbackError> {
-        let sandbox: Sandbox =
-            serde_json::from_value(request.options.policy.clone()).map_err(|_| unavailable())?;
-        if !sandbox.enabled || !request.workspace.is_absolute() || !request.workspace.is_dir() {
+        let sandbox = checked_policy(&request.options.policy)?;
+        if !request.workspace.is_absolute() || !request.workspace.is_dir() {
             return Err(unavailable());
         }
         let executable = PathBuf::from(request.argv.first().ok_or_else(unavailable)?);
@@ -243,6 +175,35 @@ impl ChatSandbox {
         };
         Ok((inputs, run))
     }
+}
+
+pub(crate) fn checked_policy(value: &Value) -> Result<Sandbox, CallbackError> {
+    let policy: Sandbox = serde_json::from_value(value.clone()).map_err(|_| unavailable())?;
+    runtime::require_managed_srt(&policy).map_err(|_| unavailable())?;
+    if policy.allow_network
+        || policy
+            .allowed_domains
+            .iter()
+            .any(|domain| domain.trim() == "*")
+    {
+        return Err(unavailable());
+    }
+    Ok(policy)
+}
+
+fn endpoint_host(base: &str) -> Result<String, CallbackError> {
+    let uri: http::Uri = base.parse().map_err(|_| unavailable())?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(unavailable());
+    }
+    let host = uri
+        .host()
+        .filter(|host| !host.contains('*'))
+        .ok_or_else(unavailable)?;
+    Ok(host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase())
 }
 
 fn environment_additions(

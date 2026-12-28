@@ -281,7 +281,7 @@ impl HostPorts for StoredPorts {
                 cwd,
                 workspace_generation,
                 model: request.model.clone().or(stored.model),
-                reasoning_effort: None,
+                reasoning_effort: stored.reasoning_effort,
                 permission_mode,
                 sandbox,
                 daemon_port,

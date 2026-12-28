@@ -4,52 +4,49 @@ use gobby_chat::hosts::launch::{LaunchHistory, SandboxPolicy, SandboxSnapshot};
 use gobby_chat::store::history;
 use gobby_chat::wire::OptionalFields;
 use gobby_chat::ws_turn::TurnIdentity;
-#[cfg(test)]
+use gobby_core::config::exact_key_default;
 use gobby_core::family::ConfigEpoch;
-#[cfg(test)]
 use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::chat_rows::read_for_prepare;
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
-#[cfg(test)]
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-#[cfg(test)]
-use crate::node_commands::{Sandbox, SandboxBackend, SandboxMode};
+use crate::node_commands::Sandbox;
 
 const HISTORY_PAGE_SIZE: i64 = 512;
 const SANDBOX_UNAVAILABLE: &str = "Chat sandbox policy is unavailable";
 
 /// The published daemon-owned policy and its Python-compatible web-chat identity.
-#[cfg(test)]
 pub(crate) fn web_chat_sandbox(epoch: &ConfigEpoch) -> Result<SandboxSnapshot, &'static str> {
-    let active = epoch.section("web_chat_sandbox");
-    if epoch.revision == 0 || active.get("enabled").and_then(Value::as_bool).is_none() {
+    if epoch.revision == 0 {
         return Err(SANDBOX_UNAVAILABLE);
     }
-    let mut policy = serde_json::to_value(Sandbox {
-        enabled: true,
-        backend: SandboxBackend::Srt,
-        mode: SandboxMode::Permissive,
-        allow_network: false,
-        extra_read_paths: Vec::new(),
-        extra_write_paths: Vec::new(),
-        extra_deny_read_paths: Vec::new(),
-        extra_deny_write_paths: Vec::new(),
-        allowed_domains: Vec::new(),
-        denied_domains: Vec::new(),
-        allow_git_network: false,
-        allow_package_registries: false,
-        allow_unix_sockets: Vec::new(),
-    })
-    .map_err(|_| SANDBOX_UNAVAILABLE)?;
-    policy
-        .as_object_mut()
-        .ok_or(SANDBOX_UNAVAILABLE)?
-        .extend(active);
+    let mut policy = json!({});
+    for field in [
+        "enabled",
+        "backend",
+        "mode",
+        "allow_network",
+        "extra_read_paths",
+        "extra_write_paths",
+        "extra_deny_read_paths",
+        "extra_deny_write_paths",
+        "allowed_domains",
+        "denied_domains",
+        "allow_git_network",
+        "allow_package_registries",
+        "allow_unix_sockets",
+    ] {
+        let key = format!("web_chat_sandbox.{field}");
+        policy[field] = epoch
+            .active_values
+            .get(&key)
+            .or_else(|| exact_key_default(&key))
+            .cloned()
+            .ok_or(SANDBOX_UNAVAILABLE)?;
+    }
     serde_json::from_value::<Sandbox>(policy.clone()).map_err(|_| SANDBOX_UNAVAILABLE)?;
     let mut payload = policy.clone();
     payload["version"] = json!(2);
