@@ -585,10 +585,7 @@ fn assert_registered(fixture: &Fixture, external: Uuid, path: &Path, floor: u64)
 
 #[test]
 fn startup_registration_precedes_every_pass() -> Result<()> {
-    let prepare = Instant::now();
     let mut fixture = Fixture::new()?;
-    let fixture_time = prepare.elapsed();
-    let seed = Instant::now();
     let first = Uuid::from_u128(201);
     let transcript = fixture.transcript("initial");
     append_message(&transcript, "initial")?;
@@ -611,13 +608,7 @@ fn startup_registration_precedes_every_pass() -> Result<()> {
         sessions.push((Uuid::from_u128(n), path));
     }
     fixture.seed_sessions(sessions.iter().map(|(id, path)| (*id, path.as_path())))?;
-    let seed_time = seed.elapsed();
-    let install = Instant::now();
     fixture.install()?;
-    eprintln!(
-        "processor startup phases: fixture {fixture_time:?}, seed {seed_time:?}, registration {:?}",
-        install.elapsed(),
-    );
     assert_registered(&fixture, first, &transcript, size)?;
     for n in 202..=1201 {
         let state = fixture
