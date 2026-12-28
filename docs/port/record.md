@@ -11386,6 +11386,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### V5A
 
 <!-- gport:kept found:V5A -->
+- **Session variable writes (#26049).** Native HTTP `variables/set` admits a verified bootstrap machine bearer for explicit session targets at session scope and retains the reserved and workspace protections. The native route trims scalar input, so a space-padded boolean is stored as a boolean. Activate `gobby variables` after the set slice lands.
 <!-- gport:end found:V5A -->
 
 ### V5B

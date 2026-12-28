@@ -153,6 +153,12 @@ pub struct VariableWrite<'a> {
     pub scope: VariableScope,
 }
 
+pub(crate) struct OperatorSessionVariableWrite<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) value: Value,
+    pub(crate) target: Uuid,
+}
+
 /// Python's `AgentStepInstanceMutation` lock target.
 pub struct StepInstanceMutation(Uuid);
 
@@ -317,10 +323,40 @@ pub async fn set_variable(
     write: VariableWrite<'_>,
 ) -> Result<Value, DomainError> {
     if let Some(refusal) = write_refusal(pool, definitions, caller, &write).await? {
-        return Ok(failure(format!(
-            "Rule enforced by Gobby: [native-variable-authority]\n{refusal}"
-        )));
+        return Ok(failure(authority_message(&refusal)));
     }
+    persist_variable(pool, write).await
+}
+
+/// Native HTTP entry for an admitted operator with proof of the machine bearer.
+pub(crate) async fn set_operator_session_variable(
+    pool: &Pool,
+    write: OperatorSessionVariableWrite<'_>,
+) -> Result<Value, DomainError> {
+    if let Some(refusal) = protected_name_refusal(write.name) {
+        return Ok(json!({
+            "success": false,
+            "error": authority_message(&refusal),
+            "code": "protected_session_variable",
+        }));
+    }
+    persist_variable(
+        pool,
+        VariableWrite {
+            name: write.name,
+            value: write.value,
+            target: write.target,
+            scope: VariableScope::Session,
+        },
+    )
+    .await
+}
+
+fn authority_message(refusal: &str) -> String {
+    format!("Rule enforced by Gobby: [native-variable-authority]\n{refusal}")
+}
+
+async fn persist_variable(pool: &Pool, write: VariableWrite<'_>) -> Result<Value, DomainError> {
     let VariableWrite {
         name,
         value,
@@ -451,22 +487,8 @@ async fn write_refusal(
         )));
     }
     let name = write.name;
-    if WORKSPACE.contains(&name) {
-        return Ok(Some(format!(
-            "Native set_variable may not rebind the agent workspace {}.",
-            string_repr(name)
-        )));
-    }
-    if RESERVED.contains(&name)
-        || RESERVED_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        return Ok(Some(format!(
-            "Native set_variable may not change the reserved variable {}. \
-             set_variable remains available for other permitted variables.",
-            string_repr(name)
-        )));
+    if let Some(refusal) = protected_name_refusal(name) {
+        return Ok(Some(refusal));
     }
     let Some(row) = row else {
         return Ok(Some(
@@ -497,6 +519,27 @@ async fn write_refusal(
     Ok(Some(format!(
         "The calling definition for session {caller} does not grant write_session_variables."
     )))
+}
+
+fn protected_name_refusal(name: &str) -> Option<String> {
+    if WORKSPACE.contains(&name) {
+        return Some(format!(
+            "Native set_variable may not rebind the agent workspace {}.",
+            string_repr(name)
+        ));
+    }
+    if RESERVED.contains(&name)
+        || RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    {
+        return Some(format!(
+            "Native set_variable may not change the reserved variable {}. \
+             set_variable remains available for other permitted variables.",
+            string_repr(name)
+        ));
+    }
+    None
 }
 
 fn is_skill_list(value: &Value) -> bool {

@@ -20,23 +20,28 @@ const GET: Click<'_> = Click {
     usage: "Usage: gobby variables get [OPTIONS] [NAME]\n",
 };
 const GET_HELP: &str = "\n  Get session variables, including layered definition defaults.\n\nOptions:\n  -s, --session TEXT  Session ID (defaults to current)\n  --json              Output as JSON\n  --help              Show this message and exit.\n";
+const SET: Click<'_> = Click {
+    command: "variables set",
+    usage: "Usage: gobby variables set [OPTIONS] NAME VALUE\n",
+};
+const SET_HELP: &str = "\n  Set a session-scoped variable override.\n\n  Reads still layer project/global defaults under session values.\n\nOptions:\n  -s, --session TEXT  Session ID (defaults to current)\n  --json              Output as JSON\n  --help              Show this message and exit.\n";
+
+enum Action<'a> {
+    Get(Option<&'a str>),
+    Set { name: &'a str, value: &'a str },
+}
 
 pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
     let (verb, arguments) = match GROUP.subcommand(arguments, GROUP_HELP) {
         Ok(command) => command,
         Err(output) => return output,
     };
-    match verb {
-        "get" => {}
-        "set" => {
-            return OperatorOutput::from_error(CommandError {
-                code: 1,
-                message: "Error: Setting session variables is not available yet.".to_owned(),
-            });
-        }
+    let (click, help) = match verb {
+        "get" => (GET, GET_HELP),
+        "set" => (SET, SET_HELP),
         _ => return GROUP.unknown_command(verb),
-    }
-    let parsed = match GET.parse(
+    };
+    let parsed = match click.parse(
         arguments,
         &["--json"],
         &[ValueOption {
@@ -48,15 +53,25 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
         Err(output) => return output,
     };
     if parsed.has("--help") {
-        return GET.help(GET_HELP);
+        return click.help(help);
     }
-    let name = match parsed.positions.as_slice() {
-        [] => None,
-        [name] => Some(*name),
-        [_, extra @ ..] => return GET.extra_arguments(extra),
+    let action = if verb == "get" {
+        match parsed.positions.as_slice() {
+            [] => Action::Get(None),
+            [name] => Action::Get(Some(*name)),
+            [_, extra @ ..] => return GET.extra_arguments(extra),
+        }
+    } else {
+        if let Err(output) = SET.exact_positions(&parsed.positions, &["NAME", "VALUE"]) {
+            return output;
+        }
+        Action::Set {
+            name: parsed.positions[0],
+            value: parsed.positions[1],
+        }
     };
     let options = Options {
-        name,
+        action,
         session: parsed.value("--session"),
         json: parsed.has("--json"),
     };
@@ -66,7 +81,7 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
 }
 
 struct Options<'a> {
-    name: Option<&'a str>,
+    action: Action<'a>,
     session: Option<&'a str>,
     json: bool,
 }
@@ -86,7 +101,12 @@ async fn execute(
         Some(reference) => reference.to_owned(),
         None => latest_session(&client, project).await?,
     };
-    get(&client, &session, project, options.name, options.json).await
+    match options.action {
+        Action::Get(name) => get(&client, &session, project, name, options.json).await,
+        Action::Set { name, value } => {
+            set(&client, &session, project, name, value, options.json).await
+        }
+    }
 }
 
 async fn latest_session(
@@ -143,7 +163,7 @@ async fn get(
         Some(name) => json!({"name": name}),
         None => json!({"brief": false}),
     };
-    let answer = request(client, session, project, &body).await?;
+    let answer = request(client, session, project, "get", &body).await?;
     let session = response_session(&answer["session_id"])?;
     if let Some(name) = name {
         let value = if direct.is_some() {
@@ -191,16 +211,61 @@ async fn get(
     Ok(printed(output))
 }
 
+async fn set(
+    client: &OperatorClient,
+    session: &str,
+    project: Option<&str>,
+    name: &str,
+    value: &str,
+    json_format: bool,
+) -> Result<OperatorOutput, CommandError> {
+    let session = match Uuid::parse_str(session) {
+        Ok(id) => id.to_string(),
+        Err(_) => {
+            let answer = request(client, session, project, "get", &json!({"brief": true})).await?;
+            response_session(&answer["session_id"])?
+        }
+    };
+    let value = match value.to_ascii_lowercase().as_str() {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        "none" | "null" => Value::Null,
+        _ => Value::String(value.to_owned()),
+    };
+    let answer = request(
+        client,
+        &session,
+        project,
+        "set",
+        &json!({"name": name, "value": value}),
+    )
+    .await?;
+    let value = answer.get("value").ok_or_else(invalid_response)?;
+    if json_format {
+        let current = request(client, &session, project, "get", &json!({"brief": false})).await?;
+        return OperatorOutput::json(&json!({
+            "success": true, "session_id": session, "variable": name,
+            "value": value, "all_variables": variables(&current)?,
+        }));
+    }
+    Ok(printed(format!(
+        "Set {} = {}\n  Session: {session}\n",
+        escape_terminal_text(name),
+        display_value(value),
+    )))
+}
+
 async fn request(
     client: &OperatorClient,
     session: &str,
     project: Option<&str>,
+    verb: &str,
     body: &Value,
 ) -> Result<Value, CommandError> {
     let reply = client
         .request(
             Method::POST,
-            &["api", "sessions", session, "variables", "get"],
+            &["api", "sessions", session, "variables", verb],
             &[],
             project,
             Some(body),
@@ -209,6 +274,12 @@ async fn request(
     let answer = reply_json(reply)?;
     match answer["success"].as_bool() {
         Some(true) => Ok(answer),
+        Some(false) if verb == "set" && answer["code"] == "protected_session_variable" => {
+            let name = body["name"].as_str().ok_or_else(invalid_response)?;
+            refused(&format!(
+                "{name} is managed by the workflow runtime and cannot be set directly."
+            ))
+        }
         Some(false) => refused(
             answer["error"]
                 .as_str()
