@@ -426,7 +426,10 @@ fn compares_the_recorded_operator_close_without_writing() -> Result<()> {
         seed(&client, &pool, &mut Router::new(), &case, &recording).await?;
         let task_rows = async || -> Result<Value> {
             Ok(client
-                .query_one("SELECT jsonb_agg(to_jsonb(tasks) ORDER BY id) FROM tasks", &[])
+                .query_one(
+                    "SELECT jsonb_agg(to_jsonb(tasks) ORDER BY id) FROM tasks",
+                    &[],
+                )
                 .await?
                 .get(0))
         };
@@ -453,24 +456,25 @@ fn compares_the_recorded_operator_close_without_writing() -> Result<()> {
             .await
             .map_err(|error| anyhow::anyhow!("starting Tasks test family: {error:?}"))?;
 
-        let check = async |path: &str, admission: Admission, status, body: &Value, answer: &Value| {
-            let (parts, ()) = Request::post(path)
-                .header("X-Gobby-Project-Id", project)
-                .header(header::CONTENT_TYPE, "application/json")
-                .extension(admission)
-                .body(())?
-                .into_parts();
-            Ok::<_, anyhow::Error>(
-                family
-                    .check_proxied(
-                        &parts,
-                        &serde_json::to_vec(body)?,
-                        status,
-                        &serde_json::to_vec(answer)?,
-                    )
-                    .await,
-            )
-        };
+        let check =
+            async |path: &str, admission: Admission, status, body: &Value, answer: &Value| {
+                let (parts, ()) = Request::post(path)
+                    .header("X-Gobby-Project-Id", project)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .extension(admission)
+                    .body(())?
+                    .into_parts();
+                Ok::<_, anyhow::Error>(
+                    family
+                        .check_proxied(
+                            &parts,
+                            &serde_json::to_vec(body)?,
+                            status,
+                            &serde_json::to_vec(answer)?,
+                        )
+                        .await,
+                )
+            };
         let operator = Admission::Admitted(Caller::BreakGlass);
         let ok = StatusCode::OK;
         let body = &request["body"];
@@ -546,7 +550,12 @@ fn compares_the_recorded_operator_close_without_writing() -> Result<()> {
             (path, Admission::Unauthenticated, ok, body.clone()),
             (path, confined, ok, body.clone()),
             ("/api/tasks", operator.clone(), ok, body.clone()),
-            (path, operator.clone(), StatusCode::BAD_REQUEST, body.clone()),
+            (
+                path,
+                operator.clone(),
+                StatusCode::BAD_REQUEST,
+                body.clone(),
+            ),
             (path, operator, ok, json!({"commit_sha": "abcdef"})),
         ] {
             assert_eq!(
@@ -557,7 +566,13 @@ fn compares_the_recorded_operator_close_without_writing() -> Result<()> {
         assert_eq!(task_rows().await?, committed);
         assert!(publisher.publications.lock().unwrap().is_empty());
         assert_eq!(
-            [verified, still_open, wrong_target, wrong_answer, wrong_reason],
+            [
+                verified,
+                still_open,
+                wrong_target,
+                wrong_answer,
+                wrong_reason
+            ],
             [
                 ProxiedCheck::Verified,
                 ProxiedCheck::Mismatch("/state/is_closed".into()),
