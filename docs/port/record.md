@@ -11566,3 +11566,9 @@ The agents cut binds the native completion port once during startup, before fami
 
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
+
+### #27480 Native model endpoint transport
+
+- The operator approved refusing public plaintext HTTP as a difference from Python. Native requests use the exact configured origin and dial only addresses from the shared destination check. Public HTTPS and private HTTPS use certificate verification. Private plaintext HTTP warns once per endpoint and configuration without logging its URL or credentials.
+- Only an operator may set or unset an `api_base` leaf through the HTTP or MCP configuration patch. A denied patch applies none of its changes.
+- Before a native CLI chat can launch against a plaintext model endpoint, check its configured destination. Launch with a checked literal address or with a provider that pins its connection to the checked peer. Otherwise refuse the hostname before launching. The activation test must show that the refusal starts no process.

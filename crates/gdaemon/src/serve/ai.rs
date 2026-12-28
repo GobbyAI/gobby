@@ -649,6 +649,7 @@ mod tests {
         fn send(
             &self,
             snapshot: Arc<AiConfigSnapshot>,
+            _: String,
             request: HostRequest,
         ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
             self.seen
