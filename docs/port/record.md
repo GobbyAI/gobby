@@ -11729,3 +11729,14 @@ Python dream status returns the stored run options and exposes the saved planner
 - The `terminal_ws` family reserves the existing `session_liveness_monitor` lifespan entry. The native monitor waits for startup and recovery readiness and stops with the admitted daemon lease. Python owns the entry until the terminal-host cut in #26036. The native poll interval is `session_lifecycle.liveness_poll_interval_seconds`, default 30 seconds.
 - The monitor expires only the observed local session, using the named exited native terminal for turn-ended sessions or a definite ownerless foreground probe for other sessions. Both guarded writes preserve sessions with a pending or running agent run. The winning write retires hook effects, settles its bound terminal, and schedules the session summary.
 - #26029 requires exact native processor retirement at activation. Capture the registration before the expiry write and remove it after commit only if it is still current. A newer registration survives, including one whose registration is still in flight.
+
+### #27524 Native terminal exits, viewers and host health
+
+- The owning daemon settles terminals from the composer feed's host events: exits, a lost event stream and a dead host. It publishes readiness only after a complete inventory, under its own write fence. All of it is dormant until the terminal-host cut in #26036.
+- Activation conditions: no launch may still start in the Python worker, or the exact in-flight holds of the native launch must be in place; and one run against an isolated daemon that owns a real gterm host must pass. Launches must wait for the settler's readiness.
+- A live terminal whose host died takes its run with it. The run is parked as after a daemon stop, with `reconciliation_pending` set, so the restart reconciliation resumes it and retires its credentials after the terminal has exited. Python cancels the run and revokes at once.
+- The recorded process group of a dead host's terminal is asked to end, and killed after `terminal_host.shutdown_grace_seconds`. Without a recorded group and start time, or when the leader's start time differs, nothing is signalled.
+- Viewer input that may have reached the terminal answers `indeterminate_backend` without a byte count. No backend detail reaches the answer or the log.
+- The host health block carries fixed failure names; the detail is in the daemon log. A failed terminal count omits the block.
+- The host is not upgraded in place. A new gterm binary takes effect once the old host has exited, as after a stop that drains the terminals.
+- The terminal turn observer stays off for viewers of an owned host until its own activation.

@@ -1,6 +1,7 @@
+use std::sync::{MutexGuard, PoisonError};
 use std::time::Duration;
 
-use super::{HostInfo, HostSupervisor};
+use super::{HostInfo, HostSupervisor, Inner};
 
 /// What the supervisor learned and did while it kept a host running.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -18,6 +19,36 @@ pub struct HostRecord {
 
 impl HostSupervisor {
     pub fn record(&self) -> HostRecord {
-        HostRecord::default()
+        self.inner.recorded().clone()
+    }
+}
+
+impl Inner {
+    fn recorded(&self) -> MutexGuard<'_, HostRecord> {
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn record_ready(&self, info: &HostInfo) {
+        let mut record = self.recorded();
+        record.last = Some(info.clone());
+        record.backoff = Duration::ZERO;
+    }
+
+    #[cfg(unix)]
+    pub(super) fn record_backoff(&self, delay: Duration) {
+        self.recorded().backoff = delay;
+    }
+
+    #[cfg(unix)]
+    pub(super) fn record_spawn(&self) {
+        self.recorded().spawned += 1;
+    }
+
+    #[cfg(unix)]
+    pub(super) fn record_greeting(&self, frame_protocol: Option<u32>, capabilities: &[String]) {
+        let mut record = self.recorded();
+        record.frame_protocol_version = frame_protocol;
+        record.capabilities = capabilities.to_vec();
     }
 }

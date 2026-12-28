@@ -306,5 +306,7 @@ impl TerminalLease {
     }
 
     /// Tells subscribed clients the state that a settlement gave `terminal`.
-    pub fn publish_settled(&self, _publisher: &dyn FramePublisher, _terminal: &Terminal) {}
+    pub fn publish_settled(&self, publisher: &dyn FramePublisher, terminal: &Terminal) {
+        self.publish_event(publisher, terminal.state.as_str(), terminal.id, None);
+    }
 }

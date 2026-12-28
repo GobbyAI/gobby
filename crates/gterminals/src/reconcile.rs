@@ -285,6 +285,11 @@ fn inventory_entries(inventory: &Inventory) -> Result<BTreeMap<Uuid, HostEntry>,
     Ok(entries)
 }
 
+/// Refuses an inventory that leaves a child without its proven process identity.
+pub(crate) fn ensure_complete(inventory: &Inventory) -> Result<(), ReconcileError> {
+    complete_entries(inventory).map(drop)
+}
+
 fn complete_entries(inventory: &Inventory) -> Result<BTreeMap<Uuid, HostEntry>, ReconcileError> {
     let entries = inventory_entries(inventory)?;
     if entries.len() != inventory.terminals.len()
@@ -309,7 +314,7 @@ fn complete_entries(inventory: &Inventory) -> Result<BTreeMap<Uuid, HostEntry>, 
     Ok(entries)
 }
 
-fn same_attempt(snapshot: &Terminal, current: &Terminal) -> bool {
+pub(crate) fn same_attempt(snapshot: &Terminal, current: &Terminal) -> bool {
     snapshot.id == current.id
         && snapshot.backend == current.backend
         && snapshot.ownership == current.ownership
@@ -342,16 +347,18 @@ async fn kill_untracked(
     }
 }
 
-async fn persist(
+/// Returns the row to announce once the transaction has committed a new state.
+pub(crate) async fn persist(
     tx: &Transaction<'_>,
     before: &Terminal,
     after: &Terminal,
     effects: &impl Effects,
-) -> Result<(), ReconcileError> {
-    if before != after && repository::settle(tx, before, after).await? {
-        effects.settle_run(tx, before, after).await?;
+) -> Result<Option<Terminal>, ReconcileError> {
+    if before == after || !repository::settle(tx, before, after).await? {
+        return Ok(None);
     }
-    Ok(())
+    effects.settle_run(tx, before, after).await?;
+    Ok((before.state != after.state).then(|| after.clone()))
 }
 
 /// Rejected adoption never reads rows or invokes runtime effects. Accepted inventories
@@ -382,6 +389,7 @@ pub async fn reconcile(
         if effects.holds(*id) {
             continue;
         }
+        let mut settled = None;
         pool.transaction(None, async |tx| {
             let current = repository::get_for_update(tx, *id).await?;
             let snapshot = snapshots.get(id).and_then(Option::as_ref);
@@ -451,11 +459,14 @@ pub async fn reconcile(
             }
             if after != current {
                 after.updated_at = options.now;
-                persist(tx, &current, &after, effects).await?;
+                settled = persist(tx, &current, &after, effects).await?;
             }
             Ok::<_, ReconcileError>(())
         })
         .await?;
+        if let Some(row) = &settled {
+            effects.settled(row);
+        }
     }
 
     for snapshot in rows {
@@ -466,6 +477,7 @@ pub async fn reconcile(
         {
             continue;
         }
+        let mut settled = None;
         pool.transaction(None, async |tx| {
             let Some(current) = repository::get_for_update(tx, snapshot.id).await? else {
                 return Ok(());
@@ -514,10 +526,13 @@ pub async fn reconcile(
                 _ => return Ok(()),
             }
             after.updated_at = options.now;
-            persist(tx, &current, &after, effects).await?;
+            settled = persist(tx, &current, &after, effects).await?;
             Ok::<_, ReconcileError>(())
         })
         .await?;
+        if let Some(row) = &settled {
+            effects.settled(row);
+        }
     }
     Ok(())
 }

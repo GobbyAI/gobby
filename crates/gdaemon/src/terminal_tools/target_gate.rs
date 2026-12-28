@@ -66,7 +66,7 @@ impl NativeTargetGate {
         ComposerReleasePort(self.clone())
     }
 
-    fn route(&self) -> Option<Arc<Route>> {
+    pub(crate) fn route(&self) -> Option<Arc<Route>> {
         self.routes.read().ok()?.clone()
     }
 

@@ -57,11 +57,18 @@ impl Coordinator {
     /// coordinator's registry. A guard that covers another terminal is refused untyped.
     pub async fn write_held(
         &self,
-        _held: &OwnedMutexGuard<()>,
-        _request: WriteRequest,
+        held: &OwnedMutexGuard<()>,
+        request: WriteRequest,
     ) -> Result<Outcome, Refusal> {
-        // Not implemented yet.
-        Ok(Outcome::Suppressed)
+        if !self.leases.covers(request.terminal_id, held) {
+            return Err(Refusal::StaleLease);
+        }
+        match self.admit(held, request, None).await? {
+            ControlFlow::Continue(admitted) => {
+                self.deliver(held, admitted, DeliveryMode::Ordinary).await
+            }
+            ControlFlow::Break(outcome) => Ok(outcome),
+        }
     }
 
     /// Every refusal and every `Break` here means that nothing was typed.

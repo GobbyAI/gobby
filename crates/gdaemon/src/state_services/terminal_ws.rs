@@ -1,4 +1,4 @@
-//! The terminal WebSocket family's effects while Python owns the terminal host.
+//! The terminal WebSocket family's effects, for either owner of the terminal host.
 
 use super::terminal_effects;
 use crate::family_start::ProcessFamilies;
@@ -14,9 +14,11 @@ use gobby_terminals::family::SupervisorMode;
 use gobby_terminals::frames::RenderEncoding;
 use gobby_terminals::repository::{self, Terminal};
 use gobby_terminals::write::BoxFuture;
+use gobby_terminals::write_api::Route;
 use gobby_terminals::ws::{
     AttachFailure, CreateOutcome, CreateTerminal, EffectUnavailable, FrameStream,
     HOST_UPGRADE_BUDGET, HostAttach, Locator, TerminalEffects, TerminalHandle, TerminalLease,
+    owner_write,
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -25,10 +27,11 @@ use uuid::Uuid;
 // Ownership switches only when the terminal observer activation is landed.
 const TERMINAL_TURN_OBSERVER_ACTIVE: bool = false;
 
-/// Whether this daemon serves the terminal WebSocket family beside Python's host owner.
+/// Whether this daemon serves the terminal WebSocket family. The owner of the host always
+/// does, because Python cannot reach that host.
 pub(super) fn serves_terminal_ws(families: &ProcessFamilies, mode: SupervisorMode) -> bool {
-    mode != SupervisorMode::Owner
-        && families.activation.iter().any(|entry| {
+    mode == SupervisorMode::Owner
+        || families.activation.iter().any(|entry| {
             entry.backend == RouteBackend::Native
                 && entry.family.name() == gobby_terminals::FAMILY_NAME
         })
@@ -37,19 +40,27 @@ pub(super) fn serves_terminal_ws(families: &ProcessFamilies, mode: SupervisorMod
 pub(super) fn bind_terminal_ws(
     families: &ProcessFamilies,
     host: Option<HostAttach>,
+    owner: Option<Arc<Route>>,
     turn_authority: Option<(Arc<Pool>, Uuid)>,
 ) -> Option<Arc<TerminalHandle>> {
     let handle = families.ctx.extension::<TerminalHandle>()?;
     let pool = families.ctx.serve_pool()?;
-    let ops = families.ctx.extension::<WorkerOps>();
+    // The worker serves no operation on a host that this daemon owns.
+    let ops = match owner {
+        Some(_) => None,
+        None => families.ctx.extension::<WorkerOps>(),
+    };
     let effects = Arc::new(TerminalWsEffects {
         pool,
         host,
         ops,
         #[cfg(unix)]
-        native_gate: None,
+        native_gate: owner.as_ref().and_then(|_| families.ctx.extension()),
     });
-    let lease = if TERMINAL_TURN_OBSERVER_ACTIVE && let Some((pool, machine)) = turn_authority {
+    let lease = if let Some(route) = &owner {
+        // One lock per terminal orders the viewers' input with every other write.
+        TerminalLease::over_registry(effects, Arc::clone(route.coordinator().leases()))
+    } else if TERMINAL_TURN_OBSERVER_ACTIVE && let Some((pool, machine)) = turn_authority {
         let lookup_pool = Arc::clone(&pool);
         let (observer, consume) = observer_channel(
             Arc::new(move |terminal| {
@@ -117,7 +128,7 @@ pub(super) struct TerminalWsEffects<C = WorkerLink> {
 impl<C: WorkerChannel + Send + 'static> TerminalEffects for TerminalWsEffects<C> {
     fn operator_write<'a>(
         &'a self,
-        _: &'a tokio::sync::OwnedMutexGuard<()>,
+        held: &'a tokio::sync::OwnedMutexGuard<()>,
         terminal: &'a Terminal,
         request: &'a gobby_terminals::ws::OperatorWrite,
     ) -> BoxFuture<
@@ -125,6 +136,13 @@ impl<C: WorkerChannel + Send + 'static> TerminalEffects for TerminalWsEffects<C>
         Result<gobby_terminals::turn_observer::OperatorWriteOutcome, EffectUnavailable>,
     > {
         Box::pin(async move {
+            #[cfg(unix)]
+            if let Some(gate) = &self.native_gate {
+                let route = gate.route().ok_or(EffectUnavailable)?;
+                return Ok(owner_write(route.coordinator(), held, terminal, request).await);
+            }
+            #[cfg(not(unix))]
+            let _ = held;
             let ops = self.leased_ops();
             Ok(terminal_effects::operator(ops.as_ref(), terminal, request).await)
         })
@@ -232,6 +250,13 @@ impl<C: WorkerChannel + Send + 'static> TerminalEffects for TerminalWsEffects<C>
 
     fn kill<'a>(&'a self, terminal: &'a Terminal) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
+            #[cfg(unix)]
+            if let Some(gate) = &self.native_gate {
+                return gate
+                    .terminate_on_host(terminal)
+                    .await
+                    .map_err(|_| UNPROVEN_STOP.to_owned());
+            }
             let params = json!({"terminal_id": terminal.id});
             let answer = self.effect("terminate_terminal", params).await?;
             let killed: Killed =
@@ -295,6 +320,11 @@ impl<C: WorkerChannel + Send + 'static> TerminalEffects for TerminalWsEffects<C>
         cols: u16,
     ) -> BoxFuture<'a, Result<(), EffectUnavailable>> {
         Box::pin(async move {
+            #[cfg(unix)]
+            if self.native_gate.is_some() {
+                let host = self.host.as_ref().ok_or(EffectUnavailable)?;
+                return host.resize(terminal, rows, cols).await;
+            }
             let params = json!({
                 "terminal_id": terminal.id,
                 "host_epoch": terminal.host_epoch,
@@ -340,6 +370,8 @@ impl<C: WorkerChannel + Send + 'static> TerminalEffects for TerminalWsEffects<C>
 }
 
 const UNREADABLE: &str = "the worker's answer is unreadable";
+#[cfg(unix)]
+const UNPROVEN_STOP: &str = "the terminal host did not confirm the stop";
 
 /// The answer of the `spawn_web_terminal` worker op.
 #[derive(serde::Deserialize)]

@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::settle::HostForward;
 use super::{LedgerProbe, load_ledger};
 
-const RETRY: Duration = Duration::from_millis(250);
+pub(super) const RETRY: Duration = Duration::from_millis(250);
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The process slot shared with the hook door when the native host is owned.
@@ -29,8 +29,9 @@ impl ComposerFeed {
     pub(crate) async fn run_owned(
         ledger: &Mutex<ComposerLedger>,
         options: &gobby_terminals::host::HostOptions,
+        forward: &mut HostForward,
     ) {
-        run(ledger, &mut HostForward::default(), || async {
+        run(ledger, forward, || async {
             Ok(gobby_terminals::host::open_control(options).await?.0)
         })
         .await;

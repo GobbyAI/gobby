@@ -92,7 +92,7 @@ impl RouteLatch {
 }
 
 pub struct TerminalFamily {
-    supervisor: Option<HostSupervisor>,
+    supervisor: Option<Arc<HostSupervisor>>,
     route: Option<Arc<Route>>,
     #[cfg(unix)]
     composer: Option<Arc<crate::composer_ledger::saver::ComposerSaver>>,
@@ -106,7 +106,7 @@ impl TerminalFamily {
     ) -> Self {
         Self {
             supervisor: match latch.mode() {
-                SupervisorMode::Owner => Some(HostSupervisor::new(options, authority)),
+                SupervisorMode::Owner => Some(Arc::new(HostSupervisor::new(options, authority))),
                 SupervisorMode::Observer => None,
             },
             route: None,
@@ -163,7 +163,12 @@ impl TerminalFamily {
 
     /// Observe the native host status for the lifetime of this authority.
     pub fn host_status(&self) -> Option<tokio::sync::watch::Receiver<HostStatus>> {
-        self.supervisor.as_ref().map(HostSupervisor::subscribe)
+        self.supervisor.as_ref().map(|host| host.subscribe())
+    }
+
+    /// The host this family owns, for the tasks that settle and report on it.
+    pub fn supervisor(&self) -> Option<Arc<HostSupervisor>> {
+        self.supervisor.clone()
     }
 
     pub fn mode(&self) -> SupervisorMode {

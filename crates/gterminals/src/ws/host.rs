@@ -272,12 +272,25 @@ impl HostAttach {
     #[cfg(unix)]
     pub async fn resize(
         &self,
-        _terminal: &Terminal,
-        _rows: u16,
-        _cols: u16,
+        terminal: &Terminal,
+        rows: u16,
+        cols: u16,
     ) -> Result<(), EffectUnavailable> {
-        // Not implemented yet.
-        Ok(())
+        let id = terminal
+            .locator
+            .as_ref()
+            .and_then(|locator| locator.get("host_terminal_id")?.as_str())
+            .ok_or(EffectUnavailable)?;
+        let (mut client, info) = open_control(&self.options)
+            .await
+            .map_err(|_| EffectUnavailable)?;
+        if terminal.host_epoch.as_deref() != Some(info.epoch.as_str()) {
+            return Err(EffectUnavailable);
+        }
+        timeout(READY_DEADLINE, client.resize(id, rows, cols))
+            .await
+            .map_err(|_| EffectUnavailable)?
+            .map_err(|_| EffectUnavailable)
     }
 
     /// The terminal's scrollback with its escape sequences. A terminal that is already

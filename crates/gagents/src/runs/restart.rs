@@ -261,6 +261,33 @@ async fn park(
 }
 
 #[derive(PartialEq, Eq)]
+/// Parks an active run whose terminal host died, in the caller's transaction, so that it
+/// resumes like one a daemon stop cancelled. Its terminal stays the caller's to settle.
+/// Returns `false`, changing nothing, for a run that is missing, ended or on another machine.
+pub async fn park_run_in(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    run: Uuid,
+    sessions: &StatusSink,
+) -> Result<bool, RunReadError> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT task_id, resume_metadata_json FROM agent_runs
+             WHERE id = $1 AND machine_id = $2
+               AND status IN ('queued', 'pending', 'running') FOR UPDATE",
+            &[&run, &machine],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    if let Some(task_id) = row.get::<_, Option<Uuid>>(0) {
+        tx.acquire_lock(&DispatchMutexRow { task_id }).await?;
+    }
+    park(tx, run, metadata(row.get(1)), sessions).await?;
+    Ok(true)
+}
+
 enum Lease {
     Free,
     Foreign,

@@ -101,6 +101,8 @@ pub struct Hello {
     pub host_epoch: String,
     pub version: String,
     pub protocol_version: u32,
+    /// The frame protocol the host speaks; a host may omit it.
+    pub frame_protocol_version: Option<u32>,
     pub capabilities: Vec<String>,
 }
 
@@ -423,6 +425,7 @@ pub struct ControlClient<S> {
     next_seq: u64,
     host_epoch: Option<String>,
     connection_id: Option<String>,
+    frame_protocol_version: Option<u32>,
     capabilities: Vec<String>,
     events: VecDeque<Value>,
     event_bytes: usize,
@@ -436,6 +439,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
             next_seq: 1,
             host_epoch: None,
             connection_id: None,
+            frame_protocol_version: None,
             capabilities: Vec::new(),
             events: VecDeque::new(),
             event_bytes: 0,
@@ -453,6 +457,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
     /// What the host offered in its hello reply; empty before one.
     pub fn capabilities(&self) -> &[String] {
         &self.capabilities
+    }
+
+    /// The frame protocol the greeted host reported.
+    pub fn frame_protocol_version(&self) -> Option<u32> {
+        self.frame_protocol_version
     }
 
     /// Reads a bounded snapshot of one host terminal. A reply in another mode is refused.
@@ -511,6 +520,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
             host_epoch: reply_str(&reply, "host_epoch")?,
             version: reply_str(&reply, "version")?,
             protocol_version: PROTOCOL_VERSION,
+            frame_protocol_version: reply
+                .get("frame_protocol_version")
+                .and_then(Value::as_u64)
+                .and_then(|version| u32::try_from(version).ok()),
             capabilities: reply
                 .get("capabilities")
                 .and_then(Value::as_array)
@@ -530,6 +543,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
         self.capabilities.clone_from(&hello.capabilities);
+        self.frame_protocol_version = hello.frame_protocol_version;
         Ok(hello)
     }
 
