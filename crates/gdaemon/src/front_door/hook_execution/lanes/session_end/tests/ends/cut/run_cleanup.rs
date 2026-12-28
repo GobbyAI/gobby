@@ -295,6 +295,7 @@ fn a_run_parked_for_a_daemon_stop_keeps_what_it_resumes_with() -> anyhow::Result
 
 /// The session-end completion hands off and releases the run it settles, so the cleanup adds
 /// only what that path leaves: the attention entry.
+#[cfg(unix)]
 #[test]
 fn a_run_its_session_end_completed_is_not_handed_off_again() -> anyhow::Result<()> {
     run(async |fixture| {
@@ -309,41 +310,45 @@ fn a_run_its_session_end_completed_is_not_handed_off_again() -> anyhow::Result<(
                          \"disposition\":\"completed\"}}}}'::jsonb)"
             ))
             .await?;
-        let handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
-        block(&handles.attention, RUN, SESSION).await?;
-        let deliveries = Arc::new(Deliveries::default());
-        let extensions = installed(handles, deliveries.clone());
-        let host = extensions.get::<SweepHost>().context("the sweep's host")?;
-        let cleanup = extensions.get::<RunCleanup>().context("the cleanup")?;
-        let sessions = host.sessions.clone();
-        let panes = SweepPanes {
-            host: Some(host),
-            presence: Presence::Absent,
-            probes: AtomicUsize::new(0),
-        };
-        let pass = UnhealthySweep::default()
-            .pass(&Sweep {
-                pool: &fixture.pool,
-                sessions,
-                machine_id: uuid(HUB),
-                ports: &panes,
-                processes: &SystemProcesses,
-                held_terminals: &[],
-                checked_terminals: &[uuid(PANE)],
-            })
-            .await
-            .map_err(|error| anyhow::anyhow!("the sweep: {error:?}"))?;
-        assert_eq!(pass.ended, [uuid(RUN)]);
-        assert_eq!(
-            deliveries.runs(),
-            [uuid(RUN)],
-            "the session end hands it off"
-        );
+        // The completion's decision asks the worker which terminal spawns are in doubt.
+        with_spawn_worker(&fixture, async |handles| {
+            block(&handles.attention, RUN, SESSION).await?;
+            let deliveries = Arc::new(Deliveries::default());
+            let extensions = installed(handles, deliveries.clone());
+            let host = extensions.get::<SweepHost>().context("the sweep's host")?;
+            let cleanup = extensions.get::<RunCleanup>().context("the cleanup")?;
+            let sessions = host.sessions.clone();
+            let panes = SweepPanes {
+                host: Some(host),
+                presence: Presence::Absent,
+                probes: AtomicUsize::new(0),
+            };
+            let pass = UnhealthySweep::default()
+                .pass(&Sweep {
+                    pool: &fixture.pool,
+                    sessions,
+                    machine_id: uuid(HUB),
+                    ports: &panes,
+                    processes: &SystemProcesses,
+                    held_terminals: &[],
+                    checked_terminals: &[uuid(PANE)],
+                })
+                .await
+                .map_err(|error| anyhow::anyhow!("the sweep: {error:?}"))?;
+            assert_eq!(pass.ended, [uuid(RUN)]);
+            assert_eq!(
+                deliveries.runs(),
+                [uuid(RUN)],
+                "the session end hands it off"
+            );
 
-        cleanup.clean(&pass).await;
+            cleanup.clean(&pass).await;
 
-        assert_eq!(deliveries.runs(), [uuid(RUN)]);
-        assert_eq!(held(&fixture, RUN).await?["attention"], Value::Null);
+            assert_eq!(deliveries.runs(), [uuid(RUN)]);
+            assert_eq!(held(&fixture, RUN).await?["attention"], Value::Null);
+            Ok(())
+        })
+        .await?;
         Ok(())
     })
 }
