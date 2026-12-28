@@ -5335,16 +5335,18 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
   Rust's `unhealthy_agents` pass at that transfer. Keep local unhealthy-run
   cleanup in both and exclude concurrent Python monitor ownership. Wire the
   live clean-exit and held-run completion and release owners before the cut.
-- Before CP-WAVE5-CUT, the port coordinator names the owner who will settle a
-  pending attempt and its run when the original host epoch is missing. Define
-  the evidence or operator recovery that ends the attempt while preserving
-  its workspace hold until release is authorized. Python ended these attempts
-  on a stop or `not_found` reply. Neither reply gives Rust proof for an attempt
-  without its original epoch, so the pending attempt has no terminal owner yet.
-- Bind the exact-stop timeout (currently 5 s) and the periodic reconcile cadence
-  (first run 5 s, then every 30 s) to named `gobby-config` keys before the cut.
-  Reuse existing keys with matching semantics or add keys with the current
-  defaults. Record the keys at the cut.
+- When the hub never recorded an attempt's launch epoch, native reconciliation
+  keeps the exact pending run and terminal on hold. It stores a null expected
+  epoch, so the existing operator recovery can end and audit the run after
+  its authorization, revocation, and offline checks. The terminal stop remains
+  pending. Checkout reuse and deletion still require exact stop proof or the
+  separate machine retirement workflow. An absent report or weak stop reply
+  supplies no proof.
+- Native reconciliation reads `node_reports.reconcile_initial_delay_seconds`
+  from the startup epoch (default 5, restart required). It reads
+  `node_reports.reconcile_interval_seconds` (default 30) and
+  `node_reports.reconcile_stop_timeout_seconds` (default 5) from the attempt
+  epoch. The spawn in-doubt threshold remains `terminals.spawn_in_doubt_seconds`.
 - Before the cut, prove that a completion handoff failure after committed run
   settlement is delivered by a later pass or after a daemon restart. The
   completed run must remain eligible for delivery after its status changes.
@@ -11110,7 +11112,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   | `absent-live` | The second absence records a workspace hold. Absence supplies no process-group evidence. |
   | `launched-exit` | The exit follows the two-report absence path and leaves the workspace held. The CLI exit supplies no process-group evidence. |
   | `orphan-sweep` | The second all-exited pass retains the run and holds its current terminal's workspace. Exited terminal rows alone supply no process-group evidence. |
-  | `in-doubt-stopped` | The correlated exact-stop reply cannot certify a pending attempt with no original host epoch. The job leaves the terminal pending. |
+  | `in-doubt-stopped` | The correlated exact-stop reply cannot certify a pending attempt with no original host epoch. The job keeps the run and terminal pending under an exact remote stop hold. |
   | `in-doubt-not_found` | The node error supplies no exact stop proof. The job leaves the terminal pending. |
   | `in-doubt-not-stopped` | The exact-stop reply is unproven. The job leaves the terminal pending. |
   | `in-doubt-node_timeout` | The node error supplies no exact stop proof. The job leaves the terminal pending. |

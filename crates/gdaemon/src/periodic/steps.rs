@@ -42,6 +42,7 @@ const MINUTE: u64 = 60_000;
 pub(super) struct NativeScheduleRule {
     pub(super) enabled_key: Option<&'static str>,
     pub(super) first_run_from_interval: bool,
+    pub(super) initial_delay_key: Option<&'static str>,
     interval: Option<(&'static str, u64)>,
 }
 
@@ -76,6 +77,10 @@ pub(super) fn native_schedule_rule(group: &str) -> NativeScheduleRule {
         }
         "provider-capability-refresh" => {
             rule.enabled_key = Some("provider_capabilities.refresh_enabled");
+        }
+        "remote-run-reconcile" => {
+            rule.initial_delay_key = Some("node_reports.reconcile_initial_delay_seconds");
+            rule.interval = Some(("node_reports.reconcile_interval_seconds", 1_000));
         }
         _ => {}
     }
