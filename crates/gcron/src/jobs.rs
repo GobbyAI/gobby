@@ -31,6 +31,9 @@ pub(crate) const REMOVED_NAMES: &[&str] = &[
     "synthesis-reports",
 ];
 pub(crate) const RETIRED_PREFIX: &str = "gobby:codewiki-nightly:";
+const RETIRED_PRUNE_PREFIX: &str = "gobby:retired:code-index-prune:";
+const RETIRED_PREFIXES: &[&str] = &[RETIRED_PREFIX, RETIRED_PRUNE_PREFIX];
+pub const CODE_INDEX_PRUNE_HANDLER: &str = "code-index:prune";
 
 #[derive(Debug)]
 pub struct NewJob {
@@ -139,7 +142,10 @@ impl Jobs {
                 "SELECT * FROM cron_jobs WHERE ($1::uuid IS NULL OR project_id = $1)
                AND ($2::boolean IS NULL OR enabled = $2)
                AND ($3::boolean IS NULL OR is_system = $3)
-               AND (NOT $4::boolean OR (NOT name = ANY($5::text[]) AND NOT starts_with(name, $6)))
+               AND (NOT $4::boolean OR (NOT name = ANY($5::text[]) AND NOT EXISTS (
+                   SELECT 1 FROM unnest($6::text[]) AS prefixes(prefix)
+                   WHERE starts_with(cron_jobs.name, prefixes.prefix)
+               )))
                AND ($7::timestamptz IS NULL OR (created_at, id) < ($7, $8::uuid))
              ORDER BY created_at DESC, id DESC LIMIT $9",
                 &[
@@ -148,7 +154,7 @@ impl Jobs {
                     &query.is_system,
                     &query.exclude_retired,
                     &REMOVED_NAMES,
-                    &RETIRED_PREFIX,
+                    &RETIRED_PREFIXES,
                     &page.created_at,
                     &page.id,
                     &page.fetch_count(),
@@ -352,6 +358,23 @@ impl Jobs {
             files,
             stop,
         )
+        .await
+    }
+
+    /// Retire the legacy hourly schedule while keeping its run history addressable by job ID.
+    pub async fn retire_code_index_prune(db: &Pool) -> Result<(), DomainError> {
+        write(db, async |tx| {
+            tx.execute(
+                "UPDATE cron_jobs
+                 SET name = $1 || id::text, enabled = FALSE, next_run_at = NULL, updated_at = now()
+                 WHERE is_system AND name = 'gobby:code-index-prune'
+                   AND action_type = 'handler' AND action_config->>'handler' = $2",
+                &[&RETIRED_PRUNE_PREFIX, &CODE_INDEX_PRUNE_HANDLER],
+            )
+            .await
+            .map_err(storage_error)?;
+            Ok(())
+        })
         .await
     }
 
@@ -678,7 +701,10 @@ fn affects_schedule(field: &str) -> bool {
 }
 
 pub(crate) fn retired(name: &str) -> bool {
-    REMOVED_NAMES.contains(&name) || name.starts_with(RETIRED_PREFIX)
+    REMOVED_NAMES.contains(&name)
+        || RETIRED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 fn require_system(job: &CronJob) -> Result<(), DomainError> {

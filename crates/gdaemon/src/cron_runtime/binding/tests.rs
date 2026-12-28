@@ -247,6 +247,85 @@ async fn registered_but_unowned_handler_reaches_only_python() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_user_prune_claim_records_skipped_when_the_bound_step_is_busy() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gobby_codeindex::jobs::prune;
+    use gobby_cron::jobs::CODE_INDEX_PRUNE_HANDLER;
+
+    use crate::periodic::natives::registered;
+    use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry};
+
+    struct BusyPrune(Arc<AtomicUsize>);
+    impl NativeStep for BusyPrune {
+        fn run(&self, _stop: NativeStop) -> NativeFuture {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                NativeOutcome {
+                    ok: true,
+                    error: None,
+                    next_delay: None,
+                    count: None,
+                }
+            })
+        }
+    }
+
+    let fixture = cron_fixture::TestDb::open()
+        .await?
+        .context("isolated hub required")?;
+    let machine = machine(&fixture).await?;
+    let job = Uuid::new_v4();
+    let project = fixture.project;
+    let db = &fixture.client;
+    cron_fixture::seed_job(db, job, project, "user-prune", false, Utc::now()).await?;
+    db.execute(
+        "UPDATE cron_jobs SET action_type = 'handler', action_config = $2 WHERE id = $1",
+        &[&job, &json!({"handler": CODE_INDEX_PRUNE_HANDLER})],
+    )
+    .await?;
+    let (_worker, exchange) = watch::channel(None);
+    let (finished, mut completions) = mpsc::unbounded_channel();
+    let mut binding = worker_binding(&fixture, exchange);
+    binding.emit = Box::new(move |run_id| {
+        let finished = finished.clone();
+        Box::pin(async move {
+            let _ = finished.send(run_id);
+        })
+    });
+    let (lease, _) = recovered_lease(machine, binding).await?;
+    let registry = Registry::new(CronRuntime::group_specs(true));
+    let spec = registered()
+        .find(|entry| entry.step == prune::STEP)
+        .and_then(|entry| entry.spec)
+        .context("hourly prune group")?;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    registry
+        .bind_generation(
+            spec(),
+            prune::STEP,
+            Arc::new(BusyPrune(Arc::clone(&attempts))),
+        )
+        .map_err(|error| anyhow::anyhow!("test prune binding: {error:?}"))?;
+    lease.bind(&registry)?;
+    let ManualAdmission::Admitted(claim) = lease.manual(project, job).await? else {
+        anyhow::bail!("expected a user prune claim");
+    };
+    let id = claim.run.id.parse()?;
+    assert_eq!(
+        timeout(LEASE_LOSS_BOUND, completions.recv()).await?,
+        Some(id)
+    );
+    let run = Runs::get(db, project, id)
+        .await?
+        .context("user prune run")?;
+    assert_eq!(run.status, RunStatus::Skipped);
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    lease.stop(LEASE_LOSS_BOUND).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unrecognized_handlers_cannot_reach_either_executor() -> Result<()> {
     let fixture = cron_fixture::TestDb::open()
         .await?

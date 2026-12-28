@@ -3,8 +3,8 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use gobby_code::node::hub::job_prune::{self, GlobalPruneOutcome, PruneEntry, PruneHub};
 use gobby_core::config::{
-    DaemonServedConfig, INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY, QdrantConfig,
-    resolve_indexing_config_from_source, resolve_qdrant_config,
+    DaemonServedConfig, FalkorConfig, INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY,
+    IndexingConfig, QdrantConfig, resolve_indexing_config_from_source, resolve_qdrant_config,
 };
 use gobby_core::family::FamilyContext;
 use gobby_core::grant::deployment_token;
@@ -34,36 +34,9 @@ async fn run(
     request: Request,
 ) -> Result<GlobalPruneOutcome, Box<Response>> {
     let input = PruneRequest::parse(request_body(request).await?)?;
-    let pool = context.serve_pool().ok_or_else(unavailable)?;
-    let active = gobby_runtime::config::active_state(&pool, &deployment_token(context.home()))
-        .await
-        .map_err(|error| {
-            if error.is::<PoolError>() {
-                unavailable()
-            } else {
-                failed()
-            }
-        })?
+    let prepared = prepare_prune(context, input.retention_days)
+        .await?
         .ok_or_else(unavailable)?;
-    let values = &active.document.active_values;
-    if !active_flag(values, "code_index.enabled").map_err(|_| failed())? {
-        return Err(unavailable());
-    }
-    let retention = match input.retention_days {
-        Some(days) => i32::try_from(days)
-            .map_err(|_| detail(StatusCode::BAD_REQUEST, "GC retention days exceed i32"))?
-            as u32,
-        None => configured_retention(values)?,
-    };
-    let falkor = falkor_config(context, pool, &active)
-        .await
-        .map_err(|_| unavailable())?;
-    let mut source = served(
-        &active,
-        &[INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY],
-    );
-    let indexing = resolve_indexing_config_from_source(&mut source).map_err(|_| failed())?;
-    let qdrant = qdrant_config(context, &active).await?;
     let home = context.home().to_path_buf();
 
     // A prune may outlive the request and must not hold up Tokio runtime shutdown.
@@ -73,12 +46,8 @@ async fn run(
         .spawn(move || {
             let result = (|| {
                 let (machine_id, database_url) = read_hub_identity(&home).map_err(|_| failed())?;
-                let hub = PruneHub {
-                    machine_id: &machine_id,
-                    falkor,
-                    qdrant,
-                    indexing,
-                };
+                let retention = prepared.retention;
+                let hub = prepared.hub(&machine_id);
                 job_prune::prune_all(
                     &database_url,
                     &hub,
@@ -103,6 +72,66 @@ async fn run(
         })
         .map_err(|_| failed())?;
     result.await.map_err(|_| failed())?
+}
+
+pub(crate) struct PreparedPrune {
+    pub(crate) retention: u32,
+    falkor: Option<FalkorConfig>,
+    qdrant: Option<QdrantConfig>,
+    indexing: IndexingConfig,
+}
+
+impl PreparedPrune {
+    pub(crate) fn hub(self, machine_id: &str) -> PruneHub<'_> {
+        PruneHub {
+            machine_id,
+            falkor: self.falkor,
+            qdrant: self.qdrant,
+            indexing: self.indexing,
+        }
+    }
+}
+
+pub(crate) async fn prepare_prune(
+    context: &FamilyContext,
+    retention_days: Option<u64>,
+) -> Result<Option<PreparedPrune>, Box<Response>> {
+    let pool = context.serve_pool().ok_or_else(unavailable)?;
+    let active = gobby_runtime::config::active_state(&pool, &deployment_token(context.home()))
+        .await
+        .map_err(|error| {
+            if error.is::<PoolError>() {
+                unavailable()
+            } else {
+                failed()
+            }
+        })?
+        .ok_or_else(unavailable)?;
+    let values = &active.document.active_values;
+    if !active_flag(values, "code_index.enabled").map_err(|_| failed())? {
+        return Ok(None);
+    }
+    let retention = match retention_days {
+        Some(days) => i32::try_from(days)
+            .map_err(|_| detail(StatusCode::BAD_REQUEST, "GC retention days exceed i32"))?
+            as u32,
+        None => configured_retention(values)?,
+    };
+    let falkor = falkor_config(context, pool, &active)
+        .await
+        .map_err(|_| unavailable())?;
+    let mut source = served(
+        &active,
+        &[INDEXING_EXTRA_EXCLUDES_KEY, INDEXING_RESPECT_GITIGNORE_KEY],
+    );
+    let indexing = resolve_indexing_config_from_source(&mut source).map_err(|_| failed())?;
+    let qdrant = qdrant_config(context, &active).await?;
+    Ok(Some(PreparedPrune {
+        retention,
+        falkor,
+        qdrant,
+        indexing,
+    }))
 }
 
 /// The published non-null values of `keys`, as a configuration source.

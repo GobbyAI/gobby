@@ -11693,3 +11693,9 @@ The agents cut binds the native completion port once during startup, before fami
 - `run_layout` (`crates/gdaemon/src/nodes/agents/sandbox/caches.rs`) ports `prepare_short_run_tmp`: an SRT run with the socket grant on macOS, and every SRT run on Linux, gets one `gobby-` folder in the machine's temp folder, registered in the run root's `tmp-path`. Every other run keeps `tmp` under its run root. Layout and reaper share one check of that registration, which opens it without following links.
 - A launch on the hub's own machine stores the granted root in the child session's `_agent_srt_socket_root`, or withdraws an earlier one, before the process starts. A failed write refuses the launch. Launches on another machine do not record the root.
 - `inherit_run_socket_root` is not ported: it has had no production caller in Python since #25935.
+
+### CIX-2 hourly prune (#27219)
+
+- R4 owns a separate hourly prune group on the hub or standalone daemon. The first tick waits one hour. The group binds behind `CP-WAVE3-CUT` with both code-index and Cron Native, an admitted native Cron lease, and the matching serve-pool fence. Both routes default to Proxy.
+- After the replacement binds, a fenced Cron write retires the old system schedule by exact name and handler. It preserves the job ID and run history. Only then does startup publish the worker exclusion and start the periodic driver. A same-handler user job uses the bound prune step through native Cron. If a prune pass already holds the slot, the user run records `skipped` and the active pass continues.
+- At RED pin `839107eb740f16aa6fd33d9229444e4d3d8ca163`, the two registration tests compiled and reached the expected missing-owner assertions. CIX-2 activation still requires the named cut and its live verification.

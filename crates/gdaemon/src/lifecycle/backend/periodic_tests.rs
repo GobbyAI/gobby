@@ -698,6 +698,7 @@ async fn rust_mode_starts_the_periodic_driver_once_per_lease() {
     for lease in 1..=2usize {
         supervisor
             .start_lease_work()
+            .await
             .expect("the lease work starts");
         let ran = wait_until(Duration::from_secs(1), || probe.runs() >= lease).await;
         assert_eq!(
@@ -730,6 +731,7 @@ async fn drain_joins_the_drivers_within_thirty_five_seconds() {
     let supervisor = idle_supervisor(home.path(), RunnerMode::Rust, &probe);
     supervisor
         .start_lease_work()
+        .await
         .expect("the lease work starts");
     let running = wait_until(Duration::from_secs(1), || probe.runs() == 1).await;
     assert!(
@@ -762,6 +764,7 @@ async fn lease_loss_joins_the_drivers_within_five_seconds() {
     let supervisor = idle_supervisor(home.path(), RunnerMode::Rust, &probe);
     supervisor
         .start_lease_work()
+        .await
         .expect("the lease work starts");
     let running = wait_until(Duration::from_secs(1), || probe.runs() == 1).await;
     assert!(

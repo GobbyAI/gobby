@@ -137,7 +137,7 @@ impl BackendSupervisor {
         if gated.is_none() {
             // Either failure is the lifetime's error and still reaches the release below.
             let admitted = match admit(self.fence.clone()).await {
-                Ok(()) => self.start_lease_work(),
+                Ok(()) => self.start_lease_work().await,
                 Err(error) => Err(error),
             };
             if let Err(error) = admitted {
