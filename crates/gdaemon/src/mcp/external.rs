@@ -369,7 +369,12 @@ impl ExternalBackend {
         uri: String,
         oauth_operator: bool,
     ) -> Result<Value, Failure> {
-        let deadline = Instant::now() + TOOL_TIMEOUT;
+        let started = Instant::now();
+        let seconds = timeout_at(started + TOOL_TIMEOUT, super::rest::tool_timeout(&self.db))
+            .await
+            .unwrap_or(TOOL_TIMEOUT.as_secs_f64());
+        let budget = Duration::from_secs_f64(seconds.min(f64::from(u32::MAX)));
+        let deadline = started + budget;
         let fence = self.capture();
         let (row, resolved) = timeout_at(
             deadline,
