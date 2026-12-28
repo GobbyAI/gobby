@@ -53,11 +53,11 @@ const NATIVE_TOOL: &str = "fixture_native_lookup";
 const EXTERNAL_TOOL: &str = "fixture_external_lookup";
 const MODEL: &str = "fixture-joint-embedding";
 const REVISION: i64 = 19;
-const EMBEDDING_KEY: &str = "ai.embeddings.api_key";
-const QDRANT_KEY: &str = "databases.qdrant.api_key";
+pub(super) const EMBEDDING_KEY: &str = "ai.embeddings.api_key";
+pub(super) const QDRANT_KEY: &str = "databases.qdrant.api_key";
 const SECRET_NAME: &str = "FIXTURE_SERVING_TOKEN";
-const SECRET_REFERENCE: &str = "$secret:FIXTURE_SERVING_TOKEN";
-const PUBLISHED_KEY: &str = "fixture-published-key";
+pub(super) const SECRET_REFERENCE: &str = "$secret:FIXTURE_SERVING_TOKEN";
+pub(super) const PUBLISHED_KEY: &str = "fixture-published-key";
 
 struct Catalog;
 
@@ -292,17 +292,17 @@ fn qdrant_ok() -> Json<Value> {
     Json(json!({"status": "ok", "result": {"status": "completed"}}))
 }
 
-struct Rows {
-    memory: Uuid,
+pub(super) struct Rows {
+    pub(super) memory: Uuid,
     deleted_memory: Uuid,
     project: Uuid,
-    server: Uuid,
-    tool: Uuid,
+    pub(super) server: Uuid,
+    pub(super) tool: Uuid,
     deleted_tool: Uuid,
 }
 
 impl Rows {
-    async fn seed(pool: &Pool, values: &Value) -> (Self, i64) {
+    pub(super) async fn seed(pool: &Pool, values: &Value) -> (Self, i64) {
         let rows = Self {
             memory: Uuid::new_v4(),
             deleted_memory: Uuid::new_v4(),
@@ -401,11 +401,11 @@ async fn acknowledgements(pool: &Pool, id: Uuid) -> Vec<(String, i64, bool)> {
         .collect()
 }
 
-fn point_id(server: &str, tool: &str) -> String {
+pub(super) fn point_id(server: &str, tool: &str) -> String {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("{server}/{tool}").as_bytes()).to_string()
 }
 
-async fn publish_credentials(pool: &Arc<Pool>, home: &FsPath, values: &Value) -> String {
+pub(super) async fn publish_credentials(pool: &Arc<Pool>, home: &FsPath, values: &Value) -> String {
     let token = deployment_token(home);
     let store = SecretStore::new(Arc::clone(pool), home.to_path_buf());
     store

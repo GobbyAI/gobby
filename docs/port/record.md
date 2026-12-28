@@ -11854,3 +11854,9 @@ Native related-memory lookup requires the resolved dispatch project to match the
 - On the hub, the native hooks family owns the existing `session-expire` prune slot under the daemon lease. The worker owns it in Proxy mode. Pruning covers every machine. A live Codex terminal protects a registration only when the machine and external thread ID match.
 - The cutoff is strictly older than seven days. Rust uses the captured periodic attempt clock. Python uses the database clock when its prune runs. A store error emits a fixed warning and leaves the following expiry steps eligible. A stale lease refuses the write.
 Native memory reads over REST still depend on Python for verified Session caller context until #27503 lands.
+
+### #27523 Native embedding switch production inputs
+
+- The production switch uses the native memory and tool rebuild seams when `ai-embedding-switch` is configured as `Native`.
+- Both implementations skip graph vectors when the active FalkorDB password is empty or absent.
+- On a restart in `Building`, Rust keeps the journal's replay watermark for retained staging collections. Python takes a fresh watermark on every entry to `Building`. Keeping the older bound lets Rust replay deletions that occurred while the switch was down and remove staged points whose source rows are already gone. Pruning `embedding_projection_changes` must retain every change after the oldest open `Building` watermark.

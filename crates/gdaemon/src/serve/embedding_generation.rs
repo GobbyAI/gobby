@@ -1,6 +1,7 @@
 //! R4-owned embedding serving lease for a native consumer.
 
 pub(super) mod production;
+pub(super) mod switch;
 #[cfg_attr(
     not(test),
     allow(

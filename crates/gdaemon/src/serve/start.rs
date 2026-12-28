@@ -595,11 +595,13 @@ where
             #[cfg(unix)]
             supervisor.worker_ops(),
         );
-        let epoch_source = if bootstrap.front_door.routes.get("ai") == Some(&RouteBackend::Native) {
-            ai::install_native(&mut extensions, &pool, home, machine_id.as_deref().ok())?
-        } else {
-            ai::install(&mut extensions, &pool, home)
-        };
+        let epoch_source = ai::install_for_routes(
+            &mut extensions,
+            &pool,
+            home,
+            machine_id.as_deref().ok(),
+            &bootstrap.front_door.routes,
+        )?;
         if let Some(backend) = extensions.get::<mcp::external::ExternalBackend>()
             && let Some(model) = extensions.get::<gobby_ai::llm::TextGenerationService>()
         {
@@ -943,14 +945,13 @@ pub(crate) async fn install_mcp_runtime(
         startup: parts.startup.clone(),
         extensions: parts.extensions.clone(),
     });
-    if let (Some(pool), Some(inputs)) = (
-        ctx.serve_pool(),
-        ctx.extension::<gobby_ai::switch::SwitchRouteInputs>(),
-    ) {
-        parts.extensions.insert(inputs.coordinator(pool));
-    }
     gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
+    if activation.iter().any(|entry| {
+        entry.family.name() == "ai-embedding-switch" && entry.backend == RouteBackend::Native
+    }) {
+        super::embedding_generation::switch::install(&ctx, &mut parts.extensions);
+    }
     if activation
         .iter()
         .any(|entry| entry.family.name() == "memory" && entry.backend == RouteBackend::Native)
