@@ -5311,6 +5311,26 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 - Before activation, cover prompt failure with unreadable or non-object resume
   metadata both with and without a terminal. Both paths must preserve the
   workspace hold.
+- NODEHUB C registers `remote-run-reconcile` as a hub-only R4 job with its
+  compiled cut disabled. CP-WAVE5-CUT transfers the inbox, the store reader, and
+  the reconcile job together. Remove the remote reconcile call from Python's
+  `unhealthy-agents` pass and the `agents.reconcile_remote_runs` call from
+  Rust's `unhealthy_agents` pass at that transfer. Keep local unhealthy-run
+  cleanup in both and exclude concurrent Python monitor ownership. Wire the
+  live clean-exit and held-run completion and release owners before the cut.
+- Before CP-WAVE5-CUT, the port coordinator names the owner who will settle a
+  pending attempt and its run when the original host epoch is missing. Define
+  the evidence or operator recovery that ends the attempt while preserving
+  its workspace hold until release is authorized. Python ended these attempts
+  on a stop or `not_found` reply. Neither reply gives Rust proof for an attempt
+  without its original epoch, so the pending attempt has no terminal owner yet.
+- Bind the exact-stop timeout (currently 5 s) and the periodic reconcile cadence
+  (first run 5 s, then every 30 s) to named `gobby-config` keys before the cut.
+  Reuse existing keys with matching semantics or add keys with the current
+  defaults. Record the keys at the cut.
+- Before the cut, prove that a completion handoff failure after committed run
+  settlement is delivered by a later pass or after a daemon restart. The
+  completed run must remain eligible for delivery after its status changes.
 <!-- gport:end debt:NODEHUB -->
 
 ### CP-WAVE4-REVIEW: Checkpoint review: Stage 2 wave 4 (hot path, pipelines, node endpoints)
@@ -10947,6 +10967,29 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - **Pure SessionEnd completion decision (#26849 pair 20, landing 1190).** `72f24c9b5e9a14c056d4fd58ede627e80159c338` (RED `d47e429c`) landed at `ad2ba8d69e0823fc01f2b43375c6b513f249f9e0`. Accepted differences: the auth-prompt regex is a lowercase substring check; Python's swallowed lookups become caller-supplied facts; the deferral and already-terminal checks stay in the native settle path; counters above i32 saturate at i32::MAX (ruling `8fc98c7d`). Activation (HOOK-3 binder): pass only the run's bound task; attested turns only from the daemon's record; only the daemon's coordination-wait state clears an incomplete step; facts are absent exactly where Python swallows a failed lookup. RED 4856 and GREEN 4857 matched 9/9 on gobby#23399. Static `SR-23400-4856-1` and `SR-23400-4857-1`; security `R23319-4856-c7f9ad5a` and `R23319-4857-4fc139dd`.
 
 - **Checkout tracking and bounded pool reset (#27045, landing 1452).** Candidate `20104d41613d929c6cb9e512d0823e06636a7c65` landed at `2aa197ad0dc5f8ae1d7f05c7cf84134159cda07b`. RED 5350 and GREEN 5351 arm each checkout for tracking and bound recycling. The config witness pins the restart-required positive integer setting.
+
+- **Dormant reconcile job (#26033 C).** The Python report-settlement recording
+  `fa2b05f81` drives the two-revision fixtures. The admission row reuses the
+  inbox epoch, high-water and backlog tests. The native unhealthy-run control
+  still calls the Python reconciling worker op once. The native job settles one
+  unlaunched spawn failure and hands the committed error to completion. The
+  recording's cleanup fake leaves that run pending. Spawn confirmation and
+  recovery protection retain the recorded outcomes.
+
+  | Recording row | Native observation and reason |
+  | --- | --- |
+  | `absent-live` | The second absence records a workspace hold. Absence supplies no process-group evidence. |
+  | `launched-exit` | The exit follows the two-report absence path and leaves the workspace held. The CLI exit supplies no process-group evidence. |
+  | `orphan-sweep` | The second all-exited pass retains the run and holds its current terminal's workspace. Exited terminal rows alone supply no process-group evidence. |
+  | `in-doubt-stopped` | The correlated exact-stop reply cannot certify a pending attempt with no original host epoch. The job leaves the terminal pending. |
+  | `in-doubt-not_found` | The node error supplies no exact stop proof. The job leaves the terminal pending. |
+  | `in-doubt-not-stopped` | The exact-stop reply is unproven. The job leaves the terminal pending. |
+  | `in-doubt-node_timeout` | The node error supplies no exact stop proof. The job leaves the terminal pending. |
+
+  In-doubt sends use the exact-stop command and the authenticated node channel,
+  with the current attempt and its original epoch rechecked before a reply can
+  settle anything. Loss of the lease before a pass refuses the job before it
+  drains the inbox. The activation conditions in NODEHUB's retained debt apply.
 <!-- gport:end found:NODEHUB -->
 
 ### CP-WAVE4-REVIEW

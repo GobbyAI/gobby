@@ -164,6 +164,27 @@ pub async fn apply_unlaunched_exit(
     machine_id: Uuid,
     report: &ReportExit,
 ) -> Result<Option<ExitSettlement>, RunReadError> {
+    apply_unlaunched_exit_with_state(pool, sessions, machine_id, report, false).await
+}
+
+/// Reconcile a launch failure only while the terminal still belongs to a pending attempt.
+/// A node's claim that nothing launched cannot override a recorded started terminal.
+pub(crate) async fn apply_pending_unlaunched_exit(
+    pool: &Pool,
+    sessions: StatusSink,
+    machine_id: Uuid,
+    report: &ReportExit,
+) -> Result<Option<ExitSettlement>, RunReadError> {
+    apply_unlaunched_exit_with_state(pool, sessions, machine_id, report, true).await
+}
+
+async fn apply_unlaunched_exit_with_state(
+    pool: &Pool,
+    sessions: StatusSink,
+    machine_id: Uuid,
+    report: &ReportExit,
+    pending_only: bool,
+) -> Result<Option<ExitSettlement>, RunReadError> {
     if report.launched {
         return Ok(None);
     }
@@ -182,6 +203,9 @@ pub async fn apply_unlaunched_exit(
         let Some(terminal) = get_for_update(tx, terminal_id).await? else {
             return Ok(None);
         };
+        if pending_only && terminal.state != State::Pending {
+            return Ok(None);
+        }
         let machine = machine_id.to_string();
         let terminal_machine = terminal.machine_id.to_string();
         let terminal_key = terminal.id.to_string();
