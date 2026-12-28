@@ -58,6 +58,8 @@ pub(crate) struct ChatState {
     pub(crate) continuation_sources: HashMap<String, String>,
     pub(crate) pending_configuration: HashMap<String, PendingChatConfig>,
     pub(crate) connections: HashMap<WsConnectionId, ChatBinding>,
+    /// Who each connected client is, bound to a conversation or not.
+    callers: HashMap<WsConnectionId, Caller>,
     pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,
     pub(crate) unsettled_modes: HashSet<String>,
     pub(crate) provider_modes: HashMap<String, ChatMode>,
@@ -182,6 +184,19 @@ impl ChatRuntime {
             .map(|binding| binding.conversation_id.clone())
     }
 
+    /// Whether the connected client's caller may act on `session` in the project of a live
+    /// conversation that has it. An unknown client or session is refused.
+    pub fn connection_permits(&self, connection: WsConnectionId, session: &str) -> bool {
+        let state = self.state();
+        let Some(caller) = state.callers.get(&connection) else {
+            return false;
+        };
+        state.conversations.values().any(|(live, _)| {
+            live.session_id == session
+                && caller_permits(caller, Some(&live.project_id), Some(session))
+        })
+    }
+
     fn refresh_activity(&self, connection: &WsConnection, id: &str) {
         let mut state = self.state();
         let Some((conversation, _)) = state.conversations.get_mut(id) else {
@@ -242,11 +257,8 @@ impl WsClaimPort for ChatRuntime {
     }
 }
 
-pub(crate) fn caller_permits(
-    caller: &Caller,
-    project: Option<&str>,
-    session: Option<&str>,
-) -> bool {
+/// Whether `caller` may act on `session` in `project`.
+pub fn caller_permits(caller: &Caller, project: Option<&str>, session: Option<&str>) -> bool {
     match caller {
         Caller::BrowserConfined(scope) => {
             project == Some(scope.project_id.as_str())
@@ -268,7 +280,12 @@ impl WsLifecyclePort for ChatRuntime {
         &'a self,
         connection: &'a WsConnection,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
-        Box::pin(self.rebroadcast_pending(connection))
+        Box::pin(async move {
+            self.state()
+                .callers
+                .insert(connection.id, connection.caller.clone());
+            self.rebroadcast_pending(connection).await
+        })
     }
 
     fn disconnected<'a>(
@@ -277,7 +294,11 @@ impl WsLifecyclePort for ChatRuntime {
         _reason: WsDisconnectReason,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
-            self.state().connections.remove(&connection.id);
+            {
+                let mut state = self.state();
+                state.connections.remove(&connection.id);
+                state.callers.remove(&connection.id);
+            }
             self.disconnect_turns(connection.id).await;
             self.observation.disconnect(connection.id);
             Ok(())

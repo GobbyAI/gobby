@@ -959,6 +959,7 @@ async fn served(home: &Path) -> ServedDoor {
         drain: None,
         processor: None,
         replay: None,
+        holds: None,
         dropped: false,
     }
 }

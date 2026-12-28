@@ -11545,3 +11545,16 @@ The agents cut binds the native completion port once during startup, before fami
 
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
+
+### #27154 Tool approvals held open for the AGY web chat (dormant)
+
+- **What it adds:** serve composes the pending interaction store, its broadcast publisher, the turn reducer and `WebChatStart`, and hands the hook door the started store. `StoredDecisions` and `StoredReconnect` (`crates/gdaemon/src/hold_open_interactions/answers.rs`) wrap the chat runtime's decision and reconnect hosts, so a client can answer a held tool and sees it again after a reconnect. All of it stays behind `pending_interaction_cut`, which is false.
+- **Activation conditions.** The switch stays off until all of these hold:
+  - A real AGY run shows that a `PreToolUse` hook held longer than 120 seconds keeps waiting or blocks the tool. Otherwise the hold must end with a denial below AGY's real limit.
+  - The installed AGY hook file already carries the new `PreToolUse` limit. With the old 120 seconds in place the switch stays off.
+  - No Python worker serves `pending_interactions`, and #27227 has inserted the conversation lookup and built the chat hosts through the two wrappers.
+- **`hooks.hold_answer_margin_seconds`** (default 30, above 0, at most 300): the store holds a tool for 300 seconds, ghook waits one margin longer, and the installed AGY limit is two margins longer, rounded up. ghook accepts at most 600 seconds. The AGY limit becomes active only with a new `gobby install`; the limits of the other CLIs are unchanged.
+- **Difference from Python, live frame:** Python sends the held tool's frame to every bound client. Native sends it only to clients that may act for the session and its project, so a confined client of another project does not see the tool's details. An unknown connection or session gets nothing.
+- **Difference from Python, answers:** Python resolves any interaction id from any live conversation. Native resolves only a pending tool of the answering conversation's own session and project. Before a successful start the answer is "not pending"; a failed write is an error.
+- **Reconnect:** the replay carries the open tool and question of the conversation's own session and project, each interaction once, with the chat runtime's live item winning. A failed store read is logged without its payload, and the live items are still sent. Confined clients get no replay.
+- **Shutdown:** the door ends open holds with a denial before the audit drain, within the audit's own shutdown limit. Later work on the store is refused.
