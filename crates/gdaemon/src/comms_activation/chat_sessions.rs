@@ -184,7 +184,13 @@ impl ChatSessionBackend {
             // A stopped turn answered nothing.
             _ if transport.is_stopped() => Err(BackendError),
             Ok(Some(CallerTurnEnd::Finished)) => Ok(None),
-            Ok(Some(CallerTurnEnd::Interrupted)) => failed(sink.as_ref(), "").await,
+            Ok(Some(CallerTurnEnd::Interrupted)) => {
+                let frame = json!({
+                    "type": "chat_stream", "content": "", "done": true, "interrupted": true,
+                });
+                let _ = sink.send(WsFrame::Text(frame.to_string())).await;
+                Err(BackendError)
+            }
             Ok(None) => Err(BackendError),
             Err(Refused(message)) => failed(sink.as_ref(), &message).await,
         }

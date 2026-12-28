@@ -272,7 +272,10 @@ async fn search(State(state): State<StoreState>, uri: Uri) -> Reply {
         },
     )
     .await
-    .map_err(|_| internal_error())?;
+    .map_err(|error| match error {
+        crate::store::StoreError::InvalidEmbeddingDimension => not_ready(),
+        _ => internal_error(),
+    })?;
     Ok(Json(
         json!({"query": query.q, "count": results.len(), "results": results}),
     ))
