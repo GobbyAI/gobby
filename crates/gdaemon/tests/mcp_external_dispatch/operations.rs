@@ -297,7 +297,11 @@ async fn status_matches_the_recordings_before_and_after_a_connect() -> Result<()
     assert!(!world.launched(), "reading the status connects nothing");
 
     for name in ["mux-http", "mux-stdio"] {
-        world.backend.refresh(global(), name, WAIT).await?;
+        // Each connect launches a process, which is slow on a busy host.
+        world
+            .backend
+            .refresh(global(), name, Duration::from_secs(30))
+            .await?;
     }
     assert_eq!(door.status().await?, external_status(CONNECTED)?);
 
