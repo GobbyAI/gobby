@@ -184,6 +184,7 @@ impl Rig {
             let control = Arc::new(RunControl::new(
                 Arc::clone(&hub.pool),
                 RunPorts {
+                    machine_id: MACHINE,
                     executor,
                     loader,
                     sessions,
