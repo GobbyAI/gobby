@@ -1044,10 +1044,12 @@ async fn claude_receives_the_added_context_once_before_the_prompt() {
     let contexts = rig.contexts("UserPromptSubmit");
     assert_eq!(contexts.len(), 1);
     let context = &contexts[0];
-    assert!(context.contains("<gobby-context>\nwire-only note\n</gobby-context>"));
-    assert_eq!(context.matches("<gobby-context>").count(), 1);
-    assert_eq!(context.matches("</gobby-context>").count(), 1);
-    assert_eq!(context.matches("wire-only note").count(), 1);
+    assert_eq!(context.matches("<gobby-context>").count(), 1, "{context:?}");
+    assert_eq!(context.matches("</gobby-context>").count(), 1, "{context:?}");
+    assert_eq!(context.matches("wire-only note").count(), 1, "{context:?}");
+    let (_, block) = context.split_once("<gobby-context>").unwrap();
+    let (body, _) = block.split_once("</gobby-context>").unwrap();
+    assert!(body.ends_with("\n\nwire-only note\n"), "{context:?}");
     assert_eq!(rig.fake.state().steps, ["acknowledged", "streamed"]);
 }
 

@@ -275,24 +275,23 @@ struct Output {
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let value: Value = serde_json::from_str(&text).unwrap();
-                let terminal = value["done"] == true
-                    || matches!(value["type"].as_str(), Some("error" | "chat_error"));
-                if value["done"] == true || value["type"] == "error" {
-                    self.delivery_at_terminal
-                        .lock()
-                        .unwrap()
-                        .push(*self.ports.acknowledgements.lock().unwrap());
-                }
-                self.frames.lock().unwrap().push(value);
-                if terminal {
-                    self.terminal.notify_one();
-                }
+        // The frame is queued during the call, even if the receipt is dropped.
+        if let WsFrame::Text(text) = frame {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            let terminal = value["done"] == true
+                || matches!(value["type"].as_str(), Some("error" | "chat_error"));
+            if value["done"] == true || value["type"] == "error" {
+                self.delivery_at_terminal
+                    .lock()
+                    .unwrap()
+                    .push(*self.ports.acknowledgements.lock().unwrap());
             }
-            Ok(())
-        })
+            self.frames.lock().unwrap().push(value);
+            if terminal {
+                self.terminal.notify_one();
+            }
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -467,33 +466,32 @@ async fn codex_receives_the_added_context_once_before_the_prompt() {
         .await
         .expect("runtime handles chat messages")
         .expect("fixture accepts frames");
-    tokio::time::timeout(LIMIT, fixture.output.terminal.notified())
-        .await
-        .expect("provider turn reaches a terminal frame");
-    let frames = fixture.output.frames.lock().unwrap();
-    assert!(
-        frames
-            .iter()
-            .any(|frame| frame["request_id"] == "wire-context" && frame["done"] == true),
-        "{frames:?}"
-    );
-    drop(frames);
-
+    let terminal = tokio::time::timeout(LIMIT, fixture.output.terminal.notified()).await;
     let wire = fixture.wire();
-    let starts: Vec<Value> = wire
+    let inputs: Vec<Value> = wire
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|frame| frame["method"] == "turn/start")
+        .map(|frame| frame["params"]["input"].clone())
         .collect();
-    assert_eq!(starts.len(), 1);
-    let input = starts[0]["params"]["input"].as_array().unwrap();
+    let frames = fixture.output.frames.lock().unwrap();
+    assert!(
+        terminal.is_ok()
+            && frames.iter().any(|frame| {
+                frame["request_id"] == "wire-context" && frame["done"] == true
+            }),
+        "terminal: {terminal:?}, frames: {frames:?}, peer inputs: {inputs:?}"
+    );
+    drop(frames);
+    assert_eq!(inputs.len(), 1);
+    let input = inputs[0].as_array().unwrap();
     assert_eq!(input.len(), 2);
     assert_eq!(input[0]["type"], "text");
     let context = input[0]["text"].as_str().unwrap();
-    assert!(context.ends_with("<gobby-context>\nwire-only note\n</gobby-context>"));
-    assert_eq!(context.matches("<gobby-context>").count(), 1);
-    assert_eq!(context.matches("</gobby-context>").count(), 1);
-    assert_eq!(context.matches("wire-only note").count(), 1);
+    assert!(context.ends_with("wire-only note\n</gobby-context>"), "{context:?}");
+    assert_eq!(context.matches("<gobby-context>").count(), 1, "{context:?}");
+    assert_eq!(context.matches("</gobby-context>").count(), 1, "{context:?}");
+    assert_eq!(context.matches("wire-only note").count(), 1, "{context:?}");
     assert_eq!(input[1], json!({"type": "text", "text": "fixture prompt"}));
 }
 
