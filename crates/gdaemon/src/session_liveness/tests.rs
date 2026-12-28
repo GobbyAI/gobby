@@ -537,7 +537,9 @@ fn liveness_terminal_settlement_locks_run_owned_terminal_before_session() -> Res
         let terminal = Uuid::from_u128(41);
         let run = Uuid::from_u128(42);
         let parent = Uuid::from_u128(43);
-        fixture.session(parent, MACHINE, "active", json!({})).await?;
+        fixture
+            .session(parent, MACHINE, "active", json!({}))
+            .await?;
         fixture
             .session(id, MACHINE, "active", json!({"parent_pid": 321}))
             .await?;
@@ -564,15 +566,9 @@ fn liveness_terminal_settlement_locks_run_owned_terminal_before_session() -> Res
             .await?
             .try_get(0)?;
         drop(db);
-        let expired = expire_if_active(
-            pool,
-            id,
-            MACHINE,
-            updated_at,
-            &fixture.monitor.status_sink,
-        )
-        .await?
-        .expect("the observed session expires before terminal settlement");
+        let expired = expire_if_active(pool, id, MACHINE, updated_at, &fixture.monitor.status_sink)
+            .await?
+            .expect("the observed session expires before terminal settlement");
 
         let (locked, ready) = tokio::sync::oneshot::channel();
         let witness = pool.transaction(None, async |tx| -> Result<bool> {
