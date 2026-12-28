@@ -40,6 +40,10 @@ use super::common::rust_serve;
 mod codex_window;
 
 #[cfg(unix)]
+#[path = "full_daemon/tasks_activation.rs"]
+mod tasks_activation;
+
+#[cfg(unix)]
 #[path = "full_daemon/lease_loss.rs"]
 mod lease_loss;
 
