@@ -10,7 +10,17 @@ use gobby_agents::runs::{relaunch as transitions, restart};
 use gobby_agents::spawn_resume_metadata::record_provider_native_session;
 use gobby_daemon::agent_spawn::Relaunch;
 use gobby_sessions::mutate::StatusSink;
-use gobby_terminals::repository::{exit_run_terminal_in, promote_live_in};
+use gobby_terminals::leases::Registry;
+use gobby_terminals::repository::{
+    Terminal, exit_run_terminal_in, get_for_update, promote_live_in,
+};
+use gobby_terminals::write::verified_submit::{
+    ComposerProbe, ComposerState, VerifiedSubmitOutcome, VerifiedSubmitRequest, VerifiedWrite,
+    VerifiedWriteGuard, reserve_launch_prompt_in,
+};
+use gobby_terminals::write::{
+    BoxFuture, Coordinator, Delivery, Runtime, Runtimes, Step, WriteFailure,
+};
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -94,6 +104,77 @@ async fn promote_terminal(pool: &Pool, run: Uuid) -> Result<()> {
         })
         .await?;
     anyhow::ensure!(changed, "the fixture terminal did not become live");
+    Ok(())
+}
+
+/// An empty composer whose paste never reports back.
+struct UnconfirmedPaste;
+
+impl Runtime for UnconfirmedPaste {
+    fn write<'a>(
+        &'a self,
+        _: &'a Terminal,
+        _: &'a Step,
+    ) -> BoxFuture<'a, std::result::Result<Delivery, WriteFailure>> {
+        Box::pin(async {
+            Ok(Delivery::Uncertain {
+                detail: "the fixture paste reported nothing".into(),
+            })
+        })
+    }
+}
+
+impl ComposerProbe for UnconfirmedPaste {
+    fn read<'a>(&'a self, _: &'a Terminal) -> BoxFuture<'a, ComposerState> {
+        Box::pin(async { ComposerState::Empty })
+    }
+}
+
+impl VerifiedWriteGuard for UnconfirmedPaste {
+    fn allows<'a>(&'a self, _: &'a Terminal, _: VerifiedWrite) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+}
+
+/// Reserve and paste the launch prompt of a run in its prompt phase, through the product's
+/// own writes. The paste stays unconfirmed.
+async fn paste_launch_prompt(pool: &Arc<Pool>, run: Uuid) -> Result<()> {
+    let terminal = terminal_of(pool, run).await?;
+    let key = format!("launch:{run}");
+    pool.transaction(None, async |tx| {
+        let row = get_for_update(tx, terminal)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the fixture terminal is missing"))?;
+        reserve_launch_prompt_in(tx, &row, &key).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?;
+    let (leases, _events) = Registry::new(16);
+    let coordinator = Coordinator::new(
+        Arc::clone(pool),
+        Arc::new(leases),
+        Runtimes {
+            native: Some(Arc::new(UnconfirmedPaste)),
+        },
+    );
+    let outcome = coordinator
+        .lock_verified_submit(terminal)
+        .await
+        .submit_launch_prompt(
+            VerifiedSubmitRequest {
+                terminal_id: terminal,
+                action_key: key.clone(),
+                idempotency_key: key,
+                text: FIXTURE_PROMPT.to_owned(),
+            },
+            &UnconfirmedPaste,
+            &UnconfirmedPaste,
+        )
+        .await?;
+    anyhow::ensure!(
+        matches!(outcome, VerifiedSubmitOutcome::Unverified),
+        "the fixture paste was confirmed"
+    );
     Ok(())
 }
 
@@ -882,6 +963,7 @@ fn an_unconfirmed_prompt_is_stopped_by_the_relaunch_alone() -> Result<()> {
                 )
                 .await?;
         }
+        paste_launch_prompt(pool, ordinary).await?;
 
         let (recovery, recovery_io) = next_host(pool, FakeIo::default())?;
         binding.send_replace(Some(recovery));
