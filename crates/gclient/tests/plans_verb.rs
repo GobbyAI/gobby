@@ -12,6 +12,7 @@ const PLAN: &str = "c2000000-0000-4000-8000-000000000004";
 const CREATED: &str = "2026-01-01T00:00:00+00:00";
 const LIST: &str = "/api/mcp/gobby-plans/tools/list_plans";
 const GET: &str = "/api/mcp/gobby-plans/tools/get_plan";
+const ARCHIVE: &str = "/api/mcp/gobby-plans/tools/archive_plan";
 
 fn strategy() -> Value {
     json!({
@@ -159,4 +160,38 @@ async fn plans_show_absent_matches_recorded_cli() {
 async fn plans_review_runs_stays_local_and_matches_recorded_cli() {
     replay("cli_v2_plans_review_runs_task_ref", None).await;
     replay("cli_v2_plans_review_runs_missing_ref", None).await;
+}
+
+#[tokio::test]
+async fn plans_archive_help_matches_recorded_cli_without_requests() {
+    replay("cli_v2_plans_archive_help", None).await;
+}
+
+#[tokio::test]
+async fn plans_archive_absent_matches_recorded_cli() {
+    replay(
+        "cli_v2_plans_archive_absent",
+        Some((
+            ARCHIVE,
+            json!({"plan_id": "cli-v2-absent", "project": PROJECT}),
+            json!({"success": false, "ok": false, "error": "plan_not_found", "message": "plan not found: cli-v2-absent"}),
+        )),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn plans_archive_strategy_passes_reason_and_project() {
+    let mut plan = archived();
+    plan["plan_id"] = json!("cli-v2-archive");
+    plan["plan_path"] = json!(".gobby/plans/completed/cli-v2-archive.md");
+    replay(
+        "cli_v2_plans_archive_strategy",
+        Some((
+            ARCHIVE,
+            json!({"plan_id": "cli-v2-archive", "reason": "Superseded", "project": "cli_v2_plans_archive_strategy"}),
+            json!({"success": true, "result": {"ok": true, "plan": plan}}),
+        )),
+    )
+    .await;
 }
