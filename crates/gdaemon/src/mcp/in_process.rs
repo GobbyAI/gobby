@@ -34,6 +34,7 @@ use super::dispatch::{
     CallContext, CanonicalCall, InstalledScope, PolicyError, PreDispatch, ToolScopeEvaluation,
 };
 use super::intercept::{self, Invoked, NativeTools};
+use super::preflight::PREFLIGHT_TIMEOUT;
 use super::registry_hook::NativeToolsSlot;
 use super::routing::Dispatch;
 use crate::front_door::internal_call::VerifiedCredential;
@@ -244,10 +245,10 @@ impl Drop for BoundDispatch {
 }
 
 impl BoundDispatch {
-    fn mint(scope: &AuthorizedScope, outbound: Outbound) -> Self {
+    fn mint(scope: &AuthorizedScope, caller: ToolCaller, outbound: Outbound) -> Self {
         let authority = scope.authority();
         let receipt = Arc::new(Receipt {
-            caller: authority.tool_caller(),
+            caller,
             principal: intercept::authority_principal(authority),
             session_id: scope.session_id().map(str::to_owned),
             project_id: scope.project_id().map(str::to_owned),
@@ -293,19 +294,68 @@ impl<'a> VerifiedScopeCaller<'a> {
     }
 }
 
+/// The caller a native handler of this call is given: the verified credential's own.
+///
+/// A rebind, such as a `/clear`, replaces a run's session while the pane keeps the run's token,
+/// which still names the replaced one. When the call is admitted for another session, that
+/// session is the caller only as the run's live recorded successor, read again for this call;
+/// any other session, or an unanswered read, gets no caller.
+async fn native_caller(
+    inbound: &Parts,
+    context: &CallContext,
+    scope: &AuthorizedScope,
+    pool: Option<&Pool>,
+) -> Result<ToolCaller, PolicyError> {
+    let mut caller = scope.authority().tool_caller();
+    let (Admission::Admitted(Caller::Agent(claims)), Some(session)) =
+        (admission::of(inbound), scope.session_id())
+    else {
+        return Ok(caller);
+    };
+    if session == claims.session_id {
+        return Ok(caller);
+    }
+    let id = |value: &str| Uuid::parse_str(value).map_err(|_| PolicyError::Refused);
+    let pool = pool.ok_or(PolicyError::Refused)?;
+    let project = id(scope.project_id().ok_or(PolicyError::Refused)?)?;
+    let dispatch_project = id(scope.dispatch_project_id().ok_or(PolicyError::Refused)?)?;
+    let named = (id(session)?, project, id(&claims.machine_id)?);
+    let deadline = context
+        .policy_not_after
+        .get()
+        .copied()
+        .unwrap_or_else(|| context.policy_deadline(PREFLIGHT_TIMEOUT));
+    let succeeds = tokio::time::timeout_at(
+        deadline,
+        scope
+            .authority()
+            .binds_run_successor(pool, named, dispatch_project),
+    )
+    .await
+    .map_err(|_| PolicyError::Unavailable)?;
+    match &mut caller {
+        ToolCaller::Agent { session_id, .. } if succeeds => {
+            session.clone_into(session_id);
+            Ok(caller)
+        }
+        _ => Err(PolicyError::Refused),
+    }
+}
+
 /// Binds the ordinary receipt and evaluates scope for this native invocation's final call.
+/// `pool` answers whether a session the credential does not name is its run's successor.
 pub(super) async fn bind_native_dispatch(
     inbound: &Parts,
     context: &CallContext,
     call: &CanonicalCall,
     policy: Option<&dyn PreDispatch>,
-    _pool: Option<&Pool>,
+    pool: Option<&Pool>,
 ) -> Result<Option<BoundDispatch>, PolicyError> {
     let requires_scope = requires_memory_write_scope(&call.server, &call.tool);
-    let Some((scope, mut bound)) = context.authorized_scope.get().and_then(|scope| {
-        bind_verified_dispatch(inbound, scope)
+    let Some((scope, outbound)) = context.authorized_scope.get().and_then(|scope| {
+        verified_outbound(inbound, scope)
             .ok()
-            .map(|bound| (scope, bound))
+            .map(|outbound| (scope, outbound))
     }) else {
         return if requires_scope {
             Err(PolicyError::Refused)
@@ -313,19 +363,23 @@ pub(super) async fn bind_native_dispatch(
             Ok(None)
         };
     };
+    let caller = native_caller(inbound, context, scope, pool).await?;
+    let mut bound = BoundDispatch::mint(scope, caller, outbound);
     if let (Some(policy), Some(deadline), Admission::Admitted(Caller::Agent(claims))) = (
         policy,
         context.policy_not_after.get(),
         admission::of(inbound),
-    ) && context.effect_authority.as_ref() == Some(scope.authority())
-        && context.session_id == claims.session_id
+    ) && let ToolCaller::Session { session_id, .. } | ToolCaller::Agent { session_id, .. } =
+        &bound.receipt.caller
+        && context.effect_authority.as_ref() == Some(scope.authority())
+        && context.session_id == *session_id
         && context.project_id.as_deref() == Some(claims.project_id.as_str())
-        && scope.session_id() == Some(claims.session_id.as_str())
+        && scope.session_id() == Some(session_id.as_str())
         && scope.project_id() == Some(claims.project_id.as_str())
         && scope.dispatch_project_id() == Some(claims.project_id.as_str())
     {
         let caller = VerifiedScopeCaller {
-            session_id: &claims.session_id,
+            session_id,
             project_id: &claims.project_id,
             machine_id: &claims.machine_id,
             run_id: claims.agent_run_id.as_deref(),
@@ -375,6 +429,19 @@ pub(crate) fn bind_verified_dispatch(
     parts: &Parts,
     scope: &AuthorizedScope,
 ) -> Result<BoundDispatch, InProcessDispatchError> {
+    let outbound = verified_outbound(parts, scope)?;
+    Ok(BoundDispatch::mint(
+        scope,
+        scope.authority().tool_caller(),
+        outbound,
+    ))
+}
+
+/// The verified credential of `parts`, when it is of the class `scope` was authorized for.
+fn verified_outbound(
+    parts: &Parts,
+    scope: &AuthorizedScope,
+) -> Result<Outbound, InProcessDispatchError> {
     let Admission::Admitted(caller) = admission::of(parts) else {
         return Err(InProcessDispatchError::Unauthorized);
     };
@@ -409,10 +476,7 @@ pub(crate) fn bind_verified_dispatch(
     if scope.authority().class() != class {
         return Err(InProcessDispatchError::Unauthorized);
     }
-    Ok(BoundDispatch::mint(
-        scope,
-        Outbound::Credential(credential.clone()),
-    ))
+    Ok(Outbound::Credential(credential.clone()))
 }
 
 /// Mints the dispatch authority of daemon-owned execution authorized under `scope`.
@@ -422,7 +486,12 @@ pub(crate) fn bind_daemon_owned(
     let Some(owned) = scope.authority().daemon_owned_authority().cloned() else {
         return Err(InProcessDispatchError::Unauthorized);
     };
-    Ok(BoundDispatch::mint(&scope, Outbound::DaemonOwned(owned)))
+    let caller = scope.authority().tool_caller();
+    Ok(BoundDispatch::mint(
+        &scope,
+        caller,
+        Outbound::DaemonOwned(owned),
+    ))
 }
 
 /// Runs one tool call that a hook's rules make, as the session the hook is bound to. Its receipt
@@ -488,7 +557,8 @@ pub(crate) async fn call_for_hook_session(
         Some(project_id.clone()),
         Some(project_id.clone()),
     );
-    let mut bound = BoundDispatch::mint(&scope, Outbound::NativeOnly);
+    let caller = scope.authority().tool_caller();
+    let mut bound = BoundDispatch::mint(&scope, caller, Outbound::NativeOnly);
     let native_write = requires_memory_write_scope(&routed, tool)
         && matches!(
             tools.table().resolved_dispatch(&routed, tool),
