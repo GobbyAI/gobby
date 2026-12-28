@@ -42,7 +42,6 @@ use crate::websocket::{broker::BroadcastBrokerPublisher, transport::NativeWs};
 use anyhow::{Context, Result};
 use gobby_core::{
     bootstrap::{RouteBackend, RunMode, backend_ports, bootstrap_path},
-    family::FamilyContext,
     recovery_step::{RecoveryProgress, RecoveryRegistry},
 };
 use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
@@ -107,7 +106,7 @@ pub(super) enum ServeFixture {
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
-    ObserveMemoryContext(fn(FamilyContext)),
+    ObserveMemoryContext(fn(gobby_core::family::FamilyContext)),
 }
 
 #[cfg(all(unix, feature = "memory-recovery-fixture"))]
