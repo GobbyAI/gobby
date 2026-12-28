@@ -1,6 +1,5 @@
 //! `gobby status`: the daemon, its dependencies and its datastores on one page.
 
-use std::io::Read as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -82,8 +81,7 @@ async fn dashboard(context: &OperatorContext) -> String {
     if !configured && !has_lock {
         return render::minimal("Stopped");
     }
-    let pid = has_lock.then(|| read_pid(&pid_file)).flatten();
-    let (runtime, hub) = tokio::join!(probe::runtime(context, has_lock, pid), probe::hub(context));
+    let (runtime, hub) = tokio::join!(probe::runtime(context, has_lock), probe::hub(context));
     let hub_data = hub.as_ref().unwrap_or(&serde_json::Value::Null);
     let options = DependencyOptions {
         gobby_home: context.gobby_home.clone(),
@@ -128,17 +126,4 @@ fn singleton(pid_file: &Path) -> Result<bool, &'static str> {
 #[cfg(not(unix))]
 fn singleton(_pid_file: &Path) -> Result<bool, &'static str> {
     Ok(false)
-}
-
-fn read_pid(path: &Path) -> Option<u32> {
-    if !path.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(32)
-        .read_to_string(&mut text)
-        .ok()?;
-    text.trim().parse().ok().filter(|pid| *pid != 0)
 }

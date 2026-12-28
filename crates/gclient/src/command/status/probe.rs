@@ -1,21 +1,31 @@
 use std::io;
-use std::net::IpAddr;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use gobby_core::installed_set::native_bin_name;
-use reqwest::{StatusCode, Url};
+#[cfg(unix)]
+use gobby_core::{
+    bootstrap::{read_daemon_endpoint_at, DaemonEndpoint},
+    daemon_url::local_daemon_url,
+    pid_file::{read_checked_daemon, CheckedDaemonIdentity},
+};
+#[cfg(unix)]
+use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use super::super::daemon_probe::HEALTH_PATH;
+#[cfg(unix)]
+use super::super::daemon_probe::{listener_owner, ListenerOwner, HEALTH_PATH};
+#[cfg(unix)]
 use super::super::operator::{probe::Probe, OperatorClient};
 use super::super::operator_dispatch::OperatorContext;
 
+#[cfg(unix)]
 const STATUS_PATH: &[&str] = &["api", "admin", "status"];
+#[cfg(unix)]
 const HTTP_DEADLINE: Duration = Duration::from_secs(3);
 const HUB_DEADLINE: Duration = Duration::from_secs(8);
 const HUB_OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -27,48 +37,61 @@ pub(super) struct Runtime {
     pub http_port: Option<u16>,
     pub control_plane_error: Option<String>,
     pub status_details_error: Option<String>,
+    pub listener_verified: bool,
     pub pid: Option<u64>,
     pub uptime_seconds: Option<f64>,
 }
 
-pub(super) async fn runtime(
-    context: &OperatorContext,
-    has_lock: bool,
-    pid: Option<u32>,
-) -> Runtime {
-    let uptime_seconds = pid
-        .and_then(gobby_core::process_identity::process_birth_identity)
-        .map(|process| chrono::Utc::now().timestamp_millis() as f64 / 1000.0 - process.created_at)
-        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
+#[cfg(unix)]
+pub(super) async fn runtime(context: &OperatorContext, has_lock: bool) -> Runtime {
+    if !has_lock {
+        return Runtime::default();
+    }
     let mut runtime = Runtime {
-        running: has_lock,
-        pid: pid.map(u64::from),
-        uptime_seconds,
+        running: true,
         ..Runtime::default()
     };
-    let Some((client, port)) = loopback_client(context) else {
-        runtime.control_plane_error = Some("local daemon address unavailable".into());
-        return runtime;
-    };
-    runtime.http_port = port;
-    let status = match client.probe(STATUS_PATH, HTTP_DEADLINE).await {
+    if let Err(reason) = read_runtime(context, &mut runtime).await {
+        runtime.control_plane_error = Some(reason.into());
+    }
+    runtime
+}
+
+#[cfg(not(unix))]
+pub(super) async fn runtime(_context: &OperatorContext, _has_lock: bool) -> Runtime {
+    Runtime::default()
+}
+
+#[cfg(unix)]
+async fn read_runtime(
+    context: &OperatorContext,
+    runtime: &mut Runtime,
+) -> Result<(), &'static str> {
+    let endpoint = read_daemon_endpoint_at(&context.gobby_home.join("bootstrap.yaml"))
+        .map_err(|_| "local daemon address unavailable")?;
+    runtime.http_port = Some(endpoint.port);
+    let pid_file = context.gobby_home.join("gobby.pid");
+    let identity = checked_identity(&pid_file)
+        .await
+        .ok_or("daemon lock identity could not be verified")?;
+    runtime.pid = Some(u64::from(identity.pid));
+    let elapsed = chrono::Utc::now().timestamp_millis() as f64 / 1000.0
+        - f64::from_bits(identity.birth_time_bits);
+    runtime.uptime_seconds = (elapsed.is_finite() && elapsed >= 0.0).then_some(elapsed);
+
+    let status = match owned_probe(context, &endpoint, &pid_file, &identity, STATUS_PATH).await? {
         Probe::Answered {
             status: StatusCode::OK,
             body: Some(body),
         } if body.is_object() => {
-            runtime.running = true;
+            runtime.listener_verified = true;
             runtime.data = body;
-            return runtime;
+            return Ok(());
         }
         probe => probe,
     };
-
-    let health = client.probe(HEALTH_PATH, HTTP_DEADLINE).await;
-    if !has_lock && matches!(status, Probe::Refused) && matches!(health, Probe::Refused) {
-        return runtime;
-    }
-    runtime.running |=
-        matches!(status, Probe::Answered { .. }) || matches!(health, Probe::Answered { .. });
+    let health = owned_probe(context, &endpoint, &pid_file, &identity, HEALTH_PATH).await?;
+    runtime.listener_verified = true;
     let status_failure = describe("/api/admin/status", &status);
     match health {
         Probe::Answered {
@@ -87,27 +110,45 @@ pub(super) async fn runtime(
             ));
         }
     }
-    runtime
+    Ok(())
 }
 
-fn loopback_client(context: &OperatorContext) -> Option<(OperatorClient, Option<u16>)> {
-    let mut url = Url::parse(&context.daemon_url().ok()?).ok()?;
-    // A literal loopback address keeps DNS out of the decision to send credentials.
-    let host = url.host_str()?;
-    if host == "localhost" {
-        url.set_host(Some("127.0.0.1")).ok()?;
-    } else if !host
-        .trim_matches(['[', ']'])
-        .parse::<IpAddr>()
-        .is_ok_and(|address| address.is_loopback())
-    {
-        return None;
+#[cfg(unix)]
+async fn checked_identity(pid_file: &Path) -> Option<CheckedDaemonIdentity> {
+    let pid_file = pid_file.to_path_buf();
+    tokio::task::spawn_blocking(move || read_checked_daemon(&pid_file))
+        .await
+        .ok()?
+        .ok()?
+}
+
+#[cfg(unix)]
+async fn owned_probe(
+    context: &OperatorContext,
+    endpoint: &DaemonEndpoint,
+    pid_file: &Path,
+    identity: &CheckedDaemonIdentity,
+    path: &[&str],
+) -> Result<Probe, &'static str> {
+    match listener_owner(identity.pid, endpoint.port).await {
+        Ok(ListenerOwner::Daemon) => {}
+        Ok(ListenerOwner::Foreign) => return Err("local HTTP port has a foreign listener"),
+        Ok(ListenerOwner::Unobserved) | Err(_) => {
+            return Err("local HTTP listener ownership could not be verified");
+        }
     }
+    if checked_identity(pid_file).await.as_ref() != Some(identity) {
+        return Err("daemon lock identity changed before the HTTP probe");
+    }
+    // Only the local bootstrap bind address and port participate in these probes.
+    let url = local_daemon_url(&endpoint.host, endpoint.port);
     let token = gobby_core::local_token::read_api_key_for(&context.gobby_home).ok();
-    let client = OperatorClient::new(url.as_str(), token.as_deref().map(str::trim)).ok()?;
-    Some((client, url.port_or_known_default()))
+    let client = OperatorClient::new(&url, token.as_deref().map(str::trim))
+        .map_err(|_| "local daemon client unavailable")?;
+    Ok(client.probe(path, HTTP_DEADLINE).await)
 }
 
+#[cfg(unix)]
 fn describe(path: &str, probe: &Probe) -> String {
     match probe {
         Probe::Answered { status, .. } if *status == StatusCode::OK => {

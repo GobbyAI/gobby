@@ -43,6 +43,13 @@ pub(super) fn dashboard(
 ) -> String {
     let mut output = format!("{RULE}\nGOBBY DAEMON STATUS\n{RULE}\n\n");
     let hub_data = hub.unwrap_or(&Value::Null);
+    // An exit-zero status-read can still report that the initial hub snapshot failed.
+    // Keep independent sections (including the local SRT result) from the same reply.
+    let hub_failure = hub.err().or_else(|| {
+        hub_data["postgres"]["error"]
+            .is_object()
+            .then_some("native hub snapshot unavailable")
+    });
     let mut dependency_issues = Vec::new();
     if let Some(deps) = deps {
         for (name, label, managed) in DEPENDENCIES {
@@ -56,10 +63,11 @@ pub(super) fn dashboard(
             }
         }
     }
-    if let Err(reason) = hub {
+    if let Some(reason) = hub_failure {
         dependency_issues.push(format!("Dependency status collection failed: {reason}"));
     }
     let starting = runtime.running
+        && runtime.listener_verified
         && runtime.control_plane_error.is_some()
         && dependency_issues.is_empty()
         && runtime
@@ -76,7 +84,7 @@ pub(super) fn dashboard(
     git_hooks(&mut output, &hub_data["git_hooks"]);
     services(&mut output, &runtime.data, hub_data, deps);
     schema(&mut output, &hub_data["schema"]);
-    dependencies(&mut output, deps, hub.err());
+    dependencies(&mut output, deps, hub_failure);
     if runtime.running {
         active_work(&mut output, &runtime.data);
     }
