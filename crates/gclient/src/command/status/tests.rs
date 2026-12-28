@@ -402,6 +402,7 @@ async fn status_reports_version_timeouts_separately_from_missing_binaries() -> R
     for name in ["gterm", "codex"] {
         fixture.executable(name, "#!/bin/sh\nread -r result < blocked-probe\n")?;
     }
+    std::fs::write(fixture.context.bin_dir.join(".gterm-version"), "9.8.7\n")?;
 
     let output = run(&["status".into()], &fixture.context).await;
 
@@ -417,6 +418,9 @@ async fn status_reports_version_timeouts_separately_from_missing_binaries() -> R
             .find(|line| line.trim_start().starts_with(label))
             .with_context(|| format!("missing {label} row"))?;
         assert!(row.ends_with(expected), "{row}");
+        if label == "gterm:" {
+            assert!(row.contains("9.8.7"), "{row}");
+        }
     }
     Ok(())
 }
