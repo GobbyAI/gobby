@@ -191,11 +191,10 @@ pub(super) async fn enrich_failure(
     }
     let (server, tool) = (&finish.fin.server, &finish.fin.tool);
     let description = registry.tool(server, tool).map(|tool| tool.description());
-    let error = result.get("error").and_then(Value::as_str);
     let deadline = finish.context.policy_deadline(FALLBACK_TIMEOUT);
     if let Some(suggestions) = bounded_fallback(
         deadline,
-        service::fallback(context, project, server, tool, description, error),
+        service::fallback(context, project, server, tool, description),
     )
     .await
     {
@@ -235,7 +234,7 @@ pub(super) async fn remote_suggestions(
     // Upstream error text can contain private tool data. Search with the tool identity.
     bounded_fallback(
         deadline,
-        service::fallback(context, project, &call.server, &call.tool, None, None),
+        service::fallback(context, project, &call.server, &call.tool, None),
     )
     .await
 }

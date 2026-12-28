@@ -132,7 +132,6 @@ pub(super) async fn fallback(
     server: &str,
     tool: &str,
     description: Option<&str>,
-    error: Option<&str>,
 ) -> Value {
     let epoch = context.config_epoch();
     if !legacy_ranking(&epoch) {
@@ -143,10 +142,7 @@ pub(super) async fn fallback(
         query.push_str("\nDescription: ");
         query.push_str(description);
     }
-    if let Some(error) = error.filter(|text| !text.is_empty()) {
-        query.push_str("\nContext: ");
-        query.extend(error.chars().take(200));
-    }
+    query.push_str("\nContext: Tool call failed");
     let rows = semantic(context, &epoch, project, &query, 6, 0.3, None)
         .await
         .into_iter()
