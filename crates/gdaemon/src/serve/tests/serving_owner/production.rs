@@ -5,7 +5,7 @@ use std::{
     path::Path as FsPath,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -97,6 +97,7 @@ struct VectorFixture {
     config: Arc<ConfigEpochPublisher>,
     tool_attempt: Notify,
     guard_checkpoint: Notify,
+    fail_embedding: AtomicBool,
     writes: AtomicUsize,
     raw_tombstone: String,
     tombstone_received: Notify,
@@ -118,6 +119,7 @@ impl VectorFixture {
             config,
             tool_attempt: Notify::new(),
             guard_checkpoint: Notify::new(),
+            fail_embedding: AtomicBool::new(false),
             writes: AtomicUsize::new(0),
             raw_tombstone,
             tombstone_received: Notify::new(),
@@ -127,12 +129,18 @@ impl VectorFixture {
     }
 }
 
-async fn embeddings(Json(body): Json<Value>) -> Json<Value> {
+async fn embeddings(
+    State(fixture): State<Arc<VectorFixture>>,
+    Json(body): Json<Value>,
+) -> Response {
+    if fixture.fail_embedding.load(Ordering::Relaxed) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     let count = body["input"].as_array().map_or(1, Vec::len);
     let data: Vec<_> = (0..count)
         .map(|index| json!({"index": index, "embedding": [1.0, 0.0, 0.0]}))
         .collect();
-    Json(json!({"data": data}))
+    Json(json!({"data": data})).into_response()
 }
 
 async fn require_published_credentials(
