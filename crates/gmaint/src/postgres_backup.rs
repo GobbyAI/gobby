@@ -18,6 +18,8 @@ use serde_json::json;
 use tokio_postgres::Config;
 use uuid::Uuid;
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+use crate::files_archive::HomeClaim;
 use crate::hub_backup::integrity::{digest_reader, open_exclusive_binary, open_regular_binary};
 use crate::services::docker_guard::{Docker, DockerError, Invocation, value};
 
@@ -104,29 +106,6 @@ pub struct PostgresBackup {
 }
 
 impl PostgresBackup {
-    #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
-    async fn backup_with_claim(
-        &self,
-        _database: &impl Database,
-        _output: Option<&Path>,
-        _cancel: &CancelSignal,
-        _claim: &crate::files_archive::HomeClaim,
-    ) -> Result<Backup, String> {
-        Err("Borrowed maintenance claims are unavailable".into())
-    }
-
-    #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
-    async fn restore_with_claim(
-        &self,
-        _database: &impl Database,
-        _source: &Path,
-        _options: RestoreOptions,
-        _cancel: &CancelSignal,
-        _claim: &crate::files_archive::HomeClaim,
-    ) -> Result<Restored, String> {
-        Err("Borrowed maintenance claims are unavailable".into())
-    }
-
     pub fn new(home: PathBuf, environment: ProviderEnvironment) -> Self {
         Self { home, environment }
     }
@@ -153,9 +132,31 @@ impl PostgresBackup {
         output: Option<&Path>,
         cancel: &CancelSignal,
     ) -> Result<Backup, String> {
+        self.backup_with_claim(
+            database,
+            output,
+            cancel,
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn backup_with_claim(
+        &self,
+        database: &impl Database,
+        output: Option<&Path>,
+        cancel: &CancelSignal,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))] claim: Option<&HomeClaim>,
+    ) -> Result<Backup, String> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        self.check_borrowed_claim(claim)?;
         let target = self.target().await?;
         let limit = self.dump_limit()?;
         let docker = self.docker()?;
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        let _claim = claim.is_none().then(|| self.claim()).transpose()?;
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let _claim = self.claim()?;
         let given = output.map_or_else(
             || {
@@ -232,8 +233,32 @@ impl PostgresBackup {
         options: RestoreOptions,
         cancel: &CancelSignal,
     ) -> Result<Restored, String> {
+        self.restore_with_claim(
+            database,
+            source,
+            options,
+            cancel,
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn restore_with_claim(
+        &self,
+        database: &impl Database,
+        source: &Path,
+        options: RestoreOptions,
+        cancel: &CancelSignal,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))] claim: Option<&HomeClaim>,
+    ) -> Result<Restored, String> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        self.check_borrowed_claim(claim)?;
         let target = self.target().await?;
         let docker = self.docker()?;
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        let _claim = claim.is_none().then(|| self.claim()).transpose()?;
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let _claim = self.claim()?;
         let dump_path = if source.is_dir() {
             source.join(DUMP_NAME)
@@ -330,6 +355,14 @@ impl PostgresBackup {
             released_epoch,
             inspection,
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    fn check_borrowed_claim(&self, claim: Option<&HomeClaim>) -> Result<(), String> {
+        if claim.is_some_and(|claim| !claim.holds_home(&self.home)) {
+            return Err("Maintenance claim does not hold this Gobby home".into());
+        }
+        Ok(())
     }
 
     /// Keeps every daemon and every other maintenance out until it is dropped.
