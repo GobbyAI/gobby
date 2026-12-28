@@ -1,3 +1,4 @@
+use std::future::{Ready, ready};
 use std::path::PathBuf;
 use std::sync::{
     Mutex,
@@ -19,7 +20,6 @@ use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::json;
 
 use super::*;
-use crate::hook_handlers::compaction::CompactionTarget;
 use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey};
 use crate::lifecycle::services::LifespanEntry;
 
@@ -301,7 +301,7 @@ fn liveness_expires_lost_processes_once_and_cleans_their_own_rows() -> Result<()
         for _ in 0..2 {
             fixture
                 .monitor
-                .poll(TERMINAL_PROBE, |_| Foreground::Ownerless)
+                .poll(TERMINAL_PROBE, |_| ready(Foreground::Ownerless))
                 .await?;
         }
         assert_eq!(fixture.status(reusable).await?, "expired");
@@ -361,8 +361,9 @@ fn liveness_native_turn_ended_rows_use_only_the_bound_terminal() -> Result<()> {
             .terminal(live_terminal, live, "live", "gobby")
             .await?;
 
-        let foreground =
-            |_: &Map<String, Value>| panic!("turn-ended native rows must use the terminal only");
+        let foreground = |_: &Map<String, Value>| -> Ready<Foreground> {
+            panic!("turn-ended native rows must use the terminal only")
+        };
         fixture
             .monitor
             .poll(TerminalProbe::Unavailable, foreground)
@@ -380,6 +381,45 @@ fn liveness_native_turn_ended_rows_use_only_the_bound_terminal() -> Result<()> {
         fixture.monitor.poll(TERMINAL_PROBE, foreground).await?;
         assert_eq!(fixture.status(exited).await?, "expired");
         assert_eq!(fixture.status(live).await?, "paused");
+        assert_eq!(*fixture.summaries.0.lock().unwrap(), [exited]);
+
+        let raced = Uuid::from_u128(28);
+        let terminal = Uuid::from_u128(29);
+        let run = Uuid::from_u128(30);
+        let observed = fixture
+            .session(
+                raced,
+                MACHINE,
+                "paused",
+                json!({"gobby_terminal_id": terminal}),
+            )
+            .await?;
+        fixture.terminal(terminal, raced, "exited", "gobby").await?;
+        let db = fixture.monitor.pool.get().await?;
+        db.execute(
+            "INSERT INTO agent_runs (id, parent_session_id, machine_id, provider, prompt, status)
+             VALUES ($1, $2, $3, 'codex', 'fixture', 'success')",
+            &[&run, &raced, &MACHINE],
+        )
+        .await?;
+        db.execute(
+            "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+            &[&run, &raced],
+        )
+        .await?;
+        db.execute(
+            "UPDATE agent_runs SET status = 'pending' WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+        drop(db);
+        assert!(
+            !fixture
+                .monitor
+                .check(&observed, TERMINAL_PROBE, &foreground)
+                .await?
+        );
+        assert_eq!(fixture.status(raced).await?, "paused");
         assert_eq!(*fixture.summaries.0.lock().unwrap(), [exited]);
         Ok(())
     })
@@ -399,7 +439,7 @@ fn liveness_cleanup_error_keeps_expiry_and_remaining_cleanup() -> Result<()> {
             .await?;
         let result = fixture
             .monitor
-            .poll(TERMINAL_PROBE, |_| Foreground::Ownerless)
+            .poll(TERMINAL_PROBE, |_| ready(Foreground::Ownerless))
             .await;
         fixture
             .admin("ALTER TABLE hidden_effects RENAME TO hook_receipt_effects")
@@ -438,7 +478,6 @@ fn liveness_spares_live_unknown_remote_managed_and_changed_sessions() -> Result<
             (owned, MACHINE, 301),
             (unknown, MACHINE, 302),
             (remote, OTHER_MACHINE, 303),
-            (managed, MACHINE, 304),
             (eligible, MACHINE, 306),
         ] {
             fixture
@@ -447,6 +486,9 @@ fn liveness_spares_live_unknown_remote_managed_and_changed_sessions() -> Result<
         }
         let stale = fixture
             .session(changed, MACHINE, "active", json!({"parent_pid": 305}))
+            .await?;
+        let managed_observation = fixture
+            .session(managed, MACHINE, "active", json!({"parent_pid": 304}))
             .await?;
         let db = fixture.monitor.pool.get().await?;
         db.execute(
@@ -470,13 +512,13 @@ fn liveness_spares_live_unknown_remote_managed_and_changed_sessions() -> Result<
         assert!(
             !fixture
                 .monitor
-                .check(&stale, TERMINAL_PROBE, |_| Foreground::Ownerless)
+                .check(&stale, TERMINAL_PROBE, &|_| ready(Foreground::Ownerless))
                 .await?
         );
         fixture
             .monitor
             .poll(TERMINAL_PROBE, |context| {
-                match context["parent_pid"].as_u64() {
+                ready(match context["parent_pid"].as_u64() {
                     Some(301 | 305) => Foreground::Owned {
                         pid: 301,
                         created_at: 1.0,
@@ -484,13 +526,35 @@ fn liveness_spares_live_unknown_remote_managed_and_changed_sessions() -> Result<
                     Some(302) => Foreground::Indeterminate,
                     Some(306) => Foreground::Ownerless,
                     pid => panic!("unexpected process probe {pid:?}"),
-                }
+                })
             })
             .await?;
         assert_eq!(fixture.status(eligible).await?, "expired");
         for id in [owned, unknown, remote, managed, changed] {
             assert_eq!(fixture.status(id).await?, "active", "session {id}");
         }
+        assert_eq!(*fixture.summaries.0.lock().unwrap(), [eligible]);
+
+        let db = fixture.monitor.pool.get().await?;
+        db.execute(
+            "UPDATE agent_runs SET status = 'success' WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+        let expired = fixture
+            .monitor
+            .check(&managed_observation, TERMINAL_PROBE, &|_| async {
+                db.execute(
+                    "UPDATE agent_runs SET status = 'running' WHERE id = $1",
+                    &[&run],
+                )
+                .await
+                .expect("the agent run starts during the probe");
+                Foreground::Ownerless
+            })
+            .await?;
+        assert!(!expired);
+        assert_eq!(fixture.status(managed).await?, "active");
         assert_eq!(*fixture.summaries.0.lock().unwrap(), [eligible]);
         Ok(())
     })

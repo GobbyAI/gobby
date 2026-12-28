@@ -10,6 +10,7 @@ use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
 use crate::hook_inbox_drain::{HookRecoveryPool, HookRecoveryPoolBinding};
 use crate::lifecycle::backend::BackendSupervisor;
+use crate::lifecycle::ownership::OwnerSnapshot;
 use crate::lifecycle::stop::budget::T4_SERVICES;
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
@@ -35,6 +36,7 @@ use tokio::{sync::watch, task::JoinHandle, time::Instant};
 pub(crate) struct ActiveServices {
     retention_stop: watch::Sender<bool>,
     retention: Option<JoinHandle<()>>,
+    liveness: Option<crate::session_liveness::Lease>,
     bm25_repair: Option<JoinHandle<()>>,
     terminals: Option<gobby_terminals::family::TerminalFamily>,
     terminal_ws: Option<Arc<TerminalHandle>>,
@@ -58,7 +60,7 @@ impl ActiveServices {
         terminals: &RouteLatch,
         home: &Path,
         token: TokenSlot,
-        families: &ProcessFamilies,
+        (families, owners): (&ProcessFamilies, Option<&OwnerSnapshot>),
         native_routes: &NativeRoutes,
         fence: Option<WriteFence>,
     ) -> Result<Self> {
@@ -69,6 +71,7 @@ impl ActiveServices {
         let mut services = Self {
             retention_stop,
             retention: None,
+            liveness: None,
             bm25_repair: None,
             terminals: None,
             terminal_ws: None,
@@ -108,9 +111,21 @@ impl ActiveServices {
             }
             let active = Arc::new(pools.active);
             recovery_pool = Some(Arc::clone(&active));
+            let machine_id = uuid::Uuid::parse_str(&machine)?;
+            if owners.is_some_and(|owners| owners.native_owns(crate::session_liveness::OWNER)) {
+                services.liveness = Some(crate::session_liveness::start(
+                    Arc::clone(&active),
+                    machine_id,
+                    &families.ctx,
+                    services
+                        .terminals
+                        .as_ref()
+                        .and_then(|family| family.host_status()),
+                ));
+            }
             services.retention = Some(tokio::spawn(crate::retention::run(
                 active,
-                uuid::Uuid::parse_str(&machine)?,
+                machine_id,
                 retention_shutdown,
             )));
         }
@@ -178,6 +193,13 @@ impl ActiveServices {
             StopMode::Stop
         };
         let family_wait = wait.capped(Instant::now() + FAMILY_STOP_BUDGET);
+        let liveness = match self.liveness.take() {
+            Some(mut lease) => match family_wait.run(lease.stop()).await {
+                Some(joined) => joined.context("session liveness monitor failed"),
+                None => left("the session liveness monitor"),
+            },
+            None => Ok(()),
+        };
         if let Some(mut task) = self.bm25_repair {
             task.abort();
             if family_wait.run(&mut task).await.is_none() {
@@ -227,6 +249,7 @@ impl ActiveServices {
         };
         terminals?;
         retention?;
+        liveness?;
         if drain && let Some(failure) = failures.into_iter().next() {
             anyhow::bail!(
                 "family {} did not drain: {}",
@@ -466,7 +489,7 @@ pub(crate) mod tests {
                 &latch,
                 home.path(),
                 token,
-                &families,
+                (&families, None),
                 &NativeRoutes::default(),
                 None,
             )
@@ -571,6 +594,7 @@ pub(crate) mod tests {
         ActiveServices {
             retention_stop: watch::channel(false).0,
             retention,
+            liveness: None,
             bm25_repair: None,
             terminals,
             terminal_ws: None,

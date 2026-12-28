@@ -75,7 +75,7 @@ pub(super) fn help_routing(handles: &LaneHandles) -> Arc<dyn HelpRoutingSource> 
     })
 }
 
-pub(super) fn summary_scheduler(_handles: &LaneHandles) -> Arc<dyn SummaryScheduler> {
+pub(crate) fn summary_scheduler() -> Arc<dyn SummaryScheduler> {
     Arc::new(summaries::Summaries { services })
 }
 

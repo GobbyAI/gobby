@@ -29,9 +29,13 @@ pub async fn expire_if_active(
         let now = Utc::now();
         let changed = tx
             .query_opt(
-                "UPDATE sessions SET status = 'expired', updated_at = $1
-                 WHERE id = $2 AND status = ANY($3) AND machine_id = $4 AND updated_at = $5
-                 RETURNING id",
+                "UPDATE sessions s SET status = 'expired', updated_at = $1
+                 WHERE s.id = $2 AND s.status = ANY($3) AND s.machine_id = $4 AND s.updated_at = $5
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_runs r
+                       WHERE r.id = s.agent_run_id AND r.status IN ('pending', 'running')
+                   )
+                 RETURNING s.id",
                 &[
                     &now,
                     &session_id,
@@ -77,6 +81,10 @@ pub async fn expire_if_paused_terminal_exited(
                    AND s.machine_id = $3
                    AND s.updated_at = $4
                    AND s.terminal_context->>'gobby_terminal_id' = $5
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_runs r
+                       WHERE r.id = s.agent_run_id AND r.status IN ('pending', 'running')
+                   )
                    AND EXISTS (
                        SELECT 1 FROM terminals t
                        WHERE t.id = $6

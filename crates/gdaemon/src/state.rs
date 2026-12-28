@@ -354,6 +354,7 @@ impl RuntimeState {
             };
             // The lease's services start inside the lifetime, under the fence it admitted with.
             let mut services = None;
+            let owners = supervisor.owner_snapshot();
             let outcome = supervisor
                 .run_admitting(shutdown.clone(), async |fence| {
                     if let (Some(pool), Some(fence)) = (&serve_pool, &fence) {
@@ -366,7 +367,7 @@ impl RuntimeState {
                         &terminals,
                         &home,
                         self.write_token.clone(),
-                        &families,
+                        (&families, owners.as_deref()),
                         &native_routes,
                         fence,
                     )

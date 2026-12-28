@@ -55,6 +55,12 @@ const PENDING_INTERACTION: &[OwnerKey] = &[
 
 /// Production claims are contributed by the cuts that transfer ownership.
 pub const OWNER_TABLE: &[OwnerRow] = &[
+    // The terminal-host cut activates the native monitor once the worker retires it.
+    OwnerRow {
+        keys: &[crate::session_liveness::OWNER],
+        family: gobby_terminals::FAMILY_NAME,
+        cut: crate::session_liveness::owner_cut,
+    },
     // The family's backend is the activation gate. Reserve the whole cohort
     // even on a degraded start so the worker cannot take over part of it.
     OwnerRow {

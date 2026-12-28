@@ -11545,3 +11545,9 @@ The agents cut binds the native completion port once during startup, before fami
 
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
+
+### #27502 Native terminal session liveness
+
+- The `terminal_ws` family reserves the existing `session_liveness_monitor` lifespan entry. The native monitor waits for startup and recovery readiness and stops with the admitted daemon lease. Python owns the entry until the terminal-host cut in #26036. The native poll interval is `session_lifecycle.liveness_poll_interval_seconds`, default 30 seconds.
+- The monitor expires only the observed local session, using the named exited native terminal for turn-ended sessions or a definite ownerless foreground probe for other sessions. Both guarded writes preserve sessions with a pending or running agent run. The winning write retires hook effects, settles its bound terminal, and schedules the session summary.
+- #26029 requires exact native processor retirement at activation. Capture the registration before the expiry write and remove it after commit only if it is still current. A newer registration survives, including one whose registration is still in flight.

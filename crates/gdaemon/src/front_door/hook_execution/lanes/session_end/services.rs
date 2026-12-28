@@ -46,7 +46,7 @@ pub(super) struct LaneEnd {
 impl LaneEnd {
     pub(super) fn new(handles: &LaneHandles) -> Self {
         Self {
-            summaries: compaction::summary_scheduler(handles),
+            summaries: compaction::summary_scheduler(),
             pool: Arc::clone(&handles.pool),
             hub: handles.hub,
             home: handles.home.clone(),

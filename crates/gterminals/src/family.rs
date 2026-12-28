@@ -5,7 +5,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
-use crate::host::{EpochAuthority, HostFailure, HostInfo, HostOptions, HostSupervisor};
+use crate::host::{EpochAuthority, HostFailure, HostInfo, HostOptions, HostStatus, HostSupervisor};
 use crate::leases::Registry;
 use crate::native_write::NativeWrite;
 use crate::write::{Coordinator, Runtime, Runtimes};
@@ -140,6 +140,11 @@ impl TerminalFamily {
     /// The write route, present while this family owns the terminals.
     pub fn route(&self) -> Option<Arc<Route>> {
         self.route.clone()
+    }
+
+    /// Observe the native host status for the lifetime of this authority.
+    pub fn host_status(&self) -> Option<tokio::sync::watch::Receiver<HostStatus>> {
+        self.supervisor.as_ref().map(HostSupervisor::subscribe)
     }
 
     pub fn mode(&self) -> SupervisorMode {

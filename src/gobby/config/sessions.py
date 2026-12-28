@@ -134,6 +134,11 @@ class SessionLifecycleConfig(BaseModel):
         default=60,
         description="How often to check for stale sessions (minutes)",
     )
+    liveness_poll_interval_seconds: int = Field(
+        default=30,
+        gt=0,
+        description="Seconds between native terminal session liveness checks",
+    )
     transcript_processing_interval_minutes: int = Field(
         default=5,
         description="How often to process pending transcripts (minutes)",

@@ -374,6 +374,10 @@ impl BackendSupervisor {
         &self.lifespan
     }
 
+    pub(crate) fn owner_snapshot(&self) -> Option<Arc<OwnerSnapshot>> {
+        self.owners.clone()
+    }
+
     pub(crate) fn with_native_templates(mut self, templates: NativeContentSteps) -> Self {
         self.native_templates = Some(templates);
         self

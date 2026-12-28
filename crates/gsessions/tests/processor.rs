@@ -1129,8 +1129,8 @@ async fn unfinished_chunk_holds_its_interrupt_until_caught_up() {
 
 #[tokio::test]
 async fn interrupt_and_turn_settlement_match_python() {
-    replay_processor(PROCESSOR, "processor_interrupt_reduction").await;
-    replay_processor(PROCESSOR, "processor_complete_turn_outcomes").await;
+    assert!(replay_processor(PROCESSOR, "processor_interrupt_reduction").await > 0);
+    assert!(replay_processor(PROCESSOR, "processor_complete_turn_outcomes").await > 0);
 }
 
 fn fixture_case(document: &str, id: &str) -> Value {
@@ -1346,7 +1346,7 @@ fn check_lifecycle_events(host: &FakeHost, expected: &Value, label: &str) {
     assert_eq!(observed, expected, "{label}: lifecycle event trace");
 }
 
-async fn replay_processor(document: &str, id: &str) {
+async fn replay_processor(document: &str, id: &str) -> usize {
     let case = fixture_case(document, id);
     let dir = TempDir::new().unwrap();
     let root = dir.path();
@@ -1441,13 +1441,14 @@ async fn replay_processor(document: &str, id: &str) {
         }
         check_lifecycle_events(&host, &expected["calls"], &label);
     }
+    steps.len()
 }
 
 macro_rules! processor_cases {
     ($($case:ident),+ $(,)?) => {$(
         #[tokio::test]
         async fn $case() {
-            replay_processor(PROCESSOR, stringify!($case)).await;
+            assert!(replay_processor(PROCESSOR, stringify!($case)).await > 0);
         }
     )+};
 }
@@ -1464,7 +1465,7 @@ processor_cases!(
 
 #[tokio::test]
 async fn compact_boundary_reconcile() {
-    replay_processor(COMPACT, "compact_boundary_reconcile").await;
+    assert!(replay_processor(COMPACT, "compact_boundary_reconcile").await > 0);
 }
 
 enum CursorSubject {

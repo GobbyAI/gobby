@@ -64,6 +64,7 @@ use crate::websocket::broker::BroadcastBroker;
 
 mod agent;
 mod compaction;
+pub(crate) use compaction::summary_scheduler;
 mod composition;
 mod continuation;
 mod hold_open;
@@ -534,9 +535,9 @@ impl Lanes {
             background_waits: swap
                 .and_then(LaneOverrides::background_waits)
                 .unwrap_or_else(|| agent::background_waits(&handles)),
-            agent_host: swap.and_then(LaneOverrides::agent_host).unwrap_or_else(|| {
-                agent::agent_host(&handles, compaction::summary_scheduler(&handles))
-            }),
+            agent_host: swap
+                .and_then(LaneOverrides::agent_host)
+                .unwrap_or_else(|| agent::agent_host(&handles, summary_scheduler())),
             prompt: swap
                 .and_then(LaneOverrides::prompt)
                 .unwrap_or_else(|| prompt::ports(&handles)),

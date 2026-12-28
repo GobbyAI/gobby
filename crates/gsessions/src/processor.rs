@@ -326,14 +326,21 @@ impl Processor {
         self.inner.state().unregister(session_id);
     }
 
+    /// Capture the registration present before an external conditional update.
     pub fn registration_snapshot(&self, session_id: Uuid) -> Option<RegistrationSnapshot> {
         self.inner
             .registration(session_id)
-            .map(|_| RegistrationSnapshot)
+            .map(RegistrationSnapshot)
     }
 
-    pub fn unregister_if_current(&self, _snapshot: &RegistrationSnapshot) -> bool {
-        false
+    /// Retire the observed registration without cancelling a pending replacement.
+    pub fn unregister_if_current(&self, snapshot: &RegistrationSnapshot) -> bool {
+        let mut state = self.inner.state();
+        if !state.is_current(&snapshot.0) {
+            return false;
+        }
+        state.registrations.remove(&snapshot.0.session_id);
+        true
     }
 
     /// Runs one bounded pass. False means a catch-up has bytes left.
@@ -465,7 +472,7 @@ impl Processor {
 }
 
 /// An opaque snapshot of an installed processor registration.
-pub struct RegistrationSnapshot;
+pub struct RegistrationSnapshot(Arc<Registration>);
 
 impl Drop for Processor {
     fn drop(&mut self) {
