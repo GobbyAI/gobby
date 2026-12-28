@@ -145,7 +145,7 @@ fn workspace_release_rechecks_every_member_before_replacing_any() {
             fs::remove_file(&installed).unwrap();
             let receipt = check_binary_release(
                 name,
-                stages[index].path(),
+                &install.root.path().join(native_bin_name(name)),
                 &install.bin,
                 true,
                 Some("workspace:original"),
@@ -158,7 +158,7 @@ fn workspace_release_rechecks_every_member_before_replacing_any() {
             write_release_identity(&install.bin, name, &receipt).unwrap();
             check_binary_release(
                 name,
-                stages[index].path(),
+                &install.root.path().join(native_bin_name(name)),
                 &install.bin,
                 true,
                 Some("workspace:original"),
