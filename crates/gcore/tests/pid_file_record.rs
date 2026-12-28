@@ -67,17 +67,31 @@ fn a_converted_service_claim_acknowledges_its_issued_nonce() -> anyhow::Result<(
 #[cfg(unix)]
 #[test]
 fn python_reads_the_new_record() -> anyhow::Result<()> {
-    python_reads_the_stop_hold(None)
+    let result = python_reads_the_stop_hold(None)?;
+    assert!(
+        result.status.success(),
+        "Python legacy stop hold: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
 fn python_reads_the_boot_session_field() -> anyhow::Result<()> {
-    python_reads_the_stop_hold(Some("456789ab-cdef-4123-8567-89abcdef0123"))
+    let result = python_reads_the_stop_hold(Some("456789ab-cdef-4123-8567-89abcdef0123"))?;
+    assert!(
+        result.status.success(),
+        "Python stop hold with kernel boot session: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
-fn python_reads_the_stop_hold(boot_session_id: Option<&str>) -> anyhow::Result<()> {
+fn python_reads_the_stop_hold(
+    boot_session_id: Option<&str>,
+) -> anyhow::Result<std::process::Output> {
     use gobby_core::pid_file::{
         Role, claim_pid_file, convert_or_acquire_service_claim, decode_record, encode_record,
         reservation_is_live, reserve_service_start,
@@ -189,12 +203,7 @@ assert converted['ack'].get('nonce'), 'conversion omitted the optional nonce'
         .arg(&hold_file)
         .arg(boot_session_id.unwrap_or_default())
         .output()?;
-    assert!(
-        result.status.success(),
-        "Python parity fixture failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(unix)]
