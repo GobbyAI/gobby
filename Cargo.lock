@@ -3901,6 +3901,7 @@ dependencies = [
  "gobby-plans",
  "gobby-templates",
  "gobby-test-support",
+ "percent-encoding",
  "postgres",
  "regex",
  "rustix",

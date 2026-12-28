@@ -15,19 +15,26 @@
 
 use std::path::Path as FsPath;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Response, StatusCode};
-use gobby_core::admission::{Refusal, py_strip};
+use axum::http::{HeaderMap, Method, Response, StatusCode};
+use chrono::DateTime;
+use gobby_core::admission::{Admission, Caller, Refusal, of, py_strip};
 use gobby_core::daemon_git::DaemonGit;
 use gobby_core::machine::read_machine_id_from_home;
+use gobby_core::route_family::ProxiedCheck;
 use gobby_core::session_ref::{SessionRefError, resolve_reference};
+use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value, json};
+use tokio::time::timeout;
+use uuid::Uuid;
 
 use super::{
-    Failure, Handles, admitted_task, answer, body, confined, connect, internal, lifecycle,
+    Failure, Handles, Reads, admitted_task, answer, body, confined, connect, internal, lifecycle,
+    request_project,
 };
 use crate::close::envelope::archive_closed_plans;
 use crate::close::plain::{ClosingCommit, close_plain};
@@ -37,6 +44,123 @@ use crate::git::{RootError, require_root};
 use crate::write::{WriteError, task_json};
 
 const MAX_REASON_CHARS: usize = 120;
+const COMPARE_READ_LIMIT: Duration = Duration::from_millis(500);
+
+/// Observe Python's single successful plain close after it answered. A concurrent update
+/// between that answer and this read can register a mismatch.
+pub(crate) async fn check_proxied_close(
+    pool: Reads,
+    parts: &Parts,
+    request: &[u8],
+    status: StatusCode,
+    response: &[u8],
+) -> ProxiedCheck {
+    let admitted = matches!(
+        of(parts),
+        Admission::Admitted(caller) if !matches!(caller, Caller::BrowserConfined(_))
+    );
+    if parts.method != Method::POST || status != StatusCode::OK || !admitted {
+        return ProxiedCheck::Skipped;
+    }
+    let Some(reference) = parts
+        .uri
+        .path()
+        .strip_prefix("/api/tasks/")
+        .and_then(|path| path.strip_suffix("/close"))
+        .filter(|reference| !reference.is_empty() && !reference.contains('/'))
+    else {
+        return ProxiedCheck::Skipped;
+    };
+    let Ok(input) = decode(&parts.headers, request) else {
+        return ProxiedCheck::Mismatch("/request".into());
+    };
+    if input.commit_sha.is_some() || input.session_id.is_some() {
+        return ProxiedCheck::Skipped;
+    }
+
+    let Ok(answer) = serde_json::from_slice(response) else {
+        return ProxiedCheck::Mismatch("/response".into());
+    };
+    let Ok(reference) = percent_decode_str(reference).decode_utf8() else {
+        return ProxiedCheck::Mismatch("/task".into());
+    };
+    match timeout(COMPARE_READ_LIMIT, async {
+        let client = connect(&pool).await.map_err(|_| "/task")?;
+        let task = admitted_task(&client, parts, &reference, StatusCode::BAD_REQUEST)
+            .await
+            .map_err(|_| "/task")?;
+        let project = request_project(&client, &parts.headers)
+            .await
+            .map_err(|_| "/task")?;
+        if let Some(project) = project {
+            let actual = task["project_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok());
+            if actual.is_none() || actual != Uuid::parse_str(&project).ok() {
+                return Err("/project_id");
+            }
+        }
+        compare_plain_close(&task, &answer, &input.reason)
+    })
+    .await
+    {
+        Ok(Ok(())) => ProxiedCheck::Verified,
+        Ok(Err(field)) => ProxiedCheck::Mismatch(field.into()),
+        Err(_) => ProxiedCheck::Mismatch("/task".into()),
+    }
+}
+
+fn compare_plain_close(task: &Value, answer: &Value, reason: &str) -> Result<(), &'static str> {
+    if task["state"]["is_closed"].as_bool() != Some(true) {
+        return Err("/state/is_closed");
+    }
+    if task["closed_reason"].as_str() != Some(reason) {
+        return Err("/closed_reason");
+    }
+    if task["state"]["is_claimed"].as_bool() != Some(false) {
+        return Err("/state/is_claimed");
+    }
+    let empty = Some(&Value::Null);
+    for field in [
+        "/claimed_by_session_id",
+        "/state/owner_session_id",
+        "/closed_in_session_id",
+        "/closed_commit_sha",
+    ] {
+        if task.pointer(field) != empty || answer.pointer(field) != empty {
+            return Err(field);
+        }
+    }
+    for field in [
+        "/id",
+        "/project_id",
+        "/state/name",
+        "/state/is_closed",
+        "/state/is_claimed",
+        "/closed_reason",
+        "/state/closed_reason",
+        "/state/closed_in_session_id",
+        "/state/closed_commit_sha",
+    ] {
+        let actual = task.pointer(field);
+        if actual.is_none() || answer.pointer(field) != actual {
+            return Err(field);
+        }
+    }
+    let stamp = |value: &Value, field| {
+        value
+            .pointer(field)?
+            .as_str()
+            .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+    };
+    for field in ["/closed_at", "/state/closed_at", "/updated_at"] {
+        let actual = stamp(task, field);
+        if actual.is_none() || stamp(answer, field) != actual {
+            return Err(field);
+        }
+    }
+    Ok(())
+}
 
 pub(super) async fn close(
     State(handles): State<Handles>,

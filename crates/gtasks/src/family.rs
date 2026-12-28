@@ -10,13 +10,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
-use axum::http::Method;
 use axum::http::request::Parts;
+use axum::http::{Method, StatusCode};
 use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::family::{FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::route_family::{BoxFut, ProxiedCheck, RouteFamily};
 
 use crate::closure::{ClosureEvaluator, ClosureEvaluatorPort};
 use crate::{AssignmentNotifierPort, http};
@@ -172,6 +172,22 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
         read(method, path).is_some()
             || write(method, path)
             || (http::claim::matches(method, path) && self.assignment().is_some())
+    }
+
+    fn check_proxied<'a>(
+        &'a self,
+        parts: &'a Parts,
+        request: &'a [u8],
+        status: StatusCode,
+        response: &'a [u8],
+    ) -> BoxFut<'a, ProxiedCheck> {
+        Box::pin(http::check_proxied_close(
+            self.pool(),
+            parts,
+            request,
+            status,
+            response,
+        ))
     }
 
     fn preflight_owned(&self, method: &Method, path: &str) -> bool {
