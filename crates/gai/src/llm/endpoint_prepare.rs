@@ -184,6 +184,8 @@ pub struct LaunchEndpoint {
     pub codex_oss_provider: Option<String>,
     /// They name the key's variable and never hold the key.
     pub codex_config_overrides: Vec<String>,
+    /// The server's host, when the overrides alone name its address.
+    pub sandbox_host: Option<String>,
     /// The key's variable for the child alone.
     pub child_env: BTreeMap<String, String>,
     /// Whether the server runs on the agent's machine.

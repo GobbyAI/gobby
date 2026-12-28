@@ -163,32 +163,36 @@ fn codex_gets_its_overrides_and_its_own_key_variable() -> Result<()> {
         launch,
         local_context: None,
     };
-    let vllm = endpoint(LaunchEndpoint {
+    let keyed = endpoint(LaunchEndpoint {
         model: "wanted".into(),
         codex_config_overrides: overrides.clone(),
         child_env: BTreeMap::from([(variable.to_owned(), KEY.to_owned())]),
+        sandbox_host: Some("models.example.test".into()),
         ..LaunchEndpoint::default()
     });
-    let ollama = endpoint(LaunchEndpoint {
+    let keyless = endpoint(LaunchEndpoint {
         model: "wanted".into(),
-        codex_oss_provider: Some("ollama".into()),
+        codex_config_overrides: overrides.clone(),
         ..LaunchEndpoint::default()
     });
-    fixture(answering(vllm), async |pool, registry, io| {
+    fixture(answering(keyless), async |pool, registry, io| {
         let mut args = arguments(SELECTOR);
         args["provider"] = json!("codex");
         let (_, payload) = launched(pool, registry, io, args.clone()).await?;
+        assert_eq!(payload.codex_config_overrides, overrides);
+        assert!(!payload.extra_env.contains_key(variable));
+        let mut allowed = payload.sandbox.allowed_domains;
+
+        *io.endpoint.lock().unwrap() = Some(Ok(keyed));
+        let (_, payload) = launched(pool, registry, io, args).await?;
         assert_eq!(payload.model.as_deref(), Some("wanted"));
         assert_eq!(payload.codex_config_overrides, overrides);
         assert!(payload.extra_env.get(variable).map(String::as_str) == Some(KEY));
         assert_eq!(payload.codex_oss_provider, None);
         uses(&payload, None, None);
-
-        *io.endpoint.lock().unwrap() = Some(Ok(ollama));
-        let (_, payload) = launched(pool, registry, io, args).await?;
-        assert_eq!(payload.codex_oss_provider.as_deref(), Some("ollama"));
-        assert!(payload.codex_config_overrides.is_empty());
-        assert!(!payload.extra_env.contains_key(variable));
+        // The address stands in the overrides alone, so the sandbox learns its host this way.
+        allowed.push("models.example.test".to_owned());
+        assert_eq!(payload.sandbox.allowed_domains, allowed);
         Ok(())
     })
 }

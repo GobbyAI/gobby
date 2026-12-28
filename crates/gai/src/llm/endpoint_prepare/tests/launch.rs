@@ -78,7 +78,8 @@ async fn every_provider_but_codex_gets_the_address_and_the_key() {
                 assert_eq!(endpoint.api_base.as_deref(), Some(ORIGIN));
                 assert_eq!(endpoint.api_token.as_deref(), key);
                 assert!(endpoint.is_local);
-                assert_eq!(endpoint.codex_oss_provider, None);
+                // The address itself names the host.
+                assert_eq!(endpoint.sandbox_host, None);
                 assert!(endpoint.codex_config_overrides.is_empty());
                 assert!(endpoint.child_env.is_empty());
             }
@@ -86,55 +87,66 @@ async fn every_provider_but_codex_gets_the_address_and_the_key() {
     }
 }
 
+/// Codex's own entries for Ollama and LM Studio know only their local addresses.
 #[tokio::test]
-async fn codex_reaches_a_local_server_by_its_name() {
-    for protocol in ["lmstudio", "ollama"] {
-        let rig = rig(protocol, "auto", &[("api_key", KEY)]).loaded(&["other"]);
+async fn codex_reaches_a_model_server_through_overrides_without_the_key() {
+    for (protocol, title) in [
+        ("vllm", "vLLM"),
+        ("lmstudio", "LM Studio"),
+        ("ollama", "Ollama"),
+    ] {
+        let entry = format!("model_providers.gobby-{protocol}-fixture");
+        let keyed = [
+            format!(r#"model_provider="gobby-{protocol}-fixture""#),
+            r#"model="wanted""#.to_owned(),
+            format!(r#"{entry}.name="{title} (fixture)""#),
+            format!(r#"{entry}.base_url="http://127.0.0.1:9123/v1""#),
+            format!(r#"{entry}.env_key="GOBBY_CODEX_ENDPOINT_API_KEY""#),
+            format!(r#"{entry}.wire_api="responses""#),
+            r#"shell_environment_policy.exclude=["GOBBY_CODEX_ENDPOINT_API_KEY"]"#.to_owned(),
+            "features.shell_snapshot=false".to_owned(),
+        ];
+        // With or without the version, the address names it once.
+        for base in [ORIGIN.to_owned(), format!("{ORIGIN}/v1")] {
+            let extra = [("api_base", base.as_str()), ("api_key", KEY)];
+            let rig = rig(protocol, "wanted", &extra).loaded(&["wanted"]);
+            let endpoint = launch(&rig, "codex").await.unwrap();
+            assert_eq!(endpoint.model, "wanted");
+            assert_eq!(endpoint.codex_config_overrides, keyed);
+            assert_eq!(
+                endpoint.child_env,
+                BTreeMap::from([(KEY_VARIABLE.to_owned(), KEY.to_owned())])
+            );
+            assert!(endpoint.is_local);
+            assert_eq!((endpoint.api_base, endpoint.api_token), (None, None));
+            assert_eq!(endpoint.sandbox_host.as_deref(), Some("127.0.0.1"));
+        }
+        let rig = rig(protocol, "wanted", &[]).loaded(&["wanted"]);
         let endpoint = launch(&rig, "codex").await.unwrap();
-        assert_eq!(endpoint.model, "other", "the loaded model, not `auto`");
-        assert_eq!(endpoint.codex_oss_provider.as_deref(), Some(protocol));
-        assert!(endpoint.is_local);
-        assert_eq!((endpoint.api_base, endpoint.api_token), (None, None));
-        assert!(endpoint.codex_config_overrides.is_empty());
+        let keyless: Vec<_> = keyed
+            .into_iter()
+            .filter(|line| !line.contains(KEY_VARIABLE))
+            .collect();
+        assert_eq!(endpoint.codex_config_overrides, keyless);
         assert!(endpoint.child_env.is_empty());
     }
 }
 
+/// The hub's server at the address that another machine reaches it by.
 #[tokio::test]
-async fn codex_reaches_vllm_through_overrides_without_the_key() {
-    let keyed = [
-        r#"model_provider="gobby-vllm-fixture""#,
-        r#"model="wanted""#,
-        r#"model_providers.gobby-vllm-fixture.name="vLLM (fixture)""#,
-        r#"model_providers.gobby-vllm-fixture.base_url="http://127.0.0.1:9123/v1""#,
-        r#"model_providers.gobby-vllm-fixture.env_key="GOBBY_CODEX_ENDPOINT_API_KEY""#,
-        r#"model_providers.gobby-vllm-fixture.wire_api="responses""#,
-        r#"shell_environment_policy.exclude=["GOBBY_CODEX_ENDPOINT_API_KEY"]"#,
-        "features.shell_snapshot=false",
-    ];
-    // With or without the version, the address names it once.
-    for base in [ORIGIN.to_owned(), format!("{ORIGIN}/v1")] {
-        let extra = [("api_base", base.as_str()), ("api_key", KEY)];
-        let rig = rig("vllm", "wanted", &extra);
-        let endpoint = launch(&rig, "codex").await.unwrap();
-        assert_eq!(endpoint.model, "wanted");
-        assert_eq!(endpoint.codex_config_overrides, keyed);
+async fn codex_on_another_machine_gets_the_address_of_a_shared_server() {
+    for protocol in ["lmstudio", "ollama"] {
+        let rig = rig(protocol, "auto", &[("api_base", SHARED)]).loaded(&["other"]);
+        let endpoint = launch_elsewhere(&rig, "codex").await.unwrap();
+        assert_eq!(endpoint.model, "other", "the loaded model, not `auto`");
+        let entry = format!("model_providers.gobby-{protocol}-fixture");
+        let address = format!(r#"{entry}.base_url="{SHARED}/v1""#);
+        assert!(endpoint.codex_config_overrides.contains(&address));
         assert_eq!(
-            endpoint.child_env,
-            BTreeMap::from([(KEY_VARIABLE.to_owned(), KEY.to_owned())])
+            endpoint.sandbox_host.as_deref(),
+            Some("models.example.test")
         );
-        assert!(endpoint.is_local);
-        assert_eq!((endpoint.api_base, endpoint.api_token), (None, None));
-        assert_eq!(endpoint.codex_oss_provider, None);
     }
-    let rig = rig("vllm", "wanted", &[]);
-    let endpoint = launch(&rig, "codex").await.unwrap();
-    let keyless: Vec<_> = keyed
-        .into_iter()
-        .filter(|line| !line.contains(KEY_VARIABLE))
-        .collect();
-    assert_eq!(endpoint.codex_config_overrides, keyless);
-    assert!(endpoint.child_env.is_empty());
 }
 
 #[tokio::test]
@@ -167,6 +179,10 @@ async fn a_responses_endpoint_serves_codex_alone() {
     );
     assert!(!endpoint.is_local && endpoint.route.is_none());
     assert_eq!((endpoint.api_base, endpoint.api_token), (None, None));
+    assert_eq!(
+        endpoint.sandbox_host.as_deref(),
+        Some("models.example.test")
+    );
     assert_eq!(refusal(&rig, "claude").await, RESPONSES);
     // Codex reads the key from its variable, so an endpoint without one cannot start.
     let keyless = self::rig("openai-compatible", "wanted", &own[..2]);
