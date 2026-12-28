@@ -1138,7 +1138,6 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         let signing_key = [0x7a; 32];
         if native {
             write_capability_signing_key(root.path(), &signing_key)?;
-            persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
         }
         let mut lock_client = client(run.url())?;
         let mut lock = lock_client.transaction()?;
@@ -1209,6 +1208,9 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                     differences.push(format!("POST {path} wrote before readiness"));
                 }
             }
+            // The locked Dream row does not gate record routes. Withhold the active
+            // epoch until the not-ready probes finish, then let the daemon publish it.
+            persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
         }
         // Startup progress can answer before the records route is admitted. Keep the Dream
         // row locked throughout the probe so a 422 proves the records route opens independently.
