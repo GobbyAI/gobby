@@ -177,11 +177,20 @@ impl Guard {
                     .unwrap_or(false)
             })
         {
-            return Err(incomplete(
-                "Checkout expiry cannot prove that the Git removal completed",
-                "checkout_expiry_unproven",
-                true,
-            ));
+            let target = request.merged_into.as_deref().ok_or_else(|| {
+                refused("Landing branch unavailable", "merge_target_unresolvable")
+            })?;
+            self.receipt
+                .witness
+                .verify_recorded_merge(&reservation.source, target)
+                .map_err(|_| {
+                    incomplete(
+                        "Checkout expiry cannot prove that the Git removal completed",
+                        "checkout_expiry_unproven",
+                        true,
+                    )
+                })?;
+            self.finish_worktree()?;
         }
         self.before_target_cleanup()
     }

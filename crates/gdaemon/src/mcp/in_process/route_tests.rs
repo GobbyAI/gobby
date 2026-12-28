@@ -1284,7 +1284,7 @@ async fn review_learning_routes_to_memory_handlers_only_when_selected_native() {
 }
 
 #[tokio::test]
-async fn native_mem2_checks_the_caller_before_readiness() {
+async fn native_mem2_gateway_denies_unverified_crossrefs_and_reports_unbound_tools() {
     let memory: &'static Arc<MemoryFamily> =
         Box::leak(Box::new(Arc::new(MemoryFamily::record_fixture())));
     let registry = ToolRegistry::new(vec![Box::new(MemoryToolsFamily::new(memory))])
@@ -1308,8 +1308,15 @@ async fn native_mem2_checks_the_caller_before_readiness() {
         let answer = registry
             .call("gobby-memory", tool, ToolContext::default(), arguments)
             .await;
-        if !matches!(&answer, Err(ToolError::Failed { code, .. }) if code == "CALLER_REQUIRED") {
-            differences.push(format!("{tool}: {answer:?}"));
+        let expected_code = if tool == "get_related_memories" {
+            "FORBIDDEN"
+        } else {
+            "unavailable"
+        };
+        if !matches!(&answer, Err(ToolError::Failed { code, .. }) if code == expected_code) {
+            differences.push(format!(
+                "{tool}: expected {expected_code}, received {answer:?}"
+            ));
         }
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));

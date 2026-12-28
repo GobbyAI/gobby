@@ -199,7 +199,7 @@ async fn seed_managed(run: &RunContext<'_>) -> Result<(Value, Seeded), String> {
     for (name, definition) in [
         (
             AGENT,
-            json!({"name": AGENT, "surfaces": ["spawn"], "provider": "claude",
+            json!({"name": AGENT, "surfaces": ["spawn"], "provider": "codex",
                    "model": "synthetic-model", "reasoning_effort": "medium",
                    "prompts": {"agent": "Synthetic managed preamble."},
                    "workflows": {"rule_selectors": {}}}),
