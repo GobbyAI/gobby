@@ -170,6 +170,11 @@ struct WriteProbe {
     gate: Option<WriteGate>,
 }
 
+/// A lease whose effects no test reaches.
+pub(super) fn idle_lease() -> Arc<TerminalLease> {
+    TerminalLease::new(Arc::new(Effects::new([], 0).0))
+}
+
 #[derive(Default)]
 struct WriteGate {
     started: Notify,
@@ -351,7 +356,8 @@ impl TerminalEffects for Effects {
     }
 }
 
-struct Published(mpsc::UnboundedSender<Value>);
+/// Refuses every broadcast once its receiver is gone.
+pub(super) struct Published(pub(super) mpsc::UnboundedSender<Value>);
 
 impl FramePublisher for Published {
     fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {

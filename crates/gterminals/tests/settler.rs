@@ -11,11 +11,14 @@ use gobby_terminals::{
     reconcile::{Effects, ProcessStatus},
     repository::{State, Terminal},
     settler::{HostEffects, Ready, Settler},
+    ws::TerminalLease,
 };
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::common::{Hub, terminal};
+use super::ws_effects::{Published, idle_lease};
 
 const EPOCH: &str = "epoch-E";
 const SEQ: u64 = 8;
@@ -29,6 +32,9 @@ struct Host {
     hooked: Mutex<Vec<(Ready, Option<Ready>)>>,
     ready: Mutex<Option<tokio::sync::watch::Receiver<Option<Ready>>>>,
     hook_fails: Mutex<bool>,
+    run_fails: Mutex<bool>,
+    announced: Mutex<Vec<(Uuid, State)>>,
+    broadcast: Mutex<Option<(Arc<TerminalLease>, Published)>>,
 }
 
 impl Effects for Host {
@@ -53,7 +59,21 @@ impl Effects for Host {
         if after.state == State::Orphaned {
             self.interrupted.lock().expect("runs").push(before.id);
         }
+        anyhow::ensure!(
+            !*self.run_fails.lock().expect("run"),
+            "injected run failure"
+        );
         Ok(())
+    }
+
+    fn settled(&self, row: &Terminal) {
+        self.announced
+            .lock()
+            .expect("announcements")
+            .push((row.id, row.state));
+        if let Some((lease, publisher)) = &*self.broadcast.lock().expect("broadcast") {
+            lease.publish_settled(publisher, row);
+        }
     }
 }
 
@@ -427,5 +447,87 @@ async fn recovery_orphans_live_rows_only_of_epochs_recorded_as_exited() -> anyho
         *case.settler.effects().interrupted.lock().expect("runs"),
         vec![dead.id]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_committed_settlement_is_announced_once_and_a_rollback_never() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let spawned = case.row(State::Pending, None, TimeDelta::zero()).await?;
+    let kept = case.live().await?;
+    let absent = case.live().await?;
+    let announced =
+        || std::mem::take(&mut *case.settler.effects().announced.lock().expect("announced"));
+
+    case.recover(
+        vec![listed(&spawned, "committed"), listed(&kept, "committed")],
+        &[],
+    )
+    .await?;
+    assert_eq!(
+        announced(),
+        vec![(spawned.id, State::Live), (absent.id, State::Exited)]
+    );
+
+    let first = exited(&spawned, EPOCH, SEQ + 1, slot(&spawned));
+    case.settler.observe(&first).await?;
+    assert_eq!(announced(), vec![(spawned.id, State::Exited)]);
+    case.settler
+        .observe(&exited(&spawned, EPOCH, SEQ + 2, slot(&spawned)))
+        .await?;
+    assert_eq!(announced(), vec![], "a settled row changes no more");
+
+    *case.settler.effects().run_fails.lock().expect("run") = true;
+    let refused = case
+        .settler
+        .observe(&exited(&kept, EPOCH, SEQ + 3, slot(&kept)))
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(case.state(&kept).await?, State::Live);
+    assert_eq!(announced(), vec![], "the settlement rolled back");
+
+    *case.settler.effects().run_fails.lock().expect("run") = false;
+    case.settler.host_died().await?;
+    assert_eq!(announced(), vec![(kept.id, State::Orphaned)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_broadcast_leaves_the_settlement_intact() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let unheard = case.live().await?;
+    let heard = case.live().await?;
+    case.recover(
+        vec![listed(&unheard, "committed"), listed(&heard, "committed")],
+        &[],
+    )
+    .await?;
+    let lease = idle_lease();
+    let connect = |publisher| {
+        *case.settler.effects().broadcast.lock().expect("broadcast") =
+            Some((Arc::clone(&lease), Published(publisher)));
+    };
+
+    let (refusing, receiver) = mpsc::unbounded_channel();
+    drop(receiver);
+    connect(refusing);
+    case.settler
+        .observe(&exited(&unheard, EPOCH, SEQ + 1, slot(&unheard)))
+        .await?;
+    assert_eq!(case.state(&unheard).await?, State::Exited);
+    assert_eq!(case.published(), Some(case.expected()));
+
+    let (accepting, mut events) = mpsc::unbounded_channel();
+    connect(accepting);
+    case.settler
+        .observe(&exited(&heard, EPOCH, SEQ + 2, slot(&heard)))
+        .await?;
+    assert_eq!(case.state(&heard).await?, State::Exited);
+    let event = events.try_recv()?;
+    assert_eq!(event["type"], "terminal_event");
+    assert_eq!(event["event"], "exited");
+    assert_eq!(event["terminal_id"], json!(heard.id));
+    assert_eq!(event["seq"], 2, "the refused event keeps its number");
+    assert!(events.try_recv().is_err());
     Ok(())
 }

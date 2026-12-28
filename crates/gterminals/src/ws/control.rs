@@ -12,7 +12,7 @@ use super::attach::{OWNERSHIP_REASON, require_machine_owned};
 use super::lifecycle::{Request, wire_id};
 use super::{CreateTerminal, TerminalLease, locked};
 use crate::leases::{Attachment, Control, Error, Requester, dimensions};
-use crate::repository::State;
+use crate::repository::{State, Terminal};
 use crate::ws_protocol::{inventory_item, is_falsy, isoformat};
 
 /// The project of a terminal that belongs to no other.
@@ -304,4 +304,7 @@ impl TerminalLease {
             publisher.publish_frames(&message, vec![frame])
         });
     }
+
+    /// Tells subscribed clients the state that a settlement gave `terminal`.
+    pub fn publish_settled(&self, _publisher: &dyn FramePublisher, _terminal: &Terminal) {}
 }

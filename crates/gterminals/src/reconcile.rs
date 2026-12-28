@@ -153,6 +153,9 @@ pub trait Effects: Sync {
         before: &Terminal,
         after: &Terminal,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Told of each row whose new state has committed. It only queues, so an announcement
+    /// can neither delay nor fail a settlement.
+    fn settled(&self, _row: &Terminal) {}
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
