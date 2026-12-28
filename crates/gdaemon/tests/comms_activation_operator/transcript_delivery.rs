@@ -6,10 +6,10 @@ use serde_json::{Map, json};
 use uuid::Uuid;
 
 use super::{
-    Adapters, BuilderAdmission, CHAT, CommsActivation, ConfigEpoch, NativeCommsInputs,
-    OperatorIoInputs, Rig, SecretStore, TelegramAdapter, TelegramLoopback, backend_pid,
-    bind_session, binding_context, binding_registry, config_channel, fixture_schema_change,
-    sink_failure, telegram_channel, wait_until_blocks,
+    Adapters, BuilderAdmission, CHAT, CommsActions, CommsActivation, ConfigEpoch,
+    NativeCommsInputs, OperatorIoInputs, Rig, SecretStore, TelegramAdapter, TelegramLoopback,
+    backend_pid, bind_session, binding_context, binding_registry, config_channel,
+    fixture_schema_change, sink_failure, telegram_channel, wait_until_blocks,
 };
 
 #[tokio::test]
@@ -403,12 +403,13 @@ fn restart_transcript_owner(rig: &Rig, telegram: &TelegramLoopback) -> Result<Co
         NativeCommsInputs {
             pool: rig.pool.clone(),
             machine_id: rig.machine,
-            actions: rig.actions.clone(),
+            actions: CommsActions::Supplied(rig.actions.clone()),
             adapters: Arc::new(Adapters(Default::default())),
             secrets: Arc::new(SecretStore::new(rig.pool.clone(), root.clone())),
         },
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: vec![root.clone()],
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&api_root, writer)
@@ -468,6 +469,7 @@ async fn rig_with_channel(attach: bool) -> Result<(Rig, TelegramLoopback, Uuid)>
         telegram.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
