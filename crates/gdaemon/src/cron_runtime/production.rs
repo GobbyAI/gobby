@@ -12,7 +12,10 @@ use gobby_core::family::{
     Extensions, FamilyContext, FramePublisher, LeaseState, lifecycle::ActivationEntry,
 };
 use gobby_core::postgres_pool::Pool;
-use gobby_cron::executor::{action_timeout, run_shell};
+use gobby_cron::executor::{
+    DEFAULT_SHELL_PIPE_DRAIN_GRACE_MS, MAX_SHELL_PIPE_DRAIN_GRACE_MS, action_timeout,
+    run_shell_with_drain_grace,
+};
 use gobby_cron::model::{ActionType, RunStatus};
 use gobby_cron::output_files::OutputFiles;
 use gobby_cron::runs::Runs;
@@ -214,11 +217,19 @@ fn compose(
     let binding = CronBinding::new(
         pool,
         move || capture(&config.config_epoch().active_values),
-        move |claim, _, stop| {
+        move |claim, settings, stop, stop_deadline| {
             let pool = Arc::clone(&shell_pool);
             let files = Arc::clone(&shell_files);
             async move {
-                let result = shell(&pool, &files, claim, stop).await;
+                let result = shell(
+                    &pool,
+                    &files,
+                    claim,
+                    stop,
+                    settings.shell_pipe_drain_grace,
+                    stop_deadline,
+                )
+                .await;
                 Some(result.unwrap_or_else(|error| RunOutcome::Failed(error.to_string())))
             }
         },
@@ -254,6 +265,18 @@ fn capture(values: &serde_json::Map<String, Value>) -> Result<CronSettings> {
     let grace = number("cron.stale_run_grace_seconds", 120)?;
     let interval = number("cron.check_interval_seconds", 60)?;
     let concurrency = number("cron.max_concurrent_jobs", 5)?;
+    let drain_grace = values.get("cron.shell_pipe_drain_grace_ms").map_or(
+        Ok(DEFAULT_SHELL_PIPE_DRAIN_GRACE_MS),
+        |value| {
+            value
+                .as_u64()
+                .context("invalid cron.shell_pipe_drain_grace_ms")
+        },
+    )?;
+    ensure!(
+        drain_grace <= MAX_SHELL_PIPE_DRAIN_GRACE_MS,
+        "invalid cron.shell_pipe_drain_grace_ms"
+    );
     ensure!(
         timeout >= 60 && grace >= 0 && concurrency > 0,
         "invalid cron limits"
@@ -277,6 +300,7 @@ fn capture(values: &serde_json::Map<String, Value>) -> Result<CronSettings> {
     Ok(CronSettings {
         scheduler,
         running_timeout: Duration::from_secs(u64::try_from(timeout)?),
+        shell_pipe_drain_grace: Duration::from_millis(drain_grace),
         check_interval_seconds: u64::try_from(interval.max(60))?,
         cleanup_after_days: number("cron.cleanup_after_days", 30)?,
     })
@@ -287,6 +311,8 @@ async fn shell(
     files: &OutputFiles,
     claim: ClaimedRun,
     stop: watch::Receiver<bool>,
+    drain_grace: Duration,
+    stop_deadline: watch::Receiver<Option<std::time::Instant>>,
 ) -> Result<RunOutcome> {
     ensure!(
         claim.job.action_type == ActionType::Shell,
@@ -315,7 +341,15 @@ async fn shell(
     drop(db);
     // Preserve the action's cwd and timeout, including explicit nulls.
     Ok(RunOutcome::Shell(
-        run_shell(&Value::Object(claim.job.action_config), files, run, stop).await?,
+        run_shell_with_drain_grace(
+            &Value::Object(claim.job.action_config),
+            files,
+            run,
+            stop,
+            drain_grace,
+            stop_deadline,
+        )
+        .await?,
     ))
 }
 

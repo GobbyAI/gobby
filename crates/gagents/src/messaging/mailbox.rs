@@ -687,6 +687,40 @@ impl FromRow for Message {
     }
 }
 
+/// Queue an inter-session message under the active write fence without dispatching a wake.
+pub async fn store_without_wake_fenced(
+    pool: &Pool,
+    from: Uuid,
+    to: Uuid,
+    content: &str,
+) -> Result<(), TransactionError> {
+    let message = Message {
+        to_session: to,
+        ..queued_self_message(from, content, "message", None)
+    };
+    let stored = pool
+        .fenced_transaction(None, async |tx| insert_in(tx, &message).await)
+        .await;
+    if matches!(
+        stored,
+        Err(TransactionError::IndeterminateCommit(_) | TransactionError::IndeterminateCommitTimeout)
+    ) {
+        // The write may have committed. Probe the same ID and never repeat the insert.
+        match pool
+            .read_snapshot(async |tx| get_in(tx, message.id).await)
+            .await
+        {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                class = error.log_class(),
+                "could not confirm inter-session message storage"
+            ),
+        }
+    }
+    stored
+}
+
 /// Insert one already-resolved mailbox row in the caller's transaction.
 pub(crate) async fn insert_in(
     tx: &Transaction<'_>,

@@ -4,7 +4,7 @@
 //! recorded ones.
 //!
 //! The probe run databases live on the isolated test hub that `DATABASE_URL` names, accepted by
-//! the shared hub guard; a test that needs one prints a skip line when `DATABASE_URL` is unset.
+//! the shared hub guard; a test that needs one fails when `DATABASE_URL` is unset.
 //!
 //! The Python recorder captures each channel live (`tests/contracts/recorder_v3.py`,
 //! `recorder_v3_cli.py` and `recorder_v3_cli_fixtures.py`). Its external argv is aliased as one
@@ -18,9 +18,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use gobby_test_support::database::{RunDatabase, start_run_database};
-use gobby_test_support::hub_guard::{
-    DbUrlError, GuardMode, check_test_hub, database_url_for_tests,
-};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
 
 use super::super::corpus::{Case, parse_case};
@@ -203,17 +201,10 @@ fn on_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 }
 
 /// A run database on the isolated test hub that `DATABASE_URL` names, accepted by the shared hub
-/// guard and holding [`PROBE_TABLE`]; it is dropped with the value. `None`, after a skip line,
-/// when `DATABASE_URL` is unset; a URL the guard refuses fails the test.
+/// guard and holding [`PROBE_TABLE`]; it is dropped with the value. Always
+/// `Some`: a missing or refused hub panics.
 fn probe_database() -> Option<RunDatabase> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     assert_eq!(

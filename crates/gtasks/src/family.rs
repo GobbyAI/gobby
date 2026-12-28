@@ -175,7 +175,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
     }
 
     fn preflight_owned(&self, method: &Method, path: &str) -> bool {
-        read(method, path).is_some()
+        read(method, path).is_some() || write(method, path)
     }
 
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {

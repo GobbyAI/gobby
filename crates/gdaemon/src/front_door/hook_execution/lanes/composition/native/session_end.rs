@@ -69,6 +69,10 @@ impl EndServices for DoorEnd<'_> {
         self.lane.wait_cutoff()
     }
 
+    fn release_speech(&self, session: Uuid) {
+        self.lane.release_speech(session);
+    }
+
     fn live_terminal<'a>(
         &'a self,
         owner: WakeBinding<'a>,

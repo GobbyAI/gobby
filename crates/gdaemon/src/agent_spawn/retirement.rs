@@ -354,15 +354,13 @@ impl SpawnHost {
                          OR (resume_metadata_json ->> 'native_spawn_phase' = 'requested'
                             AND resume_metadata_json ->> 'spawn_host_generation' = $5)
                          ELSE resume_metadata_json ->> 'native_spawn_phase' IN ('stop', 'stop_retry') END)
-                 RETURNING COALESCE(resume_metadata_json -> 'native_spawn_stop_completion' = 'true'::jsonb, false),
-                           resume_metadata_json -> 'native_spawn_prompt_terminal_generation',
+                 RETURNING resume_metadata_json -> 'native_spawn_prompt_terminal_generation',
                            child_session_id, parent_session_id, error",
                 &[&run, &self.machine, &terminal, &never_dispatched, &self.generation.to_string()],
             ).await?;
             let Some(changed) = changed else {
                 return Ok(None);
             };
-            let notify: bool = changed.try_get(0)?;
             let row = repository::get_for_update(tx, terminal).await?
                 .ok_or_else(|| anyhow::anyhow!("retiring terminal disappeared"))?;
             anyhow::ensure!(row.agent_run_id == Some(run) && row.machine_id == self.machine,
@@ -378,13 +376,13 @@ impl SpawnHost {
                 }
                 repository::State::Exited => {}
             }
-            let prompt_generation: Option<serde_json::Value> = changed.try_get(1)?;
+            let prompt_generation: Option<serde_json::Value> = changed.try_get(0)?;
             if let Some(stopped) = stopped_generation
                 && prompt_generation.and_then(|value| value.as_i64()) == Some(i64::from(stopped))
             {
                 gobby_terminals::write::Coordinator::clear_launch_prompt_on_exit_in(tx, terminal, stopped).await?;
-                let reason: String = changed.try_get(4)?;
-                settle::report_start(tx, run, changed.try_get(2)?, changed.try_get(3)?, false, Some(&reason)).await?;
+                let reason: String = changed.try_get(3)?;
+                settle::report_start(tx, run, changed.try_get(1)?, changed.try_get(2)?, false, Some(&reason)).await?;
                 tx.execute("UPDATE agent_runs SET resume_metadata_json =
                     resume_metadata_json - 'native_spawn_prompt_terminal_generation' WHERE id = $1", &[&run]).await?;
             }
@@ -395,17 +393,14 @@ impl SpawnHost {
             {
                 rollback_owned(tx, placement, &exited).await?;
             }
-            Ok::<_, anyhow::Error>(Some((placement, notify)))
+            Ok::<_, anyhow::Error>(Some(placement))
         }).await;
         match committed {
-            Ok(Some((placement, notify))) => {
+            Ok(Some(placement)) => {
                 if let Some(placement) = placement {
                     self.release_placement(placement);
                 }
-                self.retire(run, clean).await;
-                if notify {
-                    self.deliver_failed_completion(run).await;
-                }
+                self.retire_and_offer(run, clean).await;
             }
             Ok(None) => {}
             Err(_) => {
@@ -416,13 +411,18 @@ impl SpawnHost {
 
     pub(super) async fn finish_retirement(&self, run: Uuid, clean: bool) {
         let _guard = self.retirement_lock.lock().await;
-        self.retire(run, clean).await;
+        self.retire_and_offer(run, clean).await;
     }
 
     /// The owner reached a definite no-launch result after a different operation ended the run.
     pub(super) async fn retire_finished_preparation(&self, run: Uuid, terminal: Uuid, clean: bool) {
         let _guard = self.retirement_lock.lock().await;
         self.retire_terminal(run, terminal, clean, None).await;
+    }
+
+    async fn retire_and_offer(&self, run: Uuid, clean: bool) {
+        self.retire(run, clean).await;
+        self.offer_stopped_completion(run).await;
     }
 
     async fn retire(&self, run: Uuid, clean: bool) {
@@ -462,7 +462,7 @@ impl SpawnHost {
             settle::release_retired_run_claim(tx, run, self.machine).await?;
             let changed = tx.execute(
                 "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json
-                        - 'native_spawn_phase' - 'native_spawn_stop_completion' - 'native_spawn_claim_requested'
+                        - 'native_spawn_phase' - 'native_spawn_claim_requested'
                         - 'native_spawn_last_probe',
                         updated_at = now()
                  WHERE id = $1 AND machine_id = $2 AND resume_metadata_json ->> 'native_spawn_phase' = 'retire'",
@@ -473,6 +473,41 @@ impl SpawnHost {
         }).await;
         if completed.is_err() {
             tracing::warn!(run_id = %run, stage = "retire", "Agent launch retirement was not committed");
+        }
+    }
+
+    // Call under retirement_lock. Cleanup and completion admission have separate receipts.
+    async fn offer_stopped_completion(&self, run: Uuid) {
+        if self.completion.is_none() {
+            return;
+        }
+        let pending = self.pool.read_snapshot(async |tx| {
+            tx.query_opt(
+                "SELECT id FROM agent_runs WHERE id = $1 AND machine_id = $2
+                   AND status IN ('cancelled', 'error')
+                   AND resume_metadata_json -> 'native_spawn_stop_completion' = 'true'::jsonb
+                   AND COALESCE(resume_metadata_json ->> 'native_spawn_phase', 'retire') = 'retire'",
+                &[&run, &self.machine],
+            ).await
+        }).await;
+        if !matches!(pending, Ok(Some(_))) {
+            return;
+        }
+        let accepted = self.deliver_failed_completion(run).await;
+        let settled = self.pool.transaction(None, async |tx| {
+            // Rotate a refused offer so it cannot starve the bounded retirement sweep.
+            tx.execute(
+                "UPDATE agent_runs SET updated_at = now(), resume_metadata_json =
+                   CASE WHEN $3 THEN resume_metadata_json - 'native_spawn_stop_completion'
+                        ELSE resume_metadata_json END
+                 WHERE id = $1 AND machine_id = $2 AND status IN ('cancelled', 'error')
+                   AND resume_metadata_json -> 'native_spawn_stop_completion' = 'true'::jsonb
+                   AND COALESCE(resume_metadata_json ->> 'native_spawn_phase', 'retire') = 'retire'",
+                &[&run, &self.machine, &accepted],
+            ).await
+        }).await;
+        if settled.is_err() {
+            tracing::warn!(run_id = %run, stage = "retire", "Agent completion offer was not recorded");
         }
     }
 
@@ -491,13 +526,16 @@ impl SpawnHost {
                    AND status IN ('cancelled', 'error', 'timeout', 'success')
                    AND (resume_metadata_json ->> 'native_spawn_phase' IN ('retire', 'stop', 'stop_retry', 'uncertain')
                      OR (resume_metadata_json ->> 'native_spawn_phase' IN ('prepare', 'requested')
-                       AND resume_metadata_json ->> 'spawn_host_generation' <> $2))
+                       AND resume_metadata_json ->> 'spawn_host_generation' <> $2)
+                     OR ($3 AND resume_metadata_json ->> 'native_spawn_phase' IS NULL
+                       AND status IN ('cancelled', 'error')
+                       AND resume_metadata_json -> 'native_spawn_stop_completion' = 'true'::jsonb))
                  ORDER BY updated_at, id LIMIT 8",
-                &[&self.machine, &self.generation.to_string()],
+                &[&self.machine, &self.generation.to_string(), &self.completion.is_some()],
             ).await
         }).await else { return };
         for row in rows {
-            let read = || -> anyhow::Result<(Uuid, Option<Uuid>, String, bool)> {
+            let read = || -> anyhow::Result<(Uuid, Option<Uuid>, Option<String>, bool)> {
                 Ok((
                     row.try_get(0)?,
                     row.try_get(1)?,
@@ -508,16 +546,19 @@ impl SpawnHost {
             let Ok((run, terminal, phase, clean)) = read() else {
                 continue;
             };
-            if phase == "retire" {
-                self.retire(run, clean).await;
-            } else if let Some(terminal) = terminal {
-                if phase == "prepare" {
+            match (phase.as_deref(), terminal) {
+                (None, _) => self.offer_stopped_completion(run).await,
+                (Some("retire"), _) => self.retire_and_offer(run, clean).await,
+                (Some("prepare"), Some(terminal)) => {
                     self.retire_terminal(run, terminal, clean, None).await;
-                } else if matches!(phase.as_str(), "stop" | "stop_retry")
-                    || self.reserve_stop(run, terminal).await
+                }
+                (Some(phase), Some(terminal))
+                    if matches!(phase, "stop" | "stop_retry")
+                        || self.reserve_stop(run, terminal).await =>
                 {
                     self.stop_and_retire(run, terminal, clean, None).await;
                 }
+                _ => {}
             }
         }
     }
@@ -711,12 +752,13 @@ impl SpawnHost {
                 self.release_settled_placement(&attempt).await;
                 let clean = metadata["native_spawn_cleanup"].as_bool().unwrap_or(false);
                 if stopping {
+                    let _guard = self.retirement_lock.lock().await;
                     // A successor rechecks the durable marker after any in-flight issuer write.
                     let _ = self.io.compensate(run, clean).await;
+                    self.offer_stopped_completion(run).await;
                 } else {
                     self.finish_retirement(run, clean).await;
                 }
-                self.deliver_failed_completion(run).await;
             } else if !stopping {
                 self.rotate_recovery(run, phase).await;
             }
@@ -801,6 +843,7 @@ fn decode_attempt(machine: Uuid, row: &Row) -> anyhow::Result<(Attempt, Value, S
             terminal_id: terminal,
         },
         claimed_task: task.filter(|_| retained_claim == Some(child)),
+        docs_task: false,
         actor: metadata["caller_session_id"]
             .as_str()
             .and_then(|id| id.parse().ok())

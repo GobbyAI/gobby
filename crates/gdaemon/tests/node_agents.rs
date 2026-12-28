@@ -324,7 +324,28 @@ fn workspace(root: &Path, reused: bool) -> WorkspaceRecord {
         source_root: root.join("source"),
         reused,
         created: !reused,
+        #[cfg(unix)]
+        removal_witness: None,
     }
+}
+
+#[cfg(unix)]
+fn created_workspace(mut record: WorkspaceRecord) -> Result<WorkspaceRecord> {
+    use gobby_core::checkout_admission::{Kind, removal::Witness};
+
+    let kind = match record.mode {
+        WorkspaceMode::Worktree => Kind::Worktree,
+        WorkspaceMode::Clone => Kind::Clone,
+    };
+    record.removal_witness = Some(Witness::observe(
+        kind,
+        &record.path,
+        &record.source_root,
+        Some(&record.branch_name),
+        record.base_branch.as_deref(),
+    )?);
+    record.created = true;
+    Ok(record)
 }
 
 fn run(phase: RunPhase, workspace: Option<WorkspaceRecord>) -> RunRecord {
@@ -774,12 +795,45 @@ async fn prepare_cancelled_after_create_skips_repair() -> Result<()> {
     let on_disk = persisted.runs.get("run-12").expect("run is persisted");
     assert_eq!(on_disk.phase, RunPhase::Preparing);
     // Create ran before the cancel, so the persisted record marks the tree as made.
-    assert_eq!(
-        on_disk.workspace.as_ref(),
-        Some(&WorkspaceRecord {
-            created: true,
-            ..planned.clone()
-        })
+    let expected = created_workspace(planned.clone())?;
+    assert_eq!(on_disk.workspace.as_ref(), Some(&expected));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dormant_checkout_retirement_preserves_node_creation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = source_repo(root.path())?;
+    git(&source, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    git(&source, &["config", "filter.fixture.clean", "cat"])?;
+    let home = canonical_home(root.path())?;
+    let run_id = "preflight-dormant";
+    let mut request = worktree_spawn("agent/dormant");
+    request.base_branch = Some("origin/main".into());
+    let planned = workspace::plan_workspace(run_id, PROJECT_ID, &source, &request, &home)?
+        .context("managed workspace must be planned")?;
+    let agents = NodeAgents::open(&home)?;
+    accept_run(&agents, run_id).await?;
+    let hooks = home.join("hooks");
+    let claude = root.path().join("claude.json");
+    let env = repair_env(&home, &hooks, &claude);
+
+    workspace::prepare(&agents, run_id, &planned, "codex", &env, &|| false).await?;
+
+    assert!(planned.path.is_dir());
+    let state = persisted_state(&home)?;
+    let created = state.runs[run_id]
+        .workspace
+        .as_ref()
+        .context("created workspace")?;
+    assert!(created.created);
+    assert!(created.removal_witness.is_none());
+    assert!(workspace::remove(created).await.is_err());
+    assert!(planned.path.is_dir());
+    assert!(
+        !git(&source, &["branch", "--list", &planned.branch_name])?
+            .trim()
+            .is_empty()
     );
     Ok(())
 }
@@ -939,13 +993,11 @@ async fn failed_removal_keeps_record_and_retries() -> Result<()> {
     {
         let mut state = agents.state.lock().await;
         // The queued record is the one the create marked as made, as `to_removals` would copy it.
-        state.removals.insert(
-            "run-4".into(),
-            WorkspaceRecord {
-                created: true,
-                ..record.clone()
-            },
-        );
+        let created = state.runs["run-4"]
+            .workspace
+            .clone()
+            .context("created workspace")?;
+        state.removals.insert("run-4".into(), created);
         state.commit(&agents.home, &agents.changed)?;
     }
 
@@ -1011,12 +1063,10 @@ async fn restart_at_each_boundary_cleans_up() -> Result<()> {
         )?
         .expect("worktree mode plans a record");
         // Only a boundary past create has a tree this run made.
-        let record = WorkspaceRecord {
-            created: boundary != Boundary::AfterRecord,
-            ..record
-        };
+        let mut record = record;
         if boundary != Boundary::AfterRecord {
             add_worktree(&source, &record)?;
+            record = created_workspace(record)?;
         }
         {
             let agents = NodeAgents::open(&home)?;
@@ -1222,13 +1272,11 @@ async fn retry_removals_defers_to_a_held_removal_lock() -> Result<()> {
     workspace::prepare(&agents, "run-locked", &record, "codex", &env, &never).await?;
     {
         let mut state = agents.state.lock().await;
-        state.removals.insert(
-            "run-locked".into(),
-            WorkspaceRecord {
-                created: true,
-                ..record.clone()
-            },
-        );
+        let created = state.runs["run-locked"]
+            .workspace
+            .clone()
+            .context("created workspace")?;
+        state.removals.insert("run-locked".into(), created);
         state.commit(&agents.home, &agents.changed)?;
     }
     // The Python deletion path, or another removal, holds this tree's lock.

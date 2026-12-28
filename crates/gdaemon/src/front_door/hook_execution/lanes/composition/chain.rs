@@ -657,6 +657,7 @@ impl Lanes {
         let epoch = self.handles.config.borrow().clone();
         let folders = TranscriptFolders::new(&self.handles.user_home, Some(&epoch));
         let owners = LaneHookOwners {
+            route: delivery.route,
             // Only a local hook's transcript is this host's to read.
             processor: self
                 .processor()

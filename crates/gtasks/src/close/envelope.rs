@@ -1,6 +1,7 @@
 //! The explicit close entry point shared by preview and finalization.
 
 mod effects;
+mod integration;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -19,12 +20,14 @@ pub(crate) use effects::archive_closed_plans;
 use super::envelope_git::Git;
 use super::{
     CloseRefusal, CloseRequest, Closed, PreparedClosure, commit_close, prepare_with_git, row_error,
+    rules,
 };
 use crate::closure::ClosureEvaluator;
 use crate::detail::{CLOSE_RECEIPTS, close_receipt_rows};
 use crate::git::{CheckoutScope, lexical_normal, require_root, resolve_task_repo_path};
 use crate::mcp::notify_parent;
 use crate::write::claims::ParentNotice;
+use integration::{BranchPolicy, Integration};
 
 /// Close input after the front door resolves the task and authenticated caller.
 pub struct CloseEnvelope<'a> {
@@ -55,7 +58,7 @@ pub async fn prepare_close_envelope_with_ownership(
     envelope: &CloseEnvelope<'_>,
     ownership: &dyn ForeignClosePaths,
 ) -> Result<PreparedClosure, CloseRefusal> {
-    let observed = hydrate(pool, envelope, Some(ownership)).await?;
+    let observed = hydrate(pool, envelope, Some(ownership), None).await?;
     prepare_with_git(pool, &observed.request, observed.evidence.as_ref()).await
 }
 
@@ -64,7 +67,7 @@ pub async fn prepare_close_envelope(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
 ) -> Result<PreparedClosure, CloseRefusal> {
-    let observed = hydrate(pool, envelope, None).await?;
+    let observed = hydrate(pool, envelope, None, None).await?;
     prepare_with_git(pool, &observed.request, observed.evidence.as_ref()).await
 }
 
@@ -101,7 +104,7 @@ pub(crate) async fn finalize(
     ownership: Option<&dyn ForeignClosePaths>,
     changes_summary: &str,
 ) -> Result<Option<(Closed, String)>, CloseRefusal> {
-    let observed = hydrate(pool, envelope, ownership).await?;
+    let observed = hydrate(pool, envelope, ownership, None).await?;
     let request = &observed.request;
     let closed = commit_close(
         pool,
@@ -109,7 +112,7 @@ pub(crate) async fn finalize(
         evaluator,
         observed.evidence.as_ref(),
         async || {
-            if observed != hydrate(pool, envelope, ownership).await? {
+            if observed != hydrate(pool, envelope, ownership, observed.evidence.as_ref()).await? {
                 return Err(CloseRefusal::Stale(request.task_id.clone()));
             }
             Ok(())
@@ -189,6 +192,7 @@ struct Inputs {
     attribution_owner: Option<Uuid>,
     attribution_checkouts: BTreeMap<String, AttributedCheckout>,
     receipts: Value,
+    branch_policy: Option<BranchPolicy>,
     closed: bool,
     revision: Option<String>,
 }
@@ -204,7 +208,7 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
         .map_err(|_| CloseRefusal::SnapshotUnavailable("invalid closing session"))?;
     let row = client
         .query_opt(
-            "SELECT t.project_id::text, t.commits, t.closed_at IS NOT NULL, s.machine_id::text,
+            "SELECT t.project_id, t.commits, t.closed_at IS NOT NULL, s.machine_id::text,
                 v.variables, s.project_id::text, t.updated_at::text,
                 COALESCE(t.claimed_by_session_id, s.id)
          FROM tasks t
@@ -216,7 +220,8 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
         .await
         .map_err(row_error)?
         .ok_or_else(|| CloseRefusal::NotFound(envelope.task_id.into()))?;
-    let project: String = row.try_get(0).map_err(row_error)?;
+    let project_id: Uuid = row.try_get(0).map_err(row_error)?;
+    let project = project_id.to_string();
     let closed = row.try_get(2).map_err(row_error)?;
     if closed {
         return Ok(Inputs {
@@ -229,6 +234,7 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
             attribution_owner: None,
             attribution_checkouts: BTreeMap::new(),
             receipts: Value::Null,
+            branch_policy: None,
             closed,
             revision: None,
         });
@@ -310,7 +316,7 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
         None
     };
     let linked: Option<Value> = row.try_get(1).map_err(row_error)?;
-    let linked = linked
+    let linked: Vec<String> = linked
         .map(serde_json::from_value)
         .transpose()
         .map_err(|_| CloseRefusal::SnapshotUnavailable("invalid linked commit list"))?
@@ -384,6 +390,20 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
             .map_err(row_error)?,
     )
     .map_err(row_error)?;
+    drop(client);
+    let branch_policy = if linked.is_empty() && envelope.commit_sha.is_none() {
+        None
+    } else {
+        Some(
+            pool.transaction(None, async |tx| {
+                let rows = rules::all(tx, project_id).await?;
+                let effective = rules::effective(&rows, &project);
+                let policy = rules::installed_project_policy(&effective, &rows);
+                Ok::<_, CloseRefusal>(BranchPolicy::of(policy.as_ref()))
+            })
+            .await?,
+        )
+    };
     Ok(Inputs {
         project,
         repo,
@@ -394,6 +414,7 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
         attribution_owner: row.try_get(7).map_err(row_error)?,
         attribution_checkouts,
         receipts,
+        branch_policy,
         closed,
         revision: row.try_get(6).map_err(row_error)?,
     })
@@ -403,8 +424,12 @@ async fn hydrate(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
     ownership: Option<&dyn ForeignClosePaths>,
+    expected: Option<&GitEvidence>,
 ) -> Result<Observation, CloseRefusal> {
     let input = inputs(pool, envelope).await?;
+    if expected.is_some_and(|evidence| evidence.branch_policy != input.branch_policy) {
+        return Err(CloseRefusal::Stale(envelope.task_id.to_owned()));
+    }
     let mut request = CloseRequest {
         task_id: envelope.task_id.to_owned(),
         session_id: envelope.session_id.map(str::to_owned),
@@ -470,8 +495,6 @@ async fn hydrate(
         },
         (None, None) => None,
     };
-    let mut scope = None;
-    let mut landed = false;
     let mut delivered = false;
     let mut resolved = Vec::new();
     let main_root = if let Some(root) = &input.integration_checkout {
@@ -494,29 +517,9 @@ async fn hydrate(
                 resolved.push(sha);
             }
         }
-        let tip = if let Some(main) = &main {
-            match main.text(&["symbolic-ref", "--quiet", "HEAD"]).await {
-                Some(branch) if branch.starts_with("refs/heads/") => main.commit(&branch).await,
-                _ => None,
-            }
-        } else {
-            None
-        };
         let complete = resolved.len() == linked.len() && !linked.is_empty();
         if let Some(candidate) = candidate.as_deref() {
             delivered = complete && all_ancestors(repo, &resolved, candidate).await;
-            if complete {
-                let (scope_repo, scope_tip) = match (&main, &tip) {
-                    (Some(main), Some(tip)) => (main, tip.as_str()),
-                    _ => (repo, candidate),
-                };
-                scope =
-                    candidate_paths(scope_repo, scope_tip, &resolved, candidate, &input.receipts)
-                        .await;
-            }
-        }
-        if let Some((main, tip)) = main.as_ref().zip(tip.as_deref()) {
-            landed = complete && all_ancestors(main, &resolved, tip).await;
         }
     }
     let attribution = inspect_attribution(
@@ -540,14 +543,25 @@ async fn hydrate(
         "dirty_checkouts": attribution.dirty,
         "unavailable_checkouts": attribution.unavailable,
         "uncredited_calls": attribution.uncredited,
-        "integration_ancestry": landed,
-        "candidate_paths_available": scope.is_some(),
-        "candidate_paths": scope.unwrap_or_default(),
     }).as_object().cloned().expect("literal object");
+    let admitted = super::version_receipts::admitted(main.as_ref(), &input.receipts).await;
+    let integration = Integration {
+        repo: repo.as_ref().map(|git| git.root.to_path_buf()),
+        main: main_root,
+        linked_count: linked.len(),
+        resolved,
+        candidate,
+    };
+    integration
+        .observe(
+            input.branch_policy.as_ref(),
+            &input.receipts,
+            &mut request.facts,
+        )
+        .await?;
     if envelope.commit_sha.is_some() {
         request.prospective_commits = Some(linked);
     }
-    let admitted = super::version_receipts::admitted(main.as_ref(), &input.receipts).await;
     Ok(Observation {
         request,
         evidence: Some(GitEvidence {
@@ -561,6 +575,7 @@ async fn hydrate(
             attribution_checkouts: input.attribution_checkouts,
             raw_receipts: input.receipts,
             admitted,
+            branch_policy: input.branch_policy,
         }),
     })
 }
@@ -904,9 +919,25 @@ pub(super) struct GitEvidence {
     attribution_checkouts: BTreeMap<String, AttributedCheckout>,
     raw_receipts: Value,
     admitted: Vec<Value>,
+    branch_policy: Option<BranchPolicy>,
 }
 
 impl GitEvidence {
+    pub(super) fn check_branch_policy(
+        &self,
+        task_id: &str,
+        policy: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<(), CloseRefusal> {
+        if self
+            .branch_policy
+            .as_ref()
+            .is_some_and(|observed| *observed != BranchPolicy::of(policy))
+        {
+            return Err(CloseRefusal::Stale(task_id.to_owned()));
+        }
+        Ok(())
+    }
+
     pub(super) async fn check(
         &self,
         tx: &Transaction<'_>,

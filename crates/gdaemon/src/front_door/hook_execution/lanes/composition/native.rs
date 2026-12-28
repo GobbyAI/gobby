@@ -14,6 +14,7 @@ use gobby_core::admission::PeerClaimant;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::process_identity::process_birth_identity;
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::pipeline::compaction::HookRoute;
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
 use gobby_ingress::sessions::cli_claim::{StartupPin, same_process};
@@ -40,7 +41,7 @@ use crate::codex_thread_seat::ThreadSeat;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_dispatch_composition::registered_checkout;
 use crate::hook_handlers::agent::{self, AgentPorts};
-use crate::hook_handlers::compaction::post_compact;
+use crate::hook_handlers::compaction::{CompactionPorts, post_compact, pre_compact};
 use crate::hook_handlers::composer::agent_ports::{NativeAgent, NativeAgentHost};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::composer::start_authority::LocalStartCaller;
@@ -599,7 +600,24 @@ impl DoorHandlers<'_> {
             self.lanes
                 .compaction()
                 .delivery(bound.as_ref(), scope, self.shutting_down, Utc::now());
-        if event.event_type == HookEventType::PreCompact {
+        let pre = event.event_type == HookEventType::PreCompact;
+        if self.delivery.route == HookRoute::Chat {
+            // A chat has no terminal: it submits nothing there, reports no boundary and waits for
+            // no handoff, even when a terminal shares its session.
+            let ports = CompactionPorts {
+                terminal: None,
+                ..delivery.ports()
+            };
+            if pre {
+                let ports = CompactionPorts {
+                    sessions: None,
+                    ..ports
+                };
+                return pre_compact(event, &ports).await;
+            }
+            return post_compact(event, &ports).await;
+        }
+        if pre {
             delivery.pre_compact(event, None).await
         } else {
             post_compact(event, &delivery.ports()).await

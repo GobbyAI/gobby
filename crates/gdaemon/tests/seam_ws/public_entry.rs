@@ -496,6 +496,68 @@ async fn native_admission_matches_python_transport_matrix() {
         .expect("remove isolated run database");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn tool_call_socket_refuses_a_signed_agent_before_admission() {
+    let fixture = EntryFixture::new(Some(settings()), None).await;
+    let address = fixture.listen("browser", ([127, 0, 0, 1], 0).into()).await;
+    let (stream, head, rest) =
+        connect(address, "/ws", "127.0.0.1", &fixture.headers("agent_token")).await;
+    let mut public = Public::upgraded(stream, head, rest).await;
+    assert_eq!(
+        public.next("agent tool call socket").await,
+        expected_close(4401, "Authentication required")
+    );
+    assert!(fixture.events.is_empty());
+    fixture.assert_no_leg();
+}
+
+#[tokio::test]
+async fn tool_call_socket_refuses_a_confined_browser_after_admission() {
+    let context = "confined browser tool call socket";
+    let mut fixture = EntryFixture::new(Some(settings()), None).await;
+    let address = fixture.listen("browser", ([127, 0, 0, 1], 0).into()).await;
+    let (stream, head, rest) = connect(
+        address,
+        "/ws",
+        "127.0.0.1",
+        &fixture.headers("testing_cookie"),
+    )
+    .await;
+    let mut public = Public::upgraded(stream, head, rest).await;
+    let welcome: Value = serde_json::from_str(&public.text(context).await).expect("socket welcome");
+    assert_eq!(welcome["type"], "connection_established");
+    assert_admitted(
+        fixture.connected(&mut public, context).await,
+        "testing_cookie",
+        context,
+    );
+    public
+        .send(Message::text(
+            json!({
+                "type": "tool_call",
+                "request_id": "mux-confined",
+                "mcp": "mux-unknown",
+                "tool": "echo",
+                "args": {"text": "hello"}
+            })
+            .to_string(),
+        ))
+        .await;
+    let refusal: Value = serde_json::from_str(&public.text(context).await).expect("socket refusal");
+    assert_eq!(
+        refusal,
+        json!({
+            "type": "error",
+            "code": "ERROR",
+            "message": "Browser message refused"
+        })
+    );
+    assert!(fixture.events.is_empty());
+    fixture.disconnect(public, context).await;
+    fixture.assert_no_leg();
+}
+
 #[tokio::test]
 async fn direct_entry_preserves_outer_resolver_unavailable() {
     let fixture = EntryFixture::new(Some(settings()), None).await;

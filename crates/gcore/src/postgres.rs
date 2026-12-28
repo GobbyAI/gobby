@@ -161,6 +161,49 @@ fn connection_config(database_url: &str) -> anyhow::Result<postgres::Config> {
     Ok(config)
 }
 
+/// A driver error's printable class, with no server message or connection details.
+pub fn driver_error_class(driver: &postgres::Error) -> String {
+    let code = driver
+        .code()
+        .map(postgres::error::SqlState::code)
+        .filter(|code| {
+            code.len() == 5
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        });
+    if let Some(code) = code {
+        return format!("SQLSTATE {code}");
+    }
+    let io = std::error::Error::source(driver)
+        .and_then(|source| source.downcast_ref::<std::io::Error>());
+    let kind = if driver.is_closed() {
+        "closed connection"
+    } else {
+        match io.map(std::io::Error::kind) {
+            Some(std::io::ErrorKind::TimedOut) => "timeout",
+            Some(_) => "I/O error",
+            None => "other driver error",
+        }
+    };
+    kind.to_owned()
+}
+
+/// Classify a failure crossing a PostgreSQL boundary without formatting its sources.
+pub fn error_class(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(driver) = error.downcast_ref::<postgres::Error>() {
+            return driver_error_class(driver);
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return format!("I/O {:?}", io.kind());
+        }
+        cause = error.source();
+    }
+    "internal error".to_owned()
+}
+
 fn is_password_authentication_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|source| {
         source

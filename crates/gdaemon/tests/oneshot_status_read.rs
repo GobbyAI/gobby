@@ -47,7 +47,12 @@ fn prepare_status_home(home: &Path, url: &str) -> anyhow::Result<()> {
 }
 
 fn run_status_read(home: &Path, url: &str) -> anyhow::Result<Output> {
-    let output = Command::cargo_bin("gdaemon")?
+    Ok(status_command(home, url)?.output()?)
+}
+
+fn status_command(home: &Path, url: &str) -> anyhow::Result<Command> {
+    let mut command = Command::cargo_bin("gdaemon")?;
+    command
         .arg("status-read")
         .current_dir(home)
         .env("GOBBY_HOME", home)
@@ -59,9 +64,43 @@ fn run_status_read(home: &Path, url: &str) -> anyhow::Result<Output> {
         .env_remove("GOBBY_MANAGED_EXECUTION_ID")
         .env_remove("GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
         .env_remove("GOBBY_AGENT_API_TOKEN")
-        .timeout(Duration::from_secs(15))
-        .output()?;
-    Ok(output)
+        .timeout(Duration::from_secs(15));
+    Ok(command)
+}
+
+/// The warning looks at every chat candidate, not only at the first.
+#[test]
+fn a_claude_candidate_without_its_cli_is_a_mismatch() -> anyhow::Result<()> {
+    let database = status_database()?;
+    let home = tempfile::tempdir()?;
+    let no_cli = tempfile::tempdir()?;
+    prepare_status_home(home.path(), database.url())?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    for (candidates, warns) in [
+        (
+            r#"[{"candidate": "codex/m"}, {"candidate": "claude/opus"}]"#,
+            true,
+        ),
+        (r#"["codex/m", "claude/opus"]"#, true),
+        (r#"[{"candidate": "codex/claude"}]"#, false),
+    ] {
+        client.execute(
+            "INSERT INTO config_store (key, value) VALUES ('chat.candidates', $1) \
+             ON CONFLICT (key) DO UPDATE SET value = $1",
+            &[&candidates],
+        )?;
+        let mut command = status_command(home.path(), database.url())?;
+        let report = read_report(&command.env("PATH", no_cli.path()).output()?)?;
+        let issues = report["config_mismatches"].as_array();
+        let issues = issues.context("the config mismatches")?;
+        let warned = issues
+            .iter()
+            .any(|issue| issue["subsystem"] == "Claude Code");
+        assert_eq!(warned, warns, "{candidates}: {issues:?}");
+    }
+    drop(client);
+    database.teardown()?;
+    Ok(())
 }
 
 fn read_report(output: &Output) -> anyhow::Result<Value> {

@@ -859,6 +859,74 @@ async fn ingress_failure_dispositions() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn hook_log() -> anyhow::Result<(
+    tempfile::NamedTempFile,
+    impl tracing::Subscriber + Send + Sync,
+)> {
+    let file = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file.reopen()?))
+        .finish();
+    Ok((file, subscriber))
+}
+
+#[tokio::test]
+async fn ingress_forwarding_warning_keeps_the_json_error_class() -> anyhow::Result<()> {
+    use gobby_daemon::nodes::hooks::ingress::forward_claimed;
+
+    let hub = FakeHub::start().await?;
+    let node = NodeHome::new(&hub)?;
+    let ledger = &node.node.hook_ledger;
+    let id = "synthetic-ingress-invalid-json";
+    let request = hook_request(Some(id), "hook-response.v1", "pre_tool_use")
+        .map(|_| axum::body::Body::from("{"));
+    let (log, subscriber) = hook_log()?;
+    let recording = tracing::subscriber::set_default(subscriber);
+    let answer = forward_claimed(&node.node, ledger, id, request).await;
+    drop(recording);
+
+    assert_eq!(answer.response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(ledger.marker(id).await?.is_none());
+    assert!(hub.requests().is_empty());
+    hub.shutdown().await;
+    let rendered = fs::read_to_string(log.path())?;
+    assert!(rendered.contains("forwarding failed") && rendered.contains("JSON Eof"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ingress_forwarding_warning_omits_the_envelope_header() -> anyhow::Result<()> {
+    let marker = "synthetic-envelope-header-marker";
+    let hub = FakeHub::start().await?;
+    let node = NodeHome::new(&hub)?;
+    let inbox = &node.node.hook_ledger.inbox;
+    fs::create_dir_all(inbox.parent().expect("receipt inbox parent"))?;
+    // The receipt sweep fails before relay when the inbox is a regular file.
+    fs::write(inbox, "fixture: regular file in place of receipt directory")?;
+    let (log, subscriber) = hook_log()?;
+    // The ingress forwards the request in a task on this test's current-thread runtime.
+    let recording = tracing::subscriber::set_default(subscriber);
+    let answer = call_hook(
+        node.node.clone(),
+        hook_request(Some(marker), "hook-response.v1", "pre_tool_use"),
+    )
+    .await;
+    drop(recording);
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    fs::remove_file(inbox)?;
+    assert!(node.node.hook_ledger.marker(marker).await?.is_none());
+    assert!(hub.requests().is_empty());
+    hub.shutdown().await;
+    let rendered = fs::read_to_string(log.path())?;
+    assert!(rendered.contains("gobby.hooks") && rendered.contains("forwarding failed"));
+    assert!(
+        !rendered.contains(marker),
+        "warning printed the envelope header"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn ingress_sweeps_receipts_first() -> anyhow::Result<()> {
     let hub = FakeHub::start().await?;
@@ -1374,6 +1442,41 @@ async fn receipts_failed_post_and_orphan_restore() -> anyhow::Result<()> {
     assert!(ledger.is_processed("original").await?);
     assert_eq!(hub.requests().len(), 2);
     hub.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_ack_type_warning_omits_the_response_string() -> anyhow::Result<()> {
+    use tracing::instrument::WithSubscriber as _;
+
+    let marker = "synthetic-node-ack-type-marker";
+    let hub = FakeHub::start().await?;
+    hub.script(
+        RECEIPTS,
+        vec![(
+            StatusCode::OK,
+            json!({"acknowledged": marker, "carrying_envelope_ids": []}),
+        )],
+    );
+    let node = NodeHome::new(&hub)?;
+    let ledger = &node.node.hook_ledger;
+    fs::create_dir_all(&ledger.inbox)?;
+    let path = ledger.inbox.join(format!("{ACK_ID}.json"));
+    fs::write(&path, serde_json::to_vec(&receipt())?)?;
+    let (log, subscriber) = hook_log()?;
+    sweep_receipts(&node.node, ledger)
+        .with_subscriber(subscriber)
+        .await?;
+    assert!(path.exists(), "malformed acknowledgment remains retryable");
+    assert!(!ledger.is_processed(ACK_ID).await?);
+    assert_eq!(hub.requests().len(), 1);
+    hub.shutdown().await;
+    let rendered = fs::read_to_string(log.path())?;
+    assert!(rendered.contains("node receipt forwarding failed; retaining acknowledgment"));
+    assert!(
+        !rendered.contains(marker),
+        "warning printed the response string"
+    );
     Ok(())
 }
 

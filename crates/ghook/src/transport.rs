@@ -14,6 +14,7 @@
 //!     uuid   = random v4
 //! `.tmp` suffix on the intermediate write — never a valid replay target.
 
+use crate::decision::DecisionHook;
 use crate::envelope::Envelope;
 use crate::session_binding;
 use anyhow::{Context, Result};
@@ -33,6 +34,38 @@ fn post_timeout(hook_type: &str) -> Duration {
         _ => POST_TIMEOUT,
     }
 }
+
+/// How long the daemon asks an AGY web-chat tool to wait for a person's answer, in seconds.
+const ANSWER_WAIT_ENV: &str = "GOBBY_HOOK_ANSWER_WAIT_SECONDS";
+
+/// The longest answer wait ghook accepts, in seconds.
+const ANSWER_WAIT_CEILING: f64 = 600.0;
+
+/// The longer window of an AGY web-chat tool; `None` keeps [`post_timeout`].
+fn web_chat_wait(
+    source: &str,
+    hook: Option<DecisionHook>,
+    web_chat_child: bool,
+    value: Option<&str>,
+) -> Option<Duration> {
+    if source != "agy" || !web_chat_child || !matches!(hook, Some(DecisionHook::Tool)) {
+        return None;
+    }
+    let seconds: f64 = value?.parse().ok()?;
+    (seconds > 0.0 && seconds <= ANSWER_WAIT_CEILING).then(|| Duration::from_secs_f64(seconds))
+}
+
+/// The window of this delivery, from the launch's environment.
+fn delivery_timeout(envelope: &Envelope) -> Duration {
+    web_chat_wait(
+        &envelope.source,
+        DecisionHook::for_hook(&envelope.source, &envelope.hook_type),
+        crate::dispatch::web_chat_child(),
+        std::env::var(ANSWER_WAIT_ENV).ok().as_deref(),
+    )
+    .unwrap_or_else(|| post_timeout(&envelope.hook_type))
+}
+
 const HOOKS_ENDPOINT: &str = "/api/hooks/execute";
 const ENVELOPE_ID_HEADER: &str = "X-Gobby-Envelope-Id";
 
@@ -338,7 +371,7 @@ fn post_as(
         .redirects(0)
         .build()
         .post(endpoint)
-        .timeout(post_timeout(&envelope.hook_type))
+        .timeout(delivery_timeout(envelope))
         .set("Content-Type", "application/json");
     for (k, v) in &envelope.headers {
         // The machine key never travels with a session selector; the body names the session.

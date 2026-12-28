@@ -222,6 +222,12 @@ fn mapping_error_text(entries: &[(String, Json)], depth: usize) -> Option<String
 /// is its canonical JSON. The text is sanitized, and an empty result becomes
 /// `{"error":"unknown tool failure"}`.
 pub fn extract_error_snippet(result: &Json) -> String {
+    extract_edited_error_snippet(result, |text| text)
+}
+
+/// [`extract_error_snippet`] with `edit` applied to the chosen text before it is sanitized, so
+/// the edit never changes which text is chosen.
+pub fn extract_edited_error_snippet(result: &Json, edit: impl FnOnce(String) -> String) -> String {
     let text = match result {
         Json::Str(text) => text.clone(),
         Json::Object(entries) => mapping_error_text(entries, 0)
@@ -229,7 +235,7 @@ pub fn extract_error_snippet(result: &Json) -> String {
             .unwrap_or_else(|| canonical_json(result)),
         other => canonical_json(other),
     };
-    let sanitized = sanitize_record_text(&text);
+    let sanitized = sanitize_record_text(&edit(text));
     if sanitized.is_empty() {
         return UNKNOWN_FAILURE.to_string();
     }

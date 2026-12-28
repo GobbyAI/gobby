@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_skip};
+use gobby_test_support::full_daemon::{FullDaemon, SeedContext, required_test_hub_url};
 use gobby_test_support::http_sender::agent;
 use gobby_workflows::normalize::normalize_mcp_fields;
 use serde_json::{Value, json};
@@ -553,9 +553,7 @@ fn wait_for_wrapper_admission(front: &str, auth: &str) {
 
 #[test]
 fn wrapper_stays_proxied_until_verified_caller_lands() {
-    let Some(_url) = test_hub_url_or_skip(&|key| std::env::var(key).ok()) else {
-        return;
-    };
+    required_test_hub_url();
     let executable = std::env::current_exe().expect("test binary path");
     let binary = executable
         .parent()

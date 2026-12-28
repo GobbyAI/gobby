@@ -26,6 +26,7 @@ use gobby_core::grant::{
     GrantCapabilities, GrantDeployment, GrantPrincipal, PostgresCapability, PrincipalKind,
     QdrantCapability, encode_grant_header, expected_schema_identity,
 };
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_daemon::front_door::admission::agent::LookupError;
 use gobby_daemon::front_door::admission::grant::{GrantContext, GrantService, GrantTable};
@@ -275,10 +276,29 @@ async fn voice_http_fixture(
     epoch: ConfigEpoch,
     configure: impl FnOnce(FrontDoorState) -> FrontDoorState,
 ) -> StatusFixture {
+    voice_http_fixture_with_services(snapshot, epoch, Extensions::new(), configure).await
+}
+
+async fn voice_http_fixture_with_services(
+    snapshot: Option<VoiceStatusSnapshot>,
+    epoch: ConfigEpoch,
+    extensions: Extensions,
+    configure: impl FnOnce(FrontDoorState) -> FrontDoorState,
+) -> StatusFixture {
     let home = tempfile::tempdir().expect("voice fixture home");
+    voice_http_fixture_in(home, None, snapshot, epoch, extensions, configure).await
+}
+
+async fn voice_http_fixture_in(
+    home: tempfile::TempDir,
+    pool: Option<Arc<Pool>>,
+    snapshot: Option<VoiceStatusSnapshot>,
+    epoch: ConfigEpoch,
+    mut extensions: Extensions,
+    configure: impl FnOnce(FrontDoorState) -> FrontDoorState,
+) -> StatusFixture {
     let families = voice_families();
     let routes = native_routes();
-    let mut extensions = Extensions::new();
     extensions.insert(GrantTable::build(&families, &[]).expect("fixture grant table"));
     let grants: Arc<dyn GrantService> = Arc::new(StatusGrants);
     extensions.insert(grants);
@@ -291,7 +311,7 @@ async fn voice_http_fixture(
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: None,
+        serve_pool: pool,
         config,
         home: home.path().to_owned(),
         degraded: Default::default(),

@@ -36,6 +36,7 @@ fn fixture_spawn(variables: &Map<String, Value>) -> FreshSpawn<'_> {
         workflow_name: Some("synthetic-workflow"),
         git_branch: Some("fixture/spawn"),
         workspace_path: Some("/fixture/workspace"),
+        owns_workspace: true,
         is_local: true,
         sandbox_enabled: true,
         sandbox_policy_hash: Some("fixture-policy"),

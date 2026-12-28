@@ -1,9 +1,12 @@
 use std::path::Path;
 
-use gobby_core::{domain_error::DomainError, postgres_pool::Transaction};
+use gobby_core::{
+    domain_error::DomainError,
+    postgres_pool::{FenceCapture, Pool, Transaction},
+};
 use uuid::Uuid;
 
-use super::{Kind, WriteError};
+use super::{Kind, WriteError, local, unavailable};
 
 pub(crate) struct RemovalIdentity<'a> {
     pub kind: Kind,
@@ -16,6 +19,63 @@ pub(crate) struct RemovalIdentity<'a> {
 pub(crate) enum Finalization {
     Reserved,
     Hourly,
+}
+
+/// Finish only the exact reservation whose external work returned success.
+pub(super) async fn finish_reserved(
+    pool: &Pool,
+    checkout: RemovalIdentity<'_>,
+    version: &str,
+    authority: Option<&FenceCapture>,
+    index_root: Option<&str>,
+    retain: bool,
+) -> Result<Option<u64>, WriteError> {
+    pool.transaction(None, async |tx| {
+        if let Some(authority) = authority {
+            local::require_current(pool, authority)?;
+            if !local::try_key(tx, checkout.machine, checkout.path).await? {
+                return Err(unavailable("checkout reservation is busy").into());
+            }
+        }
+        let table = checkout.kind.table();
+        let path_column = checkout.kind.path_column();
+        let reserved = tx
+            .query_opt(
+                &format!(
+                    "SELECT 1 FROM {table} WHERE id=$1 AND status='deleting'
+                     AND xmin::text=$2 AND project_id=$3 AND machine_id=$4
+                     AND {path_column}=$5 FOR UPDATE"
+                ),
+                &[
+                    &checkout.id,
+                    &version,
+                    &checkout.project,
+                    &checkout.machine,
+                    &checkout.path,
+                ],
+            )
+            .await
+            .map_err(WriteError::row_statement)?;
+        if reserved.is_none() {
+            return Ok(None);
+        }
+        if let Some(authority) = authority {
+            local::require_current(pool, authority)?;
+        }
+        if retain {
+            tx.execute(
+                &format!("UPDATE {table} SET status='abandoned', updated_at=now() WHERE id=$1"),
+                &[&checkout.id],
+            )
+            .await
+            .map_err(WriteError::row_statement)?;
+            return Ok(Some(0));
+        }
+        finalize_removed(tx, checkout, index_root, Finalization::Reserved)
+            .await
+            .map(Some)
+    })
+    .await
 }
 
 /// Finalize a removal while the caller holds the matching checkout row lock.
@@ -45,15 +105,28 @@ pub(crate) async fn finalize_removed(
         .await
         .map_err(WriteError::row_statement)?;
     }
-    let artifact = format!("{}_id", kind.name());
-    let column = kind.path_column();
+    let clear_artifacts = match kind {
+        Kind::Worktree => {
+            "UPDATE task_artifacts
+             SET worktree_id=CASE WHEN worktree_id=$1 THEN NULL ELSE worktree_id END,
+                 worktree_path=CASE WHEN worktree_id=$1 THEN NULL ELSE worktree_path END,
+                 base_commit_sha=CASE WHEN worktree_id=$1 AND clone_path IS NULL
+                                      THEN NULL ELSE base_commit_sha END,
+                 integration_workspace_id=CASE WHEN integration_workspace_id=$1
+                                                THEN NULL ELSE integration_workspace_id END,
+                 integration_branch=CASE WHEN integration_workspace_id=$1
+                                          THEN NULL ELSE integration_branch END
+             WHERE worktree_id=$1 OR integration_workspace_id=$1"
+        }
+        Kind::Clone => {
+            "UPDATE task_artifacts
+             SET clone_id=NULL, clone_path=NULL,
+                 base_commit_sha=CASE WHEN worktree_path IS NULL THEN NULL ELSE base_commit_sha END
+             WHERE clone_id=$1"
+        }
+    };
     let artifacts = tx
-        .execute(
-            &format!(
-                "UPDATE task_artifacts SET {artifact}=NULL, {column}=NULL WHERE {artifact}=$1"
-            ),
-            &[&id],
-        )
+        .execute(clear_artifacts, &[&id])
         .await
         .map_err(WriteError::row_statement)?;
     tx.execute(
@@ -66,7 +139,9 @@ pub(crate) async fn finalize_removed(
     let table = kind.table();
     let delete = match finalization {
         Finalization::Reserved => format!("DELETE FROM {table} WHERE id=$1 AND status='deleting'"),
-        Finalization::Hourly => format!("DELETE FROM {table} WHERE id=$1"),
+        Finalization::Hourly => {
+            format!("DELETE FROM {table} WHERE id=$1 AND status IS DISTINCT FROM 'deleting'")
+        }
     };
     tx.execute(&delete, &[&id])
         .await

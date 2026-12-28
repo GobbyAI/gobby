@@ -17,6 +17,8 @@ mod cron_ownership;
 mod dream_retention;
 #[path = "periodic_tests/memory_background.rs"]
 mod memory_background;
+#[path = "periodic_tests/node_remote_reconcile.rs"]
+mod node_remote_reconcile;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
 #[path = "periodic_tests/unhealthy_runs.rs"]

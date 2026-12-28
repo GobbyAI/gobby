@@ -80,6 +80,8 @@ mod session_end;
 mod session_start;
 mod session_start_response;
 mod stop;
+#[cfg(test)]
+mod test_speech;
 mod tool;
 mod tool_attribution;
 mod turns;
@@ -119,6 +121,8 @@ pub use worktree::WorktreeLane;
 pub struct LaneHandles {
     /// The published native transcript attachment reader when communications owns it.
     pub comms_mirror_read: Option<Arc<dyn gobby_core::comms_mirror_read::CommsMirrorRead>>,
+    /// Speaks final replies to attached listeners when Voice is native.
+    pub attached_speech: Option<Arc<gobby_voice::attached::AttachedSpeech>>,
     /// The serve pool.
     pub pool: Arc<Pool>,
     /// The Gobby home.
@@ -265,6 +269,14 @@ pub trait HookBroadcast: Send + Sync {
     ) -> BoxFut<'a, ()>;
 }
 
+/// What admits a terminal question's row, and the bounds of that write.
+#[derive(Clone, Copy)]
+pub struct HoldAdmission<'a> {
+    pub authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+    pub deadline: tokio::time::Instant,
+    pub write_timeout: std::time::Duration,
+}
+
 /// The pending interactions a held answer resolves through.
 pub trait Interactions: Send + Sync {
     fn pending_count(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<usize>>;
@@ -283,6 +295,7 @@ pub trait Interactions: Send + Sync {
         hook: Hook,
         call_id: &'a str,
         arguments: &'a Map<String, Value>,
+        admission: HoldAdmission<'a>,
     ) -> BoxFut<'a, anyhow::Result<Option<Value>>>;
 }
 

@@ -114,8 +114,12 @@ how the system behaves so you can work with it instead of being surprised by it.
     stranded between its text and its Enter: the next wake presses that Enter alone.
     A blocked composer raises an attention item that names the
     seat and the reason; a submit or `release_composer` clears it. The one handoff
-    exception is the `get_handoff` continuation of an awaiting-handoff terminal with a
-    confirmed compact boundary and an empty composer. Otherwise `project` fanout stays
+    exception is the first `get_handoff` continuation of an awaiting-handoff terminal with a
+    confirmed compact boundary. It wipes a tracked draft, stale daemon text, or a composer
+    blocked by a gap, interrupt, or cursor or control input before typing the pull prompt.
+    An exact held pull prompt takes Enter alone. Untracked or unbound panes, a foreign
+    foreground process, active input or approval waits, and later attempts do not get a wipe.
+    Otherwise `project` fanout stays
     queued without live wakes, and `wake=false` queues any target without a live wake.
     Use one targetless `project` send for repository coordination and `global` for
     machine-local coordination across projects. The daemon sends restart and cutover

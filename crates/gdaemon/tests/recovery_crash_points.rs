@@ -8,8 +8,7 @@
 //! The Rust leg serves the `rust_runner_serve_fixture` example, whose worker runs the recovery
 //! order and replays the recorded Python end state. A Rust-only case asserts its authored `expect`.
 //! The retained Python leg metadata describes the recording rather than a live replay. The
-//! corpus checks need no database. Daemon tests print the skip line and return when
-//! `DATABASE_URL` is unset.
+//! corpus checks need no database. Daemon tests fail when `DATABASE_URL` is unset.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::{
-    FullDaemon, SeedContext, checkout_python, test_hub_url_or_skip,
+    FullDaemon, SeedContext, checkout_python, required_test_hub_url,
 };
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
@@ -118,8 +117,9 @@ impl Leg {
     }
 }
 
+/// Always `Some`: a missing hub panics.
 fn test_hub() -> Option<String> {
-    test_hub_url_or_skip(&|name| std::env::var(name).ok())
+    Some(required_test_hub_url())
 }
 
 fn read_json(relative: &str) -> Value {

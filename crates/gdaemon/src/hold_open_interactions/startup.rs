@@ -1,9 +1,9 @@
 //! The web-chat runtime's process-scoped start: the one [`bind`] and the one startup expiry of
 //! `pending_interactions`, run from the R3 pre-spawn slot `pending_interaction_expire`.
 //!
-//! Dormant: nothing calls [`register`] in production. #26936(b) registers it with the real
-//! conversation lookup and turn reducer before CP-WAVE3-CUT activates the cohort's cut; an active
-//! cut with no registration fails the slot and runs no expiry (D-27031-2).
+//! Dormant: serve's hook door calls [`register`] with the real conversation lookup and turn
+//! reducer only when CP-WAVE3-CUT activates the cohort's cut; an active cut with no registration
+//! fails the slot and runs no expiry (D-27031-2).
 //!
 //! The cell is process-wide. The driver forgets a once-per-process success after a standby or a
 //! lost lease and runs the step again; that run returns the kept start and touches no row
@@ -13,6 +13,7 @@
 //! worker's until native provider backends exist (CHAT-2 #26013).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gobby_agents::turn::TurnReducer;
 use gobby_core::family::lifecycle::HookError;
@@ -23,11 +24,17 @@ use gobby_core::recovery_step::{
     StepTiming,
 };
 use gobby_core::route_family::BoxFut;
+use gobby_ingress::adapter_execution::InteractionAuthority;
+use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
+use tokio::time::Instant;
+use uuid::Uuid;
 
-use super::PendingInteractionStore;
 use super::binding::{StartupExpiryFailed, bind_within};
 use super::{ConnectionFrames, ConversationLookup, NativeInteractions, PendingContext};
+use super::{HoldAuthorityUnavailable, PendingInteractionStore};
+use crate::front_door::hook_execution::lanes::{HoldAdmission, Interactions};
+use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 
 /// The family that owns the slot, as the cohort's owner row names it.
 pub const FAMILY: &str = "chat";
@@ -77,7 +84,7 @@ impl WebChatStart {
 
     async fn run_within(
         &self,
-        write_timeout: std::time::Duration,
+        write_timeout: Duration,
     ) -> Result<Option<&Started>, StartupExpiryFailed> {
         let started = self
             .started
@@ -117,6 +124,79 @@ impl WebChatStart {
             .and_then(Option::as_ref)
             .filter(|started| started.store.available())
     }
+
+    /// Shutdown within `bound`: denies what is still held and refuses later holds and answers.
+    pub async fn stop(&self, bound: Duration) {
+        if let Some(Some(started)) = self.started.get() {
+            started.store.stop(bound).await;
+        }
+    }
+}
+
+/// The hook lane over the start. It refuses every hold while nothing is bound, so no tool runs
+/// unasked.
+pub struct StartedInteractions(pub Option<Arc<WebChatStart>>);
+
+impl StartedInteractions {
+    fn bound(&self) -> Option<&NativeInteractions> {
+        Some(&*self.0.as_ref()?.bound()?.interactions)
+    }
+}
+
+impl Interactions for StartedInteractions {
+    fn pending_count(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<usize>> {
+        Box::pin(async move {
+            self.bound()
+                .ok_or(HoldAuthorityUnavailable)?
+                .pending_count(session)
+                .await
+        })
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        session: Uuid,
+        source: &'a str,
+        interaction: Interaction<'a>,
+        authority: Option<&'a InteractionAuthority>,
+        deadline: Instant,
+        write_timeout: Duration,
+    ) -> BoxFut<'a, anyhow::Result<Value>> {
+        Box::pin(async move {
+            self.bound()
+                .ok_or(HoldAuthorityUnavailable)?
+                .resolve(
+                    session,
+                    source,
+                    interaction,
+                    authority,
+                    deadline,
+                    write_timeout,
+                )
+                .await
+        })
+    }
+
+    /// Unbound, the terminal's own prompt decides.
+    fn terminal_question<'a>(
+        &'a self,
+        session: Uuid,
+        hook: Hook,
+        call_id: &'a str,
+        arguments: &'a Map<String, Value>,
+        admission: HoldAdmission<'a>,
+    ) -> BoxFut<'a, anyhow::Result<Option<Value>>> {
+        Box::pin(async move {
+            match self.bound() {
+                Some(bound) => {
+                    bound
+                        .terminal_question(session, hook, call_id, arguments, admission)
+                        .await
+                }
+                None => Ok(None),
+            }
+        })
+    }
 }
 
 /// The R3 native step for `pending_interaction_expire`.
@@ -143,7 +223,7 @@ impl NativeRecoveryStep for StartStep {
 }
 
 /// Registers the start as the `chat` family's once-per-process step for
-/// `pending_interaction_expire`. Nothing calls it in production yet (#26936(b)).
+/// `pending_interaction_expire`.
 pub fn register(
     registry: &RecoveryRegistry,
     start: Arc<WebChatStart>,

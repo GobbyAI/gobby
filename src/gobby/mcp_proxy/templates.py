@@ -61,6 +61,7 @@ class MCPServerTemplate:
     runtime_hook: str | None
     override: bool
     enabled: bool = True
+    output_repair: bool = False
 
     def to_definition(self) -> dict[str, Any]:
         """Serialize this template to a YAML-round-trippable mapping."""
@@ -85,6 +86,8 @@ class MCPServerTemplate:
             "runtime_hook": self.runtime_hook,
             "override": self.override,
         }
+        if self.output_repair:
+            definition["output_repair"] = True
         return definition
 
     @classmethod
@@ -126,6 +129,7 @@ class MCPServerTemplate:
         runtime_hook = _optional_str(data.get("runtime_hook"), field="runtime_hook")
         override = _optional_bool(data.get("override"), field="override", default=False)
         enabled = _optional_bool(data.get("enabled"), field="enabled", default=True)
+        output_repair = _optional_bool(data.get("output_repair"), field="output_repair", default=False)
         return cls(
             name=name,
             description=description,
@@ -143,6 +147,7 @@ class MCPServerTemplate:
             runtime_hook=runtime_hook,
             override=override,
             enabled=enabled,
+            output_repair=output_repair,
         )
 
 

@@ -6,9 +6,9 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from types import MappingProxyType, UnionType
-from typing import Literal, Union, get_args, get_origin
+from typing import Annotated, Literal, Union, get_args, get_origin
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined, to_jsonable_python
 
@@ -425,6 +425,8 @@ def _schema_metadata(spec: RegistrySpec) -> dict[str, object]:
 
 def _json_type(annotation: object) -> str | list[str]:
     origin = get_origin(annotation)
+    if origin is Annotated:
+        return _json_type(get_args(annotation)[0])
     if origin is Literal:
         values = get_args(annotation)
         return _json_type(type(values[0])) if values else "string"
@@ -634,6 +636,7 @@ _RESTART_NESTED_PATHS = frozenset(
         "ui.enabled",
         "ui.mode",
         "ui.web_dir",
+        "terminal_host.wake_dispatch_timeout_ms",
         # Read once, when the periodic refresh task starts.
         "provider_capabilities.refresh_enabled",
         # Summarizer and labeler copy these at construction. Batch sizes stay
@@ -778,6 +781,18 @@ def _supplemental_key_specs() -> tuple[ConfigKeySpec, ...]:
             5000,
             activation=ActivationPolicy.RESTART_REQUIRED,
             description="Milliseconds from acceptance to settlement of a failure record.",
+        ),
+        ConfigKeySpec(
+            "mcp_client_proxy.description_output_bytes",
+            Annotated[int, Field(ge=1)],
+            1024,
+            description="Maximum UTF-8 bytes accepted from the native MCP description model.",
+        ),
+        ConfigKeySpec(
+            "mcp_client_proxy.description_prompt_bytes",
+            Annotated[int, Field(ge=1)],
+            8192,
+            description="Maximum UTF-8 bytes in the native MCP description prompts combined.",
         ),
     )
     machine = (

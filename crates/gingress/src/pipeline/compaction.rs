@@ -18,6 +18,16 @@ use uuid::Uuid;
 
 use super::{DispatchError, json_truthy};
 
+/// Who delivered a hook, stated by the door that admitted it and never read from the event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HookRoute {
+    /// A CLI's hook. Claude's compactions are held until the transcript shows their boundary.
+    Terminal,
+    /// The daemon's own chat host, in process. Nothing is held, and a terminal's held compaction
+    /// stays untouched.
+    Chat,
+}
+
 /// A guarded transcript scan always visits records in reverse write order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BoundaryQuery {

@@ -53,6 +53,8 @@ pub struct ParsedToolEvent {
 pub enum TranscriptRecord {
     Message(ParsedMessage),
     ToolEvent(ParsedToolEvent),
+    /// A hidden prompt that starts a new turn: the open message group ends here.
+    GroupEnd,
 }
 
 #[derive(Debug, Default, PartialEq)]

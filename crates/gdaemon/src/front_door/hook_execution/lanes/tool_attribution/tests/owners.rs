@@ -59,6 +59,7 @@ fn lanes(fixture: &Fixture, overrides: Option<Arc<dyn LaneOverrides>>) -> Lanes 
     Lanes::build(
         LaneHandles {
             comms_mirror_read: None,
+            attached_speech: None,
             pool: Arc::clone(&fixture.pool),
             home: fixture.root.clone(),
             user_home: fixture.root.clone(),

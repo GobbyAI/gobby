@@ -379,6 +379,7 @@ pub struct Registry {
     state: Mutex<RegistryState>,
     capture: Option<AttemptCapture>,
     owners: OnceLock<Arc<OwnerSnapshot>>,
+    report: OnceLock<super::owners::ReportInputs>,
 }
 
 impl Registry {
@@ -399,7 +400,74 @@ impl Registry {
             }),
             capture: None,
             owners: OnceLock::new(),
+            report: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn install_report(&self, inputs: super::owners::ReportInputs) {
+        self.report.get_or_init(|| inputs);
+    }
+
+    pub(crate) fn periodic_health(&self) -> super::owners::Report {
+        self.health_report(None).unwrap_or_default()
+    }
+
+    pub(super) fn warn_periodic_health(&self, generation: u64) {
+        let Some(report) = self.health_report(Some(generation)) else {
+            return;
+        };
+        if !report.withheld.is_empty() || !report.missing_owners.is_empty() {
+            tracing::warn!(
+                target: "gobby.periodic",
+                generation,
+                withheld = ?report.withheld,
+                missing_owners = ?report.missing_owners,
+                "periodic generation withheld work"
+            );
+        }
+    }
+
+    fn health_report(&self, attached: Option<u64>) -> Option<super::owners::Report> {
+        use super::owners::{Reason, Report, missing_owners};
+
+        let inputs = self.report.get()?;
+        let state = self.state();
+        let active = inputs.active();
+        if attached.is_some() && (!active || attached != state.generation) {
+            return None;
+        }
+        let applies = |spec: &GroupSpec| inputs.hub || !spec.hub_only;
+        let pending = !active || state.generation.is_none();
+        let mut report = Report::default();
+        if inputs.no_worker {
+            report.missing_owners = missing_owners(
+                state.groups.iter().filter(|spec| applies(spec)),
+                &inputs.missing_slots,
+                |step| matches!(state.natives.get(step), Some(BoundStep::Shared(_))),
+            );
+        }
+        for (spec, status) in state
+            .groups
+            .iter()
+            .zip(&state.statuses)
+            .filter(|(spec, _)| applies(spec))
+        {
+            let reason = if pending {
+                Some(Reason::Fixed("withheld:not_ready"))
+            } else {
+                status
+                    .withheld
+                    .as_deref()
+                    .map(|value| Reason::from_status(spec, value))
+            };
+            if let Some(reason) = reason {
+                report.degraded |= inputs.no_worker && reason.is_fault();
+                report
+                    .withheld
+                    .insert(spec.group.clone(), reason.public_name());
+            }
+        }
+        Some(report)
     }
 
     pub(crate) fn install_owners(&self, owners: Arc<OwnerSnapshot>) {

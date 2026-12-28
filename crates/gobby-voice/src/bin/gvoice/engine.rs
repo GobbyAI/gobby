@@ -11,7 +11,7 @@ use crate::crane::layers::mel::{MelSpectrogramConfig, compute_mel_spectrogram};
 use crate::crane::qwen3_tts::config::Qwen3TTSConfig;
 use crate::crane::qwen3_tts::modeling::{Qwen3TTSModel, clone_max_frames};
 use crate::crane::qwen3_tts::speech_tokenizer_v2::NativeSpeechTokenizerDecoder;
-use crate::files::{SAMPLE_RATE, read_model_json, read_reference_wav, read_weights};
+use crate::files::{SAMPLE_RATE, read_model_asset, read_reference_wav};
 use crate::tokenizer;
 
 const SAMPLES_PER_FRAME: usize = 1_920;
@@ -85,21 +85,32 @@ pub(crate) fn device(name: &str) -> Result<Device> {
 
 impl Engine {
     pub(crate) fn load(dir: &Path, device: &Device) -> Result<Self> {
-        let config = read_model_json(
-            &dir.join("config.json"),
-            "2e714c787c8edb98b05432685cddb634add2de4d4e645f653d68251ef72ba011",
-        )
-        .and_then(|config| Ok(serde_json::from_slice::<Qwen3TTSConfig>(&config)?))
-        .context(LoadStage::Config)?;
-        let tokenizer = tokenizer::load(dir).context(LoadStage::Tokenizer)?;
+        use gobby_core::files_home::held_folder::HeldFolder;
+
+        let folder = HeldFolder::hold_private(dir).context(LoadStage::Config)?;
+        let config = read_model_asset(&folder, "config.json")
+            .and_then(|config| Ok(serde_json::from_slice::<Qwen3TTSConfig>(&config)?))
+            .context(LoadStage::Config)?;
+        let tokenizer = tokenizer::load(&folder).context(LoadStage::Tokenizer)?;
         let model = {
-            let weights = read_weights(&dir.join("model.safetensors"), 2 * 1024 * 1024 * 1024)
-                .context(LoadStage::Weights)?;
+            let weights =
+                read_model_asset(&folder, "model.safetensors").context(LoadStage::Weights)?;
             let builder = VarBuilder::from_slice_safetensors(&weights, DType::F32, device)
                 .context(LoadStage::Model)?;
             Qwen3TTSModel::new(&config, &builder).context(LoadStage::Model)?
         };
-        let decoder = NativeSpeechTokenizerDecoder::new(&dir.join("speech_tokenizer"), device)
+        let tokenizer_folder = {
+            #[cfg(unix)]
+            {
+                folder.private_folder(std::ffi::OsStr::new("speech_tokenizer"))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(gobby_core::files_home::FilesHomeError::Unsupported)
+            }
+        }
+        .context(LoadStage::Codec)?;
+        let decoder = NativeSpeechTokenizerDecoder::new(&tokenizer_folder, device)
             .context(LoadStage::Codec)?;
         if decoder.sample_rate() != SAMPLE_RATE {
             return Err(anyhow::anyhow!("unexpected codec rate").context(LoadStage::Codec));

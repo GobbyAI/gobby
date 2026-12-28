@@ -424,8 +424,8 @@ impl Replay {
         Ok(expected)
     }
 
-    /// Replay into a fresh database and return the native capture; `None` when the support
-    /// harness skips for an unset `DATABASE_URL`.
+    /// Replay into a fresh database and return the native capture, always `Some`: an unset
+    /// `DATABASE_URL` is an error.
     fn prepare(&self) -> Result<Option<PreparedClosure>> {
         let mut prepared = None;
         with_database_url(async |client, url| {

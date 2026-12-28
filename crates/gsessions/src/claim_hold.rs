@@ -8,6 +8,7 @@ use gobby_core::session_variables::SessionVariableMutation;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::chat_rows::WEB_CHAT_CLEARED;
 use crate::model::{SessionRow, isoformat};
 use crate::refs::{SessionReference, resolve_session_ref};
 use crate::store::session_row;
@@ -47,9 +48,11 @@ pub(crate) async fn delete_expired_variables(
             "DELETE FROM session_variables expired USING sessions s
              WHERE expired.session_id = s.id AND s.status IN ('expired', 'deleted')
                AND s.source <> 'system' AND s.updated_at < NOW() - INTERVAL '24 hours'
+               AND (s.status <> 'expired' OR s.session_type IS DISTINCT FROM 'web_chat'
+                    OR (expired.variables -> $4::text) IS NULL)
                AND NOT EXISTS ({holder})"
         ),
-        &[&latest, &HOLD, &earliest],
+        &[&latest, &HOLD, &earliest, &WEB_CHAT_CLEARED],
     )
     .await
 }

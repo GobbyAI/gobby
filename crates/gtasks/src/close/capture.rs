@@ -156,6 +156,9 @@ pub(super) async fn capture(
     let rows = rules::all(tx, task_project).await?;
     let effective = rules::effective(&rows, &task_project_text);
     let project_policy = rules::installed_project_policy(&effective, &rows);
+    if let Some(evidence) = capture.evidence {
+        evidence.check_branch_policy(task_id, project_policy.as_ref())?;
+    }
     let attestations = attestations(tx, task_id).await?;
     let mut facts = Map::new();
     facts.insert("closure_intent".to_owned(), json!("explicit"));

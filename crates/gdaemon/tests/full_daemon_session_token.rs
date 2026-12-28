@@ -1,8 +1,8 @@
 //! Full-daemon cross-check of the session-token format: this checkout's gdaemon proxies a
 //! proxied matrix route to its Python worker, and Python admits a session token that the
 //! test-only Rust minter signed with the daemon's own capability signing key. Refusals on the
-//! same request show the admission is the token's doing. The test prints the skip line and
-//! returns when `DATABASE_URL` is unset.
+//! same request show the admission is the token's doing. The test fails when
+//! `DATABASE_URL` is unset.
 
 use std::fs;
 use std::io::Write as _;
@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gobby_test_support::credentials::mint_session_token;
-use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_skip};
+use gobby_test_support::full_daemon::{FullDaemon, SeedContext, required_test_hub_url};
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
 use serde_json::{Value, json};
 
@@ -160,9 +160,7 @@ fn get_matrix_route(daemon: &FullDaemon, session_id: &str, bearer: Option<&str>)
 
 #[test]
 fn python_admits_a_rust_minted_session_token_on_a_proxied_matrix_route() {
-    let Some(_url) = test_hub_url_or_skip(&|name| std::env::var(name).ok()) else {
-        return;
-    };
+    required_test_hub_url();
     let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .seed(seed_with_sessions)
         .start()

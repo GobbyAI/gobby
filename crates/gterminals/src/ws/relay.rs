@@ -58,6 +58,7 @@ struct Queued {
     done: Option<oneshot::Sender<()>>,
     /// The attachment of a host output frame, which the turn observer sees.
     output: Option<Attachment>,
+    gap_before_output: bool,
 }
 
 struct Queues {
@@ -120,6 +121,7 @@ impl Relay {
             raw: event.to_string(),
             done: Some(done),
             output: None,
+            gap_before_output: false,
         };
         self.shared.push(QueueKind::Lifecycle, queued)?;
         Ok(receipt)
@@ -183,6 +185,9 @@ impl Shared {
             };
             let frame = WsFrame::Text(queued.raw);
             if let (Some(observer), Some(origin)) = (&observer, queued.output) {
+                if queued.gap_before_output {
+                    observer.output_gap(origin.terminal_id, origin.id);
+                }
                 observer.output_frame(origin.terminal_id, origin.id, &frame);
             }
             match timeout(limit, self.sender.send(frame)).await {
@@ -231,9 +236,13 @@ pub(super) async fn pump(
         token: proxied.token,
     };
     drop(relay);
+    let mut output_gap = false;
     let reason = loop {
         let end = match link.history(&proxied).await {
-            Ok(()) => link.relay_frames(proxied.encoding, &mut stream).await,
+            Ok(()) => {
+                link.relay_frames(proxied.encoding, &mut stream, &mut output_gap)
+                    .await
+            }
             Err(end) => end,
         };
         match end {
@@ -241,6 +250,7 @@ pub(super) async fn pump(
             End::Settled => return,
             End::Lost => match link.reopen(&mut proxied).await {
                 Some(reopened) => {
+                    output_gap = true;
                     if let Some(lease) = link.lease.upgrade() {
                         let theme_supported = proxied
                             .locator
@@ -303,13 +313,14 @@ impl Link {
             }
             Err(_) => event["unavailable"] = json!(true),
         }
-        self.emit(&event, false).await
+        self.emit(&event, None).await
     }
 
     async fn relay_frames(
         &self,
         encoding: RenderEncoding,
         stream: &mut Box<dyn FrameStream>,
+        output_gap: &mut bool,
     ) -> End {
         loop {
             let frame = match stream.recv().await {
@@ -326,7 +337,7 @@ impl Link {
             let Some((event, output)) = self.event(encoding, frame) else {
                 continue;
             };
-            if let Err(end) = self.emit(&event, output).await {
+            if let Err(end) = self.emit(&event, output.then_some(&mut *output_gap)).await {
                 return end;
             }
         }
@@ -387,7 +398,7 @@ impl Link {
     }
 
     /// Number `event` and queue it, in fragments when it is too large for one message.
-    async fn emit(&self, event: &Value, output: bool) -> Result<(), End> {
+    async fn emit(&self, event: &Value, output_gap: Option<&mut bool>) -> Result<(), End> {
         let lease = self.lease.upgrade().ok_or(End::Settled)?;
         let number = lease
             .registry()
@@ -395,14 +406,19 @@ impl Link {
             .await
             .map_err(|_| End::Finalize("message_seq_overflow"))?;
         let Ok(messages) = emit_proxied_event(event, number) else {
-            // Too large to fragment. Python drops it and relays the next frame.
+            // Preserve the wire drop. Carry the discontinuity on the next output in queue order.
+            if let Some(gap) = output_gap {
+                *gap = true;
+            }
             return Ok(());
         };
-        for (_, raw) in messages {
+        let gap_before = output_gap.map(std::mem::take);
+        for (index, (_, raw)) in messages.into_iter().enumerate() {
             let queued = Queued {
                 raw: String::from_utf8_lossy(&raw).into_owned(),
                 done: None,
-                output: output.then_some(self.token),
+                output: gap_before.map(|_| self.token),
+                gap_before_output: index == 0 && gap_before == Some(true),
             };
             if let Err(overflow) = self.relay.push(QueueKind::Frame, queued) {
                 lease.fail_relay(self.connection, overflow.code()).await;

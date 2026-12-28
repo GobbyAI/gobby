@@ -5,12 +5,14 @@
 //! that turned speech on for its session (owner rulings 6c5d0eaa, b50d97ef).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused};
 use gobby_core::route_family::BoxFut;
 use gobby_core::voice::{AttachedVoice, VoiceError};
 use serde_json::{Map, Value};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::reply_speech::{ReplyAudio, SpeechOutcome};
@@ -36,6 +38,14 @@ type SpeechFactory =
 struct Listeners {
     streams: ListenerStreams,
     wire: Box<dyn ListenerWire + Send>,
+    /// Each heard session's latest reply, until its turn's Stop takes it.
+    replies: HashMap<String, TurnReply>,
+}
+
+/// The last text of a turn's completed assistant message.
+struct TurnReply {
+    id: String,
+    text: String,
 }
 
 /// The transport of an observer built without one: it takes nothing.
@@ -58,14 +68,42 @@ impl Default for Listeners {
         Self {
             streams: ListenerStreams::default(),
             wire: Box::new(Unwired),
+            replies: HashMap::new(),
         }
     }
 }
 
 type Shared = Arc<Mutex<Listeners>>;
 
-fn lock(listeners: &Shared) -> std::sync::MutexGuard<'_, Listeners> {
-    listeners.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock(listeners: &Shared) -> Locked<'_> {
+    Locked(listeners.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// The locked listener state. Unlocking drops the reply of every session that no
+/// listener hears any more, whichever change left it unheard.
+struct Locked<'a>(MutexGuard<'a, Listeners>);
+
+impl Deref for Locked<'_> {
+    type Target = Listeners;
+
+    fn deref(&self) -> &Listeners {
+        &self.0
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Listeners {
+        &mut self.0
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        let Listeners {
+            streams, replies, ..
+        } = &mut *self.0;
+        replies.retain(|session, _| streams.is_spoken(session));
+    }
 }
 
 /// One reply's audio, delivered to the listeners selected when it began.
@@ -77,7 +115,7 @@ struct ListenerAudio {
 impl ReplyAudio for ListenerAudio {
     fn audio(&mut self, sample_rate: u32, pcm: &[u8]) {
         let mut listeners = lock(&self.listeners);
-        let Listeners { streams, wire } = &mut *listeners;
+        let Listeners { streams, wire, .. } = &mut *listeners;
         streams.push(&mut self.reply, sample_rate, pcm, wire.as_mut());
     }
 
@@ -87,7 +125,7 @@ impl ReplyAudio for ListenerAudio {
             SpeechOutcome::Failed => ListenerOutcome::Failed,
         };
         let mut listeners = lock(&self.listeners);
-        let Listeners { streams, wire } = &mut *listeners;
+        let Listeners { streams, wire, .. } = &mut *listeners;
         streams.finish(&mut self.reply, outcome, wire.as_mut());
     }
 }
@@ -118,6 +156,8 @@ pub struct AttachedSpeech {
     /// Numbers each final-reply speaker, so each speaks only the held replies its
     /// own replies made due.
     speakers: std::sync::atomic::AtomicU64,
+    /// The turn replies being spoken. Releasing or stopping their session ends them.
+    turns: Mutex<JoinSet<()>>,
 }
 
 impl AttachedSpeech {
@@ -136,6 +176,7 @@ impl AttachedSpeech {
             listeners: Arc::new(Mutex::new(Listeners {
                 streams: ListenerStreams::default(),
                 wire: Box::new(wire),
+                replies: HashMap::new(),
             })),
             ..Self::default()
         }
@@ -201,6 +242,22 @@ impl AttachedSpeech {
         reply_id: &str,
         text: &str,
     ) -> Result<(), VoiceError> {
+        if self.speech.is_none() {
+            return Ok(());
+        }
+        let session = self.session(session_id);
+        self.speak_reply(&session, session_id, reply_id, text).await
+    }
+
+    /// Speak a reply under the session entry its caller took, so a release since
+    /// then keeps it silent.
+    async fn speak_reply(
+        &self,
+        session: &SessionSpeech,
+        session_id: &str,
+        reply_id: &str,
+        text: &str,
+    ) -> Result<(), VoiceError> {
         let Some(factory) = self.speech.as_deref() else {
             return Ok(());
         };
@@ -209,7 +266,6 @@ impl AttachedSpeech {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unspoken = AbandonDue(Some((&self.listeners, origin)));
         let result = {
-            let session = self.session(session_id);
             let _speaking = session.speaking.lock().await;
             if session.released.is_cancelled() {
                 Ok(())
@@ -218,7 +274,7 @@ impl AttachedSpeech {
                     .streams
                     .begin_reply(session_id, session_id, reply_id, text)
                     .with_origin(origin);
-                self.speak(factory, &session, self.audio(reply), text).await
+                self.speak(factory, session, self.audio(reply), text).await
             }
         };
         self.speak_due(factory, origin).await;
@@ -230,6 +286,7 @@ impl AttachedSpeech {
     /// for it. Listeners keep their settings. Returns once the speech is retired.
     pub async fn stop(&self, session_id: &str) {
         let cancelling = Arc::clone(&self.cancelling).lock_owned().await;
+        self.forget_reply(session_id);
         lock(&self.listeners).streams.stop_session(session_id);
         let old = self
             .sessions
@@ -249,9 +306,42 @@ impl AttachedSpeech {
         }
     }
 
+    /// End a turn at its Stop: take its final reply and, once its transcript is
+    /// flushed, speak it without holding up the caller.
+    pub fn finish_turn(self: &Arc<Self>, session_id: &str, flushed: bool) {
+        if !flushed {
+            self.forget_reply(session_id);
+            return;
+        }
+        if !lock(&self.listeners).replies.contains_key(session_id) {
+            return;
+        }
+        // Taken before the reply: a release from here on cancels this entry, and an
+        // earlier one has already dropped the reply.
+        let session = self.session(session_id);
+        let Some(reply) = lock(&self.listeners).replies.remove(session_id) else {
+            return;
+        };
+        let voice = Arc::clone(self);
+        let session_id = session_id.to_owned();
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        while turns.try_join_next().is_some() {}
+        turns.spawn(async move {
+            // Best effort: the turn has ended, whatever happens to its speech.
+            let _ = voice
+                .speak_reply(&session, &session_id, &reply.id, &reply.text)
+                .await;
+        });
+    }
+
+    fn forget_reply(&self, session_id: &str) {
+        lock(&self.listeners).replies.remove(session_id);
+    }
+
     /// Release the resolved session's speech without waiting for retirement.
     /// Callers that announce idle afterwards use [`Self::disable`].
     pub fn release(&self, session_id: &str) {
+        self.forget_reply(session_id);
         let old = self
             .sessions
             .lock()
@@ -267,6 +357,7 @@ impl AttachedSpeech {
     /// detaches it, and return once that speech is retired, so no audio follows.
     pub async fn disable(&self, session_id: &str) {
         let cancelling = Arc::clone(&self.cancelling).lock_owned().await;
+        self.forget_reply(session_id);
         let old = self
             .sessions
             .lock()
@@ -281,6 +372,7 @@ impl AttachedSpeech {
 
     /// Release every session's speech during Voice deactivation.
     pub fn drain(&self) {
+        lock(&self.listeners).replies.clear();
         let retired =
             std::mem::take(&mut *self.sessions.lock().unwrap_or_else(PoisonError::into_inner));
         lock(&self.listeners).streams.stop_all();
@@ -366,16 +458,48 @@ impl AttachedVoice for AttachedSpeech {
         self.speech.is_some() && lock(&self.listeners).streams.is_spoken(session_id)
     }
 
-    /// Streamed messages are not spoken: only the final reply of a turn is,
-    /// through [`AttachedSpeech::speak_final_reply`].
+    /// Remember a completed assistant message's last text while a listener hears the
+    /// session. Nothing is spoken here: [`AttachedSpeech::finish_turn`] speaks it
+    /// once its turn ends. A user message starts a new turn and drops it.
     fn feed_attached_session<'a>(
         &'a self,
-        _session_id: &'a str,
-        _message: &'a Map<String, Value>,
-        _complete: bool,
+        session_id: &'a str,
+        message: &'a Map<String, Value>,
+        complete: bool,
     ) -> BoxFut<'a, Result<(), VoiceError>> {
+        let reply = match message.get("role").and_then(Value::as_str) {
+            Some("user") => None,
+            Some("assistant") if complete => turn_reply(message),
+            _ => return Box::pin(async { Ok(()) }),
+        };
+        let mut listeners = lock(&self.listeners);
+        match reply {
+            Some(reply) if self.speech.is_some() => {
+                listeners.replies.insert(session_id.to_owned(), reply);
+            }
+            _ => {
+                listeners.replies.remove(session_id);
+            }
+        }
         Box::pin(async { Ok(()) })
     }
+}
+
+/// The final reply of a rendered assistant message. The message holds the whole turn,
+/// so only its last text block counts.
+fn turn_reply(message: &Map<String, Value>) -> Option<TurnReply> {
+    let text = message
+        .get("content_blocks")?
+        .as_array()?
+        .iter()
+        .rev()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("content")?.as_str())
+        .find(|text| !text.trim().is_empty())?;
+    Some(TurnReply {
+        id: message.get("id")?.as_str()?.to_owned(),
+        text: text.to_owned(),
+    })
 }
 
 /// Abandons a speaker's own due replies when it is dropped before speaking them:

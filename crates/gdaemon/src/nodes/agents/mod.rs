@@ -3,6 +3,8 @@
 pub mod agy_gate;
 pub mod checkouts;
 #[cfg(unix)]
+pub(crate) mod code_index;
+#[cfg(unix)]
 pub mod codex_prompt;
 pub mod commands;
 #[cfg(unix)]

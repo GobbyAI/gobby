@@ -15,7 +15,7 @@ use crate::model::{SessionRow, TERMINAL_OWNER_STATUSES, terminal_context};
 use crate::mutate::{
     StatusMutationError, StatusSink, status_transition, update_status, update_status_in,
 };
-use crate::register::same_process;
+use crate::recorded_process::same_process;
 use crate::store::{RowLock, SessionSelector, session_row, session_rows};
 
 const FRESH_SESSION_RETIRED: &str = "fresh_session_retired";

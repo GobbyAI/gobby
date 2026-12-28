@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use gobby_ai::llm::{TextGenerationRequest, TextGenerationService};
 use gobby_core::admission::Caller;
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http as http_error};
-use gobby_core::family::Extensions;
+use gobby_core::family::{ConfigEpoch, Extensions};
 use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::GLOBAL_PROJECT_ID;
@@ -23,6 +23,7 @@ use uuid::Uuid;
 use super::import::github::{self, Source};
 use super::lifecycle::{LifecycleEffect, ServerHealth};
 use super::{ServerRow, list_runtime, template_list};
+use crate::mcp::external::{ExternalBackend, RegistryEffectContext};
 use crate::mcp::registry_hook::NativeToolsSlot;
 
 pub(crate) use http::MCP_REGISTRY;
@@ -40,15 +41,15 @@ pub(crate) type LifecyclePort =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Actor {
     Operator,
+    BreakGlass,
     Project(Uuid),
 }
 
 impl Actor {
     fn http(caller: &Caller) -> Option<Self> {
         match caller {
-            Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. } => {
-                Some(Self::Operator)
-            }
+            Caller::ApiKey { .. } | Caller::Browser { .. } => Some(Self::Operator),
+            Caller::BreakGlass => Some(Self::BreakGlass),
             Caller::Agent(claims) => Uuid::try_parse(&claims.project_id).ok().map(Self::Project),
             _ => None,
         }
@@ -62,6 +63,10 @@ impl Actor {
             }
             _ => None,
         }
+    }
+
+    fn is_operator(self) -> bool {
+        matches!(self, Self::Operator | Self::BreakGlass)
     }
 }
 
@@ -134,7 +139,7 @@ fn authorize(actor: Option<Actor>, operation: Operation) -> Result<Actor, Reply>
         status: StatusCode::UNAUTHORIZED,
         body: json!({"detail": {"success": false, "error": "missing_auth"}}),
     })?;
-    if operation != Operation::List && actor != Actor::Operator {
+    if operation != Operation::List && !actor.is_operator() {
         return Err(Reply::detail(
             DomainErrorClass::Forbidden,
             OPERATOR_REQUIRED,
@@ -202,6 +207,8 @@ fn enable_only(body: &Map<String, Value>) -> bool {
 pub(crate) struct Service {
     pool: Arc<Pool>,
     lifecycle: Option<Arc<LifecyclePort>>,
+    external: Option<Arc<ExternalBackend>>,
+    epoch: Option<ConfigEpoch>,
     model: Option<Arc<TextGenerationService>>,
     registry: Option<Arc<NativeToolsSlot>>,
 }
@@ -211,6 +218,8 @@ impl Service {
         Self {
             pool,
             lifecycle: extensions.get(),
+            external: extensions.get(),
+            epoch: None,
             model: extensions.get(),
             registry: extensions.get(),
         }
@@ -262,7 +271,7 @@ impl Service {
             Ok(project) => project,
             Err(reply) => return reply,
         };
-        if actor == Actor::Operator && project != GLOBAL {
+        if actor.is_operator() && project != GLOBAL {
             match store::project_exists(&self.pool, project).await {
                 Ok(true) => {}
                 Ok(false) => return Reply::unresolved_project(),
@@ -276,20 +285,40 @@ impl Service {
                 .await
                 .unwrap_or_else(|_| Reply::failure("Could not preview MCP server import")),
             _ => {
+                let fence = self.external.as_ref().map(|backend| backend.capture());
                 let commit =
                     store::mutate(self.pool, operation, surface, project, name, body).await;
                 let Ok(mut commit) = commit else {
                     return Reply::unavailable();
                 };
-                if let Some(port) = &self.lifecycle {
-                    for (id, effect) in commit.effects {
-                        let health = port(project, id, effect).await;
-                        if operation == Operation::Add {
-                            commit.reply.body["connected"] = json!(health.connected);
-                            commit.reply.body["needs_configuration"] =
-                                json!(health.needs_configuration);
-                            commit.reply.body["configure"] = json!(health.configure);
-                        }
+                for (id, effect) in commit.effects {
+                    let health = if let Some(port) = &self.lifecycle {
+                        port(project, id, effect).await
+                    } else if let Some((backend, fence)) =
+                        self.external.as_ref().zip(fence.as_ref())
+                    {
+                        let epoch = self.epoch.clone().unwrap_or_else(|| backend.config_epoch());
+                        backend
+                            .apply_registry_effect(
+                                project,
+                                id,
+                                effect,
+                                RegistryEffectContext {
+                                    fence: fence.clone(),
+                                    model: self.model.as_deref(),
+                                    epoch: &epoch,
+                                    oauth_operator: actor == Actor::Operator,
+                                },
+                            )
+                            .await
+                    } else {
+                        continue;
+                    };
+                    if operation == Operation::Add {
+                        commit.reply.body["connected"] = json!(health.connected);
+                        commit.reply.body["needs_configuration"] =
+                            json!(health.needs_configuration);
+                        commit.reply.body["configure"] = json!(health.configure);
                     }
                 }
                 commit.reply

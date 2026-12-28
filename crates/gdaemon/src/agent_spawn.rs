@@ -6,6 +6,7 @@ mod checkout;
 mod dispatch;
 #[cfg(unix)]
 mod isolation;
+mod launch_prompt;
 mod preflight;
 #[cfg(unix)]
 pub(crate) mod production;
@@ -23,6 +24,8 @@ use std::time::Duration;
 use gobby_agents::capture::TerminalIncarnation;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
+use gobby_agents::spawn_prepare::SpawnPrepareError;
+use gobby_core::checkout_admission::{self, Error as CheckoutError, Kind as CheckoutKind};
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
@@ -37,9 +40,7 @@ use uuid::Uuid;
 
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
 use crate::node_commands::{SpawnMode, SpawnPayload};
-use crate::wake_host::{
-    LaunchPromptDelivery, LaunchProof, LaunchRegistration, NativeAttentionHost, PROMPT_WINDOW,
-};
+use crate::wake_host::{LaunchPromptDelivery, NativeAttentionHost, PROMPT_WINDOW};
 
 use self::admission::{Attempt, Reservation};
 use self::request::{SpawnArgs, refusal, routed_refusal};
@@ -68,14 +69,7 @@ pub trait SpawnIo: Send + Sync {
         _: &'a SpawnPayload,
         cwd: &'a str,
     ) -> BoxFut<'a, Option<LaunchPlan>> {
-        Box::pin(async move {
-            Some(LaunchPlan {
-                argv: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: cwd.to_owned(),
-                prompt_path: None,
-            })
-        })
+        Box::pin(async move { Some(LaunchPlan::new(Vec::new(), BTreeMap::new(), cwd.to_owned())) })
     }
 
     fn build_root<'a>(&'a self, root: &'a str) -> BoxFut<'a, Option<String>> {
@@ -97,6 +91,19 @@ pub struct LaunchPlan {
     cwd: String,
     prompt_path: Option<PathBuf>,
 }
+
+impl LaunchPlan {
+    /// Assemble the command, environment, and working directory for a local spawn.
+    pub fn new(argv: Vec<String>, env: BTreeMap<String, String>, cwd: String) -> Self {
+        Self {
+            argv,
+            env,
+            cwd,
+            prompt_path: None,
+        }
+    }
+}
+
 pub(crate) type SpawnSlot = tokio::sync::watch::Receiver<Option<Arc<SpawnHost>>>;
 
 fn launch_uses_composer(selection: &preflight::Selection, args: &SpawnArgs) -> bool {
@@ -336,6 +343,30 @@ impl SpawnHost {
         let result = self
             .pool
             .transaction(None, async |tx| {
+                if selection.machine == self.machine {
+                    let selected = selection
+                        .checkout
+                        .worktree
+                        .map(|id| (CheckoutKind::Worktree, id))
+                        .or_else(|| selection.checkout.clone.map(|id| (CheckoutKind::Clone, id)));
+                    let admitted = checkout_admission::admit_path(
+                        tx,
+                        selection.machine,
+                        selection.project,
+                        &selection.checkout.cwd,
+                    )
+                    .await;
+                    match admitted {
+                        Ok(identity) if selected.is_none() || selected == identity => (),
+                        Ok(_) | Err(CheckoutError::Stale) => {
+                            return Ok(Err(routed_refusal("checkout_stale", "Checkout changed")));
+                        }
+                        Err(CheckoutError::Busy) => {
+                            return Ok(Err(routed_refusal("checkout_busy", "Checkout is busy")));
+                        }
+                        Err(CheckoutError::Transaction(error)) => return Err(error.into()),
+                    }
+                }
                 // Task claims take the task row before session-variable locks.
                 let locked_task = match args.task_id.as_deref() {
                     Some(reference) => {
@@ -443,7 +474,18 @@ impl SpawnHost {
         {
             self.release_placement(attempt);
         }
-        let result = result.map_err(|_| SpawnError::Failed)?;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => match error.downcast_ref::<SpawnPrepareError>() {
+                Some(SpawnPrepareError::Checkout(CheckoutError::Busy)) => {
+                    return Ok(routed_refusal("checkout_busy", "Checkout is busy"));
+                }
+                Some(SpawnPrepareError::Checkout(CheckoutError::Stale)) => {
+                    return Ok(routed_refusal("checkout_stale", "Checkout changed"));
+                }
+                _ => return Err(SpawnError::Failed),
+            },
+        };
         let (attempt, sandbox) = match result {
             Ok(prepared) => prepared,
             Err(refusal) => return Ok(refusal),
@@ -734,93 +776,6 @@ impl SpawnHost {
         }
     }
 
-    async fn deliver_and_settle_prompt(
-        &self,
-        prompt: &LaunchRegistration<'_>,
-        attempt: &Attempt,
-        claim: bool,
-        delivery_deadline: Instant,
-    ) -> LaunchPromptDelivery {
-        let delivery = prompt.deliver(delivery_deadline).await;
-        let LaunchPromptDelivery::Confirmed(proof) = delivery else {
-            return delivery;
-        };
-        if self
-            .commit_prompt(prompt, attempt, claim, &proof.terminal, Some(&proof))
-            .await
-        {
-            LaunchPromptDelivery::Confirmed(proof)
-        } else {
-            LaunchPromptDelivery::Unconfirmed(proof.terminal)
-        }
-    }
-
-    async fn commit_prompt(
-        &self,
-        prompt: &LaunchRegistration<'_>,
-        attempt: &Attempt,
-        claim: bool,
-        bound: &TerminalIncarnation,
-        proof: Option<&LaunchProof>,
-    ) -> bool {
-        let deadline = Instant::now() + PROMPT_WINDOW;
-        while prompt.holds_authority() && Instant::now() < deadline {
-            let result = tokio::time::timeout_at(
-                deadline,
-                self.pool.fenced_transaction_until(
-                    deadline.min(Instant::now() + Duration::from_secs(2)),
-                    None,
-                    async |tx| {
-                        let finished =
-                            settle::finish_prompt(tx, attempt, claim, bound, proof).await?;
-                        anyhow::ensure!(prompt.holds_authority(), "launch prompt lost authority");
-                        Ok::<_, anyhow::Error>(finished)
-                    },
-                ),
-            )
-            .await;
-            match result {
-                Ok(Ok(finished)) => return finished,
-                Ok(Err(error)) if settle::retry_prompt_settlement(&error) => {
-                    tokio::time::sleep_until(
-                        deadline.min(Instant::now() + Duration::from_millis(100)),
-                    )
-                    .await;
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    async fn settle_launch_draft(
-        &self,
-        prompt: &LaunchRegistration<'_>,
-        attempt: &Attempt,
-        claim: bool,
-        bound: &TerminalIncarnation,
-    ) {
-        if self
-            .commit_prompt(prompt, attempt, claim, bound, None)
-            .await
-        {
-            self.complete_launch_attention(attempt).await;
-        } else {
-            tracing::warn!(run_id = %attempt.identity.run_id, "launch prompt draft settlement refused");
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn test_settle_launch_draft(
-        &self,
-        prompt: &LaunchRegistration<'_>,
-        identity: crate::hub_launch::composition::LaunchIdentity,
-        bound: &TerminalIncarnation,
-    ) {
-        self.settle_launch_draft(prompt, &prompt_test_attempt(identity), false, bound)
-            .await;
-    }
-
     #[cfg(test)]
     pub(crate) fn test_generation(&self) -> Uuid {
         self.generation
@@ -829,74 +784,6 @@ impl SpawnHost {
     #[cfg(test)]
     pub(crate) async fn test_recover_launches(&self) {
         self.recover_unsettled(false).await;
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn test_end_unsubmitted_launch(
-        &self,
-        identity: crate::hub_launch::composition::LaunchIdentity,
-        bound: TerminalIncarnation,
-    ) {
-        let attempt = prompt_test_attempt(identity);
-        self.end_unsubmitted_launch(&attempt, Some(bound), LAUNCH_PROMPT_UNCONFIRMED, false)
-            .await;
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn test_finish_prompt(
-        tx: &gobby_core::postgres_pool::Transaction<'_>,
-        identity: crate::hub_launch::composition::LaunchIdentity,
-        bound: &TerminalIncarnation,
-        proof: Option<&LaunchProof>,
-    ) -> anyhow::Result<bool> {
-        settle::finish_prompt(tx, &prompt_test_attempt(identity), false, bound, proof).await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn test_deliver_and_settle_prompt(
-        &self,
-        prompt: &LaunchRegistration<'_>,
-        identity: crate::hub_launch::composition::LaunchIdentity,
-        delivery_deadline: Instant,
-    ) -> LaunchPromptDelivery {
-        self.deliver_and_settle_prompt(
-            prompt,
-            &prompt_test_attempt(identity),
-            false,
-            delivery_deadline,
-        )
-        .await
-    }
-
-    async fn end_unsubmitted_launch(
-        &self,
-        attempt: &Attempt,
-        bound: Option<TerminalIncarnation>,
-        reason: &'static str,
-        clean_isolation: bool,
-    ) {
-        let id = &attempt.identity;
-        let Some(terminal) = id.terminal_id else {
-            return;
-        };
-        let bound = match bound {
-            Some(bound) => Some(bound),
-            None => self
-                .pool
-                .read_snapshot(async |tx| gobby_terminals::repository::get(tx, terminal).await)
-                .await
-                .ok()
-                .flatten()
-                .filter(|row| {
-                    row.agent_run_id == Some(id.run_id)
-                        && row.project_id == id.project_id
-                        && row.machine_id == id.machine_id
-                })
-                .map(|row| TerminalIncarnation::from(&row)),
-        };
-        tracing::warn!(run_id = %id.run_id, reason, "Native launch prompt was not submitted");
-        self.retire_prompt_launch(attempt, bound, reason, clean_isolation, false)
-            .await;
     }
 
     async fn health_check(&self, attempt: &Attempt, prompt: &str, clean_isolation: bool) {
@@ -958,22 +845,25 @@ impl SpawnHost {
         if attempt.identity.machine_id == self.machine {
             self.finish_retirement(attempt.identity.run_id, clean_isolation)
                 .await;
+        } else {
+            self.deliver_failed_completion(attempt.identity.run_id)
+                .await;
         }
-        self.deliver_failed_completion(attempt.identity.run_id)
-            .await;
     }
 
-    async fn deliver_failed_completion(&self, run_id: Uuid) {
+    async fn deliver_failed_completion(&self, run_id: Uuid) -> bool {
         if let Some(completion) = &self.completion
             && self.holds_lease().await
         {
-            let _ = completion
+            return completion
                 .deliver_completion(CompletionHandoff::Existing {
                     run_id,
                     message: None,
                 })
-                .await;
+                .await
+                .is_ok();
         }
+        false
     }
 }
 

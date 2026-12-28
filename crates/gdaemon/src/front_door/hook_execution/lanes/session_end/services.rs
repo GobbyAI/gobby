@@ -16,6 +16,7 @@ use gobby_ingress::seams::HandlerError;
 use gobby_sessions::{transcript_service::TranscriptHost, variables::StepInstanceMutation};
 use gobby_tasks::commits::{AutoLinkRequest, auto_link_commits};
 use gobby_terminals::repository::mark_exited_in;
+use gobby_voice::attached::AttachedSpeech;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -44,6 +45,7 @@ pub(super) struct LaneEnd {
     worker_ops: Arc<WorkerOps>,
     tools: Arc<NativeToolsSlot>,
     summaries: Arc<dyn SummaryScheduler>,
+    speech: Option<Arc<AttachedSpeech>>,
 }
 
 impl LaneEnd {
@@ -57,6 +59,7 @@ impl LaneEnd {
             transcripts: Arc::clone(&handles.transcripts),
             worker_ops: Arc::clone(&handles.worker_ops),
             tools: Arc::clone(&handles.tools),
+            speech: handles.attached_speech.clone(),
         }
     }
 
@@ -295,6 +298,12 @@ impl LaneEnd {
 }
 
 impl EndServices for LaneEnd {
+    fn release_speech(&self, session: Uuid) {
+        if let Some(speech) = &self.speech {
+            speech.release(&session.to_string());
+        }
+    }
+
     fn apply<'a>(
         &'a self,
         owner: WakeBinding<'a>,

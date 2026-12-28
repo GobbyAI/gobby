@@ -142,7 +142,8 @@ pub async fn session_rows(
 }
 
 /// The row with primary key `id`, as Python's `SessionManager.get` reads it.
-pub(crate) async fn session_row(
+/// Read the exact session in the caller's transaction.
+pub async fn session_row(
     tx: &Transaction<'_>,
     id: Uuid,
 ) -> Result<Option<SessionRow>, TransactionError> {

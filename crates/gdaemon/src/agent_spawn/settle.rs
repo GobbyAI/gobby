@@ -403,7 +403,8 @@ pub(super) async fn failed(
         .query_opt(
             "UPDATE agent_runs SET status = $4, error = $5, completed_at = now(), updated_at = now(),
              resume_metadata_json = CASE WHEN $6 THEN COALESCE(resume_metadata_json, '{}'::jsonb)
-                 || '{\"native_spawn_phase\":\"retire\"}'::jsonb ELSE resume_metadata_json END
+                 || '{\"native_spawn_phase\":\"retire\",\"native_spawn_stop_completion\":true}'::jsonb
+                 ELSE resume_metadata_json END
          WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
            AND terminal_id IS NOT DISTINCT FROM $7
            AND status IN ('pending', 'running') AND ($4 <> 'cancelled' OR status = 'pending')

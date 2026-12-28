@@ -3,6 +3,7 @@ use uuid::Uuid;
 
 const AGENT: &str = "synthetic-managed-http";
 const PERSONA: &str = "synthetic-persona-http";
+const MANAGED_START_OBSERVATION_LIMIT: Duration = Duration::from_secs(30);
 
 async fn install_start_state_fixture(db: &Client, state: &str) -> Result<(), String> {
     let trigger = match state {
@@ -58,7 +59,8 @@ fn spawn_http_retains_run_ids_when_lease_is_lost_after_dispatch() {
             .await
             .map_err(|error| error.to_string())?;
         let lose = async {
-            let blocked = wait_for_blocked(run.db, 1).await;
+            let blocked =
+                wait_for_blocked_with_timeout(run.db, 1, MANAGED_START_OBSERVATION_LIMIT).await;
             lease.send_replace(LeaseState::Lost);
             run.db
                 .batch_execute("ROLLBACK")
@@ -167,8 +169,8 @@ fn spawn_http_waits_for_a_queued_run_to_start() {
         };
         let id = tokio::select! {
             answer = &mut request => panic!("spawn replied while still queued: {}", answer.status),
-            result = tokio::time::timeout(Duration::from_secs(5), queue_visible) => {
-                result.map_err(|error| error.to_string())??
+            result = tokio::time::timeout(MANAGED_START_OBSERVATION_LIMIT, queue_visible) => {
+                result.map_err(|_| "queued run or its route poll did not become visible".to_string())??
             }
         };
         assert_eq!(

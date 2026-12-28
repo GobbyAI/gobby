@@ -1756,6 +1756,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "cron.shell_pipe_drain_grace_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "cron.stale_run_grace_seconds",
       "public": "plain",
       "removed": false
@@ -2228,6 +2236,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.hold_answer_margin_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.inline_mcp_credential_ttl_seconds",
       "public": "plain",
       "removed": false
@@ -2525,6 +2541,22 @@
       "export": "plain",
       "identityField": null,
       "key": "mcp_client_proxy.connect_timeout",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "skip",
+      "identityField": null,
+      "key": "mcp_client_proxy.description_output_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "skip",
+      "identityField": null,
+      "key": "mcp_client_proxy.description_prompt_bytes",
       "public": "plain",
       "removed": false
     },
@@ -3973,6 +4005,22 @@
       "export": "plain",
       "identityField": null,
       "key": "terminal_host.socket_dir",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "terminal_host.wake_dispatch_timeout_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "terminal_host.write_ack_timeout_seconds",
       "public": "plain",
       "removed": false
     },

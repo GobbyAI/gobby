@@ -151,9 +151,11 @@ async fn exercise_worktree_retirement(url: &str) -> Result<()> {
         source_root: source.path().to_owned(),
         reused: false,
         created: false,
+        removal_witness: None,
     };
     workspace::create(&worktree).await?;
-    worktree.created = true;
+    workspace::observe_created(&mut worktree).await;
+    assert!(worktree.removal_witness.is_some());
     let (machine, project, user, run, child) = (
         Uuid::new_v4(),
         Uuid::new_v4(),

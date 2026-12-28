@@ -6,12 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
-use gobby_chat::turn_output::TurnStreamError;
-use gobby_chat::ws_config::LiveConfig;
-use gobby_chat::ws_heartbeat::ChatRuntime;
-use gobby_chat::ws_turn::{
-    TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
-};
 use gobby_comms::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
     InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, PlatformIdentity,
@@ -33,12 +27,9 @@ use gobby_comms::telegram_actions::{
 use gobby_comms::telegram_adapter::{
     CallbackAdmission, CallbackCandidate, CallbackGrant, TelegramAdapter,
 };
-use gobby_core::admission::Caller;
-use gobby_core::family::websocket::{WsFrame, WsSendRefused, WsSender};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::comms_activation::telegram::{TelegramChatInputs, TelegramChatPolicy};
 use gobby_daemon::comms_activation::{CommsActions, CommsActivation, NativeCommsInputs};
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
@@ -65,26 +56,18 @@ pub(super) struct Rig {
 
 impl Rig {
     pub(super) fn new(adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>) -> Result<Self> {
-        Self::with_chat(adapters, None)
-    }
-
-    pub(super) fn with_chat(
-        adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
-        chat: Option<TelegramChatInputs>,
-    ) -> Result<Self> {
-        Self::compose(adapters, chat, None)
+        Self::compose(adapters, None)
     }
 
     pub(super) fn with_decision_locks(
         adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
         locks: Arc<gobby_comms::telegram_decisions::DecisionLocks>,
     ) -> Result<Self> {
-        Self::compose(adapters, None, Some(locks))
+        Self::compose(adapters, Some(locks))
     }
 
     fn compose(
         adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
-        chat: Option<TelegramChatInputs>,
         locks: Option<Arc<gobby_comms::telegram_decisions::DecisionLocks>>,
     ) -> Result<Self> {
         let database = crate::fixture_database::ready_database().context("isolated A2 hub")?;
@@ -121,18 +104,15 @@ impl Rig {
             adapters: Arc::new(QueueFactory(Mutex::new(adapters.into_iter().collect()))),
             secrets: Arc::new(SecretStore::new(pool.clone(), home.path().to_owned())),
         };
-        let activation = match (chat, locks) {
-            (Some(chat), _) => {
-                CommsActivation::compose_with_telegram_chat(true, home.path(), config, inputs, chat)
-            }
-            (None, Some(locks)) => CommsActivation::compose_with_decision_locks(
+        let activation = match locks {
+            Some(locks) => CommsActivation::compose_with_decision_locks(
                 true,
                 home.path(),
                 config,
                 inputs,
                 locks,
             ),
-            (None, None) => CommsActivation::compose(true, home.path(), config, inputs),
+            None => CommsActivation::compose(true, home.path(), config, inputs),
         }
         .map_err(|error| anyhow::anyhow!("native composition failed: {error}"))?
         .context("native owner enabled for the isolated fixture")?;
@@ -690,104 +670,6 @@ impl ActionComms for ActionHost {
     }
 }
 
-#[derive(Default)]
-pub(super) struct ChatProbe {
-    pub(super) targets: HashMap<String, TurnIdentity>,
-    pub(super) callers: HashMap<(Uuid, String), Caller>,
-    pub(super) turns: Mutex<Vec<TurnIdentity>>,
-    pub(super) resets: Mutex<Vec<TurnIdentity>>,
-    pub(super) bindings: Mutex<Vec<TurnIdentity>>,
-}
-
-impl ChatProbe {
-    pub(super) fn inputs(self: &Arc<Self>) -> TelegramChatInputs {
-        TelegramChatInputs {
-            policy: self.clone(),
-            runtime: Arc::new(ChatRuntime::default().with_turn_host(self.clone())),
-            output: Arc::new(ChatOutput),
-        }
-    }
-}
-
-impl TelegramChatPolicy for ChatProbe {
-    fn caller<'a>(
-        &'a self,
-        channel: Uuid,
-        sender: &'a str,
-        _: &'a str,
-    ) -> InboundCall<'a, Option<Caller>> {
-        Box::pin(async move { Ok(self.callers.get(&(channel, sender.into())).cloned()) })
-    }
-}
-
-impl TurnHost for ChatProbe {
-    fn resolve<'a>(
-        &'a self,
-        conversation: &'a str,
-        _: Option<&'a str>,
-    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
-        Box::pin(async move { Ok(self.targets.get(conversation).cloned()) })
-    }
-
-    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
-        Box::pin(async move {
-            self.turns.lock().unwrap().push(request.target.clone());
-            Ok(TurnSession {
-                config: LiveConfig {
-                    provider: Some("codex".into()),
-                    ..LiveConfig::default()
-                },
-                message_id: "fixture-chat-message".into(),
-                session_ref: "#1".into(),
-                current_branch: None,
-                worktree_path: None,
-                plan_auto_switch: false,
-                available_commands: None,
-            })
-        })
-    }
-
-    fn stream<'a>(
-        &'a self,
-        _: &'a TurnRequest,
-        _: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
-        Box::pin(async {
-            Ok(TurnCompletion {
-                sdk_session_id: "fixture-chat-sdk".into(),
-                tool_calls_count: 0,
-                usage: None,
-                context_window: None,
-                duration_ms: None,
-            })
-        })
-    }
-
-    fn end<'a>(&'a self, target: &'a TurnIdentity, _: TurnEnd) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async move {
-            self.resets.lock().unwrap().push(target.clone());
-            Ok(())
-        })
-    }
-
-    fn live_model(&self, target: &TurnIdentity) -> Option<String> {
-        self.bindings.lock().unwrap().push(target.clone());
-        Some("fixture-model".into())
-    }
-}
-
-struct ChatOutput;
-
-impl WsSender for ChatOutput {
-    fn send(&self, _: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 pub(super) const CALLBACK_CHAT: i64 = -4212;
 pub(super) const CALLBACK_MESSAGE: i64 = 4215;
 const WEBHOOK_SECRET: &str = "fixture-webhook-secret";
@@ -804,7 +686,10 @@ pub(super) struct CallbackPolicy {
 }
 
 impl CallbackAdmission for CallbackPolicy {
-    fn admit<'a>(&'a self, candidate: &'a CallbackCandidate) -> BoxFut<'a, Option<CallbackGrant>> {
+    fn admit<'a>(
+        &'a self,
+        candidate: &'a CallbackCandidate,
+    ) -> BoxFut<'a, Result<Option<CallbackGrant>, StoreError>> {
         Box::pin(async move {
             if candidate.channel_id != self.channel
                 || candidate.sender_id != CHAT
@@ -812,18 +697,18 @@ impl CallbackAdmission for CallbackPolicy {
                 || candidate.message_id != CALLBACK_MESSAGE.to_string()
                 || candidate.source_id.as_ref() != self.source.get()
             {
-                return None;
+                return Ok(None);
             }
             match candidate.action.as_deref() {
                 Some("ask_user_question") if candidate.session_id == Some(self.session) => {
                     let pool = self.pool.get().expect("callback fixture pool");
                     if !callback_session_is_live(pool, self.session).await {
-                        return None;
+                        return Ok(None);
                     }
                 }
                 Some("agent_target")
                     if candidate.session_id.is_none() && candidate.topic_id.is_none() => {}
-                _ => return None,
+                _ => return Ok(None),
             }
             let generation = self.generation.load(Ordering::Acquire);
             let gate = self.gate.lock().unwrap().take();
@@ -831,7 +716,7 @@ impl CallbackAdmission for CallbackPolicy {
                 entered.notify_one();
                 release.notified().await;
             }
-            Some(CallbackGrant(generation))
+            Ok(Some(CallbackGrant(generation)))
         })
     }
 

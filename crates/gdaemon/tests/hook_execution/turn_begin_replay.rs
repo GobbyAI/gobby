@@ -16,7 +16,7 @@ fn hub() -> Result<Hub> {
     Ok(hub)
 }
 
-fn seed_live_effects(hub: &Hub, status: &str, turn_state: &str) -> Result<()> {
+pub(super) fn seed_live_effects(hub: &Hub, status: &str, turn_state: &str) -> Result<()> {
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     let session = super::uuid(SESSION)?;
     let entry_id = format!("session:{session}");
@@ -49,13 +49,13 @@ fn seed_live_effects(hub: &Hub, status: &str, turn_state: &str) -> Result<()> {
 }
 
 #[derive(Debug, PartialEq)]
-struct Snapshot {
+pub(super) struct Snapshot {
     status: String,
-    lifecycle: Value,
+    pub(super) lifecycle: Value,
     effects: Value,
 }
 
-fn snapshot(hub: &Hub) -> Result<Snapshot> {
+pub(super) fn snapshot(hub: &Hub) -> Result<Snapshot> {
     let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     let session = super::uuid(SESSION)?;
     let row = admin.query_one(

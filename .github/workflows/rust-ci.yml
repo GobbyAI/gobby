@@ -5,8 +5,10 @@ on:
     branches: [main, "0.5.0", "0.9.0"]
     paths:
       - ".config/nextest.toml"
+      - ".github/actions/test-daemon-runtime/**"
       - ".github/actions/test-falkordb/**"
       - ".github/actions/test-postgres/**"
+      - ".github/actions/test-qdrant/**"
       - ".github/workflows/rust-ci.yml"
       - ".github/workflows/release-gcode.yml"
       - ".github/workflows/release-gcore.yml"
@@ -24,8 +26,10 @@ on:
     branches: [main, "0.9.0"]
     paths:
       - ".config/nextest.toml"
+      - ".github/actions/test-daemon-runtime/**"
       - ".github/actions/test-falkordb/**"
       - ".github/actions/test-postgres/**"
+      - ".github/actions/test-qdrant/**"
       - ".github/workflows/rust-ci.yml"
       - ".github/workflows/release-gcode.yml"
       - ".github/workflows/release-gcore.yml"
@@ -68,6 +72,9 @@ jobs:
       - name: Start isolated graph store
         uses: ./.github/actions/test-falkordb
 
+      - name: Start isolated vector store
+        uses: ./.github/actions/test-qdrant
+
       - name: Install uv for Python interoperability tests
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
         with:
@@ -75,6 +82,9 @@ jobs:
 
       - name: Install Python interoperability dependencies
         run: uv sync --dev
+
+      - name: Install daemon test runtime
+        uses: ./.github/actions/test-daemon-runtime
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
@@ -137,45 +147,58 @@ jobs:
         with:
           version: 0.16.0
 
-      - name: Test (gobby-daemon)
+      - name: Prepare daemon test schema and fixtures
         run: |
           GOBBY_DATABASE_URL="$DATABASE_URL" cargo run -p gobby-daemon --bin gdaemon -- schema apply
           cargo build -p gobby-daemon --example backend_supervisor_fixture --example no_worker_serve_fixture
-          cargo nextest run --profile ci -p gobby-daemon
+
+      - name: Test (gobby-daemon)
+        id: daemon-tests
+        run: cargo nextest run --profile ci -p gobby-daemon
 
       # gobby-terminal: Zig-free default-features gate, then vt-engine, then the
-      # default-features Windows cross lint
+      # default-features Windows cross lint. Once daemon tests have run, each
+      # downstream step can report its own result.
       - name: Clippy (gobby-terminal)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo clippy -p gobby-terminal --all-targets -- -D warnings
 
       - name: Test (gobby-terminal)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo nextest run --profile ci -p gobby-terminal
 
       # gobby-client: clippy is Zig-free; its tests run after the Zig setup
       - name: Clippy (gobby-client)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo clippy -p gobby-client --all-targets -- -D warnings
 
       # gobby-mcp: Zig-free stdio wrapper over gobby-core; no terminal host deps
       - name: Clippy (gobby-mcp)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo clippy -p gobby-mcp --all-targets -- -D warnings
 
       - name: Test (gobby-mcp)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo nextest run --profile ci -p gobby-mcp
 
-      - name: Clippy (gobby-terminal, vt-engine)
-        run: cargo clippy -p gobby-terminal --features vt-engine --all-targets -- -D warnings
+      - name: Clippy (gobby-terminal, vt-engine and test-seams)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
+        run: cargo clippy -p gobby-terminal --features vt-engine,test-seams --all-targets -- -D warnings
 
-      - name: Test (gobby-terminal, vt-engine)
-        run: cargo nextest run --profile ci -p gobby-terminal --features vt-engine
+      - name: Test (gobby-terminal, vt-engine and test-seams)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
+        run: cargo nextest run --profile ci -p gobby-terminal --features vt-engine,test-seams
 
       # After Zig: frame_source_live builds and drives a vt-engine gterm host.
       - name: Test (gobby-client)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: cargo nextest run --profile ci -p gobby-client
 
       # Windows cross lints default features only: the vendored libghostty-vt zig
       # build can't find the msvc stdlib.h on this runner. #22447 restores
       # vt-engine for this target after 1.0.
       - name: Clippy (gobby-terminal, Windows cross, default features)
+        if: ${{ !cancelled() && (steps.daemon-tests.outcome == 'success' || steps.daemon-tests.outcome == 'failure') }}
         run: |
           rustup target add x86_64-pc-windows-msvc
           cargo clippy -p gobby-terminal --target x86_64-pc-windows-msvc --all-targets -- -D warnings
@@ -237,8 +260,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Every database-backed gcore and gcode test reads DATABASE_URL through the
-      # gtest-support hub guard (gobby_test user and database), and gcode's
-      # build.rs compiles its gcode_postgres_tests modules only when it is set.
+      # gtest-support hub guard (gobby_test user and database) and fails without it.
       # The service container below creates that identity before any test step.
       DATABASE_URL: postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test
       GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:60892/gobby
@@ -311,6 +333,9 @@ jobs:
       - name: Start isolated graph store
         uses: ./.github/actions/test-falkordb
 
+      - name: Start isolated vector store
+        uses: ./.github/actions/test-qdrant
+
       - name: Create the gcode test database and machine identity
         run: |
           docker exec gobby-postgres-ci psql -U gobby -d gobby -c "CREATE DATABASE gobby_gcode_test"
@@ -348,7 +373,6 @@ jobs:
           GOBBY_SCHEMA_TEST_DATABASE_URL: postgresql://gobby:gobby_dev@127.0.0.1:60892/gobby_pool_test
         run: cargo nextest run --profile ci -p gobby-core --features postgres-pool -E 'test(postgres_pool)'
 
-      # The job's DATABASE_URL enables every gcode_postgres_tests module at build time.
       # Run all tests so new DB modules need no name-based CI allowlist, and
       # serialize nextest processes because they share one test database.
       - name: Test all gcode suites with PostgreSQL
@@ -389,6 +413,9 @@ jobs:
       - name: Start isolated graph store
         uses: ./.github/actions/test-falkordb
 
+      - name: Start isolated vector store
+        uses: ./.github/actions/test-qdrant
+
       - name: Install uv for Python interoperability tests
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
         with:
@@ -396,6 +423,9 @@ jobs:
 
       - name: Install Python interoperability dependencies
         run: uv sync --dev
+
+      - name: Install daemon test runtime
+        uses: ./.github/actions/test-daemon-runtime
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8

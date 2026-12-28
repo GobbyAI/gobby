@@ -4,6 +4,7 @@ use crate::graph::code_graph::{
     self, BatchGate, BatchOutcome, GraphLifecycleAction, GraphLifecycleOutput, SnapshotHold,
 };
 use crate::index_lock::{self, IndexLockPolicy, ProjectFileLockSet};
+use crate::node::hub::job_prune::PruneGuard;
 use crate::output::{self, Format};
 use crate::projection::{
     self, ProjectionReconcileFailure, retire,
@@ -380,13 +381,26 @@ fn retire_replaced_versions(
 }
 
 pub(crate) fn clear_project_graph(ctx: &Context) -> anyhow::Result<GraphLifecycleOutput> {
-    clear_project_graph_with_deadline(ctx, None)?
+    clear_project_graph_with_deadline(ctx, None, None)?
+        .ok_or_else(|| anyhow::anyhow!("graph clear deferred without a deadline"))
+}
+
+pub(crate) fn clear_prune_graph(
+    ctx: &Context,
+    conn: &mut postgres::Client,
+    guard: &mut PruneGuard<'_>,
+) -> anyhow::Result<GraphLifecycleOutput> {
+    if matches!(guard, PruneGuard::Operator) {
+        return clear_project_graph(ctx);
+    }
+    clear_project_graph_with_deadline(ctx, None, Some((conn, guard)))?
         .ok_or_else(|| anyhow::anyhow!("graph clear deferred without a deadline"))
 }
 
 fn clear_project_graph_with_deadline(
     ctx: &Context,
     deadlines: Option<OrphanGraphDeadlines>,
+    scheduled: Option<(&mut postgres::Client, &mut PruneGuard<'_>)>,
 ) -> anyhow::Result<Option<GraphLifecycleOutput>> {
     code_graph::require_graph_reads(ctx)?;
     let (mut hold, files_marked_pending) = if let Some(deadlines) = deadlines {
@@ -399,6 +413,12 @@ fn clear_project_graph_with_deadline(
             SnapshotHold::acquire_bounded(ctx, deadlines.work, deadlines.cleanup)?,
             files_marked_pending,
         )
+    } else if let Some((conn, guard)) = scheduled {
+        guard.before_remote(conn)?;
+        let hold = SnapshotHold::acquire(ctx, None)?;
+        let files_marked_pending = reset_scheduled_graph_index(ctx, conn, guard)?;
+        guard.before_remote(conn)?;
+        (hold, files_marked_pending)
     } else {
         let hold = SnapshotHold::acquire(ctx, None)?;
         (hold, reset_graph_index(ctx)?)
@@ -428,6 +448,22 @@ fn clear_project_graph_with_deadline(
             "summary": format!("marked {files_marked_pending} files pending and cleared graph projection"),
         }),
     )))
+}
+
+pub(crate) fn reset_scheduled_graph_index(
+    ctx: &Context,
+    conn: &mut postgres::Client,
+    guard: &mut PruneGuard<'_>,
+) -> anyhow::Result<u64> {
+    let project = db::id_param(&ctx.project_id)?;
+    let machine = db::id_param(&ctx.machine_id)?;
+    guard.write(conn, |tx| {
+        let count = db::reset_graph_sync_by_id(tx, project)?;
+        if db::session_overlay_claim(tx)? == Some(project) {
+            db::reset_pin_graph_by_id(tx, machine, project)?;
+        }
+        Ok(count)
+    })
 }
 
 fn reset_graph_index(ctx: &Context) -> anyhow::Result<u64> {
@@ -671,7 +707,7 @@ fn clear_orphan_with_deadline(
                 if Instant::now() >= deadlines.work {
                     return Ok(None);
                 }
-                match clear_project_graph_with_deadline(ctx, Some(deadlines)) {
+                match clear_project_graph_with_deadline(ctx, Some(deadlines), None) {
                     Err(error)
                         if gobby_core::falkor::suspension::SnapshotWaitDeferred::is_in(&error)
                             || Instant::now() >= deadlines.work =>

@@ -12,8 +12,7 @@ use gobby_core::{
 use gobby_test_support::{
     database::{RunDatabase, start_run_database},
     hub_guard::{
-        DbUrlError, FIXTURE_DATABASE_PREFIX, check_derived_url, check_test_hub,
-        database_url_for_tests,
+        FIXTURE_DATABASE_PREFIX, check_derived_url, check_test_hub, database_url_for_tests,
     },
 };
 use uuid::Uuid;
@@ -21,11 +20,7 @@ use uuid::Uuid;
 const CHECKOUT_BUDGET: Duration = Duration::from_secs(5);
 
 fn fixture() -> anyhow::Result<Option<(RunDatabase, Uuid)>> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = start_run_database(&guard)?;
     let mut client = connect_readwrite_without_grant(database.url())?;

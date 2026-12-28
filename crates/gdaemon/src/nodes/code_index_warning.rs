@@ -68,7 +68,7 @@ async fn read_warning(body: Body) -> Result<CodeIndexWarningBody, &'static str> 
     serde_json::from_value(value).map_err(|_| INVALID_BODY)
 }
 
-async fn append_warning(
+pub(crate) async fn append_warning(
     pool: &Pool,
     machine: Uuid,
     run: Uuid,
@@ -90,12 +90,7 @@ async fn append_warning(
             cwd: redact_terminal_output(&body.warning.cwd),
             message: redact_terminal_output(&body.warning.message),
         };
-        let prompt = format!(
-            "{}\n\n---\n\n## Code Index\n\
-             Use standard file search and read tools for code navigation in this isolated \
-             workspace. Code-index preflight failed: {}",
-            body.prompt, warning.message
-        );
+        let prompt = warning_prompt(&body.prompt, &warning.message);
         if let Some(child) = child {
             let mut updates = Map::new();
             updates.insert("code_index_preflight_warning".into(), json!(warning));
@@ -105,6 +100,14 @@ async fn append_warning(
         Ok(Some(prompt))
     })
     .await
+}
+
+pub(crate) fn warning_prompt(prompt: &str, message: &str) -> String {
+    format!(
+        "{prompt}\n\n---\n\n## Code Index\n\
+         Use standard file search and read tools for code navigation in this isolated \
+         workspace. Code-index preflight failed: {message}"
+    )
 }
 
 fn detail(status: StatusCode, code: &str) -> Response {
