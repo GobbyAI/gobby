@@ -314,7 +314,7 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Activation condition for #27403.** Before either native message read tool serves requests, refuse calls without a verified caller. For API-key and browser callers, permit reads only for sessions on machines their authenticated user owns. Cover allowed and refused reads for both tools in the activation tests, including a request with no verified caller. The native tools stay dormant until those checks are in place.
 
-**Activation condition for #27438.** Before native terminal writes serve requests, verify a complete workerless native write on the final #27063 Owner fixture. Keep the default Proxy route until that test passes.
+**Activation condition for #27438.** Before native terminal writes serve requests, verify a complete workerless native write on the final #27063 Owner fixture. Met by `terminal_tools::tests::gate_tests::cases::workerless_wake_writes_its_fixed_line_once`: with no Python worker, `send_wake` is refused while the caller lacks the capability the target requires; with it, the tool writes its fixed line exactly once and leaves the pending message queued. The test fails when `send_wake` asks the worker again. Limit: the terminal host is a double, so no real `gterm` process receives the text. The default route stays Proxy until the Owner activation.
 
 **Rationale:** #24173 criterion 8, tasks-family and agents-family all claim the mailbox, and the cron plan's 2026-10-24 ruling assumed #22340 was still parked. One owner per table API follows crates/AGENTS.md.
 
