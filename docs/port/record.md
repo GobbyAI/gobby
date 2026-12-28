@@ -11750,3 +11750,9 @@ Native related-memory lookup requires the resolved dispatch project to match the
 
 - Failed opens retain the Python SDK's status and body. Native MCP issues a session ID only after it accepts initialization and creates an owned entry. A failed open omits the provisional session header the SDK can issue.
 - Memory activation requires #26026 and #27504 to close. On the named integrated tip with #27503 and #26966, verify untracked operator Memory over an initialized native transport makes zero native before-tool, Python policy and Python tool calls, and verify the bound control runs its expected hook.
+
+### #27521 Native external MCP servers in serve (dormant)
+
+- Serve builds one `ExternalBackend` before the tool registry, so the gateway and the MCP management tools share it. This needs the Rust runner, the Native gateway mount and `NATIVE_EXTERNAL_MCP` (`crates/gdaemon/src/serve/start.rs`), which is false.
+- The isolated harness enters through `run_form_with_native_external_mcp` with its own `PoolConfig`. The daemon always uses the default one: its own executable hosts the child watchdog, and no setting selects another.
+- **Before `NATIVE_EXTERNAL_MCP` is on:** tests on a served daemon show that a management tool reaches the shared backend, and that a published configuration change reaches a tool call. The two `mcp_gw2_native` rows cover neither.
