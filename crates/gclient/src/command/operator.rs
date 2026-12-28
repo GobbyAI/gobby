@@ -132,6 +132,10 @@ pub struct OperatorOutput {
 }
 
 impl OperatorClient {
+    pub(super) fn has_credential(&self) -> bool {
+        self.authorization.is_some()
+    }
+
     pub fn new(base_url: &str, token: Option<&str>) -> Result<Self, CommandError> {
         let base_url =
             Url::parse(base_url).map_err(|_| CommandError::connection("invalid daemon address"))?;

@@ -74,6 +74,35 @@ async fn restore(args: &[&str], daemon: &MockDaemon) -> OperatorOutput {
     sessions::run(&args, cwd.path(), &client).await
 }
 
+async fn assert_restore_without_key_sends_nothing(args: &[&str]) {
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), None).expect("keyless client");
+    let cwd = project_dir();
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(daemon.http_request_count(), 0, "restore sent a request");
+    assert_eq!(
+        (output.exit, output.stdout.as_str(), output.stderr.as_str()),
+        (1, "", LOGIN_HINT)
+    );
+}
+
+#[tokio::test]
+async fn restore_without_operator_key_sends_nothing() {
+    assert_restore_without_key_sends_nothing(&["restore", SESSION]).await;
+}
+
+#[tokio::test]
+async fn restore_all_without_operator_key_sends_nothing() {
+    assert_restore_without_key_sends_nothing(&["restore", "--all"]).await;
+}
+
+#[tokio::test]
+async fn restore_path_without_operator_key_sends_nothing() {
+    assert_restore_without_key_sends_nothing(&["restore", SESSION, "--path", "recovered.jsonl"])
+        .await;
+}
+
 fn assert_lookup(daemon: &MockDaemon, reference: &str, total: usize) {
     let requests = daemon.requests();
     assert_eq!(requests.len(), total, "{requests:?}");
