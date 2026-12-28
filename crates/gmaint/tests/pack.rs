@@ -3,8 +3,8 @@
 #![cfg(any(target_os = "linux", target_vendor = "apple"))]
 
 use std::error::Error;
-use std::fs::{self, File, Permissions};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,6 +63,16 @@ impl Installation {
         self.root.path().join("pack.tar.gz")
     }
 
+    fn configure_files_home(&self) -> TestResult {
+        let bootstrap = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.home.join("bootstrap.yaml"))?;
+        serde_json::to_writer(bootstrap, &json!({"files_home": self.files}))?;
+        Ok(())
+    }
+
     fn python(&self, code: &str, archive: &Path, extra: &[&str]) -> TestResult {
         let output = Command::new("uv")
             .args(["run", "--no-sync", "--offline", "env"])
@@ -77,6 +87,7 @@ impl Installation {
             .env("GOBBY_TEST_PROTECT", "1")
             .env_remove("DATABASE_URL")
             .env_remove("GOBBY_SCHEMA_TEST_DATABASE_URL")
+            .env_remove("VIRTUAL_ENV")
             .output()?;
         assert!(
             output.status.success(),
@@ -227,6 +238,7 @@ fn unsafe_members_match_python() -> TestResult {
 #[test]
 fn archives_cross_both_ways() -> TestResult {
     let source = Installation::new()?;
+    source.configure_files_home()?;
     fs::create_dir(source.home.join("config"))?;
     fs::write(source.home.join("config/nested"), b"fixture data")?;
     fs::write(source.home.join("machine_id"), b"fixture machine")?;
@@ -272,6 +284,7 @@ fn archives_cross_both_ways() -> TestResult {
     writer.publish()?;
 
     let restored = Installation::new()?;
+    restored.configure_files_home()?;
     restored.python(PYTHON_UNPACK, &output, &[])?;
     for name in ["nested", "second"] {
         assert_eq!(
