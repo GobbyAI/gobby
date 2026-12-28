@@ -78,6 +78,15 @@ impl Vectors {
                     async move { AxumJson(json!({"result": hits, "status": "ok"})) }
                 }),
             );
+        Self::serving(app, embeddings, searches).await
+    }
+
+    /// The same context over another vector service.
+    pub(crate) async fn serving(
+        app: Router,
+        embeddings: Arc<Mutex<Vec<Value>>>,
+        searches: Arc<Mutex<Vec<Value>>>,
+    ) -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move {

@@ -4,7 +4,7 @@ pub(crate) mod bm25_startup;
 
 mod embedding_generation;
 pub(crate) use embedding_generation::ServingRegistration;
-pub use embedding_generation::{ServingConsumer, ServingSource};
+pub use embedding_generation::{ServingConsumer, ServingSource, tool_fill::ToolEmbeddingFill};
 
 use std::collections::BTreeMap;
 use std::future::Future;

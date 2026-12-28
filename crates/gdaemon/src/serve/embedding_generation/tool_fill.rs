@@ -69,7 +69,7 @@ pub(in crate::serve) enum FillError {
 type FillResult = Result<FillStats, FillError>;
 type RunningFills = HashMap<Uuid, Shared<BoxFuture<'static, FillResult>>>;
 
-pub(in crate::serve) struct ToolEmbeddingFill {
+pub struct ToolEmbeddingFill {
     pool: Arc<Pool>,
     slot: Arc<EmbeddingServingSlot>,
     config: Arc<ConfigEpochPublisher>,
@@ -102,7 +102,7 @@ impl Drop for RunningFill {
 }
 
 impl ToolEmbeddingFill {
-    pub(in crate::serve) fn new(
+    pub fn new(
         pool: Arc<Pool>,
         slot: Arc<EmbeddingServingSlot>,
         config: Arc<ConfigEpochPublisher>,
