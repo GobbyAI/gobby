@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, os::unix::fs::symlink, path::Path};
 
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use uuid::Uuid;
@@ -56,6 +56,33 @@ async fn a_matching_maintenance_claim_reaches_bootstrap_lookup_and_stays_held()
     ));
     drop(claim);
     let _next = maintenance_claim(home.path())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_linked_home_is_accepted_until_its_target_changes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let other = root.path().join("other");
+    let link = root.path().join("link");
+    fs::create_dir(&home)?;
+    fs::create_dir(&other)?;
+    symlink(&home, &link)?;
+    let claim = maintenance_claim(&link)?;
+    let expected =
+        "PostgreSQL bootstrap DSN is not configured. Run `gobby postgres install` first.";
+    let (backup, restore) = borrowed_errors(&link, &claim).await;
+    assert_eq!(backup.as_deref(), Some(expected));
+    assert_eq!(restore.as_deref(), Some(expected));
+
+    fs::remove_file(&link)?;
+    symlink(&other, &link)?;
+    assert_claim_refused(&link, &claim).await;
+    assert!(matches!(
+        maintenance_claim(&home),
+        Err(FilesArchiveError::Busy)
+    ));
     Ok(())
 }
 

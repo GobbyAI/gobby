@@ -112,17 +112,20 @@ impl PostgresBackup {
 
     /// The database of the bootstrap file, when it is an allowed target.
     pub async fn target(&self) -> Result<Target, String> {
+        self.target_at(&self.home).await
+    }
+
+    async fn target_at(&self, home: &Path) -> Result<Target, String> {
         // The error could quote the file, which holds the password.
-        let database_url =
-            postgres_database_url_from_bootstrap_file(&self.home.join("bootstrap.yaml"))
-                .map_err(
-                    |_| "Unable to resolve PostgreSQL bootstrap DSN: bootstrap.yaml cannot be read",
-                )?
-                .ok_or(
-                    "PostgreSQL bootstrap DSN is not configured. Run `gobby postgres install` \
+        let database_url = postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
+            .map_err(
+                |_| "Unable to resolve PostgreSQL bootstrap DSN: bootstrap.yaml cannot be read",
+            )?
+            .ok_or(
+                "PostgreSQL bootstrap DSN is not configured. Run `gobby postgres install` \
                      first.",
-                )?;
-        target::resolve(&self.home, &self.environment, database_url).await
+            )?;
+        target::resolve(home, &self.environment, database_url).await
     }
 
     /// Dumps the database into `output`, or into a new directory under the home.
@@ -150,8 +153,10 @@ impl PostgresBackup {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))] claim: Option<&HomeClaim>,
     ) -> Result<Backup, String> {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        self.check_borrowed_claim(claim)?;
-        let target = self.target().await?;
+        let home = self.checked_home(claim)?;
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        let home = self.home.as_path();
+        let target = self.target_at(home).await?;
         let limit = self.dump_limit()?;
         let docker = self.docker()?;
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -161,7 +166,7 @@ impl PostgresBackup {
         let given = output.map_or_else(
             || {
                 let name = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-                self.home.join("backups").join("postgres").join(name)
+                home.join("backups").join("postgres").join(name)
             },
             Path::to_path_buf,
         );
@@ -253,8 +258,10 @@ impl PostgresBackup {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))] claim: Option<&HomeClaim>,
     ) -> Result<Restored, String> {
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        self.check_borrowed_claim(claim)?;
-        let target = self.target().await?;
+        let home = self.checked_home(claim)?;
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        let home = self.home.as_path();
+        let target = self.target_at(home).await?;
         let docker = self.docker()?;
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         let _claim = claim.is_none().then(|| self.claim()).transpose()?;
@@ -284,7 +291,7 @@ impl PostgresBackup {
                  --allow-unverified to restore without SHA256 verification."
             ));
         }
-        let home = self.home.clone();
+        let home = home.to_owned();
         let archive = tokio::task::spawn_blocking(move || files::snapshot(dump, &home))
             .await
             .map_err(|_| "PostgreSQL dump cannot be copied")?
@@ -358,11 +365,12 @@ impl PostgresBackup {
     }
 
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-    fn check_borrowed_claim(&self, claim: Option<&HomeClaim>) -> Result<(), String> {
-        if claim.is_some_and(|claim| !claim.holds_home(&self.home)) {
-            return Err("Maintenance claim does not hold this Gobby home".into());
+    fn checked_home<'a>(&'a self, claim: Option<&'a HomeClaim>) -> Result<&'a Path, String> {
+        match claim {
+            None => Ok(&self.home),
+            Some(claim) if claim.holds_home(&self.home) => Ok(claim.gobby_home()),
+            Some(_) => Err("Maintenance claim does not hold this Gobby home".into()),
         }
-        Ok(())
     }
 
     /// Keeps every daemon and every other maintenance out until it is dropped.

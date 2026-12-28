@@ -161,8 +161,11 @@ impl HomeClaim {
     }
 
     pub(crate) fn holds_home(&self, home: &Path) -> bool {
+        let Ok(home) = home.canonicalize() else {
+            return false;
+        };
         self.gobby_home == home
-            && same_directory(home, &self.directory).unwrap_or(false)
+            && same_directory(&home, &self.directory).unwrap_or(false)
             && matches!(
                 require_maintenance_claim(&home.join("gobby.pid"), Some(&self.claim)),
                 Ok(MaintenanceAdmission::HeldByThisProcess)
@@ -173,14 +176,18 @@ impl HomeClaim {
 /// Holds off the daemon and other maintenance of `gobby_home`. Keep it until the last write.
 /// A claim that this process already holds refuses as well, its own daemon claim included.
 pub fn maintenance_claim(gobby_home: &Path) -> Result<HomeClaim, FilesArchiveError> {
-    let directory = open_root(gobby_home).map_err(|_| FilesArchiveError::ClaimUnavailable)?;
+    // A linked Gobby home is supported. Anchor the claim to its resolved directory.
+    let gobby_home = gobby_home
+        .canonicalize()
+        .map_err(|_| FilesArchiveError::ClaimUnavailable)?;
+    let directory = open_root(&gobby_home).map_err(|_| FilesArchiveError::ClaimUnavailable)?;
     match require_maintenance_claim(&gobby_home.join("gobby.pid"), None) {
         Ok(MaintenanceAdmission::Acquired(claim)) => {
-            if !same_directory(gobby_home, &directory).unwrap_or(false) {
+            if !same_directory(&gobby_home, &directory).unwrap_or(false) {
                 return Err(FilesArchiveError::ClaimUnavailable);
             }
             Ok(HomeClaim {
-                gobby_home: gobby_home.to_owned(),
+                gobby_home,
                 directory,
                 claim,
             })
