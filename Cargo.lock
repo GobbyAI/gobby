@@ -3262,6 +3262,7 @@ dependencies = [
  "temp-env",
  "tempfile",
  "toml",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",
@@ -3308,6 +3309,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-service",
+ "tracing",
  "url",
  "windows-sys 0.61.2",
 ]

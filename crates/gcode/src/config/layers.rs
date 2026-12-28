@@ -114,9 +114,9 @@ impl ServiceSource {
                             Ok((source, revision)) => {
                                 Ok((source, Some(revision), HubConfigCaptureStatus::Complete))
                             }
-                            Err(error) => capture_failure(error, None, hub_capture),
+                            Err(error) => capture_failure(error, false, hub_capture),
                         },
-                        Err(error) => capture_failure(error, None, hub_capture),
+                        Err(error) => capture_failure(error, false, hub_capture),
                     };
                 }
                 Ok((

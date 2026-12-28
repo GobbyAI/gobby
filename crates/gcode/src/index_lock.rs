@@ -451,7 +451,11 @@ fn try_advisory_lock_until_mode(
                 total_wait.as_secs(),
                 holder_detail(conn, key),
             );
-            log::warn!("{notice}");
+            tracing::warn!(
+                "waiting for the gcode index lock ({}s elapsed, giving up after {}s)",
+                elapsed.as_secs(),
+                total_wait.as_secs()
+            );
             eprintln!("warning: {notice}");
             next_notice = notify_every.map(|interval| due + interval);
         }

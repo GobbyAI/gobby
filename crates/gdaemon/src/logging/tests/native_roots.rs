@@ -13,9 +13,6 @@ const PENDING_TRACING: &[&str] = &[
     "gobby_workflows",
 ];
 
-// These roots currently emit through the log facade. Conversion belongs to #27322.
-const PENDING_LOG: &[&str] = &["gobby_code", "gobby_codeindex"];
-
 const NO_NATIVE_WARNINGS: &[&str] = &[
     "gobby_assets",
     "gobby_chat",
@@ -106,12 +103,7 @@ fn every_linked_workspace_root_has_a_warning_routing_disposition() {
         })
         .collect();
 
-    let listed = [
-        NATIVE_WARNING_ROOTS,
-        PENDING_TRACING,
-        PENDING_LOG,
-        NO_NATIVE_WARNINGS,
-    ];
+    let listed = [NATIVE_WARNING_ROOTS, PENDING_TRACING, NO_NATIVE_WARNINGS];
     let expected: BTreeSet<_> = listed
         .iter()
         .flat_map(|roots| roots.iter().copied())

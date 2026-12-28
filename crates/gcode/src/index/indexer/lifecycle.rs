@@ -143,26 +143,27 @@ pub(super) fn get_stale_files(
             &[&machine_uuid, &project_uuid],
         )
         .map_err(|error| {
-            log::error!(
-                "failed to query indexed files for stale detection for project {project_id}: {error}"
+            tracing::error!(
+                "failed to query indexed files for stale detection: {}",
+                gobby_core::postgres::driver_error_class(&error)
             );
             error
         })?;
     for row in rows {
         let file_path = match row.try_get::<_, String>("file_path") {
             Ok(file_path) => file_path,
-            Err(error) => {
-                log::warn!(
-                    "skipping malformed indexed-file stale-detection row for project {project_id}: file_path: {error}"
+            Err(_) => {
+                tracing::warn!(
+                    "skipping malformed indexed-file stale-detection row: invalid file_path"
                 );
                 continue;
             }
         };
         let content_hash = match row.try_get::<_, String>("content_hash") {
             Ok(content_hash) => content_hash,
-            Err(error) => {
-                log::warn!(
-                    "skipping malformed indexed-file stale-detection row for project {project_id}, file {file_path}: content_hash: {error}"
+            Err(_) => {
+                tracing::warn!(
+                    "skipping malformed indexed-file stale-detection row: invalid content_hash"
                 );
                 continue;
             }
@@ -234,17 +235,18 @@ pub(super) fn get_orphan_files(
             &[&machine_uuid, &project_uuid],
         )
         .map_err(|error| {
-            log::error!(
-                "failed to query indexed files for orphan detection for project {project_id}: {error}"
+            tracing::error!(
+                "failed to query indexed files for orphan detection: {}",
+                gobby_core::postgres::driver_error_class(&error)
             );
             error
         })?;
     for row in rows {
         let file_path = match row.try_get::<_, String>("file_path") {
             Ok(file_path) => file_path,
-            Err(error) => {
-                log::warn!(
-                    "skipping malformed indexed-file orphan-detection row for project {project_id}: file_path: {error}"
+            Err(_) => {
+                tracing::warn!(
+                    "skipping malformed indexed-file orphan-detection row: invalid file_path"
                 );
                 continue;
             }

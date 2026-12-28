@@ -92,8 +92,8 @@ impl Drop for LaunchLease {
         };
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(release)) {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => log::warn!("Maintenance launch lease dropped: {error}"),
-            Err(_) => log::warn!("Maintenance launch lease dropped: its revocation panicked"),
+            Ok(Err(_)) => tracing::warn!("Maintenance launch lease dropped: revocation failed"),
+            Err(_) => tracing::warn!("Maintenance launch lease dropped: its revocation panicked"),
         }
     }
 }
@@ -192,7 +192,7 @@ impl<I: MaintenanceIssuer> MaintenanceLaunch for ManagedMaintenanceLaunch<I> {
             if let Err(mpsc::SendError(Ok(abandoned))) = sent.send(issued)
                 && issuer.revoke(abandoned).await.is_err()
             {
-                log::warn!("Maintenance grant for {project} was abandoned and not revoked");
+                tracing::warn!("Maintenance grant for {project} was abandoned and not revoked");
             }
         });
         let issued = match received.recv_timeout(timeout) {

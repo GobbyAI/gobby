@@ -230,7 +230,7 @@ impl Pass {
         self.check_stop()?;
         let lease = self.launch.open(&project.id, self.settings.timeout)?;
         let result = self.repair_with_lease(&project.id, &root, lease.env());
-        if let Err(_) = lease.release() {
+        if lease.release().is_err() {
             tracing::warn!(
                 "Nightly repair {} grant for {} could not be revoked",
                 self.run_id,

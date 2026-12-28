@@ -103,6 +103,22 @@ pub enum FailureKind {
     Command,
 }
 
+impl FailureKind {
+    pub(super) const fn log_label(&self) -> &'static str {
+        match self {
+            Self::ConfigUnavailable => "configuration unavailable",
+            Self::Busy => "index lock busy",
+            Self::IndexedFileNotFound { .. } => "indexed file missing",
+            Self::ProjectNotFound => "project missing",
+            Self::EmbeddingTransport => "embedding transport unavailable",
+            Self::FalkorTransport => "graph transport unavailable",
+            Self::Timeout => "operation timed out",
+            Self::Unavailable => "projection unavailable",
+            Self::Command => "projection failed",
+        }
+    }
+}
+
 /// One failed projection. `transient_text` is set when the failure's text names a hub
 /// handshake or daemon reachability timeout; vector sync retries such a failure whatever
 /// its kind, except `Timeout` and `Unavailable`, which are always retried.
@@ -143,6 +159,15 @@ impl fmt::Display for ProjectionFailure {
 pub enum StoreError {
     PoolUnavailable(String),
     Other(String),
+}
+
+impl StoreError {
+    pub(super) const fn log_label(&self) -> &'static str {
+        match self {
+            Self::PoolUnavailable(_) => "hub unavailable",
+            Self::Other(_) => "store operation failed",
+        }
+    }
 }
 
 impl fmt::Display for StoreError {
@@ -388,8 +413,11 @@ impl SyncWorker {
             match is_dir(&root) {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(error) => {
-                    log::warn!("Sync worker: skipping project {}: {error}", project.id);
+                Err(_) => {
+                    tracing::warn!(
+                        "Sync worker: skipping project {}: unable to inspect checkout root",
+                        project.id
+                    );
                     continue;
                 }
             }
@@ -465,7 +493,7 @@ impl SyncWorker {
                 outcome(true, None, None)
             }
             Err(PassError::Store(error)) => {
-                log::error!("Sync worker pass error: {error}");
+                tracing::error!("Sync worker pass error: {}", error.log_label());
                 outcome(
                     false,
                     Some(format!("Sync worker pass error: {error}")),
@@ -488,7 +516,7 @@ impl SyncWorker {
             .unwrap_or_else(PoisonError::into_inner);
         if warned_at.is_none_or(|at| at.elapsed() >= POOL_WARNING_INTERVAL) {
             *warned_at = Some(Instant::now());
-            log::warn!("Sync worker: hub temporarily unavailable; skipping pass");
+            tracing::warn!("Sync worker: hub temporarily unavailable; skipping pass");
         }
     }
 
@@ -562,10 +590,11 @@ impl SyncWorker {
                 return Err(failure);
             }
             if attempt == 0 {
-                log::warn!(
-                    "Sync worker: transient {} sync failure for {file_path}; retrying up to {} times: {failure}",
+                tracing::warn!(
+                    "Sync worker: transient {} sync failure; retrying up to {} times: {}",
                     store.name(),
-                    RETRY_BACKOFF.len()
+                    RETRY_BACKOFF.len(),
+                    failure.kind.log_label()
                 );
             }
             if attempt == RETRY_BACKOFF.len() || self.any_in(guards, BreakerState::Open) {
@@ -589,7 +618,10 @@ impl SyncWorker {
                     Ok(()) => self.record(&armed, &[], &[]),
                     Err(failure) => {
                         self.record(&armed, &[Which::Vector], &[]);
-                        log::error!("Sync worker: pinned vector sync failed for {path}: {failure}");
+                        tracing::error!(
+                            "Sync worker: pinned vector sync failed: {}",
+                            failure.kind.log_label()
+                        );
                     }
                 }
             }
@@ -601,7 +633,10 @@ impl SyncWorker {
                     Ok(()) => self.record(&armed, &[], &[]),
                     Err(failure) => {
                         self.record(&armed, &[Which::Gateway], &[]);
-                        log::error!("Sync worker: pinned graph sync failed for {path}: {failure}");
+                        tracing::error!(
+                            "Sync worker: pinned graph sync failed: {}",
+                            failure.kind.log_label()
+                        );
                     }
                 }
             }
@@ -654,8 +689,8 @@ impl SyncWorker {
     ) -> bool {
         match self.sync_file(ctx, settings, project_id, root, file) {
             Ok(did_work) => did_work,
-            Err(error) => {
-                log::error!("Sync worker: failed to sync {}: {error}", file.file_path);
+            Err(_) => {
+                tracing::error!("Sync worker: failed to sync indexed file");
                 false
             }
         }
@@ -693,10 +728,7 @@ impl SyncWorker {
             match self.sync_graph(ctx, settings, project_id, root, &current, &mut did_work) {
                 Ok(Some(early)) => return Ok(early),
                 Ok(None) => {}
-                Err(error) => log::error!(
-                    "Sync worker: graph sync failed for {}: {error}",
-                    current.file_path
-                ),
+                Err(_) => tracing::error!("Sync worker: graph sync failed"),
             }
         }
         Ok(did_work)
@@ -719,7 +751,7 @@ impl SyncWorker {
         let path = &current.file_path;
         if let Err(error) = self.store.mark_vector_attempted(&current.id) {
             self.record(&armed, &[], &[]);
-            log::error!("Sync worker: vector sync failed for {path}: {error}");
+            tracing::error!("Sync worker: vector sync failed: {}", error.log_label());
             return Ok(None);
         }
         let failure = match self.project(
@@ -743,7 +775,10 @@ impl SyncWorker {
             self.store
                 .requeue_vector(&current.id)
                 .map_err(|error| error.to_string())?;
-            log::error!("Sync worker: vector sync retries exhausted for {path}: {failure}");
+            tracing::error!(
+                "Sync worker: vector sync retries exhausted: {}",
+                failure.kind.log_label()
+            );
             Ok(())
         };
         match &failure.kind {
@@ -757,13 +792,13 @@ impl SyncWorker {
             }
             FailureKind::IndexedFileNotFound { file_path, .. } => {
                 self.record(&armed, &[], &[]);
-                if !self.file_not_found(project_id, root, file_path, Store::Vector, &failure)? {
+                if !self.file_not_found(project_id, root, file_path, Store::Vector)? {
                     return Ok(Some(false));
                 }
             }
             FailureKind::ProjectNotFound => {
                 self.record(&armed, &[], &[]);
-                self.project_not_found(project_id, root, path, Store::Vector, &failure)?;
+                self.project_not_found(project_id, root, Store::Vector)?;
                 return Ok(Some(false));
             }
             FailureKind::EmbeddingTransport | FailureKind::Timeout | FailureKind::Unavailable => {
@@ -774,7 +809,10 @@ impl SyncWorker {
             }
             FailureKind::FalkorTransport | FailureKind::Command => {
                 self.record(&armed, &[], &[]);
-                log::error!("Sync worker: vector sync failed for {path}: {failure}");
+                tracing::error!(
+                    "Sync worker: vector sync failed: {}",
+                    failure.kind.log_label()
+                );
             }
         }
         Ok(None)
@@ -805,7 +843,7 @@ impl SyncWorker {
         let path = &current.file_path;
         if let Err(error) = self.store.mark_graph_attempted(&current.id) {
             self.record(&armed, &[], &[]);
-            log::error!("Sync worker: graph sync failed for {path}: {error}");
+            tracing::error!("Sync worker: graph sync failed: {}", error.log_label());
             return Ok(None);
         }
         let failure = match self.project(
@@ -830,7 +868,10 @@ impl SyncWorker {
                 self.store
                     .requeue_graph(&current.id)
                     .map_err(|error| error.to_string())?;
-                log::error!("Sync worker: graph sync retries exhausted for {path}: {failure}");
+                tracing::error!(
+                    "Sync worker: graph sync retries exhausted: {}",
+                    failure.kind.log_label()
+                );
                 return Ok(Some(*did_work));
             }
             FailureKind::Busy => {
@@ -839,13 +880,13 @@ impl SyncWorker {
             }
             FailureKind::IndexedFileNotFound { file_path, .. } => {
                 self.record(&armed, &[], &[]);
-                if !self.file_not_found(project_id, root, file_path, Store::Graph, &failure)? {
+                if !self.file_not_found(project_id, root, file_path, Store::Graph)? {
                     return Ok(Some(false));
                 }
             }
             FailureKind::ProjectNotFound => {
                 self.record(&armed, &[], &[]);
-                self.project_not_found(project_id, root, path, Store::Graph, &failure)?;
+                self.project_not_found(project_id, root, Store::Graph)?;
                 return Ok(Some(false));
             }
             // Python records these as breaker successes and requeues (:672-683).
@@ -854,11 +895,17 @@ impl SyncWorker {
                 self.store
                     .requeue_graph(&current.id)
                     .map_err(|error| error.to_string())?;
-                log::error!("Sync worker: graph sync retries exhausted for {path}: {failure}");
+                tracing::error!(
+                    "Sync worker: graph sync retries exhausted: {}",
+                    failure.kind.log_label()
+                );
             }
             FailureKind::EmbeddingTransport | FailureKind::Command => {
                 self.record(&armed, &[], &[]);
-                log::error!("Sync worker: graph sync failed for {path}: {failure}");
+                tracing::error!(
+                    "Sync worker: graph sync failed: {}",
+                    failure.kind.log_label()
+                );
             }
         }
         Ok(None)
@@ -871,7 +918,6 @@ impl SyncWorker {
         root: &Path,
         file_path: &str,
         store: Store,
-        failure: &ProjectionFailure,
     ) -> Result<bool, Escape> {
         let kind = store.name();
         let Some(refreshed) = self
@@ -891,28 +937,19 @@ impl SyncWorker {
         if !exists(&root.join(&refreshed.file_path))? {
             return Ok(false);
         }
-        log::warn!(
-            "Sync worker: indexed file {} missing in the projection index for project {project_id} during {kind} sync; leaving it pending for retry: {failure}",
-            refreshed.file_path
+        tracing::warn!(
+            "Sync worker: indexed file missing in the projection index for project {project_id} during {kind} sync; leaving it pending for retry"
         );
         Ok(true)
     }
 
     /// `_handle_project_not_found` (:259-283).
-    fn project_not_found(
-        &self,
-        project_id: &str,
-        root: &Path,
-        file_path: &str,
-        store: Store,
-        failure: &ProjectionFailure,
-    ) -> Result<(), Escape> {
+    fn project_not_found(&self, project_id: &str, root: &Path, store: Store) -> Result<(), Escape> {
         if !is_dir(root)? {
             return self.purge(project_id, root);
         }
-        log::warn!(
-            "Sync worker: projection project missing for {project_id} at {} during {} sync of {file_path}: {failure}",
-            root.display(),
+        tracing::warn!(
+            "Sync worker: projection project missing for {project_id} during {} sync",
             store.name()
         );
         Ok(())
