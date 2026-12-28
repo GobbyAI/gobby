@@ -22,3 +22,5 @@ pub(crate) mod transport_support;
 
 #[cfg(test)]
 mod connection_tests;
+#[cfg(test)]
+mod tool_call_tests;

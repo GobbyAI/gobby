@@ -104,3 +104,4 @@ pub mod session_argument;
 pub mod surface;
 pub mod task_close_candidate;
 pub mod variable_doors;
+pub mod ws_call;
