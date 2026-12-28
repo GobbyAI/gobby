@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::operator::{
     escape_terminal_multiline, escape_terminal_text, status_error, OperatorClient, OperatorOutput,
+    OperatorReply,
 };
 use super::option_suggestion::no_such_option;
 use super::CommandError;
@@ -490,15 +491,14 @@ async fn render_list(rows: &[Value], client: &OperatorClient) -> Result<String, 
     Ok(output)
 }
 
-async fn show(
+pub(super) async fn lookup(
     reference: &str,
-    json_format: bool,
     cwd: &Path,
     client: &OperatorClient,
-) -> Result<OperatorOutput, CommandError> {
+) -> Result<OperatorReply, CommandError> {
     let project = client.resolve_project(cwd, None).await?;
     let request = json!({"session_id": reference});
-    let mut response = client
+    client
         .request(
             Method::POST,
             SHOW_PATH,
@@ -506,8 +506,16 @@ async fn show(
             project.as_deref(),
             Some(&request),
         )
-        .await?
-        .into_json()?;
+        .await
+}
+
+async fn show(
+    reference: &str,
+    json_format: bool,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
+    let mut response = lookup(reference, cwd, client).await?.into_json()?;
     if response["success"] != true {
         return Err(CommandError {
             code: 1,

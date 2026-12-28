@@ -312,7 +312,7 @@ async fn show(
 }
 
 /// A task reference resolved as Python's `resolve_task_id` resolves it.
-enum Resolution {
+pub(in crate::command) enum Resolution {
     /// The brief task and the project the lookup ran in.
     Found {
         task: Value,
@@ -322,7 +322,7 @@ enum Resolution {
     Unresolved(OperatorOutput),
 }
 
-async fn resolve_task(
+pub(in crate::command) async fn resolve_task(
     reference: &str,
     cwd: &Path,
     client: &OperatorClient,
