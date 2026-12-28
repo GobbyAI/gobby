@@ -11692,6 +11692,7 @@ Native related-memory lookup requires the resolved dispatch project to match the
 
 - A readiness timeout after the daemon adopts its singleton returns exit 1 and leaves the daemon running. The diagnostic prints its PID and directs the operator to `gobby status`.
 - The startup-progress probe uses the local bind configuration and verifies the listening PID against the adopted daemon. The probe sends no Authorization header.
+- Native start and Docker stop pass the installed managed-service assets directory under the configured Gobby home to `gdaemon`. The daemon parser test covers both client argument lists without dispatching either operation.
 
 ### #27396 Native plan review manifest recovery
 

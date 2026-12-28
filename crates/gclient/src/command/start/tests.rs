@@ -54,20 +54,22 @@ mod unix {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use anyhow::{ensure, Context, Result};
     use gobby_core::bootstrap::{parse_hub_database_bootstrap, HubDatabaseBootstrap};
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::{interval, timeout, Instant, Interval, MissedTickBehavior};
 
     use super::super::{launch, start};
     use super::{context, run, OperatorContext};
 
     const SEAT_PROBE: &str = "GOBBY_TEST_START_SEAT_PROBE";
     const SERVE_PROBE: &str = "GOBBY_TEST_START_SERVE_PROBE";
+    const SERVE_CHILD: &str = "GOBBY_TEST_START_SERVE_CHILD";
+    const DIRECT_TEST: &str = "command::start::tests::unix::a_direct_start_waits_for_the_record";
     const WAIT: Duration = Duration::from_secs(8);
     const SEAT_REFUSAL: &str = concat!(
         "spawned_agent_refused: spawned agents may not stop or start the daemon; ",
@@ -118,12 +120,13 @@ case "$1" in
         ;;
     managed-services)
         if test "$2" = start; then
+            test "$#" = 6 && test "$3" = --verify-start-srt && test "$4" = --require-schema-owner &&
+                test "$5" = --assets && test "$6" = "$GOBBY_HOME/services" || exit 96
             if test -f "$GOBBY_HOME/cold-start"; then
                 test -f "$GOBBY_HOME/local-proof" || exit 94
             fi
             : > "$GOBBY_HOME/services-started"
             if test -f "$GOBBY_HOME/srt-helper-missing"; then
-                test "$3" = --verify-start-srt || exit 96
                 printf 'Managed SRT sandbox preflight failed: fixture helper is missing\n' >&2
                 exit 1
             fi
@@ -157,7 +160,7 @@ case "$1" in
             printf 'token=fixture-secret-marker\n'
             exit 9
         fi
-        exec '{executable_path}' --ignored --exact command::start::tests::unix::serve_fixture
+        {SERVE_CHILD}=1 exec '{executable_path}' --exact '{DIRECT_TEST}'
         ;;
     *) exit 91 ;;
 esac
@@ -323,12 +326,16 @@ esac
 
     #[test]
     fn a_direct_start_waits_for_the_record() -> Result<()> {
+        // The fake gdaemon uses this entry to own a real PID reservation and listener.
+        if std::env::var_os(SERVE_CHILD).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            return runtime.block_on(serve_fixture());
+        }
         if std::env::var_os(SERVE_PROBE).is_none() {
             let child = Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "command::start::tests::unix::a_direct_start_waits_for_the_record",
-                ])
+                .args(["--exact", DIRECT_TEST])
                 .env("GOBBY_TEST_PROTECT", "1")
                 .env("GOBBY_BACKEND_COMMAND", "[\"legacy synthetic worker\"]")
                 .env("GOBBY_DAEMON_URL", "http://127.0.0.1:1")
@@ -352,9 +359,10 @@ esac
                 tokio::spawn(async move { launch(&context, &bootstrap, false).await });
 
             timeout(WAIT, async {
+                let mut phases = fixture_ticks();
                 while !fixture.path("serve-entered").exists() {
                     assert!(!pending.is_finished(), "start returned before launching");
-                    sleep(Duration::from_millis(10)).await;
+                    phases.tick().await;
                 }
             })
             .await?;
@@ -369,12 +377,13 @@ esac
             let pid_file = fixture.path("gobby.pid");
             fs::write(fixture.path("allow-pid-only"), [])?;
             timeout(WAIT, async {
+                let mut phases = fixture_ticks();
                 while !pid_file.is_file() {
                     assert!(
                         !pending.is_finished(),
                         "start returned before the PID-only phase"
                     );
-                    sleep(Duration::from_millis(10)).await;
+                    phases.tick().await;
                 }
             })
             .await?;
@@ -398,9 +407,10 @@ esac
             fixture.let_child_bind(listener)?;
             fs::write(fixture.path("allow-record"), [])?;
             timeout(WAIT, async {
+                let mut phases = fixture_ticks();
                 while !fixture.path("readiness-polled").exists() {
                     assert!(!pending.is_finished(), "start returned before readiness");
-                    sleep(Duration::from_millis(10)).await;
+                    phases.tick().await;
                 }
             })
             .await?;
@@ -680,14 +690,19 @@ esac
         Ok(())
     }
 
-    #[test]
-    #[ignore = "launched as the process owned by the isolated start fixture"]
-    fn serve_fixture() -> Result<()> {
+    fn fixture_ticks() -> Interval {
+        let mut ticks = interval(Duration::from_millis(10));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ticks
+    }
+
+    async fn serve_fixture() -> Result<()> {
         let home = PathBuf::from(std::env::var_os("GOBBY_HOME").context("fixture GOBBY_HOME")?);
         ensure!(home.join("fixture-start-home").is_file());
         ensure!(std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"));
         let deadline = Instant::now() + 2 * WAIT;
         let pid_file = home.join("gobby.pid");
+        let mut phases = fixture_ticks();
         while !home.join("allow-record").is_file() {
             if !home.is_dir()
                 || home.join("release-fixture").is_file()
@@ -701,38 +716,32 @@ esac
                 fs::write(&staged_pid, std::process::id().to_string())?;
                 fs::rename(staged_pid, &pid_file)?;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            phases.tick().await;
         }
         let _claim = gobby_core::pid_file::claim_from_environment(&pid_file)?
             .context("fixture adopted its exact launch reservation")?;
         std::io::stdout().flush()?;
         let _listener = if home.join("readiness-port").is_file() {
             let port: u16 = fs::read_to_string(home.join("readiness-port"))?.parse()?;
-            let listener = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(async {
-                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-                    timeout(WAIT, async {
-                        loop {
-                            let done = home.join("readiness-done").is_file();
-                            answer(&listener, done).await?;
-                            fs::write(home.join("readiness-polled"), [])?;
-                            if done {
-                                return Ok::<_, anyhow::Error>(());
-                            }
-                        }
-                    })
-                    .await??;
-                    Ok::<_, anyhow::Error>(listener.into_std()?)
-                })?;
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+            timeout(WAIT, async {
+                loop {
+                    let done = home.join("readiness-done").is_file();
+                    answer(&listener, done).await?;
+                    fs::write(home.join("readiness-polled"), [])?;
+                    if done {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await??;
             Some(listener)
         } else {
             None
         };
         while home.is_dir() && !home.join("release-fixture").is_file() && Instant::now() < deadline
         {
-            std::thread::sleep(Duration::from_millis(10));
+            phases.tick().await;
         }
         Ok(())
     }

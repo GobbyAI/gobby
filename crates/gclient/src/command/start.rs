@@ -6,6 +6,7 @@ use super::operator_dispatch::OperatorContext;
 #[cfg(unix)]
 use {
     super::daemon_probe::{listener_owner, wait_until_ready, ListenerOwner, StartupFailure},
+    super::install_assets::managed_services_assets,
     super::operator::{escape_terminal_multiline, OperatorClient},
     super::service,
     gobby_core::bootstrap::{HubDatabaseBootstrap, RunMode},
@@ -19,7 +20,7 @@ use {
     gobby_core::pid_file::{probe_daemon_lock, read_checked_daemon, ProbeState},
     gobby_core::tailscale::serve::{reconcile_exposures, McpMode},
     serde::Deserialize,
-    std::ffi::OsStr,
+    std::ffi::{OsStr, OsString},
     std::fmt::Write,
     std::path::Path,
     std::time::{Duration, Instant},
@@ -203,12 +204,7 @@ async fn start_checked(
         daemon.path(),
         context,
         bootstrap,
-        [
-            "managed-services",
-            "start",
-            "--verify-start-srt",
-            "--require-schema-owner",
-        ],
+        managed_services_start_args(&context.gobby_home),
         Duration::from_secs(300),
     )
     .await?;
@@ -216,6 +212,19 @@ async fn start_checked(
         let _ = writeln!(output.stdout, "{}", services.trim());
     }
     launch_on_host(daemon.path(), context, bootstrap, verbose, output).await
+}
+
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn managed_services_start_args(home: &Path) -> Vec<OsString> {
+    vec![
+        "managed-services".into(),
+        "start".into(),
+        "--verify-start-srt".into(),
+        "--require-schema-owner".into(),
+        "--assets".into(),
+        managed_services_assets(home).into_os_string(),
+    ]
 }
 
 #[cfg(unix)]
