@@ -165,6 +165,19 @@ async fn pipeline_step(rig: &Rig, parent: Option<Uuid>, grant: bool) -> Result<(
 #[tokio::test]
 async fn daemon_text_admits_only_a_running_granted_step_and_a_non_operator_channel() -> Result<()> {
     let rig = Rig::open(WAIT).await?;
+    let project = Uuid::parse_str(PROJECT)?;
+    let db = rig.pool.get().await?;
+    db.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'report-text-project')",
+        &[&project],
+    )
+    .await?;
+    db.execute(
+        "UPDATE sessions SET project_id = $1, last_activity = now() WHERE id = $2",
+        &[&project, &rig.session],
+    )
+    .await?;
+    drop(db);
     let operator = operator_channel(&rig, "report-text-operator").await?;
     let ordinary = rig
         .channel(
