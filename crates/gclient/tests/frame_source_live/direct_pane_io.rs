@@ -1,0 +1,170 @@
+use super::{
+    control_connection_at, recv_control, recv_response_with_id, send_control, sleep,
+    spawn_native_terminal_with_id, timeout, Duration, TestHost,
+};
+use serde_json::{json, Value};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::Output;
+
+const LOCAL_REF: &str = "3:11:7:1";
+const REMOTE_REF: &str = "4:11:7:1";
+const TERMINAL: &str = "150f5e36-7063-4d80-b355-64b4a50b72fc";
+const STALE: &str = "e34391e0-e767-46d2-9463-82ef53a0faf7";
+
+fn install_refs(home: &Path, epoch: &str, terminal: &str) {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(home.join("direct-pane-refs.json"))
+        .expect("create private test pane references");
+    let references: Value = json!({
+        "version": 1,
+        "host_epoch": epoch,
+        "local_node_ref": 3,
+        "panes": { (LOCAL_REF): terminal }
+    });
+    writeln!(file, "{references}").expect("write test pane references");
+}
+
+async fn client(home: &Path, args: &[&str]) -> Output {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_gclient"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("GOBBY_HOME", home)
+        .args(args)
+        .kill_on_drop(true);
+    let output = timeout(Duration::from_secs(3), command.output())
+        .await
+        .expect("gclient deadline")
+        .expect("run isolated gclient");
+    let token = std::fs::read(home.join("gterm-control.token")).expect("read test token");
+    assert!(!token.is_empty(), "fixture token is empty");
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(
+            !stream
+                .windows(token.len())
+                .any(|window| window == token.as_slice()),
+            "gclient exposed a host credential"
+        );
+    }
+    output
+}
+
+async fn capture_until(home: &Path, reference: &str, needle: &str) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let output = client(home, &["capture-pane", reference, "--direct"]).await;
+            assert!(
+                output.status.success(),
+                "direct capture refused: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if String::from_utf8_lossy(&output.stdout).contains(needle) {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("PTY output visible in direct capture");
+}
+
+#[tokio::test]
+async fn both_reference_forms_capture_and_write_without_a_daemon() {
+    let host = TestHost::spawn(&[]).await;
+    let home = host.socket_dir();
+    let (epoch, _) = spawn_native_terminal_with_id(home, TERMINAL);
+    install_refs(home, &epoch, TERMINAL);
+    for (reference, marker) in [(LOCAL_REF, "numeric-direct"), (TERMINAL, "uuid-direct")] {
+        capture_until(home, reference, "GCLIENT-NATIVE-READY").await;
+        let output = client(
+            home,
+            &["send-keys", reference, marker, "--direct", "--enter"],
+        )
+        .await;
+        assert!(
+            output.status.success(),
+            "direct write refused: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        capture_until(home, reference, marker).await;
+    }
+    // A subscriber joining after the commands gets the host's ordered write events.
+    let mut control = control_connection_at(home);
+    send_control(
+        &mut control,
+        &json!({"method": "subscribe_events", "id": "direct-replay", "since": 0}),
+    );
+    let ack = recv_response_with_id(&mut control, "direct-replay");
+    assert_eq!(ack["ok"], true);
+    assert_eq!(ack["gap"], false);
+    for _ in 0..2 {
+        let event = recv_control(&mut control);
+        assert_eq!(event["event"], "control_write");
+        assert_eq!(event["terminal_id"], TERMINAL);
+    }
+}
+
+#[tokio::test]
+async fn refuses_remote_and_stale_references() {
+    let host = TestHost::spawn(&[]).await;
+    let home = host.socket_dir();
+    let (epoch, _) = spawn_native_terminal_with_id(home, TERMINAL);
+    install_refs(home, &epoch, STALE);
+    for (reference, diagnostic) in [(REMOTE_REF, "remote"), (LOCAL_REF, "live terminal")] {
+        let capture = client(home, &["capture-pane", reference, "--direct"]).await;
+        let write = client(
+            home,
+            &["send-keys", reference, "refused-marker", "--direct"],
+        )
+        .await;
+        for output in [capture, write] {
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(diagnostic), "wrong refusal: {stderr}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_capture_refuses_invalid_host_authentication() {
+    let host = TestHost::spawn(&[]).await;
+    let home = host.socket_dir();
+    let (epoch, _) = spawn_native_terminal_with_id(home, TERMINAL);
+    install_refs(home, &epoch, TERMINAL);
+    std::fs::write(home.join("gterm-control.token"), "rejected-fixture-token")
+        .expect("replace isolated host credential fixture");
+    let output = client(home, &["capture-pane", LOCAL_REF, "--direct"]).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("authentication"), "wrong refusal: {stderr}");
+}
+
+#[tokio::test]
+async fn without_direct_the_two_verbs_still_require_daemon_credentials() {
+    let host = TestHost::spawn(&[]).await;
+    let home = host.socket_dir();
+    for args in [
+        &["capture-pane", LOCAL_REF, "--token-file", "missing-token"][..],
+        &[
+            "send-keys",
+            LOCAL_REF,
+            "untouched-marker",
+            "--token-file",
+            "missing-token",
+        ][..],
+    ] {
+        let output = client(home, args).await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("daemon token"), "wrong refusal: {stderr}");
+    }
+}

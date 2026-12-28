@@ -53,6 +53,52 @@ fn restart(ledger: &ComposerLedger) -> Result<ComposerLedger> {
     Ok(load_ledger(home.path()))
 }
 
+#[test]
+fn direct_control_write_blocks_empty_live_and_across_restart() -> Result<()> {
+    let terminal = id(609).to_string();
+    let saved = saved_ledger(&terminal);
+    let observe_direct_write = |ledger: &mut ComposerLedger| {
+        ledger.observe_host_event(
+            EPOCH,
+            SAVED + 1,
+            HostEvent::ControlWrite {
+                terminal_id: &terminal,
+                connection_id: "direct-client",
+            },
+            None,
+            2.0,
+        );
+    };
+    let blocked = ComposerRead::Blocked(BlockReason::Gap);
+    let mut live = saved_ledger(&terminal);
+    observe_direct_write(&mut live);
+    assert_eq!(live.read_for_delivery(&terminal), blocked);
+
+    let mut replay = restart(&saved)?;
+    replay.resume_host(HostResume {
+        epoch: EPOCH,
+        seq: SAVED + 1,
+        since: Some(SAVED),
+        gap: false,
+        composer_floor: Some(FLOOR),
+        composer_gap: None,
+    });
+    observe_direct_write(&mut replay);
+    assert_eq!(replay.read_for_delivery(&terminal), blocked);
+
+    let mut missing_event = restart(&saved)?;
+    missing_event.resume_host(HostResume {
+        epoch: EPOCH,
+        seq: SAVED + 2,
+        since: Some(SAVED),
+        gap: true,
+        composer_floor: Some(SAVED + 1),
+        composer_gap: None,
+    });
+    assert_eq!(missing_event.read_for_delivery(&terminal), blocked);
+    Ok(())
+}
+
 #[tokio::test]
 async fn restart_then_same_epoch_handover_preserves_confirmed_empty() -> Result<()> {
     let (session, terminal) = (id(600), id(601));
