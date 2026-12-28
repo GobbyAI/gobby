@@ -92,3 +92,9 @@ impl<E: HostEffects> Settler<E> {
         Ok(())
     }
 }
+
+/// Drops the write latches a dead daemon left for web viewers on this machine's rows, under
+/// the lease `ready` names. Every other key and the quarantine stay. Returns how many went.
+pub async fn clear_viewer_latches(_pool: &Pool, _ready: &Ready) -> anyhow::Result<u64> {
+    Ok(0)
+}

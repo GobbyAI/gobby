@@ -36,12 +36,14 @@ pub(crate) use connect::dial_control;
 #[cfg(unix)]
 pub use connect::open_control;
 
+mod record;
 #[cfg(unix)]
 mod recovery;
 #[cfg(unix)]
 use connect::{adopt_or_spawn, connect, handshake, read_pid, verify_pid};
 #[cfg(unix)]
 use process::{process_is_host, process_start_fingerprint};
+pub use record::HostRecord;
 
 pub const READY_DEADLINE: Duration = Duration::from_millis(2500);
 const DEFAULT_WRITE_ACK_TIMEOUT: Duration = Duration::from_secs(6);

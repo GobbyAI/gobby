@@ -35,6 +35,8 @@ use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 #[cfg(unix)]
 mod composer;
+#[cfg_attr(not(test), expect(dead_code, reason = "tests first"))]
+mod host_health;
 
 pub(crate) struct ActiveServices {
     retention_stop: watch::Sender<bool>,

@@ -3,14 +3,17 @@ use std::{
     time::Duration,
 };
 
-use chrono::{TimeDelta, Utc};
-use gobby_core::{postgres_pool::Transaction, write_fence::WriteFence};
+use chrono::{DateTime, TimeDelta, Utc};
+use gobby_core::{
+    postgres_pool::{Pool, Transaction},
+    write_fence::WriteFence,
+};
 use gobby_terminals::{
     control::{HostEvent, HostEventKind, Inventory},
     host::EpochSnapshot,
     reconcile::{Effects, ProcessStatus},
     repository::{State, Terminal},
-    settler::{HostEffects, Ready, Settler},
+    settler::{HostEffects, Ready, Settler, clear_viewer_latches},
     ws::TerminalLease,
 };
 use serde_json::{Value, json};
@@ -35,6 +38,8 @@ struct Host {
     run_fails: Mutex<bool>,
     announced: Mutex<Vec<(Uuid, State)>>,
     broadcast: Mutex<Option<(Arc<TerminalLease>, Published)>>,
+    /// Clears old viewer latches from the hook, as the daemon does.
+    sweep: Mutex<Option<Arc<Pool>>>,
 }
 
 impl Effects for Host {
@@ -93,6 +98,10 @@ impl HostEffects for Host {
             !*self.hook_fails.lock().expect("hook"),
             "injected hook failure"
         );
+        let sweep = self.sweep.lock().expect("sweep").clone();
+        if let Some(pool) = sweep {
+            clear_viewer_latches(&pool, ready).await?;
+        }
         Ok(())
     }
 
@@ -529,5 +538,45 @@ async fn a_refused_broadcast_leaves_the_settlement_intact() -> anyhow::Result<()
     assert_eq!(event["terminal_id"], json!(heard.id));
     assert_eq!(event["seq"], 2, "the refused event keeps its number");
     assert!(events.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn old_viewer_latches_of_this_machine_go_before_readiness() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let latches = json!({
+        "ws:input-1": {"daemon_epoch": "dead"},
+        "ws:input-2": "malformed",
+        "wake:ws:turn": {"daemon_epoch": "dead"},
+    });
+    let kept = json!({"wake:ws:turn": {"daemon_epoch": "dead"}});
+    let quarantined_at = DateTime::from_timestamp(1_700_000_000, 0);
+    let store = async |machine| {
+        let mut row = terminal();
+        row.machine_id = machine;
+        row.state = State::Exited;
+        row.unresolved_writes = latches.clone();
+        row.automatic_write_quarantined_at = quarantined_at;
+        row.automatic_write_quarantine_action_key = Some("ws:input-1".into());
+        case.hub.insert(&row).await?;
+        anyhow::Ok(row.id)
+    };
+    let own = store(case.machine).await?;
+    let foreign = store(Uuid::new_v4()).await?;
+    let pool = case.hub.coordinator_pool()?;
+    pool.rebind_fence(case.fence.clone());
+
+    let mut stale = case.expected();
+    stale.fence = WriteFence::new("replaced", 6);
+    assert!(clear_viewer_latches(&pool, &stale).await.is_err());
+    assert_eq!(case.hub.get(own).await?.unresolved_writes, latches);
+
+    *case.settler.effects().sweep.lock().expect("sweep") = Some(pool);
+    case.recover(vec![], &[]).await?;
+    assert_eq!(case.published(), Some(case.expected()));
+    let swept = case.hub.get(own).await?;
+    assert_eq!(swept.unresolved_writes, kept);
+    assert_eq!(swept.automatic_write_quarantined_at, quarantined_at);
+    assert_eq!(case.hub.get(foreign).await?.unresolved_writes, latches);
     Ok(())
 }
