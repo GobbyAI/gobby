@@ -531,20 +531,44 @@ fn liveness_stale_expiry_cleanup_preserves_revived_session_resources() -> Result
 }
 
 #[test]
-fn liveness_terminal_settlement_locks_terminal_before_session() -> Result<()> {
+fn liveness_terminal_settlement_locks_run_owned_terminal_before_session() -> Result<()> {
     with_fixture(async |fixture| {
         let id = Uuid::from_u128(40);
         let terminal = Uuid::from_u128(41);
-        let candidate = fixture
+        let run = Uuid::from_u128(42);
+        let parent = Uuid::from_u128(43);
+        fixture.session(parent, MACHINE, "active", json!({})).await?;
+        fixture
             .session(id, MACHINE, "active", json!({"parent_pid": 321}))
             .await?;
         fixture.terminal(terminal, id, "live", "gobby").await?;
         let pool = &fixture.monitor.pool;
+        let db = pool.get().await?;
+        db.execute(
+            "INSERT INTO agent_runs (id, parent_session_id, child_session_id, terminal_id,
+                                     machine_id, provider, prompt, status)
+             VALUES ($1, $2, $3, $4, $5, 'codex', 'fixture', 'success')",
+            &[&run, &parent, &id, &terminal, &MACHINE],
+        )
+        .await?;
+        db.execute(
+            "UPDATE terminals SET agent_run_id = $1 WHERE id = $2",
+            &[&run, &terminal],
+        )
+        .await?;
+        let updated_at: DateTime<Utc> = db
+            .query_one(
+                "UPDATE sessions SET agent_run_id = $1 WHERE id = $2 RETURNING updated_at",
+                &[&run, &id],
+            )
+            .await?
+            .try_get(0)?;
+        drop(db);
         let expired = expire_if_active(
             pool,
             id,
             MACHINE,
-            candidate.updated_at,
+            updated_at,
             &fixture.monitor.status_sink,
         )
         .await?
@@ -597,7 +621,7 @@ fn liveness_terminal_settlement_locks_terminal_before_session() -> Result<()> {
         assert!(settled?);
         assert!(
             terminal_was_locked?,
-            "settlement must hold the terminal lock while waiting for the session row",
+            "settlement must hold the run-owned terminal lock while waiting for the session row",
         );
         Ok(())
     })
