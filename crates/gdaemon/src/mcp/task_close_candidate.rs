@@ -143,6 +143,7 @@ pub fn landing_fragments(
 pub(crate) fn production_fragments(
     pool: Arc<Pool>,
     machine: Uuid,
+    config: tokio::sync::watch::Receiver<ConfigEpoch>,
     evaluator: Arc<dyn ClosureEvaluator>,
     publisher: Arc<dyn FramePublisher>,
     worker: WorkerOps,
@@ -163,6 +164,7 @@ pub(crate) fn production_fragments(
         pool,
         machine,
         git,
+        config,
         evaluator,
         Arc::new(WorkerLandedIndex(worker)),
         Some(publisher),

@@ -463,6 +463,7 @@ where
             mcp::task_close_candidate::production_fragments(
                 Arc::clone(&pool),
                 machine,
+                crate::family_start::install_config_channel(&mut extensions),
                 Arc::clone(&evaluator.0),
                 Arc::clone(&publisher),
                 worker_ops.clone(),
