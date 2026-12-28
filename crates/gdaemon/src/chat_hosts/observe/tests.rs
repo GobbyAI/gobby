@@ -622,7 +622,7 @@ fn serial_db_session_creation_uses_daemon_values_and_persists_the_result() -> Re
     run(async |f| {
         let host = NativeSessionCreate::new(f.pool.clone(), LOCAL, Arc::new(|| Arc::from(POLICY)));
         let body = json!({
-            "provider":"codex", "model":"endpoint:workstation/example", "chat_mode":"auto",
+            "provider":"codex", "model":"endpoint:workstation/example", "chat_mode":"normal",
             "cwd": f.home.path().join("nested"), "machine_id": REMOTE.to_string(),
             "is_local":false, "sandbox_enabled":true, "sandbox_policy_hash":"forged"
         });
@@ -662,7 +662,7 @@ fn serial_db_session_creation_uses_daemon_values_and_persists_the_result() -> Re
         assert!(row.get::<_, bool>(5));
         assert_eq!(row.get::<_, Option<bool>>(6), Some(false));
         assert_eq!(row.get::<_, Option<String>>(7).as_deref(), Some(POLICY));
-        assert_eq!(row.get::<_, Option<String>>(8).as_deref(), Some("auto"));
+        assert_eq!(row.get::<_, Option<String>>(8).as_deref(), Some("normal"));
 
         let before = client
             .query_one("SELECT count(*) FROM sessions", &[])
