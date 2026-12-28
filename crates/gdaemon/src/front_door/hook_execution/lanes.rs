@@ -412,6 +412,10 @@ pub trait WorkerHandoff: Send + Sync {
     fn stop<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, ()>;
     fn compact_boundary<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, ()>;
     fn codex_compact_watch<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, ()>;
+    /// True when this lane owns continuation, even if delivery is unavailable.
+    fn continue_native<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// The prompt lane's ports.
@@ -502,6 +506,7 @@ pub struct Lanes {
     hold_open: Arc<dyn HoldOpen>,
     attribution: Arc<dyn ToolAttribution + Send>,
     worker_handoff: Arc<dyn WorkerHandoff>,
+    native_handoff: Option<Arc<crate::hook_handoff_delivery::ProductionHandoff>>,
     help_routing: Arc<dyn HelpRoutingSource>,
     startup_claim_commit: Arc<dyn StartupClaimCommit>,
     processor: Option<Arc<Processor>>,
@@ -519,13 +524,44 @@ pub struct Lanes {
 }
 
 impl Lanes {
+    pub(super) fn build_owned_composer(
+        handles: LaneHandles,
+        ledger: Option<Arc<crate::wake_host::NativeComposerLedger>>,
+        handoff: Option<Arc<crate::hook_handoff_delivery::ProductionHandoff>>,
+    ) -> Self {
+        struct OwnedComposer {
+            turns: Arc<dyn TurnComposer>,
+            handoff: Arc<dyn WorkerHandoff>,
+        }
+
+        impl LaneOverrides for OwnedComposer {
+            fn turns(&self) -> Option<Arc<dyn TurnComposer>> {
+                Some(Arc::clone(&self.turns))
+            }
+
+            fn worker_handoff(&self) -> Option<Arc<dyn WorkerHandoff>> {
+                Some(Arc::clone(&self.handoff))
+            }
+        }
+
+        let composer = turns::native_composer(&handles, ledger);
+        let mut lanes = Self::build(
+            handles,
+            Some(Arc::new(OwnedComposer {
+                turns: composer,
+                handoff: Arc::new(worker_handoff::NativeLane(handoff.clone())),
+            })),
+        );
+        lanes.native_handoff = handoff;
+        lanes
+    }
+
     /// Asks every lane for its part; an override replaces that lane's part.
     pub fn build(handles: LaneHandles, overrides: Option<Arc<dyn LaneOverrides>>) -> Self {
         let swap = overrides.as_deref();
         tool::bind(&handles);
         let start = session_start::bind(&handles);
         let worktree = worktree::bind(&handles);
-        continuation::bind(&handles);
         // Attribution schedules its handoffs through this lane's worker handoff.
         let worker_handoff = swap
             .and_then(LaneOverrides::worker_handoff)
@@ -599,6 +635,7 @@ impl Lanes {
             ),
             turns,
             worker_handoff,
+            native_handoff: None,
             worktree,
             start,
             launch_attention: None,

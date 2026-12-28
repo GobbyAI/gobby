@@ -72,6 +72,7 @@ pub(super) struct ServedDoor {
     door: Option<HookDoor>,
     drain: Option<Arc<HubInboxDrain>>,
     processor: Option<Arc<Processor>>,
+    handoff_owner: Option<Arc<crate::hook_handoff_delivery::Owner>>,
     replay: Option<Arc<WakeReplay>>,
     holds: Option<Arc<WebChatStart>>,
     /// Rebuilt by the drop for its one spawned shutdown.
@@ -88,7 +89,11 @@ impl Drop for ServedDoor {
         }
         let door = self.door.take();
         let replay = self.replay.take();
-        if door.is_none() && replay.is_none() && self.processor.is_none() {
+        if door.is_none()
+            && replay.is_none()
+            && self.processor.is_none()
+            && self.handoff_owner.is_none()
+        {
             return;
         }
         let drain = self.drain.take();
@@ -97,6 +102,7 @@ impl Drop for ServedDoor {
                 door,
                 drain,
                 processor: self.processor.take(),
+                handoff_owner: self.handoff_owner.take(),
                 replay,
                 holds: self.holds.take(),
                 dropped: true,
@@ -288,6 +294,7 @@ fn bind_drain_consumers(
         door: Some(door),
         drain,
         processor: None,
+        handoff_owner: None,
         replay: None,
         holds: None,
         dropped: false,
@@ -607,6 +614,9 @@ pub(super) async fn shutdown(served: Option<ServedDoor>) {
     if let Some(processor) = served.processor.take() {
         processor.stop().await;
     }
+    if let Some(owner) = served.handoff_owner.take() {
+        owner.stop().await;
+    }
 }
 
 /// Stops the hub inbox drain after the allow audit. Unbound: nothing to stop.
@@ -651,6 +661,14 @@ async fn install_processor(
     let processor = registered_processor(&mut parts.extensions, pool)?;
     processor.start().await;
     served.processor = Some(Arc::clone(&processor));
+    served.handoff_owner = parts.extensions.get();
+    if let Some(handoff) = parts
+        .extensions
+        .get::<crate::hook_handoff_delivery::ProductionHandoff>()
+        && let Err(error) = handoff.resume().await
+    {
+        tracing::warn!(target: TARGET, error_class = error.class().as_str(), "handoff recovery could not start");
+    }
     parts.extensions.insert(ProcessorOwner::Native(processor));
     Ok(())
 }

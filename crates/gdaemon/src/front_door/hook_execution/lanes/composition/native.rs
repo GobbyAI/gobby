@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use super::super::super::replay_evidence::{AdmittedHookDelivery, AdmittedLaunchRun};
 use super::super::super::{LaunchSubmission, answer::bound_session, binding_reads::proven_row};
+use super::super::continuation::StartContinuation;
 use super::super::session_start::{ClearRollout, StartDelivery};
 use super::super::tool_attribution::ToolDelivery;
 use super::super::{Lanes, effects};
@@ -40,7 +41,7 @@ use super::refusal::refusal;
 use crate::codex_thread_seat::ThreadSeat;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_dispatch_composition::registered_checkout;
-use crate::hook_handlers::agent::{self, AgentPorts};
+use crate::hook_handlers::agent::{self, AdmittedPromptReceipt, AgentPorts};
 use crate::hook_handlers::compaction::{CompactionPorts, post_compact, pre_compact};
 use crate::hook_handlers::composer::agent_ports::{NativeAgent, NativeAgentHost};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
@@ -49,6 +50,7 @@ use crate::hook_handlers::composer::stop_ports::{NativeStop, StopBinding};
 use crate::hook_handlers::composer::worker_compact::{
     CatalogModels, CompactContinuation, StartRuntime,
 };
+use crate::hook_handlers::continuation_delivery::NativePromptPublisher;
 use crate::hook_handlers::observation;
 use crate::hook_handlers::session_start::NativeSessionStart;
 use crate::hook_handlers::session_start::materialize::native::NativeStartInputs;
@@ -317,7 +319,27 @@ impl DoorHandlers<'_> {
             _ => {}
         }
         let Some(replay) = self.delivery.turn_replay() else {
-            let response = agent::before_agent(event, &ports).await?;
+            let occurrence = self.delivery.live_prompt_occurrence();
+            let publisher = if !self.shutting_down
+                && event.event_type == HookEventType::BeforeAgent
+                && occurrence.is_some()
+                && let (Some(handoff), Some(row), Some(peer)) = (
+                    self.lanes.native_handoff.as_ref(),
+                    self.bound,
+                    self.delivery.caller().peer.as_ref(),
+                )
+                && handoff.receipts().watching(row.id)
+                && let Some(terminal) = handoff.prompt_terminal(wake_binding(row)).await
+            {
+                NativePromptPublisher::from_admitted_peer(pool, handoff.receipts(), terminal, peer)
+                    .await
+            } else {
+                None
+            };
+            let receipts = publisher.as_ref().zip(occurrence).map(|(publisher, time)| {
+                AdmittedPromptReceipt::from_admitted_occurrence(publisher, time)
+            });
+            let response = agent::before_agent_with_receipts(event, &ports, receipts).await?;
             if !self.shutting_down
                 && event.event_type == HookEventType::BeforeAgent
                 && let Some(row) = self.bound
@@ -435,9 +457,13 @@ impl DoorHandlers<'_> {
             worker: &*handles.worker_ops,
             deadline: self.deadline.into(),
         };
-        let runtime = StartRuntime {
+        let worker = StartRuntime {
             continuation: &continuation,
             models: CatalogModels(&handles.pool),
+        };
+        let runtime = StartContinuation {
+            handoff: lanes.worker_handoff(),
+            worker: &worker,
         };
         let ledger = Ledger::new(handles.home.join("hooks/inbox"));
         let tdd_skill = tdd_skill_from_config(&handles.config.borrow().active_values);

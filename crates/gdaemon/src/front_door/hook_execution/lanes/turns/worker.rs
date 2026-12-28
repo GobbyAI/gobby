@@ -1,7 +1,7 @@
 //! The worker turn composer: each turn transition through the native reducer, and the composer
 //! ledger's half through the Python worker's composer ops (event_handlers/_base.py:118-261).
 //!
-//! The ledger is Python's while it runs, so no write here touches a native ledger. A reducer
+//! Observer mode routes ledger effects to Python. A reducer
 //! failure is logged and swallowed and the composer half still runs, as Python does. A failed op,
 //! a refused op and a missing worker each log one warning, which names the op, the session and a
 //! fixed class and never the worker's text, and succeed: the hook never fails on the composer. A
@@ -65,13 +65,16 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use self::waiting::Waiting;
+
 use super::super::TurnComposer;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{
     ComposerOp, MIN_WRITE_BUDGET, OpError, WorkerOpClient, WorkerOps,
 };
+pub(super) use native::NativeLedger;
 
+mod native;
 mod waiting;
 
 /// How long one composer op may take; it covers the ledger's 1 s input wait.
@@ -314,6 +317,7 @@ pub(super) struct WorkerTurnComposer<C> {
     closes: Mutex<Closes>,
     wait: SubmitWait,
     waiting: Arc<Mutex<Waiting>>,
+    native: Option<NativeLedger>,
 }
 
 impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
@@ -336,12 +340,17 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
             closes: Mutex::default(),
             wait: Arc::new(|| Duration::ZERO),
             waiting: Arc::default(),
+            native: None,
         }
     }
 
     /// Keeps a submit that finds no worker for as long as `wait` says.
     pub(super) fn waiting(self, wait: SubmitWait) -> Self {
         Self { wait, ..self }
+    }
+
+    pub(super) fn with_native(self, native: Option<NativeLedger>) -> Self {
+        Self { native, ..self }
     }
 
     /// [`Sender::send`] under the lease in force now.
@@ -352,6 +361,9 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
         extra: Option<(&str, Value)>,
         attempt: Attempt,
     ) -> Option<u64> {
+        if let Some(native) = &self.native {
+            return native.apply(&self.pool, binding, op, extra).await;
+        }
         let ops = self.sender.ops.under_lease(&self.pool);
         self.sender.send(&ops, binding, op, extra, attempt).await
     }
@@ -377,6 +389,11 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTurnComposer<C> {
 
     /// Closes the seat's wait, unless the current worker answered a close with no open since.
     async fn close_resumed(&self, binding: WakeBinding<'_>, attempt: Attempt) {
+        if self.native.is_some() {
+            self.close(binding, WaitResolution::Resumed, attempt.once())
+                .await;
+            return;
+        }
         let seat = binding.session;
         let current = self.sender.ops.current().map(|client| client.generation());
         let token = {
@@ -509,6 +526,10 @@ impl<C: WorkerChannel + Send + Sync + 'static> TurnComposer for WorkerTurnCompos
         at: DateTime<Utc>,
     ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
+            if let Some(native) = &self.native {
+                native.submitted(&self.pool, binding, at).await;
+                return Ok(());
+            }
             let ops = self.sender.ops.under_lease(&self.pool);
             if !waiting::serving(&ops) && !ops.lease_lost() {
                 let wait = (self.wait)();
