@@ -89,7 +89,7 @@ fn seed(url: &str) -> Result<()> {
 }
 
 async fn session_row(pool: &Pool, session: Uuid) -> Result<tokio_postgres::Row> {
-    Ok(pool
+    pool
         .get()
         .await?
         .query_opt(
@@ -101,5 +101,5 @@ async fn session_row(pool: &Pool, session: Uuid) -> Result<tokio_postgres::Row> 
             &[&session],
         )
         .await?
-        .context("fixture session row")?)
+        .context("fixture session row")
 }
