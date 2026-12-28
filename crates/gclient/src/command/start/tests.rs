@@ -177,16 +177,22 @@ esac
             assert!(!self.path("gobby.pid").exists());
         }
 
-        async fn front_door(&mut self) -> Result<(TcpListener, HubDatabaseBootstrap)> {
+        async fn front_door(&self) -> Result<(TcpListener, HubDatabaseBootstrap)> {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let address = listener.local_addr()?;
-            self.context.daemon_url = Some(format!("http://{address}"));
             let bootstrap = parse_hub_database_bootstrap(&format!(
                 "daemon_port: {}\nbind_host: 127.0.0.1\n",
                 address.port()
             ))?
             .context("fixture bootstrap")?;
             Ok((listener, bootstrap))
+        }
+
+        fn let_child_bind(&self, port: TcpListener) -> Result<()> {
+            let address = port.local_addr()?;
+            drop(port);
+            fs::write(self.path("readiness-port"), address.port().to_string())?;
+            Ok(())
         }
     }
 
@@ -325,6 +331,7 @@ esac
                 ])
                 .env("GOBBY_TEST_PROTECT", "1")
                 .env("GOBBY_BACKEND_COMMAND", "[\"legacy synthetic worker\"]")
+                .env("GOBBY_DAEMON_URL", "http://127.0.0.1:1")
                 .env(SERVE_PROBE, "1")
                 .output()?;
             let stdout = String::from_utf8(child.stdout)?;
@@ -338,7 +345,7 @@ esac
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            let mut fixture = FakeDaemon::new()?;
+            let fixture = FakeDaemon::new()?;
             let (listener, bootstrap) = fixture.front_door().await?;
             let context = fixture.context.clone();
             let mut pending =
@@ -388,11 +395,18 @@ esac
                 "start probed readiness before the child adopted the reservation"
             );
 
+            fixture.let_child_bind(listener)?;
             fs::write(fixture.path("allow-record"), [])?;
-            answer(&listener, false).await?;
+            timeout(WAIT, async {
+                while !fixture.path("readiness-polled").exists() {
+                    assert!(!pending.is_finished(), "start returned before readiness");
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
             assert!(fixture.path("gobby.pid").is_file());
             assert!(!pending.is_finished(), "start returned before readiness");
-            answer(&listener, true).await?;
+            fs::write(fixture.path("readiness-done"), [])?;
             let actual = timeout(WAIT, pending).await??;
             assert_eq!(actual.exit, 0, "{}", actual.stderr);
             assert!(fixture.path("status-read").is_file());
@@ -402,7 +416,7 @@ esac
 
     #[tokio::test]
     async fn an_early_exit_is_a_failed_start() -> Result<()> {
-        let mut fixture = FakeDaemon::new()?;
+        let fixture = FakeDaemon::new()?;
         let (_listener, bootstrap) = fixture.front_door().await?;
         fs::write(fixture.path("exit-early"), [])?;
 
@@ -435,27 +449,18 @@ esac
 
     #[tokio::test]
     async fn a_failed_exposure_only_warns() -> Result<()> {
-        let mut fixture = FakeDaemon::new()?;
+        let fixture = FakeDaemon::new()?;
         let (listener, bootstrap) = fixture.front_door().await?;
+        fixture.let_child_bind(listener)?;
         fs::write(fixture.path("allow-record"), [])?;
+        fs::write(fixture.path("readiness-done"), [])?;
         fs::write(fixture.path("exposure"), [])?;
         executable(
             &fixture.context.bin_dir.join("tailscale"),
             "#!/bin/sh\nprintf 'fixture tailscale failed\\n' >&2\nexit 1\n",
         )?;
 
-        let actual = timeout(WAIT, async {
-            let launch = launch(&fixture.context, &bootstrap, false);
-            tokio::pin!(launch);
-            tokio::select! {
-                actual = &mut launch => Ok::<_, anyhow::Error>(actual),
-                answered = answer(&listener, true) => {
-                    answered?;
-                    Ok(launch.await)
-                }
-            }
-        })
-        .await??;
+        let actual = timeout(WAIT, launch(&fixture.context, &bootstrap, false)).await?;
         assert_eq!(actual.exit, 0, "{}", actual.stderr);
         assert!(
             actual.stderr.to_lowercase().contains("warning"),
@@ -472,7 +477,7 @@ esac
     }
 
     async fn cold_start_fixture() -> Result<(FakeDaemon, TcpListener, StdListener)> {
-        let mut fixture = FakeDaemon::new()?;
+        let fixture = FakeDaemon::new()?;
         let (listener, _) = fixture.front_door().await?;
         let unavailable_hub = StdListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         unavailable_hub.set_nonblocking(true)?;
@@ -491,19 +496,14 @@ esac
     #[tokio::test]
     async fn a_cold_start_brings_up_services_before_launch() -> Result<()> {
         let (fixture, listener, hub) = cold_start_fixture().await?;
+        fixture.let_child_bind(listener)?;
         fs::write(fixture.path("allow-record"), [])?;
-        let actual = timeout(WAIT, async {
-            let start = super::super::start_on_host(&[], &fixture.context, true, |_| Vec::new());
-            tokio::pin!(start);
-            tokio::select! {
-                actual = &mut start => Ok::<_, anyhow::Error>(actual),
-                answered = answer(&listener, true) => {
-                    answered?;
-                    Ok(start.await)
-                }
-            }
-        })
-        .await??;
+        fs::write(fixture.path("readiness-done"), [])?;
+        let actual = timeout(
+            WAIT,
+            super::super::start_on_host(&[], &fixture.context, true, |_| Vec::new()),
+        )
+        .await?;
         assert_eq!(actual.exit, 0, "{}", actual.stderr);
         assert!(fixture.path("local-proof").is_file());
         assert!(fixture.path("services-started").is_file());
@@ -561,11 +561,21 @@ esac
 
     #[tokio::test]
     async fn another_listener_cannot_confirm_startup() -> Result<()> {
-        let (mut fixture, listener, _hub) = cold_start_fixture().await?;
+        let (fixture, listener, _hub) = cold_start_fixture().await?;
         fs::remove_file(fixture.path("cold-start"))?;
         fs::write(fixture.path("allow-record"), [])?;
-        fixture.context.daemon_url = None;
-        let bootstrap = gobby_core::bootstrap::private::read(&fixture.path("bootstrap.yaml"))?;
+        let path = fixture.path("bootstrap.yaml");
+        let body = fs::read_to_string(&path)?;
+        bootstrap(
+            &path,
+            &format!("{body}api_key: fixture-startup-key\n"),
+            0o600,
+        )?;
+        assert_eq!(
+            gobby_core::local_token::read_api_key_at(&fixture.context.gobby_home)?,
+            "fixture-startup-key"
+        );
+        let bootstrap = gobby_core::bootstrap::private::read(&path)?;
 
         // The fixture child adopts the reservation, but only this process owns the HTTP port.
         let actual = timeout(WAIT, async {
@@ -588,6 +598,49 @@ esac
         );
         assert!(fixture.path("serve-entered").is_file());
         assert!(!fixture.path("status-read").exists());
+        assert!(timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readiness_timeout_leaves_the_adopted_daemon_running() -> Result<()> {
+        let fixture = FakeDaemon::new()?;
+        let (port, bootstrap) = fixture.front_door().await?;
+        drop(port);
+        fs::write(fixture.path("allow-record"), [])?;
+        let mut output = super::super::OperatorOutput::default();
+        let daemon = fixture
+            .context
+            .gdaemon()
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let result = timeout(
+            WAIT,
+            super::super::direct::launch(
+                daemon.path(),
+                &fixture.context,
+                &bootstrap,
+                false,
+                Duration::from_millis(250),
+                &mut output,
+            ),
+        )
+        .await?;
+        let reason = result.expect_err("a daemon without a listener cannot be ready");
+        super::super::fail(&mut output, &reason);
+        assert_eq!(output.exit, 1);
+        assert!(
+            output.stderr.contains("readiness timed out"),
+            "{}",
+            output.stderr
+        );
+        let pid_file = fixture.path("gobby.pid");
+        let identity = gobby_core::pid_file::read_checked_daemon(&pid_file)?
+            .context("timed-out daemon still owns the singleton")?;
+        assert!(output.stderr.contains(&format!("PID {}", identity.pid)));
+        assert!(output.stderr.contains("gobby status"));
+        assert!(!fixture.path("status-read").exists());
         Ok(())
     }
 
@@ -607,6 +660,13 @@ esac
         ensure!(
             request.starts_with("GET /api/admin/startup-progress "),
             "unexpected startup probe"
+        );
+        assert!(
+            !request.lines().any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            }),
+            "startup progress received an Authorization header"
         );
         let body = format!(r#"{{"done":{done}}}"#);
         stream.write_all(
@@ -646,6 +706,30 @@ esac
         let _claim = gobby_core::pid_file::claim_from_environment(&pid_file)?
             .context("fixture adopted its exact launch reservation")?;
         std::io::stdout().flush()?;
+        let _listener = if home.join("readiness-port").is_file() {
+            let port: u16 = fs::read_to_string(home.join("readiness-port"))?.parse()?;
+            let listener = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+                    timeout(WAIT, async {
+                        loop {
+                            let done = home.join("readiness-done").is_file();
+                            answer(&listener, done).await?;
+                            fs::write(home.join("readiness-polled"), [])?;
+                            if done {
+                                return Ok::<_, anyhow::Error>(());
+                            }
+                        }
+                    })
+                    .await??;
+                    Ok::<_, anyhow::Error>(listener.into_std()?)
+                })?;
+            Some(listener)
+        } else {
+            None
+        };
         while home.is_dir() && !home.join("release-fixture").is_file() && Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(10));

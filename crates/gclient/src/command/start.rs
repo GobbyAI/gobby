@@ -5,7 +5,7 @@ use super::operator_dispatch::OperatorContext;
 
 #[cfg(unix)]
 use {
-    super::daemon_probe::wait_until_ready,
+    super::daemon_probe::{wait_until_ready, StartupFailure},
     super::operator::{escape_terminal_multiline, OperatorClient},
     super::service,
     gobby_core::bootstrap::{HubDatabaseBootstrap, RunMode},
@@ -17,6 +17,7 @@ use {
         collect_dependency_report, required_dependency_errors, DependencyOptions,
     },
     gobby_core::pid_file::{probe_daemon_lock, read_checked_daemon, ProbeState},
+    gobby_core::process_identity::table::listening_on,
     gobby_core::tailscale::serve::{reconcile_exposures, McpMode},
     serde::Deserialize,
     std::ffi::OsStr,
@@ -29,6 +30,8 @@ use {
 mod direct;
 
 const USAGE: &str = "Usage: gobby start [OPTIONS]";
+#[cfg(unix)]
+const READINESS_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn parse(arguments: &[String]) -> Result<bool, OperatorOutput> {
     use super::operator::escape_terminal_text;
@@ -256,7 +259,11 @@ async fn launch_on_host(
             .flatten()
             .ok_or("The service manager did not publish a daemon identity")?;
         let stopped = || read_checked_daemon(&pid_file).ok().flatten().as_ref() != Some(&identity);
-        readiness(context, bootstrap, output, stopped).await?;
+        let ready = readiness(identity.pid, bootstrap, READINESS_TIMEOUT, output, stopped).await;
+        if stopped() {
+            return Err("Daemon process exited during service startup".into());
+        }
+        ready.map_err(|error| error.diagnostic(identity.pid, bootstrap))?;
         exposures(daemon, context, bootstrap, output).await;
         if stopped() {
             return Err("Daemon process exited during service startup".into());
@@ -268,7 +275,15 @@ async fn launch_on_host(
         );
     } else {
         let _ = writeln!(output.stdout, "Starting Gobby daemon...");
-        let pid = direct::launch(daemon, context, bootstrap, verbose, output).await?;
+        let pid = direct::launch(
+            daemon,
+            context,
+            bootstrap,
+            verbose,
+            READINESS_TIMEOUT,
+            output,
+        )
+        .await?;
         let _ = writeln!(
             output.stdout,
             "Daemon started (PID: {pid}, HTTP: {}, WS: {})",
@@ -279,37 +294,93 @@ async fn launch_on_host(
 }
 
 #[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+enum ReadinessError {
+    #[error(transparent)]
+    Probe(#[from] StartupFailure),
+    #[error("{0}")]
+    Local(String),
+}
+
+#[cfg(unix)]
+impl ReadinessError {
+    fn diagnostic(&self, pid: u32, bootstrap: &HubDatabaseBootstrap) -> String {
+        let reason = startup_text(&self.to_string(), bootstrap);
+        if matches!(self, Self::Probe(StartupFailure::TimedOut { .. })) {
+            format!("{reason}. Daemon PID {pid} is still running. Check `gobby status`.")
+        } else {
+            reason
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn readiness(
-    context: &OperatorContext,
+    pid: u32,
     bootstrap: &HubDatabaseBootstrap,
+    timeout: Duration,
     output: &mut OperatorOutput,
-    stopped: impl FnMut() -> bool,
-) -> Result<(), String> {
-    let url = match &context.daemon_url {
-        Some(url) => url.clone(),
-        None => gobby_core::daemon_url::daemon_url_at(&context.gobby_home.join("bootstrap.yaml"))
-            .map_err(|_| "Could not determine the startup readiness address")?,
-    };
-    let token = gobby_core::local_token::read_api_key_for(&context.gobby_home).ok();
-    let client = OperatorClient::new(&url, token.as_deref().map(str::trim))
-        .map_err(|error| error.message)?;
-    let elapsed = wait_until_ready(
+    mut stopped: impl FnMut() -> bool,
+) -> Result<(), ReadinessError> {
+    let port = bootstrap.daemon_port;
+    let started = Instant::now();
+    loop {
+        if stopped() {
+            return Err(StartupFailure::ChildExited.into());
+        }
+        if has_readiness_listener(pid, port).await? {
+            break;
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(StartupFailure::TimedOut {
+                message: format!(
+                    "Startup readiness timed out waiting for daemon PID {pid} to bind port {port}"
+                ),
+            }
+            .into());
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(500))).await;
+    }
+    let url = gobby_core::daemon_url::local_daemon_url(&bootstrap.bind_host, port);
+    // Startup progress is public. Keep the local credential out of readiness requests.
+    let client =
+        OperatorClient::new(&url, None).map_err(|error| ReadinessError::Local(error.message))?;
+    wait_until_ready(
         &client,
-        Duration::from_secs(90),
+        timeout.saturating_sub(started.elapsed()),
         bootstrap.lease_heartbeat_timeout,
         stopped,
         |_, line| {
             let _ = writeln!(output.stdout, "{}", startup_text(line, bootstrap));
         },
     )
-    .await
-    .map_err(|error| startup_text(&error.to_string(), bootstrap))?;
+    .await?;
+    if !has_readiness_listener(pid, port).await? {
+        return Err(ReadinessError::Local(format!(
+            "Daemon PID {pid} lost its readiness listener on port {port}"
+        )));
+    }
     let _ = writeln!(
         output.stdout,
         "Startup readiness passed ({:.1}s)",
-        elapsed.as_secs_f64()
+        started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[cfg(unix)]
+async fn has_readiness_listener(pid: u32, port: u16) -> Result<bool, ReadinessError> {
+    let owners = tokio::task::spawn_blocking(move || listening_on(port))
+        .await
+        .map_err(|_| ReadinessError::Local("Could not inspect the readiness listener".into()))?;
+    match owners.as_slice() {
+        [owner] if *owner == pid => Ok(true),
+        [] => Ok(false),
+        _ => Err(ReadinessError::Local(format!(
+            "The readiness listener on port {port} does not belong exclusively to daemon PID {pid}"
+        ))),
+    }
 }
 
 #[cfg(unix)]

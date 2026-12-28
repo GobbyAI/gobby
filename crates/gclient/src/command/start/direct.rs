@@ -16,7 +16,10 @@ use gobby_core::pid_file::{
 };
 use tokio::time::{sleep_until, Instant};
 
-use super::{exposures, readiness, startup_text, OperatorContext, OperatorOutput};
+use super::{
+    exposures, readiness, startup_text, OperatorContext, OperatorOutput, ReadinessError,
+    StartupFailure,
+};
 
 const RECORD_TIMEOUT: Duration = Duration::from_secs(30);
 const RECORD_POLL: Duration = Duration::from_millis(50);
@@ -51,6 +54,7 @@ pub(super) async fn launch(
     context: &OperatorContext,
     bootstrap: &HubDatabaseBootstrap,
     verbose: bool,
+    readiness_timeout: Duration,
     output: &mut OperatorOutput,
 ) -> Result<u32, String> {
     let pid_file = context.gobby_home.join("gobby.pid");
@@ -61,8 +65,35 @@ pub(super) async fn launch(
         .map_err(|error| format!("Could not open the daemon runtime log: {error}"))?;
     let offset = log.metadata().map_err(|error| error.to_string())?.len();
     let mut child = spawn(daemon, context, &reservation.issued, verbose, &log).await?;
+    let mut keep_running = false;
     let result = async {
-        let identity = ready(&mut child, &reservation, context, bootstrap, output).await?;
+        let identity = await_identity(&mut child, &reservation).await?;
+        let mut stopped = || {
+            exited(&mut child)
+                || read_checked_daemon(&reservation.pid_file)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    != Some(&identity)
+        };
+        let ready = readiness(
+            identity.pid,
+            bootstrap,
+            readiness_timeout,
+            output,
+            &mut stopped,
+        )
+        .await;
+        if stopped() {
+            return Err("Daemon process exited during startup".into());
+        }
+        if let Err(error) = ready {
+            keep_running = matches!(
+                error,
+                ReadinessError::Probe(StartupFailure::TimedOut { .. })
+            );
+            return Err(error.diagnostic(identity.pid, bootstrap));
+        }
         exposures(daemon, context, bootstrap, output).await;
         if exited(&mut child)
             || read_checked_daemon(&reservation.pid_file)
@@ -76,13 +107,13 @@ pub(super) async fn launch(
         Ok(identity.pid)
     }
     .await;
+    if result.is_ok() || keep_running {
+        child
+            .detach()
+            .map_err(|error| format!("Could not detach the daemon: {error}"))?;
+    }
     match result {
-        Ok(pid) => {
-            child
-                .detach()
-                .map_err(|error| format!("Could not detach the daemon: {error}"))?;
-            Ok(pid)
-        }
+        Ok(pid) => Ok(pid),
         Err(reason) => {
             if let Some(tail) = log_tail(&mut log, offset, bootstrap)
                 .ok()
@@ -132,18 +163,15 @@ async fn spawn(
         .map_err(|error| format!("Could not launch gdaemon serve: {error}"))
 }
 
-async fn ready(
+async fn await_identity(
     child: &mut OwnedChild,
     reservation: &Reservation,
-    context: &OperatorContext,
-    bootstrap: &HubDatabaseBootstrap,
-    output: &mut OperatorOutput,
 ) -> Result<CheckedDaemonIdentity, String> {
     let pid = child
         .id()
         .ok_or("The daemon process exited before recording its PID")?;
     let deadline = Instant::now() + RECORD_TIMEOUT;
-    let identity = loop {
+    loop {
         if exited(child) {
             return Err("Daemon process exited before recording its PID".into());
         }
@@ -153,27 +181,14 @@ async fn ready(
             let identity = read_checked_daemon(&reservation.pid_file)
                 .map_err(|error| format!("Could not verify the daemon launch identity: {error}"))?;
             if let Some(identity) = identity.filter(|identity| identity.pid == pid) {
-                break identity;
+                return Ok(identity);
             }
         }
         if Instant::now() >= deadline {
             return Err("Daemon did not publish its launch record".into());
         }
         sleep_until(deadline.min(Instant::now() + RECORD_POLL)).await;
-    };
-    let mut stopped = || {
-        exited(child)
-            || read_checked_daemon(&reservation.pid_file)
-                .ok()
-                .flatten()
-                .as_ref()
-                != Some(&identity)
-    };
-    readiness(context, bootstrap, output, &mut stopped).await?;
-    if stopped() {
-        return Err("Daemon process exited during startup".into());
     }
-    Ok(identity)
 }
 
 fn exited(child: &mut OwnedChild) -> bool {
