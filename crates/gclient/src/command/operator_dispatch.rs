@@ -166,6 +166,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "status" => status::run(rest, context).await,
         "stop" => stop::run(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
+        "variables" => super::variables::run(rest, context).await,
         "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "projects" | "rules" | "sessions"
         | "skills" | "tasks" => match context.client() {
             Ok(client) => run_with_client(verb, rest, context, &client).await,

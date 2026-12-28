@@ -36,6 +36,7 @@ pub mod skills;
 pub mod start;
 pub mod status;
 pub mod stop;
+mod variables;
 mod verbs;
 
 use std::collections::{BTreeMap, BTreeSet};
