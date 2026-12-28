@@ -94,11 +94,14 @@ async fn seed_machine(pool: &Pool, machine: Uuid) -> Result<Uuid> {
 #[test]
 fn serial_db_metrics_reads_quota_from_ai_installed_after_registry_creation() {
     with_hub(async |pool, machine| {
-        metrics_reads_late_quota(pool, machine).await.unwrap();
+        let (before, after, seeded) = metrics_quota_replies(pool, machine).await.unwrap();
+        assert_eq!(before["state"], "unknown", "{before}");
+        assert_eq!(seeded["state"], "available");
+        assert_eq!(after, seeded, "registry did not use the late quota service");
     });
 }
 
-async fn metrics_reads_late_quota(pool: Arc<Pool>, machine: Uuid) -> Result<()> {
+async fn metrics_quota_replies(pool: Arc<Pool>, machine: Uuid) -> Result<(Value, Value, Value)> {
     let user = seed_machine(&pool, machine).await?;
     let home = tempfile::tempdir()?;
     let mut extensions = Extensions::new();
@@ -118,8 +121,6 @@ async fn metrics_reads_late_quota(pool: Arc<Pool>, machine: Uuid) -> Result<()> 
             args.clone(),
         )
         .await?;
-    assert_eq!(before["state"], "unknown", "{before}");
-
     let source = ai::install_native(
         &mut extensions,
         &pool,
@@ -160,16 +161,10 @@ async fn metrics_reads_late_quota(pool: Arc<Pool>, machine: Uuid) -> Result<()> 
             }],
         })
         .await?;
-    assert_eq!(seeded.to_json()["state"], "available");
     let after = registry
         .call("gobby-metrics", "get_provider_capacity", caller, args)
         .await?;
-    assert_eq!(
-        after,
-        seeded.to_json(),
-        "registry did not use the late quota service"
-    );
-    Ok(())
+    Ok((before, after, seeded.to_json()))
 }
 
 struct ExplicitResolver;
@@ -184,9 +179,8 @@ impl MergeResolver for ExplicitResolver {
 fn serial_db_merge_uses_ai_installed_after_registry_creation() -> Result<()> {
     let repo = divergent_checkout()?;
     with_hub(async |pool, machine| {
-        merge_start(pool, machine, repo.path(), None, MODEL_ANSWER)
-            .await
-            .unwrap();
+        let resolved = merge_start(pool, machine, repo.path(), None).await.unwrap();
+        assert_eq!(resolved.trim(), MODEL_ANSWER);
     });
     Ok(())
 }
@@ -195,15 +189,10 @@ fn serial_db_merge_uses_ai_installed_after_registry_creation() -> Result<()> {
 fn serial_db_merge_keeps_an_explicit_resolver_over_late_ai() -> Result<()> {
     let repo = divergent_checkout()?;
     with_hub(async |pool, machine| {
-        merge_start(
-            pool,
-            machine,
-            repo.path(),
-            Some(Arc::new(ExplicitResolver)),
-            OVERRIDE_ANSWER,
-        )
-        .await
-        .unwrap();
+        let resolved = merge_start(pool, machine, repo.path(), Some(Arc::new(ExplicitResolver)))
+            .await
+            .unwrap();
+        assert_eq!(resolved.trim(), OVERRIDE_ANSWER);
     });
     Ok(())
 }
@@ -213,8 +202,7 @@ async fn merge_start(
     machine: Uuid,
     repo: &Path,
     resolver: Option<Arc<dyn MergeResolver>>,
-    expected: &str,
-) -> Result<()> {
+) -> Result<String> {
     let home = tempfile::tempdir()?;
     let home = home.path().canonicalize()?;
     fs::write(home.join("machine_id"), machine.to_string())?;
@@ -228,7 +216,12 @@ async fn merge_start(
     }
     let registry = registry(&pool, &home, &mut extensions)?;
     let source = ai::install_native(&mut extensions, &pool, &home, Some(&machine.to_string()))?;
-    let _context = start(&pool, &home, extensions, source).await?;
+    let context = start(&pool, &home, extensions, source).await?;
+    assert_eq!(
+        context.config_epoch().revision,
+        1,
+        "load the fixture AI configuration"
+    );
 
     let app = Router::new().route(
         "/v1/chat/completions",
@@ -239,8 +232,8 @@ async fn merge_start(
     );
     let args = json!({
         "worktree_id": worktree,
-        "source_branch": "topic",
-        "target_branch": "main",
+        "source_branch": "main",
+        "target_branch": "topic",
         "strategy": "full_file",
     });
     let request = registry.call("gobby-merge", "merge_start", caller, args);
@@ -257,7 +250,7 @@ async fn merge_start(
     assert_eq!(reply["needs_human_review"], false, "{reply}");
     assert_eq!(reply["resolved_files"], json!(["conflict.txt"]));
     let resolution = Uuid::parse_str(reply["resolution_id"].as_str().context("resolution ID")?)?;
-    let resolved: String = pool
+    Ok(pool
         .get()
         .await?
         .query_one(
@@ -265,9 +258,7 @@ async fn merge_start(
             &[&resolution],
         )
         .await?
-        .get(0);
-    assert_eq!(resolved.trim(), expected);
-    Ok(())
+        .get(0))
 }
 
 async fn seed_merge(
