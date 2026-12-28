@@ -67,8 +67,20 @@ fn a_converted_service_claim_acknowledges_its_issued_nonce() -> anyhow::Result<(
 #[cfg(unix)]
 #[test]
 fn python_reads_the_new_record() -> anyhow::Result<()> {
+    python_reads_the_stop_hold(None)
+}
+
+#[cfg(unix)]
+#[test]
+fn python_reads_the_boot_session_field() -> anyhow::Result<()> {
+    python_reads_the_stop_hold(Some("456789ab-cdef-4123-8567-89abcdef0123"))
+}
+
+#[cfg(unix)]
+fn python_reads_the_stop_hold(boot_session_id: Option<&str>) -> anyhow::Result<()> {
     use gobby_core::pid_file::{
-        convert_or_acquire_service_claim, encode_record, reservation_is_live, reserve_service_start,
+        ProbeState, convert_or_acquire_service_claim, encode_record, probe_daemon_lock,
+        reservation_is_live, reserve_service_start,
     };
     use serde_json::json;
     use std::process::Command;
@@ -78,7 +90,7 @@ fn python_reads_the_new_record() -> anyhow::Result<()> {
     let reservation = reserve_service_start(&pid_file, "systemd")?;
     let _claim = convert_or_acquire_service_claim(&pid_file, Some(&reservation.nonce_path))?;
     let hold_file = dir.path().join("hold.pid.lock");
-    let hold = json!({
+    let mut hold = json!({
         "backend": "systemd",
         "nonce": "stop-not-settled-local",
         "nonce_path": dir.path().join("no-nonce"),
@@ -87,6 +99,10 @@ fn python_reads_the_new_record() -> anyhow::Result<()> {
         "age_bound_seconds": i64::MAX,
         "client": {"pid": 42, "birth_time_bits": 1234},
     });
+    if let Some(boot_session_id) = boot_session_id {
+        hold["boot_session_id"] = json!(boot_session_id);
+        hold["stopped"] = serde_json::Value::Null;
+    }
     assert!(reservation_is_live(
         Some(&hold),
         1_800_000_045.0,
@@ -101,6 +117,11 @@ fn python_reads_the_new_record() -> anyhow::Result<()> {
         &hold_file,
         encode_record(&json!({"state": "transitioning", "role": null, "reservation": hold}))?,
     )?;
+    assert_eq!(
+        probe_daemon_lock(&dir.path().join("hold.pid"))?,
+        ProbeState::Transitioning,
+        "the seeded hold must be recognized before Python reads it"
+    );
 
     let result = Command::new("uv")
         .args([
@@ -121,11 +142,13 @@ from gobby.runner_pid_file import (
 )
 from gobby.runner_pid_record import decode_record, reservation_is_live
 
-pid_file, hold_file = map(Path, sys.argv[1:])
+pid_file, hold_file = map(Path, sys.argv[1:3])
+boot_session_id = sys.argv[3] or None
 assert probe_daemon_lock(pid_file).state is ProbeState.DAEMON, 'converted daemon unreadable'
 converted = decode_record(pid_file.with_suffix('.pid.lock').read_bytes())
 before = hold_file.read_bytes()
 hold = decode_record(before)['reservation']
+assert hold.get('boot_session_id') == boot_session_id, 'kernel boot session unreadable'
 assert hold['client'] == {'pid': 42, 'birth_time_bits': 1234}, 'stop client identity unreadable'
 assert reservation_is_live(hold, now=1800000045, boot_id='fixture-boot'), 'hold expired'
 assert not reservation_is_live(hold, now=1800000045, boot_id='next-boot'), 'hold survived reboot'
@@ -150,6 +173,7 @@ assert converted['ack'].get('nonce'), 'conversion omitted the optional nonce'
         ])
         .arg(&pid_file)
         .arg(&hold_file)
+        .arg(boot_session_id.unwrap_or_default())
         .output()?;
     assert!(
         result.status.success(),

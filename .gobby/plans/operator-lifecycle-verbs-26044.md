@@ -600,7 +600,7 @@ Targets:
 - 3.5.18 - A later verb clears the hold only when the manager reports the job settled and the recorded identity is gone; either one alone leaves it, and so do elapsed time and a changed boot id. test: `crates/gclient/src/command/service/tests.rs::a_hold_ends_only_with_settlement_and_identity`.
 - 3.5.19 - Reboot recovery: two valid and different boot session ids, a settled manager and an unchanged hold clear it. An equal, missing or unreadable id, an unsettled manager and a hold that was replaced after the read each keep it. test: `crates/gclient/src/command/service/tests.rs::a_proven_reboot_ends_the_hold`.
 - 3.5.20 - Python treats a hold with the boot session id as 3.5.16 says. test: `crates/gcore/tests/pid_file_record.rs::python_reads_the_boot_session_field`.
-- 3.5.21 - A daemon that the manager starts against a hold is refused with a text that names the unsettled stop and the command that clears it, and after a proven reboot that command clears it. test: `crates/gclient/src/command/service/tests.rs::a_hold_names_the_command_that_clears_it`.
+- 3.5.21 - A daemon that the manager starts against a hold is refused with a text that names the unsettled stop and the command that clears it, and after a proven reboot that command clears it. A manager-started daemon also clears the unchanged hold after a proven reboot when the exact launchd GUI job is running with its PID, or systemd reports its PID as MainPID, active/running and no pending job, under the same singleton lock and process checks. test: `crates/gclient/src/command/service/tests.rs::a_hold_names_the_command_that_clears_it`.
 
 ### 3.6 status (depends: 1.4, 2.3, 3.1, 3.5)
 `kind: deliverable`

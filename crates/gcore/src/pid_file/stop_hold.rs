@@ -16,6 +16,9 @@ use super::{
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use serde_json::value::to_raw_value;
+
+#[cfg(all(test, unix))]
+mod tests;
 #[cfg(unix)]
 use std::{
     fs::OpenOptions,
