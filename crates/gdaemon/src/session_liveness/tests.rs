@@ -217,7 +217,7 @@ fn with_fixture(test: impl AsyncFnOnce(Fixture) -> Result<()>) -> Result<()> {
                 database.url(),
                 PoolSettings {
                     max_size: 3,
-                    application_name: "gobby-session-liveness-test".into(),
+                    application_name: "gobby-gdaemon-session-liveness-test".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
             )?;
