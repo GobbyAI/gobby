@@ -8,8 +8,16 @@ const PYTHON_SNAPSHOT: &str = include_str!("operator_report_snapshot.json");
 async fn report_step(rig: &Rig, grant: bool) -> Result<ToolContext> {
     let run = Uuid::new_v4();
     let project = Uuid::parse_str(&rig.project)?;
+    let machine = Uuid::parse_str(&rig.machine)?;
     let session = Uuid::parse_str(&rig.seat)?;
     let db = rig.pool.get().await?;
+    db.execute(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, last_activity)
+         VALUES ($1, $1::uuid::text, $2, 'codex', $3, 'active', now())
+         ON CONFLICT (id) DO NOTHING",
+        &[&session, &machine, &project],
+    )
+    .await?;
     db.execute(
         "INSERT INTO pipeline_executions
          (id, pipeline_name, project_id, status, session_id, definition_json)
