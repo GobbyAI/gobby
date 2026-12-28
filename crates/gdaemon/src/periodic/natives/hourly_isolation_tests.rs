@@ -1609,17 +1609,23 @@ async fn interrupted_local_removal_finishes_only_the_missing_checkout_record() -
 #[cfg(unix)]
 #[tokio::test]
 async fn startup_recovers_expiry_with_the_reserved_landing_target() -> Result<()> {
-    recovery_after_expiry_reservation(Some("landing")).await
+    let report = recovery_after_expiry_reservation(Some("landing")).await?;
+    assert_eq!(report.completed, 1, "{report:?}");
+    Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn startup_keeps_expiry_without_the_reserved_landing_target() -> Result<()> {
-    recovery_after_expiry_reservation(None).await
+    let report = recovery_after_expiry_reservation(None).await?;
+    assert_eq!(report.completed, 0, "{report:?}");
+    Ok(())
 }
 
 #[cfg(unix)]
-async fn recovery_after_expiry_reservation(target: Option<&str>) -> Result<()> {
+async fn recovery_after_expiry_reservation(
+    target: Option<&str>,
+) -> Result<gobby_agents::recovery::RecoveryReport> {
     use gobby_agents::recovery::recover_deleting;
     use gobby_core::checkout_admission::{
         Kind as CheckoutKind,
@@ -1675,12 +1681,10 @@ async fn recovery_after_expiry_reservation(target: Option<&str>) -> Result<()> {
     let report = recover_deleting(&fixture.family).await;
     let branch_ref = format!("refs/heads/{branch}");
     if target.is_some() {
-        assert_eq!(report.completed, 1, "{report:?}");
         assert!(!checkout.exists());
         assert!(git(&fixture.source, &["show-ref", "--verify", &branch_ref]).is_err());
         assert!(fixture.rows(Kind::Worktree).await?.is_empty());
     } else {
-        assert_eq!(report.completed, 0, "{report:?}");
         assert!(checkout.join("tracked.txt").is_file());
         git(&fixture.source, &["show-ref", "--verify", &branch_ref])?;
         let row = fixture
@@ -1695,7 +1699,7 @@ async fn recovery_after_expiry_reservation(target: Option<&str>) -> Result<()> {
         assert_eq!(row.get::<_, &str>(0), "deleting");
         assert_eq!(row.get::<_, &str>(1), version);
     }
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(unix)]
