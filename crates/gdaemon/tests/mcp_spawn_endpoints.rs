@@ -90,7 +90,7 @@ fn an_endpoint_launch_runs_the_resolved_model_and_stores_no_key() -> Result<()> 
         let (answer, payload) = launched(pool, registry, io, arguments(SELECTOR)).await?;
         assert_eq!(
             *io.endpoint_requests.lock().unwrap(),
-            [("droid".to_owned(), SELECTOR.to_owned())]
+            [(MACHINE.parse()?, "droid".to_owned(), SELECTOR.to_owned())]
         );
         assert_eq!(payload.model.as_deref(), Some("wanted"));
         uses(&payload, Some(BASE), Some(KEY));
@@ -146,6 +146,11 @@ fn a_node_launch_keeps_a_loopback_address() -> Result<()> {
         assert_eq!(io.node.load(Ordering::SeqCst), 1);
         assert_eq!(payload.model.as_deref(), Some("wanted"));
         uses(&payload, Some(BASE), Some(KEY));
+        // The endpoint is prepared for the node, whose server the hub cannot ask.
+        assert_eq!(
+            *io.endpoint_requests.lock().unwrap(),
+            [(NODE.parse()?, "droid".to_owned(), SELECTOR.to_owned())]
+        );
         Ok(())
     })
 }

@@ -102,7 +102,8 @@ pub(crate) struct FakeIo {
     preflight_modes: Mutex<Vec<Option<String>>>,
     /// The answer for every `endpoint:` model. A plain model has none.
     endpoint: Mutex<Option<Result<SpawnEndpoint, &'static str>>>,
-    endpoint_requests: Mutex<Vec<(String, String)>>,
+    /// The agent's machine, the provider and the model.
+    endpoint_requests: Mutex<Vec<(Uuid, String, String)>>,
     endpoint_pause: Option<Arc<Pause>>,
     /// One stored secret, its name and its value.
     secret: Option<(&'static str, &'static str)>,
@@ -225,6 +226,7 @@ impl SpawnIo for FakeIo {
 
     fn local_endpoint<'a>(
         &'a self,
+        machine: Uuid,
         provider: &'a str,
         model: &'a str,
     ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
@@ -232,10 +234,11 @@ impl SpawnIo for FakeIo {
             if !model.starts_with("endpoint:") {
                 return Ok(None);
             }
-            self.endpoint_requests
-                .lock()
-                .unwrap()
-                .push((provider.to_owned(), model.to_owned()));
+            self.endpoint_requests.lock().unwrap().push((
+                machine,
+                provider.to_owned(),
+                model.to_owned(),
+            ));
             if let Some(pause) = &self.endpoint_pause {
                 pause.entered.notify_one();
                 pause.release.notified().await;
@@ -493,10 +496,11 @@ impl SpawnIo for PausedPreparation {
 
     fn local_endpoint<'a>(
         &'a self,
+        machine: Uuid,
         provider: &'a str,
         model: &'a str,
     ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
-        self.effects.local_endpoint(provider, model)
+        self.effects.local_endpoint(machine, provider, model)
     }
 }
 

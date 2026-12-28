@@ -40,6 +40,8 @@ pub const SELECTOR: &str = "The generation endpoint selector is not valid";
 pub const UNKNOWN: &str = "The generation endpoint is not configured";
 pub const RESPONSES: &str = "Responses generation endpoints require provider='codex'";
 pub const GENERIC_AUTO: &str = "model: auto requires an endpoint that lists its loaded models";
+pub const AUTO_ELSEWHERE: &str =
+    "model: auto cannot be used for a model server on the agent's own machine; name the model";
 pub const ADDRESS: &str = "The generation endpoint's address is refused";
 pub const MODEL_NAME: &str = "The model's name is refused";
 pub const CREDENTIAL: &str = "The generation endpoint's credential is unavailable";
@@ -208,11 +210,12 @@ impl fmt::Debug for LaunchEndpoint {
 /// Prepare what `model` selects for a launch of `provider`. `None` when it is a plain model. An
 /// error is a fixed text that names no address, key or provider answer. `busy` tells whether
 /// agents still run on this machine's local models. It is asked only before a loaded model would
-/// be unloaded. This stores nothing.
+/// be unloaded. `elsewhere` tells that the agent runs on another machine. This stores nothing.
 pub async fn prepare_launch(
     state: &AiState,
     provider: &str,
     model: &str,
+    _elsewhere: bool,
     busy: BoxFut<'_, bool>,
 ) -> Result<Option<LaunchEndpoint>, &'static str> {
     let codex = provider == "codex";

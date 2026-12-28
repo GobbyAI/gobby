@@ -97,10 +97,11 @@ pub trait SpawnIo: Send + Sync {
         Box::pin(async { false })
     }
 
-    /// Make the generation endpoint that `model` selects ready. `None` when it is a plain model.
-    /// An error is a fixed text for the caller.
+    /// Make the generation endpoint that `model` selects ready for an agent on `machine`. `None`
+    /// when it is a plain model. An error is a fixed text for the caller.
     fn local_endpoint<'a>(
         &'a self,
+        machine: Uuid,
         provider: &'a str,
         model: &'a str,
     ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>>;
@@ -373,7 +374,10 @@ impl SpawnHost {
             return Ok(refusal(OWN_CREDENTIALS));
         }
         if let Some(model) = &selection.model {
-            selection.endpoint = match self.io.local_endpoint(&selection.provider, model).await {
+            let prepared = self
+                .io
+                .local_endpoint(self.machine, &selection.provider, model);
+            selection.endpoint = match prepared.await {
                 Ok(endpoint) => endpoint,
                 Err(error) => return Ok(refusal(error)),
             };

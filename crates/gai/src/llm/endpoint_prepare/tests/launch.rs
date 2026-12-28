@@ -9,7 +9,15 @@ const KEY_VARIABLE: &str = "GOBBY_CODEX_ENDPOINT_API_KEY";
 
 async fn launch(rig: &Rig, provider: &str) -> Result<LaunchEndpoint, &'static str> {
     let idle = Box::pin(async { false });
-    prepare_launch(&rig.state, provider, FIXTURE, idle)
+    prepare_launch(&rig.state, provider, FIXTURE, false, idle)
+        .await
+        .map(|endpoint| endpoint.expect("an endpoint selector"))
+}
+
+/// The same launch for an agent on another machine.
+async fn launch_elsewhere(rig: &Rig, provider: &str) -> Result<LaunchEndpoint, &'static str> {
+    let unasked = Box::pin(async { panic!("the hub's local model is not concerned") });
+    prepare_launch(&rig.state, provider, FIXTURE, true, unasked)
         .await
         .map(|endpoint| endpoint.expect("an endpoint selector"))
 }
@@ -22,11 +30,41 @@ async fn refusal(rig: &Rig, provider: &str) -> &'static str {
 #[tokio::test]
 async fn a_plain_model_launches_without_an_endpoint() {
     let rig = rig("lmstudio", "wanted", &[]);
-    let plain = prepare_launch(&rig.state, "claude", "opus", Box::pin(async { false })).await;
+    let idle = || Box::pin(async { false });
+    let plain = prepare_launch(&rig.state, "claude", "opus", false, idle()).await;
     assert!(matches!(plain, Ok(None)));
-    let removed = prepare_launch(&rig.state, "claude", "local", Box::pin(async { false })).await;
+    let removed = prepare_launch(&rig.state, "claude", "local", false, idle()).await;
     assert_eq!(removed.err(), Some(REMOVED));
     assert!(rig.log().is_empty());
+}
+
+/// There a loopback address is another server than the one the hub reaches.
+#[tokio::test]
+async fn a_loopback_server_of_another_machine_is_not_asked() {
+    for protocol in ["vllm", "lmstudio", "ollama"] {
+        // The hub's own server neither serves nor loaded the model.
+        let named = rig(protocol, "absent", &[]).loaded(&["other"]);
+        for provider in ["claude", "codex"] {
+            let endpoint = launch_elsewhere(&named, provider).await.unwrap();
+            assert_eq!(endpoint.model, "absent", "{provider} {protocol}");
+            assert!(endpoint.is_local);
+        }
+        assert!(named.log().is_empty(), "{protocol}");
+        let auto = rig(protocol, "auto", &[]).loaded(&["other"]);
+        let refused = launch_elsewhere(&auto, "claude").await;
+        assert_eq!(refused.err(), Some(AUTO_ELSEWHERE), "{protocol}");
+        assert!(auto.log().is_empty(), "{protocol}");
+    }
+}
+
+#[tokio::test]
+async fn a_shared_server_is_asked_for_another_machine_too() {
+    let base = "https://models.example.test";
+    let rig = rig("vllm", "auto", &[("api_base", base)]);
+    rig.host.server().models = vec!["served"];
+    let endpoint = launch_elsewhere(&rig, "claude").await.unwrap();
+    assert_eq!(endpoint.model, "served");
+    assert!(!endpoint.is_local && !rig.log().is_empty());
 }
 
 #[tokio::test]
@@ -170,7 +208,7 @@ async fn running_local_agents_keep_their_model() {
                 asks.fetch_add(1, Ordering::SeqCst);
                 busy
             });
-            let answer = prepare_launch(&rig.state, "claude", FIXTURE, running).await;
+            let answer = prepare_launch(&rig.state, "claude", FIXTURE, false, running).await;
             match error {
                 Some(error) => assert_eq!(answer.err(), Some(error)),
                 None => assert_eq!(answer.unwrap().expect("an endpoint").model, "wanted"),
