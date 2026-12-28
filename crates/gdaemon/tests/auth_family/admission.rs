@@ -11,15 +11,14 @@
 //!
 //! The requests go through `attach`, the front door's one entry to admission, with the hub's
 //! agent authority and cookie verifier. The API key and project lookups go through the node
-//! endpoint's authority, with the key resolver the front door also uses. Python has neither
-//! lookup, and they wait as its other hub statements do. Each test first answers with no lock
-//! held, unless it says why it cannot, then holds a lock that only the statement it names waits
-//! for. Each runs on its own migrated run database on the isolated test hub.
+//! endpoint's authority, with the key resolver the front door also uses. Key lookup has a
+//! control database deadline. Key usage is recorded independently of admission. Each test
+//! runs on its own migrated run database on the isolated test hub.
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -77,7 +76,7 @@ struct Doors {
 }
 
 impl Doors {
-    /// `None` after a skip line when `DATABASE_URL` is unset.
+    /// Always `Some`: a missing hub panics.
     fn open() -> Option<Self> {
         let fx = Fixture::open()?;
         let runtime = runtime();
@@ -182,6 +181,14 @@ impl Doors {
             .query_one("SELECT last_used_at IS NOT NULL FROM api_keys", &[])
             .expect("read the key's last use")
             .get(0)
+    }
+
+    fn wait_for_key_use(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.key_used() {
+            assert!(Instant::now() < deadline, "the key use was not recorded");
+            self.on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+        }
     }
 
     /// What the node endpoint's authority reads for [`API_KEY`].
@@ -436,47 +443,59 @@ fn a_node_questions_expired_cookie_delete_waits_for_its_lock() {
     assert!(doors.fx.cookies().is_empty(), "deleted after the wait");
 }
 
-/// A use is recorded at most once a minute, and the answer with no lock held records it, so
-/// only the lookup waits for the lock.
 #[test]
-fn an_api_keys_lookup_waits_for_its_lock() {
+fn a_locked_api_key_lookup_reports_unavailable_at_its_deadline() {
     let Some(mut doors) = Doors::open() else {
         return;
     };
     doors.plant_key();
     let owner = Ok(Some(key_owner()));
     assert_eq!(doors.on(doors.node_key()), owner, "no lock held");
-    assert!(doors.key_used(), "the use is recorded with no lock held");
+    doors.wait_for_key_use();
+
+    let mut holder = connect_readwrite_without_grant(doors.fx.run.url()).expect("lock holder");
+    let mut lock = holder.transaction().expect("begin");
+    lock.batch_execute(API_KEYS).expect("hold the lookup lock");
+    let elapsed = Instant::now();
+    let result = doors.on(async {
+        tokio::time::timeout(Duration::from_secs(5), doors.node_key())
+            .await
+            .expect("lookup ends within the test bound with the lock still held")
+    });
+    assert_eq!(result, Err(AuthorityUnavailable));
+    assert!(elapsed.elapsed() >= Duration::from_secs(2));
+
+    lock.commit().expect("release the lookup lock");
     assert_eq!(
-        doors.on(waiting_an_hour(
-            doors.fx.run.url(),
-            API_KEYS,
-            doors.node_key()
-        )),
+        doors.on(doors.node_key()),
         owner,
-        "after the lookup waited"
+        "after the lock is released"
     );
 }
 
-/// The key answers only after its use is recorded. It does not answer with no lock held first,
-/// since a second use within a minute is not recorded and so waits for nothing.
 #[test]
-fn the_record_of_an_api_keys_use_waits_for_its_lock() {
+fn a_usage_row_lock_does_not_delay_admission_and_the_use_is_recorded_on_release() {
     let Some(mut doors) = Doors::open() else {
         return;
     };
     doors.plant_key();
-    assert!(!doors.key_used(), "a new key is unused");
-    assert_eq!(
-        doors.on(waiting_an_hour(
-            doors.fx.run.url(),
-            API_KEY_ROWS,
-            doors.node_key()
-        )),
-        Ok(Some(key_owner())),
-        "after the record of the use waited"
+    let mut holder = connect_readwrite_without_grant(doors.fx.run.url()).expect("lock holder");
+    let mut lock = holder.transaction().expect("begin");
+    lock.batch_execute(API_KEY_ROWS)
+        .expect("hold the usage row lock");
+    let result = doors.on(async {
+        tokio::time::timeout(Duration::from_secs(1), doors.node_key())
+            .await
+            .expect("lookup answers while the usage row stays locked")
+    });
+    assert_eq!(result, Ok(Some(key_owner())));
+    assert!(
+        !doors.key_used(),
+        "the usage update cannot commit under the lock"
     );
-    assert!(doors.key_used(), "the use is recorded after the wait");
+
+    lock.commit().expect("release the usage row lock");
+    doors.wait_for_key_use();
 }
 
 /// The node endpoint's authority reads whether a project is live with one statement.

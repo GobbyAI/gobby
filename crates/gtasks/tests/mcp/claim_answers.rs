@@ -1008,10 +1008,8 @@ fn replay_for_an_agent_run(case: &Case) -> Result<()> {
             Ok(())
         })?;
     }
-    // Both runs are skipped without a test hub.
-    if let [session, agent_run] = &changes[..] {
-        assert_eq!(agent_run, session, "{tool}");
-    }
+    assert_eq!(changes.len(), 2, "{tool}: both runs happened");
+    assert_eq!(changes[1], changes[0], "{tool}");
     Ok(())
 }
 

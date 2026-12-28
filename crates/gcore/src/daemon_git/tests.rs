@@ -33,7 +33,7 @@ async fn deadline_includes_slow_spawn() {
     let report = launch(move || stream::run_worker(&plan, None, &worker));
     let outcome = tokio::time::timeout(
         Duration::from_millis(500),
-        control::finish(&control, timeout, report),
+        control::finish(&control, timeout, report, true),
     )
     .await
     .expect("the call returns within 0.5 s");

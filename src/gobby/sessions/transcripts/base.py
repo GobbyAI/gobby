@@ -257,7 +257,7 @@ class ParseEvent:
     byte_offset: int | None
     raw_line_no: int
     parsed_index: int
-    records: list[ParsedMessage | ParsedToolEvent] = field(default_factory=list)
+    records: list[TranscriptRecord] = field(default_factory=list)
     parser_safe: bool = True
     codex_exec_outcomes: list[CodexNestedExecOutcome] = field(default_factory=list)
     # Completed Codex MCP items, the only record of a call made inside functions.exec.
@@ -282,6 +282,18 @@ class ParsedToolEvent:
     result: Any | None = None
     error: Any | None = None
     duration_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class ParsedGroupEnd:
+    """A hidden prompt that starts a new turn: the open message group ends here.
+
+    It carries nothing, so the hidden text cannot reach a consumer, and it takes no
+    parsed-message index.
+    """
+
+
+type TranscriptRecord = ParsedMessage | ParsedToolEvent | ParsedGroupEnd
 
 
 @runtime_checkable
@@ -317,9 +329,7 @@ class TranscriptParser(Protocol):
         """
         ...
 
-    def parse_lines(
-        self, lines: list[str], start_index: int = 0
-    ) -> list[ParsedMessage | ParsedToolEvent]:
+    def parse_lines(self, lines: list[str], start_index: int = 0) -> list[TranscriptRecord]:
         """
         Parse multiple lines from the transcript.
 
@@ -328,7 +338,7 @@ class TranscriptParser(Protocol):
             start_index: Starting line index for first line in list
 
         Returns:
-            List of ParsedMessage and/or ParsedToolEvent records, in source order.
+            List of transcript records, in source order.
         """
         ...
 
@@ -406,11 +416,11 @@ def raw_lines_from_records(records: Iterable[dict[str, Any]]) -> Iterator[RawLin
 
 
 def annotate_record_source(
-    records: Iterable[ParsedMessage | ParsedToolEvent],
+    records: Iterable[TranscriptRecord],
     *,
     source: str,
     raw_line_no: int,
-) -> list[ParsedMessage | ParsedToolEvent]:
+) -> list[TranscriptRecord]:
     """Attach stable source provenance to parsed messages."""
     annotated = list(records)
     for record in annotated:
@@ -424,9 +434,7 @@ def annotate_record_source(
     return annotated
 
 
-def apply_adjustment(
-    messages: list[ParsedMessage | ParsedToolEvent], adjustment: ParsedAdjustment
-) -> None:
+def apply_adjustment(messages: list[TranscriptRecord], adjustment: ParsedAdjustment) -> None:
     """Apply a finalize() post-pass mutation to the matching parsed message."""
     for msg in messages:
         # Tool events do not carry mutable message fields, so only ParsedMessage can match.
@@ -491,7 +499,7 @@ class BaseTranscriptParser:
                 continue
             else:
                 record = self.parse_line(raw.text, idx)
-            records: list[ParsedMessage | ParsedToolEvent] = [record] if record else []
+            records: list[TranscriptRecord] = [record] if record else []
             records = annotate_record_source(
                 records,
                 source=self.cli_name,
@@ -516,9 +524,7 @@ class BaseTranscriptParser:
     def hydrate_state(self, state: Mapping[str, Any]) -> None:
         """Restore parser-private state captured by :meth:`snapshot_state`."""
 
-    def parse_lines(
-        self, lines: list[str], start_index: int = 0
-    ) -> list[ParsedMessage | ParsedToolEvent]:
+    def parse_lines(self, lines: list[str], start_index: int = 0) -> list[TranscriptRecord]:
         """
         Parse multiple lines from the transcript.
 
@@ -533,7 +539,7 @@ class BaseTranscriptParser:
         Returns:
             List of ParsedMessage and/or ParsedToolEvent records, in source order.
         """
-        results: list[ParsedMessage | ParsedToolEvent] = []
+        results: list[TranscriptRecord] = []
         for event in self.iter_parse_events(raw_lines_from_texts(lines), start_index):
             results.extend(event.records)
         for adjustment in self.finalize():

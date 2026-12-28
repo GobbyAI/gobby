@@ -14,12 +14,12 @@ use std::time::Duration;
 
 use gobby_core::project_metadata::{self, MetadataRefusal};
 use gobby_sessions::approval_policy::{
-    DEFAULT_GLOBAL_APPROVAL_RULES, GOBBY_EXEMPT_SERVERS, PlanScratch, SAFE_MCP_PROXY_TOOLS,
-    approval_key_for_tool, are_plan_mode_write_paths_allowed, extract_write_paths,
-    find_out_of_repo_write_path, global_approval_rules, is_auto_exempt_shell_command,
-    is_builtin_auto_exempt, is_gcode_shell_command, is_tool_auto_allowed, is_write_mcp_call,
-    load_project_approval_rules, matches_allowlist, matches_bash_write_pattern,
-    normalize_approved_tool_keys, normalize_stored_approval_key, sanitize_approval_rules,
+    DEFAULT_GLOBAL_APPROVAL_RULES, GOBBY_EXEMPT_SERVERS, SAFE_MCP_PROXY_TOOLS,
+    approval_key_for_tool, extract_write_paths, find_out_of_repo_write_path, global_approval_rules,
+    is_auto_exempt_shell_command, is_builtin_auto_exempt, is_gcode_shell_command,
+    is_tool_auto_allowed, is_write_mcp_call, load_project_approval_rules, matches_allowlist,
+    matches_bash_write_pattern, normalize_approved_tool_keys, normalize_stored_approval_key,
+    resolved_write_targets, sanitize_approval_rules,
 };
 use serde_json::{Map, Value, json};
 
@@ -499,14 +499,17 @@ impl Workspace {
         ] {
             fs::create_dir_all(base.path().join(directory)).expect("create directory");
         }
-        let root = base.path().join("root");
-        for (target, link) in [
-            (base.path().join("outside"), "linked"),
-            (root.join("loop-b"), "loop-a"),
-            (root.join("loop-a"), "loop-b"),
-            (base.path().join("outside/new.md"), ".gobby/plans/out.md"),
-        ] {
-            std::os::unix::fs::symlink(target, root.join(link)).expect("create link");
+        #[cfg(unix)]
+        {
+            let root = base.path().join("root");
+            for (target, link) in [
+                (base.path().join("outside"), "linked"),
+                (root.join("loop-b"), "loop-a"),
+                (root.join("loop-a"), "loop-b"),
+                (base.path().join("outside/new.md"), ".gobby/plans/out.md"),
+            ] {
+                std::os::unix::fs::symlink(target, root.join(link)).expect("create link");
+            }
         }
         Self { base }
     }
@@ -519,62 +522,50 @@ impl Workspace {
         path.replace("{base}", self.base.path().to_str().expect("UTF-8 path"))
     }
 
-    /// The first path outside the repository, without and with the plan-mode scratch rule.
-    fn outside(&self, tool: &str, input: &Value) -> [Option<String>; 2] {
-        self.with_scratch(|scratch| {
-            [None, Some(scratch)].map(|scratch| {
-                find_out_of_repo_write_path(tool, object(input), &self.root(), scratch)
-            })
-        })
+    /// The first path outside the repository.
+    fn outside(&self, tool: &str, input: &Value) -> Option<String> {
+        find_out_of_repo_write_path(tool, object(input), &self.root())
     }
 
-    fn plan_allows(&self, tool: &str, input: &Value) -> bool {
-        self.with_scratch(|scratch| {
-            are_plan_mode_write_paths_allowed(tool, object(input), &self.root(), scratch)
-        })
-    }
-
-    fn with_scratch<T>(&self, judge: impl FnOnce(&PlanScratch<'_>) -> T) -> T {
-        judge(&PlanScratch {
-            provider: "claude",
-            home: &self.base.path().join("home"),
-            temp_roots: &[self.base.path().join("temp")],
-        })
+    fn targets(&self, tool: &str, input: &Value) -> Option<Vec<PathBuf>> {
+        resolved_write_targets(tool, object(input), &self.root())
     }
 }
 
-/// Path, outside the repository, outside it in plan mode, allowed in plan mode. Captured from
-/// Python, except the paths native cannot resolve, which it refuses in every mode. Python reads
-/// `loop-a/new.rs` and `~` paths as inside, and `~/.claude/plans/new.md` as a scratch file. A
-/// tool may trim its path, so native also refuses text that a trim would change.
-const WRITE_GUARDS: [(&str, bool, bool, bool); 27] = [
-    ("src/new.rs", false, false, false),
-    ("{base}/root/src/new.rs", false, false, false),
-    ("{base}/outside/new.rs", true, true, false),
-    ("../outside/new.rs", true, true, false),
-    ("src/../../outside/new.rs", true, true, false),
-    ("src/../src/new.rs", false, false, false),
-    ("missing/../../outside/new.rs", true, true, false),
-    ("linked/new.rs", true, true, false),
-    ("loop-a/new.rs", true, true, false),
-    ("~/new.rs", true, true, false),
-    ("~other/new.rs", true, true, false),
-    ("~/.claude/plans/new.md", true, true, false),
-    (" {base}/outside/new.rs", true, true, false),
-    ("src/new.rs ", true, true, false),
-    (" src/new.rs", true, true, false),
-    ("\u{feff}{base}/outside/new.rs", true, true, false),
-    ("\u{1c}{base}/outside/new.rs", true, true, false),
-    ("{base}/temp/scratch.md ", true, true, false),
-    (".gobby/plans/new.md", false, false, true),
-    (".gobby/plans/new.txt", false, false, false),
-    (".gobby/plans/coverage/x/y.json", false, false, false),
-    (".gobby/plans/../new.md", false, false, false),
-    (".gobby/plans/out.md", true, true, false),
-    ("{base}/temp/scratch.md", true, false, true),
-    ("{base}/home/.claude/plans/new.md", true, false, true),
-    ("{base}/home/.codex/plans/new.md", true, true, false),
-    ("{base}/home/new.md", true, true, false),
+/// Path, and whether it lies outside the repository. Captured from Python, except the paths
+/// native cannot resolve, which it refuses. Python reads `loop-a/new.rs` and `~` paths as
+/// inside. A tool may trim its path, so native also refuses text that a trim would change.
+const WRITE_GUARDS: &[(&str, bool)] = &[
+    ("src/new.rs", false),
+    ("{base}/root/src/new.rs", false),
+    ("{base}/outside/new.rs", true),
+    ("../outside/new.rs", true),
+    ("src/../../outside/new.rs", true),
+    ("src/../src/new.rs", false),
+    ("missing/../../outside/new.rs", true),
+    #[cfg(unix)]
+    ("linked/new.rs", true),
+    #[cfg(unix)]
+    ("loop-a/new.rs", true),
+    ("~/new.rs", true),
+    ("~other/new.rs", true),
+    ("~/.claude/plans/new.md", true),
+    (" {base}/outside/new.rs", true),
+    ("src/new.rs ", true),
+    (" src/new.rs", true),
+    ("\u{feff}{base}/outside/new.rs", true),
+    ("\u{1c}{base}/outside/new.rs", true),
+    ("{base}/temp/scratch.md ", true),
+    (".gobby/plans/new.md", false),
+    (".gobby/plans/new.txt", false),
+    (".gobby/plans/coverage/x/y.json", false),
+    (".gobby/plans/../new.md", false),
+    #[cfg(unix)]
+    (".gobby/plans/out.md", true),
+    ("{base}/temp/scratch.md", true),
+    ("{base}/home/.claude/plans/new.md", true),
+    ("{base}/home/.codex/plans/new.md", true),
+    ("{base}/home/new.md", true),
 ];
 
 #[test]
@@ -610,30 +601,52 @@ fn written_paths_match_python() {
 #[test]
 fn a_write_outside_the_repository_is_found() {
     let workspace = Workspace::new();
-    for (path, outside, outside_in_plan, _) in WRITE_GUARDS {
+    for &(path, outside) in WRITE_GUARDS {
         let path = workspace.fill(path);
         assert_eq!(
             workspace.outside("Write", &json!({"file_path": path})),
-            [outside, outside_in_plan].map(|outside| outside.then(|| path.clone())),
+            outside.then(|| path.clone()),
             "{path}"
         );
     }
 }
 
+/// Plan mode compares these with what the rules let through, so a link counts as the file it
+/// leads to, and one unknown target leaves the whole call unknown.
 #[test]
-fn plan_mode_admits_only_plan_artifacts_and_scratch_files() {
+fn write_targets_are_resolved_or_unknown() {
     let workspace = Workspace::new();
-    for (path, _, _, allowed) in WRITE_GUARDS {
+    let base = workspace.base.path().canonicalize().expect("workspace");
+    for (path, target) in [
+        ("src/new.rs", Some("root/src/new.rs")),
+        ("{base}/outside/new.rs", Some("outside/new.rs")),
+        ("src/../../outside/new.rs", Some("outside/new.rs")),
+        #[cfg(unix)]
+        ("linked/new.rs", Some("outside/new.rs")),
+        #[cfg(unix)]
+        (".gobby/plans/out.md", Some("outside/new.md")),
+        #[cfg(unix)]
+        ("loop-a/new.rs", None),
+        ("~/new.rs", None),
+        ("src/new.rs ", None),
+    ] {
         let path = workspace.fill(path);
+        let target = target.map(|target| base.join(target));
         assert_eq!(
-            workspace.plan_allows("Write", &json!({"file_path": path})),
-            allowed,
+            workspace.targets("Write", &json!({"file_path": path})),
+            target.clone().map(|target| vec![target]),
+            "{path}"
+        );
+        let two = json!({"file_paths": [".gobby/plans/a.md", path]});
+        assert_eq!(
+            workspace.targets("Edit", &two),
+            target.map(|target| vec![base.join("root/.gobby/plans/a.md"), target]),
             "{path}"
         );
     }
-    let plan = json!({"file_path": ".gobby/plans/new.md"});
-    assert!(!workspace.plan_allows("Other", &plan));
-    assert!(!workspace.plan_allows("Write", &json!({})));
+    let plan = json!({"file_path": ".gobby/plans/a.md"});
+    assert_eq!(workspace.targets("Other", &plan), None);
+    assert_eq!(workspace.targets("Write", &json!({})), None);
 }
 
 #[test]
@@ -649,15 +662,11 @@ fn every_written_path_is_judged() {
         ] {
             assert_eq!(
                 workspace.outside(tool, &input),
-                [Some(outside.clone()), Some(outside.clone())],
+                Some(outside.clone()),
                 "{tool} {outside}"
             );
         }
     }
-    let plans = json!({"file_paths": [".gobby/plans/a.md", ".gobby/plans/b.md"]});
-    assert!(workspace.plan_allows("Edit", &plans));
-    let mixed = json!({"file_paths": [".gobby/plans/a.md", "src/new.rs"]});
-    assert!(!workspace.plan_allows("Edit", &mixed));
 }
 
 #[test]
@@ -731,13 +740,14 @@ fn the_write_guards_log_no_input_and_no_path() {
 
     let path = workspace.fill("{base}/outside/secret-path.rs");
     let input = json!({"file_path": path, "content": "secret-content"});
-    assert_eq!(
-        workspace.outside("Write", &input),
-        [Some(path.clone()), Some(path)]
-    );
-    assert!(!workspace.plan_allows("Write", &input));
-    let looped = json!({"file_path": "loop-a/secret-path.rs"});
-    assert!(workspace.outside("Write", &looped)[0].is_some());
+    assert_eq!(workspace.outside("Write", &input), Some(path));
+    assert!(workspace.targets("Write", &input).is_some());
+    #[cfg(unix)]
+    {
+        let looped = json!({"file_path": "loop-a/secret-path.rs"});
+        assert!(workspace.outside("Write", &looped).is_some());
+        assert_eq!(workspace.targets("Write", &looped), None);
+    }
     assert!(is_write_mcp_call(object(
         &json!({"tool_name": "secret-content"})
     )));

@@ -116,12 +116,21 @@ pub(super) async fn observe(
     }
 }
 
-/// `reconcile_native_mode` (:148-184). It reads nothing outside the event.
+/// `reconcile_native_mode` (:148-184). It reads nothing outside the event. Python leaves a web
+/// chat at the mode its turn began with; a native chat names its mode with every tool event,
+/// because it can change inside a turn.
 fn reconcile_native_mode(event: &HookEvent, variables: &Map<String, Value>) -> ObserverResult {
     let metadata = &event.metadata;
     let data = &event.data;
-    if metadata.get("session_type").and_then(Value::as_str) == Some("web_chat")
-        || event.source == SessionSource::Codex
+    if metadata.get("session_type").and_then(Value::as_str) == Some("web_chat") {
+        let Some(mode) = normalize_mode(metadata.get("chat_mode")) else {
+            return ObserverResult::Unchanged;
+        };
+        let mut scratch = Scratch::new(variables);
+        apply_resolved_mode(&mut scratch, mode, false);
+        return scratch.finish();
+    }
+    if event.source == SessionSource::Codex
         || normalize_mode(metadata.get("chat_mode")).is_some()
         || normalize_mode(data.get("chat_mode")).is_some()
     {

@@ -49,7 +49,6 @@ use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
-use crate::hook_edit_owners::IndexNotification;
 use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget, pre_compact_with_proof};
 use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::end_ports::EndServices;
@@ -85,6 +84,9 @@ mod tool;
 mod tool_attribution;
 mod turns;
 mod webhooks;
+
+#[cfg(test)]
+pub(crate) mod replay_observation;
 mod worker_handoff;
 mod worktree;
 
@@ -102,7 +104,9 @@ pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) use session_end::complete_dead_run;
-pub(super) use session_start::{ClearRollout, StartLane, ThreadHook};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use session_start::LiveWindows;
+pub(super) use session_start::{ClearRollout, ClearScan, StartLane, ThreadHook};
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 #[cfg(test)]
@@ -261,6 +265,14 @@ pub trait HookBroadcast: Send + Sync {
     ) -> BoxFut<'a, ()>;
 }
 
+/// What admits a terminal question's row, and the bounds of that write.
+#[derive(Clone, Copy)]
+pub struct HoldAdmission<'a> {
+    pub authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+    pub deadline: tokio::time::Instant,
+    pub write_timeout: std::time::Duration,
+}
+
 /// The pending interactions a held answer resolves through.
 pub trait Interactions: Send + Sync {
     fn pending_count(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<usize>>;
@@ -279,6 +291,7 @@ pub trait Interactions: Send + Sync {
         hook: Hook,
         call_id: &'a str,
         arguments: &'a Map<String, Value>,
+        admission: HoldAdmission<'a>,
     ) -> BoxFut<'a, anyhow::Result<Option<Value>>>;
 }
 
@@ -376,7 +389,6 @@ pub trait ToolAttribution: SkillMetadataSource + Sync {
 pub struct AttributionBundle<'a> {
     pub services: &'a dyn ToolAttribution,
     pub receipts: ShellReceiptOwner<LaneShellLedger>,
-    pub notify_index: Option<IndexNotification<'a>>,
     pub skills: &'a dyn SkillMetadataSource,
 }
 

@@ -93,6 +93,7 @@ impl FullDaemon {
         self.watch = Some(GroupWatch::start(
             self.daemon_pid,
             &self.host_dir_path().join("gterm.pid"),
+            &self.run_root().join("watchdog.stderr"),
         )?);
         wait_ready(self, &home)?;
         self.record_worker()

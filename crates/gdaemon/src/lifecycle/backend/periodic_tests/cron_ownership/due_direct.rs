@@ -220,69 +220,74 @@ async fn due_and_direct_case(hub: &Hub, native_handler: &'static str) -> Result<
     let (dispatch, mut dispatched) = tokio::sync::mpsc::unbounded_channel();
     let (finish, mut finished) = tokio::sync::mpsc::unbounded_channel();
     let protection_pool = pool.clone();
+    let mut handlers = crate::cron_runtime::NativeCronHandlers::default();
+    handlers.register(native_handler, move |claim, _, _| {
+        let dispatch = dispatch.clone();
+        let nightly = nightly.clone();
+        let pool = protection_pool.clone();
+        async move {
+            let result = if let Some(service) = nightly {
+                let result = async {
+                    let db = pool.get().await?;
+                    let owner = claim
+                        .run
+                        .scheduler_owner
+                        .as_deref()
+                        .context("cron owner")?
+                        .parse()?;
+                    let protected = gobby_cron::protection::list(
+                        &**db,
+                        machine,
+                        owner,
+                        Utc::now(),
+                        Duration::from_secs(60),
+                    )
+                    .await?;
+                    ensure!(
+                        protected
+                            .iter()
+                            .any(|run| run.run_id.to_string() == claim.run.id),
+                        "active nightly cron row must protect restart"
+                    );
+                    drop(db);
+                    Ok::<_, anyhow::Error>(service.run_nightly().await?)
+                }
+                .await
+                .map_err(|error| error.to_string());
+                Some(result)
+            } else {
+                None
+            };
+            let _ = dispatch.send((claim.job.id, claim.run.id, result.clone()));
+            result.map_or(RunOutcome::Completed, |result| match result {
+                Ok(output) => RunOutcome::Action(ActionResult {
+                    status: RunStatus::Completed,
+                    output: Some(output),
+                    error: None,
+                }),
+                Err(error) => RunOutcome::Failed(error),
+            })
+        }
+    })?;
     let binding = CronBinding::new(
         pool,
         || {
             Ok(CronSettings {
                 scheduler: SchedulerConfig::default(),
                 running_timeout: Duration::from_secs(60),
+                shell_pipe_drain_grace: Duration::ZERO,
                 check_interval_seconds: 1,
                 cleanup_after_days: 7,
             })
         },
-        move |claim, _, _| {
-            let dispatch = dispatch.clone();
-            let nightly = nightly.clone();
-            let pool = protection_pool.clone();
-            async move {
-                let result = if let Some(service) = nightly {
-                    let result = async {
-                        let db = pool.get().await?;
-                        let owner = claim
-                            .run
-                            .scheduler_owner
-                            .as_deref()
-                            .context("cron owner")?
-                            .parse()?;
-                        let protected = gobby_cron::protection::list(
-                            &**db,
-                            machine,
-                            owner,
-                            Utc::now(),
-                            Duration::from_secs(60),
-                        )
-                        .await?;
-                        ensure!(
-                            protected
-                                .iter()
-                                .any(|run| run.run_id.to_string() == claim.run.id),
-                            "active nightly cron row must protect restart"
-                        );
-                        drop(db);
-                        Ok::<_, anyhow::Error>(service.run_nightly().await?)
-                    }
-                    .await
-                    .map_err(|error| error.to_string());
-                    Some(result)
-                } else {
-                    None
-                };
-                let _ = dispatch.send((claim.job.id, claim.run.id, result.clone()));
-                result.map(|result| match result {
-                    Ok(output) => RunOutcome::Action(ActionResult {
-                        status: RunStatus::Completed,
-                        output: Some(output),
-                        error: None,
-                    }),
-                    Err(error) => RunOutcome::Failed(error),
-                })
-            }
-        },
+        |_, _, _, _| async { panic!("native handler bypassed the registry") },
         move |run| {
             let _ = finish.send(run);
             async {}
         },
-    );
+    )
+    .with_domain_worker(tokio::sync::watch::channel(None).1)
+    .with_native_handlers(vec![native_handler], Some(Arc::new(handlers)));
     let home = hub.home.path();
     let checkout = home.join("cron-project");
     std::fs::create_dir(&checkout)?;

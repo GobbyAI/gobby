@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{FromRow, Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -17,6 +17,8 @@ use super::attachments::{self, AttachmentDraft};
 mod completion;
 mod coordination;
 pub mod provider_resume;
+
+const ZOMBIE_TTL_HOURS: i64 = 48;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
@@ -519,12 +521,12 @@ impl Mailbox {
         let persisted = self
             .pool
             .transaction(None, async |tx| {
-                if back_fence.is_some() {
-                    // Acquire the sender row once, near commit, without upgrading a
-                    // foreign-key key-share lock held by this BACK during fanout.
-                    tx.execute(
-                        "SET CONSTRAINTS inter_session_messages_from_session_fkey DEFERRED",
-                        &[],
+                if let Some(fence) = &back_fence {
+                    // Fence HOLD before our inserts take the trigger's NO KEY UPDATE lock.
+                    // Upgrading afterward could deadlock with HOLD's foreign-key KEY SHARE.
+                    tx.query_one(
+                        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+                        &[&fence.sender],
                     )
                     .await?;
                 }
@@ -535,11 +537,6 @@ impl Mailbox {
                     }
                 }
                 if let Some(fence) = back_fence {
-                    tx.query_one(
-                        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
-                        &[&fence.sender],
-                    )
-                    .await?;
                     // Python HOLD takes key-share on the same sender through its FK.
                     // A HOLD that won that lock is visible to this fresh statement.
                     let held = tx
@@ -688,6 +685,40 @@ impl FromRow for Message {
             delivered_at: row.try_get("delivered_at")?,
         })
     }
+}
+
+/// Queue an inter-session message under the active write fence without dispatching a wake.
+pub async fn store_without_wake_fenced(
+    pool: &Pool,
+    from: Uuid,
+    to: Uuid,
+    content: &str,
+) -> Result<(), TransactionError> {
+    let message = Message {
+        to_session: to,
+        ..queued_self_message(from, content, "message", None)
+    };
+    let stored = pool
+        .fenced_transaction(None, async |tx| insert_in(tx, &message).await)
+        .await;
+    if matches!(
+        stored,
+        Err(TransactionError::IndeterminateCommit(_) | TransactionError::IndeterminateCommitTimeout)
+    ) {
+        // The write may have committed. Probe the same ID and never repeat the insert.
+        match pool
+            .read_snapshot(async |tx| get_in(tx, message.id).await)
+            .await
+        {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                class = error.log_class(),
+                "could not confirm inter-session message storage"
+            ),
+        }
+    }
+    stored
 }
 
 /// Insert one already-resolved mailbox row in the caller's transaction.
@@ -840,6 +871,27 @@ pub(crate) async fn latest_from_sender_in(
          ORDER BY sent_at DESC, id DESC LIMIT 1",
         &[&session_id],
     )
+    .await
+}
+
+/// Delete a bounded, oldest-first batch of delivered messages under the active write fence.
+pub async fn delete_delivered_before_fenced(
+    pool: &Pool,
+    cutoff: DateTime<Utc>,
+    limit: i64,
+) -> Result<u64, TransactionError> {
+    pool.fenced_transaction(None, async |tx| {
+        delete_delivered_before_in(tx, cutoff, limit).await
+    })
+    .await
+}
+
+/// Expire zombie messages under the active write fence using the transaction's clock.
+pub async fn expire_zombies_fenced(pool: &Pool) -> Result<u64, TransactionError> {
+    pool.fenced_transaction(None, async |tx| {
+        let now: DateTime<Utc> = tx.query_one("SELECT CURRENT_TIMESTAMP", &[]).await?.get(0);
+        expire_zombies_in(tx, now, now - TimeDelta::hours(ZOMBIE_TTL_HOURS)).await
+    })
     .await
 }
 

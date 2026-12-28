@@ -17,10 +17,11 @@ use gobby_workflows::engine::receipt_effects::StagedEffects;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::adapters::agy::FORCE_CONTINUE_LIMIT;
 use crate::handlers::agent::grok_pending::owner::is_mailbox_component;
 use crate::pipeline::{
     DispatchError,
-    receipt::{PreparedReceipt, ReceiptPreparation, ReceiptRequest},
+    receipt::{AgyTurnBudget, PreparedReceipt, ReceiptPreparation, ReceiptRequest},
 };
 use crate::seams::HandlerError;
 use crate::sessions::verified_identity::VerifiedSession;
@@ -128,94 +129,65 @@ impl HubReceiptPreparation {
             return Ok((None, false));
         }
 
-        let now = (self.clock)();
-        let stored = match self
-            .carry_forward(&session_id, request.envelope_id, now, authority)
-            .await
-        {
-            Ok(stored) => stored,
-            Err(error) if error.is::<ReplayScopeChanged>() => {
-                return Err(DispatchError::CallerScopeRefused);
-            }
-            Err(_) => {
-                tracing::warn!(
-                    envelope_id = request.envelope_id,
-                    "Failed to carry undelivered hook receipt forward"
-                );
-                None
-            }
-        };
-        let carried = stored.is_some();
-        let payload =
-            staged_payload(stored.as_deref(), request.staged_effects).map_err(store_error)?;
-        if request.skip_empty_receipt
-            && payload.is_none()
-            && !carried
-            && request.execution_num.is_none()
-        {
-            return Ok((None, false));
-        }
-        self.prepare_receipt(&session_id, request, payload.as_deref(), now, authority)
+        self.prepare_receipt(&session_id, request, (self.clock)(), authority)
             .await
             .map_err(store_error)
     }
 
-    /// `release_and_reprepare_for_session`: in its own transaction, move the session's
-    /// newest undelivered receipt onto `envelope_id` and return its stored payload text.
+    /// Move the session's newest undelivered receipt onto `envelope_id` within receipt
+    /// preparation and return its stored payload.
     async fn carry_forward(
-        &self,
+        txn: &Transaction<'_>,
         session_id: &str,
         envelope_id: &str,
         now: DateTime<Utc>,
-        authority: Option<ReceiptAuthority<'_>>,
     ) -> anyhow::Result<Option<String>> {
         if envelope_id.starts_with("live-") {
             return Ok(None);
         }
         let at = timestamp(now);
         let grace = timestamp(now - REDELIVERY_GRACE);
-        self.pool
-            .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
-                if let Some(identity) = authority
-                    && !identity.lock(txn).await?
-                {
-                    return Ok(None);
-                }
-                let Some(candidate) = txn
-                    .query_opt(
-                        "SELECT receipt_id::text, state FROM hook_receipt_effects
+        let Some(candidate) = txn
+            .query_opt(
+                "SELECT receipt_id::text, state FROM hook_receipt_effects
                          WHERE session_id = $1::text::uuid
                            AND NOT starts_with(original_envelope_id, 'live-')
                            AND (state = 'released'
                                 OR (state = 'prepared' AND transition_at < $2::text::timestamptz))
                            AND current_envelope_id <> $3
+                           AND NOT EXISTS (
+                               SELECT 1 FROM hook_receipt_effects AS active
+                               WHERE active.session_id = $1::text::uuid
+                                 AND active.current_envelope_id = $3
+                                 AND active.state IN ('prepared', 'acknowledged')
+                           )
                          ORDER BY created_at DESC, receipt_id DESC
                          LIMIT 1 FOR UPDATE SKIP LOCKED",
-                        &[&session_id, &grace, &envelope_id],
-                    )
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                let receipt_id: String = candidate.try_get(0)?;
-                let state: String = candidate.try_get(1)?;
-                if state == "prepared" {
-                    let released = txn
-                        .query_opt(
-                            "UPDATE hook_receipt_effects
+                &[&session_id, &grace, &envelope_id],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let receipt_id: String = candidate.try_get(0)?;
+        let state: String = candidate.try_get(1)?;
+        if state == "prepared" {
+            let released = txn
+                .query_opt(
+                    "UPDATE hook_receipt_effects
                              SET state = 'released', transition_at = $1::text::timestamptz
                              WHERE receipt_id = $2::text::uuid AND state = 'prepared'
                              RETURNING receipt_id",
-                            &[&at, &receipt_id],
-                        )
-                        .await?;
-                    if released.is_none() {
-                        return Ok(None);
-                    }
-                }
-                let carried = txn
-                    .query_opt(
-                        "UPDATE hook_receipt_effects
+                    &[&at, &receipt_id],
+                )
+                .await?;
+            if released.is_none() {
+                return Ok(None);
+            }
+        }
+        let carried = txn
+            .query_opt(
+                "UPDATE hook_receipt_effects
                          SET state = 'prepared', current_envelope_id = $1,
                              delivery_generation = delivery_generation + 1,
                              staged_payload = CASE
@@ -225,27 +197,27 @@ impl HubReceiptPreparation {
                              transition_at = $2::text::timestamptz
                          WHERE receipt_id = $3::text::uuid AND state = 'released'
                          RETURNING staged_payload::text",
-                        &[&envelope_id, &at, &receipt_id],
-                    )
-                    .await?;
-                Ok(carried.map(|row| row.try_get(0)).transpose()?)
-            })
-            .await
+                &[&envelope_id, &at, &receipt_id],
+            )
+            .await?;
+        Ok(carried.map(|row| row.try_get(0)).transpose()?)
     }
 
-    /// `prepare_receipt`: return this envelope's receipt, or insert generation 1 and count
-    /// the force-continue budget, in one transaction. `payload` is `None` when the caller
-    /// staged nothing and carried nothing, which leaves a stored payload as it is.
+    /// Check receipt authority, carry or prepare a receipt, and update any AGY turn budget
+    /// in one transaction under the pool's write fence.
     async fn prepare_receipt(
         &self,
         session_id: &str,
         request: ReceiptRequest<'_>,
-        payload: Option<&str>,
         now: DateTime<Utc>,
         authority: Option<ReceiptAuthority<'_>>,
     ) -> anyhow::Result<(Option<PreparedReceipt>, bool)> {
         let envelope_id = request.envelope_id;
-        let execution = request.execution_num.map(i32::try_from).transpose()?;
+        let budget = request.agy_turn_budget.filter(|_| {
+            request.scope == EpochScope::Local
+                && !envelope_id.is_empty()
+                && !matches!(authority, Some(ReceiptAuthority::Replay(..)))
+        });
         let at = timestamp(now);
         self.pool
             .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
@@ -254,6 +226,17 @@ impl HubReceiptPreparation {
                 {
                     return Ok((None, false));
                 }
+                if budget.is_some() {
+                    // A first start or charge may have no budget row to lock yet.
+                    txn.query_one(
+                        "SELECT pg_advisory_xact_lock(hashtextextended('agy:turn:' || $1::text, 0))",
+                        &[&session_id],
+                    )
+                    .await?;
+                }
+                let stored = Self::carry_forward(txn, session_id, envelope_id, now).await?;
+                let payload = staged_payload(stored.as_deref(), request.staged_effects)?;
+                let payload = payload.as_deref();
                 let mut without_mailbox = None;
                 let mut mailbox_accepted = false;
                 if let Some(ReceiptAuthority::Mailbox(_, _, open)) = authority {
@@ -302,6 +285,22 @@ impl HubReceiptPreparation {
                     .await?;
                 if let Some(existing) = existing {
                     let receipt_id: String = existing.try_get(0)?;
+                    let original: String = existing.try_get(1)?;
+                    let count = if let Some(budget) = budget
+                        && stored.is_some()
+                    {
+                        apply_turn_budget(
+                            txn,
+                            session_id,
+                            envelope_id,
+                            &at,
+                            budget,
+                            original != envelope_id,
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
                     let state: String = existing.try_get(3)?;
                     let has_notice_ids: bool = existing.try_get(4)?;
                     let changed_notice_ids: bool = existing.try_get(5)?;
@@ -324,39 +323,16 @@ impl HubReceiptPreparation {
                     } else {
                         existing.try_get(2)?
                     };
-                    let count = match execution {
-                        Some(execution) => txn
-                            .query_opt(
-                                "SELECT count FROM hook_force_continue_budgets
-                                 WHERE session_id = $1::text::uuid AND execution_num = $2",
-                                &[&session_id, &execution],
-                            )
-                            .await?
-                            .map(|row| row.try_get::<_, i32>(0))
-                            .transpose()?,
-                        None => None,
-                    };
-                    let prepared = receipt(receipt_id, existing.try_get(1)?, generation, count)?;
+                    let prepared = receipt(receipt_id, original, generation, count)?;
                     return Ok((Some(prepared), mailbox_accepted && state == "prepared"));
                 }
-                if request.skip_empty_receipt && payload.is_none() && execution.is_none() {
+                if request.skip_empty_receipt && payload.is_none() && budget.is_none() {
                     return Ok((None, false));
                 }
-                let count = match execution {
-                    Some(execution) => Some(
-                        txn.query_one(
-                            "INSERT INTO hook_force_continue_budgets
-                               (session_id, execution_num, count, updated_at)
-                             VALUES ($1::text::uuid, $2, 1, now())
-                             ON CONFLICT (session_id, execution_num)
-                             DO UPDATE SET count = hook_force_continue_budgets.count + 1,
-                                           updated_at = now()
-                             RETURNING count",
-                            &[&session_id, &execution],
-                        )
-                        .await?
-                        .try_get::<_, i32>(0)?,
-                    ),
+                let count = match budget {
+                    Some(budget) => {
+                        apply_turn_budget(txn, session_id, envelope_id, &at, budget, false).await?
+                    }
                     None => None,
                 };
                 let inserted = txn
@@ -412,6 +388,91 @@ impl ReceiptPreparation for HubReceiptPreparation {
             Some(ReceiptAuthority::Mailbox(session, scope, open)),
         ))
     }
+}
+
+/// Reserve budget only for a new original envelope. The caller holds the session's
+/// budget lock until the ordinary receipt or the private marker commits.
+async fn apply_turn_budget(
+    txn: &Transaction<'_>,
+    session_id: &str,
+    envelope_id: &str,
+    at: &str,
+    budget: AgyTurnBudget,
+    carried: bool,
+) -> anyhow::Result<Option<i32>> {
+    let seen = txn
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM hook_receipt_effects
+             WHERE session_id = $1::text::uuid AND original_envelope_id = $2)",
+            &[&session_id, &envelope_id],
+        )
+        .await?
+        .try_get::<_, bool>(0)?;
+    if seen {
+        return Ok(None);
+    }
+
+    if carried {
+        // The older receipt retains its original ID. This row records the new delivery
+        // but cannot be selected as a current carrier or as an undelivered receipt.
+        txn.execute(
+            "INSERT INTO hook_receipt_effects
+               (receipt_id, original_envelope_id, current_envelope_id, session_id,
+                delivery_generation, state, staged_payload, transition_at, created_at)
+             VALUES (gen_random_uuid(), $1, '', $2::text::uuid, 1, 'acknowledged',
+                     '{}'::jsonb, $3::text::timestamptz, $3::text::timestamptz)",
+            &[&envelope_id, &session_id, &at],
+        )
+        .await?;
+    }
+
+    match budget {
+        AgyTurnBudget::Start => {
+            txn.execute(
+                "DELETE FROM hook_force_continue_budgets WHERE session_id = $1::text::uuid",
+                &[&session_id],
+            )
+            .await?;
+            Ok(None)
+        }
+        AgyTurnBudget::Continue => charge_turn_budget(txn, session_id).await.map(Some),
+    }
+}
+
+async fn charge_turn_budget(txn: &Transaction<'_>, session_id: &str) -> anyhow::Result<i32> {
+    // Include legacy per-execution rows until the first explicit turn start. Lock them
+    // against the idle pruner while deciding and recording this charge.
+    let rows = txn
+        .query(
+            "SELECT count FROM hook_force_continue_budgets WHERE session_id = $1::text::uuid
+             ORDER BY execution_num FOR UPDATE",
+            &[&session_id],
+        )
+        .await?;
+    let used = rows.iter().try_fold(0i64, |total, row| {
+        row.try_get::<_, i32>(0)
+            .map(|count| total + i64::from(count.max(0)))
+    })?;
+    let limit = i64::from(FORCE_CONTINUE_LIMIT);
+    if used >= limit {
+        return Ok(i32::try_from(limit + 1)?);
+    }
+
+    txn.execute(
+        "INSERT INTO hook_force_continue_budgets (session_id, execution_num, count, updated_at)
+         VALUES ($1::text::uuid, 0, 1, now())
+         ON CONFLICT (session_id, execution_num)
+         DO UPDATE SET count = hook_force_continue_budgets.count + 1, updated_at = now()",
+        &[&session_id],
+    )
+    .await?;
+    txn.execute(
+        "UPDATE hook_force_continue_budgets SET updated_at = now()
+         WHERE session_id = $1::text::uuid AND execution_num <> 0",
+        &[&session_id],
+    )
+    .await?;
+    Ok(i32::try_from(used + 1)?)
 }
 
 /// A receipt's session is a UUID in canonical form (`receipt_session_id`); a provider
@@ -497,7 +558,10 @@ fn store_error(error: anyhow::Error) -> DispatchError {
         return DispatchError::CallerScopeRefused;
     }
     DispatchError::Handler(HandlerError::Handler {
-        message: format!("hook receipt store: {error:#}"),
+        message: format!(
+            "hook receipt store: {}",
+            gobby_core::postgres::error_class(error.as_ref())
+        ),
     })
 }
 
@@ -509,6 +573,31 @@ fn timestamp(at: DateTime<Utc>) -> String {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn receipt_store_handler_message_omits_internal_error_chain() {
+        let marker = "synthetic receipt driver detail";
+        let source = std::io::Error::other(marker);
+        let error = anyhow::Error::new(source).context("receipt transaction failed");
+        let DispatchError::Handler(HandlerError::Handler { message }) = store_error(error) else {
+            panic!("expected a handler error for a receipt transaction failure");
+        };
+        assert!(message.starts_with("hook receipt store"));
+        assert!(message.contains("I/O Other"));
+        assert!(
+            !message.contains(marker),
+            "handler error exposed its source"
+        );
+    }
+
+    #[test]
+    fn receipt_store_preserves_the_typed_replay_scope_refusal() {
+        let error = anyhow::Error::new(ReplayScopeChanged).context("receipt transaction failed");
+        assert!(matches!(
+            store_error(error),
+            DispatchError::CallerScopeRefused
+        ));
+    }
 
     #[test]
     fn carried_receipt_drops_notice_ids_without_rerender() -> anyhow::Result<()> {

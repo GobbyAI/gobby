@@ -7,10 +7,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use gobby_agents::host::{AttentionHost, NodeComposer, WakeEffect, WakeState, WakeTerminal};
-use gobby_agents::messaging::wake::{LiveWakeDispatcher, WAKE_PROMPT, WakeRequest, WebChatWake};
+use gobby_agents::attention::AttentionState;
+use gobby_agents::host::{
+    AttentionHost, NodeComposer, ResponseTargetError, ResponseTerminal, WakeEffect, WakeState,
+    WakeTerminal,
+};
+use gobby_agents::messaging::wake::{
+    LiveWake, LiveWakeDispatcher, WAKE_PROMPT, WakeRequest, WebChatWake,
+};
+use gobby_agents::runs::restart::RunCursor;
+use gobby_core::admission::Caller;
 use gobby_core::domain_error::DomainError;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
 use tokio::sync::Mutex;
@@ -20,6 +28,9 @@ mod node;
 mod production;
 mod reconcile;
 mod record;
+mod recovery_steps;
+pub(crate) mod replay;
+mod response;
 mod state;
 mod subscription;
 mod terminal;
@@ -29,6 +40,7 @@ pub use production::{
     LedgerProbe, SeatForeground, SlotRoute, TranscriptTurn, focus_observer, load_ledger,
 };
 pub use reconcile::{Armed, PolicySnapshot, RestartPolicy};
+pub(crate) use recovery_steps::{install_restart_reconciliation, restart_reconciliation_cut};
 pub(crate) use subscription::ComposerFeed;
 use terminal::PaneIdentity;
 pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
@@ -48,6 +60,7 @@ pub struct NativeAttentionHost {
     /// None until serve owns the local terminal services.
     terminal: Option<TerminalHandles>,
     restart: RestartPolicy,
+    restart_run_cursor: Mutex<Option<(FenceCapture, RunCursor)>>,
     /// Carries the status effects of a reconcile that idles a session.
     sink: StatusSink,
     /// The sessions whose wake a focused pane withheld, by terminal.
@@ -68,6 +81,7 @@ impl NativeAttentionHost {
             machine_id,
             terminal,
             restart: RestartPolicy::default(),
+            restart_run_cursor: Mutex::default(),
             sink,
             focus_holds: Mutex::default(),
         }
@@ -82,13 +96,17 @@ impl NativeAttentionHost {
     /// there, only to that terminal and only while its mailbox is unread (Python's
     /// `release_focus_hold`, wake.py:235-245). The holds are taken before any dispatch, so a
     /// re-dispatch that is withheld again registers anew. Each re-dispatch writes only while
-    /// the locked pane is still the one its wake was withheld from.
+    /// the locked pane is still the one its wake was withheld from. A wake that a lost lease
+    /// kept from being delivered stays held.
     pub async fn release_focus(
         &self,
         dispatcher: &LiveWakeDispatcher,
         web_chat: &dyn WebChatWake,
         terminal: Uuid,
     ) {
+        if self.pool.authority_lost() {
+            return;
+        }
         let sessions = self
             .focus_holds
             .lock()
@@ -104,10 +122,15 @@ impl NativeAttentionHost {
                 bypass_debounce: false,
                 expected_terminal: None,
             };
-            match dispatcher
+            let answer = dispatcher
                 .replay(self, web_chat, request, &expected, &pane)
-                .await
-            {
+                .await;
+            if !matches!(answer, Ok(LiveWake::Delivered(_))) && self.pool.authority_lost() {
+                let mut holds = self.focus_holds.lock().await;
+                let held = holds.entry(terminal).or_default();
+                held.entry(session).or_insert(pane);
+            }
+            match answer {
                 Ok(answer) => {
                     tracing::debug!(target: TARGET, %session, %terminal, ?answer, "focus release wake");
                 }
@@ -120,6 +143,14 @@ impl NativeAttentionHost {
 }
 
 impl AttentionHost for NativeAttentionHost {
+    fn response_terminal<'a>(
+        &'a self,
+        entry: &'a AttentionState,
+        caller: &'a Caller,
+    ) -> BoxFut<'a, Result<Box<dyn ResponseTerminal + 'a>, ResponseTargetError>> {
+        Box::pin(response::response_terminal(self, entry, caller))
+    }
+
     /// Reconciles an active row first: a session the restart left active, or one whose turn
     /// settled at an empty prompt, may be idled before the wake decides.
     fn wake_state(&self, session: Uuid) -> BoxFut<'_, Result<Option<WakeState>, DomainError>> {

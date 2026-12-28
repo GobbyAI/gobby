@@ -322,7 +322,7 @@ pub fn label_project(
     may_write: impl Fn() -> bool,
     generate: impl FnOnce(Vec<String>) -> Option<Vec<Option<serde_json::Map<String, Value>>>>,
 ) -> Result<LabelReport, super::job_sync::HubError> {
-    let communities = hub.with(|conn, machine| {
+    let communities = hub.read(|conn, machine| {
         get_unlabeled_communities(
             conn,
             machine,

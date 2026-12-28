@@ -585,7 +585,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             resolved_path.helper,
         )?;
         let admitted_checkout = ownership.as_ref().map(|given| given.project_path.clone());
-        let paths = path_host.map(|host| path_host::DeliveryPaths::new(host, admitted_checkout));
+        let paths = path_host
+            .map(|host| path_host::DeliveryPaths::new(host, admitted_checkout).written_by(event));
         let ownership = ownership.map(|given| ownership::LentOwnership::new(given, &prepared));
         let (mut base_merge_write, mut base_merge_git_step) = (false, false);
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)

@@ -85,6 +85,7 @@ impl LeaseStore for SharedHubLeases {
 
 /// The gateway state one listener built at start.
 pub struct NativeRuntime {
+    pub(super) status: Option<super::status::Status>,
     host_policy: Option<HostPolicy>,
     sessions: Option<Arc<SessionTable>>,
     tools: Option<Arc<NativeTools>>,
@@ -105,6 +106,13 @@ impl NativeRuntime {
     /// natively; with none, every request is relayed.
     pub fn tools(&self) -> Option<&Arc<NativeTools>> {
         self.tools.as_ref()
+    }
+
+    /// Drain the explicitly composed external backend before the owner drops its runtime.
+    pub(crate) async fn shutdown_external(&self) {
+        if let Some(external) = self.tools().and_then(|tools| tools.external()) {
+            external.shutdown().await;
+        }
     }
 
     /// The Host and Origin allowance read at start, or none when the mount serves nothing
@@ -154,6 +162,7 @@ async fn start_with_epoch(
 ) -> NativeRuntime {
     if mount == GatewayMount::Proxy {
         return NativeRuntime {
+            status: None,
             host_policy: None,
             sessions: None,
             tools: None,
@@ -182,6 +191,13 @@ async fn start_with_epoch(
     let cancel = Arc::new(Registry::new());
     let sweeper = tokio::spawn(Arc::clone(&cancel).sweeper());
     NativeRuntime {
+        status: ctx
+            .extension::<super::status::StatusPorts>()
+            .zip(ctx.extension::<gobby_obs::MetricsStarted>())
+            .map(|(ports, started)| super::status::Status {
+                ports: *ports,
+                started: started.0,
+            }),
         host_policy,
         sessions,
         tools: ctx.extension::<NativeTools>(),
@@ -211,10 +227,8 @@ async fn read_node_name(
             }
             name
         }
-        Err(error) => {
-            tracing::warn!(
-                "/mcp exposure host not admitted; Tailscale node name read failed: {error}"
-            );
+        Err(_) => {
+            tracing::warn!("/mcp exposure host not admitted; Tailscale node name read failed");
             None
         }
     }

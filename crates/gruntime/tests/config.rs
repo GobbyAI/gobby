@@ -16,7 +16,7 @@ use gobby_core::grant::deployment_token;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_runtime::{NATIVE_ROUTES, NativeConfigPatch, RuntimeFamily};
-use gobby_test_support::hub_guard::{GuardMode, check_test_hub};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -70,10 +70,7 @@ impl TestDb {
 // Each case owns a fresh schema on the protected test hub, created from the
 // production migration and readable by the pool's `gobby_daemon_runtime` role.
 async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<()> {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
-        eprintln!("DATABASE_URL unset; skipping isolated PostgreSQL runtime-family test");
-        return Ok(());
-    };
+    let url = database_url_for_tests()?;
     ensure!(
         std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "runtime-family tests require the protected isolated test hub"
@@ -252,7 +249,7 @@ async fn schema_serves_the_public_contract_projection() -> Result<()> {
     assert_eq!(body.as_object().map(serde_json::Map::len), Some(4));
     assert_eq!(
         body["properties"].as_object().map(serde_json::Map::len),
-        Some(554)
+        Some(562)
     );
     Ok(())
 }

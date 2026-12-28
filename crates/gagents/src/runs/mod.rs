@@ -6,6 +6,7 @@
 
 pub mod child_session;
 pub mod completion;
+pub mod restart;
 pub mod row;
 pub mod store;
 
@@ -32,6 +33,8 @@ pub enum RunReadError {
     Sessions(DomainError),
     /// The run's daemon resume successor chain returns to a run it already passed.
     ResumeChain,
+    /// The requested remote stop hold could not be recorded for this attempt.
+    RemoteStopHoldConflict,
 }
 
 impl fmt::Display for RunReadError {
@@ -47,6 +50,7 @@ impl fmt::Display for RunReadError {
                 )
             }
             Self::ResumeChain => f.write_str("the run's daemon resume successor chain has a cycle"),
+            Self::RemoteStopHoldConflict => f.write_str("the run's remote stop hold was refused"),
         }
     }
 }
@@ -57,7 +61,7 @@ impl std::error::Error for RunReadError {
             Self::Transaction(error) => Some(error),
             Self::Terminal(error) => Some(error),
             Self::Sessions(error) => Some(error),
-            Self::Decode { .. } | Self::ResumeChain => None,
+            Self::Decode { .. } | Self::ResumeChain | Self::RemoteStopHoldConflict => None,
         }
     }
 }

@@ -14,7 +14,7 @@ use tracing_subscriber::Registry;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
 use super::Level;
-use super::classify::surface_for_target;
+use super::classify::{surface_for_metadata, surface_for_target};
 use super::layer::{Fields, RouteHandle, excluded_dependency_event};
 
 /// Whether this module's subscriber is the process's global one.
@@ -74,10 +74,10 @@ pub fn raw_stderr(line: &str) {
 struct ProcessLayer;
 
 impl<S: Subscriber> Layer<S> for ProcessLayer {
-    /// A target outside the `gobby` namespace is never recorded, so its callsites are
-    /// disabled once. Levels change with each epoch, so they are checked per record.
+    /// Disable callsites outside the routed namespaces and native warning roots.
+    /// Configured floors change with each epoch, so they are checked per record.
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
-        if surface_for_target(metadata.target()).is_some() {
+        if surface_for_metadata(metadata).is_some() {
             Interest::always()
         } else {
             Interest::never()
@@ -85,7 +85,7 @@ impl<S: Subscriber> Layer<S> for ProcessLayer {
     }
 
     fn enabled(&self, metadata: &Metadata<'_>, _context: Context<'_, S>) -> bool {
-        surface_for_target(metadata.target()).is_some()
+        surface_for_metadata(metadata).is_some()
     }
 
     fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
@@ -100,7 +100,10 @@ impl<S: Subscriber> Layer<S> for ProcessLayer {
 fn pre_config(event: &Event<'_>) {
     let printed =
         Level::from_tracing(*event.metadata().level()).is_some_and(|level| level >= Level::Info);
-    if printed && !excluded_dependency_event(event) {
+    if printed
+        && surface_for_target(event.metadata().target()).is_some()
+        && !excluded_dependency_event(event)
+    {
         let mut fields = Fields::default();
         event.record(&mut fields);
         raw_stderr(&fields.message);

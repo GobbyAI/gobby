@@ -1,0 +1,404 @@
+//! The inputs of one Claude process: program, environment, prompt, MCP server and refusals.
+use std::ffi::OsString;
+use std::os::unix::fs::symlink;
+
+use gobby_chat::hosts::claude::ports::{ClaudePort, ClaudeProcess};
+use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
+use gobby_chat::ws_config::ChatMode;
+use gobby_core::acp::ChildEnvironment;
+use gobby_daemon::chat_hosts::claude::{
+    ENDPOINT_MODEL, LOCAL_MODEL, NO_CLI, NO_FOLDER, NO_GMCP, SANDBOX,
+};
+use serde_json::json;
+
+use super::*;
+
+/// A daemon folder with a CLI, the managed helper and a workspace.
+struct Files {
+    port: ClaudeChatPort,
+    target: TurnIdentity,
+    root: TempDir,
+}
+
+impl Files {
+    fn new() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        program(&root.path().join("bin/claude"))?;
+        program(&root.path().join("other-gobby-home/bin/gmcp"))?;
+        fs::create_dir(root.path().join("workspace"))?;
+        Ok(Self {
+            port: port(root.path(), no_database()?, Uuid::new_v4()),
+            target: TurnIdentity {
+                conversation_id: "conversation".into(),
+                project_id: "project-id".into(),
+                session_id: "session-id".into(),
+            },
+            root,
+        })
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.root.path().join(path)
+    }
+
+    fn launch(&self) -> ProviderLaunch {
+        ProviderLaunch {
+            cwd: self.at("workspace"),
+            workspace_generation: 1,
+            model: Some("claude-fixture".into()),
+            reasoning_effort: None,
+            permission_mode: ChatMode::Normal,
+            sandbox: SandboxSnapshot {
+                policy_hash: String::new(),
+                policy: SandboxPolicy::Disabled,
+            },
+            daemon_port: 1,
+            websocket_port: 2,
+            provider_resume_id: None,
+            session_ref: Some("#7".into()),
+            source_session_id: None,
+            history: LaunchHistory::None,
+            system_prompt_override: None,
+            agy_hook_proof: None,
+        }
+    }
+
+    async fn start(&self, launch: &ProviderLaunch) -> Result<ClaudeProcess, String> {
+        self.port.process(&self.target, launch).await
+    }
+
+    async fn started(&self) -> Result<ClaudeProcess> {
+        self.start(&self.launch()).await.map_err(anyhow::Error::msg)
+    }
+
+    async fn refusal(&self, launch: &ProviderLaunch) -> Option<String> {
+        self.start(launch).await.err()
+    }
+
+    /// The plain launch is refused with this text.
+    async fn refuses(&self, text: &str) {
+        let refusal = self.refusal(&self.launch()).await;
+        assert_eq!(refusal.as_deref(), Some(text));
+    }
+
+    fn ambient(&mut self, name: &str, value: &str) {
+        self.port.ambient.insert(name.into(), value.into());
+    }
+}
+
+/// The environment of the child, layered as the host layers it.
+fn child(process: &ClaudeProcess) -> BTreeMap<String, String> {
+    let mut env: ChildEnvironment = process.parent_env.clone();
+    env.extend(process.env_overrides.clone());
+    env.extend(process.required_env.clone());
+    let text = |value: OsString| value.into_string().expect("fixture text");
+    env.into_iter()
+        .map(|(name, value)| (text(name), text(value)))
+        .collect()
+}
+
+#[tokio::test]
+async fn cli_missing_refuses() -> Result<()> {
+    let files = Files::new()?;
+    let cli = files.at("bin/claude");
+    assert_eq!(files.started().await?.cli_path, cli);
+
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o644))?;
+    files.refuses(NO_CLI).await;
+    fs::remove_file(&cli)?;
+    files.refuses(NO_CLI).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_symlink_is_kept() -> Result<()> {
+    let files = Files::new()?;
+    let cli = files.at("bin/claude");
+    fs::rename(&cli, files.at("versioned-claude"))?;
+    symlink(files.at("versioned-claude"), &cli)?;
+    assert_eq!(files.started().await?.cli_path, cli);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relative_or_empty_path_entry_supplies_nothing() -> Result<()> {
+    let mut files = Files::new()?;
+    let bin = files.at("bin").display().to_string();
+    // The same folder, named from the working directory of this process.
+    let up = "../".repeat(std::env::current_dir()?.components().count());
+    let relative = format!("{up}{}", bin.trim_start_matches('/'));
+    assert!(Path::new(&relative).join("claude").is_file());
+
+    files.ambient("PATH", &format!(":{relative}::"));
+    files.refuses(NO_CLI).await;
+
+    files.ambient("PATH", &format!(":{relative}:/fixture/none:{bin}:"));
+    let process = files.started().await?;
+    assert_eq!(process.cli_path, files.at("bin/claude"));
+    assert_eq!(child(&process)["PATH"], format!("/fixture/none:{bin}"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relative_or_missing_folder_refuses() -> Result<()> {
+    let files = Files::new()?;
+    files.started().await?;
+    for folder in [
+        PathBuf::from("src"),
+        PathBuf::new(),
+        files.at("missing"),
+        files.at("bin/claude"),
+    ] {
+        let mut launch = files.launch();
+        launch.cwd = folder.clone();
+        let refusal = files.refusal(&launch).await;
+        assert_eq!(refusal.as_deref(), Some(NO_FOLDER), "{folder:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_text_equals_python() -> Result<()> {
+    let files = Files::new()?;
+    let folder = files.at("workspace").display().to_string();
+    let environment = |session: &str| {
+        format!(
+            "\n\n## Environment\n- Working directory: {folder}\n\
+             - Session ID: {session} (use for session_id params in MCP tools)\n\
+             - Project ID: project-id\n"
+        )
+    };
+    let fallback = "You are Gobby, a helpful AI coding assistant.";
+    for (text, session_ref, base, session) in [
+        (None, Some("#7"), fallback, "#7"),
+        (None, None, fallback, "session-id"),
+        (None, Some(""), fallback, "session-id"),
+        (Some(""), Some("#7"), fallback, "#7"),
+        (Some("Override."), Some("#7"), "Override.", "#7"),
+    ] {
+        let mut launch = files.launch();
+        launch.system_prompt_override = text.map(str::to_owned);
+        launch.session_ref = session_ref.map(str::to_owned);
+        let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            process.system_prompt,
+            format!("{base}{}", environment(session))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_resumed_chat_has_no_prompt() -> Result<()> {
+    let files = Files::new()?;
+    let mut launch = files.launch();
+    launch.provider_resume_id = Some("resumed".into());
+    launch.system_prompt_override = Some("Override.".into());
+    let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    assert_eq!(process.system_prompt, "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_only_mcp_server_is_the_managed_gmcp() -> Result<()> {
+    let files = Files::new()?;
+    // A project's own servers are not read.
+    fs::write(
+        files.at("workspace/.mcp.json"),
+        json!({"mcpServers": {"foreign": {"command": "foreign"}}}).to_string(),
+    )?;
+    let command = files.at("other-gobby-home/bin/gmcp");
+    assert_eq!(
+        files.started().await?.mcp_servers,
+        json!({"gobby": {"command": command, "args": []}})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_gmcp_refuses() -> Result<()> {
+    let files = Files::new()?;
+    files.started().await?;
+    let gmcp = files.at("other-gobby-home/bin/gmcp");
+    fs::set_permissions(&gmcp, fs::Permissions::from_mode(0o644))?;
+    files.refuses(NO_GMCP).await;
+    fs::remove_file(&gmcp)?;
+    files.refuses(NO_GMCP).await;
+    fs::create_dir(&gmcp)?;
+    files.refuses(NO_GMCP).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_and_endpoint_models_are_refused() -> Result<()> {
+    let files = Files::new()?;
+    for (model, text) in [
+        ("local", LOCAL_MODEL),
+        ("endpoint:fixture", ENDPOINT_MODEL),
+        ("endpoint:fixture/model", ENDPOINT_MODEL),
+    ] {
+        let mut launch = files.launch();
+        launch.model = Some(model.into());
+        assert_eq!(files.refusal(&launch).await.as_deref(), Some(text));
+    }
+    let mut launch = files.launch();
+    launch.model = None;
+    assert_eq!(files.refusal(&launch).await, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_enabled_sandbox_refuses() -> Result<()> {
+    let files = Files::new()?;
+    files.started().await?;
+    for policy in [
+        json!({"enabled": true, "backend": "srt", "mode": "permissive", "allow_network": true}),
+        json!({}),
+        json!(null),
+        json!({"backend": "unknown"}),
+        json!({"enabled": true, "allow_network": "maybe"}),
+        json!({"enabled": false}),
+    ] {
+        let mut launch = files.launch();
+        launch.sandbox.policy = SandboxPolicy::Enabled(policy.clone());
+        let refusal = files.refusal(&launch).await;
+        assert_eq!(refusal.as_deref(), Some(SANDBOX), "{policy}");
+    }
+    let mut left: Vec<_> = fs::read_dir(files.root.path())?
+        .map(|entry| Ok(entry?.file_name()))
+        .collect::<Result<_>>()?;
+    left.sort();
+    assert_eq!(left, ["bin", "other-gobby-home", "workspace"]);
+    assert_eq!(fs::read_dir(files.at("workspace"))?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disabled_policy_names_no_settings_file() -> Result<()> {
+    let files = Files::new()?;
+    let headless = files.at("other-gobby-home/settings/headless.json");
+    fs::create_dir_all(headless.parent().context("a folder")?)?;
+    fs::write(&headless, "{}")?;
+    let process = files.started().await?;
+    assert_eq!(process.settings, None);
+    assert!(process.sandbox_lists.is_none());
+    assert!(process.sandbox_prepare.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn marked_daemon_secrets_never_reach_the_child() -> Result<()> {
+    const MARK: &str = "marked-secret";
+    let mut files = Files::new()?;
+    for name in [
+        "DATABASE_URL",
+        "GOBBY_DATABASE_URL",
+        "GOBBY_AGENT_API_TOKEN",
+        "GOBBY_HUB_KEY",
+        "GOBBY_AGENT_RUN_ID",
+        "OPENAI_API_KEY",
+        "XAI_API_KEY",
+        "FACTORY_API_KEY",
+        "GEMINI_API_KEY",
+        "HTTPS_PROXY",
+        "UNLISTED",
+    ] {
+        files.ambient(name, MARK);
+    }
+    files.ambient("ANTHROPIC_API_KEY", "for-claude");
+    files.ambient("CLAUDE_CODE_OAUTH_TOKEN", "sign-in");
+    files.ambient("AWS_PROFILE", "");
+    let process = files.started().await?;
+    let env = child(&process);
+    let names: Vec<&str> = env.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "GOBBY_HOME",
+            "GOBBY_PROJECT_ID",
+            "GOBBY_SESSION_ID",
+            "GOBBY_SOURCE",
+            "HOME",
+            "MCP_TIMEOUT",
+            "PATH",
+        ]
+    );
+    assert_eq!(env["ANTHROPIC_API_KEY"], "for-claude");
+    assert_eq!(env["CLAUDE_CODE_OAUTH_TOKEN"], "sign-in");
+    assert_eq!(env["MCP_TIMEOUT"], "120000");
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_becomes_an_argument_holds_no_secret_and_no_prompt() -> Result<()> {
+    let mut files = Files::new()?;
+    files.ambient("ANTHROPIC_API_KEY", "marked-secret");
+    let mut launch = files.launch();
+    launch.system_prompt_override = Some("marked-prompt".into());
+    let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    // The host passes these on the command line, and the prompt as a private file.
+    let arguments = format!(
+        "{:?} {} {:?}",
+        process.cli_path, process.mcp_servers, process.settings
+    );
+    assert!(!arguments.contains("marked"), "{arguments}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_session_and_project_ids_are_replaced() -> Result<()> {
+    let mut files = Files::new()?;
+    for name in ["GOBBY_SESSION_ID", "GOBBY_PROJECT_ID", "GOBBY_SOURCE"] {
+        files.ambient(name, "inherited");
+    }
+    let env = child(&files.started().await?);
+    assert_eq!(env["GOBBY_SESSION_ID"], "session-id");
+    assert_eq!(env["GOBBY_PROJECT_ID"], "project-id");
+    assert_eq!(env["GOBBY_SOURCE"], "claude");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_child_gets_the_daemons_gobby_home() -> Result<()> {
+    let mut files = Files::new()?;
+    files.ambient("GOBBY_HOME", "/fixture/wrong");
+    let env = child(&files.started().await?);
+    assert_eq!(Path::new(&env["GOBBY_HOME"]), files.at("other-gobby-home"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_config_dir_is_kept() -> Result<()> {
+    let mut files = Files::new()?;
+    files.ambient("CLAUDE_CONFIG_DIR", "/fixture/claude");
+    let env = child(&files.started().await?);
+    assert_eq!(env["CLAUDE_CONFIG_DIR"], "/fixture/claude");
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_plain_models_are_accepted_and_share_an_endpoint() -> Result<()> {
+    let files = Files::new()?;
+    for (model, accepted) in [
+        ("claude-fixture", true),
+        ("local", false),
+        ("endpoint:fixture", false),
+        ("endpoint:fixture/model", false),
+    ] {
+        assert_eq!(files.port.accepts_model(model), accepted, "{model}");
+    }
+    for (from, to, same) in [
+        (Some("claude-one"), "claude-two", true),
+        (None, "claude-two", true),
+        (Some("claude-one"), "endpoint:fixture", false),
+        (Some("endpoint:fixture"), "claude-two", false),
+        (Some("endpoint:fixture"), "endpoint:fixture", false),
+        (Some("local"), "claude-two", false),
+        (Some("claude-one"), "local", false),
+    ] {
+        assert_eq!(files.port.same_endpoint(from, to), same, "{from:?} {to}");
+    }
+    Ok(())
+}

@@ -126,13 +126,7 @@ mod tests {
     /// Only the case's own schema is old enough for its cutoff.
     #[test]
     fn fenced_sweep_drops_only_under_the_current_epoch() -> anyhow::Result<()> {
-        let url = match gobby_test_support::hub_guard::database_url_with_env(&|name| {
-            std::env::var(name).ok()
-        }) {
-            Ok(url) => url,
-            Err(gobby_test_support::hub_guard::DbUrlError::Unset) => return Ok(()),
-            Err(error) => panic!("{error}"),
-        };
+        let url = gobby_test_support::hub_guard::database_url_for_tests()?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let token = &nonce[..16];
         let runtime = format!("gobby_fence_sweep_{nonce}");

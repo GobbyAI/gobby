@@ -43,10 +43,14 @@ pub struct FakeHub {
 
 impl FakeHub {
     pub async fn start() -> Result<Self> {
+        Self::with_routes(Router::new()).await
+    }
+
+    pub async fn with_routes(routes: Router) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", listener.local_addr()?);
         let state = Arc::new(Mutex::new(HubState::default()));
-        let app = Router::new().fallback(record).with_state(state.clone());
+        let app = routes.merge(Router::new().fallback(record).with_state(state.clone()));
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("fake hub server");
         });
@@ -104,7 +108,11 @@ async fn record(State(state): State<Arc<Mutex<HubState>>>, request: Request) -> 
     let (parts, body) = request.into_parts();
     // Admit oversized hook fixtures so ingress, rather than this fake, rejects them.
     let bytes = axum::body::to_bytes(body, 32 * 1024 * 1024).await.unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
     let path = parts.uri.path().to_owned();
     let (status, body, barrier) = {
         let mut state = state.lock().unwrap();

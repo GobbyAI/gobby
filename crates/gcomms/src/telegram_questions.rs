@@ -40,6 +40,7 @@ const WINDOW_CLOSED: &str = "Telegram answer window closed. Answer in the termin
 const CHOOSE_PROMPT: &str = "Choose an option, or choose Other and reply with your answer.";
 const ALREADY_RESOLVED: &str = "This question is already resolved.";
 const CHOOSE_OTHER: &str = "Choose Other on the question to answer.";
+const AGENT_OFFLINE: &str = "The agent for this chat is offline. Your message is kept and will be delivered when the agent resumes. Use /agent to choose another agent.";
 const REPLY_WITH_ANSWER: &str = "Reply with your answer.";
 const SELECT_FIRST: &str = "Select an option first.";
 const ANSWERED: &str = "Answered.";
@@ -475,7 +476,9 @@ impl TelegramQuestionController {
                     self.feedback(&channel, message, SELECT_FIRST).await;
                     return Ok(true);
                 }
-                state.answers.insert(key, json!(selected.join(", ")));
+                state
+                    .answers
+                    .insert(key.clone(), json!(selected.join(", ")));
             }
             Choice::Index(option) if option < options.len() => {
                 let label = options[option]["label"]
@@ -499,15 +502,19 @@ impl TelegramQuestionController {
                     self.feedback(&channel, message, &text).await;
                     return Ok(true);
                 }
-                state.answers.insert(key, json!(label));
+                state.answers.insert(key.clone(), json!(label));
             }
             _ => return Ok(true),
         }
         if state.other == Some(index) {
             state.other = None;
         }
-        let text = self.finish_answer(&prompt, &mut state).await?;
-        self.feedback(&channel, message, text).await;
+        let finished = self.finish_answer(&prompt, &mut state).await;
+        if finished.is_err() {
+            // Nothing was resolved, so the same button can be pressed again.
+            state.answers.remove(&key);
+        }
+        self.feedback(&channel, message, finished?).await;
         Ok(true)
     }
 

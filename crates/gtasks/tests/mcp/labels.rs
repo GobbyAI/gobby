@@ -472,7 +472,7 @@ fn label_writes_need_claim_authority_over_a_claimed_task() -> Result<()> {
 /// caller is admitted by a claim grant, whose read holds the variables until commit.
 #[test]
 fn label_changes_wait_for_the_session_before_holding_its_variables() -> Result<()> {
-    // Without a database this row fails; the shared helper would skip it.
+    // Without a database this row fails.
     database_url_for_tests()?;
     with_database_url(async |url, mut client| {
         seed_labels(&client, &json!([])).await?;
@@ -743,7 +743,7 @@ fn security_review_removal_needs_the_operator_or_a_granted_seat_of_the_project()
 /// raises one fixed text for both, never the storage error's, and writes nothing.
 #[test]
 fn a_label_change_raises_a_fixed_text_when_the_definition_cannot_be_read() -> Result<()> {
-    // Without a database this row fails; the shared helper would skip it.
+    // Without a database this row fails.
     database_url_for_tests()?;
     for table in ["session_variables", "agent_definitions"] {
         with_database_url(async |url, client| {

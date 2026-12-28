@@ -1,7 +1,7 @@
 //! Dormant native Telegram question, decision and chat services.
 
-mod decision_callbacks;
-mod sender_label;
+pub(super) mod decision_callbacks;
+pub(super) mod sender_label;
 
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use gobby_comms::decision_store::HubDecisionStore;
 use gobby_comms::inbound::InboundCall;
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::outbound::SessionFacts;
+use gobby_comms::polling::SinkError;
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
 use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_decisions::{
@@ -63,37 +64,7 @@ impl TelegramChatAction {
         message: &'a CommsMessage,
     ) -> InboundCall<'a, bool> {
         Box::pin(async move {
-            if channel.channel_type != "telegram"
-                || !channel.enabled
-                || channel.id != message.channel_id
-                || message.direction != Direction::Inbound
-                || message.content_type != "text"
-                || message
-                    .metadata_json
-                    .get("conversation_type")
-                    .and_then(Value::as_str)
-                    != Some("private")
-            {
-                return Ok(false);
-            }
-            let (Some(identity), Some(destination)) = (
-                message.identity_id,
-                message
-                    .metadata_json
-                    .get("platform_destination")
-                    .and_then(Value::as_str),
-            ) else {
-                return Ok(false);
-            };
-            let Some(sender) = self.sender(channel.id, identity).await? else {
-                return Ok(false);
-            };
-            let Some(caller) = self
-                .inputs
-                .policy
-                .caller(channel.id, &sender, destination)
-                .await?
-            else {
+            let Some((caller, destination)) = self.admitted(channel, message).await? else {
                 return Ok(false);
             };
             let conversation_id = format!("{}:{destination}", channel.id);
@@ -129,6 +100,44 @@ impl TelegramChatAction {
             }
             Ok(true)
         })
+    }
+
+    /// The chat authority and destination of a message the chat takes; `None` for any other.
+    async fn admitted<'a>(
+        &self,
+        channel: &ChannelConfig,
+        message: &'a CommsMessage,
+    ) -> Result<Option<(Caller, &'a str)>, SinkError> {
+        if !enabled_telegram(channel)
+            || channel.id != message.channel_id
+            || message.direction != Direction::Inbound
+            || message.content_type != "text"
+            || message
+                .metadata_json
+                .get("conversation_type")
+                .and_then(Value::as_str)
+                != Some("private")
+        {
+            return Ok(None);
+        }
+        let (Some(identity), Some(destination)) = (
+            message.identity_id,
+            message
+                .metadata_json
+                .get("platform_destination")
+                .and_then(Value::as_str),
+        ) else {
+            return Ok(None);
+        };
+        let Some(sender) = self.sender(channel.id, identity).await? else {
+            return Ok(None);
+        };
+        let caller = self
+            .inputs
+            .policy
+            .caller(channel.id, &sender, destination)
+            .await?;
+        Ok(caller.map(|caller| (caller, destination)))
     }
 
     async fn sender(&self, channel: Uuid, identity: Uuid) -> Result<Option<String>, StoreError> {
@@ -242,6 +251,16 @@ impl TelegramComms {
             Some(chat) => chat.dispatch(channel, message),
             None => Box::pin(async { Ok(false) }),
         }
+    }
+
+    /// Whether [`Self::dispatch_chat`] would take the message. A failed check is `false`, so
+    /// the sender is told that nobody has it.
+    pub(super) async fn will_chat(&self, message: &CommsMessage) -> bool {
+        let (Some(chat), Some(active)) = (&self.chat, self.publisher.select(message.channel_id))
+        else {
+            return false;
+        };
+        matches!(chat.admitted(&active.config, message).await, Ok(Some(_)))
     }
 
     async fn bindings(&self, channel_id: Uuid) -> Result<ConversationBindings, StoreError> {
@@ -583,7 +602,9 @@ fn platform(reason: &str) -> AdapterError {
     AdapterError::Platform(reason.into())
 }
 
-fn binding_result<T>(result: Result<Option<T>, BindingError>) -> Result<Option<T>, StoreError> {
+pub(super) fn binding_result<T>(
+    result: Result<Option<T>, BindingError>,
+) -> Result<Option<T>, StoreError> {
     match result {
         Ok(value) => Ok(value),
         Err(BindingError::Store(error)) => Err(error),

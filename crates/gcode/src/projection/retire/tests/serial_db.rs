@@ -1,6 +1,6 @@
 //! Path retirement against the PostgreSQL test hub and the isolated graph store
 //! (`gobby_test_support::falkor_store`). Retirement takes no snapshot hold, so the store's save
-//! schedule is not touched. Skipped when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+//! schedule is not touched. Fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -33,12 +33,9 @@ impl Drop for LiveGraph {
     }
 }
 
-/// The isolated store's config with a graph unique to this test, and a client on it, or `None`
-/// when the isolated store is unconfigured and the test skips.
+/// The isolated store's config with a graph unique to this test, and a client on it.
 fn live_graph(prefix: &str) -> anyhow::Result<Option<(FalkorConfig, LiveGraph)>> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(None);
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let config = FalkorConfig {
         host: store.host,
         port: store.port,
@@ -625,6 +622,7 @@ fn retired_version_selected_again_is_projected_again() -> anyhow::Result<()> {
         code_vectors: crate::config::CodeVectorSettings::default(),
         machine_id: gobby_core::machine::read_local_machine_id()?,
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,
@@ -736,6 +734,7 @@ fn three_syncs_after_retire_project_nothing_and_stop_visiting_the_path() -> anyh
         code_vectors: crate::config::CodeVectorSettings::default(),
         machine_id: gobby_core::machine::read_local_machine_id()?,
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,

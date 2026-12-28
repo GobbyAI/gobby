@@ -60,9 +60,11 @@ pub struct AiState {
     health_http: Option<Arc<dyn EndpointHealthHttp>>,
     version_gate: VersionGate,
     local_store: Option<LocalStore>,
+    provider_usage: std::sync::Mutex<std::sync::Weak<providers::usage::UsageService>>,
     local_context: Option<Arc<LocalContextService>>,
     pub(crate) embedding_cache: llm::embed_cache::EmbeddingCache,
     pub(crate) recovery: llm::readiness::Cooldowns,
+    spawn_cold: Arc<llm::generation::SpawnColdGate>,
     decision_cooldowns: decisions::Cooldowns,
 }
 
@@ -83,7 +85,14 @@ impl AiState {
         host: Arc<dyn AiHost>,
         health_http: Arc<dyn EndpointHealthHttp>,
     ) -> Arc<Self> {
-        Self::build(config, secrets, host, None, Some(health_http))
+        Self::build(
+            config,
+            secrets,
+            host,
+            None,
+            Some(health_http),
+            Arc::default(),
+        )
     }
 
     /// Construct family state with the daemon's optional local observation store.
@@ -93,7 +102,7 @@ impl AiState {
         host: Arc<dyn AiHost>,
         local_store: Option<LocalStore>,
     ) -> Arc<AiState> {
-        Self::build(config, secrets, host, local_store, None)
+        Self::build(config, secrets, host, local_store, None, Arc::default())
     }
 
     /// Compose the native daemon routes, local diagnostics, and config-bound health probes.
@@ -104,7 +113,30 @@ impl AiState {
         local_store: Option<LocalStore>,
         health_http: Arc<dyn EndpointHealthHttp>,
     ) -> Arc<Self> {
-        Self::build(config, secrets, host, local_store, Some(health_http))
+        Self::build(
+            config,
+            secrets,
+            host,
+            local_store,
+            Some(health_http),
+            Arc::default(),
+        )
+    }
+
+    /// Shares the live configuration and CLI admission budget with a separate generation host.
+    pub fn with_isolated_generation_host(
+        &self,
+        secrets: Arc<dyn SecretSource>,
+        host: Arc<dyn AiHost>,
+    ) -> Arc<Self> {
+        Self::build(
+            self.config.clone(),
+            secrets,
+            host,
+            None,
+            None,
+            Arc::clone(&self.spawn_cold),
+        )
     }
 
     fn build(
@@ -113,6 +145,7 @@ impl AiState {
         host: Arc<dyn AiHost>,
         local_store: Option<LocalStore>,
         health_http: Option<Arc<dyn EndpointHealthHttp>>,
+        spawn_cold: Arc<llm::generation::SpawnColdGate>,
     ) -> Arc<AiState> {
         let local_context = local_store
             .as_ref()
@@ -124,9 +157,11 @@ impl AiState {
             health_http,
             version_gate: VersionGate::default(),
             local_store,
+            provider_usage: Default::default(),
             local_context,
             embedding_cache: llm::embed_cache::EmbeddingCache::default(),
             recovery: llm::readiness::Cooldowns::default(),
+            spawn_cold,
             decision_cooldowns: decisions::Cooldowns::default(),
         })
     }

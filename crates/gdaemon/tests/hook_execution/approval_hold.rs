@@ -18,7 +18,7 @@ use gobby_core::hook_ledger::{ENVELOPE_PROCESSING_LEASE_TTL_SECONDS, Ledger};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::FrontDoor;
-use gobby_daemon::front_door::hook_execution::lanes::Interactions;
+use gobby_daemon::front_door::hook_execution::lanes::{HoldAdmission, Interactions};
 use gobby_daemon::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use gobby_workflows::definitions::PermissionDecision;
 use gobby_workflows::engine::driver::DriverError;
@@ -112,6 +112,7 @@ impl Interactions for Person {
         hook: Hook,
         _: &'a str,
         _: &'a Map<String, Value>,
+        _: HoldAdmission<'a>,
     ) -> BoxFut<'a, Result<Option<Value>>> {
         Box::pin(async move {
             self.asked.send(Asked::Question(hook))?;

@@ -235,7 +235,7 @@ enum Scenario {
 
 impl SecondaryStores {
     async fn open(database: &RunDatabase, ids: &[String], scenario: Scenario) -> Result<Self> {
-        let graph = isolated_falkor()?.context("configure the isolated Falkor fixture")?;
+        let graph = isolated_falkor()?;
         let name = format!(
             "dream_retention_{}",
             database.name().context("isolated database name")?

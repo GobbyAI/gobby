@@ -15,9 +15,13 @@ def generate(script: str, *args: str) -> bytes:
     result = subprocess.run(
         [sys.executable, str(MARKS / script), *args],
         cwd=ROOT,
-        check=True,
+        check=False,
         capture_output=True,
     )
+    if result.returncode != 0:
+        pytest.fail(
+            f"{script} exited {result.returncode}:\n{result.stderr.decode(errors='replace')}"
+        )
     return result.stdout
 
 

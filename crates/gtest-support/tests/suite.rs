@@ -4,3 +4,4 @@ mod corpus_v2;
 mod database;
 mod falkor_store;
 mod guard;
+mod required_settings;

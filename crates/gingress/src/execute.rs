@@ -43,7 +43,6 @@ use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::FenceCapture;
-use gobby_core::session_credential::{SESSION_CREDENTIAL_FIELD, SessionCredential};
 use gobby_workflows::engine::eval_context::RuleConfig;
 use serde_json::{Map, Value, json};
 use tokio::task::JoinHandle;
@@ -58,10 +57,14 @@ use crate::envelope::{Envelope, EnvelopeError};
 use crate::hook_responses as answer;
 
 mod admission;
+mod claim;
+mod live_answer;
 mod replay;
 
 use admission::AdmissionHandle;
 pub use admission::{SessionAdmission, SessionSlot};
+use claim::{Taken, claim_detached};
+use live_answer::processed;
 pub use replay::{REPLAYED_HOLD_REASON, Replay, ReplayOutcome};
 
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
@@ -180,7 +183,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
                 pending.hook_type.clone_from(&hook_type);
                 pending
             }
-            Ok(Taken::Answered(response)) => return answer::json(StatusCode::OK, &response),
+            Ok(Taken::Answered(response)) => return answer::saved(&source, &hook_type, response),
             Ok(Taken::Duplicate { status, reason }) => return answer::duplicate(&status, reason),
             Err(error) => {
                 tracing::warn!(target: LOG, "hook envelope claim failed: {error}");
@@ -483,8 +486,13 @@ async fn settle(
                     return already_processing();
                 }
             }
-            let mut response =
-                processed(&mut pending, outcome.response, outcome.credential.as_ref()).await;
+            let mut response = processed(
+                &mut pending,
+                outcome.response,
+                outcome.credential.as_ref(),
+                outcome.notice.as_ref(),
+            )
+            .await;
             if live {
                 response.headers_mut().insert(
                     answer::VERDICT_HEADER,
@@ -528,7 +536,7 @@ async fn settle(
         ) => {
             tracing::warn!(target: LOG, "hook execution failed: {message}");
             let failure = answer::exception(source, &pending.hook_type, critical, &message);
-            processed(&mut pending, failure, None).await
+            processed(&mut pending, failure, None, None).await
         }
     }
 }
@@ -548,26 +556,6 @@ async fn held(
         })
     })
     .await
-}
-
-/// Records `response` as the envelope's terminal answer and returns it. The caller alone gets
-/// `credential`: it is added after the record, so no replay and no file holds the token
-/// (session_claim.py `attach_session_credential`).
-async fn processed(
-    pending: &mut Pending,
-    response: Map<String, Value>,
-    credential: Option<&SessionCredential>,
-) -> Response<Body> {
-    let mut body = Value::Object(response);
-    pending.finalize(&body).await;
-    if let Some(minted) = credential {
-        body[SESSION_CREDENTIAL_FIELD] = json!({
-            "token": minted.token,
-            "session_id": minted.session_id,
-            "project_id": minted.project_id,
-        });
-    }
-    answer::json(StatusCode::OK, &body)
 }
 
 /// The answer to a request whose envelope another owner is running.
@@ -626,86 +614,6 @@ pub fn adapter_timeout(context: &FamilyContext) -> Duration {
         .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
         .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     Duration::from_secs_f64(seconds)
-}
-
-enum Claimed {
-    Owned(String),
-    Answered(Value),
-    Duplicate {
-        status: String,
-        reason: &'static str,
-    },
-}
-
-/// What the claim task hands its caller: a claim inside the guard that settles it, or why the
-/// claim was not taken.
-enum Taken {
-    Owned(Pending),
-    /// The envelope's stored terminal answer.
-    Answered(Value),
-    Duplicate {
-        status: String,
-        reason: &'static str,
-    },
-}
-
-/// Runs [`claim_or_replay`] on a task of its own. Ledger writes finish on a blocking thread
-/// even when the request is dropped, so a claim taken for a request that is gone would
-/// otherwise outlive it while its owner process lives. The claim travels inside its
-/// [`Pending`] guard: a value no request receives, unsent or unread, drops that guard, which
-/// releases the claim, and a request that receives it adopts the guard.
-async fn claim_detached(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io::Result<Taken> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let (ledger, id) = (ledger.clone(), id.to_owned());
-    tokio::spawn(async move {
-        let taken = claim_or_replay(&ledger, &id, scope)
-            .await
-            .map(|claimed| match claimed {
-                // With no worker, dropping this guard only releases the claim, so its hook
-                // type stays empty until the request that receives it sets it.
-                Claimed::Owned(token) => Taken::Owned(Pending {
-                    lease: Some(Lease { ledger, id, token }),
-                    worker: None,
-                    hook_type: String::new(),
-                    fence: None,
-                }),
-                Claimed::Answered(response) => Taken::Answered(response),
-                Claimed::Duplicate { status, reason } => Taken::Duplicate { status, reason },
-            });
-        // An unsent value comes back here and drops; an unread one drops with the channel.
-        drop(sender.send(taken));
-    });
-    receiver
-        .await
-        .unwrap_or_else(|_| Err(std::io::Error::other("hook envelope claim task ended")))
-}
-
-/// Claims the envelope, or answers its replay or its duplicate refusal.
-async fn claim_or_replay(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io::Result<Claimed> {
-    if let Some(token) = ledger.claim(id).await? {
-        return Ok(Claimed::Owned(token));
-    }
-    if let Some(response) = ledger
-        .terminal_response_for_machine(id, scope.machine(), None)
-        .await?
-    {
-        return Ok(Claimed::Answered(response));
-    }
-    let marker = ledger.marker(id).await?;
-    if (marker.is_none() || ledger.clear_stale(id, None).await?)
-        && let Some(token) = ledger.claim(id).await?
-    {
-        return Ok(Claimed::Owned(token));
-    }
-    let (status, reason) = match marker.as_ref().and_then(|value| value["status"].as_str()) {
-        None => ("malformed_marker", "duplicate envelope marker malformed"),
-        Some("processing") => ("processing", ALREADY_PROCESSING),
-        Some(status) => (status, "duplicate envelope previously processed"),
-    };
-    Ok(Claimed::Duplicate {
-        status: status.to_owned(),
-        reason,
-    })
 }
 
 /// The processing claim this request took on its envelope.

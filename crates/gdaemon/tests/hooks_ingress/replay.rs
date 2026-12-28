@@ -288,6 +288,7 @@ async fn a_replay_past_its_timeout_drops_its_late_answer_and_redelivery_reruns()
         evaluated: true,
         credential: None,
         hold: None,
+        notice: None,
     };
     let shared = Shared::new([Step::GatedOutcome(Arc::clone(&gate), first)], 5.0);
     let dropped = Arc::new(AtomicBool::new(false));

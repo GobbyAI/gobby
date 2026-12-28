@@ -65,7 +65,7 @@ impl Revokes {
 
 /// A log sink the test reads back.
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Captured {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -84,7 +84,7 @@ impl std::io::Write for Captured {
 impl Captured {
     /// Captures this thread's log while the guard is held. The current-thread test runtime
     /// polls the deliverer's tasks on this thread.
-    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+    pub(super) fn start() -> (Self, tracing::subscriber::DefaultGuard) {
         let captured = Self::default();
         let logger = tracing_subscriber::fmt()
             .without_time()
@@ -103,6 +103,15 @@ impl Captured {
         String::from_utf8_lossy(&bytes)
             .lines()
             .filter(|line| line.contains("credential revoke"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub(super) fn completion_errors(&self) -> Vec<String> {
+        let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|line| line.contains("ERROR") && line.contains("gobby.agents"))
             .map(str::to_owned)
             .collect()
     }

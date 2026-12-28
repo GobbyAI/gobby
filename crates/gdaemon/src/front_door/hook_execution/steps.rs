@@ -24,7 +24,7 @@ use gobby_ingress::adapters::degradation::{
 use gobby_ingress::adapters::droid::DroidAdapter;
 use gobby_ingress::adapters::grok::{GrokAdapter, GrokSpillReader};
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
-use gobby_ingress::adapters::{Adapter, AdapterKind, unparsable_shell};
+use gobby_ingress::adapters::{Adapter, AdapterKind};
 use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::{AdapterDelivery, Envelope};
 use gobby_ingress::pipeline::response::count_adapter_degradation;
@@ -39,13 +39,11 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use super::failures::UnreadableInput;
 use super::replay_evidence::DeliveryCaller;
 use super::{CodexObservationsPort, UnboundCheckoutBackend, failed};
 use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 use crate::nodes::hooks::codex_observations::held_read::{ReadWindow, read_held};
-
-/// The hook's shell command can never be parsed, so no later try translates it.
-pub(super) struct Unparsable;
 
 type NativeError = Box<dyn Error + Send + Sync>;
 type ContextEffects<'a> = dyn FnMut(ContextEffect) -> Result<(), String> + 'a;
@@ -201,24 +199,28 @@ impl Translator {
     }
 
     /// `read` is the permit of a Grok delivery's overflow read or of a Droid or AGY
-    /// delivery's transcript read. A hook that `closes_archived` learns that its command never
-    /// parses; every other failure, and every other hook, gets the adapter's error.
+    /// delivery's transcript read. A hook that `decides` about a tool learns why its input could
+    /// not be read, and one that `closes_archived` that its command never parses. Every other
+    /// failure, and every other hook, gets the adapter's error.
     pub(super) async fn translate(
         self: &Arc<Self>,
         read: Option<OwnedSemaphorePermit>,
+        decides: bool,
         closes_archived: bool,
-    ) -> Result<Result<Option<HookEvent>, Unparsable>, AdapterExecutionError> {
+    ) -> Result<Result<Option<HookEvent>, UnreadableInput>, AdapterExecutionError> {
         let permit = match read {
             None => self.codex_permit().await?,
             held => held,
         };
         self.step(permit, move |native, delivery, _| {
-            match native.to_event(delivery) {
-                Err(error) if closes_archived && unparsable_shell(error.as_ref()) => {
-                    Ok(Err(Unparsable))
+            native.to_event(delivery).map(Ok).or_else(|error| {
+                let cause = UnreadableInput::of(error.as_ref());
+                if decides || (closes_archived && cause == UnreadableInput::Parse) {
+                    Ok(Err(cause))
+                } else {
+                    Err(error)
                 }
-                event => event.map(Ok),
-            }
+            })
         })
         .await
     }
@@ -237,8 +239,8 @@ impl Translator {
     /// context cannot be carried is rendered again without it, so the tool stays blocked; so
     /// is an AGY forced continuation, which is its denied turn end. A tool decision under a
     /// cutoff that is no denial also goes out without its context, and keeps the rest: its
-    /// rewritten input and its permission. Any other answer keeps the error. A Grok or Droid
-    /// answer pages through `carrier`'s session queue, read only when a receipt can carry its
+    /// rewritten input and its permission. Any other answer keeps the error. An adapter with a
+    /// context channel reads `carrier`'s session queue only when a receipt can carry its
     /// remainder (degradation.py:168-221), and each paging is counted under that queue's channel
     /// (degradation.py:201-213).
     pub(super) async fn render_decision(
@@ -328,7 +330,7 @@ impl Translator {
         self.with_adapter(move |native, _, _| native.to_native(answer, None, &mut |_| Ok(())))
     }
 
-    /// The channel and variable of a Grok or Droid hook's carried queue and its rows: the queue
+    /// The channel and variable of the hook's carried queue and its rows: the queue
     /// is absent without a carrier or when it cannot be read (degradation.py:168-221), so
     /// context that needs a second page keeps today's typed error.
     async fn carried_queue(
@@ -337,11 +339,14 @@ impl Translator {
     ) -> Option<(&'static str, Cow<'static, str>, Option<Vec<ContextPiece>>)> {
         let hook_type = self.envelope.hook_type.as_str();
         let channel = match self.kind {
-            AdapterKind::Grok => provider_capabilities(&self.envelope.source)?
+            AdapterKind::ClaudeCode
+            | AdapterKind::CodexHooks
+            | AdapterKind::Agy
+            | AdapterKind::Grok => provider_capabilities(&self.envelope.source)?
                 .context_channel_for(hook_type)
                 .as_str(),
             AdapterKind::Droid => DroidAdapter::context_channel(hook_type)?,
-            _ => return None,
+            AdapterKind::Git => return None,
         };
         let variable = carried_context_variable(channel)?;
         let read = match carrier {
@@ -354,7 +359,7 @@ impl Translator {
         let pending = carried_context(
             read,
             |read| read.map(Option::unwrap_or_default),
-            |error| tracing::warn!("the carried context queue could not be read: {error}"),
+            |_| tracing::warn!("the carried context queue could not be read"),
         );
         Some((channel, variable, pending))
     }
@@ -581,19 +586,12 @@ impl Native for DroidStep<'_, '_> {
         let event = DroidAdapter::new(self.scope, &UnboundHelp)
             .with_degradation_recorder(self.record)
             .translate_event(delivery, &mut reads, transcript.as_mut())?;
-        // droid.py:131-138, key names only.
         if let Some(event) = &event
             && event.event_type == HookEventType::SessionStart
             && event.session_id.is_empty()
         {
-            let mut keys: Vec<_> = delivery
-                .input_data
-                .as_object()
-                .into_iter()
-                .flat_map(Map::keys)
-                .collect();
-            keys.sort();
-            tracing::warn!(input_data_keys = ?keys, "Droid SessionStart missing session id");
+            let input_key_count = delivery.input_data.as_object().map_or(0, Map::len);
+            tracing::warn!(input_key_count, "Droid SessionStart missing session id");
         }
         Ok(event)
     }
@@ -670,6 +668,7 @@ pub(super) fn bare(response: &HookResponse) -> HookResponse {
 /// Whether a rendered AGY answer forces another turn.
 pub(super) fn forces_continue(rendered: &Map<String, Value>) -> bool {
     rendered.get("terminationBehavior").and_then(Value::as_str) == Some("force_continue")
+        || rendered.get("decision").and_then(Value::as_str) == Some("continue")
 }
 
 /// Help routing until HOOK-2 supplies the installed policy: every prompt stays as sent.

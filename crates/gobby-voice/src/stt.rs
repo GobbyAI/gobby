@@ -20,11 +20,14 @@ use gobby_core::child::{
     resolve_executable, run,
 };
 use gobby_core::route_family::BoxFut;
+use serde_json::{Map, Value};
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use tokio::sync::Mutex;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use artifact_resolver::DownloadLimits;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use lazy_whisper::WhisperLoadControl;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -85,6 +88,9 @@ pub enum SttError {
     /// The engine or a required dependency is unavailable.
     #[error("speech-to-text engine unavailable")]
     Unavailable,
+    /// The encoded input is below the minimum size for its format.
+    #[error("speech-to-text audio is too short")]
+    TooShort,
     /// The encoded input cannot be admitted or decoded.
     #[error("invalid speech-to-text audio")]
     InvalidAudio,
@@ -106,6 +112,51 @@ pub trait SttEngine: Send + Sync {
         &'a self,
         request: TranscribeRequest<'a>,
     ) -> BoxFut<'a, Result<Transcription, SttError>>;
+
+    /// Transcribe using the request's active Whisper model and device settings.
+    fn transcribe_configured<'a>(
+        &'a self,
+        request: TranscribeRequest<'a>,
+        _settings: WhisperSettings<'a>,
+    ) -> BoxFut<'a, Result<Transcription, SttError>> {
+        self.transcribe(request)
+    }
+
+    /// A user-facing cache diagnostic that never exposes filesystem paths.
+    fn cache_permissions_reason(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+/// A request's native Whisper settings, read from one active config snapshot.
+#[derive(Clone, Copy)]
+pub struct WhisperSettings<'a> {
+    /// Pinned Whisper model size name.
+    pub model: &'a str,
+    /// Permit Whisper to use a GPU.
+    pub use_gpu: bool,
+}
+
+impl<'a> WhisperSettings<'a> {
+    /// Read the active model and device without doing I/O.
+    pub fn from_values(values: &'a Map<String, Value>) -> Self {
+        Self {
+            model: values
+                .get("voice.whisper_model_size")
+                .and_then(Value::as_str)
+                .unwrap_or("base"),
+            use_gpu: values.get("voice.whisper_device").and_then(Value::as_str) != Some("cpu"),
+        }
+    }
+
+    /// Whether both voice and its speech-to-text capability permit this request.
+    pub fn enabled(values: &Map<String, Value>) -> bool {
+        values.get("voice.enabled").and_then(Value::as_bool) == Some(true)
+            && values
+                .get("voice.stt_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+    }
 }
 
 /// Construct the local Whisper engine from the daemon home and its startup PATH snapshot.
@@ -124,23 +175,28 @@ pub fn whisper_engine(
     }))
 }
 
-/// Build the native engine from an approved cache and a trusted startup search path.
-/// Model loading and decoding begin only on an explicit transcription request.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn whisper_engine_with_cache(
+/// Construct the daemon's shared native engine without filesystem or network access.
+pub fn daemon_whisper_engine(
+    home: &Path,
     search_path: &[PathBuf],
-    cache: LazyWhisper<NativeWhisper>,
-    use_gpu: bool,
 ) -> Result<Box<dyn SttEngine>, SttError> {
-    let search_path = std::env::join_paths(search_path).map_err(|_| SttError::Unavailable)?;
-    Ok(Box::new(WhisperReadiness {
-        search_path,
-        native: Some(WhisperInference {
-            cache,
-            use_gpu,
-            slot: Arc::new(Mutex::new(())),
-        }),
-    }))
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let search_path = std::env::join_paths(search_path).map_err(|_| SttError::Unavailable)?;
+        Ok(Box::new(WhisperReadiness {
+            search_path,
+            native: Some(WhisperInference {
+                cache_path: home.join("models/whisper"),
+                selected: std::sync::Mutex::default(),
+                slot: Arc::new(Mutex::new(())),
+            }),
+        }))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (home, search_path);
+        Err(SttError::Unavailable)
+    }
 }
 
 struct WhisperReadiness {
@@ -151,9 +207,46 @@ struct WhisperReadiness {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct WhisperInference {
-    cache: LazyWhisper<NativeWhisper>,
-    use_gpu: bool,
+    cache_path: PathBuf,
+    selected: std::sync::Mutex<Option<WhisperModel>>,
     slot: Arc<Mutex<()>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct WhisperModel {
+    name: String,
+    use_gpu: bool,
+    cache: Arc<LazyWhisper<NativeWhisper>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl WhisperInference {
+    fn cache(
+        &self,
+        settings: WhisperSettings<'_>,
+    ) -> Result<Arc<LazyWhisper<NativeWhisper>>, SttError> {
+        let mut selected = self.selected.lock().map_err(|_| SttError::Unavailable)?;
+        if let Some(model) = selected.as_ref()
+            && model.name == settings.model
+            && model.use_gpu == settings.use_gpu
+        {
+            return Ok(Arc::clone(&model.cache));
+        }
+        let cache = Arc::new(
+            LazyWhisper::new(
+                self.cache_path.clone(),
+                settings.model,
+                DownloadLimits::default(),
+            )
+            .ok_or(SttError::Unavailable)?,
+        );
+        *selected = Some(WhisperModel {
+            name: settings.model.to_owned(),
+            use_gpu: settings.use_gpu,
+            cache: Arc::clone(&cache),
+        });
+        Ok(cache)
+    }
 }
 
 const PCM_SAMPLE_BYTES: usize = size_of::<i16>();
@@ -174,6 +267,19 @@ impl WhisperReadiness {
 }
 
 impl SttEngine for WhisperReadiness {
+    fn cache_permissions_reason(&self) -> Option<&'static str> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.native
+                .as_ref()
+                .and_then(|native| lazy_whisper::cache_permissions_reason(&native.cache_path))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
+    }
+
     fn is_available(&self) -> bool {
         self.ffmpeg().is_some()
     }
@@ -182,6 +288,22 @@ impl SttEngine for WhisperReadiness {
         &'a self,
         request: TranscribeRequest<'a>,
     ) -> BoxFut<'a, Result<Transcription, SttError>> {
+        self.transcribe_configured(
+            request,
+            WhisperSettings {
+                model: "base",
+                use_gpu: true,
+            },
+        )
+    }
+
+    fn transcribe_configured<'a>(
+        &'a self,
+        request: TranscribeRequest<'a>,
+        settings: WhisperSettings<'a>,
+    ) -> BoxFut<'a, Result<Transcription, SttError>> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = settings;
         Box::pin(async move {
             let mime_type = request
                 .mime_type
@@ -193,7 +315,7 @@ impl SttEngine for WhisperReadiness {
                 _ => 200,
             };
             if request.audio.len() < minimum {
-                return Err(SttError::InvalidAudio);
+                return Err(SttError::TooShort);
             }
             if Instant::now() >= request.deadline {
                 return Err(SttError::Timeout);
@@ -206,6 +328,27 @@ impl SttEngine for WhisperReadiness {
                 _ => "matroska",
             };
             let ffmpeg = self.ffmpeg().ok_or(SttError::Unavailable)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let loaded = if let Some(native) = &self.native {
+                let engine = native
+                    .cache(settings)?
+                    .initialize_fetching_native(
+                        request.deadline.into(),
+                        settings.use_gpu,
+                        settings.model.to_owned(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        if tokio::time::Instant::now() >= request.deadline.into() {
+                            SttError::Timeout
+                        } else {
+                            SttError::Unavailable
+                        }
+                    })?;
+                Some((native, engine))
+            } else {
+                None
+            };
             // Keep the decoder on pipes with no inherited environment. Only the static
             // demuxer name varies. No caller-supplied operand reaches the child.
             let child = ChildSpec::new(ffmpeg, "/").args([
@@ -239,17 +382,7 @@ impl SttEngine for WhisperReadiness {
             let outcome = run(spec, request.deadline, CancelSignal::new()).await;
             let pcm = decode_output(outcome, MAX_PCM_BYTES)?;
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if let Some(native) = &self.native {
-                let engine = native
-                    .cache
-                    .initialize_native(request.deadline.into(), native.use_gpu)
-                    .await
-                    .map_err(|error| match error.kind() {
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted => {
-                            SttError::Timeout
-                        }
-                        _ => SttError::Unavailable,
-                    })?;
+            if let Some((native, engine)) = loaded {
                 return infer_pcm(&native.slot, pcm, request, move |samples, options| {
                     engine.transcribe(&samples, options)
                 })

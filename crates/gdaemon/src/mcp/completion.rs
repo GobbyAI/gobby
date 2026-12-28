@@ -25,6 +25,7 @@ use gobby_core::tool_results::envelope::{
 use gobby_core::tool_results::store::{
     SaveRequest, StoreError, bounded_intent, intent_matches, read_config, save,
 };
+use gobby_workflows::evidence::tool_errors::{redact_tokens, token_argument};
 use serde_json::{Value, json};
 
 use super::authority::{AuthorityClass, AuthorizedScope, DispatchedPair};
@@ -126,11 +127,10 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             }
             Err(error) => (Some(format!("{error:?}")), false),
         };
-        if let Some(failure) = failure {
+        if failure.is_some() {
             tracing::warn!(
                 server = %input.fin.server,
                 tool = %input.fin.tool,
-                failure = %failure,
                 "the after phase did not complete; the result stands"
             );
         }
@@ -191,15 +191,15 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
         let (server, tool) = (input.fin.server.as_str(), input.fin.tool.as_str());
         let client = match self.pool.get().await {
             Ok(client) => client,
-            Err(error) => {
-                tracing::warn!(%server, %tool, %error, "offload store unreachable; result inline");
+            Err(_) => {
+                tracing::warn!(%server, %tool, "offload store unreachable; result inline");
                 return None;
             }
         };
         let cfg = match read_config(&**client).await {
             Ok(mut source) => resolve(&mut source).ok()?,
-            Err(error) => {
-                tracing::warn!(%server, %tool, %error, "offload config unreadable; result inline");
+            Err(_) => {
+                tracing::warn!(%server, %tool, "offload config unreadable; result inline");
                 return None;
             }
         };
@@ -236,8 +236,8 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
                             Some(intent) => self
                                 .matches(&stored.result_id, &intent, cfg.intent_match_limit)
                                 .await
-                                .inspect_err(|error| {
-                                    tracing::warn!(%server, %tool, %error, "intent search failed");
+                                .inspect_err(|_| {
+                                    tracing::warn!(%server, %tool, "intent search failed");
                                 })
                                 .ok(),
                             None => None,
@@ -253,8 +253,8 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
                             matches.as_deref(),
                         )
                     }
-                    Err(error) => {
-                        tracing::warn!(%server, %tool, %error, "result store failed");
+                    Err(_) => {
+                        tracing::warn!(%server, %tool, "result store failed");
                         build_envelope(&cfg, server, tool, &serialized, total, 0, None, None)
                     }
                 }
@@ -264,8 +264,8 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             .map_err(|error| format!("{error:?}"))
             .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()));
         decoded
-            .inspect_err(|error| {
-                tracing::warn!(%server, %tool, %error, "offload envelope not encodable; result inline");
+            .inspect_err(|_| {
+                tracing::warn!(%server, %tool, "offload envelope not encodable; result inline");
             })
             .ok()
     }
@@ -431,10 +431,44 @@ pub struct Finish<'a> {
 /// What `hook` makes of `result`: the full completion when the call carries an authorized
 /// scope, else the hook's observation of the unchanged result.
 pub async fn finish(hook: &dyn PostDispatch, finish: Finish<'_>, result: Value) -> Value {
-    finish_native(hook, finish, result, None).await
+    complete(hook, finish, result, None).await
 }
 
+/// Redacts, in the string values of `result`, a `token` argument that policy put into the call.
+/// A token the caller sent stays, because the caller already has it.
+fn hide_supplied_token(finish: &Finish<'_>, result: &mut Value) {
+    let supplied = token_argument(&finish.fin.arguments);
+    if supplied.is_some() && supplied != token_argument(&finish.caller.arguments) {
+        redact_strings(result, supplied);
+    }
+}
+
+fn redact_strings(value: &mut Value, token: Option<&str>) {
+    match value {
+        Value::String(text) => *text = redact_tokens(text, [token]),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| redact_strings(item, token)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|field| redact_strings(field, token)),
+        _ => {}
+    }
+}
+
+/// [`finish`] for a natively served call. Every reader of the result, the caller included, gets
+/// it without a token that policy supplied.
 pub(super) async fn finish_native(
+    hook: &dyn PostDispatch,
+    finish: Finish<'_>,
+    mut result: Value,
+    native_after: Option<ArmedNativeAfter>,
+) -> Value {
+    hide_supplied_token(&finish, &mut result);
+    complete(hook, finish, result, native_after).await
+}
+
+async fn complete(
     hook: &dyn PostDispatch,
     finish: Finish<'_>,
     result: Value,

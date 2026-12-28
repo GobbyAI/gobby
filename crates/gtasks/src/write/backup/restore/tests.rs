@@ -8,7 +8,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::start_migrated_run_database;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use uuid::Uuid;
 
 use super::verify_parents;
@@ -21,16 +21,9 @@ const FOREIGN_PARENT: Uuid = Uuid::from_u128(0x2000_0000_0000_0000_0000_0000_000
 const MISSING_PARENT: Uuid = Uuid::from_u128(0x2000_0000_0000_0000_0000_0000_0000_0003);
 
 /// Runs `verify_parents` on `parents` inside one transaction over a seeded run
-/// database: one task in `OWNER`, one in `OTHER`. Skips without `DATABASE_URL`.
+/// database: one task in `OWNER`, one in `OTHER`.
 fn verified(parents: &[Uuid]) -> Result<Option<Result<(), WriteError>>> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
     let database = start_migrated_run_database(

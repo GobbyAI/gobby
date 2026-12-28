@@ -151,6 +151,26 @@ impl TransactionError {
             _ => false,
         }
     }
+
+    /// Classify a transaction failure without formatting database or pool error payloads.
+    pub fn log_class(&self) -> &'static str {
+        match self {
+            Self::Pool(_) => "pool",
+            Self::Server(_) => "statement",
+            Self::IndeterminateCommit(_) | Self::IndeterminateCommitTimeout => {
+                "indeterminate_commit"
+            }
+            Self::RollbackUnconfirmed(_) => "rollback_unconfirmed",
+            Self::Aborted => "aborted",
+            Self::SnapshotCallbackRegistered => "snapshot_callback",
+            Self::LockOrder { .. } => "lock_order",
+            Self::EmptyLockTarget => "empty_lock_target",
+            Self::Row(_) => "row",
+            Self::Stale(_) => "stale_authority",
+            Self::Unfenced => "unfenced",
+            Self::DeadlinePassed => "deadline_passed",
+        }
+    }
 }
 
 /// One open transaction, lent to the `Pool::transaction` closure.
@@ -249,6 +269,11 @@ impl Savepoint<'_> {
 }
 
 impl Transaction<'_> {
+    /// Recheck the captured lease after a row lock or another blocking operation.
+    pub async fn check_external_authority(&self, pool: &Pool) -> Result<(), TransactionError> {
+        pool.check_external_authority(&self.inner).await
+    }
+
     /// Run an isolated SQL attempt. An inner error means the attempt was
     /// rolled back and the caller may continue. An outer error aborts the batch.
     pub async fn with_savepoint<T, E, F>(
@@ -685,6 +710,26 @@ impl Pool {
             // The limit in force may end it earlier.
             let limit = txn.statement_deadline.unwrap_or(deadline);
             txn.statement_deadline = Some(limit.min(deadline));
+            f(&*txn).await
+        })
+        .await
+    }
+
+    /// [`Self::transaction_until`] for writes that must hold the write fence: a pool that was
+    /// never armed refuses before its checkout, with [`TransactionError::Unfenced`]. Unlike
+    /// [`Self::fenced_transaction_until`], every wait inside `f` ends by `deadline` too.
+    pub async fn fenced_transaction_bounded<T, E, F>(
+        &self,
+        deadline: Instant,
+        lock: Option<&dyn LockTarget>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.transaction_inner(None, Some(deadline), None, lock, true, async |txn| {
+            txn.statement_deadline = Some(deadline);
             f(&*txn).await
         })
         .await

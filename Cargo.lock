@@ -3121,6 +3121,7 @@ dependencies = [
  "gobby-core",
  "gobby-runtime",
  "gobby-sessions",
+ "gobby-source",
  "gobby-tasks",
  "gobby-templates",
  "gobby-terminals",
@@ -3187,9 +3188,12 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
+ "tracing",
  "unicode-normalization",
  "uuid",
  "yaml_serde",
@@ -3197,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.175"
+version = "0.1.176"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3229,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.152"
+version = "1.9.153"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3374,6 +3378,7 @@ dependencies = [
  "libc",
  "libyaml-rs",
  "log",
+ "num-bigint",
  "openssl",
  "postgres",
  "postgres-openssl",
@@ -3433,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.204"
+version = "0.4.205"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3453,14 +3458,18 @@ dependencies = [
  "gobby-agents",
  "gobby-ai",
  "gobby-chat",
+ "gobby-client",
+ "gobby-code",
  "gobby-codeindex",
  "gobby-comms",
  "gobby-core",
  "gobby-cron",
  "gobby-ingress",
+ "gobby-maintenance",
  "gobby-memory",
  "gobby-obs",
  "gobby-pipelines",
+ "gobby-plans",
  "gobby-projects",
  "gobby-runtime",
  "gobby-sessions",
@@ -3497,6 +3506,7 @@ dependencies = [
  "sha2 0.10.9",
  "sse-stream",
  "tempfile",
+ "thiserror 2.0.18",
  "time",
  "tokio",
  "tokio-postgres",
@@ -3514,7 +3524,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.115"
+version = "0.9.116"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3560,8 +3570,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "gobby-maintenance"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "gobby-core",
+ "gobby-test-support",
+ "percent-encoding",
+ "postgres",
+ "postgres-protocol",
+ "regex",
+ "reqwest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+ "yaml_serde",
+]
+
+[[package]]
 name = "gobby-mcp"
-version = "0.1.79"
+version = "0.1.80"
 dependencies = [
  "anyhow",
  "clap",
@@ -3612,13 +3648,24 @@ name = "gobby-obs"
 version = "0.5.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "form_urlencoded",
+ "gobby-ai",
  "gobby-core",
+ "gobby-tasks",
+ "gobby-templates",
+ "gobby-workflows",
+ "libc",
+ "rustix",
+ "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tokio-postgres",
+ "tracing",
  "uuid",
 ]
 
@@ -3629,8 +3676,10 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "futures-util",
  "gobby-core",
  "gobby-runtime",
+ "gobby-sessions",
  "gobby-templates",
  "gobby-test-support",
  "gobby-workflows",
@@ -3639,6 +3688,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-postgres",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
 ]
@@ -3651,8 +3702,10 @@ dependencies = [
  "chrono",
  "gobby-core",
  "gobby-test-support",
+ "hex",
  "postgres",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha1",
@@ -3780,6 +3833,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
+ "tracing-subscriber",
  "unicode-properties",
  "uuid",
 ]
@@ -3823,8 +3877,11 @@ dependencies = [
  "anyhow",
  "axum",
  "gobby-core",
+ "gobby-runtime",
  "gobby-test-support",
+ "rustix",
  "serde_json",
+ "shlex",
  "tempfile",
  "tokio",
  "tokio-postgres",
@@ -3888,7 +3945,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -7517,6 +7574,16 @@ dependencies = [
  "libc",
  "thiserror 1.0.69",
  "walkdir",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

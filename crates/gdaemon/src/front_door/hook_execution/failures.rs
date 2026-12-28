@@ -1,10 +1,12 @@
 //! The door's failure answers: a failed rule pass, an unresolved project, a refused checkout
 //! registration, and the unavailable and failed outcomes every step reports.
 
+use std::error::Error;
 use std::time::Instant;
 
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
+use gobby_ingress::adapters::shell_error;
 use gobby_ingress::cwd_marker_checkout::CheckoutRegistrationError;
 use gobby_ingress::encodes_denial;
 use gobby_ingress::project::ProjectError;
@@ -12,6 +14,7 @@ use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::lifecycle::tool_identity;
 use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse};
+use gobby_workflows::normalize::ShellError;
 use uuid::Uuid;
 
 use super::steps::Translator;
@@ -168,8 +171,56 @@ pub(super) async fn answered(
             evaluated,
             credential: None,
             hold: None,
+            notice: None,
         }),
         _ => Err(error),
+    }
+}
+
+/// Why an adapter could not read a hook's tool input. Neither the answer nor the log says more
+/// than this class, because the failure itself can repeat the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnreadableInput {
+    /// The shell command never parses.
+    Parse,
+    /// The command's checkout could not be read now.
+    Read,
+    Other,
+}
+
+impl UnreadableInput {
+    pub(super) fn of(error: &(dyn Error + 'static)) -> Self {
+        match shell_error(error) {
+            Some(ShellError::Parse(_)) => Self::Parse,
+            Some(ShellError::Read(_)) => Self::Read,
+            None => Self::Other,
+        }
+    }
+
+    /// Denies the call, because no rule can judge it. A failed hook would let the tool run.
+    pub(super) fn denial(self) -> HookResponse {
+        let (class, reason) = match self {
+            Self::Parse => (
+                "parse",
+                "Gobby cannot read this shell command, so the call was blocked. \
+                 Use a simpler form or split it into separate commands.",
+            ),
+            Self::Read => (
+                "read",
+                "Gobby could not read the checkout of this shell command, so the call \
+                 was blocked. Trying again may help.",
+            ),
+            Self::Other => (
+                "other",
+                "Gobby could not read this tool call, so it was blocked. Trying again may help.",
+            ),
+        };
+        tracing::warn!(target: "gobby.hooks", class, "unreadable tool input denied");
+        HookResponse {
+            decision: HookDecision::Deny,
+            reason: Some(reason.to_owned()),
+            ..HookResponse::default()
+        }
     }
 }
 
@@ -199,5 +250,28 @@ pub(super) fn unavailable(message: impl Into<String>) -> AdapterExecutionError {
 pub(super) fn failed(message: impl Into<String>) -> AdapterExecutionError {
     AdapterExecutionError::Failed {
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use gobby_workflows::normalize::ShellParseError;
+
+    use super::*;
+
+    #[test]
+    fn an_unreadable_input_is_denied_with_a_fixed_text_for_its_class() {
+        let parse = ShellError::Parse(ShellParseError::UnclosedQuoteOrEscape);
+        assert_eq!(UnreadableInput::of(&parse), UnreadableInput::Parse);
+        let other = io::Error::other("the input");
+        assert_eq!(UnreadableInput::of(&other), UnreadableInput::Other);
+        let denial = UnreadableInput::Other.denial();
+        assert_eq!(denial.decision, HookDecision::Deny);
+        assert_eq!(
+            denial.reason.as_deref(),
+            Some("Gobby could not read this tool call, so it was blocked. Trying again may help.")
+        );
     }
 }

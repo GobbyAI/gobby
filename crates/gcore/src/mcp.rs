@@ -4,6 +4,7 @@
 //! composition, caller authentication, policy, and backend selection.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write;
@@ -24,10 +25,14 @@ use crate::json::{CANONICAL, Json, dumps};
 pub struct ToolContext {
     pub session_id: Option<String>,
     pub project_id: Option<String>,
+    /// The machine the caller's verified session or agent token names. It says nothing about
+    /// the machine of the daemon that dispatches the call.
+    pub caller_machine: Option<String>,
     pub principal: Option<String>,
     /// The verified caller. A handler that decides by caller refuses a call without one.
     pub caller: Option<ToolCaller>,
     pub agent_run_id: Option<String>,
+    /// The machine of the daemon that dispatches the call, not the one a caller's token names.
     pub machine_id: Option<String>,
     pub intent: Option<String>,
     pub origin: Option<String>,
@@ -262,10 +267,12 @@ type Handler = Box<dyn Fn(ToolContext, Value) -> ToolFuture + Send + Sync>;
 
 /// Builder consumed at startup; registered descriptors have no mutable access.
 pub struct ToolDefinition {
-    name: &'static str,
-    description: &'static str,
+    name: Cow<'static, str>,
+    description: Cow<'static, str>,
     brief: Option<&'static str>,
     input_schema: Value,
+    /// What calls are checked against instead of `input_schema`. Only [`Self::exposed`] sets it.
+    checked_schema: Option<Value>,
     output_schema: Option<Value>,
     context_in_schema: bool,
     read_only: bool,
@@ -276,6 +283,37 @@ pub struct ToolDefinition {
 }
 
 impl ToolDefinition {
+    /// A tool named by a stored definition, such as an exposed pipeline. Its name starts with
+    /// `pipeline:`, has no control character and at most 128 characters in all; any other name
+    /// is [`RegistryError::InvalidName`]. Spaces and `/` are allowed, unlike in compiled names.
+    ///
+    /// The schema is published as given. A call is checked as Python checks it: a top-level
+    /// property whose `type` JSON Schema does not know has no type check.
+    pub fn exposed<F, Fut>(
+        name: String,
+        description: String,
+        input_schema: Value,
+        handler: F,
+    ) -> Result<Self, RegistryError>
+    where
+        F: Fn(ToolContext, Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, ToolError>> + Send + 'static,
+    {
+        if !name.starts_with(EXPOSED_PREFIX)
+            || name.contains(char::is_control)
+            || name.chars().count() > MAX_EXPOSED_NAME
+        {
+            return Err(RegistryError::InvalidName { name });
+        }
+        let checked = checked_schema(&input_schema);
+        let mut definition = Self::from_input_schema("", "", input_schema, handler);
+        definition.name = Cow::Owned(name);
+        definition.description = Cow::Owned(description);
+        definition.context_in_schema = exposes_context(&checked);
+        definition.checked_schema = Some(checked);
+        Ok(definition)
+    }
+
     /// Register a JSON handler with its existing input schema, preserving the published schema.
     pub fn from_input_schema<F, Fut>(
         name: &'static str,
@@ -301,10 +339,11 @@ impl ToolDefinition {
     {
         let (input_schema, context_in_schema) = normalized_schema::<Req>(SchemaSettings::draft07());
         Self {
-            name,
-            description,
+            name: Cow::Borrowed(name),
+            description: Cow::Borrowed(description),
             brief: None,
             input_schema,
+            checked_schema: None,
             output_schema: None,
             context_in_schema,
             read_only: false,
@@ -405,10 +444,10 @@ pub struct RegisteredTool {
 
 impl RegisteredTool {
     pub fn name(&self) -> &str {
-        self.definition.name
+        &self.definition.name
     }
     pub fn description(&self) -> &str {
-        self.definition.description
+        &self.definition.description
     }
     pub fn brief(&self) -> Option<&str> {
         self.definition.brief
@@ -450,7 +489,7 @@ impl RegisteredTool {
 struct RegisteredServer {
     description: &'static str,
     tools: Vec<RegisteredTool>,
-    index: BTreeMap<&'static str, usize>,
+    index: BTreeMap<Cow<'static, str>, usize>,
 }
 
 pub struct ToolRegistry {
@@ -460,7 +499,8 @@ pub struct ToolRegistry {
 impl ToolRegistry {
     /// Several families may contribute tools to one server. Construction fails
     /// on an empty server or tool name or one containing whitespace, a control
-    /// character or `/`; on a duplicate server:tool; on contributors that
+    /// character or `/` ([`ToolDefinition::exposed`] has checked its own names);
+    /// on a duplicate server:tool; on contributors that
     /// disagree about the server's description; on an input or output schema
     /// that exposes `ToolContext`; and on an input schema that does not compile
     /// as Draft 7.
@@ -482,8 +522,10 @@ impl ToolRegistry {
                 });
             }
             for definition in server.tools {
-                validate_name(definition.name)?;
-                if registered.index.contains_key(definition.name) {
+                if definition.checked_schema.is_none() {
+                    validate_name(&definition.name)?;
+                }
+                if registered.index.contains_key(&definition.name) {
                     return Err(RegistryError::DuplicateTool {
                         server: server.name.into(),
                         tool: definition.name.into(),
@@ -495,20 +537,24 @@ impl ToolRegistry {
                         tool: definition.name.into(),
                     });
                 }
+                let checked = definition
+                    .checked_schema
+                    .as_ref()
+                    .unwrap_or(&definition.input_schema);
                 let validator = JSONSchema::options()
                     .with_draft(Draft::Draft7)
-                    .compile(&definition.input_schema)
+                    .compile(checked)
                     .map_err(|error| RegistryError::InvalidSchema {
                         server: server.name.into(),
-                        tool: definition.name.into(),
+                        tool: definition.name.to_string(),
                         message: error.to_string(),
                     })?;
                 let canonical_json =
-                    canonical_definition_json(definition.description, &definition.input_schema);
+                    canonical_definition_json(&definition.description, &definition.input_schema);
                 let definition_hash = hash_canonical(&canonical_json);
                 registered
                     .index
-                    .insert(definition.name, registered.tools.len());
+                    .insert(definition.name.clone(), registered.tools.len());
                 registered.tools.push(RegisteredTool {
                     definition,
                     validator,
@@ -580,6 +626,50 @@ impl ToolRegistry {
         let registered = self.check(server, tool, &arguments)?;
         (registered.definition.handler)(context, arguments).await
     }
+}
+
+/// The start of every [`ToolDefinition::exposed`] name.
+const EXPOSED_PREFIX: &str = "pipeline:";
+
+/// The longest [`ToolDefinition::exposed`] name in characters, with its prefix: the maximum the
+/// MCP specification recommends.
+const MAX_EXPOSED_NAME: usize = 128;
+
+const JSON_TYPES: [&str; 7] = [
+    "string", "number", "integer", "boolean", "array", "object", "null",
+];
+
+/// The part of an exposed tool's schema that Python's `check_arguments` enforces. Descriptions
+/// and defaults are text of a stored definition, and a `type` can be anything there.
+fn checked_schema(schema: &Value) -> Value {
+    let mut checked = schema.clone();
+    let properties = checked.get_mut("properties").and_then(Value::as_object_mut);
+    for property in properties.into_iter().flat_map(Map::values_mut) {
+        let Some(property) = property.as_object_mut() else {
+            continue;
+        };
+        property.remove("description");
+        property.remove("default");
+        let known = |name: &Value| name.as_str().is_some_and(|name| JSON_TYPES.contains(&name));
+        match property.get_mut("type") {
+            Some(Value::Array(names)) if !names.is_empty() && names.iter().all(known) => {
+                let mut seen = Vec::new();
+                names.retain(|name| {
+                    let first = !seen.contains(name);
+                    if first {
+                        seen.push(name.clone());
+                    }
+                    first
+                });
+            }
+            Some(name) if known(name) => {}
+            Some(_) => {
+                property.remove("type");
+            }
+            None => {}
+        }
+    }
+    checked
 }
 
 fn validate_name(name: &str) -> Result<(), RegistryError> {

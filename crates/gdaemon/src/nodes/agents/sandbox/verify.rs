@@ -6,6 +6,7 @@
 
 use super::runtime::{SRT_VERSION, SandboxError, SrtInstallation};
 use crate::nodes::agents::sandbox::paths;
+use gobby_core::dependencies::{DependencyState, DependencyStatus};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,9 +23,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) mod restage;
+
 /// Upper bound on the `node --version` probe. The probe runs under the shared install lock.
 const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const NODE_VERSION_OUTPUT_LIMIT: usize = 4096;
+const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+const INSTALL_LOCK_POLL: Duration = Duration::from_millis(10);
 
 /// `SRT_RELEASE` in `src/gobby/utils/dependency_requirements.py`, the integrity pin.
 pub(super) struct SrtRelease {
@@ -114,9 +119,20 @@ fn with_install_lock<T>(
         .open(&lock_path)
         .or_else(|_| OpenOptions::new().read(true).open(&lock_path))
         .map_err(|error| lockout(format!("managed SRT lock: {error}")))?;
-    // SAFETY: `file` owns a valid descriptor for the whole call; flock only reads it.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(lockout("managed SRT install lock could not be acquired"));
+    let deadline = Instant::now() + INSTALL_LOCK_TIMEOUT;
+    loop {
+        // SAFETY: `file` owns a valid descriptor for the whole call; flock only reads it.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let kind = io::Error::last_os_error().kind();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero()
+            || !matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+        {
+            return Err(lockout("managed SRT install lock could not be acquired"));
+        }
+        thread::sleep(remaining.min(INSTALL_LOCK_POLL));
     }
     let result = body();
     // SAFETY: same descriptor; releasing the lock held above.
@@ -128,6 +144,63 @@ fn with_install_lock<T>(
 pub fn verify_srt_installation(gobby_home: &Path) -> Result<SrtInstallation, SandboxError> {
     let root = install_root(gobby_home);
     with_install_lock(&root, || verify_locked(&root))
+}
+
+/// Verify for status reporting without creating state or waiting for the installer.
+pub(crate) fn read_srt_status(gobby_home: &Path) -> DependencyStatus {
+    let failure = |state, message: &str| DependencyStatus {
+        state,
+        expected_version: Some(SRT_VERSION.into()),
+        error: Some(message.into()),
+        ..DependencyStatus::default()
+    };
+    let unavailable = || {
+        failure(
+            DependencyState::Unavailable,
+            "SRT installation is unavailable",
+        )
+    };
+    let root = install_root(gobby_home);
+    let lock_path = gobby_home
+        .join("tools/srt")
+        .join(format!(".{SRT_VERSION}.lock"));
+    let lock = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lock_path)
+    {
+        Ok(lock) if lock.metadata().is_ok_and(|metadata| metadata.is_file()) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return failure(DependencyState::Missing, "SRT installation is missing");
+        }
+        _ => return unavailable(),
+    };
+    // SAFETY: The file owns its descriptor and releases the shared lock on drop.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+            failure(DependencyState::Unavailable, "SRT installation is busy")
+        } else {
+            unavailable()
+        };
+    }
+    match fs::metadata(&root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return failure(DependencyState::Missing, "SRT installation is missing");
+        }
+        Err(_) => return unavailable(),
+        Ok(_) => {}
+    }
+    let verified = verify_locked(&root);
+    drop(lock);
+    match verified {
+        Ok(_) => DependencyStatus {
+            state: DependencyState::Healthy,
+            installed_version: Some(SRT_VERSION.into()),
+            expected_version: Some(SRT_VERSION.into()),
+            ..DependencyStatus::default()
+        },
+        Err(_) => failure(DependencyState::Invalid, "SRT installation is invalid"),
+    }
 }
 
 fn verify_locked(root: &Path) -> Result<SrtInstallation, SandboxError> {
@@ -154,20 +227,7 @@ fn verify_locked(root: &Path) -> Result<SrtInstallation, SandboxError> {
     }
     let manifest = string_map(&manifest_value)
         .ok_or_else(|| lockout("managed SRT content manifest is invalid"))?;
-    let expected_receipt = [
-        ("package", SRT_RELEASE.package),
-        ("version", SRT_RELEASE.version),
-        ("tarball_url", SRT_RELEASE.tarball_url),
-        ("tarball_sha256", SRT_RELEASE.tarball_sha256),
-        ("npm_integrity", SRT_RELEASE.npm_integrity),
-        ("lockfile_sha256", SRT_RELEASE.lockfile_sha256),
-        ("runner_sha256", SRT_RELEASE.runner_sha256),
-        ("http_proxy_sha256", SRT_RELEASE.http_proxy_sha256),
-        ("mux_proxy_sha256", SRT_RELEASE.mux_proxy_sha256),
-        ("macos_profile_sha256", SRT_RELEASE.macos_profile_sha256),
-        ("which_sha256", SRT_RELEASE.which_sha256),
-    ];
-    if expected_receipt
+    if receipt_fields()
         .iter()
         .any(|(key, value)| receipt.get(*key).and_then(Value::as_str) != Some(*value))
     {
@@ -204,6 +264,22 @@ fn verify_locked(root: &Path) -> Result<SrtInstallation, SandboxError> {
         node,
         runner: fs::canonicalize(&runner).unwrap_or(runner),
     })
+}
+
+fn receipt_fields() -> [(&'static str, &'static str); 11] {
+    [
+        ("package", SRT_RELEASE.package),
+        ("version", SRT_RELEASE.version),
+        ("tarball_url", SRT_RELEASE.tarball_url),
+        ("tarball_sha256", SRT_RELEASE.tarball_sha256),
+        ("npm_integrity", SRT_RELEASE.npm_integrity),
+        ("lockfile_sha256", SRT_RELEASE.lockfile_sha256),
+        ("runner_sha256", SRT_RELEASE.runner_sha256),
+        ("http_proxy_sha256", SRT_RELEASE.http_proxy_sha256),
+        ("mux_proxy_sha256", SRT_RELEASE.mux_proxy_sha256),
+        ("macos_profile_sha256", SRT_RELEASE.macos_profile_sha256),
+        ("which_sha256", SRT_RELEASE.which_sha256),
+    ]
 }
 
 /// `verify_srt_proxy_patch`: every patched upstream file has its pinned digest.

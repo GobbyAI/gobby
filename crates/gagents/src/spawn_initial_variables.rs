@@ -9,6 +9,7 @@ pub struct SpawnLocalContext<'a> {
 }
 
 /// Reasoning fields recorded when the resolution status is not `not_requested`.
+#[derive(Clone, Copy)]
 pub struct SpawnVariableReasoning<'a> {
     pub requested_effort: Option<&'a str>,
     pub effective_effort: Option<&'a str>,

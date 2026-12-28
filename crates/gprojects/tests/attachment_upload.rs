@@ -26,7 +26,7 @@ use gobby_core::schema::SchemaRunner;
 use gobby_projects::ProjectsFamily;
 use gobby_projects::files_owner::FilesOwner;
 use gobby_test_support::database::{RunDatabase, start_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -193,14 +193,8 @@ impl Fixture {
 }
 
 pub(super) async fn database() -> Option<(RunDatabase, Arc<Pool>)> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: isolated test hub DATABASE_URL is unset");
-            return None;
-        }
-        Err(error) => panic!("invalid isolated test hub: {error}"),
-    };
+    let url = database_url_for_tests()
+        .unwrap_or_else(|error| panic!("invalid isolated test hub: {error}"));
     let database = tokio::task::spawn_blocking(move || {
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None).unwrap();
         let database = start_run_database(&guard).unwrap();

@@ -305,7 +305,8 @@ fn a_named_session_is_recorded_and_needs_no_claim() -> Result<()> {
 /// the task named in the request alone, as Python's does.
 #[test]
 fn closing_the_last_child_archives_the_plans_of_its_ancestor_epics() -> Result<()> {
-    archives_ancestor_plans(async |router| close(router, CHILD, None).await)
+    archives_ancestor_plans(async |router| close(router, CHILD, None).await)?;
+    Ok(())
 }
 
 /// A delete or a reparent of the last open child closes the same chain
@@ -315,7 +316,8 @@ fn deleting_the_last_child_archives_the_plans_of_its_ancestor_epics() -> Result<
     archives_ancestor_plans(async |router| {
         let path = format!("/api/tasks/{CHILD}");
         task_request(router, Method::DELETE, &path, Value::Null).await
-    })
+    })?;
+    Ok(())
 }
 
 #[test]
@@ -324,7 +326,8 @@ fn reparenting_the_last_child_archives_the_plans_of_its_ancestor_epics() -> Resu
         let path = format!("/api/tasks/{CHILD}");
         let body = json!({"parent_task_id": null});
         task_request(router, Method::PATCH, &path, body).await
-    })
+    })?;
+    Ok(())
 }
 
 /// Sends one request that takes the last open child from a chain of two epics, each with a plan.
@@ -433,6 +436,22 @@ fn closing_the_last_child_closes_its_ancestor() -> Result<()> {
 fn a_commit_is_linked_with_the_close_and_hidden_from_the_policy_facts() -> Result<()> {
     with_hub(async |client, pool, url| {
         seed_sessions(&client).await?;
+        client
+            .execute(
+                "INSERT INTO rule_definitions
+                   (id, project_id, name, enabled, priority, definition_json, source)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'synthetic-http-policy',
+                         true, 10, $2, 'installed')",
+                &[
+                    &PROJECT,
+                    &json!({"effects": [{
+                        "type": "set_variable",
+                        "variable": "project_policy",
+                        "value": {"integration_branch": false}
+                    }]}),
+                ],
+            )
+            .await?;
         let (home, _) = Home::with_history(&client).await?;
         let publisher = probe(&url, CLOSED);
         let policy = Scripted::new(Policy::Allow);
@@ -463,9 +482,14 @@ fn a_commit_is_linked_with_the_close_and_hidden_from_the_policy_facts() -> Resul
         ensure!(
             seen[0]["task"]["commits"] == recorded["commits"]
                 && seen[0]["facts"]["closure_intent"] == "explicit"
-                && ["candidate_commit_sha", "commit_shas"]
-                    .iter()
-                    .all(|fact| seen[0]["facts"].get(fact).is_none()),
+                && seen[0]["facts"]["project_policy"]["integration_branch"] == false
+                && [
+                    "candidate_commit_sha",
+                    "commit_shas",
+                    "integration_ancestry"
+                ]
+                .iter()
+                .all(|fact| seen[0]["facts"].get(fact).is_none()),
             "policy saw {}",
             seen[0]
         );

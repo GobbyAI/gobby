@@ -71,6 +71,17 @@ pub struct FenceCapture {
 }
 
 impl FenceCapture {
+    /// Returns the fence for this capture while it is the pool's current armed binding.
+    ///
+    /// The returned fence is for database checks. It does not admit effects after this
+    /// binding is revoked. Use `with_current_binding` for subsequent local admission.
+    pub fn write_fence_for(&self, pool: &Pool) -> Result<WriteFence, TransactionError> {
+        self.with_current_binding(pool, || match &self.binding {
+            Binding::Armed(fence) => Ok(fence.as_ref().clone()),
+            _ => Err(TransactionError::Unfenced),
+        })?
+    }
+
     /// Pin this pool's captured binding through one synchronous external effect.
     /// The caller must already hold the deployment fence. Keep the effect short and
     /// independent of the pool, since revocation and rebinding wait for it to finish.
@@ -88,7 +99,8 @@ impl FenceCapture {
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         if !matches!((&*current, &self.binding),
-            (Binding::Armed(active), Binding::Armed(bound)) if Arc::ptr_eq(active, bound))
+            (Binding::Armed(active), Binding::Armed(bound))
+                if Arc::ptr_eq(active, bound) && !bound.is_lost())
         {
             self.refused.store(true, Ordering::Release);
             return Err(StaleAuthority::revoked().into());
@@ -96,8 +108,55 @@ impl FenceCapture {
         Ok(effect())
     }
 
+    /// Long-lived workers must stop admitting writes after local revocation or a lost lease,
+    /// even when the database epoch has not advanced yet.
+    pub fn is_current(&self) -> bool {
+        match (&self.binding, self.slot.current()) {
+            (Binding::Dormant, Binding::Dormant) => true,
+            (Binding::Armed(original), Binding::Armed(current)) => {
+                Arc::ptr_eq(original, &current) && !original.is_lost()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the lease this capture is bound to was lost. A dormant or revoked binding, or a
+    /// rebind since, answers false.
+    pub fn authority_lost(&self) -> bool {
+        matches!(&self.binding, Binding::Armed(fence) if fence.is_lost())
+    }
+
     pub fn is_armed_for(&self, pool: &Pool) -> bool {
         Arc::ptr_eq(&self.slot, &pool.fence) && matches!(self.binding, Binding::Armed(_))
+    }
+
+    /// The epoch observed at admission, including on a superseded capture.
+    pub fn captured_epoch(&self) -> Option<i64> {
+        match &self.binding {
+            Binding::Armed(fence) => Some(fence.epoch()),
+            Binding::Dormant | Binding::Revoked => None,
+        }
+    }
+
+    /// Whether the pool still hands out the fence this capture holds: armed, its lease not lost,
+    /// and neither revoked nor rebound to another lease since.
+    pub fn is_current_for(&self, pool: &Pool) -> bool {
+        Arc::ptr_eq(&self.slot, &pool.fence)
+            && matches!(
+                (&self.binding, pool.fence.current()),
+                (Binding::Armed(captured), Binding::Armed(live))
+                    if *captured == live && !captured.is_lost() && !live.is_lost()
+            )
+    }
+
+    /// Whether both captures took the same armed binding of the same pool. A lease that was lost
+    /// and won again in between is another binding, whatever its epoch.
+    pub fn same_lease(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+            && matches!(
+                (&self.binding, &other.binding),
+                (Binding::Armed(mine), Binding::Armed(theirs)) if Arc::ptr_eq(mine, theirs)
+            )
     }
 
     /// Runs `work` with this capture in force: the captured pool's transactions inside it use
@@ -385,6 +444,18 @@ impl Pool {
         self.fence.set(Binding::Revoked);
     }
 
+    /// Whether the lease behind the binding a transaction opened now would use was lost. For an
+    /// effect no transaction guards; a dormant or revoked pool answers false.
+    pub fn authority_lost(&self) -> bool {
+        self.effective_capture().authority_lost()
+    }
+
+    /// The capture of this pool in force on this task, else a new one of its current binding:
+    /// what a transaction opened now runs under, for an effect that another task dispatches.
+    pub fn effective_capture(&self) -> FenceCapture {
+        FenceCapture::current_for(self).unwrap_or_else(|| self.capture_fence())
+    }
+
     /// This pool's current binding, for one request to keep through its handling.
     pub fn capture_fence(&self) -> FenceCapture {
         FenceCapture {
@@ -470,3 +541,76 @@ impl Pool {
 #[cfg(test)]
 #[path = "fence_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod write_fence_for_tests {
+    use super::*;
+    use crate::postgres_pool::PoolSettings;
+    use std::time::Duration;
+
+    fn pool() -> Pool {
+        Pool::build(
+            "postgresql://fixture@127.0.0.1:1/fixture",
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-capture-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("build lazy fixture pool")
+    }
+
+    #[test]
+    fn returns_the_current_armed_fence() {
+        let fence = WriteFence::new("deployment", 1);
+        let pool = pool().with_fence(fence.clone());
+        assert_eq!(pool.capture_fence().write_fence_for(&pool).unwrap(), fence);
+    }
+
+    #[test]
+    fn refuses_a_foreign_pool_with_the_same_fence() {
+        let fence = WriteFence::new("deployment", 1);
+        let original = pool().with_fence(fence.clone());
+        let foreign = pool().with_fence(fence);
+        assert!(matches!(
+            original.capture_fence().write_fence_for(&foreign),
+            Err(TransactionError::Unfenced)
+        ));
+    }
+
+    #[test]
+    fn refuses_a_dormant_capture_after_arming() {
+        let pool = pool();
+        let capture = pool.capture_fence();
+        pool.rebind_fence(WriteFence::new("deployment", 1));
+        assert!(matches!(
+            capture.write_fence_for(&pool),
+            Err(TransactionError::Unfenced)
+        ));
+    }
+
+    #[test]
+    fn refuses_a_revoked_binding() {
+        let pool = pool().with_fence(WriteFence::new("deployment", 1));
+        let capture = pool.capture_fence();
+        pool.revoke_fence();
+        assert!(matches!(
+            capture.write_fence_for(&pool),
+            Err(TransactionError::Stale(_))
+        ));
+        assert!(capture.refused());
+    }
+
+    #[test]
+    fn refuses_an_old_binding_with_identical_fence_values() {
+        let fence = WriteFence::new("deployment", 1);
+        let pool = pool().with_fence(fence.clone());
+        let capture = pool.capture_fence();
+        pool.rebind_fence(fence);
+        assert!(matches!(
+            capture.write_fence_for(&pool),
+            Err(TransactionError::Stale(_))
+        ));
+        assert!(capture.refused());
+    }
+}

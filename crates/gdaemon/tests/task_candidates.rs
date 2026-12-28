@@ -19,14 +19,25 @@ use gobby_core::family::{
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
+use gobby_daemon::mcp::task_close_candidate;
 use gobby_daemon::task_candidates::{
     TaskCandidateSeams, bind_task_candidates, task_write_fragments,
+};
+use gobby_tasks::closure::{
+    ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
 };
 use gobby_tasks::mcp::{compose, read_fragments};
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+
+#[cfg(unix)]
+#[path = "task_candidates/close_gateway.rs"]
+mod close_gateway;
+#[path = "task_candidates/landing_messages.rs"]
+mod landing_messages;
 
 const TASKS: &str = "gobby-tasks";
 const PROJECT: &str = "10000000-0000-4000-8000-000000027002";
@@ -298,6 +309,71 @@ fn the_assembly_lists_its_tools_where_python_does() -> Result<()> {
     assert!(
         services.get::<TaskCandidateSeams>().is_some(),
         "seams shared"
+    );
+    Ok(())
+}
+
+struct UnavailableClosePolicy;
+
+impl ClosureEvaluator for UnavailableClosePolicy {
+    fn evaluate<'a>(
+        &'a self,
+        _snapshot: &'a ClosureSnapshot,
+        _agent: &'a Value,
+        _rules: &'a [Value],
+    ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>> {
+        Box::pin(async { Err(ClosureEvaluationError::TimedOut) })
+    }
+}
+
+#[test]
+fn close_candidates_list_kept_tools_in_recorded_order() -> Result<()> {
+    let kept = [
+        "close_task",
+        "repair_closed_candidate",
+        "link_commit",
+        "unlink_commit",
+        "auto_link_commits",
+        "get_task_diff",
+        "record_attestation",
+        "list_attestations",
+    ];
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/tasks_mcp_list_tools_gobby_tasks.json"
+    ))?;
+    let recorded: Vec<&str> = recording["response"]["result"]["structuredContent"]["tools"]
+        .as_array()
+        .context("recorded Tasks descriptors")?
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| kept.contains(name))
+        .collect();
+    let pool = unconnected_pool()?;
+    let mut fragments = task_close_candidate::fragments(
+        Arc::clone(&pool),
+        Uuid::parse_str(MACHINE)?,
+        Arc::new(UnavailableClosePolicy),
+        None,
+    );
+    fragments.extend(read_fragments(pool));
+    let registry = ToolRegistry::new(compose(fragments))?;
+    let listed: Vec<&str> = registry.tools(TASKS).map(|tool| tool.name()).collect();
+    for retired in [
+        "record_closing_step",
+        "record_implementation_step",
+        "record_review_step",
+        "record_test_step",
+    ] {
+        assert!(!listed.contains(&retired), "retired descriptor: {retired}");
+    }
+    assert_eq!(recorded, kept, "expected kept descriptors from recording");
+    assert_eq!(
+        listed
+            .into_iter()
+            .filter(|name| kept.contains(name))
+            .collect::<Vec<_>>(),
+        recorded,
+        "complete dormant close and commit descriptor listing",
     );
     Ok(())
 }

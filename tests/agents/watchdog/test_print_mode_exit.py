@@ -39,8 +39,9 @@ def _exited_run(
     *,
     provider: str,
     disposition: TurnDisposition | None,
+    terminal_exited: bool = True,
 ) -> tuple[AgentLifecycleMonitor, LocalAgentRunManager, AgentRun]:
-    """A spawned run whose child answered, ended its turn as given, and exited."""
+    """A spawned run whose child answered and whose terminal may have exited."""
     parent = session_manager.register(
         external_id=f"print-parent-{uuid4()}",
         machine_id=LOCAL_MACHINE_ID,
@@ -86,7 +87,8 @@ def _exited_run(
         terminal_services=services,
     )
     monitor.set_session_coordinator(coordinator)
-    assert services.manager.mark_exited(run.terminal_id) is not None
+    if terminal_exited:
+        assert services.manager.mark_exited(run.terminal_id) is not None
     return monitor, runs, run
 
 
@@ -114,6 +116,42 @@ async def test_clean_print_exit_completes_with_the_answer(
     assert stored.result == ANSWER
     assert stored.error is None
     assert await monitor.check_unhealthy_agents() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_exited", [False, True])
+async def test_interactive_agy_turn_end_distinguishes_live_pane_from_death(
+    temp_db: HubDatabase,
+    session_manager: SessionManager,
+    sample_project: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_exited: bool,
+) -> None:
+    patch_local_machine_id(monkeypatch, LOCAL_MACHINE_ID)
+    monitor, runs, run = _exited_run(
+        temp_db,
+        session_manager,
+        sample_project["id"],
+        provider="agy",
+        disposition="completed",
+        terminal_exited=terminal_exited,
+    )
+    updated = runs.update_resume_metadata(
+        run.id, {"execution_mode": "interactive", "provider_cli_mode": "terminal"}
+    )
+    assert updated is not None and updated.is_interactive
+
+    assert await monitor.check_unhealthy_agents() == int(terminal_exited)
+
+    stored = runs.get(run.id)
+    assert stored is not None
+    if terminal_exited:
+        assert stored.status == "error"
+        assert stored.error is not None
+        assert stored.error.startswith("terminal session died unexpectedly")
+    else:
+        assert stored.status == "running"
+        assert stored.error is None
 
 
 @pytest.mark.asyncio

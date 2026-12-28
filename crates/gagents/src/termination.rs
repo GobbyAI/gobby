@@ -67,7 +67,7 @@ pub enum EndedRunOutcome {
     AlreadyTerminal {
         status: RunStatus,
     },
-    /// Another owner has recorded its decision, so it settles and delivers the run.
+    /// Another owner recorded a termination decision or a remote stop hold.
     OwnedByTerminator,
     /// The session is not the run's current session, so neither row nor waiter is touched.
     SessionNotBound,
@@ -208,7 +208,7 @@ async fn settle(
     if attempt.is_some_and(|attempt| attempt != read) {
         return Ok(EndedRunOutcome::AttemptChanged);
     }
-    if row.get(1) {
+    if row.get(1) || crate::remote_stop::run_workspace_held_in(tx, request.run_id).await? {
         return Ok(EndedRunOutcome::OwnedByTerminator);
     }
     let (status, error) = match request.action {
@@ -738,7 +738,7 @@ pub async fn settle_remote_prompt_delivery_failure(
     pool.fenced_transaction(None, async |tx| {
         let Some(row) = tx
             .query_opt(
-                "SELECT status, terminal_id, child_session_id FROM agent_runs
+                "SELECT status, terminal_id, child_session_id, id, machine_id FROM agent_runs
                  WHERE id = $1 AND machine_id = $2 FOR UPDATE",
                 &[&failure.run_id, &failure.machine_id],
             )
@@ -771,6 +771,17 @@ pub async fn settle_remote_prompt_delivery_failure(
         {
             return Ok(RemotePromptFailureOutcome::Ineligible);
         }
+        let terminal = terminal.as_ref().filter(|terminal| {
+            terminal.machine_id == failure.machine_id
+                && terminal.agent_run_id == Some(failure.run_id)
+                && matches!(terminal.state, State::Pending | State::Live)
+        });
+        if terminal_id.is_some() && terminal.is_none() {
+            return Ok(RemotePromptFailureOutcome::Ineligible);
+        }
+        if let Some(terminal) = terminal {
+            crate::remote_stop::hold_prompt_failure_in(tx, failure.run_id, terminal).await?;
+        }
         let ending = RunEnding {
             run_id: failure.run_id,
             terminal_id,
@@ -784,10 +795,8 @@ pub async fn settle_remote_prompt_delivery_failure(
             composed: None,
         };
         store_ending(tx, sessions, &ending).await?;
-        let terminal = terminal
-            .as_ref()
-            .filter(|terminal| matches!(terminal.state, State::Pending | State::Live))
-            .map(TerminalIncarnation::from);
+        crate::remote_stop::record_prompt_failure_in(tx, row.get(3), row.get(4)).await?;
+        let terminal = terminal.map(TerminalIncarnation::from);
         Ok(RemotePromptFailureOutcome::Settled { terminal })
     })
     .await

@@ -2,7 +2,7 @@
 //!
 //! The host mirrors `CompletionEventRegistry.wait`
 //! (`src/gobby/events/completion_registry.py:225-254`). Tests with a scripted reader run on a
-//! paused clock; tests over rows use an isolated migrated database and skip when
+//! paused clock; tests over rows use an isolated migrated database and fail when
 //! `DATABASE_URL` is unset.
 
 use std::future::Future;
@@ -26,6 +26,9 @@ use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
 use super::fixture_database::ready_database;
+
+#[path = "pipeline_wait_host/expansions.rs"]
+mod expansions;
 
 pub(crate) const PROJECT: Uuid = Uuid::from_u128(0x7a01);
 const OTHER_PROJECT: Uuid = Uuid::from_u128(0x7a02);

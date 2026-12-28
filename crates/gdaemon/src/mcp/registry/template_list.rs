@@ -148,7 +148,7 @@ fn requested(query: Option<&str>, headers: &HeaderMap) -> Requested {
 
 /// The first project header that is not blank, stripped, read as Starlette reads it (each
 /// byte one Latin-1 character).
-fn project_header(headers: &HeaderMap) -> Option<String> {
+pub(super) fn project_header(headers: &HeaderMap) -> Option<String> {
     ["x-gobby-caller-project-id", "x-gobby-project-id"]
         .into_iter()
         .filter_map(|name| headers.get(name))
@@ -249,7 +249,7 @@ async fn exists(pool: &Pool, project: Uuid) -> bool {
 
 /// The listing for `project`: its rows shadow same-named global rows, in code point order.
 /// `None` when the hub fails it.
-async fn list(pool: &Pool, project: Uuid) -> Option<Vec<Value>> {
+pub(super) async fn list(pool: &Pool, project: Uuid) -> Option<Vec<Value>> {
     let connection = pool.get().await.ok()?;
     let rows = connection
         .query(

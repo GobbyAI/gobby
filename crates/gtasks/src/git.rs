@@ -300,6 +300,80 @@ pub async fn registered_overlay_in(
     Ok(row.map(|row| row.try_get(0)).transpose()?)
 }
 
+/// A path conflict already refused by the edit or commit ownership guard.
+#[derive(Debug)]
+pub struct LivePathConflict {
+    pub task_id: String,
+    pub reference: String,
+    pub paths: String,
+}
+
+impl std::fmt::Display for LivePathConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Paths {paths} are live-attributed to {reference}; select {reference} with claim_task or finish that task before editing them.",
+            paths = self.paths,
+            reference = self.reference,
+        )
+    }
+}
+
+impl LivePathConflict {
+    /// Resolve guidance from the holder's registered checkout without affecting the refusal.
+    pub async fn message_in(
+        &self,
+        tx: &Transaction<'_>,
+        holder: &str,
+        checkout: &str,
+    ) -> Result<String, TransactionError> {
+        let spellings = overlay_spellings(checkout);
+        let row = tx
+            .query_opt(
+                "WITH owner_scope AS (
+                     SELECT s.machine_id, t.project_id, t.id AS owner_id
+                     FROM sessions s
+                     JOIN tasks t ON t.project_id = s.project_id
+                     WHERE s.id::text = $1 AND t.id::text = $2
+                 ), bindings AS (
+                     SELECT task_id FROM worktrees JOIN owner_scope USING (machine_id, project_id)
+                     WHERE worktree_path = ANY($3) AND status <> 'deleting'
+                     UNION ALL
+                     SELECT task_id FROM clones JOIN owner_scope USING (machine_id, project_id)
+                     WHERE clone_path = ANY($3) AND status <> 'cleanup'
+                 )
+                 SELECT (
+                     SELECT worktree_path FROM worktrees
+                     JOIN owner_scope USING (machine_id, project_id)
+                     WHERE task_id = owner_id AND status = 'active'
+                     ORDER BY created_at DESC, id LIMIT 1
+                 )
+                 FROM owner_scope
+                 WHERE (SELECT count(*) FROM bindings) = 1
+                   AND EXISTS (SELECT 1 FROM bindings WHERE task_id <> owner_id)",
+                &[&holder, &self.task_id, &spellings],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(self.to_string());
+        };
+        let reference = &self.reference;
+        let paths = &self.paths;
+        Ok(match row.try_get::<_, Option<String>>(0)? {
+            Some(path) => {
+                format!(
+                    "Paths {paths} are live-attributed to {reference}; edit them in {reference}'s worktree at {path}."
+                )
+            }
+            None => {
+                format!(
+                    "Paths {paths} are live-attributed to {reference}, which has no registered worktree; finish {reference} before editing them."
+                )
+            }
+        })
+    }
+}
+
 /// The canonical spelling of `overlay_path`, then its raw spelling when that differs.
 pub(crate) fn overlay_spellings(overlay_path: &str) -> Vec<String> {
     let mut candidates = Vec::new();

@@ -43,6 +43,8 @@ use crate::hook_execution::{
     allow, binding, codex_port, deny, hub_tool_call, run as run_door, session_text,
 };
 
+mod chat;
+
 /// Each CLI that sends a PreCompact, its hook name, and the trigger its own manual compact
 /// reports: Droid's reads `auto` (gingress adapters/droid.rs).
 const PRE: [(&str, &str, &str); 4] = [

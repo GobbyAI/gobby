@@ -8,8 +8,9 @@ use std::sync::{
 
 use anyhow::Context as _;
 use gobby_core::{
+    checkout_admission,
     hook_ledger::{EpochScope, Ledger},
-    postgres_pool::{FenceCapture, Pool},
+    postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
     route_family::BoxFut,
 };
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome, AdmittedDelivery};
@@ -337,6 +338,107 @@ pub(super) async fn event_row(
     }
 }
 
+enum CheckoutStart {
+    Unregistered,
+    Bound,
+    Refused,
+}
+
+pub(super) async fn admit_replayed_start(
+    pool: &Pool,
+    home: &std::path::Path,
+    row: &SessionRow,
+    envelope: &gobby_ingress::envelope::Envelope,
+) -> Result<(), AdapterExecutionError> {
+    let session_start =
+        gobby_ingress::adapters::capabilities::provider_capabilities(&envelope.source)
+            .and_then(|capabilities| capabilities.get_hook(&envelope.hook_type))
+            .is_some_and(|hook| hook.event_type == HookEventType::SessionStart.as_str());
+    if session_start
+        && let Some(path) = envelope.input_data["cwd"]
+            .as_str()
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .or(row.workspace_path.as_deref())
+    {
+        let checkout = pool
+            .transaction(None, async |tx| check_replayed_binding(tx, row, path).await)
+            .await
+            .map_err(|_| unavailable("checkout admission deferred for replay"))?;
+        if matches!(checkout, CheckoutStart::Refused) {
+            return Err(AdapterExecutionError::Failed {
+                message: "Managed checkout session is no longer bound for replay".to_owned(),
+            });
+        }
+        if matches!(checkout, CheckoutStart::Unregistered) {
+            let home = home.to_owned();
+            let path = std::path::PathBuf::from(path);
+            let managed = tokio::task::spawn_blocking(move || {
+                use gobby_core::deployment::resolve_user_path;
+
+                let root = resolve_user_path(&home);
+                let path = resolve_user_path(&path);
+                path.starts_with(root.join("worktrees")) || path.starts_with(root.join("clones"))
+            })
+            .await
+            .map_err(|_| unavailable("checkout admission deferred for replay"))?;
+            if managed {
+                return Err(AdapterExecutionError::Failed {
+                    message: "Managed checkout has no registration for replay".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn check_replayed_binding(
+    tx: &Transaction<'_>,
+    row: &SessionRow,
+    path: &str,
+) -> Result<CheckoutStart, checkout_admission::Error> {
+    use checkout_admission::Error;
+
+    let previously_bound = row.workspace_path.as_deref();
+    let Some(admitted) = checkout_admission::admit_matching_path(
+        tx,
+        row.machine_id,
+        row.project_id,
+        path,
+        previously_bound,
+    )
+    .await?
+    else {
+        return Ok(CheckoutStart::Unregistered);
+    };
+    // The no-op start writes no registration. Read the current session under the admission key.
+    let binding = tx
+        .query_opt(
+            "SELECT workspace_path, status FROM sessions
+             WHERE id=$1 AND machine_id=$2 AND project_id=$3 FOR SHARE",
+            &[&row.id, &row.machine_id, &row.project_id],
+        )
+        .await?
+        .ok_or(Error::Stale)?;
+    let status: Option<&str> = binding.try_get(1).map_err(TransactionError::from)?;
+    if status.is_some_and(|status| gobby_sessions::lineage::TERMINAL_STATUSES.contains(&status)) {
+        return Ok(CheckoutStart::Refused);
+    }
+    let bound = binding
+        .try_get::<_, Option<&str>>(0)
+        .map_err(TransactionError::from)?
+        .ok_or(Error::Stale)?;
+    if Some(bound) != previously_bound {
+        return Err(Error::Stale);
+    }
+    if !admitted.matches_path {
+        return Ok(CheckoutStart::Refused);
+    }
+    if !checkout_admission::occupied_by_session(tx, row.machine_id, row.id, bound).await? {
+        return Err(Error::Stale);
+    }
+    Ok(CheckoutStart::Bound)
+}
+
 pub(super) async fn prepare_receipt(
     port: &dyn ReceiptPreparation,
     request: Option<ReceiptRequest<'_>>,
@@ -406,7 +508,7 @@ async fn mailbox_caller_scope_refused_keeps_the_binding_changed_answer() {
                 scope: EpochScope::Local,
                 session_id: &id.to_string(),
                 envelope_id: "mailbox-refusal",
-                execution_num: None,
+                agy_turn_budget: None,
                 staged_effects: &effects,
                 skip_empty_receipt: false,
             },

@@ -48,16 +48,18 @@ impl StopControl {
     }
 
     /// Closes the session ends and waits for the held ones, until the committed stop's
-    /// [`Self::socket_cut`]. Without a committed stop the bound is the same share of a teardown
-    /// that starts now, and a stop committed meanwhile can only bring it forward. An end still
-    /// held at the bound is cut.
-    pub(crate) async fn settle_ends(&self) {
+    /// [`Self::socket_cut`]. Without a committed stop the process-exit owner supplies the cut
+    /// from its shared teardown deadline. A stop committed meanwhile can only bring it forward.
+    /// An end still held at the bound is cut.
+    pub(crate) async fn settle_ends(&self, uncommitted_cut: Option<Instant>) {
         self.0.ends.send_modify(|ends| ends.closed = true);
         let mut ends = self.0.ends.subscribe();
         let mut committed = self.exit_intent();
-        let mut bound = self
-            .socket_cut()
-            .unwrap_or_else(|| Instant::now() + (budget::TEARDOWN - budget::T4_SERVICES));
+        let mut bound = match (uncommitted_cut, self.socket_cut()) {
+            (Some(fallback), Some(committed)) => fallback.min(committed),
+            (Some(cut), None) | (None, Some(cut)) => cut,
+            (None, None) => Instant::now() + (budget::TEARDOWN - budget::T4_SERVICES),
+        };
         loop {
             tokio::select! { biased;
                 _ = ends.wait_for(|ends| ends.held == 0) => return,

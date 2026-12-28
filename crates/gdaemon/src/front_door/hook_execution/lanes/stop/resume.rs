@@ -21,7 +21,11 @@ use crate::hook_handlers::stop::WakeOutcome;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) struct WorkerResume<C> {
+    pool: Arc<Pool>,
     mailbox: Mailbox,
     ops: WorkerOps<C>,
 }
@@ -29,7 +33,8 @@ pub(super) struct WorkerResume<C> {
 impl<C> WorkerResume<C> {
     pub(super) fn new(pool: Arc<Pool>, ops: WorkerOps<C>) -> Self {
         Self {
-            mailbox: Mailbox::new(pool, Arc::new(NoMailboxWake)),
+            mailbox: Mailbox::new(Arc::clone(&pool), Arc::new(NoMailboxWake)),
+            pool,
             ops,
         }
     }
@@ -39,12 +44,16 @@ impl<C: WorkerChannel + Send + Sync + 'static> ProviderResumeWake for WorkerResu
     /// Logs nothing: the caller raises the seat's attention on a failure.
     fn resume<'a>(&'a self, resume: ProviderErrorResume<'a>) -> BoxFut<'a, WakeOutcome> {
         Box::pin(async move {
-            let queued = self.mailbox.write_provider_error_resume(resume).await;
+            let capture = self.pool.effective_capture();
+            let queued = capture
+                .clone()
+                .scope(self.mailbox.write_provider_error_resume(resume))
+                .await;
             if !matches!(queued, Ok(Some(_))) {
                 return WakeOutcome::Failed;
             }
-            let Ok(outcomes) = dispatch_live_wakes(&self.ops, &[resume.session_id], false).await
-            else {
+            let ops = self.ops.with_capture(Some(capture));
+            let Ok(outcomes) = dispatch_live_wakes(&ops, &[resume.session_id], false).await else {
                 return WakeOutcome::Failed;
             };
             let Some(outcome) = outcomes.first() else {

@@ -2634,6 +2634,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 50,
+      "description": "Maximum milliseconds to wait for native shell output to close after stopping",
+      "key": "cron.shell_pipe_drain_grace_ms",
+      "machineExport": false,
+      "namespace": "cron",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 120,
       "description": "Additional grace before running cron records are considered stale",
       "key": "cron.stale_run_grace_seconds",
@@ -3538,6 +3550,66 @@
       "namespace": "hooks",
       "secrecy": "none",
       "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 10.0,
+      "description": "Seconds a printed Codex window code may link its thread to a pane after it was made. Python does not read it.",
+      "key": "hooks.codex_window_code_lifetime_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 3,
+      "description": "Failed links in a row after which a Codex thread gets no window code until it starts again. Python does not read it.",
+      "key": "hooks.codex_window_failed_proofs",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 4,
+      "description": "Panes read at once while the daemon looks for a Codex window code. Python does not read it.",
+      "key": "hooks.codex_window_panes_at_once",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 400,
+      "description": "Lines read from the end of each pane while the daemon looks for a Codex window code. Python does not read it.",
+      "key": "hooks.codex_window_screen_lines",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 2.0,
+      "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it.",
+      "key": "hooks.codex_window_search_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
       "visibility": "public"
     },
     {
@@ -6018,6 +6090,30 @@
       "namespace": "terminal_host",
       "secrecy": "none",
       "type": "string",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 4000,
+      "description": "Maximum milliseconds the mailbox waits for wake dispatch, including preparation. A write already in flight keeps ownership until acknowledgement settles.",
+      "key": "terminal_host.wake_dispatch_timeout_ms",
+      "machineExport": false,
+      "namespace": "terminal_host",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 6.0,
+      "description": "Control write admission and acknowledgement budgets in seconds. The acknowledgement budget also includes the batch's longest scheduled delay.",
+      "key": "terminal_host.write_ack_timeout_seconds",
+      "machineExport": false,
+      "namespace": "terminal_host",
+      "secrecy": "none",
+      "type": "number",
       "visibility": "public"
     },
     {

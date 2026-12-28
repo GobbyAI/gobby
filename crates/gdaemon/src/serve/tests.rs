@@ -9,6 +9,11 @@ use gobby_core::family::Extensions;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
+#[cfg(unix)]
+mod stop_confirmation;
+#[cfg(unix)]
+mod summary_cli;
+
 mod serving_owner {
     mod switch_routes;
 
@@ -28,7 +33,7 @@ mod serving_owner {
     };
     use gobby_test_support::{
         database::start_migrated_run_database,
-        hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
+        hub_guard::{check_test_hub, database_url_for_tests},
     };
     use uuid::Uuid;
 
@@ -71,15 +76,8 @@ mod serving_owner {
         }
     }
 
-    fn with_hub(test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => {
-                tracing::debug!("skipped serving owner test: DATABASE_URL is not set");
-                return;
-            }
-            Err(error) => panic!("{error}"),
-        };
+    pub(super) fn with_hub(test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
+        let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("DATABASE_URL names the isolated test hub");
         let identity = schema_identity();

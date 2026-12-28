@@ -164,6 +164,14 @@ pub(super) async fn release_composer<S: SessionsHost>(
             "Terminal manager not available",
         );
     };
+    release_from_http(&parts, &session_id, owner).await
+}
+
+async fn release_from_http(
+    parts: &Parts,
+    session_id: &str,
+    owner: &crate::composer::ComposerReleasePort,
+) -> Response<Body> {
     // Python reads the caller from this header, stripped, before the ledger sees it.
     let caller = parts
         .headers
@@ -171,10 +179,14 @@ pub(super) async fn release_composer<S: SessionsHost>(
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|caller| !caller.is_empty());
-    if is_self_release(caller, &session_id) {
+    if is_self_release(caller, session_id) {
         return detail(StatusCode::FORBIDDEN, SELF_RELEASE);
     }
-    match owner.0.release(&session_id, caller).await {
+    match owner
+        .0
+        .release_as_operator(crate::composer::ComposerOperator(()), session_id, caller)
+        .await
+    {
         Ok(terminal_id) => json_response(
             StatusCode::OK,
             &json!({
@@ -189,5 +201,89 @@ pub(super) async fn release_composer<S: SessionsHost>(
             };
             detail(status, error.message())
         }
+    }
+}
+
+#[cfg(test)]
+mod composer_release_tests {
+    use super::*;
+    use crate::composer::{ComposerRelease, ComposerReleasePort, VerifiedComposerCaller};
+    use gobby_core::admission::{Admission, AgentClaims, Caller};
+    use gobby_core::domain_error::DomainError;
+    use gobby_core::route_family::BoxFut;
+    use std::sync::Arc;
+
+    const CALLER: &str = "26000000-0000-4000-8000-000000000004";
+    const TARGET: &str = "26000000-0000-4000-8000-000000000005";
+
+    struct Owner;
+
+    impl ComposerRelease for Owner {
+        fn release<'a>(
+            &'a self,
+            session_id: &'a str,
+            caller_session_id: Option<&'a str>,
+        ) -> BoxFut<'a, Result<String, DomainError>> {
+            assert_eq!(session_id, TARGET);
+            assert_ne!(caller_session_id, Some(TARGET));
+            Box::pin(async { Ok("fixture-terminal".into()) })
+        }
+
+        fn release_verified<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _caller_session_id: Option<&'a str>,
+            verified: Option<VerifiedComposerCaller>,
+        ) -> BoxFut<'a, Result<String, DomainError>> {
+            assert!(verified.is_none(), "HTTP header cannot supply a principal");
+            Box::pin(async { Err(DomainError::new(DomainErrorClass::Forbidden, "unverified")) })
+        }
+    }
+
+    fn request(caller: Caller) -> Parts {
+        Request::builder()
+            .extension(Admission::Admitted(caller))
+            .header("x-gobby-session-id", CALLER)
+            .body(Body::empty())
+            .expect("fixture request")
+            .into_parts()
+            .0
+    }
+
+    #[tokio::test]
+    async fn operator_release_uses_http_admission_and_the_header_only_vetoes_self_release() {
+        let mut parts = request(Caller::ApiKey {
+            user_id: "fixture".into(),
+            machine_id: "fixture".into(),
+            key_id: "fixture".into(),
+        });
+        assert!(refused(&parts).is_none());
+        let owner = ComposerReleasePort(Arc::new(Owner));
+        assert_eq!(
+            release_from_http(&parts, CALLER, &owner).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let with_header = release_from_http(&parts, TARGET, &owner).await.status();
+        parts.headers.remove("x-gobby-session-id");
+        let sessionless = release_from_http(&parts, TARGET, &owner).await.status();
+        assert_eq!((with_header, sessionless), (StatusCode::OK, StatusCode::OK));
+    }
+
+    #[test]
+    fn agent_credentials_remain_outside_http_control_admission() {
+        let parts = request(Caller::Agent(AgentClaims {
+            kind: "session".into(),
+            session_id: CALLER.into(),
+            project_id: "fixture".into(),
+            machine_id: "fixture".into(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 1,
+            exp: 2,
+        }));
+        assert_eq!(
+            refused(&parts).expect("agent route refusal").status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 }

@@ -58,8 +58,8 @@ async fn rejects_short_audio_before_engine_work() {
         ("audio/ogg", 200),
     ] {
         for (length, expected) in [
-            (minimum - 1, SttError::InvalidAudio),
-            (minimum, SttError::Unavailable),
+            (minimum - 1, "speech-to-text audio is too short"),
+            (minimum, "speech-to-text engine unavailable"),
         ] {
             let result = engine
                 .transcribe(TranscribeRequest {
@@ -71,7 +71,11 @@ async fn rejects_short_audio_before_engine_work() {
                     deadline: Instant::now() + Duration::from_secs(30),
                 })
                 .await;
-            assert_eq!(result.err(), Some(expected), "{mime_type}, {length} bytes");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                expected,
+                "{mime_type}, {length} bytes"
+            );
         }
     }
     assert!(!home.exists(), "these requests must not create model state");

@@ -24,20 +24,41 @@ struct Reclassify(Arc<RecoveryDriver>);
 
 impl NativeStep for Reclassify {
     fn run(&self, _stop: NativeStop) -> NativeFuture {
-        Box::pin(async {
-            NativeOutcome {
-                ok: false,
-                error: Some("agent reclassification requires a worker exchange".to_owned()),
-                next_delay: None,
-                count: None,
+        let recovery = Arc::clone(&self.0);
+        Box::pin(async move {
+            if !recovery.owns_native_agent_reconciliation() {
+                return NativeOutcome {
+                    ok: false,
+                    error: Some("agent reclassification requires a worker exchange".to_owned()),
+                    next_delay: None,
+                    count: None,
+                };
+            }
+            match recovery.reclassify_native_fenced_runs().await {
+                Ok(count) => NativeOutcome {
+                    ok: true,
+                    error: None,
+                    next_delay: None,
+                    count: Some(count),
+                },
+                Err(_) => NativeOutcome {
+                    ok: false,
+                    error: Some("native agent reclassification could not finish".to_owned()),
+                    next_delay: None,
+                    count: None,
+                },
             }
         })
     }
 }
 
 impl WorkerStep for Reclassify {
-    fn run_for_worker(&self, _stop: NativeStop, worker: &dyn WorkerPort) -> NativeFuture {
-        worker.reclassify_fenced_runs(Arc::clone(&self.0))
+    fn run_for_worker(&self, stop: NativeStop, worker: &dyn WorkerPort) -> NativeFuture {
+        if self.0.owns_native_agent_reconciliation() {
+            self.run(stop)
+        } else {
+            worker.reclassify_fenced_runs(Arc::clone(&self.0))
+        }
     }
 }
 

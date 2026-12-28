@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:93c42922fbf85988cdbd860cc27cbc2588582605"
+    "head:4ae22d0900519e7c3ee5f3cb409248c3d2079aa5"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -336,6 +336,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {
@@ -652,6 +653,11 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_window_code_lifetime_seconds": 10.0,
+          "codex_window_failed_proofs": 3,
+          "codex_window_panes_at_once": 4,
+          "codex_window_screen_lines": 400,
+          "codex_window_search_seconds": 2.0,
           "compact_ghost_wait_seconds": 5.0,
           "grok_pending_message_selection": 16,
           "inline_mcp_credential_ttl_seconds": 30,
@@ -991,7 +997,9 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@pattern@"
+          "socket_dir": "@pattern@",
+          "wake_dispatch_timeout_ms": 4000,
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,
@@ -1525,6 +1533,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {
@@ -1841,6 +1850,11 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_window_code_lifetime_seconds": 10.0,
+          "codex_window_failed_proofs": 3,
+          "codex_window_panes_at_once": 4,
+          "codex_window_screen_lines": 400,
+          "codex_window_search_seconds": 2.0,
           "compact_ghost_wait_seconds": 5.0,
           "grok_pending_message_selection": 16,
           "inline_mcp_credential_ttl_seconds": 30,
@@ -2180,7 +2194,9 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@pattern@"
+          "socket_dir": "@pattern@",
+          "wake_dispatch_timeout_ms": 4000,
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,

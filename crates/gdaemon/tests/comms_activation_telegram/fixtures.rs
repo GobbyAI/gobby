@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::LiveConfig;
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_chat::ws_turn::{
@@ -19,7 +20,7 @@ use gobby_comms::adapter::{
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, QuestionRoute,
+    OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::polling::InboundSink;
@@ -38,7 +39,7 @@ use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::comms_activation::telegram::{TelegramChatInputs, TelegramChatPolicy};
-use gobby_daemon::comms_activation::{CommsActivation, NativeCommsInputs};
+use gobby_daemon::comms_activation::{CommsActions, CommsActivation, NativeCommsInputs};
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Map, Value, json};
@@ -116,7 +117,7 @@ impl Rig {
         let inputs = NativeCommsInputs {
             pool: pool.clone(),
             machine_id: machine,
-            actions: actions.clone(),
+            actions: CommsActions::Supplied(actions.clone()),
             adapters: Arc::new(QueueFactory(Mutex::new(adapters.into_iter().collect()))),
             secrets: Arc::new(SecretStore::new(pool.clone(), home.path().to_owned())),
         };
@@ -396,8 +397,12 @@ impl InboundComms for Actions {
         &'a self,
         _: &'a ChannelConfig,
         _: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
-        Box::pin(async { Ok(None) })
+    ) -> InboundCall<'a, OperatorTarget> {
+        Box::pin(async { Ok(OperatorTarget::Nobody) })
+    }
+
+    fn claim_offline_notice<'a>(&'a self, _: Uuid, _: &'a str, _: Uuid) -> InboundCall<'a, bool> {
+        unreachable!("no offline operator target")
     }
     fn recover_operator_messages(&self, _: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {
         unreachable!("the composed store owns operator message lookup")
@@ -624,7 +629,10 @@ impl ActionComms for ActionHost {
                 )
                 .await
                 .map_err(StoreError::from)?;
-            Ok(MailboxReceipt::default())
+            Ok(MailboxReceipt {
+                recipient: delivery.target_session_id,
+                wake_results: Vec::new(),
+            })
         })
     }
 
@@ -713,23 +721,29 @@ impl TelegramChatPolicy for ChatProbe {
 }
 
 impl TurnHost for ChatProbe {
-    fn resolve(&self, conversation: &str, _: Option<&str>) -> Option<TurnIdentity> {
-        self.targets.get(conversation).cloned()
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move { Ok(self.targets.get(conversation).cloned()) })
     }
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
-        self.turns.lock().unwrap().push(request.target.clone());
-        Ok(TurnSession {
-            config: LiveConfig {
-                provider: Some("codex".into()),
-                ..LiveConfig::default()
-            },
-            message_id: "fixture-chat-message".into(),
-            session_ref: "#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            self.turns.lock().unwrap().push(request.target.clone());
+            Ok(TurnSession {
+                config: LiveConfig {
+                    provider: Some("codex".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: "fixture-chat-message".into(),
+                session_ref: "#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -737,19 +751,23 @@ impl TurnHost for ChatProbe {
         &'a self,
         _: &'a TurnRequest,
         _: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async {
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-chat-sdk".into(),
                 tool_calls_count: 0,
                 usage: None,
+                context_window: None,
+                duration_ms: None,
             })
         })
     }
 
-    fn end(&self, target: &TurnIdentity, _: TurnEnd) -> Result<(), String> {
-        self.resets.lock().unwrap().push(target.clone());
-        Ok(())
+    fn end<'a>(&'a self, target: &'a TurnIdentity, _: TurnEnd) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.resets.lock().unwrap().push(target.clone());
+            Ok(())
+        })
     }
 
     fn live_model(&self, target: &TurnIdentity) -> Option<String> {
@@ -786,7 +804,10 @@ pub(super) struct CallbackPolicy {
 }
 
 impl CallbackAdmission for CallbackPolicy {
-    fn admit<'a>(&'a self, candidate: &'a CallbackCandidate) -> BoxFut<'a, Option<CallbackGrant>> {
+    fn admit<'a>(
+        &'a self,
+        candidate: &'a CallbackCandidate,
+    ) -> BoxFut<'a, Result<Option<CallbackGrant>, StoreError>> {
         Box::pin(async move {
             if candidate.channel_id != self.channel
                 || candidate.sender_id != CHAT
@@ -794,18 +815,18 @@ impl CallbackAdmission for CallbackPolicy {
                 || candidate.message_id != CALLBACK_MESSAGE.to_string()
                 || candidate.source_id.as_ref() != self.source.get()
             {
-                return None;
+                return Ok(None);
             }
             match candidate.action.as_deref() {
                 Some("ask_user_question") if candidate.session_id == Some(self.session) => {
                     let pool = self.pool.get().expect("callback fixture pool");
                     if !callback_session_is_live(pool, self.session).await {
-                        return None;
+                        return Ok(None);
                     }
                 }
                 Some("agent_target")
                     if candidate.session_id.is_none() && candidate.topic_id.is_none() => {}
-                _ => return None,
+                _ => return Ok(None),
             }
             let generation = self.generation.load(Ordering::Acquire);
             let gate = self.gate.lock().unwrap().take();
@@ -813,7 +834,7 @@ impl CallbackAdmission for CallbackPolicy {
                 entered.notify_one();
                 release.notified().await;
             }
-            Some(CallbackGrant(generation))
+            Ok(Some(CallbackGrant(generation)))
         })
     }
 

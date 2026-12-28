@@ -18,7 +18,11 @@ setup = 'gclient-test-gterm'
 command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "acp-client,fake-child", "GOBBY_TEST_CHILD_FIXTURE=child_tree_fixture", "GOBBY_TEST_ACP_SUPERVISOR=acp_supervisor_fixture", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
 
 [[profile.default.scripts]]
-filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire))'
+filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | binary(acp_clients_wire) | test(child::unix::owned::tests::watchdog_))'
+setup = 'gcore-child-fixtures'
+
+[[profile.default.scripts]]
+filter = 'package(gobby-chat) & (test(hosts::acp::tests::) | test(hosts::tests::acp::) | test(acp_lifecycle::storage::tests::native::))'
 setup = 'gcore-child-fixtures'
 
 [scripts.setup.gai-fake-child]
@@ -28,11 +32,19 @@ command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py
 filter = 'package(gobby-ai) & (binary(cli_adapters) | binary(claude_initialize) | binary(cli_isolation) | binary(codex_images) | binary(cli_reasoning))'
 setup = 'gai-fake-child'
 
+[scripts.setup.gchat-fake-child]
+command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-chat", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
+
+[[profile.default.scripts]]
+filter = 'package(gobby-chat) & (test(hosts::agy::tests::) | test(hosts::droid::tests::))'
+setup = 'gchat-fake-child'
+
 # The isolation tests read a synthetic home (a fresh owner-only directory), a sentinel agent
-# token, a sentinel endpoint credential and a sentinel inherited provider credential from their
-# environment, since the crate forbids unsafe and so cannot set its own.
+# token, a sentinel endpoint credential, sentinel database addresses and a sentinel inherited
+# provider credential from their environment, since the crate forbids unsafe and so cannot set
+# its own.
 [scripts.setup.gai-cli-isolation-env]
-command = ["sh", "-c", 'home=$(mktemp -d -t gai-cli-home-XXXXXX) && printf "HOME=%s\nGOBBY_AGENT_API_TOKEN=synthetic-agent-token-0001\nGOBBY_CODEX_ENDPOINT_API_KEY=synthetic-daemon-endpoint-value-0001\nSYNTHETIC_PROVIDER_API_KEY=synthetic-inherited-provider-value-0001\nCLAUDECODE=1\n" "$home" >> "$NEXTEST_ENV"']
+command = ["sh", "-c", 'home=$(mktemp -d -t gai-cli-home-XXXXXX) && printf "HOME=%s\nGOBBY_AGENT_API_TOKEN=synthetic-agent-token-0001\nGOBBY_CODEX_ENDPOINT_API_KEY=synthetic-daemon-endpoint-value-0001\nDATABASE_URL=fixture-only\nGCODE_DATABASE_URL=fixture-only\nGOBBY_POSTGRES_DSN=fixture-only\nGOBBY_DATABASE_URL=fixture-only\nSYNTHETIC_PROVIDER_API_KEY=synthetic-inherited-provider-value-0001\nCLAUDECODE=1\n" "$home" >> "$NEXTEST_ENV"']
 
 [[profile.default.scripts]]
 filter = 'package(gobby-ai) & (binary(claude_initialize) | binary(cli_isolation))'
@@ -278,7 +290,7 @@ test-group = 'serial-db'
 command = ["cargo", "build", "-p", "gobby-terminal", "--features", "vt-engine", "--bin", "gterm"]
 
 [scripts.setup.gdaemon-test-prereqs]
-command = ["cargo", "build", "-p", "gobby-daemon", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "rust_runner_serve_fixture"]
+command = ["cargo", "build", "-p", "gobby-daemon", "--features", "memory-recovery-fixture", "--example", "backend_supervisor_fixture", "--example", "no_worker_serve_fixture", "--example", "rust_runner_serve_fixture"]
 
 [[profile.default.scripts]]
 filter = '''package(gobby-daemon) & binary(suite) & (
@@ -292,6 +304,17 @@ filter = '''package(gobby-daemon) & binary(suite) & (
     test(/^service_lifecycle::/)
 )'''
 setup = ['gdaemon-test-gterm', 'gdaemon-test-prereqs']
+
+# These daemon fixtures launch the candidate ghook executable as a subprocess.
+[scripts.setup.gdaemon-test-ghook]
+command = ["cargo", "build", "--locked", "-p", "gobby-hooks", "--bin", "ghook"]
+
+[[profile.default.scripts]]
+filter = '''package(gobby-daemon) & binary(suite) & (
+    test(=full_daemon::codex_window::a_prompt_links_its_window_among_real_panes) |
+    test(=service_drain::stop_restart::native_stop_refuses_live_tool_decisions_on_spawned_and_unspawned_seats)
+)'''
+setup = 'gdaemon-test-ghook'
 
 # Build gmcp before the stdio tests start their timeout or take the target lock.
 [scripts.setup.gdaemon-test-gmcp]

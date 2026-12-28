@@ -325,6 +325,11 @@ impl<R: WorktreeServices, I: ProviderHookInstaller> WorktreePorts for NativeWork
         blocking(|| local.remove_checkout(request))
     }
 
+    async fn remove_via_admission(&self, request: &RemoveCheckout<'_>) -> Option<Effect<()>> {
+        let scope = self.scope?;
+        blocking(|| self.registry.remove_via_admission(scope.owner, request))
+    }
+
     async fn wait_for_checkout(&self, project: &CreateProject, name: &str) -> Effect<()> {
         let scope = self.scope.ok_or_else(unavailable)?;
         let path = self.create_path(project, name);

@@ -20,7 +20,7 @@ use gobby_core::route_family::{BoxFut, RouteFamily};
 use serde_json::json;
 
 use crate::config::json_response;
-use crate::grant::internal;
+use crate::grant::{internal, internal_with_class};
 use crate::signed;
 
 const NONCE_PATH: &str = "/api/runtime/signed-request/nonce";
@@ -208,7 +208,9 @@ fn invalid(
     // A NaN or infinite input has no JSON form, so Python's response fails too.
     let body = match dumps(&document, HTTP) {
         Ok(body) => body,
-        Err(error) => return Box::new(internal(error)),
+        Err(error) => {
+            return Box::new(internal_with_class(format_args!("JSON encoding {error:?}")));
+        }
     };
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;

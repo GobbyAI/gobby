@@ -114,8 +114,12 @@ how the system behaves so you can work with it instead of being surprised by it.
     stranded between its text and its Enter: the next wake presses that Enter alone.
     A blocked composer raises an attention item that names the
     seat and the reason; a submit or `release_composer` clears it. The one handoff
-    exception is the `get_handoff` continuation of an awaiting-handoff terminal with a
-    confirmed compact boundary and an empty composer. Otherwise `project` fanout stays
+    exception is the first `get_handoff` continuation of an awaiting-handoff terminal with a
+    confirmed compact boundary. It wipes a tracked draft, stale daemon text, or a composer
+    blocked by a gap, interrupt, or cursor or control input before typing the pull prompt.
+    An exact held pull prompt takes Enter alone. Untracked or unbound panes, a foreign
+    foreground process, active input or approval waits, and later attempts do not get a wipe.
+    Otherwise `project` fanout stays
     queued without live wakes, and `wake=false` queues any target without a live wake.
     Use one targetless `project` send for repository coordination and `global` for
     machine-local coordination across projects. The daemon sends restart and cutover
@@ -231,6 +235,16 @@ alone. `cutover` also refuses to build from uncommitted schema inputs unless
 `--allow-dirty` is passed.
 
 ## Testing
+
+Run the setup check from the worktree root before every test run. It defines the
+required preflight for a valid test setup and prints a repair for each failure.
+
+    uv run --no-project --offline --no-python-downloads python -I -B scripts/test_setup_check.py python
+
+Use `rust` for Rust without a hub, or `rust-db` for Rust with an isolated hub.
+The preflight checks the recorded HTTP handshake's schema identity. For Python
+it also checks the locked environment and native executable presence. Backup
+replay fixtures lack a schema stamp, and native executables lack a commit stamp.
 
 Before every `gobby cutover`, start the isolated test hub and set
 `GOBBY_SCHEMA_TEST_DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test`.

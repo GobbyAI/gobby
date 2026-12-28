@@ -1,7 +1,6 @@
 //! Full-daemon harness tests: this checkout's gdaemon
 //! and Python worker on a per-run database of the isolated test hub. When `DATABASE_URL` is
-//! unset, older database-backed cases print a skip line and return. The `rust_runner_periodic`
-//! cases panic because they require the hub.
+//! unset, the database-backed cases fail.
 
 use std::fs;
 #[cfg(unix)]
@@ -17,7 +16,7 @@ use gobby_test_support::corpus_v2::{load_all_cases, load_manifest};
 use gobby_test_support::database::{create_database, database_exists};
 use gobby_test_support::full_daemon::{
     FullDaemon, FullDaemonError, SeedContext, TeardownStep, pid_alive, processes_in_run,
-    test_hub_url_or_skip,
+    required_test_hub_url,
 };
 #[cfg(unix)]
 use gobby_test_support::http_sender::post_json;
@@ -35,6 +34,14 @@ use tokio_tungstenite::{
 
 #[cfg(unix)]
 use super::common::rust_serve;
+
+#[cfg(unix)]
+#[path = "full_daemon/codex_window.rs"]
+mod codex_window;
+
+#[cfg(unix)]
+#[path = "full_daemon/lease_loss.rs"]
+mod lease_loss;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -60,9 +67,9 @@ const DORMANCY_CASES: [&str; 13] = [
     "hooks_execute_bad_schema",
 ];
 
-/// The test hub URL from the process environment, or `None` after printing the skip line.
+/// The test hub URL from the process environment. Always `Some`: a missing hub panics.
 fn test_hub() -> Option<String> {
-    test_hub_url_or_skip(&|name| std::env::var(name).ok())
+    Some(required_test_hub_url())
 }
 
 /// The e2e fixture's database state, applied to the run database outside pytest: the canonical
@@ -250,15 +257,6 @@ fn verdict(url: &str, profile: Option<&Path>) -> String {
         },
         Err(error) => format!("refuse:{}", error.rule),
     }
-}
-
-#[test]
-fn unset_database_url_prints_the_skip_line_and_returns() {
-    assert_eq!(test_hub_url_or_skip(&|_| None), None);
-    assert_eq!(
-        gobby_test_support::full_daemon::SKIP_LINE,
-        "skipped: DATABASE_URL is unset (P0-HARNESS needs the isolated test hub)"
-    );
 }
 
 #[test]
@@ -470,6 +468,8 @@ fn failed_start_stops_a_worker_recorded_before_gdaemon_died() {
 /// all three.
 #[test]
 fn owner_death_tears_down_the_daemon_groups() {
+    use std::os::unix::process::CommandExt;
+
     // test-quality: allow SLEEP_IN_TEST -- a poll interval inside a deadline loop that waits for other processes to exit
     let Some(_) = test_hub() else {
         return;
@@ -489,6 +489,13 @@ fn owner_death_tears_down_the_daemon_groups() {
         // Exit without teardown or Drop: the owner's death is what the watchdog must survive.
         std::process::exit(0);
     }
+    let mut unrelated = Stray(
+        Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .expect("spawn a process in a separate group"),
+    );
     let output = Command::new(std::env::current_exe().expect("this test binary"))
         .arg("owner_death_tears_down_the_daemon_groups")
         .arg("--nocapture")
@@ -516,10 +523,18 @@ fn owner_death_tears_down_the_daemon_groups() {
         .map(PathBuf::from)
         .expect("the owner reports its run root");
     let deadline = Instant::now() + Duration::from_secs(15);
-    while [daemon, worker, host].iter().any(|&pid| pid_alive(pid)) && Instant::now() < deadline {
+    let groups_live = || {
+        process_rows()
+            .into_iter()
+            .any(|(pid, _, group, _)| [daemon, worker].contains(&group) && pid_alive(pid))
+    };
+    while ([daemon, worker, host].iter().any(|&pid| pid_alive(pid)) || groups_live())
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(100));
     }
     let survivors = processes_in_run(&root, &[daemon, worker, host]);
+    let watchdog_log = fs::read_to_string(root.join("watchdog.stderr")).unwrap_or_default();
     // The run root is left by the owner's death, so the test removes it once the check has run.
     let _ = fs::remove_dir_all(&root);
     for (name, pid) in [
@@ -527,11 +542,26 @@ fn owner_death_tears_down_the_daemon_groups() {
         ("worker", worker),
         ("gterm host", host),
     ] {
-        assert!(!pid_alive(pid), "the {name} (pid {pid}) outlived its owner");
+        assert!(
+            !pid_alive(pid),
+            "the {name} (pid {pid}) outlived its owner: {watchdog_log}"
+        );
     }
     assert!(
         survivors.is_empty(),
         "processes of the run outlived its owner: {survivors:?}"
+    );
+    assert!(
+        !groups_live(),
+        "the daemon and worker groups must both exit"
+    );
+    assert!(
+        unrelated
+            .0
+            .try_wait()
+            .expect("inspect the unrelated process")
+            .is_none(),
+        "the watchdog must leave the unrelated group alive"
     );
 }
 
@@ -626,8 +656,8 @@ fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
     true
 }
 
-fn admission(daemon: &FullDaemon) -> Option<Value> {
-    let body = agent()
+fn health(daemon: &FullDaemon) -> Option<Value> {
+    agent()
         .get(&format!("{}/api/health", daemon.front_door()))
         .set(
             "Authorization",
@@ -635,8 +665,11 @@ fn admission(daemon: &FullDaemon) -> Option<Value> {
         )
         .call()
         .ok()
-        .and_then(|response| response.into_json::<Value>().ok())?;
-    body["gdaemon"].get("admission").cloned()
+        .and_then(|response| response.into_json::<Value>().ok())
+}
+
+fn admission(daemon: &FullDaemon) -> Option<Value> {
+    health(daemon)?["gdaemon"].get("admission").cloned()
 }
 
 /// Whether `/api/health` reports an open generation. Only a Rust-mode serve reports one.
@@ -813,10 +846,19 @@ fn default_terminal_ws_creates_and_kills_a_web_shell() {
     assert!(!report.processes_alive_at_drop);
 }
 
+#[cfg(unix)]
 #[test]
 fn default_terminal_ws_proxies_a_detached_hosts_first_frame() {
     let Some(_url) = test_hub() else { return };
-    let daemon = start_daemon().expect("the full daemon starts");
+    let shell_path = tempfile::tempdir().expect("make the restricted shell search path");
+    std::os::unix::fs::symlink("/bin/sh", shell_path.path().join("sh"))
+        .expect("make sh available on the restricted search path");
+    let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .seed(python_seed)
+        .path_prefix(shell_path.path())
+        .backend_script("tests/e2e/restricted_pane_path_bootstrap.py")
+        .start()
+        .expect("the full daemon starts with a shell search path that omits zsh");
     assert!(wait_for(|| admission_open(&daemon)), "admission opens");
     let host_pid = daemon
         .terminal_host_pid()
@@ -846,6 +888,29 @@ fn default_terminal_ws_proxies_a_detached_hosts_first_frame() {
             .expect("the terminal websocket answers")
             .expect("the websocket upgrades");
             terminal_ws_frame(&mut socket, "connection_established", None).await;
+
+            let control = json!({
+                "type": "terminal_create",
+                "request_id": "explicit-shell",
+                "project_id": PROJECT_ID,
+                "rows": 24,
+                "cols": 80,
+                "command": ["/bin/sh"],
+            });
+            socket
+                .send(Message::Text(control.to_string().into()))
+                .await
+                .expect("request the explicit shell on the same host");
+            let control = terminal_ws_frame(
+                &mut socket,
+                "terminal_create_result",
+                Some("explicit-shell"),
+            )
+            .await;
+            assert_eq!(control["success"], true, "explicit shell: {control}");
+            assert_eq!(control["backend"], "native");
+            assert!(control["terminal_id"].is_string());
+            eprintln!("restricted worker PATH: explicit shell reached the detached host");
 
             socket
                 .send(Message::Text(
@@ -1197,10 +1262,15 @@ fn start_sweeps_dead_pid_database() {
 fn dormancy_v2_13_cases_replay_unchanged() {
     let Some(_url) = test_hub() else { return };
     let daemon = start_daemon().expect("the full daemon starts");
-    // The grant handshake is a POST, which the front door refuses until admission opens.
+    // The handshake needs open admission. The disabled code-index group marks receipt of the
+    // separate periodic schedule built from the same fixture config as the Python replay.
     assert!(
-        wait_for(|| admission_open(&daemon)),
-        "the generation's admission never opened"
+        wait_for(|| health(&daemon).is_some_and(|body| {
+            let report = &body["gdaemon"];
+            report["admission"]["state"] == "open"
+                && report["periodic"]["withheld"]["code-index-maintenance"] == "withheld:not_built"
+        })),
+        "the generation did not open admission and publish its periodic schedule"
     );
     let manifest = load_manifest();
     let cases = load_all_cases(&manifest);
@@ -1235,6 +1305,14 @@ fn dormancy_v2_13_cases_replay_unchanged() {
                         "opened_worker_live": true,
                     },
                     "degraded": [],
+                    "periodic": {
+                        "withheld": {
+                            "code-index-maintenance": "withheld:not_built",
+                            "provider-capability-refresh": "withheld:not_built",
+                            "session-kg": "withheld:not_built",
+                        },
+                        "missing_owners": [],
+                    },
                 })),
                 "the object Rust mode adds to the health body"
             );

@@ -1,25 +1,41 @@
 //! Shared checkout deletion transaction for HTTP, MCP, and recovery.
 
+mod finalize;
+
 use crate::checkout_gate::Principal;
+#[cfg(unix)]
+use crate::effects::LocalRemovalAdmission;
 use crate::effects::{
-    DeliveryStage, LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome,
-    LocalWorkspaceRemove, MachineEffects, RemoveOutcome, WorkspaceMode, WorkspaceRemove,
+    LocalCheckoutInspection, LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove,
+    MachineEffects, WorkspaceMode, WorkspaceRemove,
 };
+use crate::hourly_isolation::{self, Candidate};
+pub(crate) use finalize::{Finalization, RemovalIdentity, finalize_removed};
+#[cfg(unix)]
+use gobby_core::checkout_admission::removal::{ReceiptIntent, Reservation as CheckoutReservation};
 use gobby_core::{
     admission::Caller,
+    checkout_admission,
     deployment::{resolve_links, resolve_user_path},
     domain_error::{DomainError, DomainErrorClass},
     family::FamilyContext,
     machine::read_machine_id_from_home,
-    postgres_pool::{Pool, TransactionError},
+    postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
     project_metadata,
 };
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
+use tokio::time::Instant;
 use uuid::Uuid;
+
+mod local;
+mod remote;
+pub(crate) use local::try_key as try_admission_key;
+pub use local::{HookCheckoutRemoval, remove_hook_checkout};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -27,19 +43,27 @@ pub(crate) enum Kind {
     Clone,
 }
 impl Kind {
-    fn table(self) -> &'static str {
+    #[cfg(unix)]
+    fn admission_kind(self) -> gobby_core::checkout_admission::Kind {
+        match self {
+            Self::Worktree => gobby_core::checkout_admission::Kind::Worktree,
+            Self::Clone => gobby_core::checkout_admission::Kind::Clone,
+        }
+    }
+
+    pub(crate) fn table(self) -> &'static str {
         match self {
             Self::Worktree => "worktrees",
             Self::Clone => "clones",
         }
     }
-    fn path_column(self) -> &'static str {
+    pub(crate) fn path_column(self) -> &'static str {
         match self {
             Self::Worktree => "worktree_path",
             Self::Clone => "clone_path",
         }
     }
-    fn mode(self) -> WorkspaceMode {
+    pub(crate) fn mode(self) -> WorkspaceMode {
         match self {
             Self::Worktree => WorkspaceMode::Worktree,
             Self::Clone => WorkspaceMode::Clone,
@@ -133,28 +157,6 @@ pub(crate) fn authorized(principal: &Principal, project: Uuid, owner: Option<Uui
     }
 }
 
-async fn restore_prior_status(
-    pool: &Pool,
-    table: &str,
-    id: Uuid,
-    prior: &str,
-    reservation: &str,
-) -> Result<(), DomainError> {
-    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
-        tx.execute(
-            &format!(
-                "UPDATE {table} SET status=$2, updated_at=now() \
-             WHERE id=$1 AND status='deleting' AND xmin::text=$3"
-            ),
-            &[&id, &prior, &reservation],
-        )
-        .await
-    })
-    .await
-    .map_err(DomainError::internal)?;
-    Ok(())
-}
-
 pub(crate) async fn delete(
     ctx: &FamilyContext,
     kind: Kind,
@@ -164,7 +166,35 @@ pub(crate) async fn delete(
     options: Options,
     surface: LocalRemovalSurface,
 ) -> Result<Outcome, DomainError> {
-    remove(ctx, (kind, id), project, caller, options, surface, None).await
+    remove(
+        ctx,
+        (kind, id),
+        project,
+        caller,
+        options,
+        Removal::Direct(surface),
+    )
+    .await
+    .map_err(|error| error.0)
+}
+
+pub(crate) async fn recover(
+    ctx: &FamilyContext,
+    kind: Kind,
+    id: Uuid,
+    version: &str,
+    authority: &FenceCapture,
+) -> Result<Outcome, DomainError> {
+    remove(
+        ctx,
+        (kind, id),
+        None,
+        None,
+        Options::default(),
+        Removal::Recovery { version, authority },
+    )
+    .await
+    .map_err(|error| error.0)
 }
 
 pub(crate) async fn remove_cleanup(
@@ -185,24 +215,40 @@ pub(crate) async fn remove_cleanup(
         Some(project),
         Some(caller),
         options,
-        LocalRemovalSurface::Mcp,
-        Some(cleanup),
+        Removal::Cleanup(cleanup),
+    )
+    .await
+    .map_err(|error| error.0)
+}
+
+pub(crate) async fn remove_hourly(
+    ctx: &FamilyContext,
+    candidate: &Candidate,
+) -> Result<Outcome, WriteError> {
+    remove(
+        ctx,
+        (candidate.kind, candidate.id),
+        Some(candidate.project),
+        None,
+        Options::default(),
+        Removal::Hourly(candidate),
     )
     .await
 }
 
 /// Keep domain refusals distinct from storage errors across the transaction boundary.
-struct WriteError(DomainError);
+pub(crate) struct WriteError(pub(crate) DomainError, pub(crate) Option<&'static str>);
 
 impl From<TransactionError> for WriteError {
     fn from(error: TransactionError) -> Self {
-        Self(DomainError::internal(error))
+        let row_failure = hourly_isolation::row_failure(&error);
+        Self(DomainError::internal(error), row_failure)
     }
 }
 
 impl From<DomainError> for WriteError {
     fn from(error: DomainError) -> Self {
-        Self(error)
+        Self(error, None)
     }
 }
 
@@ -214,7 +260,19 @@ struct Reservation {
     base: Option<String>,
     source: String,
     prior: String,
-    version: Option<String>,
+    version: String,
+    #[cfg(unix)]
+    receipt: Option<gobby_core::checkout_admission::removal::Receipt>,
+}
+
+enum Removal<'a> {
+    Direct(LocalRemovalSurface),
+    Cleanup(Cleanup<'a>),
+    Hourly(&'a Candidate),
+    Recovery {
+        version: &'a str,
+        authority: &'a FenceCapture,
+    },
 }
 
 async fn remove(
@@ -223,10 +281,8 @@ async fn remove(
     project: Option<Uuid>,
     caller: Option<&Principal>,
     options: Options,
-    surface: LocalRemovalSurface,
-    cleanup: Option<Cleanup<'_>>,
-) -> Result<Outcome, DomainError> {
-    let (kind, id) = target;
+    removal: Removal<'_>,
+) -> Result<Outcome, WriteError> {
     let pool = ctx
         .serve_pool()
         .ok_or_else(|| unavailable("hub unavailable"))?;
@@ -237,13 +293,102 @@ async fn remove(
         .ok()
         .and_then(|id| id.parse::<Uuid>().ok())
         .ok_or_else(|| unavailable("machine identity unavailable"))?;
-    let recovery = surface == LocalRemovalSurface::Recovery;
+    remove_with_services(
+        RemovalServices {
+            pool: &pool,
+            effects: &**effects,
+            home: ctx.home(),
+            local,
+            hook: None,
+        },
+        target,
+        project,
+        caller,
+        options,
+        removal,
+    )
+    .await
+}
+
+struct RemovalServices<'a> {
+    pool: &'a Pool,
+    effects: &'a dyn MachineEffects,
+    home: &'a Path,
+    local: Uuid,
+    hook: Option<HookCheckoutRemoval<'a>>,
+}
+
+async fn remove_with_services(
+    services: RemovalServices<'_>,
+    target: (Kind, Uuid),
+    project: Option<Uuid>,
+    caller: Option<&Principal>,
+    options: Options,
+    removal: Removal<'_>,
+) -> Result<Outcome, WriteError> {
+    let RemovalServices {
+        pool,
+        effects,
+        home,
+        local,
+        hook,
+    } = services;
+    let (kind, id) = target;
+    let (surface, cleanup, hourly, captured) = match removal {
+        Removal::Direct(surface) => (surface, None, None, None),
+        Removal::Cleanup(cleanup) => (LocalRemovalSurface::Mcp, Some(cleanup), None, None),
+        Removal::Hourly(candidate) => (
+            LocalRemovalSurface::HourlyExpiry,
+            None,
+            Some(candidate),
+            None,
+        ),
+        Removal::Recovery { version, authority } => (
+            LocalRemovalSurface::Recovery,
+            None,
+            None,
+            Some((version, authority)),
+        ),
+    };
+    let recovery = captured.is_some();
     let table = kind.table();
     let path_column = kind.path_column();
+    let Some(selected) = local::select(pool, kind, id).await? else {
+        return Ok(Outcome::Missing);
+    };
+    if project.is_some_and(|project| project != selected.project)
+        || caller.is_some_and(|caller| !authorized(caller, selected.project, selected.owner))
+    {
+        return Err(forbidden().into());
+    }
+    if hook.as_ref().is_some_and(|hook| {
+        selected.machine != hook.machine
+            || Path::new(&selected.path) != hook.path
+            || selected.source.as_deref().map(Path::new) != Some(hook.source)
+    }) {
+        return Err(forbidden().into());
+    }
+    let leaving_session = hook.and_then(|hook| hook.leaving_session);
+    let capture = captured.map_or_else(
+        || pool.effective_capture(),
+        |(_, authority)| authority.clone(),
+    );
+    if selected.machine == local {
+        local::require_current(pool, &capture)?;
+    }
+    #[cfg(unix)]
+    let witness = if selected.machine == local && !recovery {
+        let Some(witness) = local::witness(kind, &selected, &options).await else {
+            return Ok(Outcome::Refused(refusal("checkout_unresolved")));
+        };
+        Some(witness)
+    } else {
+        None
+    };
     let retained_removal = if matches!(cleanup, Some(Cleanup::StaleWorktree(_))) {
         Some(
             effects
-                .prepare_retained_worktree_removal()
+                .prepare_local_workspace_removal()
                 .await
                 .ok_or_else(|| unavailable("retained checkout removal unavailable"))?,
         )
@@ -251,98 +396,157 @@ async fn remove(
         None
     };
     let retain = retained_removal.is_some();
-    let reserved = pool
-        .transaction(None, async |tx| -> Result<_, WriteError> {
-            let expiry = if matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
-                format!(" AND w.cleanup_after < now() AND {CLEANUP_TASK_CLOSED}")
-            } else {
-                String::new()
-            };
-            let row = tx
-                .query_opt(
-                    &format!(
-                        "SELECT w.project_id, w.machine_id, w.branch_name, w.{path_column},
+    #[cfg(unix)]
+    let intent = if retain {
+        ReceiptIntent::Abandon
+    } else if hourly.is_some() || matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
+        ReceiptIntent::Expire
+    } else {
+        ReceiptIntent::Delete
+    };
+    let hourly_local_removal = if hourly.is_some_and(|candidate| candidate.machine == local) {
+        Some(
+            effects
+                .prepare_local_workspace_removal()
+                .await
+                .ok_or_else(|| unavailable("hourly checkout removal unavailable"))?,
+        )
+    } else {
+        None
+    };
+    let reserve =
+        {
+            async |tx: &Transaction<'_>| -> Result<_, WriteError> {
+                if selected.machine == local {
+                    local::require_current(pool, &capture)?;
+                    if !local::try_key(tx, selected.machine, &selected.path).await? {
+                        return Ok(Err(Outcome::Refused(refusal("checkout_busy"))));
+                    }
+                }
+                if hourly.is_some() {
+                    tx.query_one(
+                        "SELECT set_config('lock_timeout', '5s', true),
+                            set_config('statement_timeout', '10s', true)",
+                        &[],
+                    )
+                    .await?;
+                }
+                let expiry = if matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
+                    format!(" AND w.cleanup_after < now() AND {CLEANUP_TASK_CLOSED}")
+                } else {
+                    String::new()
+                };
+                let row = tx
+                    .query_opt(
+                        &format!(
+                            "SELECT w.project_id, w.machine_id, w.branch_name, w.{path_column},
                                 w.base_branch, w.status, m.owner_user_id, pc.root_path,
                                 w.agent_session_id, w.xmin::text
                          FROM {table} w JOIN machines m ON m.id=w.machine_id
                          LEFT JOIN project_checkouts pc
                            ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
                          WHERE w.id=$1{expiry} FOR UPDATE OF w"
-                    ),
-                    &[&id],
-                )
-                .await?;
-            let Some(row) = row else {
-                return Ok(Err(Outcome::Missing));
-            };
-            let row_project: Uuid = row.get(0);
-            let machine: Uuid = row.get(1);
-            let branch: Option<String> = row.get(2);
-            let path: String = row.get(3);
-            let base: Option<String> = row.get(4);
-            let owner: Option<Uuid> = row.get(6);
-            let source: Option<String> = row.get(7);
-            if project.is_some_and(|p| p != row_project)
-                || caller.is_some_and(|c| !authorized(c, row_project, owner))
+                        ),
+                        &[&id],
+                    )
+                    .await
+                    .map_err(WriteError::row_statement)?;
+                let Some(row) = row else {
+                    return Ok(Err(Outcome::Missing));
+                };
+                let row_project: Uuid = row.get(0);
+                let machine: Uuid = row.get(1);
+                let branch: Option<String> = row.get(2);
+                let path: String = row.get(3);
+                let base: Option<String> = row.get(4);
+                let owner: Option<Uuid> = row.get(6);
+                let source: Option<String> = row.get(7);
+                if machine != selected.machine
+                    || row_project != selected.project
+                    || path != selected.path
+                    || source != selected.source
+                    || row.get::<_, String>(9) != selected.version
+                {
+                    return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
+                }
+                if project.is_some_and(|p| p != row_project)
+                    || caller.is_some_and(|c| !authorized(c, row_project, owner))
+                {
+                    return Err(forbidden().into());
+                }
+                let prior = require_status(row.get(5))?;
+                if let Some(session) = leaving_session
+                && tx.query_opt(
+                    "SELECT 1 FROM sessions WHERE id=$1 AND machine_id=$2 AND project_id=$3",
+                    &[&session, &machine, &row_project],
+                ).await?.is_none()
             {
                 return Err(forbidden().into());
             }
-            let prior = require_status(row.get(5))?;
-            if recovery && (machine != local || prior != "deleting") {
-                return Ok(Err(Outcome::Refused(refusal(
-                    "worktree_removal_in_progress",
-                ))));
-            }
-            if !recovery && prior == "deleting" {
-                return Ok(Err(Outcome::Refused(refusal(
-                    "worktree_removal_in_progress",
-                ))));
-            }
-            let remote = machine != local;
-            if let Some(cleanup) = cleanup
-                && (remote
-                    || row.get::<_, Option<Uuid>>(8).is_some()
-                    || !cleanup.eligible(&prior, row.get(9)))
-            {
-                return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
-            }
-            if remote && branch.is_none() {
-                return Ok(Err(Outcome::Refused(refusal("branch_required"))));
-            }
-            if !remote {
-                let bound = if matches!(kind, Kind::Worktree) {
-                    row.get::<_, Option<Uuid>>(8)
-                } else {
-                    None
-                };
-                let occupied: bool = tx
-                    .query_one(
-                        "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.machine_id=$1
-             AND s.status IN ('active','paused','waiting','idle','interrupted','awaiting_input',
-                              'awaiting_approval','awaiting_handoff')
-             AND (s.id=$2 OR s.workspace_path=$3 OR starts_with(s.workspace_path,$3 || '/'))
-             AND (NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.child_session_id=s.id)
-                  OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.child_session_id=s.id
-                             AND r.status IN ('queued','pending','running'))))",
-                        &[&machine, &bound, &path],
+                if captured.is_some_and(|(version, _)| {
+                    machine != local || prior != "deleting" || row.get::<_, &str>(9) != version
+                }) {
+                    return Ok(Err(Outcome::Refused(refusal(
+                        "worktree_removal_in_progress",
+                    ))));
+                }
+                if !recovery && prior == "deleting" {
+                    return Ok(Err(Outcome::Refused(refusal(
+                        "worktree_removal_in_progress",
+                    ))));
+                }
+                let remote = machine != local;
+                if (remote || hourly.is_some())
+                    && matches!(kind, Kind::Worktree)
+                    && crate::remote_stop::workspace_held_in(tx, id, machine)
+                        .await
+                        .map_err(|_| unavailable("remote workspace hold unavailable"))?
+                {
+                    return Ok(Err(Outcome::Refused(refusal("remote_workspace_held"))));
+                }
+                if let Some(cleanup) = cleanup
+                    && (remote
+                        || row.get::<_, Option<Uuid>>(8).is_some()
+                        || !cleanup.eligible(&prior, row.get(9)))
+                {
+                    return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
+                }
+                if remote && branch.is_none() {
+                    return Ok(Err(Outcome::Refused(refusal("branch_required"))));
+                }
+                if !remote
+                    && checkout_admission::occupied_except(
+                        tx,
+                        machine,
+                        matches!(kind, Kind::Worktree).then_some(id),
+                        row.get(8),
+                        &path,
+                        leaving_session,
                     )
                     .await?
-                    .get(0);
-                if occupied {
+                {
                     return Ok(Err(Outcome::Refused(
                         json!({"success":false,"error_code":"worktree_in_use",
-                    "error":"Live session is working in the checkout; it was not deleted"}),
+                "error":"Live session is working in the checkout; it was not deleted"}),
                     )));
                 }
-            }
 
-            let Some(source) = source else {
-                return Ok(Err(Outcome::Refused(refusal("checkout_unresolved"))));
-            };
-            let version = if retain {
-                None
-            } else {
-                Some(
+                let Some(source) = source else {
+                    return Ok(Err(Outcome::Refused(refusal("checkout_unresolved"))));
+                };
+                if let Some(candidate) = hourly
+                    && (remote
+                        || !hourly_isolation::expiry_candidate_is_current(pool, tx, candidate)
+                            .await?)
+                {
+                    return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
+                }
+                if !remote {
+                    local::require_current(pool, &capture)?;
+                }
+                let version = if recovery {
+                    selected.version.clone()
+                } else {
                     tx.query_one(
                         &format!(
                             "UPDATE {table} SET status='deleting', updated_at=now() \
@@ -351,22 +555,47 @@ async fn remove(
                         &[&id],
                     )
                     .await?
-                    .get(0),
-                )
-            };
-            Ok(Ok(Reservation {
-                row_project,
-                machine,
-                branch,
-                path,
-                base,
-                source,
-                prior,
-                version,
-            }))
-        })
-        .await
-        .map_err(|error| error.0)?;
+                    .get(0)
+                };
+                #[cfg(unix)]
+                let receipt = if let Some(witness) = witness {
+                    let epoch = capture
+                        .captured_epoch()
+                        .ok_or_else(|| unavailable("checkout lease unavailable"))?;
+                    let reservation = CheckoutReservation {
+                        machine,
+                        project: row_project,
+                        row: id,
+                        version: version.clone(),
+                        kind: kind.admission_kind(),
+                        path: PathBuf::from(&path),
+                        source: PathBuf::from(&source),
+                    };
+                    Some(local::save(home, reservation, epoch, intent, witness).await?)
+                } else {
+                    None
+                };
+                Ok(Ok(Reservation {
+                    row_project,
+                    machine,
+                    branch,
+                    path,
+                    base,
+                    source,
+                    prior,
+                    version,
+                    #[cfg(unix)]
+                    receipt,
+                }))
+            }
+        };
+    let reserved = if hourly.is_some() {
+        // This transaction reserves. The separate Git effect cannot hold its row locks.
+        pool.fenced_transaction_until(Instant::now() + Duration::from_secs(10), None, reserve)
+            .await?
+    } else {
+        pool.transaction(None, reserve).await?
+    };
     let Reservation {
         row_project,
         machine,
@@ -375,242 +604,133 @@ async fn remove(
         base,
         source,
         prior,
-        version,
+        version: reservation,
+        #[cfg(unix)]
+        receipt,
     } = match reserved {
         Ok(reservation) => reservation,
         Err(outcome) => return Ok(outcome),
     };
     let remote = machine != local;
+    #[cfg(unix)]
+    let checkout = CheckoutReservation {
+        machine,
+        project: row_project,
+        row: id,
+        version: reservation.clone(),
+        kind: kind.admission_kind(),
+        path: PathBuf::from(&path),
+        source: PathBuf::from(&source),
+    };
     let local_request = || LocalWorkspaceRemove {
         project_id: row_project,
         mode: kind.mode(),
         path: PathBuf::from(&path),
         branch_name: branch.clone(),
         source_root: PathBuf::from(&source),
-        base_branch: base,
+        base_branch: base.clone(),
         force: options.force,
         force_delete_branch: options.force_delete_branch,
         merged_into: options.merged_into.clone(),
         surface,
+        leaving_session,
+        #[cfg(unix)]
+        admission: Some(LocalRemovalAdmission {
+            reservation: checkout.clone(),
+            authority: capture.clone(),
+        }),
     };
-    let Some(reservation) = version else {
-        let remove =
-            retained_removal.ok_or_else(|| unavailable("retained checkout removal unavailable"))?;
-        // Retain the abandoned registration even if the daemon stops during Git
-        // removal. Explicit deletion recovery only owns durable deleting rows.
-        let outcome = remove(local_request()).await;
-        return Ok(match outcome {
-            LocalRemoveOutcome::Removed => Outcome::Removed {
-                id,
-                project: row_project,
-                machine,
-                branch,
-                path,
-                artifacts: 0,
-                remote,
-            },
-            LocalRemoveOutcome::Refused {
-                error,
-                error_code,
-                uncommitted_changes,
-            } => Outcome::Refused(json!({
-                "error": error, "error_code": error_code, "uncommitted_changes": uncommitted_changes,
-            })),
-            LocalRemoveOutcome::Incomplete {
-                error,
-                error_code,
-                git_deleted,
-            } => Outcome::Incomplete(json!({
-                "error": error, "error_code": error_code, "git_deleted": git_deleted,
-            })),
-        });
-    };
-    let index_root = if matches!(kind, Kind::Worktree) {
-        let root = Path::new(&path);
-        if remote {
-            root.is_absolute().then(|| root.to_path_buf())
-        } else {
-            match tokio::fs::canonicalize(root).await {
-                Ok(canonical)
-                    if root.is_absolute() && canonical.as_os_str() == root.as_os_str() =>
-                {
-                    Some(canonical)
-                }
-                Ok(_) => {
-                    tracing::warn!(
-                        target: "gobby",
-                        worktree_id = %id,
-                        "Skipping code index selector retirement because the canonical path differs from the registered path"
-                    );
-                    None
-                }
-                Err(error) if recovery && error.kind() == std::io::ErrorKind::NotFound => {
-                    root.is_absolute().then(|| root.to_path_buf())
-                }
-                Err(_) => None,
-            }
-        }
+    #[cfg(unix)]
+    let receipt = if recovery && !remote {
+        local::load_receipt(home, checkout.clone()).await
     } else {
-        None
+        receipt
     };
+    #[cfg(unix)]
+    let retain = retain
+        || receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.intent == ReceiptIntent::Abandon);
+    let index_root = local::index_root(kind, id, Path::new(&path), remote, recovery).await;
     let result = if remote {
-        match effects
-            .workspace_remove(
-                machine,
-                WorkspaceRemove {
-                    project_id: row_project.to_string(),
-                    mode: kind.mode(),
-                    path: path.clone(),
-                    branch_name: branch.clone().unwrap_or_default(),
-                    source_root: source,
-                    force: options.force,
-                    force_delete_branch: options.force_delete_branch,
-                    merged_into: options.merged_into,
-                },
-            )
-            .await
-        {
-            Ok(RemoveOutcome::Removed) => None,
-            Ok(outcome) => Some(Outcome::Refused(refusal(match outcome {
-                RemoveOutcome::Dirty => "dirty",
-                RemoveOutcome::Unmerged => "unmerged",
-                RemoveOutcome::Busy => "workspace_busy",
-                RemoveOutcome::Removed => unreachable!(),
-            }))),
-            Err(err) => {
-                let refused = err.stage == Some(DeliveryStage::None);
-                let stage = err.stage.map(|stage| match stage {
-                    DeliveryStage::None => "none",
-                    DeliveryStage::Partial => "partial",
-                });
-                let error = if err.code == "node_offline" {
-                    "Target has no live channel"
-                } else {
-                    err.code.as_str()
-                };
-                let reply =
-                    json!({"success":false,"error":error,"error_code":err.code,"stage":stage});
-                Some(if refused {
-                    Outcome::Refused(reply)
-                } else {
-                    Outcome::Incomplete(reply)
-                })
-            }
-        }
+        let request = WorkspaceRemove {
+            project_id: row_project.to_string(),
+            mode: kind.mode(),
+            path: path.clone(),
+            branch_name: branch.clone().unwrap_or_default(),
+            source_root: source,
+            force: options.force,
+            force_delete_branch: options.force_delete_branch,
+            merged_into: options.merged_into,
+        };
+        remote::remove(effects, machine, request).await
     } else {
-        match effects.local_workspace_remove(local_request()).await {
-            LocalRemoveOutcome::Removed => None,
-            LocalRemoveOutcome::Refused {
-                error,
-                error_code,
-                uncommitted_changes,
-            } => {
-                let mut reply = json!({"success": false, "error": error});
-                if let Some(code) = error_code {
-                    reply["error_code"] = json!(code);
+        local::require_current(pool, &capture)?;
+        let removal = capture
+            .clone()
+            .scope(async {
+                match hourly_local_removal.or(retained_removal) {
+                    Some(remove) => remove(local_request()).await,
+                    None => effects.local_workspace_remove(local_request()).await,
                 }
-                if uncommitted_changes {
-                    reply["uncommitted_changes"] = json!(true);
-                }
-                Some(Outcome::Refused(reply))
-            }
-            LocalRemoveOutcome::Incomplete {
-                error, error_code, ..
-            } if matches!(kind, Kind::Clone) && error_code != "cargo_target_cleanup_failed" => {
-                if !recovery {
-                    let _ = restore_prior_status(&pool, table, id, &prior, &reservation).await;
-                }
-                return Ok(Outcome::Refused(
-                    json!({"success":false,"error":format!("Failed to delete clone files: {error}")}),
-                ));
-            }
-            LocalRemoveOutcome::Incomplete {
-                error,
-                error_code,
-                git_deleted,
-            } => {
-                let mut reply = json!({"success": false, "error": error, "error_code": error_code});
-                let deleted_field =
-                    if matches!(kind, Kind::Clone) && error_code == "cargo_target_cleanup_failed" {
-                        "files_deleted"
-                    } else {
-                        "git_deleted"
-                    };
-                reply[deleted_field] = json!(git_deleted);
-                Some(Outcome::Incomplete(reply))
-            }
-        }
+            })
+            .await;
+        local::require_current(pool, &capture)?;
+        local::outcome(kind, removal)
     };
+    let local_path = (!remote).then_some((machine, path.as_str()));
     if let Some(outcome) = result {
-        if matches!(outcome, Outcome::Refused(_)) && !recovery {
-            restore_prior_status(&pool, table, id, &prior, &reservation).await?;
+        if let Outcome::Refused(reply) = &outcome
+            && (!recovery || retain && reply["uncommitted_changes"] == true)
+        {
+            let restore = if recovery { "abandoned" } else { &prior };
+            let restored =
+                local::restore_prior_status(pool, table, id, restore, &reservation, local_path)
+                    .await?;
+            #[cfg(unix)]
+            if restored && let Some(receipt) = receipt {
+                local::remove_receipt(home, receipt).await;
+            }
+            #[cfg(not(unix))]
+            let _ = restored;
         }
         return Ok(outcome);
     }
-    pool.transaction(None, async |tx| -> Result<_, WriteError> {
-        // Another writer can replace the deleting reservation while removal runs.
-        let reserved_row = tx
-            .query_opt(
-                &format!(
-                    "SELECT 1 FROM {table} WHERE id=$1 AND status='deleting' \
-                      AND xmin::text=$2 FOR UPDATE"
-                ),
-                &[&id, &reservation],
-            )
-            .await?;
-        if reserved_row.is_none() {
-            return Ok(Outcome::Incomplete(json!({
-                "success": false,
-                "error_code": "worktree_removal_incomplete",
-                "error": "Checkout removal could not be finalized because its reservation changed",
-            })));
-        }
-        let artifact_id = format!("{}_id", kind.name());
-        if let Some(root) = index_root.as_deref().and_then(Path::to_str) {
-            let overlay: Uuid =
-                gobby_core::project::code_index_id_for_canonical_root(Path::new(root))
-                    .parse()
-                    .map_err(DomainError::internal)?;
-            tx.execute(
-                "DELETE FROM code_indexed_project_states s
-             WHERE s.machine_id=$1 AND s.project_id=$2 AND s.root_path=$3 AND s.project_id<>$4
-             AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=s.project_id)",
-                &[&machine, &overlay, &root, &row_project],
-            )
-            .await?;
-        }
-        let artifacts = tx
-            .execute(
-                &format!(
-                    "UPDATE task_artifacts SET {artifact_id}=NULL, {path_column}=NULL \
-                  WHERE {artifact_id}=$1"
-                ),
-                &[&id],
-            )
-            .await?;
-        tx.execute(
-            "UPDATE sessions SET workspace_path=NULL, workspace_generation=workspace_generation+1
-         WHERE project_id=$1 AND machine_id=$2 AND workspace_path=$3",
-            &[&row_project, &machine, &path],
-        )
-        .await?;
-        tx.execute(
-            &format!("DELETE FROM {table} WHERE id=$1 AND status='deleting'"),
-            &[&id],
-        )
-        .await?;
-        Ok(Outcome::Removed {
+    let Some(artifacts) = finalize::finish_reserved(
+        pool,
+        RemovalIdentity {
+            kind,
             id,
             project: row_project,
             machine,
-            branch,
-            path,
-            artifacts,
-            remote,
-        })
+            path: &path,
+        },
+        &reservation,
+        (!remote).then_some(&capture),
+        index_root.as_deref().and_then(Path::to_str),
+        retain,
+    )
+    .await?
+    else {
+        return Ok(Outcome::Incomplete(json!({
+            "success": false,
+            "error_code": "worktree_removal_incomplete",
+            "error": "Checkout removal could not be finalized because its reservation changed",
+        })));
+    };
+    #[cfg(unix)]
+    if let Some(receipt) = receipt {
+        local::remove_receipt(home, receipt).await;
+    }
+    Ok(Outcome::Removed {
+        id,
+        project: row_project,
+        machine,
+        branch,
+        path,
+        artifacts,
+        remote,
     })
-    .await
-    .map_err(|error| error.0)
 }
 
 pub(crate) async fn resolve_reference(

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gobby_agents::CHECKOUTS;
+use gobby_agents::attention_family::MountedAttention;
 use gobby_ai::{AI, AI_EMBEDDING_SWITCH, PROVIDERS};
 use gobby_chat::CHAT;
 use gobby_codeindex::CodeIndexFamily;
@@ -59,6 +60,9 @@ impl axum::extract::FromRef<FrontDoorState> for Arc<FamilyContext> {
 
 /// The one templates family the daemon registers, capping regexes as the rule engine reads them.
 static TEMPLATES: TemplatesFamily = TemplatesFamily::new(cap_patterns);
+/// One value for the daemon, because it holds the lock that answers each entry once.
+static ATTENTION: MountedAttention<FrontDoorState> =
+    MountedAttention::new(|state| state.context.as_ref());
 static PIPELINES: workflow_reload::WorkflowReloadFamily = workflow_reload::WorkflowReloadFamily;
 
 /// Every route family, one per line, in alphabetical order.
@@ -66,6 +70,7 @@ static PIPELINES: workflow_reload::WorkflowReloadFamily = workflow_reload::Workf
 pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &AI,
     &AI_EMBEDDING_SWITCH,
+    &ATTENTION,
     &AUTH,
     &AdminLifecycleFamily,
     &CHAT,
@@ -77,6 +82,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &HooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &MEMORY,
     &OBS,
+    &gobby_obs::feedback::http::FeedbackFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &PIPELINES,
     &PROJECTS,
     &PROVIDERS,
@@ -91,6 +97,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &UI,
     &VOICE,
     &WebhooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
+    &crate::mcp::registry::management::MCP_REGISTRY,
 ];
 
 /// The native surfaces the front door claims, in alphabetical order. The routing table

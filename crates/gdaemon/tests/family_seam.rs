@@ -674,6 +674,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
         [
             "ai",
             "ai-embedding-switch",
+            "attention",
             "auth",
             "admin_lifecycle",
             "chat",
@@ -698,6 +699,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "terminal_ws",
             "voice",
             "webhooks",
+            "mcp-registry",
             "ui",
         ]
     );
@@ -759,9 +761,8 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
 }
 
-/// No registered family declares preflight ownership, so every route-table family's
-/// preflights still reach Python. A family that answers its own preflights overrides
-/// `preflight_owned` and changes this list in the same commit.
+/// Pin preflight ownership at the registered route prefixes and the dormant Tasks
+/// candidate. Update this inventory when a family changes `preflight_owned`.
 #[test]
 fn route_table_preflight_inventory_matches_owned_paths() {
     let methods: Vec<Method> = [
@@ -796,6 +797,20 @@ fn route_table_preflight_inventory_matches_owned_paths() {
             ("skills", "POST".to_owned(), "/api/skills"),
         ]
     );
+
+    let tasks: &dyn RouteFamily<FrontDoorState> = &gobby_tasks::family::TASKS;
+    for (method, path, expected) in [
+        (Method::POST, "/api/tasks", true),
+        (Method::POST, "/api/tasks/1/close", true),
+        (Method::PUT, "/api/tasks/1/close", false),
+        (Method::POST, "/api/tasks/1/claim", false),
+    ] {
+        assert_eq!(
+            tasks.preflight_owned(&method, path),
+            expected,
+            "{method} {path}"
+        );
+    }
 }
 
 /// Only the families answering a route Python serves to a caller a class B cookie
@@ -814,12 +829,14 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
     assert_eq!(
         scoped,
         [
+            "attention",
             "auth",
             "cron",
             "code_index",
             "health",
             "memory",
             "obs",
+            "pipelines",
             "projects",
             "providers",
             "rules",
@@ -844,6 +861,7 @@ fn families_list_holds_no_surface() {
         [
             "ai",
             "ai-embedding-switch",
+            "attention",
             "auth",
             "admin_lifecycle",
             "chat",
@@ -869,6 +887,7 @@ fn families_list_holds_no_surface() {
             "ui",
             "voice",
             "webhooks",
+            "mcp-registry",
         ]
     );
 }
@@ -1358,6 +1377,7 @@ fn activation_plan_excludes_surfaces() {
         [
             "ai",
             "ai-embedding-switch",
+            "attention",
             "auth",
             "admin_lifecycle",
             "chat",
@@ -1382,6 +1402,7 @@ fn activation_plan_excludes_surfaces() {
             "terminal_ws",
             "voice",
             "webhooks",
+            "mcp-registry",
             "ui",
         ],
         "no surface is activated"
@@ -1417,6 +1438,7 @@ async fn composition_preserves_startup() {
         [
             "ai",
             "ai-embedding-switch",
+            "attention",
             "auth",
             "admin_lifecycle",
             "chat",
@@ -1441,6 +1463,7 @@ async fn composition_preserves_startup() {
             "terminal_ws",
             "voice",
             "webhooks",
+            "mcp-registry",
             "ui",
         ],
         "projects sits at its sorted place without a pool"
@@ -1464,6 +1487,7 @@ async fn composition_preserves_startup() {
             [
                 "ai",
                 "ai-embedding-switch",
+                "attention",
                 "auth",
                 "admin_lifecycle",
                 "chat",
@@ -1488,6 +1512,7 @@ async fn composition_preserves_startup() {
                 "terminal_ws",
                 "voice",
                 "webhooks",
+                "mcp-registry",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.
                 "ui",

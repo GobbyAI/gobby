@@ -181,7 +181,9 @@ async fn persist_transcript(
     match host.pool.transaction(None, stats).await {
         Ok(Some(changed)) => persisted.activity_line_changed = changed,
         Ok(None) => return Ok(persisted),
-        Err(error) => tracing::warn!(%session_id, %error, "Transcript stats were not stored"),
+        Err(error) => {
+            tracing::warn!(%session_id, error_class = error.log_class(), "Transcript stats were not stored")
+        }
     }
     // A bound persist stores no index: the file write could not hold the row's lock, and a
     // reader without an index scans the transcript.
@@ -274,13 +276,14 @@ fn subagent_events(
     now: DateTime<Utc>,
 ) -> Vec<TokenEvent> {
     let mut events = Vec::new();
+    let mut unread = 0;
     for path in find_supplemental_transcripts("claude", transcript) {
         let mut bytes = Vec::new();
         let read = ConfinedPrimary::new(path.clone(), roots)
             .and_then(|primary| primary.open())
             .is_ok_and(|mut file| file.read_to_end(&mut bytes).is_ok());
         if !read {
-            tracing::warn!(session_id = %row.id, path = %path.display(), "Subagent transcript was not read");
+            unread += 1;
             continue;
         }
         // A last line without its newline is still being written, unless it is whole.
@@ -301,6 +304,9 @@ fn subagent_events(
         )
         .parse_lines(&String::from_utf8_lossy(&bytes), 0);
         events.extend(subagent_usage(row, agent, &records, now));
+    }
+    if unread > 0 {
+        tracing::warn!(session_id = %row.id, unread, "Subagent transcripts were not read");
     }
     events
 }
@@ -333,7 +339,7 @@ pub(crate) fn messages(
 ) -> impl DoubleEndedIterator<Item = &ParsedMessage> {
     records.iter().filter_map(|record| match record {
         TranscriptRecord::Message(message) => Some(message),
-        TranscriptRecord::ToolEvent(_) => None,
+        TranscriptRecord::ToolEvent(_) | TranscriptRecord::GroupEnd => None,
     })
 }
 

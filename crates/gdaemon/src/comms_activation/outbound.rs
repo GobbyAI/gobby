@@ -9,13 +9,15 @@ use gobby_comms::adapter::{AdapterError, OutboundAttachment, OutboundMessage};
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::outbound::{
     OutboundFile, OutboundResult, agent_metadata, effective_metadata, finish_outbound,
-    identity_reference, insert_outbound, rate_limits, session_exists, thread_id, unknown_session,
+    identity_reference, insert_outbound_in, rate_limits, session_exists, stored_channel_matches,
+    thread_id, unknown_session,
 };
 use gobby_comms::rate_limiter::TokenBucketRateLimiter;
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
 use gobby_comms::send::{CommsSend, SendCall, SendError, SendOutcome, SendRequest};
 use gobby_comms::store::StoreError;
 use gobby_comms::telegram_callbacks::bounded_callback_ttl;
+use gobby_comms::telegram_decisions::StoredEdit;
 use gobby_comms::threads::ThreadMap;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
@@ -95,6 +97,8 @@ fn failure(error: &AdapterError) -> &'static str {
 pub(super) enum Unsent {
     /// Python's `ValueError` text. No row was stored.
     Invalid(String),
+    /// The active adapter's binding is absent or stale. No row was stored.
+    Inactive,
     /// The pending row could not be stored, so nothing was sent.
     NotRecorded,
     /// The daemon could not confirm its lease before the adapter call, so nothing was sent.
@@ -280,6 +284,23 @@ impl NativeSend {
             Err(Unsent::Unknown)
         })
     }
+
+    /// Rewrites a stored message on exactly this channel, under the lease and rate limit of a
+    /// send. False when it was refused or may not have been applied.
+    pub(super) async fn edit(&self, channel: &ActiveChannel, edit: StoredEdit<'_>) -> bool {
+        let parts = &self.0;
+        if !parts.wait_for_turn(&channel.config).await
+            || parts.confirm_lease().await.is_err()
+            || !parts.is_current(channel)
+        {
+            return false;
+        }
+        let edited = channel.adapter.edit_stored(edit).await;
+        if edited.is_err() {
+            tracing::warn!(error_kind = "edit", "a stored message was not rewritten");
+        }
+        edited.is_ok()
+    }
 }
 
 impl NativeSendParts {
@@ -290,27 +311,47 @@ impl NativeSendParts {
         mut message: CommsMessage,
     ) -> Result<CommsMessage, Unsent> {
         let file = outgoing.file.as_ref().map(|(file, _)| file);
-        if let Err(error) = insert_outbound(&self.pool, &message, file).await {
-            tracing::error!(
-                message_id = %message.id,
-                sqlstate = sqlstate(&error),
-                "could not record an outbound message; it was not sent"
-            );
-            return Err(Unsent::NotRecorded);
+        let recorded = self
+            .pool
+            .transaction(None, async |tx| {
+                if !stored_channel_matches(tx, &channel.config).await? {
+                    return Ok::<_, StoreError>(false);
+                }
+                insert_outbound_in(tx, &message, file).await?;
+                Ok(true)
+            })
+            .await;
+        match recorded {
+            Ok(true) => {}
+            Ok(false) => return Err(Unsent::Inactive),
+            Err(error) => {
+                tracing::error!(
+                    message_id = %message.id,
+                    sqlstate = sqlstate(&error),
+                    "could not record an outbound message; it was not sent"
+                );
+                return Err(Unsent::NotRecorded);
+            }
         }
         let result = if self.wait_for_turn(&channel.config).await {
-            // Any failure of this empty guarded transaction, or a lease the pool gave up since,
-            // stops the send. Nothing may await between it and the adapter call.
-            let lease = self
+            // The final guarded read admits the stored binding after the limiter wait.
+            // An edit committed before that read is visible; a later edit may overlap the send.
+            // After the transaction, check the lease and active adapter before calling the provider.
+            let checked = self
                 .pool
-                .transaction(None, async |_| Ok::<_, StoreError>(()))
+                .transaction(None, async |tx| {
+                    stored_channel_matches(tx, &channel.config).await
+                })
                 .await
-                .and_then(|()| self.still_leased());
-            if let Err(error) = lease {
-                self.withhold(&mut message, &error).await;
-                return Err(Unsent::Unavailable);
-            }
-            if !self.is_current(channel) {
+                .and_then(|binding| self.still_leased().map(|()| binding));
+            let still_bound = match checked {
+                Ok(binding) => binding,
+                Err(error) => {
+                    self.withhold(&mut message, &error).await;
+                    return Err(Unsent::Unavailable);
+                }
+            };
+            if !still_bound || !self.is_current(channel) {
                 Err(INACTIVE)
             } else if outgoing.proactive && channel.config.channel_type != "teams" {
                 Err(UNSUPPORTED)
@@ -359,15 +400,17 @@ impl NativeSendParts {
         self.limiter.wait_if_needed(channel.id).await.is_ok()
     }
 
-    /// Refuses once the pool gave up the lease this send started under. The send's own capture
-    /// outlives a revoke, and its transactions pass until the hub's epoch rises.
+    /// Any failure of this empty guarded transaction, or a lease the pool gave up since, stops
+    /// the send.
+    async fn confirm_lease(&self) -> Result<(), StoreError> {
+        self.pool
+            .transaction(None, async |_| Ok::<_, StoreError>(()))
+            .await?;
+        self.still_leased()
+    }
+
     fn still_leased(&self) -> Result<(), StoreError> {
-        let started_leased = FenceCapture::current_for(&self.pool)
-            .is_some_and(|lease| lease.is_armed_for(&self.pool));
-        if started_leased && !self.pool.capture_fence().is_armed_for(&self.pool) {
-            return Err(TransactionError::Stale(StaleAuthority::revoked()).into());
-        }
-        Ok(())
+        still_leased(&self.pool)
     }
 
     /// Whether the channel is still active with the same id and adapter.
@@ -433,6 +476,17 @@ impl NativeSendParts {
     }
 }
 
+/// Refuses once the pool gave up the lease this task started under. The task's own capture
+/// outlives a revoke, and its transactions pass until the hub's epoch rises.
+fn still_leased(pool: &Pool) -> Result<(), StoreError> {
+    let started_leased =
+        FenceCapture::current_for(pool).is_some_and(|lease| lease.is_armed_for(pool));
+    if started_leased && !pool.capture_fence().is_armed_for(pool) {
+        return Err(TransactionError::Stale(StaleAuthority::revoked()).into());
+    }
+    Ok(())
+}
+
 /// The adapter call itself.
 async fn call(
     channel: &ActiveChannel,
@@ -480,16 +534,18 @@ impl CommsSend for NativeSend {
         Box::pin(async move {
             let (SendRequest::Message { channel_name, .. }
             | SendRequest::Proactive { channel_name, .. }) = request;
+            let not_found = || {
+                SendOutcome::NotFound(format!("Channel '{channel_name}' not found or not active"))
+            };
             let Some(channel) = self.channel(channel_name) else {
-                return Ok(SendOutcome::NotFound(format!(
-                    "Channel '{channel_name}' not found or not active"
-                )));
+                return Ok(not_found());
             };
             let outgoing = match request {
                 SendRequest::Message {
                     content,
                     session_id,
                     metadata,
+                    callback_project_id,
                     ..
                 } => self
                     .prepare(
@@ -500,10 +556,18 @@ impl CommsSend for NativeSend {
                         false,
                     )
                     .await
-                    .and_then(|outgoing| {
+                    .and_then(|mut outgoing| {
                         if let Some(ttl) = outgoing.metadata.get("callback_ttl_seconds") {
                             bounded_callback_ttl(ttl)
                                 .map_err(|error| Unsent::Invalid(error.to_string()))?;
+                        }
+                        if let Some(project) = callback_project_id
+                            && outgoing.metadata.contains_key("inline_keyboard")
+                        {
+                            outgoing.metadata.insert(
+                                "callback_project_id".to_owned(),
+                                Value::String(project.clone()),
+                            );
                         }
                         Ok(outgoing)
                     }),
@@ -542,10 +606,14 @@ impl CommsSend for NativeSend {
                     ))
                 }
                 Ok(message) => {
-                    let fields = match serde_json::to_value(&message) {
+                    let mut fields = match serde_json::to_value(&message) {
                         Ok(Value::Object(fields)) => fields,
                         _ => Map::new(),
                     };
+                    fields.insert(
+                        "created_at".to_owned(),
+                        Value::String(message.python_created_at()),
+                    );
                     Ok(if message.status == "sent" {
                         SendOutcome::Sent(fields)
                     } else {
@@ -556,6 +624,7 @@ impl CommsSend for NativeSend {
                     })
                 }
                 Err(Unsent::Invalid(error)) => invalid(error),
+                Err(Unsent::Inactive) => Ok(not_found()),
                 Err(Unsent::NotRecorded) => Err(SendError::Raised(NOT_RECORDED.to_owned())),
                 Err(Unsent::Unavailable) => Err(SendError::Unavailable),
                 Err(Unsent::Unknown) => Err(SendError::Unknown),

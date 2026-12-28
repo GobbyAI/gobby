@@ -105,6 +105,7 @@ fn fake_runtime(project: &Path, script: &str, limits: ToolLoopLimits) -> ToolRun
         ("DATABASE_URL".into(), "fixture-only".into()),
         ("GCODE_DATABASE_URL".into(), "fixture-only".into()),
         ("GOBBY_POSTGRES_DSN".into(), "fixture-only".into()),
+        ("GOBBY_DATABASE_URL".into(), "fixture-only".into()),
     ]);
     runtime(
         policy("gcode", &["search", "graph"], false),
@@ -123,7 +124,7 @@ fn gcode_execution_matches_python() {
     let script = r#"
 IFS= read -r marker < cwd-marker || exit 91
 printf '%s\n' "$marker" "$TOOL_TEST_ENV"
-printf 'database env:%s%s%s\n' "${DATABASE_URL+x}" "${GCODE_DATABASE_URL+x}" "${GOBBY_POSTGRES_DSN+x}"
+printf 'database env:%s%s%s%s\n' "${DATABASE_URL+x}" "${GCODE_DATABASE_URL+x}" "${GOBBY_POSTGRES_DSN+x}" "${GOBBY_DATABASE_URL+x}"
 printf '<%s>\n' "$@"
 "#;
     let runtime = fake_runtime(project.path(), script, ToolLoopLimits::default());

@@ -4,7 +4,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use postgres::Client;
+use postgres::GenericClient;
 
 #[cfg(all(test, gcode_postgres_tests))]
 mod db_tests;
@@ -36,7 +36,7 @@ pub struct PendingSymbol {
 /// Current symbols of `project_id` on `machine_id` that have no summary and no
 /// attempt inside the cooloff, newest first.
 pub fn unsummarized_symbols(
-    conn: &mut Client,
+    conn: &mut impl GenericClient,
     machine_id: &str,
     project_id: &str,
     limit: i64,
@@ -82,7 +82,7 @@ pub fn unsummarized_symbols(
 
 /// Store a sanitized summary while the symbol's content hash still matches.
 pub fn update_symbol_summary(
-    conn: &mut Client,
+    conn: &mut impl GenericClient,
     symbol_id: &str,
     content_hash: &str,
     summary: &str,
@@ -100,7 +100,7 @@ pub fn update_symbol_summary(
 
 /// Stamp an attempt on each `(symbol id, content hash)` that is still unsummarized.
 pub fn mark_summaries_attempted(
-    conn: &mut Client,
+    conn: &mut impl GenericClient,
     symbols: &[(String, String)],
 ) -> anyhow::Result<u64> {
     if symbols.is_empty() {
@@ -271,7 +271,7 @@ pub fn summarize_project(
     generate: impl FnOnce(Vec<String>) -> Option<Vec<Option<String>>>,
 ) -> Result<SummaryReport, super::job_sync::HubError> {
     let symbols =
-        hub.with(|conn, machine| unsummarized_symbols(conn, machine, project_id, batch_size))?;
+        hub.read(|conn, machine| unsummarized_symbols(conn, machine, project_id, batch_size))?;
     let mut report = SummaryReport::default();
     let (symbols, prompts): (Vec<_>, Vec<_>) = symbols
         .into_iter()

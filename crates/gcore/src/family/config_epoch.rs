@@ -23,6 +23,18 @@ impl ConfigEpoch {
             active_values: Arc::new(Map::new()),
         }
     }
+
+    /// The active values under `name.`, their keys without that prefix. Active keys are
+    /// dotted, so a section has no value of its own.
+    pub fn section(&self, name: &str) -> Map<String, Value> {
+        self.active_values
+            .iter()
+            .filter_map(|(key, value)| {
+                let field = key.strip_prefix(name)?.strip_prefix('.')?;
+                Some((field.to_owned(), value.clone()))
+            })
+            .collect()
+    }
 }
 
 /// The one publisher of the process's configuration epoch.
@@ -40,6 +52,11 @@ pub struct ConfigEpochPublisher {
 }
 
 impl ConfigEpochPublisher {
+    /// Snapshot the active configuration for the start of an operation.
+    pub fn current(&self) -> ConfigEpoch {
+        self.tx.borrow().clone()
+    }
+
     /// Takes the publisher's lock, runs `read` (a fresh read of the stored configuration,
     /// started only once the lock is held), and publishes its epoch when it differs from
     /// the current one, including a lower revision or the same revision with other values.

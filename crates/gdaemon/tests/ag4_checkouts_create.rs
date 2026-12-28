@@ -24,6 +24,10 @@ mod world;
 #[path = "ag4_checkouts_create/replay.rs"]
 mod replay;
 
+#[cfg(unix)]
+#[path = "ag4_checkouts_create/clones.rs"]
+mod clones;
+
 #[path = "ag4_checkouts_create/precedence.rs"]
 mod precedence;
 

@@ -79,6 +79,33 @@ pub struct GroupSpec {
 }
 
 impl GroupSpec {
+    /// Resolves build eligibility and the first delay from the native admission's startup
+    /// epoch. `None` means the group is disabled for this start.
+    pub fn native_first_run(&self, epoch: &ConfigEpoch) -> Option<Duration> {
+        let rule = super::steps::native_schedule_rule(&self.group);
+        let enabled = rule
+            .enabled_key
+            .and_then(|key| epoch.active_values.get(key))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        if !enabled {
+            return None;
+        }
+        let first_run = if rule.first_run_from_interval {
+            rule.interval(epoch).unwrap_or(self.cadence.first_run)
+        } else {
+            self.cadence.first_run
+        };
+        Some(first_run)
+    }
+
+    /// Resolves the group's fallback delay from the epoch captured for this native attempt.
+    pub(crate) fn native_interval(&self, epoch: &ConfigEpoch) -> Duration {
+        super::steps::native_schedule_rule(&self.group)
+            .interval(epoch)
+            .unwrap_or(self.cadence.next)
+    }
+
     /// The `skip_rest_on_error` and `error_scope` of this group's native segment for `step`.
     pub(crate) fn native_error_rule(&self, step: &str) -> Option<(bool, &str)> {
         self.segments.iter().find_map(|segment| match segment {
@@ -352,6 +379,7 @@ pub struct Registry {
     state: Mutex<RegistryState>,
     capture: Option<AttemptCapture>,
     owners: OnceLock<Arc<OwnerSnapshot>>,
+    report: OnceLock<super::owners::ReportInputs>,
 }
 
 impl Registry {
@@ -372,7 +400,74 @@ impl Registry {
             }),
             capture: None,
             owners: OnceLock::new(),
+            report: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn install_report(&self, inputs: super::owners::ReportInputs) {
+        self.report.get_or_init(|| inputs);
+    }
+
+    pub(crate) fn periodic_health(&self) -> super::owners::Report {
+        self.health_report(None).unwrap_or_default()
+    }
+
+    pub(super) fn warn_periodic_health(&self, generation: u64) {
+        let Some(report) = self.health_report(Some(generation)) else {
+            return;
+        };
+        if !report.withheld.is_empty() || !report.missing_owners.is_empty() {
+            tracing::warn!(
+                target: "gobby.periodic",
+                generation,
+                withheld = ?report.withheld,
+                missing_owners = ?report.missing_owners,
+                "periodic generation withheld work"
+            );
+        }
+    }
+
+    fn health_report(&self, attached: Option<u64>) -> Option<super::owners::Report> {
+        use super::owners::{Reason, Report, missing_owners};
+
+        let inputs = self.report.get()?;
+        let state = self.state();
+        let active = inputs.active();
+        if attached.is_some() && (!active || attached != state.generation) {
+            return None;
+        }
+        let applies = |spec: &GroupSpec| inputs.hub || !spec.hub_only;
+        let pending = !active || state.generation.is_none();
+        let mut report = Report::default();
+        if inputs.no_worker {
+            report.missing_owners = missing_owners(
+                state.groups.iter().filter(|spec| applies(spec)),
+                &inputs.missing_slots,
+                |step| matches!(state.natives.get(step), Some(BoundStep::Shared(_))),
+            );
+        }
+        for (spec, status) in state
+            .groups
+            .iter()
+            .zip(&state.statuses)
+            .filter(|(spec, _)| applies(spec))
+        {
+            let reason = if pending {
+                Some(Reason::Fixed("withheld:not_ready"))
+            } else {
+                status
+                    .withheld
+                    .as_deref()
+                    .map(|value| Reason::from_status(spec, value))
+            };
+            if let Some(reason) = reason {
+                report.degraded |= inputs.no_worker && reason.is_fault();
+                report
+                    .withheld
+                    .insert(spec.group.clone(), reason.public_name());
+            }
+        }
+        Some(report)
     }
 
     pub(crate) fn install_owners(&self, owners: Arc<OwnerSnapshot>) {
