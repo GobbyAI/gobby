@@ -232,7 +232,10 @@ async def test_worker_refresh_preserves_the_landing(
     path = "src/landed.py"
     sha = case.candidate("lane", {path: "landed = 1\n"})
     task = case.reviewed(sha)
-    with patch.object(GcodeGateway, "incremental_index", autospec=True, side_effect=_Refreshes()):
+    initial_refresh = _Refreshes()
+    with patch.object(
+        GcodeGateway, "incremental_index", autospec=True, side_effect=initial_refresh.__call__
+    ):
         landed = await case.land(task, sha)
     assert landed["landed"] is True, landed
     receipts = list_close_receipts(case.db, task.id)
@@ -243,7 +246,9 @@ async def test_worker_refresh_preserves_the_landing(
     code_index = MagicMock(spec=CodeIndexContext, launch_factory=factory, index_trigger=trigger)
     owner = SimpleNamespace(database=case.db, code_indexer=code_index)
     refreshes = _Refreshes(returncode=returncode)
-    with patch.object(GcodeGateway, "incremental_index", autospec=True, side_effect=refreshes):
+    with patch.object(
+        GcodeGateway, "incremental_index", autospec=True, side_effect=refreshes.__call__
+    ):
         reply = await invoke_op(
             owner,
             "refresh_landed_index",
