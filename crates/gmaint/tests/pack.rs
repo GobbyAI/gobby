@@ -1,1 +1,507 @@
 //! Packing and unpacking an installation.
+
+#![cfg(any(target_os = "linux", target_vendor = "apple"))]
+
+use std::error::Error;
+use std::fs::{self, File, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use flate2::{Compression, write::GzEncoder};
+use gobby_core::child::{CancelSignal, ProviderEnvironment};
+use gobby_core::pid_file::{Role, claim_pid_file};
+use gobby_maintenance::files_archive::maintenance_claim;
+use gobby_maintenance::hub_backup::integrity::file_digest;
+use gobby_maintenance::pack::{Locations, PackArchive, UnpackPlan};
+use gobby_maintenance::postgres_backup::{
+    DUMP_NAME, Database, Inspection, METADATA_NAME, PostgresBackup, RestoreOptions, SUMS_NAME,
+};
+use serde_json::json;
+use tar::{Builder, EntryType, Header};
+use uuid::Uuid;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+struct Installation {
+    root: tempfile::TempDir,
+    home: PathBuf,
+    files: PathBuf,
+    project: PathBuf,
+    project_gobby: PathBuf,
+}
+
+impl Installation {
+    fn new() -> TestResult<Self> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("home");
+        let files = root.path().join("files");
+        let project = root.path().join("project");
+        let project_gobby = project.join(".gobby");
+        for path in [&home, &files, &project, &project_gobby] {
+            fs::DirBuilder::new().mode(0o700).create(path)?;
+        }
+        Ok(Self {
+            root,
+            home,
+            files,
+            project,
+            project_gobby,
+        })
+    }
+
+    fn locations(&self) -> Locations<'_> {
+        Locations {
+            home: &self.home,
+            files_home: &self.files,
+            project_gobby: &self.project_gobby,
+        }
+    }
+
+    fn output(&self) -> PathBuf {
+        self.root.path().join("pack.tar.gz")
+    }
+
+    fn python(&self, code: &str, archive: &Path, extra: &[&str]) -> TestResult {
+        let output = Command::new("uv")
+            .args(["run", "--no-sync", "--offline", "env"])
+            .arg(format!("HOME={}", self.root.path().display()))
+            .args(["python", "-I", "-c", code])
+            .arg(archive)
+            .args(extra)
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .env("GOBBY_HOME", &self.home)
+            .env("GOBBY_TEST_PACK_FILES", &self.files)
+            .env("GOBBY_TEST_PACK_PROJECT", &self.project)
+            .env("GOBBY_TEST_PROTECT", "1")
+            .env_remove("DATABASE_URL")
+            .env_remove("GOBBY_SCHEMA_TEST_DATABASE_URL")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "isolated Python archive operation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+}
+
+const PYTHON_PACK: &str = r#"
+from os import environ
+from pathlib import Path
+from sys import argv
+from gobby.cli.hub_backup.files_home import write_restricted_archive
+from gobby.cli.utils import get_gobby_home
+
+home = get_gobby_home()
+files = Path(environ["GOBBY_TEST_PACK_FILES"])
+write_restricted_archive(
+    Path(argv[1]),
+    [
+        ("gobby/config", home / "config"),
+        ("gobby/machine_id", home / "machine_id"),
+        ("gobby/.secret_kek", home / ".secret_kek"),
+        ("gobby/files", files),
+    ],
+    files_home=files,
+    source_roots=(home,),
+)
+"#;
+
+const PYTHON_UNPACK: &str = r#"
+from importlib import import_module
+from os import chdir, environ
+from pathlib import Path
+from sys import argv
+from unittest.mock import patch
+from click.testing import CliRunner
+
+pack = import_module("gobby.cli.pack")
+chdir(environ["GOBBY_TEST_PACK_PROJECT"])
+with (
+    patch.object(pack, "_daemon_is_running", return_value=False),
+    patch.object(pack, "_stop_docker_services", return_value=False),
+    patch.object(pack, "require_destination_files_home",
+                 return_value=Path(environ["GOBBY_TEST_PACK_FILES"])),
+):
+    result = CliRunner().invoke(pack.unpack, [argv[1], "--no-docker", "--no-postgres", "--force"])
+if len(argv) > 2:
+    assert result.exit_code == 1, result.output
+    assert result.output == f"Error: {argv[2]}\n", result.output
+else:
+    assert result.exit_code == 0, (result.output, result.exception)
+"#;
+
+fn append(
+    tar: &mut Builder<GzEncoder<File>>,
+    kind: EntryType,
+    name: &str,
+    mode: u32,
+    contents: &[u8],
+) -> TestResult {
+    let mut header = Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_mode(mode);
+    header.set_size(contents.len().try_into()?);
+    let raw = header.as_gnu_mut().ok_or("expected GNU tar header")?;
+    raw.name[..name.len()].copy_from_slice(name.as_bytes());
+    header.set_cksum();
+    tar.append(&header, contents)?;
+    Ok(())
+}
+
+fn archive(path: &Path, members: &[(EntryType, &str, u32, &[u8])]) -> TestResult {
+    let mut tar = Builder::new(GzEncoder::new(File::create(path)?, Compression::fast()));
+    for &(kind, name, mode, contents) in members {
+        append(&mut tar, kind, name, mode, contents)?;
+    }
+    tar.into_inner()?.finish()?;
+    Ok(())
+}
+
+fn mode(path: &Path) -> TestResult<u32> {
+    Ok(fs::metadata(path)?.permissions().mode() & 0o7777)
+}
+
+#[test]
+fn unsafe_members_match_python() -> TestResult {
+    let host = Installation::new()?;
+    let output = host.output();
+    fs::write(host.home.join("good"), b"original")?;
+    let cases = [
+        (
+            EntryType::Symlink,
+            "gobby/link",
+            "only regular files and directories are supported",
+        ),
+        (
+            EntryType::new(b'1'),
+            "gobby/hard",
+            "only regular files and directories are supported",
+        ),
+        (
+            EntryType::Fifo,
+            "gobby/fifo",
+            "only regular files and directories are supported",
+        ),
+        (
+            EntryType::Regular,
+            "gobby//absolute",
+            "absolute paths are not allowed",
+        ),
+        (
+            EntryType::Regular,
+            "gobby/C:/absolute",
+            "absolute paths are not allowed",
+        ),
+        (
+            EntryType::Regular,
+            "gobby/../escape",
+            "parent-directory traversal is not allowed",
+        ),
+    ];
+    for (kind, name, reason) in cases {
+        let message = format!("Unsafe archive member '{name}': {reason}");
+        archive(
+            &output,
+            &[
+                (EntryType::Regular, "gobby/good", 0o600, b"replacement"),
+                (kind, name, 0o600, b""),
+            ],
+        )?;
+        host.python(PYTHON_UNPACK, &output, &[&message])?;
+        assert_eq!(
+            UnpackPlan::prepare(&host.locations(), &output, false)
+                .expect_err("unsafe member must be refused during preparation")
+                .to_string(),
+            message
+        );
+        assert_eq!(fs::read(host.home.join("good"))?, b"original");
+        assert!(!host.root.path().join("escape").exists());
+        assert_eq!(fs::read_dir(&host.home)?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn archives_cross_both_ways() -> TestResult {
+    let source = Installation::new()?;
+    fs::create_dir(source.home.join("config"))?;
+    fs::write(source.home.join("config/nested"), b"fixture data")?;
+    fs::write(source.home.join("machine_id"), b"fixture machine")?;
+    fs::write(source.home.join(".secret_kek"), b"synthetic key fixture")?;
+    fs::write(source.files.join("asset"), b"files home fixture")?;
+    let output = source.output();
+    source.python(PYTHON_PACK, &output, &[])?;
+
+    let target = Installation::new()?;
+    let claim = maintenance_claim(&target.home)?;
+    let locations = target.locations();
+    let plan = UnpackPlan::prepare(&locations, &output, false)?;
+    let replacement = source.root.path().join("replacement");
+    archive(
+        &replacement,
+        &[(
+            EntryType::Regular,
+            "gobby/config/nested",
+            0o600,
+            b"unvalidated data",
+        )],
+    )?;
+    fs::rename(replacement, &output)?;
+    plan.apply(&claim)?;
+    assert_eq!(
+        fs::read(target.home.join("config/nested"))?,
+        b"fixture data"
+    );
+    assert!(!target.home.join("machine_id").exists());
+    assert_eq!(
+        fs::read(target.home.join(".secret_kek"))?,
+        b"synthetic key fixture"
+    );
+    assert_eq!(fs::read(target.files.join("asset"))?, b"files home fixture");
+
+    fs::hard_link(
+        target.home.join("config/nested"),
+        target.home.join("config/second"),
+    )?;
+    let mut writer = PackArchive::create(&locations, &output, &claim)?;
+    writer.append_home(Path::new("config"))?;
+    writer.append_files_home()?;
+    writer.publish()?;
+
+    let restored = Installation::new()?;
+    restored.python(PYTHON_UNPACK, &output, &[])?;
+    for name in ["nested", "second"] {
+        assert_eq!(
+            fs::read(restored.home.join("config").join(name))?,
+            b"fixture data"
+        );
+    }
+    assert_eq!(
+        fs::read(restored.files.join("asset"))?,
+        b"files home fixture"
+    );
+    Ok(())
+}
+
+#[test]
+fn unpack_writes_through_held_directories() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let locations = target.locations();
+    let claim = maintenance_claim(&target.home)?;
+    let current = target.home.join("current");
+    fs::write(&current, b"untouched")?;
+    fs::set_permissions(&current, Permissions::from_mode(0o6750))?;
+    let good = (
+        EntryType::Regular,
+        "gobby/current",
+        0o7777,
+        b"replacement".as_slice(),
+    );
+    archive(&output, &[good, good])?;
+    assert!(UnpackPlan::prepare(&locations, &output, false).is_err());
+    assert_eq!(fs::read(&current)?, b"untouched");
+
+    let chosen = target.home.join("chosen");
+    fs::create_dir(&chosen)?;
+    let child = (
+        EntryType::Regular,
+        "gobby/chosen/new",
+        0o7777,
+        b"new".as_slice(),
+    );
+    let outside = target.root.path().join("outside");
+    fs::create_dir(&outside)?;
+    archive(&output, &[child])?;
+    let plan = UnpackPlan::prepare(&locations, &output, false)?;
+    fs::rename(&chosen, target.home.join("moved"))?;
+    symlink(&outside, &chosen)?;
+    assert!(plan.apply(&claim).is_err());
+    assert_eq!(fs::read_dir(&outside)?.count(), 0);
+
+    archive(
+        &output,
+        &[
+            good,
+            (EntryType::Directory, "gobby/newdir", 0o4555, b""),
+            (EntryType::Regular, "gobby/newdir/newfile", 0o6777, b"new"),
+        ],
+    )?;
+    UnpackPlan::prepare(&locations, &output, false)?.apply(&claim)?;
+    assert_eq!(fs::read(&current)?, b"replacement");
+    assert_eq!(mode(&current)?, 0o750);
+    assert_eq!(fs::read(target.home.join("newdir/newfile"))?, b"new");
+    assert_eq!(mode(&target.home.join("newdir/newfile"))?, 0o755);
+    assert_eq!(mode(&target.home.join("newdir"))?, 0o555);
+    fs::set_permissions(target.home.join("newdir"), Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+struct DatabaseProbe<'a> {
+    pid: &'a Path,
+    last_file: &'a Path,
+}
+
+impl Database for DatabaseProbe<'_> {
+    async fn inspect(&self, _: &str) -> Result<Inspection, String> {
+        Ok(Inspection {
+            server_version: "18.1".into(),
+            pg_search: true,
+            pgaudit: true,
+            pgcrypto: true,
+        })
+    }
+
+    async fn reset(&self, _: &str) -> Result<(), String> {
+        assert!(!self.last_file.exists());
+        assert!(
+            claim_pid_file(self.pid, Role::Daemon)
+                .map_err(|error| error.to_string())?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    async fn release_restored_epoch(&self, _: &str) -> Result<Option<Uuid>, String> {
+        assert!(
+            claim_pid_file(self.pid, Role::Daemon)
+                .map_err(|error| error.to_string())?
+                .is_none()
+        );
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn no_daemon_starts_during_an_unpack() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let dump = b"synthetic postgres fixture";
+    let dump_path = target.root.path().join(DUMP_NAME);
+    fs::write(&dump_path, dump)?;
+    let (digest, _) = file_digest(&dump_path)?;
+    let metadata = json!({"dump_sha256": digest}).to_string();
+    let checksums = format!("{digest}  {DUMP_NAME}\n");
+    let dump_member = format!("gobby/postgres/{DUMP_NAME}");
+    let metadata_member = format!("gobby/postgres/{METADATA_NAME}");
+    let sums_member = format!("gobby/postgres/{SUMS_NAME}");
+    archive(
+        &output,
+        &[
+            (EntryType::Regular, &dump_member, 0o600, dump),
+            (
+                EntryType::Regular,
+                &metadata_member,
+                0o600,
+                metadata.as_bytes(),
+            ),
+            (
+                EntryType::Regular,
+                &sums_member,
+                0o600,
+                checksums.as_bytes(),
+            ),
+            (EntryType::Regular, "gobby/last", 0o600, b"last write"),
+        ],
+    )?;
+    let bootstrap = target.home.join("bootstrap.yaml");
+    fs::write(
+        &bootstrap,
+        "database_url: postgresql://gobby_test:fixture@127.0.0.1:60892/gobby_test\n",
+    )?;
+    fs::set_permissions(&bootstrap, Permissions::from_mode(0o600))?;
+    let docker = target.root.path().join("docker");
+    fs::write(
+        &docker,
+        "#!/bin/sh\ncase \"$*\" in *--list*) exit 0 ;; esac\n/bin/cat > received\n",
+    )?;
+    fs::set_permissions(&docker, Permissions::from_mode(0o700))?;
+    let postgres = PostgresBackup::new(
+        target.home.clone(),
+        ProviderEnvironment::from([
+            ("PATH".into(), target.root.path().as_os_str().to_owned()),
+            ("GOBBY_TEST_PROTECT".into(), "1".into()),
+            ("GOBBY_TEST_ALLOW_DOCKER".into(), "1".into()),
+        ]),
+    );
+    let plan = UnpackPlan::prepare(&target.locations(), &output, false)?;
+    let claim = maintenance_claim(&target.home)?;
+    let pid = target.home.join("gobby.pid");
+    let last_file = target.home.join("last");
+    let database = DatabaseProbe {
+        pid: &pid,
+        last_file: &last_file,
+    };
+    assert!(!last_file.exists());
+    assert!(claim_pid_file(&pid, Role::Daemon)?.is_none());
+    plan.restore_postgres(
+        &claim,
+        &postgres,
+        &database,
+        RestoreOptions::default(),
+        &CancelSignal::new(),
+    )
+    .await?;
+    assert_eq!(fs::read(target.home.join("received"))?, dump);
+    assert!(!last_file.exists());
+    assert!(claim_pid_file(&pid, Role::Daemon)?.is_none());
+    plan.apply(&claim)?;
+    assert_eq!(fs::read(last_file)?, b"last write");
+    assert!(claim_pid_file(&pid, Role::Daemon)?.is_none());
+    drop(claim);
+    assert!(claim_pid_file(&pid, Role::Daemon)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn archives_are_created_private() -> TestResult {
+    let host = Installation::new()?;
+    let output = host.output();
+    let locations = host.locations();
+    let claim = maintenance_claim(&host.home)?;
+    for root in [&host.home, &host.files] {
+        let recursive_output = root.join("archive.tar.gz");
+        assert!(PackArchive::create(&locations, &recursive_output, &claim).is_err());
+        assert!(!recursive_output.exists());
+    }
+    fs::write(host.home.join("config"), b"fixture data")?;
+    fs::write(&output, b"old output")?;
+    let mut staged = PackArchive::create(&locations, &output, &claim)?;
+    let mut stage = None;
+    for entry in fs::read_dir(host.root.path())? {
+        let path = entry?.path();
+        if [&host.home, &host.files, &host.project, &output].contains(&&path) {
+            continue;
+        }
+        assert!(
+            stage.replace(path).is_none(),
+            "multiple staging directories"
+        );
+    }
+    let stage = stage.ok_or("expected private staging directory at creation")?;
+    assert_eq!(mode(&stage)?, 0o700);
+    let entries = fs::read_dir(&stage)?.collect::<Result<Vec<_>, _>>()?;
+    let [private_file] = entries.as_slice() else {
+        return Err("expected a single archive file in the staging directory".into());
+    };
+    assert_eq!(mode(&private_file.path())?, 0o600);
+    assert_eq!(fs::read(&output)?, b"old output");
+
+    symlink("config", host.home.join("linked"))?;
+    let error = staged
+        .append_home(Path::new("linked"))
+        .expect_err("pack must name and refuse a symlink source");
+    assert!(error.to_string().contains("linked"));
+    drop(staged);
+    assert!(!stage.exists());
+    assert_eq!(fs::read(&output)?, b"old output");
+
+    let mut staged = PackArchive::create(&locations, &output, &claim)?;
+    staged.append_home(Path::new("config"))?;
+    staged.publish()?;
+    assert_eq!(mode(&output)?, 0o600);
+    assert_ne!(fs::read(&output)?, b"old output");
+    Ok(())
+}
