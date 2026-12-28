@@ -1,6 +1,14 @@
 //! R4-owned embedding serving lease for a native consumer.
 
 pub(super) mod production;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the embed route and the tool search will call this fill"
+    )
+)]
+pub(super) mod tool_fill;
 mod tool_rebuild;
 #[cfg_attr(
     not(test),

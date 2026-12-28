@@ -5534,6 +5534,13 @@ Before switching `wait_for_output` to its native route, recheck the caller's aut
 Before setting the memory family to Native, finish or abort any pending embedding switch. After the memory activation, keep switch start and resume paused in both Python and Rust until native serving first acknowledges the joint memory and tool projection. Legacy fill checks the durable switch state and bare collection aliases before each write. If a switch starts anyway and the first bare-to-alias flip overlaps a write already in flight, that batch can leave old-model vectors in the new collection. The source rows remain intact. Rebuild the affected projection to repair it.
 
 Before enabling the native cached-tool writer, use the Qdrant configuration from the same epoch as its serving lease and bound concurrent writes. Each writer holds a project fence connection while using ordinary pool connections. Retry writes refused for lack of admission. While the switch journal names a different embedding model for the staged tool collection, the writer refuses the write to every target, including the primary. Before allowing native model switches with this writer active, the Wave 5 caller must retry those refusals after the switch, or the writer must generate embeddings for each target's model.
+
+The native fill of a project's tool embeddings (#27531, dormant) meets the first two of these conditions: each write takes the lease and the Qdrant configuration of one epoch, and all fills of a daemon together write one tool at a time. It retries nothing by itself. A tool refused by a busy project fence counts as failed. A later embed request writes it, and so does a search while the project's own or the global servers have no points at all. A staged switch to another model ends the fill, so the condition on model switches stays open.
+
+Differences from Python's `embed_all_tools`:
+- One fill runs per project, and later callers join it. Python can run several for the same project.
+- The fill covers cached external tools only, so `by_server` lists no internal server. Python also writes the internal tools into the calling project. Natively the serving rebuild and the switch write those under the global project.
+- A failed presence check answers "unavailable" and starts nothing. Python reads it as "no embeddings" and starts a fill.
 <!-- gport:end debt:MCP-FLIP -->
 
 ### CP-WAVE5-REVIEW: Checkpoint review: Stage 2 wave 5 (single-owner switches and the MCP flip)
