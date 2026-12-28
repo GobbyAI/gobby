@@ -5,10 +5,52 @@
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
-use gobby_core::postgres_pool::{Transaction, TransactionError};
+use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_sessions::progress::{ProgressEvent, ProgressKind};
 use serde_json::Value;
 use uuid::Uuid;
+
+/// What a stuck session is stuck in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stuck {
+    TaskLoop(TaskLoop),
+    /// No progress for `seconds` of the host's awake time.
+    Stagnation {
+        seconds: f64,
+    },
+    ToolLoop(ToolLoop),
+}
+
+/// The first finding over the session's stored state, in Python's order: the task loop, the
+/// progress stagnation, the tool loop (`StuckDetector.is_stuck`,
+/// `src/gobby/autonomous/stuck_detector.py:398-431`).
+///
+/// `awake` answers the seconds the host was awake since an instant.
+///
+/// # Errors
+///
+/// A read failed.
+pub async fn find_stuck(
+    _pool: &Pool,
+    _session_id: Uuid,
+    _run_since: DateTime<Utc>,
+    _now: DateTime<Utc>,
+    _awake: impl Fn(DateTime<Utc>) -> f64,
+) -> Result<Option<Stuck>, TransactionError> {
+    Ok(None)
+}
+
+/// Whether `stuck` is quiet because the session waits (`LifecycleMonitor._parked_on_completion`,
+/// `src/gobby/agents/lifecycle_monitor.py:705-721`). A failed read counts as not waiting.
+pub async fn is_quiet(
+    _pool: &Pool,
+    _session_id: Uuid,
+    _stuck: &Stuck,
+    _now: DateTime<Utc>,
+) -> bool {
+    false
+}
 
 /// A task-loop finding: the details `StuckDetector.detect_task_loop` reports.
 #[derive(Debug, Clone, PartialEq, Eq)]

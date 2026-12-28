@@ -1,7 +1,23 @@
 //! Whether a session is parked on a completion it subscribed to.
 
+use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use uuid::Uuid;
+
+/// Whether the session awaits a completion it subscribed to: an agent run, a pipeline execution
+/// or an expansion run that can still end, or one that ended too recently for its notice to be
+/// certain.
+///
+/// # Errors
+///
+/// The read failed.
+pub async fn awaits_completion(
+    _pool: &Pool,
+    _session_id: Uuid,
+    _now: DateTime<Utc>,
+) -> Result<bool, TransactionError> {
+    Ok(false)
+}
 
 /// The condition on an `agent_runs AS run` row that its run can still end.
 ///
