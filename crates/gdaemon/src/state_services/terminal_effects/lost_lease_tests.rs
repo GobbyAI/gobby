@@ -13,6 +13,8 @@ fn effects_over(pool: Arc<Pool>, rig: &Rig) -> TerminalWsEffects<FakeWorker> {
         pool,
         host: None,
         ops: Some(Arc::new(ops)),
+        #[cfg(unix)]
+        native_gate: None,
     }
 }
 

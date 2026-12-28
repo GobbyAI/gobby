@@ -42,7 +42,13 @@ pub(super) fn bind_terminal_ws(
     let handle = families.ctx.extension::<TerminalHandle>()?;
     let pool = families.ctx.serve_pool()?;
     let ops = families.ctx.extension::<WorkerOps>();
-    let effects = Arc::new(TerminalWsEffects { pool, host, ops });
+    let effects = Arc::new(TerminalWsEffects {
+        pool,
+        host,
+        ops,
+        #[cfg(unix)]
+        native_gate: None,
+    });
     let lease = if TERMINAL_TURN_OBSERVER_ACTIVE && let Some((pool, machine)) = turn_authority {
         let lookup_pool = Arc::clone(&pool);
         let (observer, consume) = observer_channel(
@@ -103,6 +109,9 @@ pub(super) struct TerminalWsEffects<C = WorkerLink> {
     /// Absent when the terminal host is disabled.
     pub(super) host: Option<HostAttach>,
     pub(super) ops: Option<Arc<WorkerOps<C>>>,
+    /// The native host's owner operations, bound only while this daemon owns the host.
+    #[cfg(unix)]
+    pub(super) native_gate: Option<Arc<crate::terminal_tools::target_gate::NativeTargetGate>>,
 }
 
 impl<C: WorkerChannel + Send + 'static> TerminalEffects for TerminalWsEffects<C> {
