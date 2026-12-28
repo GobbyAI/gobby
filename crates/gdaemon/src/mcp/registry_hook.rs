@@ -18,6 +18,7 @@ use gobby_workflows::condition::rule_queries::QueryFuture;
 use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 
+use crate::agent_tools::coordination_wait;
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::front_door::sessions;
 #[cfg(unix)]
@@ -228,6 +229,9 @@ fn production_families_with_broker(
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));
+    if coordination_wait::NATIVE_CUT {
+        families.push(coordination_wait::candidate_family(Arc::clone(&deps.pool)));
+    }
     families.push(Box::new(gobby_comms::mcp::CommsTools::new(Arc::clone(
         &deps.pool,
     ))));

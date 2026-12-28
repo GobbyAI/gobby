@@ -29,6 +29,7 @@ use gobby_voice::attached::AttachedSpeech;
 use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
+use crate::agent_tools::coordination_wait::{DeliveryWorker, NATIVE_CUT, WaitsOwner};
 use crate::front_door::hook_execution::lanes::{DoorLifecycle, Interactions, LaneHandles};
 use crate::front_door::hook_execution::registered_processor;
 use crate::front_door::hook_runtime::gateway_slot;
@@ -75,6 +76,7 @@ pub(super) struct ServedDoor {
     handoff_owner: Option<Arc<crate::hook_handoff_delivery::Owner>>,
     replay: Option<Arc<WakeReplay>>,
     holds: Option<Arc<WebChatStart>>,
+    waits: Option<DeliveryWorker>,
     /// Rebuilt by the drop for its one spawned shutdown.
     dropped: bool,
 }
@@ -93,6 +95,7 @@ impl Drop for ServedDoor {
             && replay.is_none()
             && self.processor.is_none()
             && self.handoff_owner.is_none()
+            && self.waits.is_none()
         {
             return;
         }
@@ -105,6 +108,7 @@ impl Drop for ServedDoor {
                 handoff_owner: self.handoff_owner.take(),
                 replay,
                 holds: self.holds.take(),
+                waits: self.waits.take(),
                 dropped: true,
             })));
         }
@@ -119,10 +123,15 @@ struct HookDoorHandoff(Mutex<Option<ServedDoor>>);
 /// Without the hub pool, a UUID machine id, the user's home, the transcript host or the native
 /// tools slot the door stays unbound. A requested processor also refuses worker startup.
 pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
-    install_with_processor(ctx, parts, NATIVE_PROCESSOR_CUT).await;
+    install_with_processor(ctx, parts, NATIVE_PROCESSOR_CUT, NATIVE_CUT).await;
 }
 
-async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, requested: bool) {
+async fn install_with_processor(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    requested: bool,
+    waits: bool,
+) {
     let backend = if parts
         .extensions
         .get::<gateway_slot::GatewaySlot>()
@@ -139,8 +148,14 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
                 "native processor requires complete hook door inputs",
             ));
         }
+        if waits {
+            parts.extensions.insert(WaitsOwner::Unavailable(
+                "coordination waits require complete hook door inputs",
+            ));
+        }
         return;
     };
+    let hub = inputs.hub;
     let mut handles = lane_handles(ctx, parts, &inputs);
     let mut composer_feed = None;
     let mut replay = None;
@@ -188,7 +203,46 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
     if let Some(door) = &served.door {
         lifecycle_feeds(ctx, parts, door);
     }
+    publish_waits(&mut served, parts, hub, waits);
     publish_door(served, parts, native).await;
+}
+
+/// Starts the generation's coordination wait delivery before publishing its owner.
+fn publish_waits(
+    served: &mut ServedDoor,
+    parts: &mut ContextParts,
+    hub: uuid::Uuid,
+    requested: bool,
+) {
+    if !requested {
+        return;
+    }
+    let owner = match start_waits(parts, hub) {
+        Ok(worker) => {
+            served.waits = Some(worker);
+            WaitsOwner::Native
+        }
+        Err(reason) => WaitsOwner::Unavailable(reason),
+    };
+    parts.extensions.insert(owner);
+}
+
+fn start_waits(parts: &ContextParts, hub: uuid::Uuid) -> Result<DeliveryWorker, &'static str> {
+    let pool = parts
+        .serve_pool
+        .as_ref()
+        .ok_or("coordination waits require a serve pool")?;
+    if !pool.capture_fence().is_armed_for(pool) {
+        return Err("coordination waits require an armed serve pool");
+    }
+    let dispatcher = parts
+        .extensions
+        .get::<Arc<dyn WakeDispatcher>>()
+        .ok_or("coordination waits require a wake dispatcher")?;
+    DeliveryWorker::start(Arc::clone(pool), hub, Arc::clone(&*dispatcher)).map_err(|error| {
+        tracing::error!(target: TARGET, ?error, "coordination wait delivery did not start");
+        "coordination wait delivery did not start"
+    })
 }
 
 async fn publish_door(mut served: ServedDoor, parts: &mut ContextParts, native: bool) {
@@ -297,6 +351,7 @@ fn bind_drain_consumers(
         handoff_owner: None,
         replay: None,
         holds: None,
+        waits: None,
         dropped: false,
     }
 }
@@ -587,13 +642,18 @@ pub(super) fn bind(ctx: &FamilyContext) -> Option<ServedDoor> {
     Some(served)
 }
 
-/// Once the doors have closed: ends the held interactions within the allow audit's own limit,
-/// drains that audit, then stops the hub's recovery. Logs
-/// counts only.
+/// Once the doors have closed: stops the coordination wait delivery while its wakes still
+/// work, ends the held interactions within the allow audit's own limit, drains that audit,
+/// then stops the hub's recovery. Logs counts only.
 pub(super) async fn shutdown(served: Option<ServedDoor>) {
     let Some(mut served) = served else {
         return;
     };
+    if let Some(waits) = served.waits.take()
+        && let Err(error) = waits.shutdown().await
+    {
+        tracing::error!(target: TARGET, %error, "coordination wait delivery did not stop");
+    }
     if let Some(replay) = served.replay.take()
         && let Err(error) = replay.close().await
     {
@@ -633,6 +693,9 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod processor_tests;
+
+#[cfg(all(test, unix))]
+mod waits_tests;
 
 fn processor_requested(parts: &ContextParts, backend: RouteBackend, requested: bool) -> bool {
     requested
