@@ -4,7 +4,7 @@
 //! it. A store fault other than a missing row or a rule's refusal is logged and answered
 //! with "Internal server error", never with its message.
 
-use gobby_core::mcp::ToolContext;
+use gobby_core::mcp::{ToolCaller, ToolContext};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -90,12 +90,20 @@ pub(crate) async fn invoke(
     arguments: Value,
     policy: MemoryWritePolicy,
 ) -> Value {
-    let scope = match ToolScope::of_write(context) {
+    let mut scope = match ToolScope::of_write(context) {
         Ok(scope) => scope,
         Err(refusal) => return refusal,
     };
     if !matches!(policy, MemoryWritePolicy::Compiled) && !scope.confined {
-        return json!({"success":false,"error":"Memory write policy requires a verified session or agent"});
+        if matches!(context.caller, Some(ToolCaller::ApiKey { .. }))
+            && scope.session_id.is_some()
+            && scope.current_project.is_some()
+        {
+            // The gateway classified this operator call under the verified session's policy.
+            scope.confined = true;
+        } else {
+            return json!({"success":false,"error":"Memory write policy requires a verified session or agent"});
+        }
     }
     if matches!(policy, MemoryWritePolicy::VisibleGlobal) && !tool.supports_visible_global() {
         return json!({"success":false,"error":"Memory write policy does not apply to this operation"});

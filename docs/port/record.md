@@ -11741,3 +11741,7 @@ Native related-memory lookup requires the resolved dispatch project to match the
 
 - Failed opens retain the Python SDK's status and body. Native MCP issues a session ID only after it accepts initialization and creates an owned entry. A failed open omits the provisional session header the SDK can issue.
 - Memory activation requires #26026 and #27504 to close. On the named integrated tip with #27503 and #26966, verify untracked operator Memory over an initialized native transport makes zero native before-tool, Python policy and Python tool calls, and verify the bound control runs its expected hook.
+
+### Native operator Memory MCP writes (#27541 slice 1)
+
+- The API-key write path is dormant. Before the web client loses its Python route, native Memory writes must serve ordinary logged-in browsers. Before removing the Python MCP path, native Memory writes must serve every agent call Python permits under the applicable policy, and native `surface_memories` must serve every caller class Python serves.
