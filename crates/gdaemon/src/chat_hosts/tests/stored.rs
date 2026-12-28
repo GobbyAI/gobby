@@ -1,5 +1,7 @@
+use gobby_chat::hosts::launch::{LaunchHistory, SandboxPolicy};
 use gobby_chat::hosts::ports::HostPorts;
 use gobby_chat::ws_config::ChatMode;
+use gobby_chat::ws_turn::TurnRequest;
 use gobby_core::family::ConfigEpoch;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -13,6 +15,107 @@ fn ports(pool: Arc<Pool>, config: watch::Receiver<ConfigEpoch>) -> StoredPorts {
 
 pub(super) fn unpublished(pool: Arc<Pool>) -> StoredPorts {
     ports(pool, watch::channel(ConfigEpoch::unpublished()).1)
+}
+
+#[test]
+fn launch_uses_owned_workspace_and_current_resume_state() -> Result<()> {
+    database(async |pool| {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path().to_str().context("fixture workspace")?;
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 VALUES ($1, $2, $3)",
+                &[&MACHINE, &PROJECT, &root],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET sandbox_enabled = false WHERE id = $1",
+                &[&CHAT],
+            )
+            .await?;
+        drop(client);
+        let epoch = ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(
+                [("sandbox.enabled".into(), json!(false))]
+                    .into_iter()
+                    .collect(),
+            ),
+        };
+        let (_publish, config) = watch::channel(epoch);
+        let port = ports(Arc::clone(&pool), config);
+        let request = TurnRequest {
+            target: target(CHAT),
+            request_id: "fixture-turn".into(),
+            message_id: None,
+            provider: Some("claude".into()),
+            model: None,
+            content: "fixture prompt".into(),
+            content_blocks: vec![],
+            pending: None,
+            live_config: None,
+            injected_context: None,
+        };
+        let row = port
+            .read(&request.target.conversation_id, None)
+            .await
+            .map_err(anyhow::Error::msg)?
+            .context("the authorized chat row")?;
+        let launch = port
+            .launch("claude", &request, &row)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(launch.cwd, workspace.path());
+        assert_eq!(launch.model.as_deref(), Some("fixture-model"));
+        assert_eq!(launch.permission_mode, ChatMode::Bypass);
+        assert!(matches!(launch.sandbox.policy, SandboxPolicy::Disabled));
+        assert_eq!(
+            launch.provider_resume_id.as_deref(),
+            Some("first-provider-id")
+        );
+        assert!(matches!(launch.history, LaunchHistory::None));
+
+        assert!(
+            port.clear(&request.target)
+                .await
+                .map_err(anyhow::Error::msg)?
+        );
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO chat_messages (id, conversation_id, role, content, seq)
+                 VALUES ($1, $2, 'user', 'late stored history', 1)",
+                &[&Uuid::new_v4(), &request.target.conversation_id],
+            )
+            .await?;
+        drop(client);
+        let cleared = port
+            .read(&request.target.conversation_id, None)
+            .await
+            .map_err(anyhow::Error::msg)?
+            .context("the cleared chat row")?;
+        let launch = port
+            .launch("claude", &request, &cleared)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert!(launch.provider_resume_id.is_none());
+        assert!(matches!(launch.history, LaunchHistory::None));
+        assert!(port.launch("agy", &request, &cleared).await.is_err());
+
+        let client = pool.get().await?;
+        client
+            .execute(
+                "UPDATE sessions SET machine_id = $1 WHERE id = $2",
+                &[&OTHER_MACHINE, &CHAT],
+            )
+            .await?;
+        drop(client);
+        assert!(port.launch("claude", &request, &cleared).await.is_err());
+        Ok(())
+    })
 }
 
 #[test]

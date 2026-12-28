@@ -7,7 +7,7 @@ use gobby_chat::hosts::claude::ports::{ClaudePort, ClaudeProcess};
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use gobby_chat::ws_config::ChatMode;
 use gobby_core::acp::ChildEnvironment;
-use gobby_daemon::chat_hosts::claude::{NO_CLI, NO_ENDPOINT_KEY, NO_FOLDER, NO_GMCP, SANDBOX};
+use gobby_daemon::chat_hosts::claude::{NO_CLI, NO_ENDPOINT_KEY, NO_FOLDER, NO_GMCP};
 use serde_json::json;
 
 use super::endpoint::{BASE, Endpoints, KEY, LOCKED, LOST};
@@ -378,7 +378,7 @@ async fn a_plain_model_keeps_the_daemons_provider_variables() -> Result<()> {
 }
 
 #[tokio::test]
-async fn every_enabled_sandbox_refuses() -> Result<()> {
+async fn invalid_enabled_sandbox_refuses() -> Result<()> {
     let files = Files::new()?;
     files.started().await?;
     for policy in [
@@ -391,8 +391,7 @@ async fn every_enabled_sandbox_refuses() -> Result<()> {
     ] {
         let mut launch = files.launch();
         launch.sandbox.policy = SandboxPolicy::Enabled(policy.clone());
-        let refusal = files.refusal(&launch).await;
-        assert_eq!(refusal.as_deref(), Some(SANDBOX), "{policy}");
+        assert!(files.refusal(&launch).await.is_some(), "{policy}");
     }
     let mut left: Vec<_> = fs::read_dir(files.root.path())?
         .map(|entry| Ok(entry?.file_name()))
@@ -400,6 +399,115 @@ async fn every_enabled_sandbox_refuses() -> Result<()> {
     left.sort();
     assert_eq!(left, ["bin", "other-gobby-home", "workspace"]);
     assert_eq!(fs::read_dir(files.at("workspace"))?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() -> Result<()> {
+    let mut files = Files::new()?;
+    let user = files.at("user-claude");
+    fs::create_dir(&user)?;
+    let user_settings = user.join("settings.json");
+    let user_document = r#"{"hooks":{"PreToolUse":[]},"permissions":{"allow":["Bash"]}}"#;
+    fs::write(&user_settings, user_document)?;
+    files.ambient(
+        "CLAUDE_CONFIG_DIR",
+        user.to_str().context("fixture Claude folder")?,
+    );
+    let mut launch = files.launch();
+    let pattern = files.at("workspace/cache/**/*.txt");
+    let child_path = files.at("workspace/local-cache");
+    let mut policy = json!({
+        "enabled": true,
+        "backend": "srt",
+        "mode": "permissive",
+        "allow_network": false,
+        "extra_read_paths": [files.at("workspace")],
+        "extra_write_paths": [&pattern, &child_path],
+        "extra_deny_read_paths": [],
+        "extra_deny_write_paths": [],
+        "allowed_domains": ["models.example.test"],
+        "denied_domains": [],
+        "allow_git_network": false,
+        "allow_package_registries": false,
+        "allow_unix_sockets": [],
+    });
+    launch.sandbox.policy = SandboxPolicy::Enabled(policy.clone());
+    let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    let path = process.settings.context("daemon-owned Claude settings")?;
+    let lists = process
+        .sandbox_lists
+        .context("independently resolved sandbox lists")?;
+    assert_ne!(path, user_settings);
+    assert_eq!(fs::read_to_string(user_settings)?, user_document);
+    let settings: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    assert!(settings.get("hooks").is_none());
+    assert!(settings["permissions"].get("allow").is_none());
+    let sandbox = &settings["sandbox"];
+    let filesystem = &sandbox["filesystem"];
+    assert_eq!(sandbox["enabled"], true);
+    assert_eq!(filesystem["denyRead"], json!(lists.deny_read));
+    assert_eq!(filesystem["denyWrite"], json!(lists.deny_write));
+    assert_eq!(filesystem["allowWrite"], json!(lists.allow_write));
+    assert!(filesystem.get("allowRead").is_none());
+    let network = &sandbox["network"];
+    assert_eq!(network["allowedDomains"], json!(lists.allowed_domains));
+    assert_eq!(network["allowUnixSockets"], json!([]));
+    for requested in [pattern, child_path] {
+        let relative = requested.strip_prefix(files.root.path())?;
+        assert!(
+            lists
+                .allow_write
+                .iter()
+                .any(|entry| std::path::Path::new(entry).ends_with(relative)),
+            "{}",
+            requested.display()
+        );
+    }
+    for protected in [
+        "bootstrap.yaml",
+        ".secret_kek",
+        "grants",
+        "tools/srt",
+        "break_glass",
+        ".break_glass-staging",
+        "session-credentials",
+        "capability_signing_key",
+        ".capability_signing_key-staging",
+    ] {
+        let path = files.at("other-gobby-home").join(protected);
+        assert!(
+            lists
+                .deny_write
+                .iter()
+                .any(|entry| std::path::Path::new(entry) == path),
+            "{}",
+            path.display()
+        );
+    }
+    policy["extra_read_paths"] = json!([files.at("other-gobby-home/bootstrap.yaml")]);
+    launch.sandbox.policy = SandboxPolicy::Enabled(policy);
+    assert!(files.refusal(&launch).await.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_endpoint_is_checked_again_for_each_process() -> Result<()> {
+    let mut files = Files::new()?;
+    let endpoints = Endpoints::serve(&mut files.port, Some(KEY), false);
+    let launch = files.launch_on("endpoint:fixture");
+    let first = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    assert_eq!(child(&first)["ANTHROPIC_BASE_URL"], BASE);
+
+    for address in ["http://8.8.8.8:9123/v1", "http://localhost:9123/v1"] {
+        endpoints.configure(address, Some(KEY));
+        assert!(files.refusal(&launch).await.is_some(), "{address}");
+    }
+
+    let private = "http://192.168.1.10:9123/v1";
+    endpoints.configure(private, Some(KEY));
+    let replacement = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    assert_eq!(child(&replacement)["ANTHROPIC_BASE_URL"], private);
     Ok(())
 }
 
