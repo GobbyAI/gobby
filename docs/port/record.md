@@ -11612,3 +11612,9 @@ The agents cut binds the native completion port once during startup, before fami
 - Migration 472 requires both static seat IDs and a reviewer session for a bound review. A manual review row has no static seat IDs. Rust and Python check the binding before the review mode, so applying repairs to an unbound manual row returns retryable `binding_pending`.
 - Rust durably revokes a pending intent when it verifies that reviewed sections have changed. Python also revokes when reviewed-section validation fails for other reasons. Rust refuses an unreadable or unparseable plan and leaves its intent pending. Each later apply checks the guarded path and bytes again.
 - The seven native tools keep the `Proxy` route by default.
+
+### #27480 Native model endpoint transport
+
+- The operator approved refusing public plaintext HTTP as a difference from Python. Native requests use the exact configured origin and dial only addresses from the shared destination check. Public HTTPS and private HTTPS use certificate verification. Private plaintext HTTP warns once per endpoint and configuration without logging its URL or credentials.
+- Only an operator may set or unset an `api_base` leaf through the HTTP or MCP configuration patch. A denied patch applies none of its changes.
+- Before a native CLI chat can launch against a plaintext model endpoint, check its configured destination. Launch with a checked literal address or with a provider that pins its connection to the checked peer. Otherwise refuse the hostname before launching. The activation test must show that the refusal starts no process.
