@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use crate::common::gw2_harness::POLICY_PROBE_BOOTSTRAP;
 
 use super::{
-    GDAEMON, MACHINE_ID, PROJECT_ID, REPO_ROOT, admission_open, agent, python_seed, test_hub, wait_for,
+    GDAEMON, MACHINE_ID, PROJECT_ID, REPO_ROOT, admission_open, agent, python_seed, test_hub,
+    wait_for,
 };
 
 const SIGNING_KEY: [u8; 32] = [71; 32];
