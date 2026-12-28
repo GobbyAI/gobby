@@ -185,7 +185,7 @@ async fn a_launch_waits_for_the_proven_stop_in_its_checkout() -> Result<()> {
                     let label = format!("{args} held={held} stop_pending={stop_pending}");
                     let args: SpawnArgs = serde_json::from_value(args)?;
                     let resolved = pool
-                        .fenced_transaction(None, async |tx| {
+                        .transaction(None, async |tx| {
                             checkout::resolve(
                                 tx,
                                 &args,
