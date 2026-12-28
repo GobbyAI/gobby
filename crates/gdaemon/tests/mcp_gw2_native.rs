@@ -206,10 +206,7 @@ fn add_recording_server(harness: &GatewayHarness, name: &str) -> bool {
         }),
     );
     assert_eq!(status, 200, "adding {name} answered {answer}");
-    assert_eq!(
-        answer["result"]["success"], true,
-        "adding {name} answered {answer}"
-    );
+    assert_eq!(answer["success"], true, "adding {name} answered {answer}");
     answer["result"]["connected"]
         .as_bool()
         .expect("the add answers its connection state")
