@@ -1,7 +1,7 @@
 use std::{process::Command, time::Duration};
 
 use gobby_core::{
-    config::EmbeddingConfig,
+    config::{EmbeddingConfig, QdrantConfig},
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
         ServingGeneration, SwitchJournal, SwitchPhase, serving_binding,
@@ -10,30 +10,19 @@ use gobby_core::{
 };
 
 use super::{
-    Arc, ConfigEpoch, EXTERNAL_TOOL, EmbeddingGenerationError, FsPath, MODEL, Pool, REVISION, Rows,
-    Scenario, TOOL_COLLECTION, TcpListener, Uuid, Value, VectorFixture, config_channel, json,
-    point_id, vector_app, with_hub,
+    Arc, ConfigEpoch, EXTERNAL_TOOL, FsPath, MODEL, Pool, REVISION, Rows, Scenario,
+    TOOL_COLLECTION, TcpListener, Uuid, Value, VectorFixture, config_channel, json, point_id,
+    vector_app, with_hub,
 };
+use crate::serve::embedding_generation::tool_writer::write_cached_tool;
 
 const STAGED_TOOLS: &str = "tool_embeddings@writer-fixture";
-
-// Tests-only entry. The dormant implementation supplies this operation after RED.
-async fn write_cached_tool(
-    _pool: &Arc<Pool>,
-    _fence: &ProjectWriteFence,
-    _serving: &ServingGeneration,
-    _vector_url: &str,
-    _project: Uuid,
-    _tool: Uuid,
-) -> anyhow::Result<()> {
-    Err(EmbeddingGenerationError::Unavailable.into())
-}
 
 struct WriterFixture {
     rows: Rows,
     pool: Arc<Pool>,
     fence: ProjectWriteFence,
-    serving: ServingGeneration,
+    serving: Arc<ServingGeneration>,
     vectors: Arc<VectorFixture>,
     vector_url: String,
     server: tokio::task::JoinHandle<()>,
@@ -98,10 +87,10 @@ impl WriterFixture {
             rows,
             fence: ProjectWriteFence::new(Arc::clone(&pool)),
             pool,
-            serving: ServingGeneration {
+            serving: Arc::new(ServingGeneration {
                 binding,
                 lease: Arc::new(lease),
-            },
+            }),
             vectors,
             vector_url,
             server,
@@ -110,10 +99,12 @@ impl WriterFixture {
 
     async fn write(&self) -> anyhow::Result<()> {
         write_cached_tool(
-            &self.pool,
-            &self.fence,
-            &self.serving,
-            &self.vector_url,
+            Arc::clone(&self.pool),
+            Arc::clone(&self.serving),
+            QdrantConfig {
+                url: Some(self.vector_url.clone()),
+                api_key: None,
+            },
             self.rows.project,
             self.rows.tool,
         )
