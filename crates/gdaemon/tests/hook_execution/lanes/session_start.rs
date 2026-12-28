@@ -834,22 +834,25 @@ fn receipt_names(receipts: &Receipts) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A live tool decision whose start runs out of budget is refused without a receipt.
-fn refused_by_its_start(door: &Door, delivery: &Delivery) -> Result<()> {
+/// A live tool decision whose start runs out of budget is refused without a receipt. Its budget
+/// starts here, so the caller's setup takes nothing from it.
+fn refused_by_its_start(door: &Door, delivery: Delivery) -> Result<Delivery> {
     let passes = Passes::new(marking, OnStart::Expires);
     let receipts = Receipts::new(prepared);
-    let outcome = door.deliver(&passes, &receipts, delivery)?;
+    let delivery = delivery.deadline(Instant::now() + EXTENSION);
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
     assert_eq!(
         passes.events(),
         [HookEventType::SessionStart],
-        "a real start ran and ended the delivery; no tool pass ran"
+        "a real start ran and ended the delivery; no tool pass ran: {:?}",
+        outcome.as_ref().map(|answer| answer.evaluated)
     );
     assert!(
         matches!(outcome, Err(AdapterExecutionError::Unavailable { .. })),
         "{outcome:?}"
     );
     assert_eq!(receipt_names(&receipts), []);
-    Ok(())
+    Ok(delivery)
 }
 
 /// The tool call's answer without its receipt.
@@ -931,7 +934,7 @@ fn deferred_start_gives_no_verdict_and_keeps_the_receipt_session() -> Result<()>
     const MAIL: &str = "synthetic mail after a refused start";
     let door = fresh_door()?;
     let owned = claimed(&door.hub, fresh_tool(&door.hub, Instant::now() + EXTENSION))?;
-    refused_by_its_start(&door, &owned)?;
+    let owned = refused_by_its_start(&door, owned)?;
     let session = registered(&door.hub)?;
 
     door.hub
@@ -1151,7 +1154,7 @@ fn a_claimed_tool_verdict_mints_its_credential() -> Result<()> {
 fn a_start_ended_tool_decision_settles_no_claim() -> Result<()> {
     let door = fresh_door()?;
     let delivery = claimed(&door.hub, fresh_tool(&door.hub, Instant::now() + EXTENSION))?;
-    refused_by_its_start(&door, &delivery)?;
+    refused_by_its_start(&door, delivery)?;
     registered(&door.hub)?;
     Ok(())
 }
