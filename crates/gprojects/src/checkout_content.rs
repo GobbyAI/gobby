@@ -125,7 +125,7 @@ async fn git_files(root: &OwnedFd) -> Option<HashSet<Vec<u8>>> {
     let mut files = HashSet::new();
     for output in [tracked, untracked] {
         let output = output
-            .inspect_err(|error| log::warn!("git ls-files did not run: {error}"))
+            .inspect_err(|_| tracing::warn!("git ls-files did not run"))
             .ok()?;
         if !output.status.success() {
             return None;
@@ -269,7 +269,7 @@ fn text(root: &Path, held: Option<&OwnedFd>, path: &str, max_size: u64) -> Resul
 /// The first `limit` bytes of the file. The answer names no host error, so the log does.
 fn prefix(entry: &FileEntry, limit: u64) -> Result<Vec<u8>, Refused> {
     let failed = |error: io::Error| {
-        log::warn!("a checkout file was not read: {error}");
+        tracing::warn!(error_kind = ?error.kind(), "a checkout file was not read");
         refused(DomainErrorClass::Internal, "Failed to read file")
     };
     let file = entry.open().map_err(|error| match error {

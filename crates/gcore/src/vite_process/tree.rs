@@ -91,6 +91,6 @@ pub(super) async fn end(mut child: Child, tree: &ProcessTree) {
     // In case the tree could not be signalled. Until the wait below, the pid is the child's.
     let _ = child.start_kill();
     if let Err(error) = child.wait().await {
-        log::warn!("Could not wait for an ended web UI process: {error}");
+        tracing::warn!(error_kind = ?error.kind(), "Could not wait for an ended web UI process");
     }
 }

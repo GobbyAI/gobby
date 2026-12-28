@@ -195,10 +195,8 @@ mod socket {
         }
 
         pub(super) async fn reply(&self, response: &Value) {
-            if let Err(error) = self.write_message(response).await {
-                log::debug!(
-                    "Codex daemon connection closed while writing JSON-RPC response: {error}"
-                );
+            if self.write_message(response).await.is_err() {
+                tracing::debug!("Codex daemon connection closed while writing JSON-RPC response");
             }
         }
 
@@ -216,10 +214,10 @@ mod socket {
             };
             match wait_for(CodexClock::ForcedClose, closing).await {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    log::debug!("Codex daemon connection failed while closing: {error}")
+                Ok(Err(_)) => {
+                    tracing::debug!("Codex daemon connection failed while closing")
                 }
-                Err(_) => log::debug!("Codex daemon connection did not take the close frame"),
+                Err(_) => tracing::debug!("Codex daemon connection did not take the close frame"),
             }
         }
     }
@@ -309,11 +307,11 @@ mod socket {
                 Ok(Message::Text(text)) => reading.frame(text.as_bytes(), &deliveries),
                 Ok(Message::Close(_)) => break,
                 Ok(Message::Binary(bytes)) => {
-                    log::warn!("Skipping binary Codex daemon frame ({} bytes)", bytes.len())
+                    tracing::warn!(bytes = bytes.len(), "Skipping binary Codex daemon frame")
                 }
                 Ok(_) => {}
-                Err(error) => {
-                    log::warn!("Codex daemon connection failed: {error}");
+                Err(_) => {
+                    tracing::warn!("Codex daemon connection failed");
                     break;
                 }
             }

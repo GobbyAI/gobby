@@ -251,43 +251,43 @@ pub(super) fn open_capture(
     create: bool,
     hooks: &Hooks,
 ) -> Option<OwnedFd> {
-    let unusable = |why: &dyn std::fmt::Display| {
-        log::warn!("files_home capture directory {name:?} is unusable: {why}");
+    let unusable = |reason: &'static str| {
+        tracing::warn!(reason, "files_home capture directory is unusable");
         None
     };
     if create {
         match sys::mkdir_at(parent.as_raw_fd(), name) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return unusable(&error),
+            Err(_) => return unusable("create failed"),
         }
     }
     let capture = match sys::open_at(parent.as_raw_fd(), name, DIRECTORY_FLAGS, 0) {
         Ok(capture) => capture,
         Err(error) if !create && error.kind() == ErrorKind::NotFound => return None,
-        Err(error) => return unusable(&error),
+        Err(_) => return unusable("open failed"),
     };
     let status = match sys::fstat(capture.as_fd()) {
         Ok(status) => status,
-        Err(error) => return unusable(&error),
+        Err(_) => return unusable("stat failed"),
     };
     let dev = sys::identity(&status).dev;
     #[cfg(test)]
     let dev = match super::hook::fire(hooks, super::hook::Point::HoldCapture) {
-        super::hook::Action::Fail(error) => return unusable(&error),
+        super::hook::Action::Fail(_) => return unusable("stat failed"),
         super::hook::Action::ForeignDevice => dev.wrapping_add(1),
         _ => dev,
     };
     #[cfg(not(test))]
     let _ = hooks;
     if status.st_uid != euid {
-        return unusable(&"not owned by the effective uid");
+        return unusable("not owned by the effective uid");
     }
     if status.st_mode & 0o077 != 0 {
-        return unusable(&"group or other mode bits are set");
+        return unusable("group or other mode bits are set");
     }
     if dev != root_dev {
-        return unusable(&"on another device than the root");
+        return unusable("on another device than the root");
     }
     Some(capture)
 }
@@ -298,12 +298,12 @@ pub(super) fn list_parked(capture: &OwnedFd) -> Vec<RelName> {
         Ok(names) => names
             .into_iter()
             .map(|name| {
-                log::warn!("files_home capture directory holds parked entry {name}");
+                tracing::warn!("files_home capture directory holds a parked entry");
                 RelName(name)
             })
             .collect(),
         Err(error) => {
-            log::warn!("files_home capture directory could not be listed: {error}");
+            tracing::warn!(error_kind = ?error.kind(), "files_home capture directory could not be listed");
             Vec::new()
         }
     }
@@ -542,7 +542,10 @@ impl FilesHome {
                             cleanup: Box::new(cleanup),
                         });
                     }
-                    log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
+                    tracing::warn!(
+                        error_class = cleanup.class(),
+                        "files_home staging was not removed"
+                    );
                 }
                 return Err(error);
             }
@@ -553,7 +556,7 @@ impl FilesHome {
         {
             Ok(()) => Durability::Complete,
             Err(error) => {
-                log::warn!("files_home directory fsync failed after publication: {error}");
+                tracing::warn!(error_kind = ?error.kind(), "files_home directory fsync failed after publication");
                 Durability::Uncertain
             }
         };
@@ -731,7 +734,7 @@ impl FilesHome {
                 .and_then(|()| sys::rename_no_replace(capture, &captured_name, directory, leaf))
         };
         let recover = |step: CaptureStep, error: io::Error| {
-            log::warn!("files_home unlink failed at {step:?} after capture: {error}");
+            tracing::warn!(?step, error_kind = ?error.kind(), "files_home unlink failed after capture");
             match restore() {
                 Ok(()) => FilesHomeError::AfterCapture {
                     step,
@@ -739,9 +742,9 @@ impl FilesHome {
                     restored: true,
                 },
                 Err(restore_error) => {
-                    log::warn!(
-                        "files_home unlink left {} parked: restore failed: {restore_error}",
-                        captured.0
+                    tracing::warn!(
+                        error_kind = ?restore_error.kind(),
+                        "files_home unlink left an entry parked: restore failed"
                     );
                     FilesHomeError::AfterCapture {
                         step,
@@ -784,16 +787,15 @@ impl FilesHome {
         match restore() {
             Ok(()) => Ok(Unlinked::Changed),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                log::warn!(
-                    "files_home unlink left {} parked: its name was taken before restore",
-                    captured.0
+                tracing::warn!(
+                    "files_home unlink left an entry parked: its name was taken before restore"
                 );
                 Ok(Unlinked::Conflict { parked: captured })
             }
             Err(error) => {
-                log::warn!(
-                    "files_home unlink left {} parked: restore failed: {error}",
-                    captured.0
+                tracing::warn!(
+                    error_kind = ?error.kind(),
+                    "files_home unlink left an entry parked: restore failed"
                 );
                 Err(FilesHomeError::AfterCapture {
                     step: CaptureStep::Restore,

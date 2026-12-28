@@ -631,7 +631,7 @@ fn remove_tree(path: &Path) {
         }
     });
     if let Err(error) = result {
-        log::warn!("could not remove generation directory: {error}");
+        tracing::warn!(error_kind = ?error.kind(), "could not remove generation directory");
     }
 }
 

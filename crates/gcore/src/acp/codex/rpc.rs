@@ -162,16 +162,9 @@ impl Shared {
             polled
         })
         .await;
-        if let Err(error) = result {
-            let message = self.callback_failure(&notification.method, &error.0);
-            log::warn!("{message}");
+        if result.is_err() {
+            tracing::warn!("Codex notification handler failed");
         }
-    }
-
-    pub(super) fn callback_failure(&self, method: &str, error: &str) -> String {
-        self.redact(&format!(
-            "Codex notification handler failed for {method}: {error}"
-        ))
     }
 
     pub(super) fn state(&self) -> CodexConnectionState {
@@ -449,9 +442,9 @@ impl Reading {
     pub(super) fn frame(&self, frame: &[u8], deliveries: &mpsc::UnboundedSender<Delivery>) {
         match serde_json::from_slice(frame) {
             Ok(Value::Object(message)) => self.0.dispatch(message, deliveries),
-            _ => log::warn!(
-                "Skipping invalid Codex app-server frame ({} bytes)",
-                frame.len()
+            _ => tracing::warn!(
+                bytes = frame.len(),
+                "Skipping invalid Codex app-server frame"
             ),
         }
     }
@@ -493,7 +486,7 @@ pub(super) async fn read(
             Ok(0) => return,
             Ok(_) => {}
             Err(error) => {
-                log::warn!("Codex app-server stdout failed: {error}");
+                tracing::warn!(error_kind = ?error.kind(), "Codex app-server stdout failed");
                 return;
             }
         }

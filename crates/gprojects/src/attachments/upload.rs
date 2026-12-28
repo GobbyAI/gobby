@@ -276,11 +276,11 @@ async fn project(
 
 fn hold(root: Option<&Path>) -> Result<FilesHome, Refused> {
     let Some(root) = root else {
-        log::warn!("attachment upload refused: files_home is not configured");
+        tracing::warn!("attachment upload refused: files_home is not configured");
         return Err(storage_unavailable());
     };
     FilesHome::hold(root).map_err(|error| {
-        log::warn!("attachment upload refused: {error}");
+        tracing::warn!(error_class = error.class(), "attachment upload refused");
         match error {
             FilesHomeError::Unsupported => {
                 Refused::Detail(StatusCode::NOT_IMPLEMENTED, error.to_string())
@@ -293,7 +293,7 @@ fn hold(root: Option<&Path>) -> Result<FilesHome, Refused> {
 /// Refuses when the staging filesystem has fewer than `bytes` free.
 fn reserve(bytes: u64) -> Result<(), Refused> {
     let free = free_bytes(&tempfile::env::temp_dir()).map_err(|error| {
-        log::warn!("attachment staging space is unknown: {error}");
+        tracing::warn!(error_kind = ?error.kind(), "attachment staging space is unknown");
         storage_unavailable()
     })?;
     if free < bytes {
@@ -416,7 +416,7 @@ async fn publish(
             return Err(storage_unavailable());
         }
         Err(error) => {
-            log::warn!("attachment {} was not stored: {error}", new.id);
+            tracing::warn!(attachment_id = %new.id, error_class = error.class(), "attachment was not stored");
             // These two follow the rename, so the bytes may exist and the row stays.
             if !matches!(
                 error,
@@ -430,8 +430,8 @@ async fn publish(
 
     match repository::mark_published(&pool, &new).await {
         Ok(true) => return parsed(&record),
-        Ok(false) => log::warn!("attachment {} lost its upload claim", new.id),
-        Err(error) => log::warn!("attachment {} publication: {error}", new.id),
+        Ok(false) => tracing::warn!(attachment_id = %new.id, "attachment lost its upload claim"),
+        Err(_) => tracing::warn!(attachment_id = %new.id, "attachment database publication failed"),
     }
     // The bytes are removed only once the row is known to be unpublished. The row stays for
     // whoever claimed it.
@@ -460,7 +460,7 @@ impl Stored {
             if matches!(outcome, Ok(Unlinked::Removed | Unlinked::Missing)) {
                 return Ok(true);
             }
-            log::warn!("{} was not removed: {outcome:?}", self.locator.as_str());
+            super::warn_unlink_refused(&outcome);
             Ok(false)
         })
         .await

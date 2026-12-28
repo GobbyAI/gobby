@@ -217,9 +217,10 @@ impl Drop for CodexRun {
         let (thread_id, turn_id) = (self.turn.thread_id.0.clone(), self.turn.id.clone());
         self.shared.spawn(async move {
             if let Err(error) = interrupt_abandoned(&shared, &thread_id, &turn_id).await {
-                let message =
-                    format!("Codex turn {turn_id} was abandoned but not interrupted: {error}");
-                log::warn!("{}", shared.redact(&message));
+                tracing::warn!(
+                    bytes = error.to_string().len(),
+                    "Codex turn was abandoned but not interrupted"
+                );
             }
         });
     }

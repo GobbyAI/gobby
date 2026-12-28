@@ -84,13 +84,11 @@ pub(super) async fn initialize(
                     "NameAttachRejectedError" | "CheckoutRootTakenError" | "OverlayRegistrationRejectedError"))
             {
                 let cleanup = Arc::clone(&binding);
-                if let Err(cleanup_error) =
-                    filesystem(move || cleanup.remove_owned_marker(&marker)).await
+                if filesystem(move || cleanup.remove_owned_marker(&marker))
+                    .await
+                    .is_err()
                 {
-                    log::warn!(
-                        "Could not clean up project marker at {}: {cleanup_error:?}",
-                        root.display()
-                    );
+                    tracing::warn!("Could not clean up project marker");
                 }
             }
             return Err(error);

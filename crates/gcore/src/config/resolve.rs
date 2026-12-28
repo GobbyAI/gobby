@@ -109,12 +109,12 @@ pub trait ConfigSource {
 
     /// Report a rejected port and the resulting default.
     fn warn_invalid_port(&mut self, key: &str, error: std::num::ParseIntError, default: u16) {
-        log::warn!("invalid port for config key {key:?}: {error}; using default {default}");
+        tracing::warn!(error_class = ?error.kind(), "invalid port for config key {key:?}; using default {default}");
     }
 
     /// Report a value that could not be resolved.
-    fn warn_failed_resolution(&mut self, key: &str, error: &anyhow::Error) {
-        log::warn!("failed to resolve config key {key:?}: {error}");
+    fn warn_failed_resolution(&mut self, key: &str, _error: &anyhow::Error) {
+        tracing::warn!("failed to resolve config key {key:?}");
     }
 }
 
@@ -463,8 +463,8 @@ fn resolve_feature_candidates(
     match serde_json::from_str::<Vec<FeatureCandidate>>(&raw) {
         Ok(candidates) if candidates.is_empty() => None,
         Ok(candidates) => Some(candidates),
-        Err(error) => {
-            log::warn!("invalid feature candidates for config key {config_key:?}: {error}");
+        Err(_) => {
+            tracing::warn!("invalid feature candidates for config key {config_key:?}");
             None
         }
     }
@@ -489,7 +489,9 @@ fn parse_config_bool_or_default(source_key: &str, value: &str, default: bool) ->
         "true" | "1" | "yes" | "on" => true,
         "false" | "0" | "no" | "off" => false,
         _ => {
-            log::warn!("invalid boolean for config key {source_key:?}; using default {default}");
+            tracing::warn!(
+                "invalid boolean for config key {source_key:?}; using default {default}"
+            );
             default
         }
     }
@@ -511,8 +513,8 @@ fn resolve_ai_non_empty(
     }
     let resolved = match source.resolve_value(trimmed) {
         Ok(resolved) => resolved,
-        Err(error) => {
-            log::warn!("failed to resolve config key {source_key:?}: {error}");
+        Err(_) => {
+            tracing::warn!("failed to resolve config key {source_key:?}");
             return None;
         }
     };

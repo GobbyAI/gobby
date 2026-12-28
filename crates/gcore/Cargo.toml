@@ -57,6 +57,7 @@ crc32fast = "1"
 dirs = "6"
 libc = "0.2"
 log = "0.4"
+tracing = { version = "0.1", features = ["log"] }
 # The PID record's generations, which Python writes as unbounded integers.
 num-bigint = "0.4"
 uuid = { version = "1", features = ["v4", "v5"] }

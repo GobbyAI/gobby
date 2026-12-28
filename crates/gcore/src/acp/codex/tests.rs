@@ -314,12 +314,6 @@ async fn diagnostics_mask_the_method_and_a_login_key_containing_a_credential() {
         answer["error"],
         json!({"code": -32601, "message": "No handler registered for x/[REDACTED]"})
     );
-    assert_eq!(
-        client
-            .shared
-            .callback_failure("x/synthetic-secret", "bad synthetic-secret"),
-        "Codex notification handler failed for x/[REDACTED]: bad [REDACTED]"
-    );
     let refusal = client.login_with_api_key("synthetic-secret-extended").await;
     assert!(
         matches!(

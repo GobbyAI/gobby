@@ -22,7 +22,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, Response, StatusCode};
 use gobby_core::family::ConfigEpoch;
-use gobby_core::files_home::{FilesHome, FilesHomeError};
+use gobby_core::files_home::{FilesHome, FilesHomeError, Unlinked};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::{PathMatch, RouteClaim};
 use serde_json::{Value, json};
@@ -31,6 +31,16 @@ use uuid::Uuid;
 use crate::files_owner::{AttachmentRoute, relay};
 use crate::services::ProjectServices;
 use crate::user_document::{Refused, admitted, claim, owned_root, reply};
+
+fn warn_unlink_refused(outcome: &Result<Unlinked, FilesHomeError>) {
+    let reason = match outcome {
+        Ok(Unlinked::Removed | Unlinked::Missing) => return,
+        Ok(Unlinked::Changed) => "changed",
+        Ok(Unlinked::Conflict { .. }) => "conflict",
+        Err(error) => error.class(),
+    };
+    tracing::warn!(reason, "attachment file was not removed");
+}
 
 /// The upload route.
 pub const PATH: &str = "/api/chat/attachments";

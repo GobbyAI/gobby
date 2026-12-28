@@ -499,7 +499,7 @@ impl CodexClient {
             let cursor = py_str(next);
             params["cursor"] = cursor.clone().into();
             if !seen.insert(cursor) {
-                log::warn!("Codex model/list repeated a cursor; stopping pagination");
+                tracing::warn!("Codex model/list repeated a cursor; stopping pagination");
                 return Ok(models);
             }
         }

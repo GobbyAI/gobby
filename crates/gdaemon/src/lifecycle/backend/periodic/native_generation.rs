@@ -45,13 +45,18 @@ impl BackendSupervisor {
         if self.spawns || self.mode != RunnerMode::Rust || round.retryable {
             return false;
         }
-        let Some(fence) = self
-            .fence
-            .as_ref()
-            .filter(|fence| Some(fence.epoch()) == round.lease_epoch)
-        else {
+        let Some(fence) = self.fence.as_ref() else {
             return false;
         };
+        if Some(fence.epoch()) != round.lease_epoch {
+            tracing::warn!(
+                target: "gobby.lifecycle",
+                generation = round.generation,
+                reason = "fence epoch does not match",
+                "no-worker native recovery attachment refused"
+            );
+            return false;
+        }
         let Some(proof) = NoWorkerAuthority::issue(
             round.generation,
             fence.clone(),
@@ -61,10 +66,17 @@ impl BackendSupervisor {
         ) else {
             return false;
         };
-        lock(&self.lease_work.driver)
-            .as_ref()
-            .is_some_and(|driver| {
-                driver.attach_native(proof, round.succeeded.iter().copied().collect())
-            })
+        let driver = lock(&self.lease_work.driver);
+        if let Some(driver) = driver.as_ref() {
+            return driver.attach_native(proof, round.succeeded.iter().copied().collect());
+        }
+        drop(driver);
+        tracing::warn!(
+            target: "gobby.lifecycle",
+            generation = round.generation,
+            reason = "periodic driver missing",
+            "no-worker native recovery attachment refused"
+        );
+        false
     }
 }

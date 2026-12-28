@@ -45,7 +45,7 @@ async fn gate(
         ),
         Ok(None) => Gate::Deny(DEFAULT_DENIAL.into()),
         Err(_) => {
-            log::warn!("ACP pre-tool callback failed for {tool_name}");
+            tracing::warn!("ACP pre-tool callback failed");
             Gate::Deny(CALLBACK_FAILED.into())
         }
     }
@@ -573,11 +573,8 @@ async fn permission(
         Gate::Allow(_) => {
             write_permission_outcome(conn, id, Some(option_id)).await;
         }
-        Gate::Deny(reason) => {
-            log::debug!(
-                "{} ACP declined tool permission ({tool_name}): {reason}",
-                conn.display_name
-            );
+        Gate::Deny(_) => {
+            tracing::debug!(target: "gobby.acp", "ACP declined tool permission");
             write_permission_outcome(conn, id, None).await;
         }
     }

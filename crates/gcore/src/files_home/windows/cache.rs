@@ -526,13 +526,8 @@ impl WindowsCacheStage {
 
 impl Drop for WindowsCacheStage {
     fn drop(&mut self) {
-        if self.directory.is_some()
-            && let Err(error) = self.discard()
-        {
-            log::warn!(
-                "Retained Windows cache stage {}: {error}",
-                self.root().path().display()
-            );
+        if self.directory.is_some() && self.discard().is_err() {
+            tracing::warn!("Retained Windows cache stage");
         }
     }
 }

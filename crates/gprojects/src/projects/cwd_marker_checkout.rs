@@ -388,11 +388,13 @@ fn marker_context(start: &Path) -> Option<Map<String, Value>> {
     match read {
         Ok(Value::Object(marker)) => Some(marker),
         Ok(_) => {
-            log::warn!("Failed to read project context: project.json is not an object");
+            tracing::warn!("Failed to read project context: project.json is not an object");
             None
         }
-        Err(error) => {
-            log::warn!("Failed to read project context: {error}");
+        Err(_) => {
+            tracing::warn!(
+                "Failed to read project context: project.json could not be read or parsed"
+            );
             None
         }
     }

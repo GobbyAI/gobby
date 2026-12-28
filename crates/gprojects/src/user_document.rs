@@ -70,7 +70,7 @@ impl Refused {
     /// `files_home` refused the operation. The body never says why, so the log does;
     /// `missing` is the method's status.
     fn files_home(error: &FilesHomeError, missing: StatusCode) -> Self {
-        log::warn!("USER.md refused: {error}");
+        tracing::warn!(error_class = error.class(), "USER.md refused");
         match error {
             FilesHomeError::Unsupported => {
                 Self::Detail(StatusCode::NOT_IMPLEMENTED, error.to_string())
@@ -89,8 +89,8 @@ impl Refused {
                 }}),
             ),
             Self::Detail(status, detail) => reply(status, &json!({ "detail": detail })),
-            Self::Internal(cause) => {
-                log::error!("files request failed: {cause}");
+            Self::Internal(_) => {
+                tracing::error!("files request failed");
                 reply(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &json!({
@@ -246,7 +246,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 fn hold(root: Option<&Path>, missing: StatusCode) -> Result<FilesHome, Refused> {
     let root = root.ok_or_else(|| {
-        log::warn!("USER.md refused: files_home is not configured");
+        tracing::warn!("USER.md refused: files_home is not configured");
         Refused::detail(missing, "files_home is missing")
     })?;
     FilesHome::hold(root).map_err(|error| Refused::files_home(&error, missing))

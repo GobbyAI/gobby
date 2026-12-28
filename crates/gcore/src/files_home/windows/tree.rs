@@ -98,7 +98,7 @@ impl FilesHome {
         nt::rename(&root, Some(capture), &captured_name, false)?;
         pause!(&self.hooks, AfterCapture);
         let recover = |step: CaptureStep, error: io::Error| {
-            log::warn!("files_home tree removal failed at {step:?} after capture: {error}");
+            tracing::warn!(?step, error_kind = ?error.kind(), "files_home tree removal failed after capture");
             match fault!(&self.hooks, CaptureRestore)
                 .and_then(|()| nt::rename(&root, Some(&parent.directory), &parent.leaf, false))
             {
@@ -108,9 +108,9 @@ impl FilesHome {
                     restored: true,
                 },
                 Err(restore_error) => {
-                    log::warn!(
-                        "files_home tree removal left {} parked: restore failed: {restore_error}",
-                        captured.0
+                    tracing::warn!(
+                        error_kind = ?restore_error.kind(),
+                        "files_home tree removal left an entry parked: restore failed"
                     );
                     FilesHomeError::AfterCapture {
                         step,

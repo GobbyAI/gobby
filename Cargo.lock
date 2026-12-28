@@ -3400,6 +3400,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-tungstenite 0.29.0",
  "toml",
+ "tracing",
  "unicode_names2",
  "ureq",
  "urlencoding",
@@ -3748,7 +3749,6 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "hyper-util",
- "log",
  "md-5",
  "percent-encoding",
  "rustix",
@@ -3757,6 +3757,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "uuid",
  "yaml_serde",
 ]
@@ -8073,6 +8074,7 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",

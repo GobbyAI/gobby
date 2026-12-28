@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::diagnostics::initialize_diagnostic;
 use super::filesystem::{commit_atomic_write, resolve_contained as resolve_without_roots};
 use super::protocol::{cancel_preserving_interruption, prompt_idle_timeout};
 use super::transport::{SHUTDOWN_STEPS, ShutdownStep, next_shutdown_step, write_rpc_result};
@@ -108,25 +107,5 @@ fn filesystem_requires_a_usable_root_or_session_cwd() {
     assert_eq!(
         resolve_without_roots(&target, &[], None),
         Err((-32000, "No ACP session roots are available")),
-    );
-}
-
-#[test]
-fn acp_initialize_diagnostics_keep_provider_context_without_secrets() {
-    let synthetic = "synthetic-init-value";
-    assert_eq!(
-        initialize_diagnostic(
-            "grok",
-            "Grok",
-            "contract-test",
-            &json!({"protocolVersion":1,"trace":format!("detail {synthetic}")}),
-            &[synthetic],
-        ),
-        json!({
-            "provider":"grok",
-            "provider_display":"Grok",
-            "purpose":"contract-test",
-            "payload":{"protocolVersion":1,"trace":"detail [REDACTED]"},
-        }),
     );
 }

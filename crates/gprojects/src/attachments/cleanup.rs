@@ -124,7 +124,7 @@ pub async fn remove_owned_attachment(
         if removed.is_ok() {
             return Err(error.into());
         }
-        log::warn!("attachment {id} cleanup could not release its lease: {error}");
+        tracing::warn!(attachment_id = %id, "attachment cleanup could not release its lease");
     }
     removed.map(|_| CleanupOutcome::Refused)
 }

@@ -82,7 +82,7 @@ async fn find(pool: &Pool, id: Uuid) -> (Result<StoredAttachment, Refused>, Stri
         }
         Ok(None) => (Err(not_found()), String::new()),
         Err(error) => {
-            log::warn!("attachment {id} was not looked up: {error}");
+            tracing::warn!(attachment_id = %id, "attachment database lookup failed");
             (Err(database(error)), String::new())
         }
     }
@@ -133,7 +133,7 @@ struct OpenFile {
 impl OpenFile {
     fn open(root: Option<&Path>, locator: &str) -> Result<Self, Refused> {
         let refused = |error: FilesHomeError| {
-            log::warn!("attachment content refused: {error}");
+            tracing::warn!(error_class = error.class(), "attachment content refused");
             match error {
                 FilesHomeError::Unsupported => {
                     Refused::Detail(StatusCode::NOT_IMPLEMENTED, error.to_string())
@@ -324,7 +324,7 @@ fn stream_pieces(
                 let source = Arc::clone(&read);
                 let bytes = tokio::task::spawn_blocking(move || source(range.start..end));
                 bytes.await?.inspect_err(|error| {
-                    log::warn!("file content was cut short: {error}");
+                    tracing::warn!(error_kind = ?error.kind(), "file content was cut short");
                 })?
             }
         };

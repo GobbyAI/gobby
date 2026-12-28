@@ -201,7 +201,7 @@ async fn require_object(response: Response<Body>) -> Response<Body> {
                 return Response::from_parts(parts, Body::from(bytes));
             }
             Ok(_) => {}
-            Err(error) => log::warn!("files owner answer could not be read: {error}"),
+            Err(_) => tracing::warn!("files owner answer could not be read"),
         }
     }
     detail(
