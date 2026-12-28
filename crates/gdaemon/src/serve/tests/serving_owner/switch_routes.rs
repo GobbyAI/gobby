@@ -26,7 +26,12 @@ use gobby_core::{
     postgres_pool::{Pool, TransactionError},
 };
 use gobby_runtime::{
-    active_credentials::ActiveCredentials, config::active_state, secrets::SecretStore,
+    active_credentials::ActiveCredentials,
+    config::active_state,
+    config_write::{self, ConfigWrite},
+    json::Json as ConfigJson,
+    secrets::SecretStore,
+    validation::candidate::ConfigPatch,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -436,12 +441,22 @@ async fn persisted_switch_value(pool: &Pool, key: &str) -> Value {
     serde_json::from_str(&value).unwrap()
 }
 
-async fn publish_fixture_revision(pool: &Pool, token: &str) -> i64 {
-    pool.get().await.unwrap().query_one(
-        "UPDATE config_active_state SET revision = (SELECT revision FROM config_state WHERE id IS TRUE)
-         WHERE deployment_token = $1 RETURNING revision",
-        &[&token],
-    ).await.expect("publish the isolated configuration revision").get(0)
+async fn publish_fixture_revision(pool: &Pool, token: &str, active_patch: &Value) -> i64 {
+    pool.get()
+        .await
+        .unwrap()
+        .query_one(
+            "UPDATE config_active_state AS published
+         SET revision = stored.revision, published_at = now(),
+             state = jsonb_set(published.state, '{active_values}',
+                               (published.state -> 'active_values') || $2::text::jsonb)
+         FROM config_state AS stored WHERE stored.id IS TRUE AND published.deployment_token = $1
+         RETURNING published.revision",
+            &[&token, &active_patch.to_string()],
+        )
+        .await
+        .expect("publish the isolated configuration revision")
+        .get(0)
 }
 
 #[test]
@@ -572,10 +587,24 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         .await
         .unwrap();
 
-        let restart_revision = active_state(&pool, &token).await.unwrap().unwrap().revision;
+        let unpublished_revision = active_state(&pool, &token).await.unwrap().unwrap().revision;
+        {
+            let (context, _source) =
+                production_context(Arc::clone(&pool), home.path(), &switch_routes()).await;
+            let door = switch_door(context);
+            let (status, stale) = switch_request(&door, Method::POST, "resume", None).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "stale resume: {stale}"
+            );
+        }
+        let restart_revision = publish_fixture_revision(&pool, &token, &json!({})).await;
+        assert!(restart_revision > unpublished_revision);
         let (context, _source) =
             production_context(Arc::clone(&pool), home.path(), &switch_routes()).await;
-        let door = switch_door(context);
+        assert_eq!(context.config_epoch().revision, restart_revision);
+        let door = switch_door(context.clone());
         let (status, idle) = switch_request(&door, Method::GET, "status", None).await;
         assert_eq!(status, StatusCode::OK, "restarted switch status: {idle}");
         assert_eq!(idle["run_id"], run_id);
@@ -597,9 +626,36 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
             fixture.data.lock().unwrap().aliases.is_empty(),
             "held build must not flip aliases"
         );
-        // The service's in-process epoch stays at restart_revision. Journal-only
-        // publication must let the switch continue with the same store inputs.
-        assert!(publish_fixture_revision(&pool, &token).await > restart_revision);
+        // Publish an unrelated configuration write while the service still uses its
+        // startup epoch. The active store inputs and incumbent binding stay equal.
+        let logging_level = json!("debug");
+        let patch = ConfigPatch {
+            values: vec![("logging.level".into(), ConfigJson::from(&logging_level))],
+            unset: Default::default(),
+            secrets: Vec::new(),
+        };
+        let written = config_write::commit(
+            &pool,
+            &SecretStore::new(Arc::clone(&pool), home.path().to_owned()),
+            &ConfigWrite {
+                patch: &patch,
+                expected_revision: restart_revision,
+                source: "test",
+                allow_internal: false,
+                namespace: None,
+            },
+        )
+        .await
+        .expect("commit unrelated configuration while the tool write is held");
+        assert!(written.revision > restart_revision);
+        assert_eq!(
+            active_state(&pool, &token).await.unwrap().unwrap().revision,
+            restart_revision
+        );
+        assert_eq!(
+            publish_fixture_revision(&pool, &token, &json!({"logging.level": logging_level})).await,
+            written.revision
+        );
         fixture.release_tool_upsert.notify_one();
 
         let completed = timeout(WATCHDOG, async {
@@ -619,6 +675,7 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
             completed["status"], "not_found",
             "completed switch must retire its journal: {completed}"
         );
+        assert_eq!(context.config_epoch().revision, restart_revision);
         let receipt = persisted_switch_value(&pool, "ai.embeddings.completed_switch").await;
         assert_eq!(receipt["run_id"], run_id);
         let vector = fixture.data.lock().unwrap();
