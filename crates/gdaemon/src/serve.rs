@@ -142,9 +142,14 @@ where
 }
 
 /// Serve with native external MCP ownership for an isolated harness. The daemon CLI cannot select
-/// this entry point.
+/// this entry point. `watchdog_host` hosts the child watchdog of every stdio server; the daemon
+/// itself always uses its own executable.
 #[cfg(any(unix, windows))]
-pub fn run_form_with_native_external_mcp<P, F>(form: StartForm, probes: F) -> Result<ServeExit>
+pub fn run_form_with_native_external_mcp<P, F>(
+    form: StartForm,
+    watchdog_host: &Path,
+    probes: F,
+) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
@@ -156,7 +161,9 @@ where
         &[],
         probes,
         None,
-        Some(start::ServeFixture::NativeExternalMcp),
+        Some(start::ServeFixture::NativeExternalMcp(
+            watchdog_host.to_path_buf(),
+        )),
     )
 }
 

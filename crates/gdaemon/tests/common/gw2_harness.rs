@@ -1711,9 +1711,11 @@ fn run_rust_daemon() -> ! {
     let selection = std::env::var(NATIVE_TOOLS_VARIABLE).unwrap_or_default();
     if selection == NATIVE_EXTERNAL_FIXTURE {
         assert_eq!(mount, GatewayMount::Native);
-        gobby_daemon::serve::run_form_with_native_external_mcp(StartForm::Worker, |_| {
-            FixtureProbes
-        })
+        gobby_daemon::serve::run_form_with_native_external_mcp(
+            StartForm::Worker,
+            Path::new(GDAEMON),
+            |_| FixtureProbes,
+        )
         .expect("serve the isolated Rust runner with native external MCP");
         std::process::exit(0);
     }
