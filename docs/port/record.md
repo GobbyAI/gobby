@@ -11685,7 +11685,7 @@ Python dream status returns the stored run options and exposes the saved planner
 - Startup uses #27298's registration barrier. It revalidates local transcripts under the captured generation fence before starting the first poll, then publishes a weak reference to the successful processor for both callers.
 - A nonblank status line flushes through that processor before the store write. An unregistered session can still write its line. An unavailable processor leaves the previous line intact, and a blank line can still clear it.
 - An active wake requests a transcript flush before retrying through the normal live dispatcher. A flush error skips the immediate retry. The same per-session scheduler backs off on a retryable decision, with live defaults of 15 to 240 seconds under `session_lifecycle.wake_replay_delay`. Pause and shutdown cancel the scheduler's outstanding work. Every retry checks the generation fence and uses unread mailbox admission and the native dispatcher, including its guarded idle reconciliation for supported transcript sources.
-- The processor and wake replay bindings remain dormant until their native owners are selected.
+- The processor and wake replay bindings remain dormant until their native owners are selected. The processor cut also requires #27502's liveness-driven session unregistration.
 
 ### #27396 Native plan review manifest recovery
 

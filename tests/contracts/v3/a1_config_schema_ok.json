@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:209ac5b795eacb0bb8309c37f76590961e11db19"
+    "head:81eed981a9f195444da74375d42b3397c784b7a1"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -4961,6 +4961,24 @@
           "machineExport": false,
           "default": 5,
           "description": "How often to process pending transcripts (minutes)"
+        },
+        "session_lifecycle.wake_replay_delay.max_seconds": {
+          "type": "integer",
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 240
+        },
+        "session_lifecycle.wake_replay_delay.min_seconds": {
+          "type": "integer",
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 15
         },
         "session_lifecycle.workflow_audit_retention_days": {
           "type": "integer",

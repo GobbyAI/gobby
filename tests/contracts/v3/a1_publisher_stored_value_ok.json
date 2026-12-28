@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:209ac5b795eacb0bb8309c37f76590961e11db19"
+    "head:81eed981a9f195444da74375d42b3397c784b7a1"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -936,7 +936,11 @@
           "transcript_archive_dir": null,
           "transcript_processing_batch_size": 10,
           "transcript_processing_interval_minutes": 5,
-          "workflow_audit_retention_days": 7
+          "workflow_audit_retention_days": 7,
+          "wake_replay_delay": {
+            "max_seconds": 240,
+            "min_seconds": 15
+          }
         },
         "session_summary": {
           "candidates": [
@@ -2144,7 +2148,11 @@
           "transcript_archive_dir": null,
           "transcript_processing_batch_size": 10,
           "transcript_processing_interval_minutes": 5,
-          "workflow_audit_retention_days": 7
+          "workflow_audit_retention_days": 7,
+          "wake_replay_delay": {
+            "max_seconds": 240,
+            "min_seconds": 15
+          }
         },
         "session_summary": {
           "candidates": [
