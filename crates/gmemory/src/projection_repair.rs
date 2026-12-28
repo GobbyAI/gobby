@@ -123,6 +123,10 @@ impl Gate {
         self.admits_after(&[SLOT, dream_recovery::SLOT])
     }
 
+    pub(crate) fn admits_served_dreams(&self) -> bool {
+        matches!(self, Self::Recovery { .. }) && self.admits_dreams()
+    }
+
     fn admits_after(&self, slots: &[RecoverySlot]) -> bool {
         match self {
             Self::Ungated => true,

@@ -37,7 +37,7 @@ use crate::{
         VectorRepairError, mark_recreated, rebuild_links, reconcile_vector, repair_vector,
     },
 };
-pub(crate) use http::{invalidate_claims, invalidate_router};
+pub(crate) use http::{maintenance_claims, maintenance_router, status_claims};
 
 /// Points deleted under one confirmation. A lease lost after it costs at most this many.
 const DELETE_BATCH: usize = 500;
@@ -466,7 +466,8 @@ pub(super) fn fixture_router(context: &FamilyContext) -> Router {
 
 pub(super) fn fixture_with_queue(context: &FamilyContext) -> Option<(Router, GraphQueue)> {
     let service = Maintenance::new(context)?;
-    let router = http::router(Arc::clone(&service)).merge(graph_jobs::router(Arc::clone(&service)));
+    let binding = Arc::new(OnceLock::from(Arc::clone(&service)));
+    let router = maintenance_router(binding, None);
     Some((router, GraphQueue(service)))
 }
 

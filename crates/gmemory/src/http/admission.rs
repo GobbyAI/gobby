@@ -8,6 +8,14 @@ use axum::{
 use gobby_core::admission::{self, Admission, Caller, Refusal};
 use serde_json::json;
 
+/// The verified project supplies the selector when a confined browser omits it.
+pub(crate) fn read_project<'a>(caller: &'a Admission, query: Option<&'a str>) -> Option<&'a str> {
+    query.or(match caller {
+        Admission::Admitted(Caller::BrowserConfined(cookie)) => Some(cookie.project_id.as_str()),
+        _ => None,
+    })
+}
+
 /// Only an unconfined operator may perform a maintenance or dream write.
 pub(crate) async fn admit_operator(request: Request, next: Next) -> Response {
     let refusal = match request.extensions().get::<Admission>() {

@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
-    extract::{Query, State},
+    Extension, Json, Router,
+    extract::Query,
     http::StatusCode,
-    middleware,
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -13,7 +12,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{GraphClearMode, Maintenance, jobs::Reservation, rebuild::GraphRun};
-use crate::{graph::prompts::PromptError, http::admission::admit_operator, store::StoreError};
+use crate::{graph::prompts::PromptError, store::StoreError};
+
+const REBUILD: &str = "/api/memories/graph/rebuild";
+const CLEAR: &str = "/api/memories/graph/clear";
 
 #[derive(Deserialize)]
 struct RebuildQuery {
@@ -27,16 +29,18 @@ struct ClearQuery {
     project_id: Option<String>,
 }
 
-pub(super) fn router(service: Arc<Maintenance>) -> Router {
+pub(super) fn claims(path: &str) -> bool {
+    matches!(path, REBUILD | CLEAR)
+}
+
+pub(super) fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
-        .route("/api/memories/graph/rebuild", post(rebuild))
-        .route("/api/memories/graph/clear", post(clear))
-        .route_layer(middleware::from_fn(admit_operator))
-        .with_state(service)
+        .route(REBUILD, post(rebuild))
+        .route(CLEAR, post(clear))
 }
 
 async fn rebuild(
-    State(service): State<Arc<Maintenance>>,
+    Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<RebuildQuery>,
 ) -> Response {
     if let Some(running) = service.jobs.coalesced() {
@@ -113,7 +117,7 @@ async fn execute(
 }
 
 async fn clear(
-    State(service): State<Arc<Maintenance>>,
+    Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ClearQuery>,
 ) -> Response {
     let project = match resolve_project(&service, query.project_id.as_deref()).await {

@@ -1,14 +1,17 @@
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     middleware,
     routing::get,
 };
+use gobby_core::admission::Admission;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ProjectQuery, Reply, StoreState, admission, error, unavailable};
+use super::{
+    ProjectQuery, ReadyState, Reply, StoreState, admission, admit_ready, error, unavailable,
+};
 use crate::{
     config::GraphRead,
     graph::{
@@ -18,23 +21,26 @@ use crate::{
     store::MemoryStore,
 };
 
-/// Every caller reads with its selector as sent, as Python serves these routes. Each read
-/// runs behind Python's caller gate: counts also admit an agent, as Python's agent
-/// capability matrix does.
-pub(super) fn router() -> Router<StoreState> {
-    Router::new()
+/// Graph reads preserve the caller gates. Graph and counts default an omitted selector
+/// to a confined browser's project.
+pub(super) fn router(ready: Option<ReadyState>) -> Router<StoreState> {
+    let reads = Router::new()
         .route("/api/memories/graph", get(memory_graph))
         .route("/api/memories/graph/entities", get(entities))
         .route(
             "/api/memories/graph/entities/{entity_key}/neighbors",
             get(neighbors),
-        )
+        );
+    let counts = Router::new().route("/api/memories/graph/counts", get(counts));
+    let ready_routes = |router: Router<StoreState>| match &ready {
+        Some(ready) => {
+            router.route_layer(middleware::from_fn_with_state(ready.clone(), admit_ready))
+        }
+        None => router,
+    };
+    ready_routes(reads)
         .route_layer(middleware::from_fn(admission::admit_read))
-        .merge(
-            Router::new()
-                .route("/api/memories/graph/counts", get(counts))
-                .route_layer(middleware::from_fn(admission::admit_agent_read)),
-        )
+        .merge(ready_routes(counts).route_layer(middleware::from_fn(admission::admit_agent_read)))
 }
 
 #[derive(Deserialize)]
@@ -52,6 +58,7 @@ struct EntityGraphQuery {
 
 async fn memory_graph(
     State(state): State<StoreState>,
+    Extension(caller): Extension<Admission>,
     Query(query): Query<MemoryGraphQuery>,
 ) -> Reply {
     let limit = integer(
@@ -64,21 +71,30 @@ async fn memory_graph(
     .map_err(|detail| invalid_query(vec![detail]))?;
     let store = state.get().ok_or_else(unavailable)?;
     let project = query.project_id.filter(|id| !id.is_empty());
-    crossrefs::memory_graph(store, project.as_deref(), limit)
-        .await
-        .map(Json)
-        .map_err(|cause| {
-            log::warn!("Memory graph read failed: {cause}");
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Memory graph lookup failed",
-            )
-        })
+    crossrefs::memory_graph(
+        store,
+        admission::read_project(&caller, project.as_deref()),
+        limit,
+    )
+    .await
+    .map(Json)
+    .map_err(|cause| {
+        log::warn!("Memory graph read failed: {cause}");
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Memory graph lookup failed",
+        )
+    })
 }
 
-async fn counts(State(state): State<StoreState>, Query(query): Query<ProjectQuery>) -> Reply {
+async fn counts(
+    State(state): State<StoreState>,
+    Extension(caller): Extension<Admission>,
+    Query(query): Query<ProjectQuery>,
+) -> Reply {
     let (_, config) = graph_store(&state).await?;
-    reads::counts(config, query.project_id)
+    let project = admission::read_project(&caller, query.project_id.as_deref()).map(str::to_owned);
+    reads::counts(config, project)
         .await
         .map(Json)
         .map_err(|failure| {
