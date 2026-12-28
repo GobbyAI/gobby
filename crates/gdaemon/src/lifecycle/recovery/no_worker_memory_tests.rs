@@ -233,8 +233,12 @@ async fn dream_reconcile_retries_after_config_is_published_on_the_same_lease() {
     let retry = memory_retry_round(&process, 2).await;
 
     assert_eq!(retry.lease_epoch(), first.lease_epoch());
+    assert_eq!(retry.generation(), first.generation());
     assert!(retry.succeeded().contains(&MemoryDreamReconcile));
+    assert!(retry.failed().is_empty());
     assert!(!retry.retryable());
+    assert!(!recovery_pending(&process.row));
+    assert!(!process.context.degraded().contains("memory"));
     assert!(process.claims_dreams());
     assert_eq!(process.status(ORPHAN).await, "interrupted");
 }

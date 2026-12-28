@@ -103,7 +103,7 @@ impl BackendSupervisor {
         }
     }
 
-    async fn recover_without_worker(
+    pub(super) async fn recover_without_worker(
         &self,
         shutdown: watch::Receiver<bool>,
     ) -> std::result::Result<Option<NoWorkerRecoveryOutcome>, StartFailure> {
