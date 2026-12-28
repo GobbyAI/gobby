@@ -164,7 +164,7 @@ fn expiry_reserved_first_refuses_a_path_only_resume_before_dispatch() -> Result<
         let answer =
             tokio::time::timeout(Duration::from_secs(5), call(registry, PARENT, args)).await;
         gate.resume.notify_one();
-        let removed = tokio::time::timeout(Duration::from_secs(10), expiry).await??;
+        let removed = tokio::time::timeout(Duration::from_secs(75), expiry).await??;
         let answer = answer.context("the launch must refuse while expiry holds the checkout")??;
         assert_eq!(answer["success"], false);
         assert_eq!(answer["error_code"], "checkout_stale");

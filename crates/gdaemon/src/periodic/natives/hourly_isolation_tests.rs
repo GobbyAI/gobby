@@ -659,7 +659,8 @@ async fn expired_worktrees_keep_unproven_work_and_remove_the_safe_checkout() -> 
         "unproven worktrees were deleted: {removed:?}"
     );
     for (path, outcome) in refusals {
-        let (expected_code, expected_dirty) = match path.file_name().and_then(|name| name.to_str()) {
+        let (expected_code, expected_dirty) = match path.file_name().and_then(|name| name.to_str())
+        {
             Some("dirty" | "ignored") => (None, true),
             Some("unmerged" | "detached-head") => (Some("branch_not_merged_into_target"), false),
             _ => panic!("unexpected worktree fixture: {}", path.display()),
