@@ -487,15 +487,18 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
                 let gate = Gate::start(RouteFamily::<S>::name(self), context, dream)?;
                 let _ = self.gate().set(gate);
             }
-            if let Records::Serve { http_native: true } = self.records
-                && self.maintenance().get().is_none()
-                && let Some(service) = graph::Maintenance::new(context)
-            {
-                let _ = self.maintenance().set(service);
-            }
             if let Some(pool) = context.serve_pool() {
                 self.state()
                     .get_or_init(|| MemoryStore::new(pool, context.clone()));
+                if let Records::Serve { http_native: true } = self.records
+                    && self.maintenance().get().is_none()
+                {
+                    let service =
+                        graph::Maintenance::new(context).ok_or_else(|| HookError::Ordinary {
+                            message: "Memory maintenance coordination is unavailable".to_owned(),
+                        })?;
+                    let _ = self.maintenance().set(service);
+                }
             }
             Ok(())
         })

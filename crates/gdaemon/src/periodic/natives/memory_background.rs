@@ -21,8 +21,9 @@ pub(super) fn reconcile(context: &NativeContext<'_>) -> io::Result<Arc<dyn Nativ
 
 pub(super) fn graph_queue(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     let (family, lease) = authority(context)?;
-    let queue = GraphQueue::from_context(&family)
-        .ok_or_else(|| io::Error::other("Graph queue requires a serve pool"))?;
+    let queue = GraphQueue::from_context(&family).ok_or_else(|| {
+        io::Error::other("Graph queue requires a serve pool and maintenance coordination")
+    })?;
     Ok(Arc::new(BackgroundStep {
         family,
         lease,

@@ -20,6 +20,7 @@ use crate::{graph::writer, store::StoreError};
 const PAGE: i64 = 100;
 type Result<T = ()> = std::result::Result<T, Error>;
 type SwitchFuture<'a> = Pin<Box<dyn Future<Output = Result> + Send + 'a>>;
+type PointWriteCheck = Arc<dyn Fn() -> SwitchFuture<'static> + Send + Sync>;
 
 /// Rebuilds memory points in the switch-owned physical collection and stages graph vectors.
 /// The switch owns collection creation, the change ledger, and the serving flip fence.
@@ -28,6 +29,7 @@ pub struct MemoryCollectionRebuild {
     qdrant: QdrantConfig,
     graph: Option<(FalkorConfig, String)>,
     target_dimension: u32,
+    point_write_check: Option<PointWriteCheck>,
 }
 
 impl MemoryCollectionRebuild {
@@ -46,10 +48,26 @@ impl MemoryCollectionRebuild {
             qdrant,
             graph,
             target_dimension,
+            point_write_check: None,
         })
     }
 
-    async fn rebuild_points(&self, physical_name: &str, config: &EmbeddingConfig) -> Result {
+    /// Run a caller-owned check inside the project fence before each point mutation.
+    #[must_use]
+    pub fn with_point_write_check<F>(
+        mut self,
+        check: impl Fn() -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result> + Send + 'static,
+    {
+        self.point_write_check = Some(Arc::new(move || Box::pin(check())));
+        self
+    }
+
+    /// Fill the supplied collection with memory points. The caller owns the
+    /// collection schema and binding. Graph staging belongs to managed switches.
+    pub async fn rebuild_points(&self, physical_name: &str, config: &EmbeddingConfig) -> Result {
         let mut after: Option<Uuid> = None;
         loop {
             let rows = self
@@ -98,7 +116,11 @@ impl MemoryCollectionRebuild {
         for (project, points) in projects {
             let qdrant = self.qdrant.clone();
             let physical_name = physical_name.to_owned();
+            let check = self.point_write_check.clone();
             self.write(Some(project), async move {
+                if let Some(check) = check {
+                    check().await?;
+                }
                 tokio::task::spawn_blocking(move || {
                     qdrant::upsert(&qdrant, &physical_name, points)
                 })
@@ -112,7 +134,8 @@ impl MemoryCollectionRebuild {
         Ok(())
     }
 
-    async fn replay(
+    /// Reproject a ledger row from current memory storage into the supplied collection.
+    pub async fn replay_point(
         &self,
         source_id: &str,
         physical_name: &str,
@@ -138,7 +161,11 @@ impl MemoryCollectionRebuild {
         }
         let qdrant = self.qdrant.clone();
         let physical_name = physical_name.to_owned();
+        let check = self.point_write_check.clone();
         self.write(None, async move {
+            if let Some(check) = check {
+                check().await?;
+            }
             tokio::task::spawn_blocking(move || {
                 qdrant::delete_points(&qdrant, &physical_name, &[id.to_string()])
             })
@@ -251,7 +278,7 @@ impl CollectionRebuildSeam for MemoryCollectionRebuild {
     ) -> SwitchFuture<'a> {
         Box::pin(async move {
             validate_target(physical_name)?;
-            self.replay(source_id, physical_name, config).await
+            self.replay_point(source_id, physical_name, config).await
         })
     }
 

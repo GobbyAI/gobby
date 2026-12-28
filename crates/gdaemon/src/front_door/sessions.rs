@@ -54,7 +54,7 @@ use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request};
 #[cfg(unix)]
 use crate::lifecycle::worker_handshake::WorkerChannel;
 #[cfg(unix)]
-use crate::lifecycle::worker_ops::WorkerOps;
+use crate::lifecycle::worker_ops::{QUEUE_FULL, WorkerOps};
 use crate::periodic::driver::Backoff;
 use crate::sessions_ports::{
     CheckoutCommitCountRead, PoolContextOverridesRead, PoolMemoryRead, PoolPipelinesRead,
@@ -486,6 +486,19 @@ impl TaskRead for PoolTaskRead {
     }
 }
 
+/// The caller's answer is the same for every cause, so the log names it. The worker call has
+/// already logged a full queue.
+#[cfg(unix)]
+fn release_refused(class: &'static str) -> DomainError {
+    if class != QUEUE_FULL {
+        tracing::warn!(target: "gobby.daemon", class, "composer release refused");
+    }
+    DomainError::new(
+        DomainErrorClass::Unavailable,
+        "Terminal manager not available",
+    )
+}
+
 #[cfg(unix)]
 struct WorkerComposer<C = WorkerLink> {
     worker: WorkerOps<C>,
@@ -509,17 +522,16 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerComposer<C> {
         caller_session_id: Option<&str>,
     ) -> Result<String, DomainError> {
         let params = json!({"session_id": session_id, "caller_session_id": caller_session_id});
-        let reply = self
-            .worker
-            .under_lease(&self.pool)
-            .invoke("release_composer", params, Instant::now() + INVOKE_DEADLINE)
-            .await
-            .map_err(|_| {
-                DomainError::new(
-                    DomainErrorClass::Unavailable,
-                    "Terminal manager not available",
-                )
-            })?;
+        let deadline = Instant::now() + INVOKE_DEADLINE;
+        // A full queue is waited out on this worker and under this lease.
+        let answer = match self.worker.under_lease(&self.pool).current() {
+            None => Err("no_worker_attached"),
+            Some(client) => client
+                .invoke_classed("release_composer", params, deadline)
+                .await
+                .map_err(|(_, class)| class),
+        };
+        let reply = answer.map_err(release_refused)?;
         match serde_json::from_value(reply).map_err(DomainError::internal)? {
             WorkerComposerResult::Released(terminal) => Ok(terminal),
             WorkerComposerResult::Refused { error_code, error } => {
@@ -547,12 +559,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> ComposerRelease for WorkerCompose
                 &self.pool, session_id, None, "", None, false,
             )
             .await
-            .map_err(|_| {
-                DomainError::new(
-                    DomainErrorClass::Unavailable,
-                    "Terminal manager not available",
-                )
-            })?;
+            .map_err(|_| release_refused("terminal_lookup_failed"))?;
             if bound.is_none() {
                 return Err(DomainError::new(
                     DomainErrorClass::Missing,

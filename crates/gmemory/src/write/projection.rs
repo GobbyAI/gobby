@@ -90,7 +90,10 @@ pub(crate) async fn reconcile(
     let Some(snapshot) = Snapshot::of(record) else {
         return;
     };
-    let projector = Projector::new(store);
+    let mut projector = Projector::new(store);
+    if previous.is_some() && !payload_only {
+        projector.resolve_graph(store).await;
+    }
     let previous = previous.cloned();
     let converged = within(
         store.pool(),
@@ -224,7 +227,8 @@ pub(crate) async fn rebuild_links(store: &MemoryStore, record: &Value) -> Result
 
 /// Remove a superseded memory's projections while it stays hidden.
 pub(crate) async fn purge_hidden(store: &MemoryStore, id: Uuid) {
-    let projector = Projector::new(store);
+    let mut projector = Projector::new(store);
+    projector.resolve_graph(store).await;
     within(store.pool(), id, SUPERSESSION_BUDGET, async move {
         let deadline = Instant::now() + SUPERSESSION_BUDGET;
         let mut session = projector.lock_memory(id, SUPERSESSION_BUDGET).await?;
@@ -257,7 +261,8 @@ pub(crate) async fn purge_hidden(store: &MemoryStore, id: Uuid) {
 /// Remove a deleted memory's projections. If a writer recreated it meanwhile, mark the new row
 /// for repair, because this removal may have taken its vector.
 pub(crate) async fn purge_deleted(store: &MemoryStore, id: Uuid, scope: &Scope) {
-    let projector = Projector::new(store);
+    let mut projector = Projector::new(store);
+    projector.resolve_graph(store).await;
     let scope = scope.clone();
     within(store.pool(), id, IO_BUDGET + SQL_BUDGET, async move {
         projector
@@ -297,7 +302,10 @@ pub(crate) async fn purge_deleted_batch(
     epoch: ConfigEpoch,
     deleted: Vec<(Uuid, Scope)>,
 ) {
-    let projector = Projector::with_settings(store, SearchSettings::from_epoch(epoch));
+    let mut projector = Projector::with_settings(store, SearchSettings::from_epoch(epoch));
+    if !deleted.is_empty() {
+        projector.resolve_graph(store).await;
+    }
     for (id, scope) in deleted {
         projector
             .remove(id, scope, Instant::now() + IO_BUDGET)
@@ -409,6 +417,15 @@ impl Projector {
             graph: settings.graph_store(),
             crossref: settings.crossref(),
             serving,
+        }
+    }
+
+    async fn resolve_graph(&mut self, store: &MemoryStore) {
+        if let Some(graph) = self.graph.take() {
+            match tokio::time::timeout(SQL_BUDGET, graph.resolve(store.family_context())).await {
+                Ok(Ok(graph)) => self.graph = Some(graph),
+                _ => log::warn!("Memory graph cleanup credential unavailable"),
+            }
         }
     }
 

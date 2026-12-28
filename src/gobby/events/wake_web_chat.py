@@ -26,8 +26,10 @@ async def dispatch_web_chat_wake(dispatcher: WakeDispatcher, session_id: str) ->
     _session, state_failure = await dispatcher._preflight_live_side_effect(session_id)
     if state_failure is not None:
         return state_failure
+    from gobby.events.wake_batch import mark_wake_dispatch
 
     try:
+        mark_wake_dispatch((session_id,))
         result = await asyncio.wait_for(
             dispatcher._web_chat_session_registry.wake_session(session_id),
             timeout=LIVE_WAKE_TIMEOUT_SECONDS,

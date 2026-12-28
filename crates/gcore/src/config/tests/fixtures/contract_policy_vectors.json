@@ -3977,6 +3977,22 @@
       "removed": false
     },
     {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "terminal_host.wake_dispatch_timeout_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "terminal_host.write_ack_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": "live",
       "export": "plain",
       "identityField": null,

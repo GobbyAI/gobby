@@ -32,13 +32,16 @@ use gobby_core::{
     },
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
-    route_family::BoxFut,
+    route_family::{BoxFut, RouteFamily},
     schema::{SchemaRunner, schema_identity},
     write_fence::WriteFence,
 };
-use gobby_memory::graph::{
-    GraphQueue, MaintenanceCoordination, maintenance_queue_fixture, maintenance_tool_fixture,
-    render_prompt_fixture,
+use gobby_memory::{
+    MemoryFamily,
+    graph::{
+        GraphQueue, MaintenanceCoordination, maintenance_queue_fixture, maintenance_tool_fixture,
+        render_prompt_fixture,
+    },
 };
 use gobby_runtime::{config::ActiveState, secrets::SecretError};
 use gobby_test_support::{
@@ -53,6 +56,9 @@ use tokio::{
     time::{interval, timeout},
 };
 use tower::ServiceExt;
+
+#[path = "graph_writes/held_graph_reply.rs"]
+mod held_graph_reply;
 
 const PROJECT: &str = "ab100000-0000-4000-8000-000000000001";
 const OTHER_PROJECT: &str = "ab100000-0000-4000-8000-000000000002";
@@ -298,6 +304,16 @@ impl Fixture {
         gate: Option<Arc<GenerationGate>>,
         vectors: Option<VectorFixture>,
     ) -> Self {
+        Self::with_pool(replies, gate, vectors, 4, Duration::from_secs(2)).await
+    }
+
+    async fn with_pool(
+        replies: impl IntoIterator<Item = Value>,
+        gate: Option<Arc<GenerationGate>>,
+        vectors: Option<VectorFixture>,
+        max_size: usize,
+        acquire_timeout: Duration,
+    ) -> Self {
         let database = tokio::task::spawn_blocking(|| {
             let url = database_url_for_tests().expect("set the isolated test hub URL");
             let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
@@ -326,9 +342,9 @@ impl Fixture {
             Pool::build(
                 database.url(),
                 PoolSettings {
-                    max_size: 4,
+                    max_size,
                     application_name: "gobby-gdaemon-memory-graph-write-test".into(),
-                    acquire_timeout: Duration::from_secs(2),
+                    acquire_timeout,
                 },
             )
             .expect("build isolated memory pool")
@@ -916,6 +932,138 @@ async fn graph_clear_waits_for_inflight_queue_write() {
         !queued.processed(LIVE).await,
         "clear follows the queue's last durable status write"
     );
+}
+
+#[tokio::test]
+async fn default_pool_serves_records_during_graph_queue_write() {
+    let cases = cases();
+    let mut fixture = Fixture::with_pool(
+        [cases["entities"].clone(), cases["relations"].clone()],
+        None,
+        None,
+        2,
+        BUDGET,
+    )
+    .await;
+    fixture.seed(&cases, false).await;
+    {
+        let db = fixture
+            .pool
+            .get()
+            .await
+            .expect("fixture database connection");
+        db.execute(
+            "UPDATE memories SET graph_processed = id <> $1::text::uuid,
+                graph_status = CASE WHEN id = $1::text::uuid THEN 'pending' ELSE 'completed' END",
+            &[&LIVE],
+        )
+        .await
+        .expect("queue only the live fixture memory");
+    }
+    assert_eq!(fixture.mentions(), 0);
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("private graph relay");
+    let mut epoch = fixture.context.config_epoch();
+    let config = Arc::make_mut(&mut epoch.active_values);
+    let upstream = u16::try_from(
+        config["databases.falkordb.port"]
+            .as_u64()
+            .expect("test graph port"),
+    )
+    .expect("test graph port fits u16");
+    config.insert(
+        "databases.falkordb.port".into(),
+        json!(listener.local_addr().unwrap().port()),
+    );
+    epoch.revision = 1;
+    assert!(
+        fixture
+            .context
+            .config_publisher()
+            .reload(|| async { Ok::<_, std::convert::Infallible>(epoch) })
+            .await
+            .expect("publish graph relay")
+    );
+    let family = MemoryFamily::serve_records(true);
+    let family: &dyn RouteFamily<()> = &family;
+    family
+        .start(&fixture.context)
+        .await
+        .expect("start native Memory records");
+    let router = family.router();
+    let uri = format!("/api/memories/{OTHER}?project_id={OTHER_PROJECT}");
+    let entered = Notify::new();
+    let release = Notify::new();
+    let exercise = async {
+        let queue = fixture.queue.run_once();
+        tokio::pin!(queue);
+        tokio::select! {
+            result = &mut queue => panic!("queue ended before graph mutation: {result:?}"),
+            entered = timeout(BUDGET, entered.notified()) => entered.expect("graph mutation reply reached relay"),
+        }
+        let count = fixture
+            .graph
+            .query(
+                "MATCH (m:Memory {memory_id: $memory}) RETURN count(m) AS count",
+                Some([("memory".to_owned(), escape_string(LIVE))].into()),
+            )
+            .expect("read the real graph effect");
+        assert_eq!(count[0]["count"], 1);
+        let pool = fixture.pool.status();
+        assert_eq!(pool.max_size, 2);
+        let checked_out = pool.size - pool.available;
+
+        let record = graph_request(&router, Method::GET, &uri);
+        tokio::pin!(record);
+        let early_response = timeout(Duration::from_secs(4), &mut record).await;
+        release.notify_one();
+        let settlement = async {
+            timeout(BUDGET, &mut queue)
+                .await
+                .expect("queue settles after reply release")
+                .expect("queue pass")
+        };
+        let (responded_while_held, (status, body), processed) = match early_response {
+            Ok(response) => (true, response, settlement.await),
+            Err(_) => {
+                // Keep the existing pool waiter live while the queue settles.
+                let (response, processed) = tokio::join!(record, settlement);
+                (false, response, processed)
+            }
+        };
+        assert_eq!(processed, 1);
+        assert_eq!(status, StatusCode::OK, "native record response: {body}");
+        assert_eq!(body["id"], OTHER);
+        assert_eq!(body["project_id"], OTHER_PROJECT);
+        assert_eq!(body["content"], cases["content"]);
+        let db = fixture
+            .pool
+            .get()
+            .await
+            .expect("check settled queue record");
+        let settled: bool = db
+            .query_one(
+                "SELECT graph_processed AND graph_status = 'completed' FROM memories
+                 WHERE id = $1::text::uuid",
+                &[&LIVE],
+            )
+            .await
+            .expect("read queue settlement")
+            .get(0);
+        assert!(settled, "graph queue settled its pending record");
+        assert!(
+            responded_while_held,
+            "native record waited for graph queue to release a checkout (held: {checked_out})"
+        );
+        assert_eq!(checked_out, 1, "graph queue must hold one checkout");
+    };
+    tokio::select! {
+        result = held_graph_reply::relay(listener, upstream, &entered, &release) => {
+            panic!("graph relay ended during the test: {result:?}");
+        }
+        () = exercise => {}
+    }
 }
 
 #[tokio::test]

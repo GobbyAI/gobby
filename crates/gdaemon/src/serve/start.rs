@@ -10,7 +10,7 @@ use super::{
     routed::{RoutedActivation, routed_backend_command},
 };
 use crate::front_door::{
-    FrontDoor,
+    FrontDoor, FrontDoorState,
     admission::{agent::HubAgentAuthority, cookie::SessionCookieVerifier},
     auth::{AuthState, KeyResolver, PostgresKeyResolver},
     compare::CompareLog,
@@ -38,7 +38,7 @@ use crate::websocket::{broker::BroadcastBrokerPublisher, transport::NativeWs};
 use anyhow::{Context, Result};
 use gobby_core::{
     bootstrap::{RouteBackend, RunMode, backend_ports, bootstrap_path},
-    family::FamilyContext,
+    family::{FamilyContext, lifecycle::ActivationEntry},
     recovery_step::{RecoveryProgress, RecoveryRegistry},
 };
 use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
@@ -99,6 +99,8 @@ pub(super) enum ServeFixture {
     PublishTemplates(TemplateFixture),
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
+    #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+    ObserveMemoryContext(fn(FamilyContext)),
 }
 
 #[cfg(all(unix, feature = "memory-recovery-fixture"))]
@@ -355,6 +357,7 @@ where
             Arc::clone(&pool),
         )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
+        extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
         #[cfg(unix)]
         crate::agent_spawn::production::Binding::install(&mut extensions, &path);
         crate::agent_spawn_http::install(&mut extensions);
@@ -737,6 +740,10 @@ where
         });
         let hook_door = started.as_ref().ok().and_then(|started| hook_door::bind(&started.ctx));
         if let Ok(started) = started.as_ref() {
+            #[cfg(all(unix, feature = "memory-recovery-fixture"))]
+            if let Some(ServeFixture::ObserveMemoryContext(observe)) = fixture {
+                observe(started.ctx.clone());
+            }
             supervisor = supervisor.with_native_families(&started.ctx, &started.activation);
             #[cfg(unix)]
             if writer.is_some() {
@@ -852,6 +859,7 @@ struct McpBindHost(String, GatewayMount);
 
 pub(crate) async fn install_mcp_runtime(
     mut parts: gobby_core::family::ContextParts,
+    activation: &[ActivationEntry<FrontDoorState>],
 ) -> gobby_core::family::ContextParts {
     // Start with the prepared handles. The final context also owns the runtime itself.
     let ctx = FamilyContext::new(gobby_core::family::ContextParts {
@@ -867,10 +875,6 @@ pub(crate) async fn install_mcp_runtime(
         startup: parts.startup.clone(),
         extensions: parts.extensions.clone(),
     });
-    // Before admission, so no family dispatches through an empty slot.
-    if let Some(consumer) = ctx.extension::<ServingConsumer>() {
-        parts.extensions.insert_shared(consumer.slot());
-    }
     if let (Some(pool), Some(inputs)) = (
         ctx.serve_pool(),
         ctx.extension::<gobby_ai::switch::SwitchRouteInputs>(),
@@ -879,6 +883,12 @@ pub(crate) async fn install_mcp_runtime(
     }
     gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
+    if activation
+        .iter()
+        .any(|entry| entry.family.name() == "memory" && entry.backend == RouteBackend::Native)
+    {
+        super::embedding_generation::production::install(&ctx, &mut parts.extensions);
+    }
     hook_door::install(&ctx, &mut parts).await;
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native

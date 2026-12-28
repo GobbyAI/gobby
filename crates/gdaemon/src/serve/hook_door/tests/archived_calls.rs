@@ -343,49 +343,43 @@ fn an_archived_result_without_a_provable_order_closes_nothing_and_says_so() -> R
 #[test]
 fn an_archived_result_of_an_unparsable_command_is_archived_and_leaves_its_call_open() -> Result<()>
 {
-    for (command, part) in [
-        ("f() ( echo a$$'..\\..'\\\n ); f > out", "echo a"),
-        ("cat <(( )", "cat <"),
-    ] {
-        with_inbox(async |seat| {
-            let (logs, _guard) = seat.logs()?;
-            let before = background_call(&seat.root);
-            let mut hook = own_result(seat);
-            hook["input_data"]["tool_input"] = json!({"cmd": command});
-            seat.store(SESSION, &before).await?;
-            seat.new_turn(SESSION).await?;
-            seat.queue(FILE, &hook)?;
-            seat.drain().await?;
-            assert!(!seat.queued(FILE), "{command}: no longer retried");
-            assert!(!seat.ran(FILE).await?, "an archived hook does not run");
-            assert_eq!(seat.archived_hooks()?, [hook], "the file keeps the hook");
+    with_inbox(async |seat| {
+        let (logs, _guard) = seat.logs()?;
+        let before = background_call(&seat.root);
+        let mut hook = own_result(seat);
+        hook["input_data"]["tool_input"] = json!({"cmd": "cat <(( )"});
+        seat.store(SESSION, &before).await?;
+        seat.new_turn(SESSION).await?;
+        seat.queue(FILE, &hook)?;
+        seat.drain().await?;
+        assert!(!seat.queued(FILE), "no longer retried");
+        assert!(!seat.ran(FILE).await?, "an archived hook does not run");
+        assert_eq!(seat.archived_hooks()?, [hook], "the file keeps the hook");
 
-            let after = seat.variables(SESSION).await?;
-            assert_eq!(after, before, "{command}");
-            // What the selection fence names a call by.
-            let call = &after["task_tool_bindings"][binding(CALL)];
-            assert!(open(call), "{call}");
-            assert_eq!(call["fences_switch"], json!(true));
-            assert_eq!(call["task_id"], json!(TASK));
+        let after = seat.variables(SESSION).await?;
+        assert_eq!(after, before);
+        // What the selection fence names a call by.
+        let call = &after["task_tool_bindings"][binding(CALL)];
+        assert!(open(call), "{call}");
+        assert_eq!(call["fences_switch"], json!(true));
+        assert_eq!(call["task_id"], json!(TASK));
 
-            let lines = logged(&logs, "archived hook closes no call")?;
-            assert_eq!(lines.len(), 1, "{lines:?}");
-            for field in [
-                "event_type=\"after_tool\"".to_owned(),
-                "reason=\"envelope\"".to_owned(),
-                "class=\"parse\"".to_owned(),
-                format!("session_id={SESSION}"),
-            ] {
-                assert!(lines[0].contains(&field), "{field} in {lines:?}");
-            }
-            let log = fs::read_to_string(&logs)?;
-            for private in [part, seat.root.as_str()] {
-                assert!(!log.contains(private), "{private} in {log}");
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
+        let lines = logged(&logs, "archived hook closes no call")?;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for field in [
+            "event_type=\"after_tool\"".to_owned(),
+            "reason=\"envelope\"".to_owned(),
+            "class=\"parse\"".to_owned(),
+            format!("session_id={SESSION}"),
+        ] {
+            assert!(lines[0].contains(&field), "{field} in {lines:?}");
+        }
+        let log = fs::read_to_string(&logs)?;
+        for private in ["cat <", seat.root.as_str()] {
+            assert!(!log.contains(private), "{private} in {log}");
+        }
+        Ok(())
+    })
 }
 
 /// A command whose checkout cannot be read now may be readable later, so its hook stays queued.

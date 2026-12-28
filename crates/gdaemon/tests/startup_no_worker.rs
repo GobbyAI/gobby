@@ -39,6 +39,10 @@ use gobby_workflows::condition::regex_specs::cap_patterns;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[cfg(feature = "memory-recovery-fixture")]
+#[path = "startup_no_worker/memory_coordination.rs"]
+mod memory_coordination;
+
 use super::common::fixture_isolation::{
     ALLOWLIST, FixtureRoot, MACHINE_ID, assert_fixture_isolation, fixture_command,
 };
@@ -1306,6 +1310,84 @@ fn no_worker_native_memory_accepts_published_omitted_settings() -> Result<()> {
         check_no_worker_memory_config("valid-omitted", Some(memory_fixture_epoch()), true)?,
         (200, 201, 2)
     );
+    Ok(())
+}
+
+#[cfg(feature = "memory-recovery-fixture")]
+#[test]
+fn no_worker_native_invalidate_reports_unresolved_graph_binding() -> Result<()> {
+    let run = ready_database().context("graph binding control requires an isolated test hub")?;
+    let mut database = client(run.url())?;
+    seed(&mut database, true)?;
+    let project = Uuid::new_v4();
+    let source = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    database.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'graph binding control')",
+        &[&project],
+    )?;
+    database.execute(
+        "INSERT INTO memories (id, project_id, content) VALUES
+         ($1, $3, 'Cross-reference source'), ($2, $3, 'Cross-reference target')",
+        &[&source, &target, &project],
+    )?;
+    database.execute(
+        "INSERT INTO memory_crossrefs (source_id, target_id, similarity) VALUES ($1, $2, 0.8)",
+        &[&source, &target],
+    )?;
+
+    let graph = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    graph.set_nonblocking(true)?;
+    let root = memory_fixture_root(run.url(), true)?;
+    let mut epoch = memory_fixture_epoch();
+    persist_fixture_epoch(&mut database, &root, &epoch)?;
+    let port = root.ports.http;
+    let mut served = boot_with(&root, "memory-graph-binding", &fixture_path(), |command| {
+        command.arg("--memory-coordination");
+    });
+    wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+        row["done"] == true && row["restart_recovery_pending"] == false
+    })
+    .map_err(anyhow::Error::msg)?;
+    memory_coordination::wait_for_config_revision(&root, 1)?;
+
+    // Publish the unbound reference after startup has repaired the initial configuration.
+    // The production poller must load it before the invalidate request.
+    epoch["active_values"] = json!({
+        "databases.falkordb.host": "127.0.0.1",
+        "databases.falkordb.port": graph.local_addr()?.port(),
+        "databases.falkordb.password": format!("$secret:{}", Uuid::new_v4()),
+    });
+    let token = gobby_core::grant::deployment_token(root.path());
+    let published = database.execute(
+        "UPDATE config_active_state SET revision = 2, state = $2::text::jsonb
+         WHERE deployment_token = $1 AND revision = 1",
+        &[&token, &epoch.to_string()],
+    )?;
+    anyhow::ensure!(
+        published == 1,
+        "missing initial graph binding fixture epoch"
+    );
+    memory_coordination::wait_for_config_revision(&root, 2)?;
+
+    let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
+    let headers = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
+    let (status, report) = request_with_headers(port, "POST", "/api/memories/invalidate", &headers)
+        .context("operator invalidate response")?;
+    assert_eq!(status, 200);
+    assert!(!root.path().join("backend-started").exists());
+    assert!(matches!(
+        graph.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    assert_eq!(report["crossrefs_cleared"], 1);
+    assert!(report.get("vectors_cleared").is_none() && report.get("vectors_error").is_none());
+    assert!(report.get("graph_cleared").is_none());
+    assert!(
+        report["graph_error"] == "Graph clear failed",
+        "invalidate must report a safe error for an unresolved graph binding"
+    );
+    std::fs::write(root.path().join("memory-observer-stop"), [])?;
     Ok(())
 }
 

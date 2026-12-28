@@ -428,6 +428,10 @@ pub(crate) async fn search_in(
     let Some(config) = settings.graph() else {
         return json!({"success": true, "results": []});
     };
+    let Ok(config) = config.resolve(store.family_context()).await else {
+        log::warn!("Knowledge graph search credential unavailable");
+        return json!({"success": true, "results": []});
+    };
     let vector = settings
         .vector(store.pool())
         .await

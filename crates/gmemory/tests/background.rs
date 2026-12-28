@@ -124,6 +124,7 @@ async fn context(
         .with_fence(WriteFence::new("scope-repair-fixture", 1)),
     );
     let mut extensions = Extensions::new();
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     extensions.insert(registry);
     extensions.insert(progress);
     let snapshot = EmbeddingGenerationSnapshot::read(&pool)
@@ -966,6 +967,7 @@ fn queue_context(
     .expect("queue endpoint snapshot");
     let (_, ai_config) = watch::channel(Some(Arc::new(ai)));
     let mut extensions = Extensions::new();
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let state = AiState::new(ai_config, Arc::new(QueueSecrets), host);
     extensions.insert_shared(Arc::new(gobby_ai::llm::TextGenerationService::new(
         Arc::clone(&state),

@@ -13,7 +13,8 @@ use uuid::Uuid;
 
 use super::*;
 use crate::lifecycle::worker_ops::tests::{
-    Answer, Loss, call_around_loss, call_blocked_on, leased_pool, rig,
+    Answer, FakeWorker, Loss, Rig, behind_a_full_queue, call_around_loss, call_behind_a_full_queue,
+    call_blocked_on, call_ops, fill_queue, leased_pool, rig, settle,
 };
 
 const SESSION: Uuid = Uuid::from_u128(0x2724_2000_0000_4000_8000_0000_0000_0001);
@@ -54,6 +55,86 @@ async fn a_live_or_notice_wake_sends_no_frame_after_the_lease_is_lost() {
                 assert_eq!(woken, Err("wake_dispatch_unavailable"));
             }
         }
+    }
+}
+
+/// The notice form and the plain form of a wake, with the frames each sends.
+const WAKE_OPS: [(bool, [&str; 2]); 2] = [
+    (true, ["submit_notice_wakes", "poll_live_wakes"]),
+    (false, ["submit_live_wakes", "poll_live_wakes"]),
+];
+
+fn wake_on(rig: &Rig, notice: bool) -> WorkerWake<FakeWorker> {
+    WorkerWake {
+        pool: leased_pool().0,
+        worker_ops: WorkerOps::new(watch::channel(Some(rig.ops.clone())).1),
+        notice,
+    }
+}
+
+/// DAEMON BACK sends the notice form, right after the restart that fills the queue.
+#[tokio::test(start_paused = true)]
+async fn attached_seats_are_woken_once_after_daemon_back() {
+    for (notice, frames) in WAKE_OPS {
+        let rig = rig(behind_a_full_queue([submitted(), delivered()]));
+        let wake = wake_on(&rig, notice);
+
+        let recipients = [SESSION];
+        let call = wake.dispatch_live(&recipients);
+        let (woken, sent) = call_behind_a_full_queue(&rig, || {}, call).await;
+
+        assert_eq!(
+            woken.map(|outcomes| outcomes.len()),
+            Ok(1),
+            "notice {notice}"
+        );
+        assert_eq!(sent, frames, "notice {notice}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_without_a_place_is_refused_within_its_budget() {
+    for (notice, _) in WAKE_OPS {
+        let rig = rig([Answer::Held(Value::Null)]);
+        let wake = wake_on(&rig, notice);
+        fill_queue(&rig).await;
+        let start = Instant::now();
+
+        let woken = wake.dispatch_live(&[SESSION]).await;
+
+        assert_eq!(woken, Err("wake_dispatch_unavailable"), "notice {notice}");
+        assert_eq!(start.elapsed(), Duration::from_secs(1), "notice {notice}");
+        rig.worker.release();
+        settle().await;
+        assert_eq!(call_ops(&rig), Vec::<String>::new(), "notice {notice}");
+    }
+}
+
+/// The wake is already sent, so a refused poll would report a delivered wake as unknown.
+#[tokio::test(start_paused = true)]
+async fn a_wake_whose_poll_meets_a_full_queue_still_learns_its_outcome() {
+    for (notice, [submit, poll]) in WAKE_OPS {
+        let mut answers = vec![submitted(), Answer::Reply(json!({"status": "pending"}))];
+        answers.extend(behind_a_full_queue([delivered()]));
+        let rig = rig(answers);
+        let wake = wake_on(&rig, notice);
+
+        // The second poll starts 200 ms after the first.
+        let busy = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fill_queue(&rig).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            rig.worker.release();
+        };
+        let recipients = [SESSION];
+        let (woken, ()) = tokio::join!(wake.dispatch_live(&recipients), busy);
+
+        assert_eq!(
+            woken,
+            Ok(vec![json!({"session_id": SESSION, "delivered": true})]),
+            "notice {notice}"
+        );
+        assert_eq!(call_ops(&rig), [submit, poll, poll], "notice {notice}");
     }
 }
 

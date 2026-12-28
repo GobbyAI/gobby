@@ -13,6 +13,7 @@ use tokio::net::TcpStream;
 mod summary_cli;
 
 mod serving_owner {
+    mod production;
     mod switch_routes;
 
     use std::{sync::Arc, time::Duration};

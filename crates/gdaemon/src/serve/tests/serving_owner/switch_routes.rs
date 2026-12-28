@@ -50,7 +50,11 @@ async fn composed_context(pool: Arc<Pool>, home: &Path, extensions: Extensions) 
         startup: None,
         extensions,
     };
-    FamilyContext::new(install_mcp_runtime(parts).await)
+    let activation = [gobby_core::family::lifecycle::ActivationEntry {
+        family: &gobby_memory::MEMORY,
+        backend: gobby_core::bootstrap::RouteBackend::Native,
+    }];
+    FamilyContext::new(install_mcp_runtime(parts, &activation).await)
 }
 
 struct StatusOnlyRunner;

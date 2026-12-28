@@ -140,6 +140,28 @@ where
     )
 }
 
+/// Observe the family context of a real workerless start without replacing its route families.
+#[doc(hidden)]
+#[cfg(all(unix, feature = "memory-recovery-fixture"))]
+pub fn run_memory_coordination_fixture<P, F>(
+    probes: F,
+    observe: fn(gobby_core::family::FamilyContext),
+) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_adopting(
+        StartForm::NoWorker,
+        RunnerMode::Rust,
+        GatewayMount::default(),
+        &[],
+        probes,
+        None,
+        Some(super::start::ServeFixture::ObserveMemoryContext(observe)),
+    )
+}
+
 /// Ends the process as Python's runner ends a failed start, with `Fatal error: {message}` on
 /// stderr and exit 1 (runner_lifecycle.py:342-348), when readiness ended it. Every other error
 /// returns to the caller.

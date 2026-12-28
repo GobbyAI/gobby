@@ -146,6 +146,8 @@ impl Fixture {
 }
 
 pub fn context(pool: &Arc<Pool>, epoch: ConfigEpoch) -> FamilyContext {
+    let mut extensions = Extensions::new();
+    extensions.insert(crate::graph::MaintenanceCoordination::default());
     let (config_publisher, config) = config_channel(epoch);
     FamilyContext::new(ContextParts {
         publisher: Arc::new(NoPublisher),
@@ -158,7 +160,7 @@ pub fn context(pool: &Arc<Pool>, epoch: ConfigEpoch) -> FamilyContext {
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,
-        extensions: Extensions::new(),
+        extensions,
     })
 }
 
