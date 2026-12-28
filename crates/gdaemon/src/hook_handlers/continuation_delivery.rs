@@ -399,8 +399,12 @@ impl ComposerAttempt for NativeAttempt<'_> {
             };
             self.same_pane(&current)
                 && matches!(self.host.bound_turn(self.target, &current).await,
-                    Ok(Some(turn)) if turn.writable() && Some(turn.generation) == self.baseline
-                        && (self.host.compact_claim.is_none() || turn.status != "active"))
+                Ok(Some(turn)) if Some(turn.generation) == self.baseline
+                    && if self.host.compact_claim.is_some() {
+                        turn.compact_writable() && turn.status != "active"
+                    } else {
+                        turn.writable()
+                    })
         })
     }
 

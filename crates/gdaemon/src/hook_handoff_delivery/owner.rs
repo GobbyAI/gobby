@@ -322,6 +322,17 @@ where
             } else {
                 submit(&pool, &boundary, &claim, command, composer, &mut shutdown).await
             };
+            if *shutdown.borrow()
+                && matches!(
+                    submission,
+                    Submission::Refused | Submission::PreparationRefused(_)
+                )
+            {
+                // Preserve the attempt for the next owner. A persisted submit marker, if any,
+                // still makes recovery confirm-only.
+                boundary.unregister(&claim).await;
+                return Ok(());
+            }
             if let Submission::PreparationRefused(failure) = submission {
                 boundary.unregister(&claim).await;
                 let (code, reason) = match failure {

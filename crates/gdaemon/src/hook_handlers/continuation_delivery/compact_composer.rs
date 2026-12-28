@@ -65,7 +65,8 @@ impl NativeCompactComposer {
         let Ok(Some(turn)) = host.turn(&self.target).await else {
             return false;
         };
-        turn.writable()
+        !*self.shutdown.borrow()
+            && turn.compact_writable()
             && turn.status != "active"
             && *self.baseline.get_or_init(|| turn.generation) == turn.generation
     }
@@ -126,6 +127,9 @@ impl CompactComposer for NativeCompactComposer {
 
     fn wipe(&self) -> BoxFut<'_, bool> {
         Box::pin(async {
+            if *self.shutdown.borrow() {
+                return false;
+            }
             let host = self.host();
             let Ok(Some(attempt)) = host
                 .acquire_native(&self.target, self.baseline.get().copied())
@@ -133,6 +137,11 @@ impl CompactComposer for NativeCompactComposer {
             else {
                 return false;
             };
+            if self.target.source == SessionSource::Droid
+                && self.droid_modal(&attempt, false).await != Some(false)
+            {
+                return false;
+            }
             let guard = InitialWipeCheck {
                 attempt: &attempt,
                 prompt: &self.request.text,
@@ -158,7 +167,7 @@ impl CompactComposer for NativeCompactComposer {
 
     fn submit<'a>(&'a self, command: &'a str, enter_only: bool) -> BoxFut<'a, Submission> {
         Box::pin(async move {
-            if command != self.request.text {
+            if command != self.request.text || *self.shutdown.borrow() {
                 return Submission::Refused;
             }
             let host = self.host();
@@ -184,7 +193,7 @@ impl CompactComposer for NativeCompactComposer {
                 receipt: None,
             };
             let droid = self.target.source == SessionSource::Droid;
-            if droid && self.droid_modal(&attempt).await != Some(false) {
+            if droid && self.droid_modal(&attempt, false).await != Some(false) {
                 return Submission::Refused;
             }
             let cursor = open_compact_cursor(self.target.source, self.transcript.clone()).await;

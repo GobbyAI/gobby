@@ -22,10 +22,16 @@ use crate::run_terminal::settled_snapshot;
 
 // Match the Python compact turn settle and interrupt observation windows.
 const NATURAL_WAIT: Duration = Duration::from_secs(30);
-const INTERRUPT_WAIT: Duration = Duration::from_secs(12);
+const INTERRUPT_WINDOW: Duration = Duration::from_secs(36);
 const SETTLE_POLL: Duration = Duration::from_millis(250);
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 const DROID_CONFIRM_WAIT: Duration = Duration::from_secs(5);
+
+impl TurnState {
+    pub(super) fn compact_writable(&self) -> bool {
+        self.writable() || (self.status == "interrupted" && !self.has_input_or_approval_wait)
+    }
+}
 
 pub(crate) async fn open_compact_cursor(
     source: SessionSource,
@@ -76,7 +82,7 @@ impl NativeCompactComposer {
         .and_then(Result::ok)
         .flatten()
         .ok_or(InterruptFailure::ObservationUnavailable)?;
-        let presses = if source == SessionSource::Codex { 1 } else { 3 };
+        let presses: u32 = if source == SessionSource::Codex { 1 } else { 3 };
         for press in 0..presses {
             let Some(turn) = self.current_turn().await else {
                 return Err(InterruptFailure::Unconfirmed);
@@ -85,17 +91,31 @@ impl NativeCompactComposer {
                 return Err(InterruptFailure::Unconfirmed);
             }
             if turn.status != "active" {
-                if press == 0 {
-                    return self
-                        .wait_for_settlement(generation, Instant::now() + SETTLE_POLL * 2)
-                        .await;
-                }
-                return Err(InterruptFailure::Unconfirmed);
+                return self
+                    .wait_for_settlement(generation, Instant::now() + SETTLE_POLL * 2)
+                    .await;
             }
 
             let delivered = self.press_interrupt(generation, press).await?;
-            let deadline = Instant::now() + INTERRUPT_WAIT;
+            let deadline = Instant::now() + INTERRUPT_WINDOW / presses;
+            let mut next_turn_poll = Instant::now();
+            let mut prior_settled = false;
             while Instant::now() < deadline && !*self.shutdown.borrow() {
+                if Instant::now() >= next_turn_poll {
+                    let turn = timeout_at(deadline, self.current_turn())
+                        .await
+                        .ok()
+                        .flatten();
+                    let turn = turn
+                        .filter(|turn| turn.generation == generation)
+                        .ok_or(InterruptFailure::Unconfirmed)?;
+                    let settled = turn.status != "active";
+                    if settled && prior_settled {
+                        return Ok(true);
+                    }
+                    prior_settled = settled;
+                    next_turn_poll = Instant::now() + SETTLE_POLL;
+                }
                 let (returned, observation) = timeout_at(
                     deadline,
                     tokio::task::spawn_blocking(move || {
@@ -123,7 +143,14 @@ impl NativeCompactComposer {
                 break;
             }
         }
-        Err(InterruptFailure::Unconfirmed)
+        if self
+            .wait_for_settlement(generation, Instant::now() + SETTLE_POLL * 2)
+            .await?
+        {
+            Ok(true)
+        } else {
+            Err(InterruptFailure::Unconfirmed)
+        }
     }
 
     async fn current_turn(&self) -> Option<TurnState> {
@@ -135,7 +162,7 @@ impl NativeCompactComposer {
             .await
             .ok()
             .flatten()
-            .filter(TurnState::writable)
+            .filter(TurnState::compact_writable)
     }
 
     async fn wait_for_settlement(
@@ -163,11 +190,7 @@ impl NativeCompactComposer {
         }
     }
 
-    async fn press_interrupt(
-        &self,
-        generation: i64,
-        press: usize,
-    ) -> Result<bool, InterruptFailure> {
+    async fn press_interrupt(&self, generation: i64, press: u32) -> Result<bool, InterruptFailure> {
         let host = self.host();
         let attempt = host
             .acquire_native(&self.target, Some(generation))
@@ -204,7 +227,11 @@ impl NativeCompactComposer {
         }
     }
 
-    pub(super) async fn droid_modal(&self, attempt: &NativeAttempt<'_>) -> Option<bool> {
+    pub(super) async fn droid_modal(
+        &self,
+        attempt: &NativeAttempt<'_>,
+        after_submit: bool,
+    ) -> Option<bool> {
         if *self.shutdown.borrow() {
             return None;
         }
@@ -222,24 +249,33 @@ impl NativeCompactComposer {
             .await
             .ok()?
             .ok()?;
-        attempt
-            .writable()
-            .await
-            .then(|| is_droid_modal(&snapshot.text))
+        let writable = if after_submit {
+            let current = attempt.host.terminal().await.ok().flatten()?;
+            attempt.same_pane(&current)
+                && self.current_turn().await.is_some_and(|turn| {
+                    turn.writable() && Some(turn.generation) == attempt.baseline
+                })
+        } else {
+            attempt.writable().await
+        };
+        writable.then(|| is_droid_modal(&snapshot.text))
     }
 
     pub(super) async fn confirm_droid_modal(&self, attempt: &NativeAttempt<'_>) -> Submission {
         let deadline = Instant::now() + DROID_CONFIRM_WAIT;
         let visible = timeout_at(deadline, async {
             loop {
-                match self.droid_modal(attempt).await {
-                    Some(false) => sleep(SETTLE_POLL).await,
-                    visible => return visible,
+                if *self.shutdown.borrow() {
+                    return false;
                 }
+                if self.droid_modal(attempt, true).await == Some(true) {
+                    return true;
+                }
+                sleep(SETTLE_POLL).await;
             }
         })
         .await;
-        if !matches!(visible, Ok(Some(true))) {
+        if !matches!(visible, Ok(true)) {
             return Submission::Submitted;
         }
         let action = format!("{}:droid-confirm", self.request.action_key);
@@ -271,9 +307,7 @@ impl NativeCompactComposer {
 }
 
 fn is_droid_modal(screen: &str) -> bool {
-    screen.lines().any(|line| {
-        line.trim_matches(|c: char| c.is_whitespace() || c == '│') == "Confirm /compress"
-    })
+    screen.contains("Confirm /compress")
 }
 
 struct InterruptGuard<'a> {
@@ -307,7 +341,7 @@ impl VerifiedWriteGuard for DroidModalGuard<'_> {
             matches!(write, VerifiedWrite::Control)
                 && self.attempt.same_pane(terminal)
                 && matches!(
-                    timeout_at(self.deadline, self.composer.droid_modal(self.attempt)).await,
+                    timeout_at(self.deadline, self.composer.droid_modal(self.attempt, true)).await,
                     Ok(Some(true))
                 )
         })
@@ -319,10 +353,11 @@ mod tests {
     use super::is_droid_modal;
 
     #[test]
-    fn modal_requires_its_own_screen_line() {
+    fn modal_title_can_be_drawn_in_the_border() {
         assert!(is_droid_modal("\n│   Confirm /compress   │\n"));
+        assert!(is_droid_modal("╭─ Confirm /compress ─╮"));
         assert!(!is_droid_modal(
-            "Waiting for Confirm /compress in another pane"
+            "Type /compress to compact the conversation"
         ));
     }
 }
