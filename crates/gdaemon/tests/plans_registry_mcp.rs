@@ -422,6 +422,7 @@ fn plans_registry_registers_checkout_root_files_with_legacy_metadata() -> Result
         .context("fixture project")?;
     let fixture = Fixture::seed(&hub.harness, project, &case)?;
     fs::write(fixture.root().join("README.md"), "# Example checkout\n")?;
+    fs::remove_dir_all(fixture.root().join(".gobby/plans"))?;
     let call = |tool, args| {
         hub.runtime
             .block_on(registry.call(SERVER, tool, fixture.context.clone(), args))
@@ -448,6 +449,16 @@ fn plans_registry_registers_checkout_root_files_with_legacy_metadata() -> Result
     let stored = call("get_plan", json!({"plan_id_or_ref": "roadmap"}))?;
     assert_eq!(stored["plan"]["plan_path"], "docs/roadmap.md", "{stored}");
     assert_eq!(stored["plan"]["root_task_ref"], "1");
+    let outside = tempfile::tempdir()?;
+    let outside_file = outside.path().join("outside.md");
+    fs::write(&outside_file, "# Outside the checkout\n")?;
+    let refused = call(
+        "create_plan",
+        json!({"plan_id": "outside", "plan_path": outside_file,
+            "plan_kind": "strategy", "root_task_ref": "#1"}),
+    )?;
+    assert_refused(&refused, "outside the checkout");
+    assert_eq!(fixture.rows(&hub.harness).len(), 2);
     hub.harness.teardown();
     Ok(())
 }
@@ -461,6 +472,7 @@ fn plans_registry_validates_checkout_root_with_standard_and_expansion_modes() ->
     let fixture = Fixture::seed(&hub.harness, project, &case)?;
     let path = "cli-fixture-plan.md";
     fs::copy(fixture.root().join(FILE), fixture.root().join(path))?;
+    fs::remove_dir_all(fixture.root().join(".gobby/plans"))?;
     let call = |args| {
         hub.runtime
             .block_on(registry.call(SERVER, "validate_plan", fixture.context.clone(), args))
@@ -485,6 +497,42 @@ fn plans_registry_validates_checkout_root_with_standard_and_expansion_modes() ->
     assert_eq!(
         linked["errors"],
         json!(["Plan file path contains a symlink"])
+    );
+    let foreign_project = Uuid::new_v4().to_string();
+    let foreign = Fixture::seed(
+        &hub.harness,
+        &foreign_project,
+        &json!({"name": "other-validation-project", "seed": []}),
+    )?;
+    fs::copy(fixture.root().join(path), foreign.root().join(path))?;
+    let outside = call(json!({"plan_file": foreign.root().join(path), "mode": "standard"}))?;
+    assert_eq!(outside["valid"], false, "{outside}");
+    assert!(outside["symbol_validation"].is_null(), "{outside}");
+    let mut agent = fixture.context.clone();
+    let Some(ToolCaller::Session {
+        session_id,
+        user_id,
+        project_id,
+    }) = agent.caller.take()
+    else {
+        bail!("fixture requires a verified caller");
+    };
+    agent.caller = Some(ToolCaller::Agent {
+        session_id,
+        user_id,
+        project_id,
+        agent_run_id: None,
+    });
+    let foreign_selection = hub.runtime.block_on(registry.call(
+        SERVER,
+        "validate_plan",
+        agent,
+        json!({"plan_file": path, "project": foreign_project, "mode": "standard"}),
+    ))?;
+    assert_eq!(foreign_selection["valid"], false, "{foreign_selection}");
+    assert!(
+        foreign_selection["symbol_validation"].is_null(),
+        "{foreign_selection}"
     );
     hub.harness.teardown();
     Ok(())
