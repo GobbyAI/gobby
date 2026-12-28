@@ -840,14 +840,17 @@ fn assert_related_memory_dispatch_project(
         "native handler context, HTTP {status}: {answer}"
     );
     assert!(
-        !harness.backend_log().iter().any(|record| {
-            record["event"] == "internal_call" && record["tool_name"] == RELATED
-        }),
+        !harness
+            .backend_log()
+            .iter()
+            .any(|record| { record["event"] == "internal_call" && record["tool_name"] == RELATED }),
         "the native witness must dispatch in Rust"
     );
     assert_eq!(status, 200, "related memory lookup: {answer}");
     assert!(
-        answer.to_string().contains(&format!("Memory {missing} not found")),
+        answer
+            .to_string()
+            .contains(&format!("Memory {missing} not found")),
         "the scoped read reached the nonexistent reference: {answer}"
     );
 }
