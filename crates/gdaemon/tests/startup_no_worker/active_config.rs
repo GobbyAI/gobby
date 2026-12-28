@@ -13,6 +13,7 @@ const LIVE: &str = "indexing.respect_gitignore";
 const RESTART: &str = "database_concurrency.native_pool_share";
 const SECRET: &str = "databases.qdrant.api_key";
 const SENTINEL: &str = "fixture-only-active-binding-27559";
+const REMOVED: &str = "voice.tts_temperature";
 
 struct ConfigFixture {
     root: FixtureRoot,
@@ -133,11 +134,29 @@ impl ConfigFixture {
     }
 }
 
+fn disconnect_config_listener(db: &mut postgres::Client) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let connections = db.query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()
+             AND state = 'idle' AND lower(btrim(query, '; ')) = 'listen gobby_config_changed'",
+            &[],
+        )?;
+        if connections.iter().any(|row| row.get::<_, bool>(0)) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "configuration listener did not connect"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()> {
-    let Some(run) = ready_database() else {
-        return Ok(());
-    };
+    let run = ready_database().context("active configuration test requires the isolated hub")?;
     let fixture = ConfigFixture::new(&run)?;
     let mut db = client(run.url())?;
     let initial = fixture.write(
@@ -153,6 +172,17 @@ fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()>
             },
         )],
     )?;
+    db.execute(
+        "INSERT INTO config_store (key, value, revision) VALUES ($1, '0.5', $2)",
+        &[&REMOVED, &initial],
+    )?;
+    assert_eq!(
+        db.execute(
+            "UPDATE config_store SET is_secret = false WHERE key = $1",
+            &[&SECRET]
+        )?,
+        1
+    );
     assert!(fixture.published(&mut db)?.is_none());
 
     let mut first = boot(&fixture.root, "active-config-first");
@@ -161,6 +191,18 @@ fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()>
         .published(&mut db)?
         .context("workerless boot publishes its configuration")?;
     assert_eq!(revision, initial);
+    assert!(
+        db.query_opt("SELECT key FROM config_store WHERE key = $1", &[&REMOVED])?
+            .is_none()
+    );
+    assert!(
+        db.query_one(
+            "SELECT is_secret FROM config_store WHERE key = $1",
+            &[&SECRET]
+        )?
+        .get::<_, bool>(0)
+    );
+    assert!(state["desired_overrides"].get(REMOVED).is_none());
     assert_eq!(state.as_object().map(serde_json::Map::len), Some(7));
     assert_eq!(state["desired_values"][LIVE], false);
     assert_eq!(state["active_values"][LIVE], false);
@@ -206,6 +248,13 @@ fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()>
     assert_eq!(status, 200);
     assert_eq!(effective["revision"], changed);
     assert_eq!(effective["config"][LIVE], "true");
+
+    disconnect_config_listener(&mut db)?;
+    let caught_up = fixture.write(changed, &[(LIVE, "false")], Vec::new())?;
+    assert_eq!(caught_up, changed + 1);
+    let state = fixture.wait_for_revision(&mut db, caught_up, Duration::from_secs(40))?;
+    assert_eq!(state["active_values"][LIVE], false);
+    assert_eq!(state["active_values"][RESTART], 2);
     drop(first);
 
     let mut second = boot(&fixture.root, "active-config-restart");
@@ -214,7 +263,7 @@ fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()>
         .published(&mut db)?
         .context("restarted publication")?;
     assert_eq!(
-        revision, changed,
+        revision, caught_up,
         "restart adopts storage without incrementing revision"
     );
     assert_eq!(state["active_values"][RESTART], 3);
@@ -224,9 +273,7 @@ fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()>
 
 #[test]
 fn active_config_failed_first_write_keeps_daemon_ready_and_retries() -> Result<()> {
-    let Some(run) = ready_database() else {
-        return Ok(());
-    };
+    let run = ready_database().context("active configuration test requires the isolated hub")?;
     let fixture = ConfigFixture::new(&run)?;
     let revision = fixture.write(0, &[("test_mode", "true"), (LIVE, "false")], Vec::new())?;
     let mut db = client(run.url())?;
@@ -261,23 +308,13 @@ fn active_config_failed_first_write_keeps_daemon_ready_and_retries() -> Result<(
 
 #[test]
 fn active_config_worker_form_leaves_publication_to_the_worker() -> Result<()> {
-    let Some(run) = ready_database() else {
-        return Ok(());
-    };
+    let run = ready_database().context("active configuration test requires the isolated hub")?;
     let fixture = ConfigFixture::new(&run)?;
     fixture.write(0, &[("test_mode", "true"), (LIVE, "false")], Vec::new())?;
     let program = fixture_path().with_file_name("rust_runner_serve_fixture");
-    let mut worker = boot_with(&fixture.root, "active-config-worker", &program, |_| {});
-    let marker = fixture.root.path().join("backend-started");
-    let deadline = Instant::now() + BOOT_WAIT;
-    while !marker.is_file() && worker.exited().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(
-        marker.is_file(),
-        "the worker form must reach worker spawn: {}",
-        worker.stderr()
-    );
+    let name = "active-config-worker";
+    let mut worker = boot_with(&fixture.root, name, &program, |_| {});
+    wait_for_content_marker(&mut worker, &fixture.root, name, "backend-started")?;
     assert!(fixture.published(&mut client(run.url())?)?.is_none());
     Ok(())
 }
