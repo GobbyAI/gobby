@@ -75,7 +75,9 @@ fn tool_result_cleanup_prunes_expired_rows_and_their_chunks() -> Result<()> {
             epoch: ConfigEpoch {
                 revision: 1,
                 active_values: Arc::new(
-                    [("tool_result_offload.retention_days".to_owned(), json!(3))].into(),
+                    [("tool_result_offload.retention_days".to_owned(), json!(3))]
+                        .into_iter()
+                        .collect(),
                 ),
             },
             utc_anchor: std::time::SystemTime::now(),
