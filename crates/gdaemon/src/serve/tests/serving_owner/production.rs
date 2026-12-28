@@ -420,7 +420,7 @@ async fn publish_credentials(pool: &Arc<Pool>, home: &FsPath, values: &Value) ->
     token
 }
 
-async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
+async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(String, i64, bool)> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let mut values = json!({
@@ -551,8 +551,7 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
             "default memory must not install a native serving slot"
         );
         assert_eq!(fixture.writes.load(Ordering::Relaxed), 0);
-        assert!(acknowledgements(&pool, id).await.is_empty());
-        return;
+        return acknowledgements(&pool, id).await;
     }
     assert!(slot.as_ref().and_then(|slot| slot.current()).is_none());
     assert!(acknowledgements(&pool, id).await.is_empty());
@@ -637,8 +636,8 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
             TOOL_COLLECTION
         );
         assert_eq!(
-            acks,
-            vec![(serving.binding.generation.clone(), REVISION, true)]
+            acks.first(),
+            Some(&(serving.binding.generation.clone(), REVISION, true))
         );
         assert!(matches!(
             missing_binding,
@@ -672,6 +671,7 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
             !tools.contains_key(&rows.deleted_tool.to_string()),
             "tombstone must remove the legacy raw UUID"
         );
+        acks
     } else {
         // Retarget takes the same transition lock as R4, so the first attempt has
         // resolved before we inspect the slot and acknowledgement. Keep the
@@ -694,38 +694,53 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) {
             observed.is_none(),
             "a failed joint projection must not publish a slot"
         );
-        assert!(
-            acks.is_empty(),
-            "a failed joint projection must not create an acknowledgement"
-        );
         if matches!(scenario, Scenario::CaptureChanges) {
             assert!(fixture.config.current().revision > REVISION);
         }
+        acks
     }
 }
 
 #[test]
 fn cold_r4_leaves_default_proxy_memory_dormant() {
-    with_hub(async |pool, id| cold_start(pool, id, Scenario::DefaultProxy).await);
+    with_hub(async |pool, id| {
+        let acks = cold_start(pool, id, Scenario::DefaultProxy).await;
+        assert!(acks.is_empty());
+    });
 }
 
 #[test]
 fn cold_r4_fills_and_replays_memory_and_tools_before_acknowledging() {
-    with_hub(async |pool, id| cold_start(pool, id, Scenario::Success).await);
+    with_hub(async |pool, id| {
+        let acks = cold_start(pool, id, Scenario::Success).await;
+        assert_eq!(acks.len(), 1, "both collections share one acknowledgement");
+    });
 }
 
 #[test]
 fn cold_r4_withholds_slot_and_ack_when_tool_write_fails() {
-    with_hub(async |pool, id| cold_start(pool, id, Scenario::ToolWriteFails).await);
+    with_hub(async |pool, id| {
+        let acks = cold_start(pool, id, Scenario::ToolWriteFails).await;
+        assert!(acks.is_empty());
+    });
 }
 
 #[test]
 fn cold_r4_withholds_slot_and_ack_when_capture_changes() {
-    with_hub(async |pool, id| cold_start(pool, id, Scenario::CaptureChanges).await);
+    with_hub(async |pool, id| {
+        let acks = cold_start(pool, id, Scenario::CaptureChanges).await;
+        assert!(acks.is_empty());
+    });
 }
 
 #[test]
 fn cold_r4_stops_legacy_writes_on_switch_journal_or_alias() {
-    with_hub(async |pool, id| cold_start(pool, id, Scenario::JournalAppears).await);
-    with_hub(async |pool, id| cold_start(pool, id, Scenario::BareAlias).await);
+    with_hub(async |pool, id| {
+        let acks = cold_start(pool, id, Scenario::JournalAppears).await;
+        assert!(acks.is_empty());
+    });
+    with_hub(async |pool, id| {
+        let acks = cold_start(pool, id, Scenario::BareAlias).await;
+        assert!(acks.is_empty());
+    });
 }
