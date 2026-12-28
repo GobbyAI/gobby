@@ -34,6 +34,8 @@ pub(crate) enum StoreError {
     TimestampOutOfRange(&'static str),
     #[error("memory embedding failed")]
     Embedding,
+    #[error("memory embedding dimension is invalid")]
+    InvalidEmbeddingDimension,
     #[error("memory transaction failed: {0}")]
     Transaction(#[from] TransactionError),
     #[error("memory projection state failed: {0}")]
