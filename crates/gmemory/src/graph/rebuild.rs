@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc};
 use futures_util::{StreamExt, stream};
 use gobby_core::{
     embedding_generation::ServingGeneration,
-    postgres_pool::{FenceCapture, Pool, Transaction},
+    postgres_pool::{DedicatedSession, FenceCapture, Pool, Transaction},
     project_fence::ProjectWriteFence,
 };
 use serde_json::{Map, Value, json};
@@ -449,34 +449,31 @@ impl Maintenance {
         let memory = memory.clone();
         tokio::spawn(capture.scope(async move {
             let _guard = guard;
-            let work = async {
-                let pool = service.store.pool();
-                let Some((version, outcome)) = apply_locked(pool, &memory, async {
-                    match prepared {
-                        Prepared::Outcome(outcome) => outcome,
-                        Prepared::Update(update, errors) => {
-                            service.apply_update(graph, *update, errors, &values).await
-                        }
-                    }
-                })
-                .await?
-                else {
-                    return Ok(changed());
-                };
-                let max = values
-                    .get("knowledge_graph_queue.max_deterministic_attempts")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(3)
-                    .clamp(1, i64::from(i32::MAX)) as i32;
-                settle(pool, &memory, &version, outcome, max).await
-            };
             let fence = ProjectWriteFence::new(service.store.shared_pool());
-            let result = if memory.global {
-                fence.global_writer(work).await
-            } else {
-                fence.writer(memory.owner, work).await
-            };
-            result.map_err(|_| StoreError::Projection("Graph writer admission failed"))?
+            fence
+                .writer_on_session((!memory.global).then_some(memory.owner), async |session| {
+                    let pool = service.store.pool();
+                    let Some((version, outcome)) = apply_locked(pool, session, &memory, async {
+                        match prepared {
+                            Prepared::Outcome(outcome) => outcome,
+                            Prepared::Update(update, errors) => {
+                                service.apply_update(graph, *update, errors, &values).await
+                            }
+                        }
+                    })
+                    .await?
+                    else {
+                        return Ok(changed());
+                    };
+                    let max = values
+                        .get("knowledge_graph_queue.max_deterministic_attempts")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(3)
+                        .clamp(1, i64::from(i32::MAX)) as i32;
+                    settle(pool, session, &memory, &version, outcome, max).await
+                })
+                .await
+                .map_err(|_| StoreError::Projection("Graph writer admission failed"))?
         }))
         .await
         .map_err(|_| StoreError::Projection("Graph write task failed"))?
@@ -720,16 +717,12 @@ fn changed() -> Outcome {
 /// out of network I/O. A takeover during the row wait must stop the remote work.
 async fn apply_locked(
     pool: &Pool,
+    session: &mut DedicatedSession,
     memory: &Memory,
     work: impl Future<Output = Outcome>,
 ) -> Result<Option<(String, Outcome)>> {
-    orphans::ensure_authority(pool).await?;
-    let mut db = pool.get().await?;
-    let tx = db
-        .build_transaction()
-        .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
-        .start()
-        .await?;
+    orphans::ensure_authority_on(pool, session).await?;
+    let tx = session.external_work_transaction().await?;
     tx.batch_execute("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '5s'")
         .await?;
     let current = tx
@@ -758,15 +751,16 @@ async fn apply_locked(
 /// so that an older result cannot clear that work or count its attempt twice.
 async fn settle(
     pool: &Pool,
+    session: &mut DedicatedSession,
     memory: &Memory,
     version: &str,
     mut outcome: Outcome,
     max: i32,
 ) -> Result<Outcome> {
     let persisted = pool
-        .fenced_transaction_until(
+        .fenced_transaction_on_until(
+            session,
             tokio::time::Instant::now() + std::time::Duration::from_secs(5),
-            None,
             async |tx| {
                 let current = tx
                     .query_opt(
@@ -793,7 +787,7 @@ async fn settle(
         Ok(true) => {}
         Err(
             error @ StoreError::Transaction(gobby_core::postgres_pool::TransactionError::Server(_)),
-        ) if !outcome.status.completed() => {
+        ) if !outcome.status.completed() && !session.client().is_closed() => {
             log::warn!("Failed to persist graph retry state: {error}");
             outcome
                 .errors

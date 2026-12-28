@@ -11285,6 +11285,8 @@ The agents cut binds the native completion port once during startup, before fami
 
 Native Memory maintenance requires one generation-owned `MaintenanceCoordination` in the serve context before composing HTTP, MCP and periodic surfaces. The graph queue and operator invalidate share graph exclusion, and the status handler sees the same job reservations. A context missing this binding refuses maintenance.
 
-Before activating the native graph queue alongside Memory routes, verify that a Memory request can obtain a connection while the queue holds its graph write at the default pool share of two. Holding the project fence and the memory row on separate connections exhausts the default pool.
+Before activating the native graph queue alongside Memory routes, verify that a Memory request can obtain a connection while the queue holds its graph write at the default pool share of two. The graph queue uses its project-fence session for the row lock, the post-lock lease check, and fenced settlement. This leaves one checkout available during graph I/O.
+
+Native invalidate reports a safe `graph_error` when a configured graph credential cannot be resolved or the graph clear fails. It omits the graph success count in those cases and reports independently completed stores and cross-reference work. Before switching to Native, verify that the live graph credential resolves from the published configuration. A configured graph with an unresolved credential leaves startup recovery pending.
 
 Python dream status returns the stored run options and exposes the saved planner profile and candidates on Rust-written runs, while Rust omits the internal `_admitted_planner` field from public dream responses.

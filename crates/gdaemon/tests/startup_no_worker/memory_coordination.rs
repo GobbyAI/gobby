@@ -70,12 +70,12 @@ fn wait_for_queue(root: &FixtureRoot, observer: &mut postgres::Client, blocker: 
     let deadline = Instant::now() + Duration::from_secs(4);
     // PostgreSQL exposes lock waiters as a snapshot, without a notification channel.
     loop {
-        // The queue holds two serve checkouts. The HTTP request needs a third.
+        // The queue keeps its row lock on the project-fence checkout.
         if queue_waiting(observer, blocker)?
             && let Some(pool) = observe_file(root, "memory-pool-status")?
             && pool["max_size"] == 3
-            && pool["checked_out"].as_u64().is_some_and(|count| count >= 2)
-            && pool["spare"].as_u64().is_some_and(|count| count > 0)
+            && pool["checked_out"] == 1
+            && pool["spare"] == 2
             && pool["waiting"] == 0
         {
             return Ok(());
