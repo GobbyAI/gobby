@@ -32,6 +32,7 @@ mod preparation;
 #[path = "tests/provider_mode.rs"]
 mod provider_mode;
 mod recipients;
+mod retirement;
 #[path = "tests/relaunch.rs"]
 mod relaunch;
 pub(super) mod storage;

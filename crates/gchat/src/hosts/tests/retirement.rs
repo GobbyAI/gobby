@@ -21,6 +21,7 @@ impl ChatRuntime {
 struct Ends {
     fake: Arc<Fake>,
     events: Mutex<Vec<(String, Value)>>,
+    stall_first: AtomicBool,
 }
 
 impl LifecyclePort for Ends {
@@ -34,10 +35,15 @@ impl LifecyclePort for Ends {
         Box::pin(async move {
             if event == LifecycleEvent::SessionEnd {
                 self.fake.record("session_end");
+                let session_id = session.session_id.to_string();
+                let stall = session_id == SESSION && self.stall_first.load(Ordering::SeqCst);
                 self.events
                     .lock()
                     .unwrap()
-                    .push((session.session_id.to_string(), Value::Object(data)));
+                    .push((session_id, Value::Object(data)));
+                if stall {
+                    std::future::pending::<()>().await;
+                }
             }
             LifecyclePass {
                 decision: LifecycleDecision::NoDecision,
@@ -61,6 +67,7 @@ fn recorded_runtime() -> (Rig, Arc<Ends>) {
     let ends = Arc::new(Ends {
         fake: rig.fake.clone(),
         events: Mutex::new(Vec::new()),
+        stall_first: AtomicBool::new(false),
     });
     rig.runtime = rig.runtime.with_lifecycle(ends.clone());
     (rig, ends)
@@ -83,6 +90,19 @@ async fn finish_answer(rig: &Rig) {
     rig.receive_frames(&mut frames, |frame| frame["done"] == true)
         .await
         .expect("chat answer completed");
+    timeout(WAIT, async {
+        while rig
+            .runtime
+            .state()
+            .active_turns
+            .get(ID)
+            .is_some_and(|turn| turn.is_running_for(&target()))
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("chat answer released its active turn");
 }
 
 fn assert_end_before_provider_stop(ends: &Ends, data: Value) {
@@ -238,6 +258,38 @@ async fn losing_the_lease_stops_the_provider_without_session_end() {
 
     assert_eq!(*rig.fake.stopped_provider.lock().unwrap(), Some("claude"));
     assert!(ends.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stalled_end_event_does_not_hold_the_other_chat_or_shutdown() {
+    const SECOND: &str = "33333333-0000-4000-8000-000000000042";
+    let (rig, ends) = recorded_runtime();
+    rig.start().await;
+    rig.runtime.register_conversation(
+        "another".into(),
+        crate::ws_heartbeat::LiveConversation {
+            project_id: PROJECT.into(),
+            session_id: SECOND.into(),
+            last_activity: Utc::now(),
+        },
+    );
+    ends.stall_first.store(true, Ordering::SeqCst);
+    rig.runtime.close_intake();
+
+    timeout(
+        WAIT,
+        rig.runtime
+            .shutdown_chats(Instant::now() + Duration::from_millis(200), true),
+    )
+    .await
+    .expect("shutdown must obey its deadline");
+
+    let events = ends.events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.contains(&(SESSION.to_owned(), json!({}))));
+    assert!(events.contains(&(SECOND.to_owned(), json!({}))));
+    assert!(rig.runtime.conversation("another").is_none());
+    assert_eq!(*rig.fake.stopped_provider.lock().unwrap(), Some("claude"));
 }
 
 #[tokio::test]
