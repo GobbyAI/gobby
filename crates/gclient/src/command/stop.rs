@@ -1,5 +1,6 @@
 //! `gobby stop`: admission, handoff and run checks, then the daemon's shutdown.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -318,13 +319,21 @@ async fn stop_containers(
         .ok_or("invalid Gobby home path")?;
     output.stdout.push_str("Stopping Docker containers...\n");
     let reply = gdaemon
-        .read(["managed-services", "stop"], &[("GOBBY_HOME", home)])
+        .read(
+            managed_services_stop_args(&context.gobby_home),
+            &[("GOBBY_HOME", home)],
+        )
         .await
         .map_err(|error| error.message)?;
     if reply.exit != 0 {
         return Err(format!("Docker stop failed (gdaemon exit {})", reply.exit));
     }
     Ok(())
+}
+
+#[doc(hidden)]
+pub fn managed_services_stop_args(_home: &Path) -> Vec<OsString> {
+    vec!["managed-services".into(), "stop".into()]
 }
 
 fn refuse(output: &mut OperatorOutput, message: &str) {

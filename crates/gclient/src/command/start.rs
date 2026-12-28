@@ -19,7 +19,7 @@ use {
     gobby_core::pid_file::{probe_daemon_lock, read_checked_daemon, ProbeState},
     gobby_core::tailscale::serve::{reconcile_exposures, McpMode},
     serde::Deserialize,
-    std::ffi::OsStr,
+    std::ffi::{OsStr, OsString},
     std::fmt::Write,
     std::path::Path,
     std::time::{Duration, Instant},
@@ -203,12 +203,7 @@ async fn start_checked(
         daemon.path(),
         context,
         bootstrap,
-        [
-            "managed-services",
-            "start",
-            "--verify-start-srt",
-            "--require-schema-owner",
-        ],
+        managed_services_start_args(&context.gobby_home),
         Duration::from_secs(300),
     )
     .await?;
@@ -216,6 +211,20 @@ async fn start_checked(
         let _ = writeln!(output.stdout, "{}", services.trim());
     }
     launch_on_host(daemon.path(), context, bootstrap, verbose, output).await
+}
+
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn managed_services_start_args(_home: &Path) -> Vec<OsString> {
+    [
+        "managed-services",
+        "start",
+        "--verify-start-srt",
+        "--require-schema-owner",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect()
 }
 
 #[cfg(unix)]
