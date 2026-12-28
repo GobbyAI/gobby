@@ -9,6 +9,7 @@ use serde_json::json;
 
 use super::*;
 use crate::hook_handlers::session_start::admission::StartRowKind;
+use crate::hook_handlers::test_support::{seed_run_owned_terminal, with_session_held};
 
 #[cfg(unix)]
 mod reported_pane;
@@ -190,6 +191,119 @@ fn generic_refusal_preserves_matching_binding_and_context() -> anyhow::Result<()
             assert_eq!(
                 binding_snapshot(&store).await?,
                 (Some(SESSION), stored_context())
+            );
+            Ok(())
+        },
+    )
+}
+
+async fn seed_lock_order_caller(
+    store: &NativeTerminalStore,
+    child: &StartRow,
+) -> anyhow::Result<StartRow> {
+    let caller = StartRow {
+        id: Uuid::from_u128(7),
+        external_id: "lock-order-caller".into(),
+        ..child.clone()
+    };
+    store
+        .pool
+        .get()
+        .await?
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                               status, session_type)
+         VALUES ($1, $2, $3, 'codex', $4, 10, 'active', 'terminal')",
+            &[
+                &caller.id,
+                &caller.external_id,
+                &caller.machine_id,
+                &caller.project_id,
+            ],
+        )
+        .await?;
+    let pane = seed_run_owned_terminal(&store.pool, caller.id, child.id, TERMINAL).await?;
+    assert_eq!(pane.project_id, child.project_id);
+    assert_eq!(pane.machine_id, child.machine_id);
+    Ok(caller)
+}
+
+#[test]
+fn run_owned_refusal_locks_terminal_before_admitting_session() -> anyhow::Result<()> {
+    with_binding(
+        State::Pending,
+        Some(SESSION),
+        false,
+        async |store, row, _| {
+            seed_lock_order_caller(&store, &row).await?;
+            let candidate = json!(TERMINAL);
+            let clear = async {
+                store
+                    .clear_refused(&row, &candidate)
+                    .await
+                    .expect("generic refusal");
+                Ok(())
+            };
+            let (pane_locked, ()) = with_session_held(&store.pool, row.id, TERMINAL, clear).await?;
+            assert_eq!(
+                binding_snapshot(&store).await?,
+                (Some(row.id), stored_context())
+            );
+            assert!(
+                pane_locked,
+                "generic refusal must lock the run-owned pane before the session"
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn run_owned_reuse_locks_terminal_before_stale_session() -> anyhow::Result<()> {
+    with_binding(
+        State::Pending,
+        Some(SESSION),
+        false,
+        async |store, old, proof| {
+            let caller = seed_lock_order_caller(&store, &old).await?;
+            let retained = json!({
+                "gobby_terminal_id": TERMINAL,
+                "parent_pid": proof.pid,
+                "parent_create_time": proof.birth.created_at,
+            });
+            set_context(&store, &retained).await?;
+            let stale = store
+                .scan(&caller, context_reuse::SCAN_LIMIT)
+                .await
+                .expect("expiry scan")
+                .into_iter()
+                .find(|candidate| candidate.id == old.id)
+                .expect("stale holder candidate");
+            let expire = async {
+                store
+                    .expire_if_reused(&caller, stale, Some(TERMINAL), &proof)
+                    .await
+                    .expect("reuse expiry");
+                Ok(())
+            };
+            let (pane_locked, ()) =
+                with_session_held(&store.pool, old.id, TERMINAL, expire).await?;
+            let status = store
+                .pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT s.status, v.variables -> 'contested_terminal_expiry' ->> 'cause'
+             FROM sessions s JOIN session_variables v ON v.session_id = s.id WHERE s.id = $1",
+                    &[&old.id],
+                )
+                .await?;
+            assert_eq!(status.try_get::<_, &str>(0)?, "expired");
+            assert_eq!(status.try_get::<_, &str>(1)?, "context_reuse");
+            assert_eq!(binding_snapshot(&store).await?, (Some(old.id), retained));
+            assert!(
+                pane_locked,
+                "reuse expiry must lock the run-owned pane before the stale session"
             );
             Ok(())
         },
