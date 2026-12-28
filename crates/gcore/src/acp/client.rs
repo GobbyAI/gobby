@@ -7,10 +7,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::content::{extract_text, normalize_prompt_blocks};
-use super::diagnostics::{
-    credential_values, diagnostic_excerpt, initialize_diagnostic, redacted_repr,
-};
+use super::content::normalize_prompt_blocks;
+use super::diagnostics::{credential_values, redacted_repr};
 use super::filesystem::{Root, admit_root};
 #[cfg(any(unix, windows))]
 use super::launch::PROVIDER_GRACE;
@@ -230,15 +228,10 @@ impl AcpClient {
                 }),
             )
             .await?;
-        log::debug!(
-            "ACP initialize: {}",
-            initialize_diagnostic(
-                &options.cli_name,
-                &options.display_name,
-                &options.purpose,
-                &reply,
-                &self.conn.credentials,
-            )
+        tracing::debug!(
+            target: "gobby.acp",
+            bytes = reply.to_string().len(),
+            "ACP initialize response received"
         );
         let negotiated = reply.get("protocolVersion").cloned().unwrap_or(Value::Null);
         if negotiated != json!(version) {
@@ -491,15 +484,10 @@ impl AcpClient {
             *self.conn.active_prompt() = None;
             return Err(error.into());
         }
-        log::debug!(
-            "Sent prompt to {} ACP: {}",
-            self.conn.display_name,
-            diagnostic_excerpt(
-                &extract_text(&json!(prompt)),
-                &self.conn.credentials,
-                80,
-                false
-            )
+        tracing::debug!(
+            target: "gobby.acp",
+            bytes = request.to_string().len(),
+            "ACP prompt request sent"
         );
         Ok(AcpPrompt {
             conn: self.conn.clone(),

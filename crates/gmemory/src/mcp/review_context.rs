@@ -114,7 +114,10 @@ pub(crate) async fn recall_context(
     match recall(store, project_id, arguments, &findings).await {
         Ok((grouped, flat)) => json!({"success": true, "findings": grouped, "matches": flat}),
         Err(failure) => {
-            log::warn!("Review-learning context recall failed: {failure}");
+            tracing::warn!(
+                error_class = super::surface::class(&failure),
+                "Review-learning context recall failed"
+            );
             error("Internal server error")
         }
     }

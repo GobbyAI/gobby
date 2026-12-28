@@ -257,11 +257,8 @@ pub fn decide(
     }
     let serialized = match serialize_success_result(result, form) {
         Ok(serialized) => serialized,
-        Err(error) => {
-            log::warn!(
-                "tool result serialization failed for {server}/{tool}; preserving original \
-                 result: {error}"
-            );
+        Err(_) => {
+            tracing::warn!("tool result serialization failed; preserving original result");
             return OffloadDecision::Inline;
         }
     };
@@ -339,9 +336,9 @@ pub fn build_envelope(
     if serialized_size(&envelope) <= limit {
         return Json::Object(envelope);
     }
-    log::warn!(
-        "tool result envelope for {server}/{tool} exceeded its working budget of {limit} \
-         chars; degrading envelope"
+    tracing::warn!(
+        limit,
+        "tool result envelope exceeded its working budget; degrading envelope"
     );
     let mut degraded: Entries = vec![
         ("offloaded".into(), Json::Bool(true)),

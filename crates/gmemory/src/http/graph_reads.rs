@@ -15,6 +15,7 @@ use crate::{
         crossrefs,
         reads::{self, ReadError},
     },
+    mcp::surface::class,
     store::MemoryStore,
 };
 
@@ -68,7 +69,7 @@ async fn memory_graph(
         .await
         .map(Json)
         .map_err(|cause| {
-            log::warn!("Memory graph read failed: {cause}");
+            tracing::warn!(error_class = class(&cause), "Memory graph read failed");
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Memory graph lookup failed",
@@ -82,7 +83,7 @@ async fn counts(State(state): State<StoreState>, Query(query): Query<ProjectQuer
         .await
         .map(Json)
         .map_err(|failure| {
-            log::warn!("FalkorDB graph counts failed: {failure:?}");
+            tracing::warn!(error_class = ?failure, "FalkorDB graph counts failed");
             let detail = match failure {
                 ReadError::Unreachable(_) => "FalkorDB unreachable",
                 ReadError::Failed(_) | ReadError::Backing => "Graph count lookup failed",
@@ -155,14 +156,14 @@ async fn graph_store(
 fn graph_failure(failure: ReadError, public: &str) -> (StatusCode, Json<Value>) {
     match failure {
         ReadError::Unreachable(cause) => {
-            log::warn!("FalkorDB entity graph read failed: {cause:?}");
+            tracing::warn!(error_class = ?cause, "FalkorDB entity graph read failed");
             error(StatusCode::BAD_GATEWAY, "FalkorDB unreachable")
         }
         ReadError::Failed(cause) => {
-            log::warn!("FalkorDB entity graph read failed: {cause:?}");
+            tracing::warn!(error_class = ?cause, "FalkorDB entity graph read failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, public)
         }
-        // The backing lookup already logged its cause.
+        // The backing lookup already logged the failure.
         ReadError::Backing => error(StatusCode::INTERNAL_SERVER_ERROR, public),
     }
 }

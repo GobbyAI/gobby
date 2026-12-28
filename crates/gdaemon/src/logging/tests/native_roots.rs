@@ -14,13 +14,7 @@ const PENDING_TRACING: &[&str] = &[
 ];
 
 // These roots currently emit through the log facade. Conversion belongs to #27322.
-const PENDING_LOG: &[&str] = &[
-    "gobby_code",
-    "gobby_codeindex",
-    "gobby_core",
-    "gobby_memory",
-    "gobby_projects",
-];
+const PENDING_LOG: &[&str] = &["gobby_code", "gobby_codeindex"];
 
 const NO_NATIVE_WARNINGS: &[&str] = &[
     "gobby_assets",

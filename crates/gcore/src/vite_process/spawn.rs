@@ -121,7 +121,7 @@ pub async fn spawn_with(
         return None;
     }
     if let Some((reason, verb)) = install::plan(request.web_dir) {
-        log::debug!("Installing web UI dependencies: {reason}");
+        tracing::debug!(target: "gobby.lifecycle.vite_process", "Installing web UI dependencies: {reason}");
         if !run_install(&request, gate, verb).await {
             return None;
         }
@@ -160,17 +160,20 @@ async fn free_port(request: &SpawnRequest<'_>, processes: &Arc<dyn Processes>) -
     let found_by = Arc::clone(processes);
     let holder = blocking(move || port::find_holder(&*found_by, port, &web_dir)).await;
     let Some(holder) = holder.flatten() else {
-        log::error!("Port {port} is in use by a non-Gobby UI process; aborting UI server spawn");
+        tracing::error!(
+            "Port {port} is in use by a non-Gobby UI process; aborting UI server spawn"
+        );
         return false;
     };
-    log::info!(
+    tracing::info!(
+        target: "gobby.lifecycle.vite_process",
         "Stopping existing Gobby UI process on port {port}: PID {}",
         holder.pid
     );
     let ended_by = Arc::clone(processes);
     let freed = blocking(move || port::free(&*ended_by, port, holder)).await;
     if freed != Some(true) {
-        log::error!("Port {port} still in use after cleanup - aborting UI server spawn");
+        tracing::error!("Port {port} still in use after cleanup - aborting UI server spawn");
         return false;
     }
     true
@@ -206,29 +209,31 @@ async fn run_install(request: &SpawnRequest<'_>, gate: &dyn StartGate, verb: &st
     let (mut child, tree) = match started {
         Ok(started) => started,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            log::error!("npm not found - install Node.js/npm and ensure it is on PATH");
+            tracing::error!("npm not found - install Node.js/npm and ensure it is on PATH");
             return false;
         }
         Err(error) => {
-            log::error!("Failed to install UI dependencies: {error}");
+            tracing::error!(error_kind = ?error.kind(), "Failed to start UI dependency installation");
             return false;
         }
     };
     match tokio::time::timeout(INSTALL_LIMIT, finish(&mut child)).await {
         Err(_) => {
             end(child, &tree).await;
-            log::error!("npm {verb} timed out after 120s");
+            tracing::error!("UI dependency installation timed out after 120s");
             false
         }
         Ok(Err(error)) => {
             end(child, &tree).await;
-            log::error!("Failed to install UI dependencies: {error}");
+            tracing::error!(error_kind = ?error.kind(), "Could not collect UI dependency installation status");
             false
         }
         Ok(Ok((status, _))) if status.success() => true,
-        Ok(Ok((_, errors))) => {
-            let errors = String::from_utf8_lossy(&errors);
-            log::error!("Failed to install UI dependencies: {errors}");
+        Ok(Ok((status, _))) => {
+            tracing::error!(
+                exit_code = return_code(status),
+                "Failed to install UI dependencies"
+            );
             false
         }
     }
@@ -268,7 +273,7 @@ async fn start_vite(
             match blocking(move || ui_log::open(&log_file)).await? {
                 Ok(log) => Some(log),
                 Err(error) => {
-                    log::error!("Failed to spawn UI server: {error}");
+                    tracing::error!(error_kind = ?error.kind(), "Could not open the UI server log");
                     return None;
                 }
             }
@@ -295,7 +300,7 @@ async fn start_vite(
     let (mut child, tree) = match start_through(gate, command)? {
         Ok(started) => started,
         Err(error) => {
-            log::error!("Failed to spawn UI server: {error}");
+            tracing::error!(error_kind = ?error.kind(), "Failed to spawn UI server");
             return None;
         }
     };
@@ -321,15 +326,14 @@ async fn start_vite(
             // It may have left a child of its own. This comes first because its pid, which
             // is the group's id, is free from here on.
             let _ = tree.kill();
-            log::error!(
-                "UI server process exited immediately with code {}. Check logs: {}",
-                return_code(status),
-                request.log_file.display()
+            tracing::error!(
+                exit_code = return_code(status),
+                "UI server process exited immediately. Check the UI server log"
             );
             return None;
         }
         Err(error) => {
-            log::error!("Failed to spawn UI server: {error}");
+            tracing::error!(error_kind = ?error.kind(), "Could not check UI server process status");
             None
         }
     };
@@ -342,7 +346,9 @@ async fn start_vite(
         match written {
             Ok(()) if admitted => return Some(UiServer { child, tree }),
             Ok(()) => {}
-            Err(error) => log::error!("Failed to spawn UI server: {error}"),
+            Err(error) => {
+                tracing::error!(error_kind = ?error.kind(), "Could not record UI server PID")
+            }
         }
     }
     end(child, &tree).await;

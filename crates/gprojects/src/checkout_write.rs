@@ -338,14 +338,18 @@ fn publish_file(
     })();
     let cleaned = unlinkat(parent, stage.as_str(), AtFlags::REMOVEDIR);
     if let Err(error) = cleaned {
-        log::warn!("checkout write staging directory cleanup failed: {error}");
+        tracing::warn!(
+            errno = error.raw_os_error(),
+            "checkout write staging directory cleanup failed"
+        );
     }
     published?;
     sync_parent(parent)
         .and(cleaned.map_err(io::Error::from))
         .map_err(|error| {
-            log::warn!(
-                "checkout file was replaced but publication could not be finalized: {error}"
+            tracing::warn!(
+                error_kind = ?error.kind(),
+                "checkout file was replaced but publication could not be finalized"
             );
             Refused::detail(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -389,7 +393,10 @@ fn stage_and_rename(
     if result.is_err()
         && let Err(error) = unlinkat(staging, "file", AtFlags::empty())
     {
-        log::warn!("checkout write staging file cleanup failed: {error}");
+        tracing::warn!(
+            errno = error.raw_os_error(),
+            "checkout write staging file cleanup failed"
+        );
     }
     result
 }

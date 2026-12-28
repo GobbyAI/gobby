@@ -80,7 +80,10 @@ pub fn daemon_mode_layers_at(
 ) -> Result<EffectiveConfigLayers, EffectiveConfigError> {
     if let Some(path) = std::env::var_os(MANAGED_EXECUTION_BOOTSTRAP_ENV) {
         let grant = crate::grant::load_grant_file(Path::new(&path)).map_err(|error| {
-            log::warn!("managed grant file could not be loaded: {error}");
+            tracing::warn!(
+                error_class = error.cli_code(),
+                "managed grant file could not be loaded"
+            );
             EffectiveConfigError::LocalConfiguration {
                 reason: "managed grant file could not be loaded",
             }
@@ -119,7 +122,10 @@ pub fn daemon_mode_layers_at(
             }
         })()
         .map_err(|error| {
-            log::warn!("managed runtime config fetch failed: {}", error.cli_code());
+            tracing::warn!(
+                error_class = error.cli_code(),
+                "managed runtime config fetch failed"
+            );
             match error {
                 crate::grant::GrantError::Timeout => EffectiveConfigError::Transport {
                     kind: EffectiveConfigTransportKind::Timeout,

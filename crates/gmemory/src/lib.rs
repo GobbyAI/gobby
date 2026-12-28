@@ -257,7 +257,10 @@ impl MemoryFamily {
             .record_store()
             .ok_or(RestoreFixtureError::Unavailable)?;
         store.restore_records(records).await.map_err(|error| {
-            log::error!("Memory restore failed: {error}");
+            tracing::error!(
+                error_class = mcp::surface::class(&error),
+                "Memory restore failed"
+            );
             RestoreFixtureError::Failed
         })
     }

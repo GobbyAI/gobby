@@ -180,8 +180,8 @@ async fn invalidate(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({"detail": {"message": "Unsupported prompt template syntax", "path": path}})),
             ),
-            InvalidateError::Prompt(error) => {
-                log::warn!("Knowledge graph prompt preflight failed: {error}");
+            InvalidateError::Prompt(_) => {
+                tracing::warn!("Knowledge graph prompt preflight failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": "Knowledge graph prompt preflight failed"})))
             }
         })
@@ -203,11 +203,11 @@ async fn status(
     Ok(Json(snapshot))
 }
 
-fn failure(public: &str, error: StoreError) -> (StatusCode, Json<Value>) {
+fn failure(public: &'static str, error: StoreError) -> (StatusCode, Json<Value>) {
     let detail = match error {
         StoreError::Rejected(message) => message,
         _ => {
-            log::warn!("{public}");
+            tracing::warn!("{public}");
             public.to_owned()
         }
     };

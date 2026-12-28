@@ -13,7 +13,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{GraphClearMode, Maintenance, jobs::Reservation, rebuild::GraphRun};
-use crate::{graph::prompts::PromptError, http::admission::admit_operator, store::StoreError};
+use crate::{
+    graph::prompts::PromptError, http::admission::admit_operator, mcp::surface::class,
+    store::StoreError,
+};
 
 #[derive(Deserialize)]
 struct RebuildQuery {
@@ -63,8 +66,8 @@ async fn rebuild(
             )
                 .into_response();
         }
-        Err(error) => {
-            log::warn!("Knowledge graph prompt preflight failed: {error}");
+        Err(_) => {
+            tracing::warn!("Knowledge graph prompt preflight failed");
             return detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Knowledge graph prompt preflight failed",
@@ -102,7 +105,10 @@ async fn execute(
             Json(result).into_response()
         }
         Err(error) => {
-            log::warn!("Knowledge graph rebuild failed: {error}");
+            tracing::warn!(
+                error_class = class(&error),
+                "Knowledge graph rebuild failed"
+            );
             reservation.fail("Knowledge graph rebuild failed");
             detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -141,7 +147,7 @@ async fn clear(
             Json(report).into_response()
         }
         _ => {
-            log::warn!("Knowledge graph clear failed");
+            tracing::warn!("Knowledge graph clear failed");
             detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Knowledge graph clear failed",
@@ -163,7 +169,10 @@ async fn resolve_project(
             Err(Box::new(detail(StatusCode::NOT_FOUND, "Project not found")))
         }
         Err(error) => {
-            log::warn!("Knowledge graph project lookup failed: {error}");
+            tracing::warn!(
+                error_class = class(&error),
+                "Knowledge graph project lookup failed"
+            );
             Err(Box::new(detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Project lookup failed",
