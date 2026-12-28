@@ -11668,6 +11668,8 @@ Before the Memory cut (#26026), bind native Dream recovery for interrupted runs 
 
 Before enabling configured native backup destinations in #26026, keep confined callers on the managed project path and require verified operator authority outside the project's checkout. An export must preserve another project's backup. Verify this with two projects and one configured absolute path.
 
+Native related-memory lookup requires the resolved dispatch project to match the verified session or agent project. An unbound lookup requires a verified operator.
+
 ### #27345 The native Stop asks a model to confirm found work
 
 - `crates/gdaemon/src/hook_fact_reads/stop_confirmation.rs` asks the isolated generation service of #27320, which serve lends to the hook door. It reads the `gobby-tasks.validation` section at each Stop. All candidates and the wait for a CLI slot share one budget: the configured timeout, at most 8 seconds, and never past the hook's own deadline. A reply counts only as exactly a boolean `block` and a string `reason`; any other reply moves on to the next candidate. When no candidate answers, the fast-path verdict stands, as in Python.

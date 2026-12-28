@@ -299,6 +299,20 @@ impl MemoryFamily {
         context: &ToolContext,
         arguments: Value,
     ) -> Result<Value, ToolError> {
+        let denied = || ToolError::Failed {
+            code: "FORBIDDEN".into(),
+            message: "Memory cross-references require the caller's verified project".into(),
+        };
+        let scope = mcp::scope::ToolScope::of(context).map_err(|_| denied())?;
+        let dispatch_project = context
+            .project_id
+            .as_deref()
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|_| denied())?;
+        if scope.confined && scope.current_project != dispatch_project {
+            return Err(denied());
+        }
         let store = self.record_store().ok_or_else(|| ToolError::Failed {
             code: gobby_core::domain_error::DomainErrorClass::Unavailable
                 .as_str()
