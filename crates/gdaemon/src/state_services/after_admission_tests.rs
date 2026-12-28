@@ -76,7 +76,7 @@ async fn start(
         &latch,
         home,
         TokenSlot::default(),
-        families,
+        (families, None),
         &NativeRoutes::default(),
         fence,
     )

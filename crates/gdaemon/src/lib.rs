@@ -98,6 +98,7 @@ mod retention;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod run_terminal;
 pub mod serve;
+mod session_liveness;
 #[cfg(unix)]
 pub mod session_terminals;
 pub mod sessions_jobs;

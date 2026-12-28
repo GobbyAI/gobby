@@ -95,7 +95,7 @@ pub fn recorded_cli(context: &Map<String, Value>) -> Option<(u32, f64)> {
 
 /// `parent_pid` as Python's `_normalized_parent_pid` accepts it: a positive integer or a
 /// string of ASCII digits, never a bool.
-fn recorded_pid(context: &Map<String, Value>) -> Option<u32> {
+pub fn recorded_pid(context: &Map<String, Value>) -> Option<u32> {
     let pid = match context.get("parent_pid")? {
         Value::Number(number) => number.as_u64()?,
         Value::String(text) if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
