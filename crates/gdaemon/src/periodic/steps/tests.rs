@@ -36,6 +36,7 @@ const OBS_HELD_BACK: &[(&str, &str)] = &[
 const HELD_BACK: &[(&str, &str)] = &[
     ("mcp-oauth-keepalive", "oauth-keepalive"),
     ("remote-run-reconcile", "remote-run-reconcile"),
+    ("tool-result-cleanup", "tool-result-cleanup"),
     ("agent-monitor", "terminal-run-sessions"),
     ("zombie-message-cleanup", "zombie-message-cleanup"),
     ("comms-message-cleanup", "delivered-mailbox-retention"),

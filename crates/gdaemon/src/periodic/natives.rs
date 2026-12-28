@@ -13,6 +13,7 @@ mod observability;
 mod pipeline_maintenance;
 mod provider_capabilities;
 mod skills_retention;
+mod tool_result_cleanup;
 mod workflow_audit_retention;
 
 pub(crate) use agent_cleanup::checkout_isolation_active;
@@ -448,6 +449,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     observability::OBSERVATIONS,
     observability::SNAPSHOT,
     observability::RESOURCES,
+    tool_result_cleanup::ENTRY,
     NativeEntry::existing(
         agent_monitor::GROUP,
         unhealthy_agents::STEP,
