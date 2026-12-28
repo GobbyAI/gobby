@@ -611,7 +611,8 @@ async fn teams_route_survives_renaming_but_not_reverting_a_credential_reference(
             channel.id,
             serde_json::from_value(json!({ "name": renamed }))?,
         )
-        .await?;
+        .await
+        .expect("rename through the native channel owner");
     teams.egress(renamed).await?;
     assert_eq!(teams.sends(), 1, "rename preserves the verified route");
 
@@ -628,7 +629,8 @@ async fn teams_route_survives_renaming_but_not_reverting_a_credential_reference(
                     "config": { "app_password": format!("$secret:{reference}") },
                 }))?,
             )
-            .await?;
+            .await
+            .expect("update the Teams credential reference");
         assert!(matches!(
             teams.egress(renamed).await,
             Err(AdapterError::Config(reason)) if reason == "Teams conversation has no verified route"
