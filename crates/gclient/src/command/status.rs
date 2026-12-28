@@ -99,7 +99,12 @@ async fn dashboard(context: &OperatorContext) -> String {
     let dependencies = tokio::task::spawn_blocking(move || collect_dependency_report(&options));
     let versions = versions::collect(context, &runtime.data).await;
     let dependencies = dependencies.await.ok();
-    render::dashboard(&runtime, hub, dependencies.as_ref(), &versions)
+    render::dashboard(
+        &runtime,
+        hub.as_ref().map_err(|&error| error),
+        dependencies.as_ref(),
+        &versions,
+    )
 }
 
 #[cfg(unix)]
