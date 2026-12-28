@@ -293,7 +293,7 @@ impl MemoryFamily {
         mcp::reads::invoke(store, tool, project_id, arguments).await
     }
 
-    /// Serve memory cross-references for the gateway's verified caller and dispatch project.
+    /// Serve memory cross-references within the caller's verified scope.
     pub async fn dispatch_related_memories(
         &self,
         context: &ToolContext,
@@ -304,15 +304,20 @@ impl MemoryFamily {
             message: "Memory cross-references require the caller's verified project".into(),
         };
         let scope = mcp::scope::ToolScope::of(context).map_err(|_| denied())?;
-        let dispatch_project = context
-            .project_id
-            .as_deref()
-            .map(uuid::Uuid::parse_str)
-            .transpose()
-            .map_err(|_| denied())?;
-        if scope.confined && scope.current_project != dispatch_project {
-            return Err(denied());
-        }
+        let confined_context;
+        let context = if scope.confined {
+            let project = scope.current_project.ok_or_else(denied)?;
+            confined_context = ToolContext {
+                project_id: Some(project.to_string()),
+                ..context.clone()
+            };
+            &confined_context
+        } else {
+            if let Some(project) = context.project_id.as_deref() {
+                uuid::Uuid::parse_str(project).map_err(|_| denied())?;
+            }
+            context
+        };
         let store = self.record_store().ok_or_else(|| ToolError::Failed {
             code: gobby_core::domain_error::DomainErrorClass::Unavailable
                 .as_str()
