@@ -3014,17 +3014,24 @@ fn discovery_fallback_is_scoped_and_runs_only_after_a_tool_failure() -> anyhow::
 
         let routes = BTreeMap::from([("mcp_discovery".to_owned(), RouteBackend::Native)]);
         let door = gateway.door_with_routes(GatewayMount::Native, "key-1", None, &routes);
+        let private_error = "synthetic-private-error-sentinel";
         let failure = Probe::call(
             3,
             "native_panic",
-            json!({"message": "fixture execution refused"}),
+            json!({"message": private_error}),
         );
 
         assert_eq!(send(&door, &failure).await.status, 200);
         let captured = take(&gateway.hook_results);
         assert_eq!(captured.len(), 1);
         let result = &captured[0];
-        assert_eq!(result["error"], "fixture execution refused");
+        assert_eq!(result["error"], private_error);
+        {
+            let embeddings = vectors.embeddings.lock().expect("observed embeddings");
+            assert_eq!(embeddings.len(), 1);
+            assert!(embeddings[0]["input"].to_string().contains("native_panic"));
+            assert!(!embeddings[0].to_string().contains(private_error));
+        }
         let alternatives = result["fallback_suggestions"]
             .as_array()
             .expect("fallback suggestions");

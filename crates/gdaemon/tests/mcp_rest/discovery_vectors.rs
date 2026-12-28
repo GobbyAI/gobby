@@ -46,19 +46,28 @@ pub(crate) async fn catalog(hub: &Hub) -> anyhow::Result<()> {
 
 pub(crate) struct Vectors {
     base: String,
+    pub(crate) embeddings: Arc<Mutex<Vec<Value>>>,
     pub(crate) searches: Arc<Mutex<Vec<Value>>>,
     server: tokio::task::JoinHandle<()>,
 }
 
 impl Vectors {
     pub(crate) async fn new(hits: Vec<Value>) -> anyhow::Result<Self> {
+        let embeddings = Arc::new(Mutex::new(Vec::new()));
+        let observed_embeddings = Arc::clone(&embeddings);
         let searches = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&searches);
         let app = Router::new()
             .route(
                 "/v1/embeddings",
-                post(|| async {
-                    AxumJson(json!({"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}))
+                post(move |AxumJson(body): AxumJson<Value>| {
+                    observed_embeddings
+                        .lock()
+                        .expect("observed embeddings")
+                        .push(body);
+                    async {
+                        AxumJson(json!({"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}))
+                    }
                 }),
             )
             .route(
@@ -78,6 +87,7 @@ impl Vectors {
         });
         Ok(Self {
             base,
+            embeddings,
             searches,
             server,
         })
