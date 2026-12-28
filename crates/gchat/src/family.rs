@@ -1,11 +1,11 @@
-//! The dormant `/api/chat` history route family.
+//! The dormant chat history and WebSocket route family.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::{FromRef, Request};
 use axum::http::Method;
 use axum::http::request::Parts;
 use axum::routing::any;
@@ -13,6 +13,7 @@ use gobby_core::admission::{Admission, Caller};
 use gobby_core::bootstrap::{DatastoreMode, read_files_home_view_at};
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::HookError;
+use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_projects::attachments::namespace::AttachmentNamespace;
@@ -21,6 +22,7 @@ use gobby_projects::files_owner::FilesOwner;
 use crate::admission::NodeHistoryDelete;
 use crate::cleanup::HistoryDeleteLocks;
 use crate::routes::{self, HistoryPath};
+use crate::ws_heartbeat::ChatRuntime;
 
 /// Who answers a project-confined browser caller on the history routes. Python keeps
 /// that caller until the confined-history ruling is approved; `NativeRefusal` is the
@@ -110,7 +112,11 @@ impl ChatFamily {
     }
 }
 
-impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ChatFamily {
+impl<S> RouteFamily<S> for ChatFamily
+where
+    S: Clone + Send + Sync + 'static,
+    Arc<FamilyContext>: FromRef<S>,
+{
     fn name(&self) -> &'static str {
         "chat"
     }
@@ -136,6 +142,13 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ChatFamily {
             && self.access(parts) != Access::Python
     }
 
+    fn websocket(&self, state: &S) -> WsFamilyPorts {
+        // The daemon publishes the shared runtime before constructing the WebSocket registry.
+        Arc::<FamilyContext>::from_ref(state)
+            .extension::<ChatRuntime>()
+            .map_or_else(WsFamilyPorts::default, websocket_ports)
+    }
+
     fn start<'a>(&'a self, ctx: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
             self.services.get_or_init(|| Services {
@@ -157,6 +170,14 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for ChatFamily {
             });
             Ok(())
         })
+    }
+}
+
+fn websocket_ports(runtime: Arc<ChatRuntime>) -> WsFamilyPorts {
+    WsFamilyPorts {
+        claims: Some(runtime.clone()),
+        lifecycle: Some(runtime.clone()),
+        conversation_ids: Some(runtime),
     }
 }
 
