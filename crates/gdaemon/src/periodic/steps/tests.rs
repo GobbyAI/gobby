@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{groups, python_rule};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::AdmissionDeps;
-use crate::periodic::natives::{NativeContext, registered};
+use crate::periodic::natives::{GENERATION_STEPS, NativeContext, registered};
 use crate::periodic::registry::{GroupOrigin, GroupSpec, Registry, SegmentSpec};
 
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
@@ -179,11 +179,22 @@ fn first_run_and_interval_match_the_loop_list() {
         .iter()
         .map(listed)
         .collect();
-    let actual: Vec<Shape> = groups().iter().map(tabled).collect();
+    let mut actual: Vec<Shape> = groups().iter().map(tabled).collect();
+    // The generation-owned reconciler declares its own schedule outside the table.
+    let reconcile = GENERATION_STEPS
+        .iter()
+        .find(|entry| entry.group == "remote-run-reconcile")
+        .and_then(|entry| entry.spec)
+        .expect("remote-run-reconcile declares a generation group")();
+    let ordinal = expected
+        .iter()
+        .position(|shape| shape.0 == "remote-run-reconcile")
+        .expect("the loop list names remote-run-reconcile");
+    actual.insert(ordinal, tabled(&reconcile));
     assert_eq!(
         actual.len(),
         expected.len(),
-        "one table row per loop-list group"
+        "one schedule per loop-list group"
     );
     for (actual, expected) in actual.iter().zip(&expected) {
         assert_eq!(actual, expected, "loop-list group {}", expected.0);
