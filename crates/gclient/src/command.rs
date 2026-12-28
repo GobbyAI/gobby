@@ -38,6 +38,7 @@ pub mod skills;
 pub mod start;
 pub mod status;
 pub mod stop;
+mod tokens;
 mod variables;
 mod verbs;
 
