@@ -30,6 +30,12 @@ class TerminalHostConfig(BaseModel):
         gt=0,
         description="Seconds between control ping health checks.",
     )
+    composer_ledger_save_interval_seconds: float = Field(
+        default=1.0,
+        ge=0.1,
+        le=30,
+        description="Seconds between native composer ledger save attempts.",
+    )
     restart_max_attempts: int = Field(
         default=5,
         ge=1,

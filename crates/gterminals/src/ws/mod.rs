@@ -16,7 +16,7 @@ use crate::frames::{ClientMessage, FrameError, RenderEncoding, ServerMessage};
 use crate::inventory::{InventoryMetadata, InventoryPage, InventoryQuery};
 use crate::leases::Registry;
 use crate::repository::Terminal;
-use crate::turn_observer::OperatorWriteOutcome;
+use crate::turn_observer::{OperatorWriteOutcome, TerminalTurnObserver};
 use crate::write::{BoxFuture, Kind, LeaseClaim};
 
 mod attach;
@@ -75,11 +75,28 @@ pub struct TerminalLease {
     wire: Mutex<lifecycle::Stamp>,
     connections: Mutex<HashMap<WsConnectionId, lifecycle::Connection>>,
     lifecycle: JoinHandle<()>,
+    turn_observer: Option<(Arc<dyn TerminalTurnObserver>, JoinHandle<()>)>,
 }
 
 impl TerminalLease {
     /// Build the lease on the active Tokio runtime.
     pub fn new(effects: Arc<dyn TerminalEffects>) -> Arc<Self> {
+        Self::build(effects, None)
+    }
+
+    /// Own the optional observer and its consumer for this terminal lease.
+    pub fn with_turn_observer(
+        effects: Arc<dyn TerminalEffects>,
+        observer: Arc<dyn TerminalTurnObserver>,
+        consumer: JoinHandle<()>,
+    ) -> Arc<Self> {
+        Self::build(effects, Some((observer, consumer)))
+    }
+
+    fn build(
+        effects: Arc<dyn TerminalEffects>,
+        turn_observer: Option<(Arc<dyn TerminalTurnObserver>, JoinHandle<()>)>,
+    ) -> Arc<Self> {
         let (registry, mut events) = Registry::new(LIFECYCLE_CAPACITY);
         // The handlers publish the wire events themselves. The registry faults when
         // its own events have no receiver, so drain them.
@@ -90,6 +107,7 @@ impl TerminalLease {
             effects,
             connections: Mutex::default(),
             lifecycle,
+            turn_observer,
         })
     }
 
@@ -100,10 +118,23 @@ impl TerminalLease {
     pub fn effects(&self) -> &Arc<dyn TerminalEffects> {
         &self.effects
     }
+
+    fn turn_observer(&self) -> Option<Arc<dyn TerminalTurnObserver>> {
+        self.turn_observer
+            .as_ref()
+            .map(|(observer, _)| Arc::clone(observer))
+    }
+
+    fn stop_turn_observer(&self) {
+        if let Some((_, consumer)) = &self.turn_observer {
+            consumer.abort();
+        }
+    }
 }
 
 impl Drop for TerminalLease {
     fn drop(&mut self) {
+        self.stop_turn_observer();
         self.lifecycle.abort();
     }
 }

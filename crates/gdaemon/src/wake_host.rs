@@ -15,9 +15,10 @@ use gobby_agents::host::{
 use gobby_agents::messaging::wake::{
     LiveWake, LiveWakeDispatcher, WAKE_PROMPT, WakeRequest, WebChatWake,
 };
+use gobby_agents::runs::restart::RunCursor;
 use gobby_core::admission::Caller;
 use gobby_core::domain_error::DomainError;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
 use tokio::sync::Mutex;
@@ -27,6 +28,7 @@ mod node;
 mod production;
 mod reconcile;
 mod record;
+mod recovery_steps;
 pub(crate) mod replay;
 mod response;
 mod state;
@@ -38,7 +40,8 @@ pub use production::{
     LedgerProbe, SeatForeground, SlotRoute, TranscriptTurn, focus_observer, load_ledger,
 };
 pub use reconcile::{Armed, PolicySnapshot, RestartPolicy};
-pub(crate) use subscription::ComposerFeed;
+pub(crate) use recovery_steps::{install_restart_reconciliation, restart_reconciliation_cut};
+pub(crate) use subscription::{ComposerFeed, NativeComposerLedger};
 use terminal::PaneIdentity;
 pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
 pub use web_chat::NativeWebChatWake;
@@ -57,12 +60,18 @@ pub struct NativeAttentionHost {
     /// None until serve owns the local terminal services.
     terminal: Option<TerminalHandles>,
     restart: RestartPolicy,
+    restart_run_cursor: Mutex<Option<(FenceCapture, RunCursor)>>,
     /// Carries the status effects of a reconcile that idles a session.
     sink: StatusSink,
     /// The sessions whose wake a focused pane withheld, by terminal.
     /// Each withheld session keeps the identity of the pane it was withheld from.
     focus_holds: Mutex<HashMap<Uuid, HashMap<Uuid, PaneIdentity>>>,
+    launch_receipts: terminal::launch::LaunchReceipts,
 }
+
+pub(crate) use terminal::launch::{
+    Delivery as LaunchPromptDelivery, LaunchProof, LaunchRegistration, PROMPT_WINDOW,
+};
 
 impl NativeAttentionHost {
     /// `sink` carries the status effects of a reconcile that idles a session.
@@ -77,8 +86,10 @@ impl NativeAttentionHost {
             machine_id,
             terminal,
             restart: RestartPolicy::default(),
+            restart_run_cursor: Mutex::default(),
             sink,
             focus_holds: Mutex::default(),
+            launch_receipts: terminal::launch::LaunchReceipts::default(),
         }
     }
 

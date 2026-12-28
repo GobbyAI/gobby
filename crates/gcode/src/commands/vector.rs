@@ -65,7 +65,9 @@ pub fn sync_file(
     let mut conn = db::connect_readwrite(&ctx.database_url)?;
     let Some(attempt) = db::mark_vector_sync_attempted(&mut conn, &ctx.project_id, &file_path)?
     else {
-        if let Some(pin) = pinned::begin_vector_attempt(&mut conn, &ctx.project_id, &file_path)? {
+        if let Some(pin) = ctx.write_index(&mut conn, |tx| {
+            pinned::begin_vector_attempt(tx, ctx, &file_path)
+        })? {
             return sync_pinned_vector_file(ctx, &mut conn, &file_path, &pin, format, &locks);
         }
         if allow_missing_indexed_file {

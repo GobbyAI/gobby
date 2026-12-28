@@ -35,6 +35,21 @@ impl Caller {
         tx: &Transaction<'_>,
         context: &ToolContext,
     ) -> Result<Self, EvidenceError> {
+        Self::admit_inner(tx, context, false).await
+    }
+
+    pub(super) async fn admit_for_publication(
+        tx: &Transaction<'_>,
+        context: &ToolContext,
+    ) -> Result<Self, EvidenceError> {
+        Self::admit_inner(tx, context, true).await
+    }
+
+    async fn admit_inner(
+        tx: &Transaction<'_>,
+        context: &ToolContext,
+        publishing: bool,
+    ) -> Result<Self, EvidenceError> {
         let unauthorized =
             || EvidenceError::refusal("unauthorized_seat", "live project session required");
         let (session, project, user) = match &context.caller {
@@ -61,12 +76,20 @@ impl Caller {
             .as_deref()
             .ok_or_else(unauthorized)
             .and_then(|id| Uuid::parse_str(id).map_err(|_| unauthorized()))?;
-        let admitted = tx.query_opt(
+        let query =
             "SELECT sessions.id FROM sessions JOIN machines ON machines.id = sessions.machine_id
              WHERE sessions.id = $1 AND sessions.project_id = $2 AND sessions.machine_id = $3
-               AND machines.owner_user_id = $4 AND sessions.status = ANY($5)",
-            &[&session, &project, &machine, &user, &LIVE],
-        ).await?;
+               AND machines.owner_user_id = $4 AND sessions.status = ANY($5)";
+        let locked;
+        let query = if publishing {
+            locked = format!("{query} FOR SHARE OF sessions, machines");
+            locked.as_str()
+        } else {
+            query
+        };
+        let admitted = tx
+            .query_opt(query, &[&session, &project, &machine, &user, &LIVE])
+            .await?;
         if admitted.is_none() {
             return Err(unauthorized());
         }
@@ -102,7 +125,7 @@ pub(super) fn invalid_path() -> EvidenceError {
     )
 }
 
-fn file_error(error: FileError) -> EvidenceError {
+pub(super) fn file_error(error: FileError) -> EvidenceError {
     match error {
         FileError::Symlink => {
             EvidenceError::refusal("invalid_plan_path", "Plan file path contains a symlink")

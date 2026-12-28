@@ -236,6 +236,16 @@ fn is_isolated_gobby_bin(entry: &str, managed_bin: &str) -> bool {
             .is_some_and(|name| name == ".gobby")
 }
 
+/// The variables of the daemon's environment that `cli` may get.
+pub(crate) fn allowed_ambient(
+    cli: &str,
+    ambient: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    apply_ambient(&mut env, cli, ambient);
+    env
+}
+
 fn cli_allowlist(cli: &str) -> &'static [&'static str] {
     match cli {
         "claude" => &[

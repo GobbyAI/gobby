@@ -11,7 +11,7 @@ use super::parser::CliFormat;
 use super::paths::absolute_path;
 use super::raw_read::TranscriptFile;
 
-const SCHEMA_VERSION: u32 = 6;
+const SCHEMA_VERSION: u32 = 7;
 const SOURCE_WINDOW_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

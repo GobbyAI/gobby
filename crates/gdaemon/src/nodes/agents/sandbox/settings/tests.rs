@@ -121,7 +121,7 @@ async fn rendered_agy_policy_admits_the_issuer_preflight() {
         },
         timeout: Duration::from_secs(5),
     };
-    let result = crate::agy_activation::issue_chat_proof(prepared).await;
+    let result = crate::agy_activation::issue_chat_proof(prepared, 30.0).await;
     assert_eq!(result.err(), Some(ProbeError::UnsupportedVersion));
     assert_eq!(
         fs::read_to_string(home.join("probe-ran")).expect("fixture probe ran"),

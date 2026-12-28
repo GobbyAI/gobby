@@ -34,7 +34,7 @@ fn server() -> ServerRow {
 
 #[test]
 fn registry_mutations_select_warm_or_disconnect() {
-    let previous = server();
+    let mut previous = server();
     let mut current = server();
     assert_eq!(
         effect(None, Some(&current)),
@@ -58,15 +58,23 @@ fn registry_mutations_select_warm_or_disconnect() {
     assert_eq!(effect(None, Some(&current)), LifecycleEffect::None);
 
     current.enabled = true;
-    current.description = Some("Template description".into());
     current.template_id = Some(Uuid::from_u128(4177));
+    assert_eq!(
+        effect(Some(&previous), Some(&current)),
+        LifecycleEffect::Disconnect(previous.id),
+        "changing the template disconnects the previous runtime"
+    );
+
+    previous.template_id = current.template_id;
+    current.description = Some("Template description".into());
     assert_eq!(
         effect(None, Some(&current)),
         LifecycleEffect::Warm { describe: false }
     );
     assert_eq!(
         effect(Some(&previous), Some(&current)),
-        LifecycleEffect::None
+        LifecycleEffect::None,
+        "changing only the description keeps the connection"
     );
     current.env = Some(json!({"TOKEN": "$secret:replacement"}));
     assert_eq!(
@@ -186,6 +194,52 @@ async fn description_uses_delimited_tools_and_preserves_existing_text() {
     .await;
     assert_eq!(failed, None);
     assert_eq!(calls.get(), 1);
+}
+
+#[tokio::test]
+async fn description_bounds_untrusted_tool_text_before_generation() {
+    let row = server();
+    let health = ServerHealth {
+        connected: true,
+        full_tool_schemas: vec![json!({"name": "fixture-tool", "description": "x".repeat(32_768)})],
+        ..ServerHealth::default()
+    };
+    let generated = describe(
+        &row,
+        &health,
+        USER_TEMPLATE,
+        SYSTEM_TEMPLATE,
+        async |prompt, _| {
+            assert!(
+                prompt.len() <= 8192,
+                "description prompt exceeded its budget"
+            );
+            assert!(prompt.contains("fixture-tool"));
+            assert_eq!(prompt.matches("</untrusted_content>").count(), 2);
+            Ok("A short generated description.".into())
+        },
+    )
+    .await;
+    assert_eq!(generated.as_deref(), Some("A short generated description."));
+}
+
+#[tokio::test]
+async fn description_does_not_offer_oversized_model_output_to_the_writer() {
+    let row = server();
+    let health = ServerHealth {
+        connected: true,
+        full_tool_schemas: vec![json!({"name": "fixture-tool"})],
+        ..ServerHealth::default()
+    };
+    let generated = describe(
+        &row,
+        &health,
+        USER_TEMPLATE,
+        SYSTEM_TEMPLATE,
+        async |_, _| Ok("x".repeat(32_768)),
+    )
+    .await;
+    assert!(generated.is_none(), "oversized description was accepted");
 }
 
 #[tokio::test]

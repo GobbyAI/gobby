@@ -23,6 +23,18 @@ impl ConfigEpoch {
             active_values: Arc::new(Map::new()),
         }
     }
+
+    /// The active values under `name.`, their keys without that prefix. Active keys are
+    /// dotted, so a section has no value of its own.
+    pub fn section(&self, name: &str) -> Map<String, Value> {
+        self.active_values
+            .iter()
+            .filter_map(|(key, value)| {
+                let field = key.strip_prefix(name)?.strip_prefix('.')?;
+                Some((field.to_owned(), value.clone()))
+            })
+            .collect()
+    }
 }
 
 /// The one publisher of the process's configuration epoch.

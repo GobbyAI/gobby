@@ -213,6 +213,16 @@ impl AgentEntry {
         )
     }
 
+    pub(crate) fn provider_label(&self) -> &str {
+        let provider = self.provider.trim();
+        // The display calls the agy source Antigravity; the identifier stays internal.
+        if provider.eq_ignore_ascii_case("agy") {
+            "antigravity"
+        } else {
+            provider
+        }
+    }
+
     /// `claude-fable-5.1-xhigh`: the display name (else the raw model) lowercased,
     /// each whitespace run one `-`, with the effort appended. When the display
     /// name drops the family (`Fable 5.1`), a hyphenated raw id's first token
@@ -244,11 +254,7 @@ impl AgentEntry {
             }
             slug.push_str(effort);
         }
-        let mut provider = self.provider.trim().to_lowercase();
-        // The display calls the agy source Antigravity; the identifier stays internal.
-        if provider == "agy" {
-            provider = "antigravity".to_string();
-        }
+        let provider = self.provider_label().to_lowercase();
         if !provider.is_empty() && !slug.is_empty() {
             slug = format!("{provider}/{slug}");
         }

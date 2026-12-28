@@ -196,6 +196,7 @@ impl MergeFamily {
                         .unwrap_or(&base),
                     args["strategy"].as_str().unwrap_or("auto"),
                     Some(&owner),
+                    self.resolver.as_deref(),
                 )
                 .await
             }
@@ -237,7 +238,13 @@ impl MergeFamily {
                     .dispatch(name, &context, &args)
                     .await
                     .unwrap_or_else(|e| e.reply("Merge operation unavailable"));
-                if let Some(code) = value["error_code"].as_str() {
+                // Git has already started this merge. Keep the structured recovery reply.
+                let started_recovery = name == "merge_start"
+                    && value["resolution_id"].is_string()
+                    && value["next_step"] == "merge_status";
+                if let Some(code) = value["error_code"].as_str()
+                    && !started_recovery
+                {
                     return Err(ToolError::Failed {
                         code: code.into(),
                         message: text(&value, "error").into(),
@@ -303,11 +310,11 @@ impl ToolFamily for MergeFamily {
         let strings = json!({"type":"array","items":{"type":"string"}});
         let resolution = json!({"resolution_id":string});
         let tools = vec![
-            self.tool("merge_start","Start a merge operation and record any conflicts for merge_resolve.",false,
+            self.tool("merge_start","Start a merge. When configured, AI can prepare conflict resolutions for merge_apply. Conflicts without a resolution remain available to merge_resolve.",false,
                 json!({"worktree_id":string,"source_branch":string,"target_branch":optional,"strategy":{"type":"string","default":"auto"}}), &["worktree_id","source_branch"]),
             self.tool("merge_status","Get the status of a merge resolution. Conflict file contents are omitted by default; pass include_content=true only when full content is needed.",false,
                 json!({"resolution_id":string,"include_content":{"type":"boolean","default":false}}), &["resolution_id"]),
-            self.tool("merge_resolve","Resolve a specific conflict, optionally with AI assistance.",false,
+            self.tool("merge_resolve","Store a manual resolution or ask AI to resolve the conflicted hunks, with whole-file fallback. Use merge_apply to write the stored content.",false,
                 json!({"conflict_id":string,"resolved_content":optional,"use_ai":{"type":"boolean","default":true}}), &["conflict_id"]),
             self.tool("merge_apply","Apply all resolved conflicts and complete the merge.",false,resolution.clone(),&["resolution_id"]),
             self.tool("merge_abort","Abort the merge operation and restore the previous state.",false,resolution,&["resolution_id"]),
@@ -321,7 +328,7 @@ impl ToolFamily for MergeFamily {
                 json!({"worktree_id":string,"commits":strings}),&["worktree_id","commits"]),
             self.tool("merge_subset","Pull a subset of paths from another branch into the worktree using `git checkout source -- <paths>`, stage them, and commit. Use when a full merge would pull in unwanted changes.",false,
                 json!({"worktree_id":string,"source_branch":string,"paths":strings,"commit_message":optional}),&["worktree_id","source_branch","paths"]),
-            self.tool("verify_in_worktree","Run `git status` or `git diff` inside the worktree directory and return exit code, stdout, stderr. Other commands are refused. Used as a post-merge verification gate.",false,
+            self.tool("verify_in_worktree","Run a built-in read-only Git probe or exact argv declared by the registered project for verification. Run from the worktree and return the exit code, stdout, and stderr.",false,
                 json!({"worktree_id":string,"command":string,"timeout":{"type":"integer","default":300},"final":{"type":"boolean","default":false}}),&["worktree_id","command"]),
             self.tool("inspect_merge_state","Detect whether a worktree is mid-merge, mid-cherry-pick, or mid-rebase, and list any unresolved files. Use to recover orphaned state before scheduling new merge work.",true,
                 json!({"worktree_id":string}),&["worktree_id"]),

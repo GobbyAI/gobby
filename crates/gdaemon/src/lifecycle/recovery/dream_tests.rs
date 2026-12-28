@@ -155,6 +155,7 @@ impl Process {
         register(&registry);
         let progress = RecoveryProgress::new();
         let mut extensions = Extensions::new();
+        extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
         extensions.insert(registry.clone());
         extensions.insert(progress.clone());
         let mut lease = lease(db);

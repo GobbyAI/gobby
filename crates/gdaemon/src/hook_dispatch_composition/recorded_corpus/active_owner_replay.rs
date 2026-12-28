@@ -317,6 +317,7 @@ fn replay_inner(
         });
     }
     let target_key = identity(row)?;
+    let strict = composer.is_some_and(|composer| composer.strict);
     let (_, external) = target_key;
     let setup = row["setup"].as_array().context("recorded setup")?;
     let fault = if composer.is_some_and(composer_replay::ObservedComposer::replays_faults) {
@@ -380,10 +381,10 @@ fn replay_inner(
             ));
             let activation_ports = Arc::new(ReplayPorts::default());
             let recorder = Arc::new(collaborator_trace::Recorder::default());
-            let deferred_webhooks: Arc<dyn Webhooks> = if capture_trace {
+            let deferred_webhooks: Arc<dyn Webhooks> = if capture_trace || strict {
                 Arc::new(collaborator_trace::ObservedWebhooks {
                     inner: crate::hook_webhooks::HookWebhooks::new(config),
-                    trace: Some(recorder.clone()),
+                    trace: capture_trace.then(|| recorder.clone()),
                 })
             } else {
                 activation_ports.clone()
@@ -423,9 +424,18 @@ fn replay_inner(
             let handlers = ObservedHandlerBoundary(&fixture.steps);
             let session_refs = composer_replay::ReplaySessionRefs(composition.rows);
             let response_enricher = ResponseEnricher::new(&session_refs);
+            let endpoint_steps = Mutex::new(Vec::new());
             let native_webhook = match row.get("webhook") {
                 Some(spec) => Some(collaborator_trace::ObservedWebhooks {
-                    inner: NativeReplayWebhook::start(spec, &fixture.steps).await?,
+                    inner: NativeReplayWebhook::start(
+                        spec,
+                        if strict {
+                            &endpoint_steps
+                        } else {
+                            &fixture.steps
+                        },
+                    )
+                    .await?,
                     trace: capture_trace.then(|| recorder.clone()),
                 }),
                 None => None,
@@ -507,6 +517,23 @@ fn replay_inner(
                 recorder.clear();
             }
 
+            if strict && row["event_type"] == "before_tool" {
+                anyhow::ensure!(
+                    setup.len() == 2
+                        && setup[0]["hook_type"] == "session-start"
+                        && setup[1]["hook_type"] == "user-prompt-submit"
+                        && setup_errors.is_empty()
+                        && deferrals.native == [0]
+                        && deferrals.fixture.is_empty()
+                        && deferrals.pending.is_empty()
+                        && setup_bound == 1,
+                    "SessionStart must write the native mark and UserPromptSubmit must consume it: \
+                     bound={setup_bound}, native={:?}, fixture={:?}, errors={setup_errors:?}",
+                    deferrals.native,
+                    deferrals.fixture
+                );
+            }
+
             // Only the selected target observes native broadcast returns. The isolated
             // broker has no recipients, so this does not witness frame delivery.
             let broker = crate::websocket::broker::BroadcastBroker::default();
@@ -551,14 +578,22 @@ fn replay_inner(
                 trace: &recorder,
                 native_broadcaster: Some(&broadcaster),
             };
+            let strict_effects = StrictDispatchEffects {
+                observers: &broadcaster,
+                webhooks,
+                steps: &fixture.steps,
+            };
             let target_composition = HookDispatchComposition {
-                observers: if composer.is_some() {
+                observers: if strict {
+                    &strict_effects
+                } else if composer.is_some() {
                     &broadcaster
                 } else if capture_trace && collaborator_trace_lifecycle::tracks(row) {
                     &lifecycle_observers
                 } else {
                     composition.observers
                 },
+                webhooks: if strict { &strict_effects } else { webhooks },
                 ..composition
             };
             let observed = deliver(
@@ -606,6 +641,32 @@ fn replay_inner(
                 .iter()
                 .rev()
                 .find_map(|&(kind, decision)| (kind == observed.event_type).then_some(decision));
+            if strict {
+                check_strict_effects(
+                    row,
+                    &observed,
+                    &trace,
+                    rule_decision,
+                    native_webhook_requests,
+                )?;
+                if observed.event_type == HookEventType::BeforeTool {
+                    let session = observed.after.session.context("bound denial session")?;
+                    let tool_starts: i64 = pool
+                        .get()
+                        .await?
+                        .query_one(
+                            "SELECT COUNT(*) FROM loop_progress
+                             WHERE session_id = $1 AND progress_type = 'tool_started'",
+                            &[&session],
+                        )
+                        .await?
+                        .get(0);
+                    assert_eq!(
+                        tool_starts, 0,
+                        "a denied delivery must record no tool start"
+                    );
+                }
+            }
             let handler_ran = trace.iter().any(|step| {
                 matches!(
                     step,
@@ -752,6 +813,143 @@ fn replay_inner(
             })
         },
     )
+}
+
+struct StrictDispatchEffects<'a> {
+    observers: &'a dyn ResponseObservers,
+    webhooks: &'a dyn Webhooks,
+    steps: &'a Mutex<Vec<ReplayStep>>,
+}
+
+impl ResponseObservers for StrictDispatchEffects<'_> {
+    fn enrich<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        response: &'a mut HookResponse,
+        workflow_context: &'a [ContextPart],
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        self.observers.enrich(event, response, workflow_context)
+    }
+
+    fn broadcast<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        response: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            self.observers.broadcast(event, response).await?;
+            self.steps
+                .lock()
+                .unwrap()
+                .push(ReplayStep::Broadcast(event.event_type));
+            Ok(())
+        })
+    }
+}
+
+fn check_strict_effects(
+    row: &Value,
+    observed: &Observation,
+    trace: &[ReplayStep],
+    rule_decision: Option<HookDecision>,
+    webhook_requests: usize,
+) -> Result<()> {
+    use HookEventType::{BeforeTool, SessionStart};
+    use ReplayStep::{BlockingWebhook, Broadcast, EventHandler, Pass};
+
+    if observed.event_type == SessionStart {
+        anyhow::ensure!(
+            observed.before.session.is_none()
+                && observed.before.mark.is_none()
+                && observed.after.session.is_none()
+                && observed.after.mark.is_some()
+                && !observed.session_bound,
+            "local startup must write a native deferred mark without creating a session"
+        );
+        anyhow::ensure!(rule_decision.is_none() && webhook_requests == 0);
+        assert_eq!(trace, [EventHandler(SessionStart), Broadcast(SessionStart)]);
+        return Ok(());
+    }
+
+    anyhow::ensure!(
+        observed.before.session.is_some()
+            && observed.before.session == observed.after.session
+            && observed.before.mark.is_none()
+            && observed.after.mark.is_none()
+            && observed.session_bound,
+        "denial must keep the same session bound without creating a new startup mark"
+    );
+    if row.get("webhook").is_some() {
+        anyhow::ensure!(rule_decision == Some(HookDecision::Allow) && webhook_requests == 1);
+        assert_eq!(
+            trace,
+            [
+                ReplayStep::ReceiptSettlement,
+                Pass(BeforeTool),
+                BlockingWebhook(BeforeTool),
+                Broadcast(BeforeTool),
+                block_dispatch(row)?,
+            ],
+        );
+    } else {
+        anyhow::ensure!(rule_decision == Some(HookDecision::Block) && webhook_requests == 0);
+        assert_eq!(
+            trace,
+            [
+                ReplayStep::ReceiptSettlement,
+                Pass(BeforeTool),
+                Broadcast(BeforeTool),
+                block_dispatch(row)?
+            ],
+        );
+    }
+    Ok(())
+}
+
+fn block_dispatch(row: &Value) -> Result<ReplayStep> {
+    let reason = row["expect"]["response"]["reason"]
+        .as_str()
+        .context("recorded block reason")?;
+    Ok(ReplayStep::WebhookDispatch(
+        HookDecision::Block,
+        Some(reason.to_owned()),
+    ))
+}
+
+impl Webhooks for StrictDispatchEffects<'_> {
+    fn blocking<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<Option<HookResponse>, DispatchError>> {
+        Box::pin(async move {
+            let response = self.webhooks.blocking(event, deadline).await?;
+            self.steps
+                .lock()
+                .unwrap()
+                .push(ReplayStep::BlockingWebhook(event.event_type));
+            Ok(response)
+        })
+    }
+
+    fn dispatch<'a>(
+        &'a self,
+        event: &'a HookEvent,
+        response: &'a HookResponse,
+    ) -> BoxFut<'a, Result<(), DispatchError>> {
+        Box::pin(async move {
+            self.webhooks.dispatch(event, response).await?;
+            self.steps.lock().unwrap().push(ReplayStep::WebhookDispatch(
+                response.decision,
+                response.reason.clone(),
+            ));
+            Ok(())
+        })
+    }
+
+    fn close(&self, timeout: Duration) -> BoxFut<'_, Result<(), DispatchError>> {
+        self.webhooks.close(timeout)
+    }
 }
 
 fn agreement(result: Option<bool>) -> &'static str {
@@ -1138,6 +1336,7 @@ async fn deliver(
             trace,
             inner: &native,
             setup: receipt_id != "active-corpus-target",
+            steps: trace.strict.then_some(&fixture.steps),
         });
     let replay_composition = HookDispatchComposition {
         transcript: compaction_reader

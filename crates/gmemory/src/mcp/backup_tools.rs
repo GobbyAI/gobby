@@ -1,14 +1,23 @@
 use std::{
     future::ready,
     io::ErrorKind,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
+use gobby_core::mcp::ToolContext;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{backup, store::MemoryStore};
+use crate::{
+    backup,
+    store::{MemoryStore, StoreError},
+    write::store::RestoreScope,
+};
+
+use super::scope::ToolScope;
+
+const DEFAULT_RESTORE_PATH: &str = ".gobby/memories.jsonl";
 
 pub(crate) struct Manager {
     pub(crate) enabled: bool,
@@ -44,32 +53,155 @@ impl BackupTool {
         if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
             return failure("Memory backup tools take no arguments");
         }
+        if !manager.enabled {
+            return self.outcome(Ok(0));
+        }
+        let path = match self {
+            Self::Backup => &manager.backup_target,
+            Self::Restore => &manager.restore_source,
+        };
+        self.run(path, manager.backup_project, state, store, None)
+            .await
+    }
 
-        let count = if manager.enabled {
-            match self {
-                Self::Backup => {
-                    let project = manager.backup_project.to_string();
-                    backup::export(store, &manager.backup_target, Some(&project), ready(())).await
+    pub(crate) async fn serve(
+        self,
+        state: &Arc<OnceLock<MemoryStore>>,
+        store: &MemoryStore,
+        context: &ToolContext,
+        arguments: Value,
+        startup_directory: Option<&Path>,
+    ) -> Value {
+        if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+            return failure("Memory backup tools take no arguments");
+        }
+        let Some(project) = context
+            .project_id
+            .as_deref()
+            .filter(|_| context.caller.is_some())
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return failure("Memory backup requires a verified project");
+        };
+        let family = store.family_context();
+        let epoch = family.config_epoch();
+        if epoch.revision <= 0 {
+            return failure("Memory backup configuration not available");
+        }
+        let values = epoch.active_values;
+        let enabled = match values.get("memory_backup.enabled") {
+            None => true,
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(_) => return failure("Memory backup configuration is invalid"),
+        };
+        if !enabled {
+            return failure("Memory backup manager not available");
+        }
+        let scope = if matches!(self, Self::Restore) {
+            let caller = match ToolScope::of(context) {
+                Ok(caller) => caller,
+                Err(error) => return error,
+            };
+            if caller.current_project != Some(project) {
+                return failure("Memory restore project is outside the verified scope");
+            }
+            Some(RestoreScope {
+                project,
+                allow_global: !caller.confined,
+            })
+        } else {
+            None
+        };
+        let configured = match values.get("memory_backup.backup_path") {
+            None => DEFAULT_RESTORE_PATH,
+            Some(Value::String(path)) if !path.trim().is_empty() => path,
+            Some(_) => return failure("Memory backup configuration is invalid"),
+        };
+        let path = if matches!(self, Self::Backup) && configured == DEFAULT_RESTORE_PATH {
+            let home = family.home();
+            backup::default_backup_path(home, startup_directory.unwrap_or(home), Some(project))
+        } else {
+            match configured_path(
+                store,
+                context,
+                project,
+                startup_directory,
+                Path::new(configured),
+            )
+            .await
+            {
+                Some(path) => path,
+                None if matches!(self, Self::Restore) => {
+                    return failure("Memory restore source not available");
                 }
-                Self::Restore => {
-                    match backup::restore(Arc::clone(state), &manager.restore_source).await {
-                        // Restore emits an I/O error only when reading the configured source.
-                        Err(backup::Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                            Ok(0)
-                        }
-                        result => result,
-                    }
+                None => return failure("Memory backup target not available"),
+            }
+        };
+        self.run(&path, project, state, store, scope).await
+    }
+
+    async fn run(
+        self,
+        path: &Path,
+        project: Uuid,
+        state: &Arc<OnceLock<MemoryStore>>,
+        store: &MemoryStore,
+        scope: Option<RestoreScope>,
+    ) -> Value {
+        let count = match self {
+            Self::Backup => {
+                backup::export(store, path, Some(&project.to_string()), ready(())).await
+            }
+            Self::Restore => {
+                match backup::restore_with_scope(Arc::clone(state), path, scope).await {
+                    // Restore emits an I/O error only when reading the configured source.
+                    Err(backup::Error::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(0),
+                    result => result,
                 }
             }
-        } else {
-            Ok(0)
         };
+        self.outcome(count)
+    }
+
+    fn outcome(self, count: Result<usize, backup::Error>) -> Value {
         match (self, count) {
             (Self::Backup, Ok(count)) => json!({"success": true, "backed_up": count}),
             (Self::Restore, Ok(count)) => json!({"success": true, "restored": count}),
+            (_, Err(backup::Error::Store(StoreError::RestoreScope(reason)))) => failure(reason),
             (_, Err(_)) => failure("Memory backup operation failed"),
         }
     }
+}
+
+async fn configured_path(
+    store: &MemoryStore,
+    context: &ToolContext,
+    project: Uuid,
+    startup_directory: Option<&Path>,
+    configured: &Path,
+) -> Option<PathBuf> {
+    if configured.is_absolute() {
+        return Some(configured.to_owned());
+    }
+    if let Some(machine) = context
+        .machine_id
+        .as_deref()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    {
+        let connection = store.pool().get().await.ok()?;
+        let row = connection
+            .query_opt(
+                "SELECT root_path FROM project_checkouts WHERE project_id = $1 AND machine_id = $2",
+                &[&project, &machine],
+            )
+            .await
+            .ok()?;
+        if let Some(row) = row {
+            let root = PathBuf::from(row.try_get::<_, String>(0).ok()?);
+            return root.is_absolute().then(|| root.join(configured));
+        }
+    }
+    startup_directory.map(|root| root.join(configured))
 }
 
 fn failure(error: &'static str) -> Value {

@@ -3,10 +3,10 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
+use gobby_core::checkout_admission::{self, Error as CheckoutError};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
 use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
-use gobby_core::process_identity::recorded_process_is_alive;
 use gobby_core::project::PERSONAL_PROJECT_ID;
 use gobby_core::session_variables::SessionVariableMutation;
 use serde_json::{Map, Value, json};
@@ -15,13 +15,13 @@ use uuid::Uuid;
 use crate::events::StatusEffects;
 use crate::hook_rows::HookMutationScope;
 use crate::hook_rows::run_hook::{RunConversation, VerifiedRun, may_register};
-use crate::http::truthy;
 use crate::model::{SessionRow, terminal_context};
 use crate::mutate::{
     CONTESTED_TERMINAL_EXPIRY, SessionLock, StatusSink, allocate_sequence, move_to_project,
     status_transition,
 };
 use crate::ports::TerminalBinding;
+use crate::recorded_process::{recorded_process_runs, same_process};
 use crate::store::{SELECT_SESSIONS, session_row};
 
 /// The session type for terminal registration.
@@ -120,6 +120,7 @@ pub(crate) struct RegistrationDetails<'a> {
     pub terminal_context: Option<&'a Map<String, Value>>,
     pub workflow_name: Option<&'a str>,
     pub workspace_path: Option<&'a str>,
+    pub refused_workspace: Option<&'a str>,
     /// The verified run whose hook registers, which may register only its own conversation.
     pub run: Option<VerifiedRun>,
 }
@@ -140,6 +141,14 @@ pub(crate) enum RegisterError {
     BindingChanged,
     #[error("the run may not register that conversation")]
     RunRefused,
+    #[error(transparent)]
+    Checkout(#[from] CheckoutError),
+    #[error("the terminal workspace could not be admitted")]
+    ReviveCheckout {
+        path: String,
+        #[source]
+        error: CheckoutError,
+    },
     #[error(transparent)]
     Storage(#[from] TransactionError),
 }
@@ -226,9 +235,17 @@ pub async fn register_web_chat_in(
     tx: &Transaction<'_>,
     registration: WebChatRegistration<'_>,
 ) -> Result<Uuid, TransactionError> {
+    register_web_chat_with_id_in(tx, Uuid::new_v4(), registration).await
+}
+
+/// Register the durable web chat under its already chosen conversation ID.
+pub async fn register_web_chat_with_id_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    registration: WebChatRegistration<'_>,
+) -> Result<Uuid, TransactionError> {
     let sequence = allocate_sequence(tx, registration.project_id).await?;
-    let id = Uuid::new_v4();
-    let external = format!("web-chat-bootstrap:{}", Uuid::new_v4());
+    let external = web_chat_bootstrap_id();
     tx.execute(
         "INSERT INTO sessions (id, external_id, machine_id, project_id, source, model,
              is_local, sandbox_enabled, sandbox_policy_hash, seq_num, session_type, status,
@@ -239,6 +256,29 @@ pub async fn register_web_chat_in(
           &registration.sandbox_policy_hash, &sequence],
     ).await?;
     Ok(id)
+}
+
+/// [`register_session_in`], with `None` for an identity that another machine owns. Only that
+/// refusal is permanent; an unregistered machine or a storage failure can pass, and is an error.
+pub async fn register_local_session_in(
+    transaction: &Transaction<'_>,
+    registration: &Registration<'_>,
+) -> Result<Option<SessionRow>, DomainError> {
+    match register_in(transaction, registration, MissingTranscript::Keep).await {
+        Ok(registered) => Ok(Some(registered.row)),
+        Err(RegisterError::MachineOwnership { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+const WEB_CHAT_BOOTSTRAP_PREFIX: &str = "web-chat-bootstrap:";
+
+pub fn web_chat_bootstrap_id() -> String {
+    format!("{WEB_CHAT_BOOTSTRAP_PREFIX}{}", Uuid::new_v4())
+}
+
+pub fn is_web_chat_bootstrap_id(id: &str) -> bool {
+    id.starts_with(WEB_CHAT_BOOTSTRAP_PREFIX)
 }
 
 /// Run a registration's whole transaction once more when its session row went while it waited
@@ -282,6 +322,14 @@ pub(crate) async fn register_with_details(
         source: registration.source,
         session_type: TERMINAL,
     };
+    if let Some(path) = details.workspace_path {
+        checkout_admission::admit_path(tx, registration.machine_id, registration.project_id, path)
+            .await
+            .map_err(|error| match error {
+                CheckoutError::Transaction(error) => RegisterError::Storage(error),
+                error => RegisterError::Checkout(error),
+            })?;
+    }
     if let Some(session) = details.bound_session {
         tx.acquire_lock(&lock).await?;
         let statement = format!(
@@ -641,11 +689,12 @@ async fn reuse(
              END,
              workflow_name = COALESCE($12, workflow_name),
              workspace_generation = CASE
-                 WHEN $13::text IS NOT NULL AND workspace_path IS DISTINCT FROM $13
-                     THEN workspace_generation + 1
+                 WHEN ($13::text IS NOT NULL AND workspace_path IS DISTINCT FROM $13)
+                   OR workspace_path = $14::text THEN workspace_generation + 1
                  ELSE workspace_generation
              END,
-             workspace_path = COALESCE($13, workspace_path),
+             workspace_path = CASE WHEN workspace_path = $14::text THEN NULL
+                                   ELSE COALESCE($13, workspace_path) END,
              status = CASE WHEN status = 'deleted' THEN status ELSE 'active' END,
              updated_at = $10,
              last_activity = $10
@@ -665,6 +714,7 @@ async fn reuse(
             &terminal_update,
             &details.workflow_name,
             &workspace,
+            &details.refused_workspace,
         ],
     )
     .await?;
@@ -719,7 +769,7 @@ pub(crate) async fn revive_registered(
     session: SessionRow,
     caller_session_id: Option<Uuid>,
     sink: StatusSink,
-) -> Result<SessionRow, TransactionError> {
+) -> Result<SessionRow, RegisterError> {
     if session.session_type != TERMINAL
         || session.status.as_deref() != Some("expired")
         || caller_session_id != Some(session.id)
@@ -742,7 +792,7 @@ pub(crate) async fn revive_terminal(
     from_activity: bool,
     terminals: Option<&dyn TerminalBinding>,
     sink: &StatusSink,
-) -> Result<SessionRow, TransactionError> {
+) -> Result<SessionRow, RegisterError> {
     if session.session_type != TERMINAL || session.status.as_deref() != Some("expired") {
         return Ok(session);
     }
@@ -761,11 +811,11 @@ pub(crate) async fn revive_terminal_row(
     from_activity: bool,
     terminals: Option<&dyn TerminalBinding>,
     sink: &StatusSink,
-) -> Result<Option<(SessionRow, bool)>, TransactionError> {
+) -> Result<Option<(SessionRow, bool)>, RegisterError> {
     let now = Utc::now();
     let lock = SessionVariableMutation { session_id: id };
-    let revived = pool
-        .transaction(Some(&lock), async |tx| -> Result<_, TransactionError> {
+    let attempt = async |detach: Option<&str>| {
+        pool.transaction(Some(&lock), async |tx| -> Result<_, RegisterError> {
             tx.query_opt("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE", &[&id])
                 .await?;
             let Some(current) = session_row(tx, id).await? else {
@@ -783,11 +833,28 @@ pub(crate) async fn revive_terminal_row(
             {
                 return Ok(Some((current, false)));
             }
+            let path = current.workspace_path.as_deref();
+            let clear = path.is_some() && path == detach;
+            if let Some(path) = path.filter(|_| !clear)
+                && let Err(error) =
+                    checkout_admission::admit_path(tx, current.machine_id, current.project_id, path)
+                        .await
+            {
+                return Err(match error {
+                    CheckoutError::Transaction(error) => RegisterError::Storage(error),
+                    error => RegisterError::ReviveCheckout {
+                        path: path.to_owned(),
+                        error,
+                    },
+                });
+            }
             tx.execute(
                 "UPDATE sessions SET status = 'active', transcript_processed = FALSE,
+                     workspace_path = CASE WHEN $3 THEN NULL ELSE workspace_path END,
+                     workspace_generation = workspace_generation + CASE WHEN $3 THEN 1 ELSE 0 END,
                      updated_at = $2, last_activity = $2
                  WHERE id = $1",
-                &[&id, &now],
+                &[&id, &now, &clear],
             )
             .await?;
             // The parked seat is back, so a guess about its expiry and an operator's hold
@@ -802,7 +869,15 @@ pub(crate) async fn revive_terminal_row(
             .await?;
             Ok(session_row(tx, id).await?.map(|row| (row, true)))
         })
-        .await?;
+        .await
+    };
+    let revived = match attempt(None).await {
+        Err(RegisterError::ReviveCheckout {
+            path,
+            error: CheckoutError::Busy | CheckoutError::Stale,
+        }) => attempt(Some(&path)).await?,
+        result => result?,
+    };
     let Some((row, changed)) = revived else {
         return Ok(None);
     };
@@ -913,44 +988,4 @@ async fn refuses_revival(
         }
     }
     Ok(recorded_process_runs(&context) == Some(false))
-}
-
-/// Python's `terminal_process_contexts_match`.
-pub(crate) fn same_process(first: &Map<String, Value>, second: &Map<String, Value>) -> bool {
-    let same_terminal = ["gobby_terminal_id", "tty", "parent_pid"]
-        .into_iter()
-        .any(|field| truthy(first.get(field)) && first.get(field) == second.get(field));
-    let same_number = |field: &str| {
-        let number = first.get(field).and_then(number_or_text);
-        number.is_some_and(|number| number > 0.0)
-            && number == second.get(field).and_then(number_or_text)
-    };
-    same_terminal && same_number("parent_pid") && same_number("parent_create_time")
-}
-
-/// Whether the CLI process that the context names still runs. A context without a full
-/// process identity proves nothing.
-pub(crate) fn recorded_process_runs(context: &Map<String, Value>) -> Option<bool> {
-    let pid = match context.get("parent_pid") {
-        Some(Value::Number(pid)) => pid.as_u64(),
-        Some(Value::String(pid)) if pid.bytes().all(|byte| byte.is_ascii_digit()) => {
-            pid.parse().ok()
-        }
-        _ => None,
-    };
-    let started = context
-        .get("parent_create_time")
-        .and_then(number_or_text)
-        .filter(|started| started.is_finite() && *started > 0.0);
-    let (pid, started) = (pid.filter(|&pid| pid > 0)?, started?);
-    Some(u32::try_from(pid).is_ok_and(|pid| recorded_process_is_alive(pid, started)))
-}
-
-/// A recorded number, or a string holding one.
-fn number_or_text(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse().ok(),
-        _ => None,
-    }
 }

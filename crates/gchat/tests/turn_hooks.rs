@@ -423,6 +423,7 @@ impl Project {
         for directory in ["root/.gobby/plans", "root/src", "outside"] {
             fs::create_dir_all(base.join(directory)).expect("create project");
         }
+        #[cfg(unix)]
         std::os::unix::fs::symlink(base.join("outside"), base.join("root/linked"))
             .expect("create link");
         fs::write(base.join("root/.gobby/project.json"), metadata).expect("write metadata");
@@ -1676,11 +1677,13 @@ async fn an_admission_covers_only_the_resolved_targets_it_names() {
     let mut chat = Chat::new(planning("claude"));
     let live = chat.turn("turn").await;
     let plan = chat.project.resolved("root/.gobby/plans/new.md");
+    #[cfg(unix)]
     let through_link = chat.project.resolved("root/linked/new.md");
     for (call, target) in [
         (write("src/new.rs"), &plan),
         (write_both(".gobby/plans/new.md", "src/new.rs"), &plan),
         // The link leads out of the project, so its own name is no resolved target.
+        #[cfg(unix)]
         (write("linked/new.md"), &through_link),
     ] {
         chat.port.admit(plain_allow(), std::slice::from_ref(target));
@@ -2218,9 +2221,12 @@ async fn every_target_is_resolved_before_it_is_compared() {
         metadata: allowing(&["tool:Edit"]),
         ..Setup::default()
     });
-    let root = chat.project.root();
-    std::os::unix::fs::symlink(root.join("loop-b"), root.join("loop-a")).expect("create link");
-    std::os::unix::fs::symlink(root.join("loop-a"), root.join("loop-b")).expect("create link");
+    #[cfg(unix)]
+    {
+        let root = chat.project.root();
+        std::os::unix::fs::symlink(root.join("loop-b"), root.join("loop-a")).expect("create link");
+        std::os::unix::fs::symlink(root.join("loop-a"), root.join("loop-b")).expect("create link");
+    }
     let live = chat.turn("turn").await;
     let outside = chat.project.outside("new.rs");
     for (input, expected) in [
@@ -2234,10 +2240,12 @@ async fn every_target_is_resolved_before_it_is_compared() {
             json!({"file_path": "missing/../../outside/new.rs"}),
             "refuse OutsideProject",
         ),
+        #[cfg(unix)]
         (
             json!({"file_path": "linked/new.rs"}),
             "refuse OutsideProject",
         ),
+        #[cfg(unix)]
         (
             json!({"file_path": "loop-a/new.rs"}),
             "refuse OutsideProject",

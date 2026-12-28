@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:6d75834c9ce677f799673c66e82977ccf321dce1"
+    "head:209ac5b795eacb0bb8309c37f76590961e11db19"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -2039,6 +2039,16 @@
           "machineExport": false,
           "default": 3
         },
+        "communications.chat_stop_timeout_seconds": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Seconds a native chat command waits for a stopped turn to end"
+        },
         "communications.enabled": {
           "type": "boolean",
           "namespace": "communications",
@@ -2275,6 +2285,16 @@
           "machineExport": false,
           "default": 1440,
           "description": "Maximum duration for bounded cron actions"
+        },
+        "cron.shell_pipe_drain_grace_ms": {
+          "type": "integer",
+          "namespace": "cron",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 50,
+          "description": "Maximum milliseconds to wait for native shell output to close after stopping"
         },
         "cron.stale_run_grace_seconds": {
           "type": "integer",
@@ -3223,6 +3243,16 @@
           "default": 5.0,
           "description": "Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it."
         },
+        "hooks.composer_submit_wait_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 120.0,
+          "description": "Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item."
+        },
         "hooks.grok_pending_message_selection": {
           "type": "integer",
           "namespace": "hooks",
@@ -3232,6 +3262,16 @@
           "machineExport": false,
           "default": 16,
           "description": "Maximum pending inter-session messages considered for one Native Grok briefing."
+        },
+        "hooks.hold_answer_margin_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30.0,
+          "description": "Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install."
         },
         "hooks.inline_mcp_credential_ttl_seconds": {
           "type": "integer",
@@ -3322,6 +3362,26 @@
           "machineExport": false,
           "default": 120,
           "description": "Provider hook timeout in seconds emitted by supported installers."
+        },
+        "hooks.terminal_probe_max_threads": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 4,
+          "description": "Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it."
+        },
+        "hooks.terminal_probe_timeout_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 100,
+          "description": "Milliseconds a native hook may spend proving that its CLI runs in the pane it reports. Over it the stored pane stays as it is. Python does not read it."
         },
         "http_body_drain_timeout_ms": {
           "type": "integer",
@@ -3622,6 +3682,26 @@
           "machineExport": false,
           "default": 30.0,
           "description": "Timeout in seconds for establishing connections to MCP servers"
+        },
+        "mcp_client_proxy.description_output_bytes": {
+          "type": "integer",
+          "namespace": "mcp_client_proxy",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1024,
+          "description": "Maximum UTF-8 bytes accepted from the native MCP description model."
+        },
+        "mcp_client_proxy.description_prompt_bytes": {
+          "type": "integer",
+          "namespace": "mcp_client_proxy",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 8192,
+          "description": "Maximum UTF-8 bytes in the native MCP description prompts combined."
         },
         "mcp_client_proxy.enabled": {
           "type": "boolean",
@@ -4471,6 +4551,16 @@
           "machineExport": false,
           "default": true,
           "description": "Refresh provider capability catalogs at daemon start and every 24 hours. Each refresh launches the installed provider CLIs."
+        },
+        "python_worker.queue_capacity": {
+          "type": "integer",
+          "namespace": "python_worker",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 4,
+          "description": "Calls that can wait for the Python worker, from 1 to 64. The worker serves one call at a time, so a longer queue adds waiting."
         },
         "recommend_tools.candidates": {
           "type": [
@@ -5342,6 +5432,16 @@
           "machineExport": false,
           "default": 30000,
           "description": "Maximum wait for a prepared child to cross the exec-status barrier."
+        },
+        "terminal_host.composer_ledger_save_interval_seconds": {
+          "type": "number",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 1.0,
+          "description": "Seconds between native composer ledger save attempts."
         },
         "terminal_host.enabled": {
           "type": "boolean",

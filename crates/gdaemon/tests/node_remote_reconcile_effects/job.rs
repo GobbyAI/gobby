@@ -18,7 +18,7 @@ use gobby_daemon::node_commands::{
 use gobby_daemon::nodes::HubNodes;
 use gobby_daemon::nodes::remote_release::{self, ReleaseServices};
 use gobby_daemon::nodes::report_inbox::NodeReportInbox;
-use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeContext};
+use gobby_daemon::periodic::natives::{NativeContext, registered};
 use gobby_daemon::periodic::{NativeOutcome, NativeStep, NativeStop};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -52,8 +52,7 @@ fn construct_on(
     inbox: &Arc<NodeReportInbox>,
     nodes: Arc<HubNodes>,
 ) -> Result<(Arc<dyn NativeStep>, tempfile::TempDir)> {
-    let entry = NATIVE_STEPS
-        .iter()
+    let entry = registered()
         .find(|entry| entry.step == JOB)
         .context("the remote reconcile job is registered")?;
     let home = tempfile::tempdir()?;

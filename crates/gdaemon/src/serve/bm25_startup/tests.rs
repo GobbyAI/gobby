@@ -3,7 +3,7 @@ use gobby_core::family::{ConfigEpoch, ContextParts, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::start_migrated_run_database;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
 use super::*;
 
@@ -176,11 +176,7 @@ fn cancel_at_write_fence(
 
 #[test]
 fn hub_repair_uses_admitted_fence_identity_and_timeout() -> anyhow::Result<()> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
     let db = start_migrated_run_database(

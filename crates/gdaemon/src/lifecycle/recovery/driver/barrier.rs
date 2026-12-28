@@ -2,7 +2,11 @@
 //! classification, whose outcome becomes the order's carry and sets the barrier's degraded
 //! mark and the admission's carry. The periodic pass over fenced runs reruns both.
 
-use gobby_core::recovery_step::{RecoverySlot, StepOutput};
+use gobby_core::family::lifecycle::HookError;
+use gobby_core::postgres_pool::FenceCapture;
+use gobby_core::recovery_step::{
+    BarrierProvenance, RecoverySlot, StepInput, StepOutput, barrier_complete,
+};
 use serde_json::json;
 
 use super::{BARRIER_DEGRADED, Carry, OrderState, Ran, RecoveryDriver, WRONG_OUTPUT, undecodable};
@@ -13,8 +17,85 @@ use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
 };
 use crate::lifecycle::worker_phases::WorkerStartError;
+use crate::wake_host::NativeAttentionHost;
 
 impl RecoveryDriver {
+    pub(crate) fn owns_native_agent_reconciliation(&self) -> bool {
+        matches!(
+            self.owner_for(RecoverySlot::AgentRunReconciliation),
+            OwnerSelection::Native(_)
+        )
+    }
+
+    /// Recheck precisely the local runs captured before the native hook barrier.
+    pub(crate) async fn reclassify_native_fenced_runs(&self) -> Result<u64, HookError> {
+        let unavailable = || HookError::Ordinary {
+            message: "Native agent reclassification is missing its recovery bindings".to_owned(),
+        };
+        let failed = || HookError::Ordinary {
+            message: "Native agent reclassification could not finish".to_owned(),
+        };
+        let (Some(pool), Some(host), Some(drain), Some(classify)) = (
+            self.ctx.serve_pool(),
+            self.ctx.extension::<NativeAttentionHost>(),
+            self.registration_for(RecoverySlot::HookInboxDrain),
+            self.registration_for(RecoverySlot::HookBarrierClassification),
+        ) else {
+            return Err(unavailable());
+        };
+        let fence = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+        fence
+            .clone()
+            .scope(async {
+                fence
+                    .with_current_binding(&pool, || ())
+                    .map_err(|_| failed())?;
+                let selected = host.fenced_restart_runs().await.map_err(|_| failed())?;
+                if selected.is_empty() {
+                    return Ok(0);
+                }
+                let input = StepInput {
+                    spawn: self.round().kind,
+                    restart_horizon_ms: self.current_horizon(),
+                    drain: None,
+                    outcome: None,
+                    barrier: None,
+                    barrier_complete: None,
+                };
+                let StepOutput::Drain(drained) = drain.step.run(&self.ctx, input).await? else {
+                    return Err(failed());
+                };
+                fence
+                    .with_current_binding(&pool, || ())
+                    .map_err(|_| failed())?;
+                let StepOutput::Outcome(outcome) = classify
+                    .step
+                    .run(
+                        &self.ctx,
+                        StepInput {
+                            drain: Some(&drained),
+                            ..input
+                        },
+                    )
+                    .await?
+                else {
+                    return Err(failed());
+                };
+                if !outcome.settled || !barrier_complete(BarrierProvenance::Succeeded, &outcome) {
+                    return Ok(0);
+                }
+                let excluded = outcome
+                    .queued_run_ids
+                    .iter()
+                    .filter_map(|id| id.parse().ok())
+                    .collect::<Vec<_>>();
+                host.reconcile_restart_runs(Some(&selected), &excluded)
+                    .await
+                    .map_err(|_| failed())
+            })
+            .await
+    }
+
     /// The drain slot: its fields are kept for the classification.
     pub(super) async fn drain_slot<C: WorkerChannel>(
         &self,

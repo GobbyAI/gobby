@@ -424,7 +424,7 @@ fn bgsave_wait_at_the_deadline_defers_the_batches() {
     );
 }
 
-/// Live checks against the isolated store only (`gobby_test_support::falkor_store`); skipped when
+/// Live checks against the isolated store only (`gobby_test_support::falkor_store`); they fail when
 /// `GOBBY_TEST_FALKOR_PASSWORD` is unset. Each test uses a uniquely named graph it deletes.
 mod falkor_store {
     use std::time::{Duration, Instant};
@@ -528,9 +528,7 @@ mod falkor_store {
     /// projects that share its labels and ids are left exactly as they were.
     #[test]
     fn clear_bounded_with_hub_callee() -> anyhow::Result<()> {
-        let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-            return Ok(());
-        };
+        let store = gobby_test_support::falkor_store::isolated_falkor()?;
         let config = gobby_core::config::FalkorConfig {
             host: store.host,
             port: store.port,

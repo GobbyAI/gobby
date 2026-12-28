@@ -326,6 +326,30 @@ class TestRunInstallComponents:
         )
         assert results == {"claude": {"success": True, "timeout": 150}}
 
+    def test_only_agy_is_given_the_hold_answer_margin(
+        self, tmp_path: Path, runtime: MagicMock
+    ) -> None:
+        runtime.require_config.return_value.hooks.hold_answer_margin_seconds = 45.0
+        installers = {
+            name: MagicMock(return_value={"success": False, "error": "expected"})
+            for name in components._CLI_INSTALLERS
+        }
+
+        with patch.object(components, "_CLI_INSTALLERS", installers):
+            run_install_components(
+                list(installers),
+                project_path=tmp_path,
+                no_interactive=False,
+                embedding=None,
+                runtime=runtime,
+            )
+
+        for name, installer in installers.items():
+            expected: dict[str, Any] = {"mode": "global", "hook_timeout_seconds": 150}
+            if name == "agy":
+                expected["hold_answer_margin_seconds"] = 45.0
+            installer.assert_called_once_with(tmp_path, **expected)
+
     def test_components_run_in_the_order_given(self, tmp_path: Path, runtime: MagicMock) -> None:
         order: list[str] = []
         (tmp_path / ".git").mkdir()

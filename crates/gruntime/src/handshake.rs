@@ -39,7 +39,9 @@ use crate::active_credentials::open_binding;
 use crate::capabilities::capabilities_from_snapshot;
 use crate::config::{ActiveState, active_state, json_response};
 use crate::conninfo::Conninfo;
-use crate::grant::{Fence, grant_unavailable, hub_failed, internal, read_fence, unix_now};
+use crate::grant::{
+    Fence, grant_unavailable, hub_failed, internal, internal_with_class, read_fence, unix_now,
+};
 use crate::grant_lifetime::grant_lifetime_seconds;
 use crate::managed::{
     CredentialError, MaintenanceRenewal, ManagedCredentials, OwnedGrantSigning, OwnerKind,
@@ -756,7 +758,8 @@ fn interactive_dsn(
 /// The hub conninfo the interactive DSN is built from. The handshake parses it before
 /// issuing a principal, so a URL libpq would refuse leaves no principal behind.
 pub(crate) fn hub_conninfo(database_url: &str) -> Result<Conninfo, Box<Response<Body>>> {
-    let mut conninfo = Conninfo::from_url(database_url).map_err(internal)?;
+    let mut conninfo = Conninfo::from_url(database_url)
+        .map_err(|error| internal_with_class(format_args!("connection configuration {error:?}")))?;
     with_utc_session_timezone(&mut conninfo);
     Ok(conninfo.reparsed())
 }

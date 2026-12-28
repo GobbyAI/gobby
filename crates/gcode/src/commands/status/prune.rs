@@ -7,6 +7,7 @@ use crate::daemon::GlobalPruneOutcome;
 use crate::index_lock::{
     IndexLockPolicy, IndexLockResult, LockDiagnostics, ProjectIndexLock, lock_project_by_id,
 };
+use crate::node::hub::job_prune::PruneGuard;
 
 use super::content_gc::{
     ContentGcCandidate, ContentGcTotals, discover_content_gc, prune_content_versions,
@@ -146,9 +147,10 @@ pub(crate) fn prune_project_unattended(
     retention_days: u32,
     deadline: Instant,
     lock: &ProjectIndexLock,
+    guard: &mut PruneGuard<'_>,
 ) -> anyhow::Result<()> {
     let candidates = discover_content_gc(ctx, retention_days)?;
-    let content = prune_content_versions_locked(ctx, &candidates, Some(deadline), lock)?;
+    let content = prune_content_versions_locked(ctx, &candidates, Some(deadline), lock, guard)?;
     check_prune_failures(&ReconcileTotals::default(), &content)
 }
 

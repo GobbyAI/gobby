@@ -7,7 +7,7 @@ use futures_util::stream::BoxStream;
 
 pub use crate::engine::SpeechChunk;
 use crate::engine::{EngineError, SpeechEngine};
-use crate::stt::{SttEngine, SttError};
+use crate::stt::{SttEngine, SttError, WhisperSettings};
 pub use crate::stt::{TranscribeRequest, TranscriptSegment, Transcription, TranscriptionTask};
 
 /// A sanitized failure from a speech or transcription request.
@@ -64,6 +64,26 @@ impl VoiceService {
     ) -> Result<Transcription, VoiceError> {
         let engine = self.stt.as_ref().ok_or(VoiceError::Unavailable)?;
         engine.transcribe(request).await.map_err(VoiceError::from)
+    }
+
+    pub(crate) async fn transcribe_configured(
+        &self,
+        request: TranscribeRequest<'_>,
+        settings: WhisperSettings<'_>,
+    ) -> Result<Transcription, VoiceError> {
+        let engine = self.stt.as_ref().ok_or(VoiceError::Unavailable)?;
+        engine
+            .transcribe_configured(request, settings)
+            .await
+            .map_err(VoiceError::from)
+    }
+
+    pub(crate) async fn stt_cache_permissions_reason(&self) -> Option<&'static str> {
+        let engine = Arc::clone(self.stt.as_ref()?);
+        tokio::task::spawn_blocking(move || engine.cache_permissions_reason())
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Start one synthesis request and return its PCM stream.

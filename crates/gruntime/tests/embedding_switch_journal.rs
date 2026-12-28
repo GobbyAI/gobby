@@ -17,7 +17,7 @@ use gobby_runtime::{
 };
 use gobby_test_support::{
     database::start_run_database,
-    hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
+    hub_guard::{check_test_hub, database_url_for_tests},
 };
 use postgres::fallible_iterator::FallibleIterator;
 use serde_json::{Value, json};
@@ -107,11 +107,7 @@ fn with_journal(
         &tokio::runtime::Runtime,
     ),
 ) {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return,
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = start_run_database(&guard).expect("create an isolated run database");

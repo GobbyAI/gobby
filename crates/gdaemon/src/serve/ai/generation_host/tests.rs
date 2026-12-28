@@ -529,19 +529,26 @@ async fn memory_finds_the_handles_serve_registers() {
     let _source = install_generation(&mut extensions, &pool, home.path());
     extensions.insert_shared(Arc::clone(&consumer));
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
-    let parts = crate::serve::install_mcp_runtime(ContextParts {
-        publisher: FamilyContext::unconfigured().publisher(),
-        backend: None,
-        lease: None,
-        budget: None,
-        serve_pool: Some(pool),
-        config,
-        home: home.path().to_owned(),
-        degraded: Default::default(),
-        config_publisher,
-        startup: None,
-        extensions,
-    })
+    let activation = [gobby_core::family::lifecycle::ActivationEntry {
+        family: &gobby_memory::MEMORY,
+        backend: gobby_core::bootstrap::RouteBackend::Native,
+    }];
+    let parts = crate::serve::install_mcp_runtime(
+        ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(pool),
+            config,
+            home: home.path().to_owned(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        },
+        &activation,
+    )
     .await;
     let context = FamilyContext::new(parts);
 

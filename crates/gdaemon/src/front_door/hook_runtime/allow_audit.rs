@@ -189,6 +189,11 @@ impl AllowAudit {
         }))
     }
 
+    /// The configured drain limit of [`Self::shutdown`].
+    pub(crate) fn shutdown_timeout(&self) -> Duration {
+        self.0.shutdown_timeout
+    }
+
     /// Queue `line` without waiting. A full queue drops it (newest first, as Python's
     /// `put_nowait`); after shutdown it is refused.
     pub fn offer(&self, line: String) -> io::Result<()> {

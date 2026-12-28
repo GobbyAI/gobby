@@ -29,6 +29,8 @@ use serde_json::{Value, json};
 
 use crate::mcp_runtime::ContextHandles;
 
+#[path = "mcp_agent_waits.rs"]
+mod mcp_agent_waits;
 #[path = "mcp_apply_agent_definition.rs"]
 mod mcp_apply_agent_definition;
 #[path = "mcp_apply_persona.rs"]
@@ -36,9 +38,6 @@ mod mcp_apply_persona;
 #[cfg(unix)]
 #[path = "mcp_merge.rs"]
 mod mcp_merge;
-
-#[path = "mcp_agent_waits.rs"]
-mod mcp_agent_waits;
 #[path = "mcp_spawn_agent.rs"]
 pub(crate) mod mcp_spawn_agent;
 
@@ -152,6 +151,7 @@ fn registry_and_session_fragments() -> Vec<(String, Vec<String>)> {
             "gobby-hub".to_owned(),
             vec!["list_cross_project_sessions".to_owned()],
         ),
+        ("gobby-hub".to_owned(), vec!["hub_stats".to_owned()]),
         (
             "gobby".to_owned(),
             [
@@ -382,6 +382,23 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "validate_plan_review_coverage",
             "finalize_plan_review_evidence",
             "checkpoint_plan_review_lesson_mint",
+            "derive_plan_review_manifest",
+            "apply_plan_review_manifest",
+            "derive_plan_handoff_manifest",
+            "apply_plan_handoff_manifest",
+            "apply_plan_review_repairs",
+            "render_plan_changelog_round",
+            "append_plan_changelog_round",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ));
+    expected.push((
+        "gobby-feedback".to_owned(),
+        [
+            "get_review_observations",
+            "get_review_results",
+            "submit_review",
         ]
         .map(str::to_owned)
         .to_vec(),
@@ -401,6 +418,7 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "list_all_projects",
             "list_cross_project_tasks",
             "list_cross_project_sessions",
+            "hub_stats",
         ]
     );
     let workflows: Vec<String> = registry

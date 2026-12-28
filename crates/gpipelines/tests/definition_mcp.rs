@@ -9,7 +9,7 @@ use gobby_pipelines::mcp::PipelineDefinitionTools;
 use gobby_pipelines::model::parse_yaml;
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, PipelineStore};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 use uuid::Uuid;
@@ -26,14 +26,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Option<Self> {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => {
-                eprintln!("skipped: DATABASE_URL is not set");
-                return None;
-            }
-            Err(_) => panic!("invalid test database settings"),
-        };
+        let url = database_url_for_tests().expect("valid test database settings");
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("test hub guard accepted the database settings");
         let identity = schema_identity();

@@ -49,6 +49,16 @@ case "$3" in
     echo "$$" > "$dir/leader"
     wait
     ;;
+  park)
+    echo "$$" > "$dir/leader"
+    left=300
+    while [ ! -f "$dir/release" ] && [ "$left" -gt 0 ]; do
+      /bin/sleep 0.05
+      left=$((left - 1))
+    done
+    [ -f "$dir/release" ] || exit 3
+    echo finished > "$dir/finished"
+    ;;
   detach)
     /bin/sleep 30 &
     echo "$!" > "$dir/grandchild"
@@ -528,10 +538,8 @@ async fn git_missing_cwd_has_distinct_mapping() {
     );
 
     // The cwd check precedes executable resolution.
-    let both = GitRequest {
-        cwd: missing.clone(),
-        ..no_git
-    };
+    let mut both = no_git;
+    both.cwd = missing.clone();
     assert_eq!(
         git.run(both).await,
         GitOutcome::SpawnFailed(SpawnFailure::MissingCwd(missing))
@@ -710,6 +718,59 @@ async fn git_timeout_cancellation_and_reaping_match_python() {
     assert!(
         wait_dead(grandchild).await,
         "grandchild {grandchild} survived cancellation"
+    );
+}
+
+#[tokio::test]
+async fn git_opt_in_finishes_and_reaps_after_caller_drop() {
+    let fx = Fixture::new();
+    let git = fx.base(&[]);
+    let leader_path = fx.probe.join("leader");
+    let leader: i32 = {
+        let run = git.run(request(&fx.repo, &["park"], LONG).finish_after_drop());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("Git left the barrier early: {result:?}"),
+            pid = wait_for_file(&leader_path) => pid.trim().parse().unwrap(),
+        }
+    };
+    assert!(pid_alive(leader), "the Git worker must still be running");
+    std::fs::write(fx.probe.join("release"), "").unwrap();
+    assert_eq!(
+        wait_for_file(&fx.probe.join("finished")).await.trim(),
+        "finished"
+    );
+    assert!(
+        wait_dead(leader).await,
+        "Git must be reaped after finishing"
+    );
+}
+
+#[tokio::test]
+async fn git_opt_in_keeps_the_deadline_after_caller_drop() {
+    let fx = Fixture::new();
+    let git = fx.base(&[]);
+    let leader_path = fx.probe.join("leader");
+    let timeout = Duration::from_secs(2);
+    let started = Instant::now();
+    let leader: i32 = {
+        let run = git.run(request(&fx.repo, &["sleep"], timeout).finish_after_drop());
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("Git timed out before parking: {result:?}"),
+            pid = wait_for_file(&leader_path) => pid.trim().parse().unwrap(),
+        }
+    };
+    let grandchild = fx.read("grandchild").trim().parse().unwrap();
+    assert!(pid_alive(leader), "dropping the caller did not kill Git");
+    assert!(wait_dead(leader).await, "the deadline must reap Git");
+    assert!(
+        started.elapsed() >= timeout,
+        "Git was killed before its deadline"
+    );
+    assert!(
+        wait_dead(grandchild).await,
+        "the deadline must kill the group"
     );
 }
 

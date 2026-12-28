@@ -109,6 +109,20 @@ pub struct ProbeError(pub String);
 /// the probe is tried again, so a text is part of the port and not only a message.
 type Failure = String;
 
+struct ProbeFailure {
+    detail: Failure,
+    class: std::borrow::Cow<'static, str>,
+}
+
+impl From<Failure> for ProbeFailure {
+    fn from(detail: Failure) -> Self {
+        Self {
+            detail,
+            class: "probe failure".into(),
+        }
+    }
+}
+
 /// Probes `endpoint` within `timeout_seconds`.
 pub async fn probe(
     host: &Host,
@@ -201,16 +215,16 @@ async fn chain(
 
     retry(host, || client.text())
         .await
-        .map_err(|failure| activation_error(transport, &redact(&failure, key)))?;
+        .map_err(|failure| activation_error(transport, &redact(&failure.detail, key)))?;
 
     let mut diagnostics = Vec::new();
-    let mut passed = |probe: &str, result: Result<(), Failure>| {
+    let mut passed = |probe: &str, result: Result<(), ProbeFailure>| {
         let Err(failure) = result else { return true };
-        let message = redact(&failure, key);
+        let message = redact(&failure.detail, key);
         tracing::warn!(
             target: "gobby.runtime",
-            "Endpoint {} {probe} probe failed: {message}; activation continues without it",
-            pystr::repr(&endpoint.name)
+            class = %failure.class,
+            "{probe} probe failed; activation continues without it"
         );
         diagnostics.push((probe.to_owned(), message));
         false
@@ -265,48 +279,52 @@ impl<'a> Client<'a> {
         }
     }
 
-    async fn text(&self) -> Result<(), Failure> {
+    async fn text(&self) -> Result<(), ProbeFailure> {
         match self {
             #[cfg(unix)]
-            Self::Codex(codex) => codex.probe_text().await,
+            Self::Codex(codex) => codex.probe_text().await.map_err(ProbeFailure::from),
             Self::Chat(adapter) => adapter.probe_text().await,
         }
     }
 
-    async fn json(&self) -> Result<(), Failure> {
+    async fn json(&self) -> Result<(), ProbeFailure> {
         match self {
             #[cfg(unix)]
-            Self::Codex(codex) => codex.probe_json().await,
+            Self::Codex(codex) => codex.probe_json().await.map_err(ProbeFailure::from),
             Self::Chat(adapter) => adapter.probe_json().await,
         }
     }
 
-    async fn tools(&self) -> Result<(), Failure> {
+    async fn tools(&self) -> Result<(), ProbeFailure> {
         match self {
             #[cfg(unix)]
-            Self::Codex(codex) => app_server::probe_tools(codex).await,
+            Self::Codex(codex) => app_server::probe_tools(codex)
+                .await
+                .map_err(ProbeFailure::from),
             Self::Chat(adapter) => adapter.probe_tools().await,
         }
     }
 
-    async fn vision(&self) -> Result<(), Failure> {
+    async fn vision(&self) -> Result<(), ProbeFailure> {
         match self {
             #[cfg(unix)]
-            Self::Codex(codex) => app_server::probe_vision(codex).await,
+            Self::Codex(codex) => app_server::probe_vision(codex)
+                .await
+                .map_err(ProbeFailure::from),
             Self::Chat(adapter) => adapter.probe_vision().await,
         }
     }
 }
 
 /// Runs one probe again after a transient HTTP status, which only its failure text shows.
-async fn retry<F>(host: &Host, operation: impl Fn() -> F) -> Result<(), Failure>
+async fn retry<F>(host: &Host, operation: impl Fn() -> F) -> Result<(), ProbeFailure>
 where
-    F: Future<Output = Result<(), Failure>>,
+    F: Future<Output = Result<(), ProbeFailure>>,
 {
     for _ in 1..ATTEMPTS {
         match operation().await {
-            Err(failure) if TRANSIENT_STATUS.is_match(&failure) => {
-                (host.sleep)(retry_delay(&failure)).await;
+            Err(failure) if TRANSIENT_STATUS.is_match(&failure.detail) => {
+                (host.sleep)(retry_delay(&failure.detail)).await;
             }
             result => return result,
         }

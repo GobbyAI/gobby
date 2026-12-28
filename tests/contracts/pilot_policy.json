@@ -1665,6 +1665,7 @@
         "a1_config_import_secret_ok",
         "a1_config_patch_restart_required",
         "a1_config_patch_secret_ok",
+        "a1_config_composer_interval_at_ceiling",
         "config_values_patch"
       ],
       "handling": "isolated",

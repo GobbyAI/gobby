@@ -1578,6 +1578,33 @@ fn agy_chat_pre_tool_use_denies_when_daemon_times_out() -> TestResult {
     Ok(())
 }
 
+/// The launch's own wait replaces the 30 s window, and its end still denies the tool.
+#[test]
+fn agy_chat_pre_tool_use_denies_at_the_launch_answer_wait() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let daemon = thread::spawn(move || -> io::Result<String> {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(40)))?;
+        let request = read_http_request(&mut stream)?;
+        stream.read_to_end(&mut Vec::new())?;
+        Ok(request)
+    });
+    let started = Instant::now();
+    let (exit, output, ran) =
+        run_agy_chat_gate_with(&url, &[("GOBBY_HOOK_ANSWER_WAIT_SECONDS", "1")])?;
+    let waited = started.elapsed();
+    assert_eq!(exit, Some(0));
+    assert_eq!(output["decision"], "deny");
+    assert!(!ran);
+    assert!(join_daemon(daemon)?.contains("\"hook_type\":\"PreToolUse\""));
+    assert!(
+        waited < Duration::from_secs(20),
+        "ghook waited {waited:?} for a 1 s answer wait"
+    );
+    Ok(())
+}
+
 #[test]
 fn agy_chat_pre_tool_use_denies_when_daemon_refuses() -> TestResult {
     let (url, daemon) = start_daemon(http_ok_json(
@@ -1609,8 +1636,25 @@ fn agy_chat_pre_tool_use_allow_control_runs_the_fake_tool() -> TestResult {
 fn run_agy_chat_gate(
     daemon_url: &str,
 ) -> Result<(Option<i32>, Value, bool), Box<dyn std::error::Error>> {
+    run_agy_chat_gate_with(daemon_url, &[])
+}
+
+fn run_agy_chat_gate_with(
+    daemon_url: &str,
+    extra: &[(&str, &str)],
+) -> Result<(Option<i32>, Value, bool), Box<dyn std::error::Error>> {
     let home = tempfile::tempdir()?;
     let gobby_home = tempfile::tempdir()?;
+    let mut env = vec![
+        ("GOBBY_WEB_CHAT_CHILD", "1"),
+        ("GOBBY_SESSION_ID", "22222222-0000-4000-8000-000000000001"),
+        ("GOBBY_PROJECT_ID", "33333333-0000-4000-8000-000000000001"),
+        (
+            "GOBBY_AGY_LAUNCH_NONCE",
+            "ad65d6e6-a9f2-40db-b552-20e653a948d1",
+        ),
+    ];
+    env.extend_from_slice(extra);
     let output = run_ghook_with_dirs_and_args(
         home.path(),
         gobby_home.path(),
@@ -1621,15 +1665,7 @@ fn run_agy_chat_gate(
         RunGhookExtras {
             cwd: Some(home.path()),
             args: &[],
-            env: &[
-                ("GOBBY_WEB_CHAT_CHILD", "1"),
-                ("GOBBY_SESSION_ID", "22222222-0000-4000-8000-000000000001"),
-                ("GOBBY_PROJECT_ID", "33333333-0000-4000-8000-000000000001"),
-                (
-                    "GOBBY_AGY_LAUNCH_NONCE",
-                    "ad65d6e6-a9f2-40db-b552-20e653a948d1",
-                ),
-            ],
+            env: &env,
         },
     )?;
     let answer: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
