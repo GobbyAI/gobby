@@ -152,9 +152,15 @@ impl ReviewerSpawn for Spawn<'_> {
 }
 
 async fn definition(fixture: &Fixture, row_enabled: bool, body_enabled: bool) -> Result<()> {
-    let body = json!({"name": DEFINITION, "surfaces": ["spawn"], "provider": "claude",
-        "model": "synthetic-model", "enabled": body_enabled,
-        "prompts": {"agent": "Synthetic findings reviewer."}});
+    let body = json!({
+        "name": DEFINITION,
+        "surfaces": ["spawn"],
+        "provider": "claude",
+        "model": "synthetic-model",
+        "enabled": body_enabled,
+        "prompts": {"agent": "Synthetic findings reviewer."},
+        "workflows": {"rule_selectors": {}},
+    });
     let body = AgentDefinitionBody::validate(body, InputMode::IgnoreExtras)
         .map_err(|issues| anyhow::anyhow!("invalid reviewer test definition: {issues:?}"))?;
     fixture.client.execute(
