@@ -11,6 +11,7 @@ use super::{sessions, CommandError};
 
 mod parse;
 mod render;
+mod stats;
 
 const LEDGER_PATH: &[&str] = &["api", "admin", "usage", "ledger"];
 const DEFAULT_PROVIDERS: &[&str] = &["claude", "codex", "grok", "droid", "qwen", "agy"];
@@ -30,12 +31,14 @@ struct LedgerOptions<'a> {
 enum Command<'a> {
     Ledger(LedgerOptions<'a>),
     Quota(Vec<&'a str>),
+    Stats(Option<&'a str>),
 }
 
 pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
     let result = match parse::command(arguments) {
         Ok(Command::Ledger(options)) => ledger(options, context).await,
         Ok(Command::Quota(providers)) => quota(&providers, context).await,
+        Ok(Command::Stats(project)) => stats::run(context, project).await,
         Err(output) => return output,
     };
     result.unwrap_or_else(OperatorOutput::from_error)

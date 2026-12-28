@@ -15,6 +15,10 @@ const QUOTA: Click<'static> = Click {
     command: "tokens quota",
     usage: "Usage: gobby tokens quota [OPTIONS] [PROVIDERS]...\n",
 };
+const STATS: Click<'static> = Click {
+    command: "tokens stats",
+    usage: "Usage: gobby tokens stats [OPTIONS]\n",
+};
 
 const TOKENS_HELP: &str = "\n  Inspect and repair token usage ledgers.\n\n\
 Options:\n  --help  Show this message and exit.\n\n\
@@ -25,6 +29,13 @@ Options:\n  --session TEXT         Scope to a session (#N, UUID or prefix).\n  -
 
 const QUOTA_HELP: &str = "\n  Show provider capacity from the running daemon.\n\n  With no PROVIDERS, prints every known provider.\n\n\
 Options:\n  --help  Show this message and exit.\n";
+
+const STATS_HELP: &str = "\n  Show token event ledger statistics.\n\n\
+Options:\n  --project TEXT  Filter to a project.\n  --help          Show this message and exit.\n";
+const STATS_VALUES: &[ValueOption] = &[ValueOption {
+    long: "--project",
+    short: None,
+}];
 
 const LEDGER_VALUES: &[ValueOption] = &[
     ValueOption {
@@ -56,7 +67,17 @@ pub(super) fn command(arguments: &[String]) -> Result<Command<'_>, OperatorOutpu
             }
             Ok(Command::Quota(parsed.positions))
         }
-        "audit" | "stats" => {
+        "stats" => {
+            let parsed = STATS.parse(rest, &[], STATS_VALUES)?;
+            if parsed.has("--help") {
+                return Err(STATS.help(STATS_HELP));
+            }
+            STATS.exact_positions(&parsed.positions, &[])?;
+            Ok(Command::Stats(
+                parsed.value("--project").filter(|value| !value.is_empty()),
+            ))
+        }
+        "audit" => {
             Err(TOKENS.usage_error(&format!("Command '{name}' is not available in gclient.")))
         }
         _ => Err(TOKENS.unknown_command(name)),
