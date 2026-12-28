@@ -1,6 +1,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use gobby_core::pid_file::{claim_pid_file, read_checked_daemon, PidFileClaim, Role};
@@ -93,6 +95,13 @@ impl Fixture {
 
     fn status_read_called(&self) -> bool {
         self.context.bin_dir.join("status-read.called").is_file()
+    }
+
+    fn executable(&self, name: &str, script: &str) -> Result<PathBuf> {
+        let path = self.context.bin_dir.join(name);
+        fs::write(&path, script)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        Ok(path)
     }
 }
 
@@ -228,6 +237,267 @@ async fn a_failed_hub_snapshot_keeps_local_dependency_rows() -> Result<()> {
     assert!(output.stdout.contains("Status:           Stopped"));
     assert!(!output.stdout.contains("private hub diagnostic"));
     assert!(!output.stderr.contains("private hub diagnostic"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stopped_daemon_labels_the_native_client_version() -> Result<()> {
+    let daemon = MockDaemon::start("operator").await;
+    let fixture = Fixture::new(daemon.url())?;
+    daemon.shutdown().await;
+    fixture.configure(Some(json!({})))?;
+
+    let output = run(&["status".into()], &fixture.context).await;
+
+    assert_eq!(output.exit, 0, "{output:?}");
+    assert!(output.stdout.contains("Status:           Stopped"));
+    let gobby = output
+        .stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("gobby:"))
+        .context("missing gobby version row")?;
+    assert!(gobby.contains("native client"), "{gobby}");
+    assert!(gobby.ends_with(env!("CARGO_PKG_VERSION")), "{gobby}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedding_rows_show_local_provider_state_and_ollama_version() -> Result<()> {
+    let daemon = MockDaemon::start("operator").await;
+    let mut fixture = Fixture::new(daemon.url())?;
+    daemon.shutdown().await;
+    fixture.context.search_path = Some(fixture.context.bin_dir.clone().into_os_string());
+    fixture.executable(
+        "ollama",
+        r#"#!/bin/sh
+case "$1" in
+    --version) printf 'ollama version 0.0.0\n';;
+    list) test -f embedding-running;;
+    *) exit 90;;
+esac
+"#,
+    )?;
+    fixture.executable(
+        "lms",
+        r#"#!/bin/sh
+[ "$*" = 'server status' ] || exit 90
+if [ -f embedding-running ]; then
+    printf 'Server is running\n' >&2
+else
+    printf 'Server is not running\n' >&2
+fi
+"#,
+    )?;
+
+    let marker = fixture.root.join("embedding-running");
+    for (provider, running, expected) in [
+        ("ollama", true, "Ollama (v0.0.0)"),
+        ("ollama", false, "Ollama (stopped)"),
+        ("lmstudio", true, "LM Studio (running)"),
+        ("lmstudio", false, "LM Studio (stopped)"),
+    ] {
+        if running {
+            fs::write(&marker, "")?;
+        } else {
+            fs::remove_file(&marker)?;
+        }
+        fixture.configure(Some(json!({"embedding_provider": {"provider": provider}})))?;
+        let output = run(&["status".into()], &fixture.context).await;
+        assert_eq!(output.exit, 0, "{output:?}");
+        let row = output
+            .stdout
+            .lines()
+            .find(|line| line.trim_start().starts_with("Embeddings:"))
+            .context("missing embedding service row")?;
+        assert!(row.ends_with(expected), "{row}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_classifies_failures_without_printing_raw_diagnostics() -> Result<()> {
+    let (daemon, _claim, fixture) = rendering_fixture().await?;
+    let secret = "synthetic-status-private-token";
+    daemon.enqueue(
+        "GET",
+        STATUS,
+        200,
+        json!({
+            "provider_models": {
+                "codex": {"source": "failed", "error": format!("timed out: {secret}")},
+                "claude": {"source": "cache", "error": format!("sign-in refused: {secret}")},
+                "agy": {"source": "failed", "error": format!("invalid response: {secret}")},
+                "droid": {"source": "failed", "error": format!("not configured: {secret}")},
+                "grok": {"source": "failed", "error": secret}
+            },
+            "postgres": {
+                "available": false, "mode": "external",
+                "error": format!("connection refused: {secret}")
+            }
+        }),
+    );
+    daemon.enqueue("GET", HEALTH, 200, json!({"status": "ok"}));
+
+    let output = run(&["status".into()], &fixture.context).await;
+
+    assert_eq!(output.exit, 0, "{output:?}");
+    for reason in [
+        "Provider models: codex — timed out",
+        "Provider models: claude — using cache (sign-in refused)",
+        "Provider models: agy — bad answer",
+        "Provider models: droid — not configured",
+        "Provider models: grok — other failure",
+        "unavailable (external; not reachable)",
+        "PostgreSQL: not reachable",
+    ] {
+        assert!(
+            output.stdout.contains(reason),
+            "missing {reason}: {output:?}"
+        );
+    }
+    assert!(!output.stdout.contains(secret));
+    assert!(!output.stderr.contains(secret));
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_reports_hook_drift_on_the_affected_cli_only() -> Result<()> {
+    let daemon = MockDaemon::start("operator").await;
+    let fixture = Fixture::new(daemon.url())?;
+    daemon.shutdown().await;
+    fixture.configure(Some(json!({})))?;
+    fs::create_dir(fixture.root.join(".codex"))?;
+    fs::write(
+        fixture.root.join(".codex/hooks.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"command":"ghook --gobby-owned"}]}],"PreToolUse":[{"hooks":[{"command":"independent-hook"}]}]}}"#,
+    )?;
+
+    let output = run(&["status".into()], &fixture.context).await;
+
+    assert_eq!(output.exit, 0, "{output:?}");
+    let drift: Vec<_> = output
+        .stdout
+        .lines()
+        .filter(|line| line.contains("stale hook events:"))
+        .collect();
+    assert_eq!(drift.len(), 1, "{output:?}");
+    assert!(drift[0].trim_start().starts_with("Codex CLI:"));
+    assert!(drift[0].contains("PreToolUse"));
+    assert!(!drift[0].contains("SessionStart"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_reports_version_timeouts_separately_from_missing_binaries() -> Result<()> {
+    let daemon = MockDaemon::start("operator").await;
+    let mut fixture = Fixture::new(daemon.url())?;
+    daemon.shutdown().await;
+    fixture.configure(Some(json!({})))?;
+    fixture.context.search_path = Some(fixture.context.bin_dir.clone().into_os_string());
+    assert!(Command::new("mkfifo")
+        .arg(fixture.root.join("blocked-probe"))
+        .status()?
+        .success());
+    for name in ["gterm", "codex"] {
+        fixture.executable(name, "#!/bin/sh\nread -r result < blocked-probe\n")?;
+    }
+
+    let output = run(&["status".into()], &fixture.context).await;
+
+    assert_eq!(output.exit, 0, "{output:?}");
+    for (label, expected) in [
+        ("gterm:", "timed out"),
+        ("Codex CLI:", "timed out"),
+        ("Claude Code:", "not installed"),
+    ] {
+        let row = output
+            .stdout
+            .lines()
+            .find(|line| line.trim_start().starts_with(label))
+            .with_context(|| format!("missing {label} row"))?;
+        assert!(row.ends_with(expected), "{row}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_distinguishes_stale_binaries_from_confirmed_builds() -> Result<()> {
+    let daemon = MockDaemon::start("operator").await;
+    let mut fixture = Fixture::new(daemon.url())?;
+    daemon.shutdown().await;
+    fixture.configure(Some(json!({})))?;
+    fixture.context.search_path = Some(fixture.context.bin_dir.clone().into_os_string());
+    let git = fixture.context.bin_dir.join("git");
+    std::os::unix::fs::symlink("/usr/bin/git", &git)?;
+    fs::write(fixture.root.join("Cargo.toml"), "[workspace]\n")?;
+    for (crate_dir, package) in [
+        ("gclient", "gobby-client"),
+        ("gterminal", "gobby-terminal"),
+        ("gcore", "gobby-core"),
+    ] {
+        let source = fixture.root.join("crates").join(crate_dir);
+        fs::create_dir_all(&source)?;
+        fs::write(
+            source.join("Cargo.toml"),
+            format!("[package]\nname = '{package}'\n"),
+        )?;
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["add", "Cargo.toml", "crates"],
+        &[
+            "-c",
+            "user.name=Status Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture sources",
+        ],
+    ] {
+        assert!(Command::new(&git)
+            .current_dir(&fixture.root)
+            .args(args)
+            .status()?
+            .success());
+    }
+    for name in ["gclient", "gterm"] {
+        let binary = fixture.executable(name, "#!/bin/sh\nprintf '0.0.0-fixture\\n'\n")?;
+        let old = fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1));
+        fs::OpenOptions::new()
+            .write(true)
+            .open(binary)?
+            .set_times(old)?;
+    }
+
+    let output = run(&["status".into()], &fixture.context).await;
+    assert_eq!(output.exit, 0, "{output:?}");
+    assert_eq!(
+        output
+            .stdout
+            .matches("[stale: rebuild and install]")
+            .count(),
+        2,
+        "{output:?}"
+    );
+
+    for name in ["gclient", "gterm"] {
+        fs::write(
+            fixture
+                .context
+                .bin_dir
+                .join(format!(".{name}-source-sha256")),
+            "fixture",
+        )?;
+    }
+    let confirmed = run(&["status".into()], &fixture.context).await;
+    assert_eq!(confirmed.exit, 0, "{confirmed:?}");
+    assert!(!confirmed.stdout.contains("[stale: rebuild and install]"));
     Ok(())
 }
 
