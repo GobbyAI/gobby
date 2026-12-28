@@ -16,7 +16,10 @@ use axum::{
     routing::{get, post as route_post, put},
 };
 use gobby_core::{
-    admission::{Admission, Caller},
+    admission::{
+        Admission, AgentClaims, Caller, Confinement, LauncherScope, Refusal,
+        grant::{GrantBearer, RuntimeGrantCaller},
+    },
     config::EmbeddingConfig,
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
@@ -26,6 +29,7 @@ use gobby_core::{
         ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, FramePublisher,
         PublishRefused, config_channel,
     },
+    grant::{DirectConnections, managed_direct_grant},
     mcp::{ToolCaller, ToolContext},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
@@ -137,6 +141,7 @@ async fn fixture_with_graph(
         .with_fence(WriteFence::new("maintenance-fixture", 1)),
     );
     let mut extensions = Extensions::new();
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let mut epoch = ConfigEpoch::unpublished();
     if let Some(vectors) = vectors {
         let snapshot = EmbeddingGenerationSnapshot::read(&pool)
@@ -246,10 +251,26 @@ async fn post(router: &Router, path: &str) -> (StatusCode, Option<Value>) {
 }
 
 async fn request(router: &Router, method: Method, path: &str) -> (StatusCode, Option<Value>) {
-    let request = Request::builder()
-        .method(method)
-        .uri(path)
-        .extension(Admission::Admitted(Caller::BreakGlass))
+    request_as(
+        router,
+        method,
+        path,
+        Some(Admission::Admitted(Caller::BreakGlass)),
+    )
+    .await
+}
+
+async fn request_as(
+    router: &Router,
+    method: Method,
+    path: &str,
+    admission: Option<Admission>,
+) -> (StatusCode, Option<Value>) {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(admission) = admission {
+        request = request.extension(admission);
+    }
+    let request = request
         .body(Body::empty())
         .expect("build maintenance request");
     let response = timeout(BUDGET, router.clone().oneshot(request))
@@ -263,17 +284,197 @@ async fn request(router: &Router, method: Method, path: &str) -> (StatusCode, Op
     (parts.status, serde_json::from_slice(&bytes).ok())
 }
 
+#[tokio::test]
+async fn maintenance_writes_require_operator_admission() {
+    let db = Arc::new(database().await);
+    execute(&db, SEED).await;
+    let vectors = Vectors::start(Arc::clone(&db), &[LIVE]).await;
+    let (router, _) = fixture(&db, Some(&vectors)).await;
+    let agent = AgentClaims {
+        kind: "session".into(),
+        session_id: "625ae64d-c956-4d15-a5b6-ddde2992c303".into(),
+        project_id: PROJECT.into(),
+        machine_id: "maintenance-fixture".into(),
+        agent_run_id: None,
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    };
+    let grant = managed_direct_grant(
+        PROJECT,
+        &agent.machine_id,
+        &DirectConnections::postgres("postgresql://grant@127.0.0.1:1/grant"),
+    );
+    let rejected = Refusal::new(StatusCode::UNAUTHORIZED, Some("test_credential_rejected"));
+    let callers = [
+        ("absent", None, StatusCode::UNAUTHORIZED, "missing_auth"),
+        (
+            "unauthenticated",
+            Some(Admission::Unauthenticated),
+            StatusCode::UNAUTHORIZED,
+            "missing_auth",
+        ),
+        (
+            "rejected credential",
+            Some(Admission::Rejected(rejected)),
+            StatusCode::UNAUTHORIZED,
+            "test_credential_rejected",
+        ),
+        (
+            "confined browser",
+            Some(Admission::Admitted(Caller::BrowserConfined(Confinement {
+                user_id: "maintenance-fixture-user".into(),
+                project_id: PROJECT.into(),
+                session_id: Some(agent.session_id.clone()),
+                run_id: None,
+                expires_at: i64::MAX,
+            }))),
+            StatusCode::FORBIDDEN,
+            "browser_authority_refused",
+        ),
+    ];
+    let other_callers = [
+        ("agent", Caller::Agent(agent.clone())),
+        ("agent renewal", Caller::AgentRenewal(agent.clone())),
+        (
+            "runtime grant",
+            Caller::RuntimeGrant(Box::new(RuntimeGrantCaller {
+                principal: grant.principal.clone(),
+                grant,
+                bearer: GrantBearer::Agent(agent),
+            })),
+        ),
+        (
+            "internal",
+            Caller::Internal {
+                family: "other",
+                on_behalf: None,
+            },
+        ),
+        (
+            "daemon owned",
+            Caller::DaemonOwned {
+                pipeline_execution_id: None,
+                launcher: LauncherScope::unbound(),
+            },
+        ),
+    ];
+    let refusals = callers
+        .into_iter()
+        .chain(other_callers.map(|(name, caller)| {
+            (
+                name,
+                Some(Admission::Admitted(caller)),
+                StatusCode::UNAUTHORIZED,
+                "route_not_permitted",
+            )
+        }));
+    let repair_intent = has_repair_intent(&db).await;
+    let prior_job = request(&router, Method::GET, JOB_STATUS).await;
+    // Malformed queries exercise each handler without starting a competing job.
+    // Missing, well-formed project IDs have a separate Python parity test.
+    let operator_controls = [
+        (
+            "/api/memories/reconcile?dry_run=invalid",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/memories/embeddings/reindex?project_id=missing-project",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "/api/memories/crossrefs/rebuild?project_id=missing-project",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "/api/memories/invalidate?project_id=missing-project",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "/api/memories/graph/rebuild?project_id=missing-project",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/memories/graph/clear?project_id=missing-project",
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+    let mut differences = Vec::new();
+    for (caller, admission, expected_status, code) in refusals {
+        for (path, _) in operator_controls {
+            let (status, body) = request_as(&router, Method::POST, path, admission.clone()).await;
+            let response_code = body.as_ref().and_then(|body| body["code"].as_str());
+            if status != expected_status || response_code != Some(code) {
+                differences.push(format!(
+                    "{path} ({caller}) expected {expected_status} {code}, received {status} {body:?}"
+                ));
+            }
+        }
+    }
+    if has_repair_intent(&db).await != repair_intent {
+        differences.push("a refused call changed SQL repair intent".into());
+    }
+    if request(&router, Method::GET, JOB_STATUS).await != prior_job {
+        differences.push("a refused call changed graph job status".into());
+    }
+    {
+        let effects = vectors.state.lock().expect("mock state");
+        if effects.embedding_calls != 0 || !effects.mutations.is_empty() {
+            differences.push("a refused call touched the embedding or vector service".into());
+        }
+    }
+
+    let api_key = Admission::Admitted(Caller::ApiKey {
+        user_id: "maintenance-fixture-user".into(),
+        machine_id: "maintenance-fixture".into(),
+        key_id: "maintenance-fixture-key".into(),
+    });
+    for (path, handler_status) in operator_controls {
+        let (status, body) = request_as(&router, Method::POST, path, Some(api_key.clone())).await;
+        if status != handler_status
+            || !body
+                .as_ref()
+                .is_some_and(|body| body.get("detail").is_some())
+        {
+            differences.push(format!("ApiKey control {path}: {status} {body:?}"));
+        }
+    }
+    let (status, body) = request_as(
+        &router,
+        Method::POST,
+        "/api/memories/reconcile?dry_run=true",
+        Some(Admission::Admitted(Caller::Browser {
+            user_id: "maintenance-fixture-user".into(),
+        })),
+    )
+    .await;
+    if status != StatusCode::OK {
+        differences.push(format!("Browser control: {status} {body:?}"));
+    }
+    let (status, body) = post(&router, "/api/memories/reconcile?dry_run=true").await;
+    if status != StatusCode::OK {
+        differences.push(format!("BreakGlass control: {status} {body:?}"));
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
 #[derive(Default)]
 struct VectorState {
     redirect_scroll: bool,
     authenticated_scrolls: usize,
+    scroll_page_size: Option<usize>,
+    collection_missing: bool,
+    collection_conflict: bool,
+    collection_requests: Vec<&'static str>,
+    collection_read_gate: Option<Arc<VectorGate>>,
     points: BTreeSet<String>,
     scrolls: Vec<Value>,
     mutations: Vec<&'static str>,
     embedding_calls: usize,
     reject_upserts: bool,
     during_embedding: Option<&'static str>,
-    gate: Option<Arc<EmbeddingGate>>,
+    gate: Option<Arc<VectorGate>>,
+    first_delete_gate: Option<Arc<VectorGate>>,
     crossref_match: Option<CrossrefMatch>,
 }
 
@@ -283,16 +484,16 @@ struct CrossrefMatch {
     target: &'static str,
 }
 
-struct EmbeddingGate {
+struct VectorGate {
     entered: Semaphore,
     release: Semaphore,
 }
 
-impl EmbeddingGate {
-    async fn wait_for_embedding(&self) {
+impl VectorGate {
+    async fn wait_for_entry(&self) {
         timeout(BUDGET, self.entered.acquire())
             .await
-            .expect("embedding reached its gate")
+            .expect("vector request reached its gate")
             .expect("fixture gate is open")
             .forget();
     }
@@ -345,11 +546,7 @@ impl Vectors {
             )
             .route(
                 "/collections/{collection}",
-                get(|| async {
-                    Json(json!({"result": {"config": {"params": {
-                        "vectors": {"size": 3, "distance": "Cosine"},
-                    }}}}))
-                }),
+                get(vector_collection_schema).put(vector_create_collection),
             )
             .route(
                 "/collections/{collection}/points/scroll",
@@ -393,6 +590,44 @@ impl Drop for Vectors {
     }
 }
 
+async fn vector_collection_schema(State(state): State<Arc<Mutex<VectorState>>>) -> Response {
+    let (missing, gate) = {
+        let mut state = state.lock().expect("mock state");
+        state.collection_requests.push("GET");
+        (state.collection_missing, state.collection_read_gate.take())
+    };
+    if let Some(gate) = gate {
+        gate.entered.add_permits(1);
+        gate.release
+            .acquire()
+            .await
+            .expect("schema read release")
+            .forget();
+    }
+    if missing {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(json!({"result": {"config": {"params": {
+        "vectors": {"size": 3, "distance": "Cosine"},
+    }}}}))
+    .into_response()
+}
+
+async fn vector_create_collection(
+    State(state): State<Arc<Mutex<VectorState>>>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    assert_eq!(body["vectors"], json!({"size": 3, "distance": "Cosine"}));
+    let mut state = state.lock().expect("mock state");
+    state.collection_requests.push("PUT");
+    state.collection_missing = false;
+    if state.collection_conflict {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::OK
+    }
+}
+
 async fn vector_scroll(
     State(state): State<Arc<Mutex<VectorState>>>,
     headers: HeaderMap,
@@ -406,14 +641,15 @@ async fn vector_scroll(
         }
         return Redirect::temporary(SCROLL_REDIRECT).into_response();
     }
-    let mut ids = state.points.iter();
-    let point = match payload["offset"].as_str() {
-        None => ids.next(),
-        Some(offset) => ids.find(|id| id.as_str() >= offset),
-    };
-    let points = point
+    let offset = payload["offset"].as_str();
+    let mut ids = state
+        .points
+        .iter()
+        .skip_while(|id| offset.is_some_and(|offset| id.as_str() < offset));
+    let points = ids
+        .by_ref()
+        .take(state.scroll_page_size.unwrap_or(1))
         .map(|id| json!({"id": id}))
-        .into_iter()
         .collect::<Vec<_>>();
     Json(json!({"result": {"points": points, "next_page_offset": ids.next()}, "status": "ok"}))
         .into_response()
@@ -481,17 +717,28 @@ async fn vector_delete(
     State(state): State<Arc<Mutex<VectorState>>>,
     Json(payload): Json<Value>,
 ) -> Json<Value> {
-    let mut state = state.lock().expect("mock state");
-    if let Some(points) = payload["points"].as_array() {
-        for point in points {
-            state
-                .points
-                .remove(point.as_str().expect("delete point ID"));
+    let gate = {
+        let mut state = state.lock().expect("mock state");
+        if let Some(points) = payload["points"].as_array() {
+            for point in points {
+                state
+                    .points
+                    .remove(point.as_str().expect("delete point ID"));
+            }
+            state.mutations.push("delete");
+        } else {
+            state.points.clear();
+            state.mutations.push("clear");
         }
-        state.mutations.push("delete");
-    } else {
-        state.points.clear();
-        state.mutations.push("clear");
+        state.first_delete_gate.take()
+    };
+    if let Some(gate) = gate {
+        gate.entered.add_permits(1);
+        gate.release
+            .acquire()
+            .await
+            .expect("delete release")
+            .forget();
     }
     Json(json!({"result": {"status": "completed"}}))
 }
@@ -620,6 +867,9 @@ async fn reconcile_and_reindex_match_python() {
     assert_eq!(interrupted["qdrant"]["missing_embedded"], 0);
     assert_eq!(interrupted["qdrant"]["errors"], 1);
     assert_eq!(interrupted["qdrant"]["orphans_deleted"], 1);
+    let public = interrupted.to_string();
+    assert!(!public.contains("fixture fault"), "{public}");
+    assert!(!public.contains(&vectors.base), "{public}");
     {
         let mut state = vectors.state.lock().expect("mock state");
         assert!(state.points.is_empty());
@@ -774,6 +1024,167 @@ async fn successful_report(router: &Router, path: &str) -> Value {
 }
 
 #[tokio::test]
+async fn reindex_losing_its_lease_leaves_vectors_and_repair_intent_untouched() {
+    let db = Arc::new(database().await);
+    execute(&db, SEED).await;
+    execute(&db, "UPDATE memories SET vector_needs_reindex = true").await;
+    let vectors = Vectors::start(Arc::clone(&db), &[ORPHAN]).await;
+    let (router, context) = fixture(&db, Some(&vectors)).await;
+    let gate = Arc::new(VectorGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    vectors.state.lock().expect("mock state").gate = Some(Arc::clone(&gate));
+
+    let run = tokio::spawn(async move {
+        post(
+            &router,
+            &format!("/api/memories/embeddings/reindex?project_id={PROJECT}"),
+        )
+        .await
+    });
+    gate.wait_for_entry().await;
+    context.serve_pool().expect("fixture pool").revoke_fence();
+    gate.release.add_permits(1);
+
+    let (status, body) = timeout(BUDGET, run)
+        .await
+        .expect("reindex finishes after lease loss")
+        .expect("join reindex request");
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let report = body.expect("reindex failure report");
+    assert_eq!(report["success"], false, "{report}");
+    assert!(has_repair_intent(&db).await);
+    let state = vectors.state.lock().expect("mock state");
+    assert_eq!(state.embedding_calls, 1);
+    assert_eq!(state.points, BTreeSet::from([ORPHAN.to_owned()]));
+    assert!(state.mutations.is_empty(), "{:?}", state.mutations);
+}
+
+#[tokio::test]
+async fn reindex_losing_its_lease_between_deletes_keeps_the_next_batch() {
+    let report = reindex_with_loss_between_deletes(LeaseLoss::LocalRevocation).await;
+    assert_eq!(report["success"], false, "{report}");
+}
+
+#[tokio::test]
+async fn reindex_superseded_in_postgres_between_deletes_keeps_the_next_batch() {
+    let report = reindex_with_loss_between_deletes(LeaseLoss::DatabaseSupersession).await;
+    assert_eq!(report["success"], false, "{report}");
+}
+
+enum LeaseLoss {
+    LocalRevocation,
+    DatabaseSupersession,
+}
+
+async fn reindex_with_loss_between_deletes(loss: LeaseLoss) -> Value {
+    const VECTOR_BATCH: usize = 500;
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    let (router, context) = fixture(&db, Some(&vectors)).await;
+    let gate = Arc::new(VectorGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let remaining = uuid::Uuid::from_u128(VECTOR_BATCH as u128 + 1).to_string();
+    {
+        let mut state = vectors.state.lock().expect("mock state");
+        state.points = (1..=VECTOR_BATCH + 1)
+            .map(|id| uuid::Uuid::from_u128(id as u128).to_string())
+            .collect();
+        state.scroll_page_size = Some(VECTOR_BATCH);
+        state.first_delete_gate = Some(Arc::clone(&gate));
+    }
+
+    let run = tokio::spawn(async move { post(&router, "/api/memories/embeddings/reindex").await });
+    gate.wait_for_entry().await;
+    let pool = context.serve_pool().expect("fixture pool");
+    match loss {
+        LeaseLoss::LocalRevocation => pool.revoke_fence(),
+        LeaseLoss::DatabaseSupersession => {
+            let capture = pool.effective_capture();
+            execute(&db, "UPDATE deployment_runtime SET fencing_epoch = 2").await;
+            assert!(
+                capture.is_current(),
+                "the local lease still appears current"
+            );
+        }
+    }
+    gate.release.add_permits(1);
+
+    let (status, body) = timeout(BUDGET, run)
+        .await
+        .expect("reindex finishes after lease loss")
+        .expect("join reindex request");
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let state = vectors.state.lock().expect("mock state");
+    assert_eq!(state.mutations, ["delete"]);
+    assert_eq!(state.points, BTreeSet::from([remaining]));
+    body.expect("reindex failure report")
+}
+
+#[tokio::test]
+async fn reindex_revoked_during_missing_collection_read_does_not_create() {
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    let (router, context) = fixture(&db, Some(&vectors)).await;
+    let gate = Arc::new(VectorGate {
+        entered: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    {
+        let mut state = vectors.state.lock().expect("mock state");
+        state.collection_missing = true;
+        state.collection_read_gate = Some(Arc::clone(&gate));
+    }
+    let run = tokio::spawn(async move { post(&router, "/api/memories/embeddings/reindex").await });
+    gate.wait_for_entry().await;
+    context.serve_pool().expect("fixture pool").revoke_fence();
+    gate.release.add_permits(1);
+
+    let (status, body) = timeout(BUDGET, run)
+        .await
+        .expect("reindex finishes after the schema read")
+        .expect("join reindex request");
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let state = vectors.state.lock().expect("mock state");
+    assert_eq!(state.collection_requests, ["GET"]);
+    assert!(state.collection_missing);
+    assert!(state.mutations.is_empty(), "{:?}", state.mutations);
+    let report = body.expect("reindex failure report");
+    assert_eq!(report["success"], false, "{report}");
+}
+
+#[tokio::test]
+async fn reindex_creates_once_and_verifies_the_schema_on_conflict() {
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[]).await;
+    let (router, _) = fixture(&db, Some(&vectors)).await;
+    for (missing, conflict, expected_requests) in [
+        (false, false, &["GET"][..]),
+        (true, false, &["GET", "PUT"][..]),
+        (true, true, &["GET", "PUT", "GET"][..]),
+    ] {
+        {
+            let mut state = vectors.state.lock().expect("mock state");
+            state.collection_missing = missing;
+            state.collection_conflict = conflict;
+            state.collection_requests.clear();
+        }
+        let report = successful_report(&router, "/api/memories/embeddings/reindex").await;
+        assert_eq!(report["success"], true, "{report}");
+        let state = vectors.state.lock().expect("mock state");
+        assert!(!state.collection_missing);
+        assert_eq!(
+            state.collection_requests.as_slice(),
+            expected_requests,
+            "missing={missing} conflict={conflict}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn stale_reconciliation_keeps_newer_repair_intent() {
     let db = Arc::new(database().await);
     execute(&db, SEED).await;
@@ -855,7 +1266,7 @@ async fn crossrefs_and_invalidate_report_progress() {
     .await;
     let vectors = Vectors::start(Arc::clone(&db), &[LIVE]).await;
     let (router, _) = fixture(&db, Some(&vectors)).await;
-    let gate = Arc::new(EmbeddingGate {
+    let gate = Arc::new(VectorGate {
         entered: Semaphore::new(0),
         release: Semaphore::new(0),
     });
@@ -865,7 +1276,7 @@ async fn crossrefs_and_invalidate_report_progress() {
         successful_report(&router, &first).await["vectors_cleared"],
         true
     );
-    gate.wait_for_embedding().await;
+    gate.wait_for_entry().await;
     let (status, before) = request(&router, Method::GET, JOB_STATUS).await;
     assert_eq!(status, StatusCode::OK);
     let before = before.expect("idle invalidate must be tracked");
@@ -882,7 +1293,7 @@ async fn crossrefs_and_invalidate_report_progress() {
         .expect("clear report")
         .remove("graph_cleared");
     assert_eq!(occupied, expected);
-    gate.wait_for_embedding().await;
+    gate.wait_for_entry().await;
     let (status, during) = request(&router, Method::GET, JOB_STATUS).await;
     assert_eq!(status, StatusCode::OK);
     let during = during.expect("occupied job snapshot");
@@ -904,7 +1315,10 @@ async fn crossrefs_and_invalidate_report_progress() {
     }
     gate.release.add_permits(2);
     timeout(BUDGET, async {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            poll.tick().await;
             let (status, snapshot) = request(&router, Method::GET, JOB_STATUS).await;
             assert_eq!(status, StatusCode::OK);
             let snapshot = snapshot.expect("tracked job snapshot");
@@ -912,7 +1326,6 @@ async fn crossrefs_and_invalidate_report_progress() {
             if snapshot["status"] == "completed" || snapshot["status"] == "failed" {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -940,14 +1353,16 @@ async fn invalidate_requeue_failure_restores_previous_job() {
         json!({"memories_deleted": 0, "entities_deleted": 0})
     );
     let previous = timeout(BUDGET, async {
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            poll.tick().await;
             let (status, snapshot) = request(&router, Method::GET, JOB_STATUS).await;
             assert_eq!(status, StatusCode::OK);
             let snapshot = snapshot.expect("tracked rebuild snapshot");
             if snapshot["status"] != "running" {
                 break snapshot;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

@@ -11,7 +11,7 @@ use gobby_core::family::{ConfigEpoch, FamilyContext, FramePublisher};
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, RouteFamily};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -19,6 +19,7 @@ use crate::activity_pulse::ActivityPulse;
 use crate::browser::SessionsScope;
 use crate::composer::ComposerReleasePort;
 use crate::events::StatusEffects;
+use crate::hook_rows::{HookMutationScope, HookRows};
 use crate::http;
 use crate::model::isoformat;
 use crate::mutate::{StatusSink, status_effect_sink};
@@ -147,6 +148,36 @@ impl SessionServices {
 
     pub fn sink(&self) -> StatusSink {
         Arc::clone(&self.sink)
+    }
+
+    /// Merge a verified operator's terminal metadata using the fenced session writer.
+    pub async fn backfill_operator_terminal_context(
+        &self,
+        session_id: Uuid,
+        project_id: Uuid,
+        local_machine: Uuid,
+        metadata: &Map<String, Value>,
+    ) {
+        let rows = HookRows::new(self.pool(), &self.sink, None, local_machine);
+        let result = async {
+            let Some(row) = rows
+                .get(session_id)
+                .await?
+                .filter(|row| row.project_id == project_id)
+            else {
+                return Ok(None);
+            };
+            let scope = HookMutationScope {
+                machine_id: row.machine_id,
+                project_id,
+            };
+            rows.backfill_terminal_context_in_scope(session_id, scope, Some(metadata))
+                .await
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::debug!(%session_id, %error, "operator terminal context backfill failed");
+        }
     }
 
     /// `None` until the terminal owner publishes it.

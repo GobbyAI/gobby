@@ -19,6 +19,7 @@ pub(super) struct Template {
     require_when: Vec<RequireWhen>,
     browser_policy: Option<Value>,
     runtime_launch: Option<Value>,
+    output_repair: bool,
 }
 
 pub(super) struct Param {
@@ -180,6 +181,7 @@ impl Template {
             require_when,
             browser_policy: fields.get("browser_policy").cloned(),
             runtime_launch: fields.get("runtime_launch").cloned(),
+            output_repair: boolean(fields, "output_repair", "output_repair", false)?,
         })
     }
 
@@ -212,6 +214,9 @@ impl Template {
             if let Some(value) = value {
                 definition[key] = value.clone();
             }
+        }
+        if self.output_repair {
+            definition["output_repair"] = Value::Bool(true);
         }
         definition
     }

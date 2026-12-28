@@ -16,7 +16,7 @@ mod terminal;
 pub(super) use terminal::{PANIC_AFTER_OUTPUT, PANIC_PAYLOAD};
 
 /// Always `Some`: a missing hub panics, and a refused one is an error.
-pub(super) async fn fixture() -> Result<Option<(RunDatabase, Pool)>> {
+pub(in crate::hosts) async fn fixture() -> Result<Option<(RunDatabase, Pool)>> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = tokio::task::spawn_blocking(move || -> Result<_> {

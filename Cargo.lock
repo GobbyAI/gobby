@@ -3710,6 +3710,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.11.0",
+ "similar",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -3901,6 +3902,7 @@ dependencies = [
  "gobby-plans",
  "gobby-templates",
  "gobby-test-support",
+ "percent-encoding",
  "postgres",
  "regex",
  "rustix",
@@ -3996,6 +3998,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tracing",
  "unicode-properties",
  "uuid",
 ]

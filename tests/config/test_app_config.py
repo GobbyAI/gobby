@@ -626,6 +626,16 @@ class TestDaemonConfig:
         with pytest.raises(ValidationError):
             HookTimeoutConfig(**{field: 0})
 
+    @pytest.mark.unit
+    def test_hold_answer_margin_defaults_to_thirty_seconds(self) -> None:
+        assert HookTimeoutConfig().model_dump().get("hold_answer_margin_seconds") == 30
+
+    @pytest.mark.parametrize("margin", [0, -1, 301])
+    @pytest.mark.unit
+    def test_hold_answer_margin_outside_its_bounds_is_refused(self, margin: int) -> None:
+        with pytest.raises(ValidationError):
+            HookTimeoutConfig.model_validate({"hold_answer_margin_seconds": margin})
+
     def test_sub_config_access(self) -> None:
         """Test accessing sub-configurations."""
         config = DaemonConfig()

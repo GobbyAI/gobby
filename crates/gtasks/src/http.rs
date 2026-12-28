@@ -42,6 +42,8 @@ mod lifecycle;
 #[path = "http_write.rs"]
 mod write;
 
+pub(crate) use close::check_proxied_close;
+
 type Reads = Option<Arc<Pool>>;
 
 /// What the start hook took from the context: the serve pool, the frame publisher

@@ -1,6 +1,7 @@
 //! The native steps bound before admission at each lease's start.
 
 mod agent_cleanup;
+mod code_index_prune;
 mod comms_retention;
 pub(crate) mod dream_retention;
 mod hook_retention;
@@ -438,6 +439,7 @@ impl NativeStep for CompactWorkflowPrune {
 
 /// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
+    crate::nodes::remote_reconcile_job::ENTRY,
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
     observability::TOOL_CLEANUP,
     observability::ARCHIVE,
@@ -764,6 +766,7 @@ pub static GENERATION_STEPS: &[NativeEntry] = &[
         code_index::trigger_step,
     )
     .cut(code_index::CUT, code_index::cut_active),
+    code_index_prune::ENTRY,
 ];
 
 /// Every registered native step: [`NATIVE_STEPS`], then [`GENERATION_STEPS`].

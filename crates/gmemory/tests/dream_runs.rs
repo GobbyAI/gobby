@@ -355,6 +355,7 @@ impl Fixture {
         )
         .expect("bind isolated vector collection");
         let mut extensions = Extensions::new();
+        extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
         extensions.insert_shared(Arc::new(EmbeddingServingSlot::default()));
         let (config_publisher, config) = config_channel(epoch(snapshot.revision, &settings));
         let (lease, lease_state) = watch::channel(LeaseState::Active);

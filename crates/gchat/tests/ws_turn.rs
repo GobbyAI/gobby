@@ -672,6 +672,9 @@ async fn queued_implicit_stop_leaves_successor_on_another_socket() {
     switch.await;
     successor.await;
     implicit_stop.await;
+    tokio::time::timeout(Duration::from_secs(2), host.started.notified())
+        .await
+        .expect("successor stream running");
     assert_eq!(
         runtime
             .live_configuration("shared")
@@ -680,9 +683,6 @@ async fn queued_implicit_stop_leaves_successor_on_another_socket() {
             .as_deref(),
         Some("codex")
     );
-    tokio::time::timeout(Duration::from_secs(2), host.started.notified())
-        .await
-        .expect("successor stream running");
     assert_eq!(
         output.take().last().expect("session frame")["request_id"],
         "after-switch"
