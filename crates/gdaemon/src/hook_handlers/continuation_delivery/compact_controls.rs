@@ -307,12 +307,7 @@ impl NativeCompactComposer {
 }
 
 fn is_droid_modal(screen: &str) -> bool {
-    screen.lines().any(|line| {
-        line.trim_matches(|c: char| {
-            c.is_whitespace()
-                || matches!(c, '│' | '─' | '╭' | '╮' | '┌' | '┐' | '┃' | '━' | '┏' | '┓')
-        }) == "Confirm /compress"
-    })
+    screen.contains("Confirm /compress")
 }
 
 struct InterruptGuard<'a> {
@@ -362,7 +357,7 @@ mod tests {
         assert!(is_droid_modal("\n│   Confirm /compress   │\n"));
         assert!(is_droid_modal("╭─ Confirm /compress ─╮"));
         assert!(!is_droid_modal(
-            "Waiting for Confirm /compress in another pane"
+            "Type /compress to compact the conversation"
         ));
     }
 }

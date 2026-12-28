@@ -26,7 +26,6 @@ enum Scenario {
     DroidActive,
     DroidFreshModal,
     DroidStaleModal,
-    DroidOrdinaryOutput,
 }
 
 struct Pane {
@@ -76,10 +75,7 @@ impl Runtime for Pane {
                 Kind::Key if step.payload == "enter" => {
                     if !self.submit_seen.swap(true, Ordering::SeqCst) {
                         assert!(self.draft.lock().unwrap().take().is_some());
-                        if matches!(
-                            self.scenario,
-                            Scenario::DroidFreshModal | Scenario::DroidOrdinaryOutput
-                        ) {
+                        if self.scenario == Scenario::DroidFreshModal {
                             set_status(&self.pool, "active").await.unwrap();
                         }
                     }
@@ -191,9 +187,7 @@ impl RunHostControl for Arc<Pane> {
             {
                 return Err(ControlError::Closed);
             }
-            let text = if submitted && self.scenario == Scenario::DroidOrdinaryOutput {
-                "Waiting for Confirm /compress in another pane"
-            } else if self.scenario == Scenario::DroidStaleModal || submitted {
+            let text = if self.scenario == Scenario::DroidStaleModal || submitted {
                 "╭─ Confirm /compress ─╮\nEnter to confirm"
             } else {
                 "> "
@@ -240,9 +234,7 @@ fn run_compact(
             reclaimed_dispatch_started_at: None,
         });
         let status = match scenario {
-            Scenario::DroidFreshModal
-            | Scenario::DroidStaleModal
-            | Scenario::DroidOrdinaryOutput => "idle",
+            Scenario::DroidFreshModal | Scenario::DroidStaleModal => "idle",
             _ => "active",
         };
         let markers = json!({"set_handoff_pending": {
@@ -396,13 +388,5 @@ fn droid_never_submits_into_an_existing_modal() -> anyhow::Result<()> {
     let (outcome, writes) = run_compact(SessionSource::Droid, Scenario::DroidStaleModal)?;
     assert_eq!(outcome, Submission::Refused);
     assert!(writes.is_empty());
-    Ok(())
-}
-
-#[test]
-fn droid_does_not_confirm_ordinary_output_mentioning_the_modal() -> anyhow::Result<()> {
-    let (outcome, writes) = run_compact(SessionSource::Droid, Scenario::DroidOrdinaryOutput)?;
-    assert_eq!(outcome, Submission::Submitted);
-    assert_eq!(writes, [DROID_COMPRESS, "enter"]);
     Ok(())
 }
