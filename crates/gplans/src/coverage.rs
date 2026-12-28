@@ -21,7 +21,9 @@ use crate::validation::PlanStructure;
 
 use artifact::artifact_referenced;
 #[cfg(unix)]
-pub use manifest::{ManifestError, publish_coverage, remove_coverage};
+pub use manifest::{
+    ManifestError, publish_coverage, publish_coverage_from_checkout, remove_coverage,
+};
 
 static COVERS: LazyLock<Regex> = LazyLock::new(|| {
     let id = r"(?:\d+[a-z]?|[A-Z]+[0-9]+[a-z]?)(?:\.(?:\d+[a-z]?|[A-Z]+[0-9]+[a-z]?))*";

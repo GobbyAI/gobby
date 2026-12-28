@@ -52,15 +52,25 @@ pub struct PlanFolder {
     metadata: MetadataGuard,
 }
 
-impl PlanFolder {
-    /// Hold the project's metadata guard and open its plan folder without following links.
+/// A held, verified checkout for reading plan sources without following links.
+pub struct PlanCheckout {
+    root: PathBuf,
+    project_id: String,
+    checkout: File,
+    metadata: MetadataGuard,
+}
+
+impl PlanCheckout {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn open(root: PathBuf, project_id: &str) -> Result<Self, FileError> {
         let checkout = held_directory::open(&root)?;
         let root = root.canonicalize()?;
         if !held_directory::still_names(&root, &checkout) {
             return Err(FileError::Changed);
         }
-        let held = OwnedFd::from(checkout.try_clone()?);
         let metadata = project_metadata::lock_in(&checkout, &root, MAX_LOCK_WAIT)
             .map_err(FileError::Metadata)?;
         let marker = metadata
@@ -75,16 +85,86 @@ impl PlanFolder {
         }) {
             return Err(FileError::WrongProject);
         }
-        let plans = Target::below(&held, Path::new(PLAN_FOLDER))
-            .and_then(Target::directory)
-            .map_err(|error| path_error(error, &root.join(PLAN_FOLDER)))?;
         Ok(Self {
             root,
             project_id: project_id.to_owned(),
             checkout,
-            plans,
             metadata,
         })
+    }
+
+    pub fn relative(&self, input: &Path) -> Result<PathBuf, FileError> {
+        let relative = if input.is_absolute() {
+            input
+                .strip_prefix(&self.root)
+                .map_err(|_| FileError::Outside)?
+        } else {
+            input
+        };
+        let mut normalized = PathBuf::new();
+        for part in relative.components() {
+            match part {
+                Component::Normal(name) => normalized.push(name),
+                Component::CurDir => {}
+                _ => return Err(FileError::Outside),
+            }
+        }
+        if normalized.as_os_str().is_empty() {
+            return Err(FileError::Outside);
+        }
+        Ok(normalized)
+    }
+
+    pub fn read(&self, relative: &Path) -> Result<Vec<u8>, FileError> {
+        self.verify()?;
+        read_checkout_source(&self.checkout, &self.root, relative)
+    }
+
+    fn verify(&self) -> Result<(), FileError> {
+        if !held_directory::still_names(&self.root, &self.checkout)
+            || !self
+                .metadata
+                .is_current_in(&self.checkout)
+                .map_err(FileError::Metadata)?
+        {
+            return Err(FileError::Changed);
+        }
+        Ok(())
+    }
+
+    pub fn checkout_identity(&self) -> Option<CheckoutIdentity> {
+        CheckoutIdentity::observe(&self.root, &self.checkout).ok()
+    }
+
+    pub fn into_plan_folder(self, create: bool) -> Result<PlanFolder, FileError> {
+        self.verify()?;
+        let held = OwnedFd::from(self.checkout.try_clone()?);
+        if create {
+            let gobby = Target::below(&held, Path::new(".gobby"))
+                .and_then(Target::directory)
+                .map_err(|error| path_error(error, &self.root.join(".gobby")))?;
+            match fs::mkdirat(&gobby, "plans", Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(error) => return Err(io::Error::from(error).into()),
+            }
+        }
+        let plans = Target::below(&held, Path::new(PLAN_FOLDER))
+            .and_then(Target::directory)
+            .map_err(|error| path_error(error, &self.root.join(PLAN_FOLDER)))?;
+        Ok(PlanFolder {
+            root: self.root,
+            project_id: self.project_id,
+            checkout: self.checkout,
+            plans,
+            metadata: self.metadata,
+        })
+    }
+}
+
+impl PlanFolder {
+    /// Hold the project's metadata guard and open its plan folder without following links.
+    pub fn open(root: PathBuf, project_id: &str) -> Result<Self, FileError> {
+        PlanCheckout::open(root, project_id)?.into_plan_folder(false)
     }
 
     pub fn verify_project(&self, project_id: &str) -> Result<(), FileError> {
@@ -150,16 +230,7 @@ impl PlanFolder {
     /// Read a review citation beneath the same held checkout without following links.
     pub fn read_review_source(&self, relative: &Path) -> Result<Vec<u8>, FileError> {
         self.verify_folder()?;
-        let checkout = OwnedFd::from(self.checkout.try_clone()?);
-        let file = Target::below(&checkout, relative)
-            .and_then(Target::open_file)
-            .map_err(|error| path_error(error, &self.root.join(relative)))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_PLAN_BYTES {
-            return Err(FileError::Limit);
-        }
-        Ok(bytes)
+        read_checkout_source(&self.checkout, &self.root, relative)
     }
 
     /// Verify that a plan can be opened through the guard without reading its contents.
@@ -361,10 +432,14 @@ impl PlanFolder {
         plan: &Path,
         plan_bytes: &[u8],
     ) -> Result<(), FileError> {
-        self.verify_source(plan, plan_bytes)?;
+        if self.read_review_source(plan)?.as_slice() != plan_bytes {
+            return Err(FileError::Changed);
+        }
         let (parent, name) = self.parent(path, true)?;
         let staged = StagedFile::new(parent, bytes, Mode::from_raw_mode(0o600))?;
-        self.verify_source(plan, plan_bytes)?;
+        if self.read_review_source(plan)?.as_slice() != plan_bytes {
+            return Err(FileError::Changed);
+        }
         if self.optional(path)?.as_deref() != previous {
             return Err(FileError::Changed);
         }
@@ -410,6 +485,19 @@ impl PlanFolder {
         }
         Ok(())
     }
+}
+
+fn read_checkout_source(checkout: &File, root: &Path, path: &Path) -> Result<Vec<u8>, FileError> {
+    let checkout = OwnedFd::from(checkout.try_clone()?);
+    let file = Target::below(&checkout, path)
+        .and_then(Target::open_file)
+        .map_err(|error| path_error(error, &root.join(path)))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PLAN_BYTES {
+        return Err(FileError::Limit);
+    }
+    Ok(bytes)
 }
 
 pub struct StagedPlan {
