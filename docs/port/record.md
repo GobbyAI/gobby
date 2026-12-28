@@ -5501,6 +5501,8 @@ Before switching `wait_for_output` to its native route, recheck the caller's aut
 
 <!-- gport:kept debt:MCP-FLIP -->
 Before setting the memory family to Native, finish or abort any pending embedding switch. After the memory activation, keep switch start and resume paused in both Python and Rust until native serving first acknowledges the joint memory and tool projection. Legacy fill checks the durable switch state and bare collection aliases before each write. If a switch starts anyway and the first bare-to-alias flip overlaps a write already in flight, that batch can leave old-model vectors in the new collection. The source rows remain intact. Rebuild the affected projection to repair it.
+
+Before enabling the native cached-tool writer, use the Qdrant configuration from the same epoch as its serving lease and bound concurrent writes. Each writer holds a project fence connection while using ordinary pool connections. Retry writes refused for lack of admission. While the switch journal names a different embedding model for the staged tool collection, the writer refuses the write to every target, including the primary. Before allowing native model switches with this writer active, the Wave 5 caller must retry those refusals after the switch, or the writer must generate embeddings for each target's model.
 <!-- gport:end debt:MCP-FLIP -->
 
 ### CP-WAVE5-REVIEW: Checkpoint review: Stage 2 wave 5 (single-owner switches and the MCP flip)
