@@ -26,7 +26,7 @@ use tokio::{net::TcpListener, time::timeout};
 use uuid::Uuid;
 
 use super::serving_owner::with_hub;
-use crate::family_start::{PrepareInputs, prepare};
+use crate::family_start::{ActiveConfigSource, PrepareInputs, prepare};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::{ServeDeps, TemplatesHome, registry_with_broker};
 use crate::serve::ai;
@@ -179,8 +179,11 @@ impl MergeResolver for ExplicitResolver {
 fn serial_db_merge_uses_ai_installed_after_registry_creation() -> Result<()> {
     let repo = divergent_checkout()?;
     with_hub(async |pool, machine| {
-        let resolved = merge_start(pool, machine, repo.path(), None).await.unwrap();
-        assert_eq!(resolved.trim(), MODEL_ANSWER);
+        let (reply, resolved) = merge_start(pool, machine, repo.path(), true, None)
+            .await
+            .unwrap();
+        assert_full_file_reply(&reply);
+        assert_eq!(resolved.as_deref().map(str::trim), Some(MODEL_ANSWER));
     });
     Ok(())
 }
@@ -189,20 +192,49 @@ fn serial_db_merge_uses_ai_installed_after_registry_creation() -> Result<()> {
 fn serial_db_merge_keeps_an_explicit_resolver_over_late_ai() -> Result<()> {
     let repo = divergent_checkout()?;
     with_hub(async |pool, machine| {
-        let resolved = merge_start(pool, machine, repo.path(), Some(Arc::new(ExplicitResolver)))
-            .await
-            .unwrap();
-        assert_eq!(resolved.trim(), OVERRIDE_ANSWER);
+        let (reply, resolved) = merge_start(
+            pool,
+            machine,
+            repo.path(),
+            true,
+            Some(Arc::new(ExplicitResolver)),
+        )
+        .await
+        .unwrap();
+        assert_full_file_reply(&reply);
+        assert_eq!(resolved.as_deref().map(str::trim), Some(OVERRIDE_ANSWER));
     });
     Ok(())
+}
+
+#[test]
+fn serial_db_merge_requests_human_review_without_ai_or_explicit_resolver() -> Result<()> {
+    let repo = divergent_checkout()?;
+    with_hub(async |pool, machine| {
+        let (reply, resolved) = merge_start(pool, machine, repo.path(), false, None)
+            .await
+            .unwrap();
+        assert_eq!(reply["tier"], "human_review", "{reply}");
+        assert_eq!(reply["needs_human_review"], true, "{reply}");
+        assert_eq!(reply["resolved_files"], json!([]));
+        assert!(resolved.is_none());
+    });
+    Ok(())
+}
+
+fn assert_full_file_reply(reply: &Value) {
+    assert_eq!(reply["tier"], "full_file_ai", "{reply}");
+    assert_eq!(reply["needs_human_review"], false, "{reply}");
+    assert_eq!(reply["resolved_files"], json!(["conflict.txt"]));
 }
 
 async fn merge_start(
     pool: Arc<Pool>,
     machine: Uuid,
     repo: &Path,
+    install_ai: bool,
     resolver: Option<Arc<dyn MergeResolver>>,
-) -> Result<String> {
+) -> Result<(Value, Option<String>)> {
     let home = tempfile::tempdir()?;
     let home = home.path().canonicalize()?;
     fs::write(home.join("machine_id"), machine.to_string())?;
@@ -215,7 +247,14 @@ async fn merge_start(
         extensions.insert(resolver);
     }
     let registry = registry(&pool, &home, &mut extensions)?;
-    let source = ai::install_native(&mut extensions, &pool, &home, Some(&machine.to_string()))?;
+    let source = if install_ai {
+        ai::install_native(&mut extensions, &pool, &home, Some(&machine.to_string()))?
+    } else {
+        Arc::new(ActiveConfigSource {
+            pool: Arc::clone(&pool),
+            token: deployment_token(&home),
+        })
+    };
     let context = start(&pool, &home, extensions, source).await?;
     assert_eq!(
         context.config_epoch().revision,
@@ -246,11 +285,8 @@ async fn merge_start(
             }
         }))
         .await??;
-    assert_eq!(reply["tier"], "full_file_ai", "{reply}");
-    assert_eq!(reply["needs_human_review"], false, "{reply}");
-    assert_eq!(reply["resolved_files"], json!(["conflict.txt"]));
     let resolution = Uuid::parse_str(reply["resolution_id"].as_str().context("resolution ID")?)?;
-    Ok(pool
+    let resolved = pool
         .get()
         .await?
         .query_one(
@@ -258,7 +294,8 @@ async fn merge_start(
             &[&resolution],
         )
         .await?
-        .get(0))
+        .get(0);
+    Ok((reply, resolved))
 }
 
 async fn seed_merge(

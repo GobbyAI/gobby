@@ -187,6 +187,7 @@ async fn prepare_from(
     #[cfg(unix)]
     let parts = crate::serve::install_mcp_runtime(parts).await;
     let ctx = FamilyContext::new(parts);
+    crate::mcp::registry_hook::bind_tool_ai(&ctx);
     #[cfg(unix)]
     bind_terminal_transcripts(&ctx);
     #[cfg(not(unix))]

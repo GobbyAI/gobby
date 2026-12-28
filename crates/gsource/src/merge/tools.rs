@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::Pool;
@@ -19,7 +19,7 @@ pub trait MergeResolver: Send + Sync {
 pub struct MergeFamily {
     pool: Arc<Pool>,
     machine: Option<Uuid>,
-    resolver: Option<Arc<dyn MergeResolver>>,
+    resolver: Arc<OnceLock<Arc<dyn MergeResolver>>>,
 }
 
 impl MergeFamily {
@@ -27,6 +27,19 @@ impl MergeFamily {
         pool: Arc<Pool>,
         machine: Option<Uuid>,
         resolver: Option<Arc<dyn MergeResolver>>,
+    ) -> Self {
+        Self::with_resolver_slot(
+            pool,
+            machine,
+            Arc::new(resolver.map(OnceLock::from).unwrap_or_default()),
+        )
+    }
+
+    /// Read the selected resolver from a slot that daemon startup may fill after composition.
+    pub fn with_resolver_slot(
+        pool: Arc<Pool>,
+        machine: Option<Uuid>,
+        resolver: Arc<OnceLock<Arc<dyn MergeResolver>>>,
     ) -> Self {
         Self {
             pool,
@@ -196,7 +209,7 @@ impl MergeFamily {
                         .unwrap_or(&base),
                     args["strategy"].as_str().unwrap_or("auto"),
                     Some(&owner),
-                    self.resolver.as_deref(),
+                    self.resolver.get().map(Arc::as_ref),
                 )
                 .await
             }
@@ -212,8 +225,14 @@ impl MergeFamily {
             }
             "merge_abort" => operation::abort(&self.pool, &root, id, Some(&owner)).await,
             "merge_resolve" => {
-                resolution::resolve(&self.pool, &root, &owner, args, self.resolver.as_deref())
-                    .await?
+                resolution::resolve(
+                    &self.pool,
+                    &root,
+                    &owner,
+                    args,
+                    self.resolver.get().map(Arc::as_ref),
+                )
+                .await?
             }
             "merge_apply" => resolution::apply(&self.pool, &root, &owner, id).await?,
             _ => landscape::run(&self.pool, &root, &owner, worktree, tool, args).await?,
