@@ -247,7 +247,7 @@ fn run_owned_refusal_locks_terminal_before_admitting_session() -> anyhow::Result
             let (pane_locked, ()) = with_session_held(&store.pool, row.id, TERMINAL, clear).await?;
             assert_eq!(
                 binding_snapshot(&store).await?,
-                (Some(row.id), stored_context())
+                (Some(row.id), cleared_context())
             );
             assert!(
                 pane_locked,
