@@ -111,9 +111,16 @@ case "$1" in
             /bin/cat "$GOBBY_HOME/proof-refusal" >&2
             exit 1
         fi
+        if test -f "$GOBBY_HOME/cold-start"; then
+            test "$2" = --local-only && test "$3" = --checkout || exit 93
+            : > "$GOBBY_HOME/local-proof"
+        fi
         ;;
     managed-services)
         if test "$2" = start; then
+            if test -f "$GOBBY_HOME/cold-start"; then
+                test -f "$GOBBY_HOME/local-proof" || exit 94
+            fi
             : > "$GOBBY_HOME/services-started"
         fi
         printf '{{"outcome":"skipped","detail":"fixture services"}}\n'
@@ -127,7 +134,14 @@ case "$1" in
         fi
         ;;
     serve)
+        if test -f "$GOBBY_HOME/cold-start"; then
+            test -f "$GOBBY_HOME/services-started" || exit 95
+        fi
         : > "$GOBBY_HOME/serve-entered"
+        if test -f "$GOBBY_HOME/simulated-schema-mismatch"; then
+            printf 'Hub schema version mismatch; refusing startup\n'
+            exit 1
+        fi
         if test "${{GOBBY_BACKEND_COMMAND+x}}" = x; then
             printf 'legacy command leaked into child\n'
             exit 92
@@ -441,6 +455,70 @@ esac
             actual.stderr
         );
         assert!(fixture.path("status-read").is_file());
+        Ok(())
+    }
+
+    async fn cold_start_fixture() -> Result<(FakeDaemon, TcpListener, StdListener)> {
+        let mut fixture = FakeDaemon::new()?;
+        let (listener, _) = fixture.front_door().await?;
+        let unavailable_hub = StdListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        unavailable_hub.set_nonblocking(true)?;
+        let path = fixture.path("bootstrap.yaml");
+        let port = listener.local_addr()?.port();
+        let hub = unavailable_hub.local_addr()?;
+        bootstrap(
+            &path,
+            &format!("daemon_port: {port}\ndatabase_url: postgresql://{hub}/fixture\n"),
+            0o600,
+        )?;
+        fs::write(fixture.path("cold-start"), [])?;
+        Ok((fixture, listener, unavailable_hub))
+    }
+
+    #[tokio::test]
+    async fn a_cold_start_brings_up_services_before_launch() -> Result<()> {
+        let (fixture, listener, hub) = cold_start_fixture().await?;
+        fs::write(fixture.path("allow-record"), [])?;
+        let actual = timeout(WAIT, async {
+            let start = super::super::start_on_host(&[], &fixture.context, true, |_| Vec::new());
+            tokio::pin!(start);
+            tokio::select! {
+                actual = &mut start => Ok::<_, anyhow::Error>(actual),
+                answered = answer(&listener, true) => {
+                    answered?;
+                    Ok(start.await)
+                }
+            }
+        })
+        .await??;
+        assert_eq!(actual.exit, 0, "{}", actual.stderr);
+        assert!(fixture.path("local-proof").is_file());
+        assert!(fixture.path("services-started").is_file());
+        assert!(fixture.path("status-read").is_file());
+        assert_eq!(hub.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_schema_refusal_follows_managed_service_start() -> Result<()> {
+        let (fixture, _listener, hub) = cold_start_fixture().await?;
+        fs::write(fixture.path("simulated-schema-mismatch"), [])?;
+        let actual = timeout(
+            WAIT,
+            super::super::start_on_host(&[], &fixture.context, true, |_| Vec::new()),
+        )
+        .await?;
+        assert_eq!(actual.exit, 1, "{}", actual.stderr);
+        assert!(
+            actual.stderr.contains("Hub schema version mismatch"),
+            "{}",
+            actual.stderr
+        );
+        assert!(fixture.path("local-proof").is_file());
+        assert!(fixture.path("services-started").is_file());
+        assert!(fixture.path("serve-entered").is_file());
+        assert!(!fixture.path("status-read").exists());
+        assert_eq!(hub.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         Ok(())
     }
 

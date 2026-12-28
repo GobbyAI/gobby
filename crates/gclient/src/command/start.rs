@@ -8,9 +8,18 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
 }
 
 pub(super) async fn start(
+    arguments: &[String],
+    context: &OperatorContext,
+    after_own_stop: bool,
+) -> OperatorOutput {
+    start_on_host(arguments, context, after_own_stop, |_| Vec::new()).await
+}
+
+async fn start_on_host(
     _arguments: &[String],
     _context: &OperatorContext,
     _after_own_stop: bool,
+    _dependency_errors: impl FnOnce(&OperatorContext) -> Vec<String>,
 ) -> OperatorOutput {
     not_ported("start")
 }
