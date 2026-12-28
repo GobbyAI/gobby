@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use gobby_chat::turn_output::{TurnOutput, TurnStreamError};
-use gobby_chat::ws_config::{ChatMode, LiveConfig};
+use gobby_chat::ws_config::{
+    AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
+    PersonaDelivery, WorktreeSelector,
+};
 use gobby_chat::ws_decisions::{DecisionError, DecisionHost, DecisionOutcome, DecisionRequest};
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_chat::ws_turn::{
@@ -63,6 +66,8 @@ struct Ran {
 struct Host {
     pool: OnceLock<Arc<Pool>>,
     ran: Mutex<Vec<Ran>>,
+    /// The session and mode of every stored mode.
+    modes: Mutex<Vec<(String, &'static str)>>,
     ended: Mutex<Vec<String>>,
     /// The sessions whose waiting turn was dropped.
     stopped: Mutex<Vec<String>>,
@@ -237,6 +242,68 @@ impl DecisionHost for Host {
     ) -> BoxFut<'a, Result<DecisionOutcome, DecisionError>> {
         self.decided.store(true, Ordering::SeqCst);
         Box::pin(async { Ok(DecisionOutcome::NotPending) })
+    }
+}
+
+fn not_in_fixture() -> ConfigError {
+    ConfigError {
+        code: "FIXTURE",
+        message: "the fixture only stores modes".into(),
+    }
+}
+
+/// A turn stores its configured mode before the agent runs. Nothing else is configured here.
+impl ConfigHost for Host {
+    fn attached<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<AttachedConfig>, ConfigError>> {
+        Box::pin(async { Err(not_in_fixture()) })
+    }
+
+    fn worktree<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: Option<&'a str>,
+        _: WorktreeSelector<'a>,
+    ) -> BoxFut<'a, Result<ConfigWorktree, ConfigError>> {
+        Box::pin(async { Err(not_in_fixture()) })
+    }
+
+    fn validate_agent<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), ConfigError>> {
+        Box::pin(async { Err(not_in_fixture()) })
+    }
+
+    fn apply<'a>(
+        &'a self,
+        _: &'a Caller,
+        effect: ConfigEffect<'a>,
+    ) -> BoxFut<'a, Result<(), ConfigError>> {
+        Box::pin(async move {
+            let ConfigEffect::PersistModeVariables { session_id, mode } = effect else {
+                return Err(not_in_fixture());
+            };
+            let stored = (session_id.to_owned(), mode.as_str());
+            self.modes.lock().unwrap().push(stored);
+            Ok(())
+        })
+    }
+
+    fn dispatch_persona<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, PersonaDelivery> {
+        Box::pin(async { PersonaDelivery::Failed })
     }
 }
 

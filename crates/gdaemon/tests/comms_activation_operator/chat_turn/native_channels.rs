@@ -219,7 +219,7 @@ async fn fixture(
     adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
 ) -> Result<(Native, Arc<Host>)> {
     let host = Arc::new(Host::default());
-    let runtime = Arc::new(ChatRuntime::default().with_turn_host(host.clone()));
+    let runtime = Arc::new(ChatRuntime::with_config_host(host.clone()).with_turn_host(host.clone()));
     let native = chatting_with_adapters(runtime, adapters).await?;
     host.pool
         .set(native.rig.pool.clone())
