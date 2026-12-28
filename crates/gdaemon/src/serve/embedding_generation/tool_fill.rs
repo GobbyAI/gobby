@@ -154,11 +154,13 @@ impl ToolEmbeddingFill {
         self.running()
             .entry(project)
             .or_insert_with(|| {
-                let running = RunningFill {
-                    owner: Arc::clone(self),
-                    project,
-                };
-                let task = tokio::spawn(async move { running.owner.run(project).await });
+                let owner = Arc::clone(self);
+                // A runtime that is ending drops the task inside `spawn`, under this lock.
+                // The guard locks too, so only a task that runs may create it.
+                let task = tokio::spawn(async move {
+                    let running = RunningFill { owner, project };
+                    running.owner.run(project).await
+                });
                 async move { task.await.unwrap_or(Err(FillError::Unavailable)) }
                     .boxed()
                     .shared()
