@@ -464,6 +464,64 @@ fn plans_registry_registers_checkout_root_files_with_legacy_metadata() -> Result
 }
 
 #[test]
+fn plans_registry_manages_implementation_plans_outside_the_managed_folder() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("create_plan_ok")?;
+    let project = case["invocation"]["arguments"]["project"]
+        .as_str()
+        .context("fixture project")?;
+    let fixture = Fixture::seed(&hub.harness, project, &case)?;
+    let source = "docs/task-1-synthetic.md";
+    let file = fixture.root().join(source);
+    fs::create_dir(fixture.root().join("docs"))?;
+    fs::copy(fixture.root().join(FILE), &file)?;
+    let call = |tool, args| {
+        hub.runtime
+            .block_on(registry.call(SERVER, tool, fixture.context.clone(), args))
+    };
+    let created = call(
+        "create_plan",
+        json!({"plan_id": PLAN, "plan_path": source, "root_task_ref": "#1"}),
+    )?;
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["plan"]["plan_path"], source);
+
+    let edited = fs::read_to_string(&file)?.replace("Body.", "Updated deliverable.");
+    fs::write(&file, &edited)?;
+    let selector = json!({"plan_id": PLAN});
+    let updated = call("update_plan_hash", selector.clone())?;
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert_ne!(updated["plan"]["plan_hash"], created["plan"]["plan_hash"]);
+    let regenerated = call("regenerate_coverage_manifest", selector.clone())?;
+    let manifest = PathBuf::from(
+        regenerated["manifest_path"]
+            .as_str()
+            .with_context(|| format!("regenerate coverage: {regenerated}"))?,
+    );
+    assert!(manifest.starts_with(fixture.root().join(COVERAGE)));
+    assert!(manifest.is_file());
+
+    let archived = call("archive_plan", selector.clone())?;
+    assert_eq!(archived["ok"], true, "{archived}");
+    let destination = ".gobby/plans/completed/docs/task-1-synthetic.md";
+    assert_eq!(archived["plan"]["plan_path"], destination);
+    assert_eq!(archived["plan"]["state"], "archived");
+    assert_eq!(
+        fs::read_to_string(fixture.root().join(destination))?,
+        edited
+    );
+    assert!(!file.exists());
+    assert!(!manifest.exists());
+    // An indeterminate commit can leave the original hard link until the retry.
+    fs::hard_link(fixture.root().join(destination), &file)?;
+    assert_eq!(call("archive_plan", selector)?, archived);
+    assert!(!file.exists());
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
 fn plans_registry_validates_checkout_root_with_standard_and_expansion_modes() -> Result<()> {
     let hub = Hub::open()?;
     let registry = hub.registry(2, false)?;
