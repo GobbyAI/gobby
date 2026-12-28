@@ -101,9 +101,8 @@ pub async fn clear_history_in(
     .await?;
     let attachments = tx
         .query(
-            "SELECT id FROM chat_attachments WHERE project_id = $2
-           AND (target_session_id IS NULL OR target_session_id = $3)
-           AND (conversation_id = $1 OR (conversation_id IS NULL AND target_session_id = $3))",
+            "SELECT id FROM chat_attachments WHERE conversation_id = $1 AND project_id = $2
+             AND (target_session_id IS NULL OR target_session_id = $3)",
             &[&conversation, &project, &session],
         )
         .await?;

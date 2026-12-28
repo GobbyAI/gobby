@@ -398,7 +398,7 @@ impl HostPorts for StoredPorts {
                 for id in attachments {
                     let scope = CleanupScope::Clear {
                         conversation_id: &conversation_id,
-                        target_session_id: Some(owner.session),
+                        target_session_id: None,
                     };
                     if remove_owned_attachment(&attachment_owner, id, owner.project, scope).await.is_err() {
                         tracing::warn!(attachment_id = %id, "Chat clear could not remove an attachment");

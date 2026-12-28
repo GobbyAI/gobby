@@ -19,6 +19,7 @@ use gobby_core::family::websocket::{
 };
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::route_family::BoxFut;
+use gobby_projects::attachments::repository::published_record;
 use serde_json::{Map, Value, json};
 use tower_service::Service;
 
@@ -232,6 +233,23 @@ fn websocket_clear_removes_stored_messages_before_marker_consumption() -> Result
         store_answer(&pool, &other, "other answer").await?;
         let (attachment, path) = chat.attachment(&pool, conversation, PROJECT).await?;
         let (_, other_path) = chat.attachment(&pool, &other, OTHER_PROJECT).await?;
+        let (terminal_attachment, terminal_path) =
+            chat.attachment(&pool, conversation, PROJECT).await?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE chat_attachments SET conversation_id = NULL, target_session_id = $2,
+                     bound_at = clock_timestamp() WHERE id = $1",
+                &[&terminal_attachment, &CHAT],
+            )
+            .await?;
+        let terminal_record = published_record(&pool, terminal_attachment)
+            .await?
+            .context("watched-terminal attachment must be visible before clear")?;
+        let terminal_binding: Value = serde_json::from_str(&terminal_record)?;
+        assert_eq!(terminal_binding["target_session_id"], CHAT.to_string());
+        assert!(terminal_binding["conversation_id"].is_null());
+        assert!(terminal_binding["message_id"].is_null());
         pool.get()
             .await?
             .execute(
@@ -290,6 +308,13 @@ fn websocket_clear_removes_stored_messages_before_marker_consumption() -> Result
         assert_eq!(history(&pool, &other, 0, 10).await?.messages.len(), 1);
         assert!(!path.try_exists()?);
         assert_eq!(fs::read_to_string(other_path)?, "fixture");
+        assert_eq!(fs::read_to_string(terminal_path)?, "fixture");
+        assert_eq!(
+            published_record(&pool, terminal_attachment)
+                .await?
+                .as_deref(),
+            Some(terminal_record.as_str())
+        );
         let client = pool.get().await?;
         assert!(
             client
