@@ -1157,16 +1157,67 @@ async fn launch_prompt_pastes_nothing_when_promotion_loses_its_reservation() -> 
     Ok(())
 }
 
+struct UnexpectedDispatch;
+
+impl VerifiedWriteGuard for UnexpectedDispatch {
+    fn allows<'a>(&'a self, _: &'a Terminal, _: VerifiedWrite) -> BoxFut<'a, bool> {
+        panic!("the launch latch must refuse the writer before dispatch");
+    }
+}
+
+#[tokio::test]
+async fn launch_prompt_latch_refuses_composer_wipe_without_disturbing_the_draft() -> Result<()> {
+    let (rig, _lease) = launch_rig().await?;
+    let launch = target(&rig, 796).await?;
+    let terminal = launch.terminal_id.context("reserved terminal")?;
+    let draft = "operator draft";
+    *rig.pane.frame.lock().unwrap() = Some(draft.to_owned());
+    let unresolved = async || -> Result<Value> {
+        Ok(rig
+            .pane
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT unresolved_writes FROM terminals WHERE id=$1",
+                &[&terminal],
+            )
+            .await?
+            .get(0))
+    };
+    let before = unresolved().await?;
+    let action = format!("launch:{}", launch.attempt_id);
+    assert!(before.get(action.as_str()).is_some());
+    let coordinator = &rig
+        .published
+        .as_ref()
+        .context("published route")?
+        .coordinator;
+    let lease = coordinator.lock_verified_submit(terminal).await;
+    let result = lease
+        .wipe_composer(
+            &VerifiedSubmitRequest {
+                terminal_id: terminal,
+                action_key: "continuation-wipe".into(),
+                idempotency_key: "continuation-wipe".into(),
+                text: "/continue".into(),
+            },
+            &*rig.pane,
+            &UnexpectedDispatch,
+            DRAFT_CHECK_LIMIT,
+            Duration::from_millis(10),
+        )
+        .await;
+
+    assert!(matches!(result, Err(Refusal::Write(error)) if error.code == "launch_prompt_pending"));
+    assert!(rig.pane.writes().is_empty());
+    assert_eq!(rig.pane.frame.lock().unwrap().as_deref(), Some(draft));
+    assert_eq!(unresolved().await?, before);
+    Ok(())
+}
+
 #[tokio::test]
 async fn launch_prompt_latch_refuses_daemon_writers_and_allows_operator_input() -> Result<()> {
-    struct UnexpectedDispatch;
-
-    impl VerifiedWriteGuard for UnexpectedDispatch {
-        fn allows<'a>(&'a self, _: &'a Terminal, _: VerifiedWrite) -> BoxFut<'a, bool> {
-            panic!("the launch latch must refuse the writer before dispatch");
-        }
-    }
-
     let (rig, _lease) = launch_rig().await?;
     let reserved = target(&rig, 795)
         .await?
