@@ -650,6 +650,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `session_lifecycle.transcript_archive_dir` | `string or null` | `null` | — or null | live | public | Directory for gzip-compressed transcript backups; unset uses <GOBBY_HOME>/session_transcripts |
 | `session_lifecycle.transcript_processing_batch_size` | `integer` | `10` | — | live | public | Maximum sessions to process per batch |
 | `session_lifecycle.transcript_processing_interval_minutes` | `integer` | `5` | — | live | public | How often to process pending transcripts (minutes) |
+| `session_lifecycle.wake_replay_delay.max_seconds` | `integer` | `240` | ≥ `1`, ≤ `4294967295` | live | public | — |
+| `session_lifecycle.wake_replay_delay.min_seconds` | `integer` | `15` | ≥ `1`, ≤ `4294967295` | live | public | — |
 | `session_lifecycle.workflow_audit_retention_days` | `integer` | `7` | — | live | public | Days to retain workflow audit rows before maintenance prunes them |
 
 ### session_summary

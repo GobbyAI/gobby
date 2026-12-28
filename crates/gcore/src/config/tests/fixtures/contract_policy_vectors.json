@@ -3620,6 +3620,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "session_lifecycle.wake_replay_delay.max_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "session_lifecycle.wake_replay_delay.min_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "session_lifecycle.workflow_audit_retention_days",
       "public": "plain",
       "removed": false
