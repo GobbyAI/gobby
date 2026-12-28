@@ -16,10 +16,10 @@ use gobby_sessions::mutate::StatusSink;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::natives::NativeContext;
+use super::natives::{NativeContext, NativeEntry};
 use super::run_lease::RunLease;
-use super::unhealthy_agents::{SweepOwners, active_terminals, held_terminals, sweep_owners};
-use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop};
+use super::unhealthy_agents::{self, SweepOwners, active_terminals, held_terminals, sweep_owners};
+use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop, agent_monitor, claim_sweep};
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::nodes::agents::sandbox::reaper::SandboxReaper;
@@ -32,11 +32,20 @@ const LIVE_PENDING_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const STILL_TERMINAL: &str = "SELECT id FROM agent_runs WHERE id = $1 AND machine_id = $2
                             AND status IN ('timeout', 'error') FOR UPDATE";
 
-pub(super) fn cut_active(_id: &str, _context: &NativeContext<'_>) -> bool {
+pub(super) const ENTRY: NativeEntry = NativeEntry::existing(
+    agent_monitor::GROUP,
+    STEP,
+    Some(claim_sweep::RUN_RECOVERY_FAMILY),
+    false,
+    step,
+)
+.cut(unhealthy_agents::CUT, cut_active);
+
+fn cut_active(_id: &str, _context: &NativeContext<'_>) -> bool {
     false
 }
 
-pub(super) fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
+fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     let missing = |what: &str| io::Error::other(format!("the stale run sweep requires {what}"));
     let fence = context.fence.ok_or_else(|| missing("a lease fence"))?;
     let family = context.family.ok_or_else(|| missing("a family context"))?;
