@@ -1,14 +1,14 @@
 use std::collections::BTreeSet;
 
 use super::{HUB_BOOTSTRAP, NODE_BOOTSTRAP, SegmentSpec, lease_home, unused};
-use crate::periodic::natives::{NATIVE_STEPS, NativeEntry};
+use crate::periodic::natives::{NativeEntry, registered};
 
 const JOB: &str = "remote-run-reconcile";
 const MONITOR: &str = "agent-monitor";
 const WORKER_OWNER: &str = "unhealthy-agents";
 
 fn registration() -> &'static NativeEntry {
-    let mut entries = NATIVE_STEPS.iter().filter(|entry| entry.step == JOB);
+    let mut entries = registered().filter(|entry| entry.step == JOB);
     let entry = entries
         .next()
         .expect("one native remote reconcile registration");
@@ -34,10 +34,7 @@ fn remote_reconcile_registration_is_hub_only_and_dormant_until_wave_five() {
 #[test]
 fn remote_reconcile_defaults_leave_the_existing_worker_owner_alone() {
     let entry = registration();
-    let families: BTreeSet<_> = NATIVE_STEPS
-        .iter()
-        .filter_map(|entry| entry.family)
-        .collect();
+    let families: BTreeSet<_> = registered().filter_map(|entry| entry.family).collect();
     for mode in [HUB_BOOTSTRAP, NODE_BOOTSTRAP] {
         let home = lease_home(mode);
         let (registry, _) =
