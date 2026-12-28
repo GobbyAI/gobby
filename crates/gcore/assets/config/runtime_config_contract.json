@@ -5567,6 +5567,28 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 240,
+      "key": "session_lifecycle.wake_replay_delay.max_seconds",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 15,
+      "key": "session_lifecycle.wake_replay_delay.min_seconds",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 7,
       "description": "Days to retain workflow audit rows before maintenance prunes them",
       "key": "session_lifecycle.workflow_audit_retention_days",
