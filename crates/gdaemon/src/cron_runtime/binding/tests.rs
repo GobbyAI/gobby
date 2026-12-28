@@ -284,7 +284,15 @@ async fn a_user_prune_claim_records_skipped_when_the_bound_step_is_busy() -> Res
     )
     .await?;
     let (_worker, exchange) = watch::channel(None);
-    let (lease, _) = recovered_lease(machine, worker_binding(&fixture, exchange)).await?;
+    let (finished, mut completions) = mpsc::unbounded_channel();
+    let mut binding = worker_binding(&fixture, exchange);
+    binding.emit = Box::new(move |run_id| {
+        let finished = finished.clone();
+        Box::pin(async move {
+            let _ = finished.send(run_id);
+        })
+    });
+    let (lease, _) = recovered_lease(machine, binding).await?;
     let registry = Registry::new(CronRuntime::group_specs(true));
     let spec = registered()
         .find(|entry| entry.step == prune::STEP)
@@ -303,19 +311,14 @@ async fn a_user_prune_claim_records_skipped_when_the_bound_step_is_busy() -> Res
         anyhow::bail!("expected a user prune claim");
     };
     let id = claim.run.id.parse()?;
-    let status = timeout(LEASE_LOSS_BOUND, async {
-        loop {
-            let run = Runs::get(db, project, id)
-                .await?
-                .context("user prune run")?;
-            if !matches!(run.status, RunStatus::Pending | RunStatus::Running) {
-                return Ok::<_, anyhow::Error>(run.status);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
-    assert_eq!(status, RunStatus::Skipped);
+    assert_eq!(
+        timeout(LEASE_LOSS_BOUND, completions.recv()).await?,
+        Some(id)
+    );
+    let run = Runs::get(db, project, id)
+        .await?
+        .context("user prune run")?;
+    assert_eq!(run.status, RunStatus::Skipped);
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
     lease.stop(LEASE_LOSS_BOUND).await;
     Ok(())
