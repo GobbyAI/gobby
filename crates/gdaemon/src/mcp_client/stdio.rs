@@ -84,16 +84,14 @@ fn prepare_with_log(
     prepare: impl FnOnce() -> io::Result<Prepared>,
 ) -> io::Result<(Prepared, StdioSpec)> {
     use std::os::unix::fs::MetadataExt as _;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, PoisonError};
 
     use rustix::fs::OFlags;
 
     use super::launch_files::{LaunchDirectory, publish_private_file};
 
     static SERVER_LOG: Mutex<()> = Mutex::new(());
-    let _guard = SERVER_LOG
-        .lock()
-        .map_err(|_| io::Error::other("stdio log admission unavailable"))?;
+    let _guard = SERVER_LOG.lock().unwrap_or_else(PoisonError::into_inner);
     let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(refused());
