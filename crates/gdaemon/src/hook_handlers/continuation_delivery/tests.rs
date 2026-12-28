@@ -26,6 +26,8 @@ use uuid::Uuid;
 use super::super::compact_continuation::ContinuationError;
 use super::*;
 
+mod compact_controls;
+
 const SESSION: Uuid = Uuid::from_u128(1);
 const PROMPT: &str = "Read your compact handoff and continue.";
 const COMMAND: &str = "/compact exact fixture guidance";

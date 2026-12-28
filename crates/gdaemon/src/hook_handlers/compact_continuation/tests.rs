@@ -529,6 +529,108 @@ async fn seed_compact_attempt(fixture: &Fixture) -> anyhow::Result<String> {
 }
 
 #[test]
+fn shutdown_during_compact_preparation_keeps_attempt_reclaimable() -> anyhow::Result<()> {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_sessions::handoff_dispatch::{
+        ClaimSite, RecoveredCompact, claim_staged_compact, inspect_reclaimed_compact,
+    };
+    use gobby_terminals::family::{RouteLatch, WsRoutes};
+    use tokio::sync::Notify;
+
+    use crate::hook_handoff_delivery::{
+        ContinuationTarget, Owner as DeliveryOwner, StagedDelivery,
+        boundary::BoundaryBinding,
+        command::{CompactComposer, InterruptFailure, Renewal, Submission},
+    };
+
+    #[derive(Default)]
+    struct Preparing {
+        started: Notify,
+        stopped: Notify,
+    }
+
+    impl CompactComposer for Arc<Preparing> {
+        fn renew(&self) -> BoxFut<'_, Renewal> {
+            Box::pin(async { Renewal::Renewed })
+        }
+
+        fn has_exact_command<'a>(&'a self, _: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(async { false })
+        }
+
+        fn prepare<'a>(&'a self, _: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(async {
+                self.started.notify_one();
+                self.stopped.notified().await;
+                false
+            })
+        }
+
+        fn preparation_failure(&self) -> Option<InterruptFailure> {
+            Some(InterruptFailure::Unconfirmed)
+        }
+
+        fn wipe(&self) -> BoxFut<'_, bool> {
+            Box::pin(async { panic!("a stopped preparation must never wipe") })
+        }
+
+        fn submit<'a>(&'a self, _: &'a str, _: bool) -> BoxFut<'a, Submission> {
+            Box::pin(async { panic!("a stopped preparation must never submit") })
+        }
+    }
+
+    with_fixture(async move |fixture| {
+        let attempt_id = seed_compact_attempt(&fixture).await?;
+        let latch = RouteLatch::new(RouteBackend::Native, WsRoutes::Registered)?;
+        let owner = DeliveryOwner::bind(&latch).expect("fixture native owner");
+        let composer = Arc::new(Preparing::default());
+        let delivery_composer = composer.clone();
+        assert!(owner.schedule(
+            fixture.pool.clone(),
+            StagedDelivery {
+                binding: BoundaryBinding {
+                    session_id: SESSION,
+                    machine_id: SCOPE.machine_id,
+                    project_id: Some(SCOPE.project_id),
+                    source: "codex".into(),
+                    external_id: SESSION.to_string(),
+                    process: None,
+                },
+                attempt_id: attempt_id.clone(),
+                site: ClaimSite::Stop,
+                composer: async { Some(delivery_composer) },
+                observe_boundary: std::future::pending(),
+                agy_observer: None,
+                codex_readiness: None,
+                continuation_owner: Arc::new(fixture.owner(&Arc::new(Ports::default()))),
+                continuation_target: |_| async { None::<ContinuationTarget> },
+                transcripts: None,
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(5), composer.started.notified()).await?;
+        tokio::join!(biased; owner.stop(), async { composer.stopped.notify_one() });
+
+        let resumed = claim_staged_compact(
+            &fixture.pool,
+            SESSION,
+            &attempt_id,
+            Uuid::new_v4(),
+            ClaimSite::Stop,
+        )
+        .await?
+        .expect("the next daemon can still claim the staged compact");
+        let started = resumed
+            .reclaimed_dispatch_started_at
+            .expect("the previous daemon claimed the attempt");
+        assert!(matches!(
+            inspect_reclaimed_compact(&fixture.pool, &resumed, started, None).await?,
+            RecoveredCompact::Undispatched
+        ));
+        Ok(())
+    })
+}
+
+#[test]
 fn restart_recovers_dead_dispatch_and_unconfirmed_compact_without_a_draft() -> anyhow::Result<()> {
     use gobby_core::bootstrap::RouteBackend;
     use gobby_sessions::handoff_dispatch::{
