@@ -1,0 +1,517 @@
+use std::path::PathBuf;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+use anyhow::Result;
+use gobby_core::postgres::connect_readwrite_without_grant;
+use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_core::{domain_error::DomainError, route_family::BoxFut};
+use gobby_ingress::seams::HandlerError;
+use gobby_sessions::events::StatusEffects;
+use gobby_sessions::processor::{
+    LiveLedger, ProcessorEvent, ProcessorHost, ProcessorSession, QuotaSignal,
+};
+use gobby_test_support::database::start_migrated_run_database;
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use serde_json::json;
+
+use super::*;
+use crate::hook_handlers::compaction::CompactionTarget;
+
+const MACHINE: Uuid = Uuid::from_u128(10);
+const OTHER_MACHINE: Uuid = Uuid::from_u128(11);
+const PROJECT: Uuid = Uuid::from_u128(12);
+const HOST_EPOCH: &str = "liveness-test-host";
+const TERMINAL_PROBE: TerminalProbe<'static> = TerminalProbe::Available {
+    host_epoch: Some(HOST_EPOCH),
+};
+
+#[derive(Default)]
+struct Summaries(Mutex<Vec<Uuid>>);
+
+struct TranscriptHost {
+    root: PathBuf,
+    session: Uuid,
+    transcript: PathBuf,
+}
+
+impl ProcessorHost for TranscriptHost {
+    fn ledger(&self) -> Option<LiveLedger<'_>> {
+        None
+    }
+    fn wall_clock(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+    fn reads_quota(&self, _: &str, _: &QuotaSignal) -> bool {
+        false
+    }
+    fn turn_generation(&self, _: Uuid) -> BoxFut<'_, Result<i64, DomainError>> {
+        Box::pin(async { Ok(0) })
+    }
+    fn observe_quota<'a>(
+        &'a self,
+        _: &'a str,
+        _: String,
+        _: Vec<QuotaSignal>,
+    ) -> BoxFut<'a, Result<(), DomainError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn local_machine(&self) -> Uuid {
+        MACHINE
+    }
+    fn transcript_roots(&self) -> Vec<PathBuf> {
+        vec![self.root.clone()]
+    }
+    fn session(&self, id: Uuid) -> BoxFut<'_, Result<Option<ProcessorSession>, DomainError>> {
+        Box::pin(async move {
+            Ok((id == self.session).then(|| ProcessorSession {
+                machine_id: MACHINE,
+                source: "codex".into(),
+                transcript_path: Some(self.transcript.clone()),
+            }))
+        })
+    }
+    fn observe(&self, _: ProcessorEvent) -> BoxFut<'_, Result<(), DomainError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn sleep(&self, delay: Duration) -> BoxFut<'_, ()> {
+        Box::pin(tokio::time::sleep(delay))
+    }
+}
+
+impl SummaryScheduler for Summaries {
+    fn schedule(&self, target: CompactionTarget) -> Result<(), HandlerError> {
+        self.0.lock().unwrap().push(target.id);
+        Ok(())
+    }
+}
+
+struct Fixture {
+    monitor: Monitor,
+    effects: Arc<Mutex<Vec<StatusEffects>>>,
+    summaries: Arc<Summaries>,
+    database_url: String,
+}
+
+impl Fixture {
+    async fn admin(&self, sql: &'static str) -> Result<()> {
+        let url = self.database_url.clone();
+        tokio::task::spawn_blocking(move || {
+            connect_readwrite_without_grant(&url)?.batch_execute(sql)?;
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn session(
+        &self,
+        id: Uuid,
+        machine: Uuid,
+        status: &str,
+        context: Value,
+    ) -> Result<Candidate> {
+        let row = self
+            .monitor
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num,
+                                   status, session_type, terminal_context)
+             VALUES ($1, $2, $3, 'codex', $4, $5, $6, 'terminal', $7)
+             RETURNING updated_at",
+                &[
+                    &id,
+                    &id.to_string(),
+                    &machine,
+                    &PROJECT,
+                    &(id.as_u128() as i32),
+                    &status,
+                    &context,
+                ],
+            )
+            .await?;
+        Ok(Candidate {
+            id,
+            machine_id: machine,
+            status: status.to_string(),
+            updated_at: row.try_get(0)?,
+            terminal_context: context.as_object().unwrap().clone(),
+        })
+    }
+
+    async fn terminal(&self, id: Uuid, session: Uuid, state: &str, ownership: &str) -> Result<()> {
+        self.monitor
+            .pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                    project_id, session_id, locator, locator_key, host_epoch)
+             VALUES ($1, 'native', $2, $3, $4, $5, $6, $7,
+                     '{\"host_terminal_id\":\"fixture\"}', $4, $8)",
+                &[
+                    &id,
+                    &ownership,
+                    &state,
+                    &id.to_string(),
+                    &MACHINE,
+                    &PROJECT,
+                    &session,
+                    &HOST_EPOCH,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn status(&self, id: Uuid) -> Result<String> {
+        Ok(self
+            .monitor
+            .pool
+            .get()
+            .await?
+            .query_one("SELECT status FROM sessions WHERE id = $1", &[&id])
+            .await?
+            .try_get(0)?)
+    }
+}
+
+fn with_fixture(test: impl AsyncFnOnce(Fixture) -> Result<()>) -> Result<()> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let identity = schema_identity();
+    let database = start_migrated_run_database(
+        &guard,
+        identity.runner_protocol_version,
+        &identity.root_hash,
+        |url| {
+            let mut client = connect_readwrite_without_grant(url)?;
+            SchemaRunner::new(&mut client, "public")?.apply()?;
+            Ok(())
+        },
+    )?;
+    let mut admin = connect_readwrite_without_grant(database.url())?;
+    admin.batch_execute(&format!(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ('00000000-0000-0000-0000-000000000001', 'liveness@example.test', 'Fixture', 'fixture');
+         INSERT INTO machines (id, hostname, owner_user_id) VALUES
+         ('{MACHINE}', 'local', '00000000-0000-0000-0000-000000000001'),
+         ('{OTHER_MACHINE}', 'remote', '00000000-0000-0000-0000-000000000001');
+         INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'liveness-fixture');"
+    ))?;
+    drop(admin);
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 3,
+                    application_name: "gobby-session-liveness-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            let effects = Arc::new(Mutex::new(Vec::new()));
+            let recorded = effects.clone();
+            let summaries = Arc::new(Summaries::default());
+            test(Fixture {
+                monitor: Monitor {
+                    pool: Arc::new(pool),
+                    machine_id: MACHINE,
+                    status_sink: Arc::new(move |effect| recorded.lock().unwrap().push(effect)),
+                    summaries: summaries.clone(),
+                    processor: None,
+                },
+                effects,
+                summaries,
+                database_url: database.url().to_owned(),
+            })
+            .await
+        });
+    database.teardown()?;
+    result
+}
+
+#[test]
+fn liveness_expires_lost_processes_once_and_cleans_their_own_rows() -> Result<()> {
+    with_fixture(async |mut fixture| {
+        let reusable = Uuid::from_u128(20);
+        let external = Uuid::from_u128(21);
+        let reusable_terminal = Uuid::from_u128(22);
+        let external_terminal = Uuid::from_u128(23);
+        let root = tempfile::tempdir()?;
+        let transcript = root.path().join("session.jsonl");
+        let processor = Arc::new(Processor::new(
+            Arc::new(TranscriptHost {
+                root: root.path().into(),
+                session: reusable,
+                transcript: transcript.clone(),
+            }),
+            root.path().join("cache"),
+        ));
+        processor.register(reusable, &transcript, "codex").await?;
+        assert!(processor.state(reusable).is_some());
+        fixture.monitor.processor = Some(processor.clone());
+        for id in [reusable, external] {
+            fixture
+                .session(id, MACHINE, "active", json!({"parent_pid": 321}))
+                .await?;
+        }
+        fixture
+            .terminal(reusable_terminal, reusable, "live", "gobby")
+            .await?;
+        fixture
+            .terminal(external_terminal, external, "live", "external")
+            .await?;
+        let db = fixture.monitor.pool.get().await?;
+        db.execute(
+            "INSERT INTO hook_force_continue_budgets (session_id, execution_num, count)
+             VALUES ($1, 1, 1), ($2, 1, 1)",
+            &[&reusable, &external],
+        )
+        .await?;
+        drop(db);
+
+        for _ in 0..2 {
+            fixture
+                .monitor
+                .poll(TERMINAL_PROBE, |_| Foreground::Ownerless)
+                .await?;
+        }
+        assert_eq!(fixture.status(reusable).await?, "expired");
+        assert_eq!(fixture.status(external).await?, "expired");
+        assert!(processor.state(reusable).is_none());
+        assert_eq!(fixture.effects.lock().unwrap().len(), 2);
+        let mut summarized = fixture.summaries.0.lock().unwrap().clone();
+        summarized.sort_unstable();
+        assert_eq!(summarized, [reusable, external]);
+        let db = fixture.monitor.pool.get().await?;
+        let remaining: i64 = db
+            .query_one("SELECT count(*) FROM hook_force_continue_budgets", &[])
+            .await?
+            .try_get(0)?;
+        assert_eq!(remaining, 0);
+        let reusable = db
+            .query_one(
+                "SELECT state, session_id FROM terminals WHERE id = $1",
+                &[&reusable_terminal],
+            )
+            .await?;
+        assert_eq!(reusable.try_get::<_, String>(0)?, "live");
+        assert_eq!(reusable.try_get::<_, Option<Uuid>>(1)?, None);
+        let external = db
+            .query_one(
+                "SELECT state FROM terminals WHERE id = $1",
+                &[&external_terminal],
+            )
+            .await?;
+        assert_eq!(external.try_get::<_, String>(0)?, "exited");
+        Ok(())
+    })
+}
+
+#[test]
+fn liveness_native_turn_ended_rows_use_only_the_bound_terminal() -> Result<()> {
+    with_fixture(async |fixture| {
+        let exited = Uuid::from_u128(24);
+        let live = Uuid::from_u128(25);
+        let exited_terminal = Uuid::from_u128(26);
+        let live_terminal = Uuid::from_u128(27);
+        for (id, terminal) in [(exited, exited_terminal), (live, live_terminal)] {
+            fixture
+                .session(
+                    id,
+                    MACHINE,
+                    "paused",
+                    json!({"gobby_terminal_id": terminal}),
+                )
+                .await?;
+        }
+        fixture
+            .terminal(exited_terminal, exited, "exited", "gobby")
+            .await?;
+        fixture
+            .terminal(live_terminal, live, "live", "gobby")
+            .await?;
+
+        let foreground =
+            |_: &Map<String, Value>| panic!("turn-ended native rows must use the terminal only");
+        fixture
+            .monitor
+            .poll(TerminalProbe::Unavailable, foreground)
+            .await?;
+        assert_eq!(fixture.status(exited).await?, "paused");
+        fixture
+            .admin("ALTER TABLE terminals RENAME TO hidden_terminals")
+            .await?;
+        let result = fixture.monitor.poll(TERMINAL_PROBE, foreground).await;
+        fixture
+            .admin("ALTER TABLE hidden_terminals RENAME TO terminals")
+            .await?;
+        result?;
+        assert_eq!(fixture.status(exited).await?, "paused");
+        fixture.monitor.poll(TERMINAL_PROBE, foreground).await?;
+        assert_eq!(fixture.status(exited).await?, "expired");
+        assert_eq!(fixture.status(live).await?, "paused");
+        assert_eq!(*fixture.summaries.0.lock().unwrap(), [exited]);
+        Ok(())
+    })
+}
+
+#[test]
+fn liveness_cleanup_error_keeps_expiry_and_remaining_cleanup() -> Result<()> {
+    with_fixture(async |fixture| {
+        let id = Uuid::from_u128(28);
+        let terminal = Uuid::from_u128(29);
+        fixture
+            .session(id, MACHINE, "active", json!({"parent_pid": 321}))
+            .await?;
+        fixture.terminal(terminal, id, "live", "gobby").await?;
+        fixture
+            .admin("ALTER TABLE hook_receipt_effects RENAME TO hidden_effects")
+            .await?;
+        let result = fixture
+            .monitor
+            .poll(TERMINAL_PROBE, |_| Foreground::Ownerless)
+            .await;
+        fixture
+            .admin("ALTER TABLE hidden_effects RENAME TO hook_receipt_effects")
+            .await?;
+        result?;
+
+        assert_eq!(fixture.status(id).await?, "expired");
+        assert_eq!(*fixture.summaries.0.lock().unwrap(), [id]);
+        let row = fixture
+            .monitor
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT state, session_id FROM terminals WHERE id = $1",
+                &[&terminal],
+            )
+            .await?;
+        assert_eq!(row.try_get::<_, String>(0)?, "live");
+        assert_eq!(row.try_get::<_, Option<Uuid>>(1)?, None);
+        Ok(())
+    })
+}
+
+#[test]
+fn liveness_spares_live_unknown_remote_managed_and_changed_sessions() -> Result<()> {
+    with_fixture(async |fixture| {
+        let owned = Uuid::from_u128(31);
+        let unknown = Uuid::from_u128(32);
+        let remote = Uuid::from_u128(33);
+        let managed = Uuid::from_u128(34);
+        let changed = Uuid::from_u128(35);
+        let eligible = Uuid::from_u128(36);
+        let run = Uuid::from_u128(37);
+        for (id, machine, pid) in [
+            (owned, MACHINE, 301),
+            (unknown, MACHINE, 302),
+            (remote, OTHER_MACHINE, 303),
+            (managed, MACHINE, 304),
+            (eligible, MACHINE, 306),
+        ] {
+            fixture
+                .session(id, machine, "active", json!({"parent_pid": pid}))
+                .await?;
+        }
+        let stale = fixture
+            .session(changed, MACHINE, "active", json!({"parent_pid": 305}))
+            .await?;
+        let db = fixture.monitor.pool.get().await?;
+        db.execute(
+            "INSERT INTO agent_runs (id, parent_session_id, machine_id, provider, prompt, status)
+                    VALUES ($1, $2, $3, 'codex', 'fixture', 'pending')",
+            &[&run, &managed, &MACHINE],
+        )
+        .await?;
+        db.execute(
+            "UPDATE sessions SET agent_run_id = $1 WHERE id = $2",
+            &[&run, &managed],
+        )
+        .await?;
+        db.execute(
+            "UPDATE sessions SET updated_at = updated_at + interval '1 second' WHERE id = $1",
+            &[&changed],
+        )
+        .await?;
+        drop(db);
+
+        assert!(
+            !fixture
+                .monitor
+                .check(&stale, TERMINAL_PROBE, |_| Foreground::Ownerless)
+                .await?
+        );
+        fixture
+            .monitor
+            .poll(TERMINAL_PROBE, |context| {
+                match context["parent_pid"].as_u64() {
+                    Some(301 | 305) => Foreground::Owned {
+                        pid: 301,
+                        created_at: 1.0,
+                    },
+                    Some(302) => Foreground::Indeterminate,
+                    Some(306) => Foreground::Ownerless,
+                    pid => panic!("unexpected process probe {pid:?}"),
+                }
+            })
+            .await?;
+        assert_eq!(fixture.status(eligible).await?, "expired");
+        for id in [owned, unknown, remote, managed, changed] {
+            assert_eq!(fixture.status(id).await?, "active", "session {id}");
+        }
+        assert_eq!(*fixture.summaries.0.lock().unwrap(), [eligible]);
+        Ok(())
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn liveness_loop_waits_for_startup_and_stops_with_the_lease() {
+    let ready = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let interval = Duration::from_secs(30);
+    let (stop, stopping) = watch::channel(false);
+    let task = {
+        let ready = ready.clone();
+        let calls = calls.clone();
+        tokio::spawn(async move {
+            poll_loop(
+                interval,
+                || ready.load(Ordering::Relaxed),
+                stopping,
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .await;
+        })
+    };
+    tokio::task::yield_now().await;
+    assert!(
+        !task.is_finished(),
+        "the dormant start must keep the loop waiting"
+    );
+    tokio::time::advance(interval).await;
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    ready.store(true, Ordering::Relaxed);
+    tokio::time::advance(interval).await;
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    tokio::time::advance(interval).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
