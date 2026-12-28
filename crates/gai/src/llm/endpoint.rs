@@ -721,7 +721,7 @@ async fn served_model(
 }
 
 /// `parse_vllm_served_records(...).model_ids()` (local_context_vllm.py:41-49, :86-128).
-fn served_model_ids(catalog: &Value) -> Vec<String> {
+pub(super) fn served_model_ids(catalog: &Value) -> Vec<String> {
     let records = catalog
         .get("data")
         .and_then(Value::as_array)

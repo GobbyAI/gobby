@@ -12,6 +12,7 @@ use gobby_workflows::event::HookEvent;
 use super::super::{BackgroundWaits, Lanes, TurnComposer};
 use crate::hook_handlers::composer::agent_ports::AgentPromptEffects;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
+use crate::hook_handlers::event_time;
 
 /// The agent prompt effects for one delivery, borrowed from the lanes context.
 pub struct PromptEffects<'a> {
@@ -33,11 +34,11 @@ impl AgentPromptEffects for PromptEffects<'_> {
     fn composer_submitted<'a>(
         &'a self,
         binding: WakeBinding<'a>,
-        _event: &'a HookEvent,
+        event: &'a HookEvent,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
         Box::pin(async move {
             self.turns
-                .submitted(binding)
+                .submitted(binding, event_time(event))
                 .await
                 .map_err(|_| failed("Composer submit could not be recorded"))
         })

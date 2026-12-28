@@ -394,15 +394,30 @@ def test_uninstall_agy_removes_only_gobby_entries(
     assert set(_load_json(mcp_file)["mcpServers"]) == {"other"}
 
 
-def test_install_agy_applies_hook_timeout_seconds_to_both_layouts(
+@pytest.mark.parametrize(
+    ("provider_timeout", "margin", "tool_timeout"),
+    [(120, 30, 360), (150, 0.5, 301), (150, 300, 900), (900, 30, 900)],
+)
+def test_install_agy_gives_only_tools_the_longer_hold_limit(
     project_path: Path,
     agy_env: Path,
+    provider_timeout: int,
+    margin: float,
+    tool_timeout: int,
 ) -> None:
-    result = install_agy(project_path, mode="global", hook_timeout_seconds=150)
+    result = install_agy(
+        project_path,
+        mode="global",
+        hook_timeout_seconds=provider_timeout,
+        hold_answer_margin_seconds=margin,
+    )
 
     assert result["success"] is True
     timeouts = _handler_timeouts(_load_json(agy_env / ".gemini" / "config" / "hooks.json"))
-    assert timeouts == [150] * len(AGY_HOOK_NAMES)
+    assert timeouts == [
+        tool_timeout if name == "PreToolUse" else provider_timeout
+        for name in (*AGY_FLAT_HOOK_NAMES, *AGY_GROUPED_HOOK_NAMES)
+    ]
 
 
 def test_install_agy_rejects_non_positive_hook_timeout(

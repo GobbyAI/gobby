@@ -2,6 +2,9 @@
 
 #![cfg(unix)]
 
+#[path = "control_protocol/clean_env.rs"]
+mod clean_env;
+
 use crate::{embed_support, host_support};
 
 use host_support::{

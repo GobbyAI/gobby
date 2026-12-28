@@ -34,4 +34,7 @@ pub trait TerminalTurnObserver: Send + Sync {
     /// The relay is about to send this frame of host output. Calls for one socket
     /// follow its send order.
     fn output_frame(&self, _terminal_id: Uuid, _attachment_id: Uuid, _frame: &WsFrame) {}
+
+    /// Host output was lost before the next frame of this attachment.
+    fn output_gap(&self, _terminal_id: Uuid, _attachment_id: Uuid) {}
 }

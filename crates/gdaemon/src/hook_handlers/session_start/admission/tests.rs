@@ -891,6 +891,48 @@ async fn compact_refusal_and_missing_row_keep_their_distinct_outcomes() {
 }
 
 #[tokio::test]
+async fn missing_compact_row_warns_and_defers_as_startup() {
+    struct Capture(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut missing = fresh_miss();
+    missing.push(miss(Call::Compact(None)));
+    let mut event = start(SessionSource::Claude, "compact");
+    let log = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
+    let capture = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || Capture(capture.clone()))
+        .finish();
+    {
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        assert_admission!(
+            Script::local(missing),
+            &mut event,
+            Ok(StartDisposition::Defer),
+        );
+    }
+    assert_eq!(event.data["source"], "startup");
+    let bytes = log.lock().unwrap();
+    let log = std::str::from_utf8(&bytes).unwrap();
+    let warnings: Vec<_> = log.lines().filter(|line| line.contains("WARN")).collect();
+    assert_eq!(warnings.len(), 1, "{log}");
+    assert!(warnings[0].contains("Compact restart found no persisted session"));
+    assert!(warnings[0].contains(&EXTERNAL.to_string()));
+}
+
+#[tokio::test]
 async fn expired_resume_and_canonical_compact_reach_materialization() {
     let known = row(EXTERNAL, EXTERNAL, "expired");
     for (compact_result, mode, row) in [

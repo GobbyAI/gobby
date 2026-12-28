@@ -58,6 +58,7 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> CliRunner:
     runtime = MagicMock()
     runtime.require_database.return_value = MagicMock()
     runtime.require_config.return_value.hooks.provider_timeout = 120
+    runtime.require_config.return_value.hooks.hold_answer_margin_seconds = 45.0
     install_module = importlib.import_module("gobby.cli.install")
     monkeypatch.setattr(install_module, "_stdin_is_interactive", lambda: True)
     monkeypatch.setattr(install_module, "get_cli_runtime", lambda: runtime)
@@ -883,6 +884,7 @@ class TestInstallCommand:
         assert "Components to configure: agy, postgres, qdrant, falkordb" in result.output
         assert "Antigravity CLI" in result.output
         mock_agy.assert_called_once()
+        assert mock_agy.call_args.kwargs["hold_answer_margin_seconds"] == 45.0
         mock_hooks.assert_not_called()
 
     def test_install_rejects_removed_no_ext_services(self, runner: CliRunner) -> None:

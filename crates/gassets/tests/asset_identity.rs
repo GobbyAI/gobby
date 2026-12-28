@@ -39,6 +39,100 @@ fn fixture() -> tempfile::TempDir {
     root
 }
 
+fn build_asset_fixture(root: &Path) -> String {
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--offline",
+            "--verbose",
+            "--color=never",
+            "--manifest-path=crates/gassets/Cargo.toml",
+            "--target-dir=target",
+        ])
+        .env("GIT_CONFIG_GLOBAL", root.join("global-gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(root)
+        .output()
+        .expect("run Cargo for the asset fixture");
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "asset fixture build: {diagnostics}"
+    );
+    diagnostics.into_owned()
+}
+
+fn bundled_fixture_paths(root: &Path) -> String {
+    let binary = format!("asset-build-fixture{}", std::env::consts::EXE_SUFFIX);
+    let output = Command::new(root.join("target/debug").join(binary))
+        .output()
+        .expect("run the built asset fixture");
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).expect("decode asset paths")
+}
+
+#[test]
+fn optional_ignore_inputs_keep_the_asset_build_fresh() {
+    let fixture = tempfile::tempdir().expect("create isolated asset checkout");
+    let root = fixture.path();
+    git(root, &["init", "--quiet", "--template="]);
+    git(root, &["config", "core.excludesFile", "external-ignore"]);
+    write(root, "global-gitconfig", b"");
+    write(root, ".gitignore", b"/target/\n");
+    write(
+        root,
+        "crates/gassets/Cargo.toml",
+        b"[package]\nname = \"asset-build-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        root,
+        "crates/gassets/build.rs",
+        include_bytes!("../build.rs"),
+    );
+    write(
+        root,
+        "crates/gassets/build_support.rs",
+        include_bytes!("../build_support.rs"),
+    );
+    write(
+        root,
+        "crates/gassets/src/main.rs",
+        br#"fn main() {
+    let assets: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/assets.rs"));
+    for (key, _) in assets {
+        println!("{key}");
+    }
+}
+"#,
+    );
+    let tracked = "src/gobby/install/shared/tracked.txt";
+    write(root, tracked, b"tracked");
+    write(root, "src/gobby/install/shared/local.txt", b"local");
+    write(root, "src/gobby/install/shared/external.txt", b"external");
+    git(root, &["add", "--", ".gitignore", tracked]);
+
+    build_asset_fixture(root);
+    let all_paths = "external.txt\nlocal.txt\ntracked.txt\n";
+    assert_eq!(bundled_fixture_paths(root), all_paths);
+    let second = build_asset_fixture(root);
+    assert!(second.contains("Fresh asset-build-fixture "), "{second}");
+
+    // A new external ignore file was outside the previous Cargo watch set.
+    write(root, "external-ignore", b"external.txt\n");
+    let after_external_create = build_asset_fixture(root);
+    assert!(
+        after_external_create.contains("Fresh asset-build-fixture "),
+        "{after_external_create}"
+    );
+    assert_eq!(bundled_fixture_paths(root), all_paths);
+
+    // The existing root ignore file is watched. Its edit also picks up the
+    // newly created external ignore file on the same rebuild.
+    write(root, ".gitignore", b"/target/\nlocal.txt\n");
+    build_asset_fixture(root);
+    assert_eq!(bundled_fixture_paths(root), "tracked.txt\n");
+}
+
 fn asset_bytes(workspace: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let members = build_support::asset_members(workspace, Path::new(ASSET_ROOT))
         .expect("enumerate release assets");

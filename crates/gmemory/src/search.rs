@@ -133,7 +133,16 @@ async fn search_candidates_with_settings(
             .ok()
             .flatten()
             .ok_or(StoreError::Embedding)?;
-        let graph = settings.graph();
+        let graph = match settings.graph() {
+            Some(graph) => match graph.resolve(store.family_context()).await {
+                Ok(graph) => Some(graph),
+                Err(_) => {
+                    log::warn!("Memory graph search credential unavailable");
+                    None
+                }
+            },
+            None => None,
+        };
         hybrid(
             store,
             request,

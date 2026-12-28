@@ -12,6 +12,7 @@ import os
 import tomllib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -283,12 +284,19 @@ def run_install_components(
     overrides = embedding or EmbeddingOverrides()
     for name in components:
         if name in CLI_COMPONENTS:
+            hooks_config = runtime.require_config().hooks
+            installer = _CLI_INSTALLERS[name]
+            if name == "agy":
+                installer = partial(
+                    installer,
+                    hold_answer_margin_seconds=hooks_config.hold_answer_margin_seconds,
+                )
             _run_standard_cli_install(
                 name,
-                _CLI_INSTALLERS[name],
+                installer,
                 project_path,
                 results,
-                hook_timeout_seconds=runtime.require_config().hooks.provider_timeout,
+                hook_timeout_seconds=hooks_config.provider_timeout,
             )
         elif name == "git-hooks":
             if not (project_path / ".git").exists():

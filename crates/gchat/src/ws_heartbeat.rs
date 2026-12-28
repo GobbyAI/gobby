@@ -56,12 +56,16 @@ pub struct LiveConversation {
 pub(crate) struct ChatState {
     pub(crate) conversations: HashMap<String, (LiveConversation, LiveConfig)>,
     pub(crate) continuation_sources: HashMap<String, String>,
+    pub(crate) continuation_contexts: HashMap<TurnIdentity, String>,
     pub(crate) pending_configuration: HashMap<String, PendingChatConfig>,
     pub(crate) connections: HashMap<WsConnectionId, ChatBinding>,
+    /// Who each connected client is, bound to a conversation or not.
+    callers: HashMap<WsConnectionId, Caller>,
     pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,
     pub(crate) unsettled_modes: HashSet<String>,
     pub(crate) provider_modes: HashMap<String, ChatMode>,
     pub(crate) active_turns: HashMap<String, ActiveTurn>,
+    pub(crate) pending_turns: HashMap<String, crate::ws_turn::PendingTurn>,
     /// The tool context a live conversation owes its next prompt, for one whole identity.
     pub(crate) tool_contexts: HashMap<String, (TurnIdentity, ContextQueue)>,
 }
@@ -154,6 +158,28 @@ impl ChatRuntime {
         }
     }
 
+    /// A provider load must not keep the state that owns its cancellation alive.
+    pub(crate) fn preparation_handle(&self) -> impl Fn() -> Option<Self> + use<> {
+        let state = Arc::downgrade(&self.state);
+        let lifecycle = self.lifecycle.clone();
+        let config_host = self.config_host.clone();
+        let speech = self.speech.clone();
+        let turn_store = self.turn_store.clone();
+        move || {
+            Some(Self {
+                state: state.upgrade()?,
+                lifecycle: lifecycle.clone(),
+                config_host: config_host.clone(),
+                speech: speech.clone(),
+                turn_store: turn_store.clone(),
+                decision_host: None,
+                reconnect_host: None,
+                turn_host: None,
+                observation: ObserveRuntime::default(),
+            })
+        }
+    }
+
     /// Store a newly opened conversation without replacing an existing binding.
     pub fn register_conversation(&self, id: String, conversation: LiveConversation) {
         self.register_configured_conversation(id, conversation, LiveConfig::default());
@@ -180,6 +206,19 @@ impl ChatRuntime {
             .connections
             .get(&connection)
             .map(|binding| binding.conversation_id.clone())
+    }
+
+    /// Whether the connected client's caller may act on `session` in the project of a live
+    /// conversation that has it. An unknown client or session is refused.
+    pub fn connection_permits(&self, connection: WsConnectionId, session: &str) -> bool {
+        let state = self.state();
+        let Some(caller) = state.callers.get(&connection) else {
+            return false;
+        };
+        state.conversations.values().any(|(live, _)| {
+            live.session_id == session
+                && caller_permits(caller, Some(&live.project_id), Some(session))
+        })
     }
 
     fn refresh_activity(&self, connection: &WsConnection, id: &str) {
@@ -242,11 +281,8 @@ impl WsClaimPort for ChatRuntime {
     }
 }
 
-pub(crate) fn caller_permits(
-    caller: &Caller,
-    project: Option<&str>,
-    session: Option<&str>,
-) -> bool {
+/// Whether `caller` may act on `session` in `project`.
+pub fn caller_permits(caller: &Caller, project: Option<&str>, session: Option<&str>) -> bool {
     match caller {
         Caller::BrowserConfined(scope) => {
             project == Some(scope.project_id.as_str())
@@ -268,7 +304,12 @@ impl WsLifecyclePort for ChatRuntime {
         &'a self,
         connection: &'a WsConnection,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
-        Box::pin(self.rebroadcast_pending(connection))
+        Box::pin(async move {
+            self.state()
+                .callers
+                .insert(connection.id, connection.caller.clone());
+            self.rebroadcast_pending(connection).await
+        })
     }
 
     fn disconnected<'a>(
@@ -277,7 +318,11 @@ impl WsLifecyclePort for ChatRuntime {
         _reason: WsDisconnectReason,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
-            self.state().connections.remove(&connection.id);
+            {
+                let mut state = self.state();
+                state.connections.remove(&connection.id);
+                state.callers.remove(&connection.id);
+            }
             self.disconnect_turns(connection.id).await;
             self.observation.disconnect(connection.id);
             Ok(())

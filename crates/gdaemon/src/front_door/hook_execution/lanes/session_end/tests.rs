@@ -131,6 +131,7 @@ fn handles(pool: Arc<Pool>, homes: &Homes) -> LaneHandles {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         transcripts: Arc::new(
             TranscriptHost::new(Arc::clone(&pool), homes.home.clone())
                 .with_user_home(homes.user_home.clone()),

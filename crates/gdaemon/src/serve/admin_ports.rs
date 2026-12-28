@@ -17,10 +17,11 @@ use crate::admin_lifecycle::blockers::PgBlockerCounts;
 use crate::admin_lifecycle::handlers::RestartGate;
 use crate::admin_lifecycle::handoff_guard::PgHandoffGuard;
 use crate::admin_lifecycle::native_activation::{
-    NativeManagedActivation, SignedProof, WorkerActivationCapability,
+    DefinitionActivationCapability, NativeManagedActivation, SignedProof,
 };
 use crate::admin_lifecycle::ports::{AdminLifecyclePorts, StartProofPort};
 use crate::front_door::admission::agent::HubAgentAuthority;
+use crate::hook_definition_reads::hook_definition_reads;
 #[cfg(unix)]
 use crate::lifecycle::backend::BackNotices;
 use crate::lifecycle::backend::BackendSupervisor;
@@ -116,12 +117,11 @@ pub(super) fn build(
         StartForm::NoWorker => Arc::new(RustStartProof::without_config(home, bin)),
     };
     let ports = AdminLifecyclePorts {
-        // Dormant until the runtime-signed family owns the signed-request store: every
-        // request takes the worker's decision until then (rulings 5c164d9d, 105a24b3).
+        // The worker decides only signed requests while it owns the nonce store.
         managed: Arc::new(NativeManagedActivation::new(
             WorkerManagedActivation::new(ops.clone()),
-            Some(Arc::new(WorkerActivationCapability::new(
-                WorkerManagedActivation::new(ops.clone()),
+            Some(Arc::new(DefinitionActivationCapability(
+                hook_definition_reads(Arc::clone(pool)),
             ))),
             SignedProof::runtime(
                 home.to_owned(),

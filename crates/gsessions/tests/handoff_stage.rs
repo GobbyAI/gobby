@@ -352,6 +352,40 @@ fn agy_compact_requires_native_interactive_support() -> Result<()> {
         }
 
         shape(&pool, "terminal", "active", "agy").await?;
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                         provider, prompt, resume_metadata_json)
+                 VALUES ($1, $2, $3, $3, 'agy', 'Fixture run', $4)",
+                &[
+                    &RUN,
+                    &MACHINE,
+                    &SESSION,
+                    &json!({"provider_cli_mode": "agent"}),
+                ],
+            )
+            .await?;
+        drop(client);
+        let before = snapshot(&pool).await?;
+        assert_eq!(
+            stage(&pool, Some(SESSION), payload(), &hosted).await,
+            json!({
+                "compacted": false,
+                "error_code": "headless_agent_run",
+                "reason": "This agy agent run is headless: the CLI reads nothing from its terminal, so no compaction command can be delivered",
+                "retry_guidance": "Do not call set_handoff again in this run. Continue the task with the remaining context, keep tool results small, and finish with end_agent_run."
+            }),
+        );
+        assert_eq!(snapshot(&pool).await?, before);
+
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE agent_runs SET resume_metadata_json = $2 WHERE id = $1",
+                &[&RUN, &json!({"provider_cli_mode": "terminal"})],
+            )
+            .await?;
         let staged = stage(&pool, Some(SESSION), payload(), &hosted).await;
         assert_eq!(staged["command"], "/compact", "{staged}");
         assert_eq!(staged["delivery_pending"], true);

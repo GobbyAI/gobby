@@ -32,7 +32,8 @@ use crate::periodic::{
     agent_monitor,
 };
 
-/// Unbegun requests the queue holds. The one in-flight request is not counted.
+/// Unbegun requests [`ExchangeDriver::spawn`] queues for tests; the daemon's own size is
+/// [`QueueCapacity`](super::worker_queue::QueueCapacity). The one in-flight request is not counted.
 pub const QUEUE_DEPTH: usize = 4;
 /// The reply deadline of `periodic.schedule`, `periodic.start` and `periodic.poll`.
 pub const PERIODIC_DEADLINE: Duration = Duration::from_secs(120);
@@ -108,7 +109,7 @@ pub fn retire_applies(retire: Retire, attached: Option<u64>) -> bool {
 /// Where a generation's exchange is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExchangeState {
-    /// Requests queue, up to [`QUEUE_DEPTH`].
+    /// Requests queue, up to the capacity the driver was spawned with.
     Open,
     /// Admission is closed and the one in-flight request is finishing.
     Draining,
@@ -745,27 +746,29 @@ pub struct ExchangeDriver {
 
 impl ExchangeDriver {
     /// Moves `channel` and `session` into a new driver task and returns it with its client.
-    /// An ambiguous outcome sends one [`Retire`] on `retire`.
+    /// An ambiguous outcome sends one [`Retire`] on `retire`. Tests use this; the daemon calls
+    /// [`ExchangeDriver::spawn_fenced`].
     pub fn spawn<C: WorkerChannel + Send + 'static>(
         channel: C,
         session: WorkerSession,
         retire: mpsc::UnboundedSender<Retire>,
     ) -> (Self, ExchangeClient<C>) {
-        Self::spawn_fenced(channel, session, retire, StopFlag::new())
+        Self::spawn_fenced(channel, session, retire, StopFlag::new(), QUEUE_DEPTH)
     }
 
-    /// As [`ExchangeDriver::spawn`], over `fence`: once `fence` is set, the task writes no
-    /// further frame and answers each later request `Closed`.
+    /// Starts the driver over `fence`, with a queue of `capacity` unbegun requests. Once `fence`
+    /// is set, the task writes no further frame and answers each later request `Closed`.
     pub fn spawn_fenced<C: WorkerChannel + Send + 'static>(
         channel: C,
         session: WorkerSession,
         retire: mpsc::UnboundedSender<Retire>,
         fence: StopFlag,
+        capacity: usize,
     ) -> (Self, ExchangeClient<C>) {
         let generation = session.generation();
         let state: SharedState = Arc::new(Mutex::new(ExchangeState::Open));
         let in_flight = Arc::new(AtomicU64::new(0));
-        let (queue, requests) = mpsc::channel(QUEUE_DEPTH);
+        let (queue, requests) = mpsc::channel(capacity);
         let (control, controls) = watch::channel(Control::Run);
         let task = Task {
             channel,

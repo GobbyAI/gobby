@@ -477,6 +477,80 @@ fn owner_api_key_wake_checks_ownership_before_recipient_policy() -> Result<()> {
     })
 }
 
+/// The whole native wake with no Python worker: admission, gate, ledger, route and coordinator
+/// are the real ones. The terminal host is a double, so no gterm process receives the text.
+#[test]
+fn workerless_wake_writes_its_fixed_line_once() -> Result<()> {
+    with_bound_terminal(|pool, context| async move {
+        change(
+            &pool,
+            &format!(
+                "INSERT INTO agent_definitions (id, project_id, name, enabled, definition_json, source)
+                 VALUES
+                    (gen_random_uuid(), '{PROJECT}', 'fixture-wake-sender', true,
+                     '{{\"name\":\"fixture-wake-sender\",\"prompts\":{{\"agent\":\"Fixture\"}},
+                        \"workflows\":{{\"rule_selectors\":{{\"include\":[]}}}},
+                        \"capabilities\":[]}}', 'custom'),
+                    (gen_random_uuid(), '{PROJECT}', 'fixture-wake-recipient', true,
+                     '{{\"name\":\"fixture-wake-recipient\",\"prompts\":{{\"agent\":\"Fixture\"}},
+                        \"workflows\":{{\"rule_selectors\":{{\"include\":[]}}}},
+                        \"message_sender_capabilities\":[\"fixture_wake\"]}}', 'custom');
+                 INSERT INTO session_variables (session_id, variables) VALUES
+                    ('{CALLER}', '{{\"_agent_type\":\"fixture-wake-sender\"}}'),
+                    ('{TARGET}', '{{\"_agent_type\":\"fixture-wake-recipient\"}}');
+                 INSERT INTO inter_session_messages (id, from_session, to_session, content, sent_at)
+                 VALUES (gen_random_uuid(), '{CALLER}', '{TARGET}', 'Pending fixture message', now())"
+            ),
+        )
+        .await?;
+        let workerless = || {
+            let mut request = RequestCase::new(BASE, true);
+            request.no_worker = true;
+            request
+        };
+
+        let withheld = run(&pool, caller(context.clone()), workerless()).await?;
+        withheld.check(
+            "workerless-wake-without-the-capability",
+            Expected {
+                code: "message_recipient_not_allowed",
+                ..Expected::default()
+            },
+        )?;
+
+        change(
+            &pool,
+            "UPDATE agent_definitions
+             SET definition_json = jsonb_set(definition_json, '{capabilities}', '[\"fixture_wake\"]')
+             WHERE name = 'fixture-wake-sender'",
+        )
+        .await?;
+        let delivered = run(&pool, caller(context), workerless()).await?;
+        delivered.check("workerless-wake", BASE.expected(true))?;
+        assert_eq!(
+            delivered.counts.writes,
+            [Step {
+                kind: Kind::Text,
+                payload: "continue: check your queued Gobby messages and proceed".into(),
+                submit: true,
+            }]
+        );
+        assert_eq!(delivered.composer, ComposerRead::Empty);
+        let pending: i64 = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT count(*) FROM inter_session_messages
+                 WHERE to_session = $1::text::uuid AND delivered_at IS NULL",
+                &[&TARGET],
+            )
+            .await?
+            .get(0);
+        assert_eq!(pending, 1, "send_wake must leave the message queued");
+        Ok(())
+    })
+}
+
 #[test]
 fn owner_api_key_requires_live_admitted_caller_ownership() -> Result<()> {
     with_bound_terminal_dispatch(|pool, mut context, dispatch| async move {

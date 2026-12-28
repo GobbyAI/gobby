@@ -241,6 +241,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `communications.channel_defaults.rate_limit_per_minute` | `integer` | `30` | ≥ `1` | live | public | — |
 | `communications.channel_defaults.retention_days` | `integer` | `90` | — | live | public | — |
 | `communications.channel_defaults.retry_count` | `integer` | `3` | — | live | public | — |
+| `communications.chat_stop_timeout_seconds` | `integer` | `30` | ≥ `1` | live | public | Seconds a native chat command waits for a stopped turn to end |
 | `communications.enabled` | `boolean` | `false` | — | live | public | — |
 | `communications.operator_alert_channel` | `string` | `""` | — | live | public | — |
 | `communications.webhook_base_url` | `string` | `""` | — | live | public | — |
@@ -361,7 +362,9 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.codex_window_screen_lines` | `integer` | `400` | > `0`, ≤ `10000` | live | public | Lines read from the end of each pane while the daemon looks for a Codex window code. Python does not read it. |
 | `hooks.codex_window_search_seconds` | `number` | `2.0` | > `0`, ≤ `10` | live | public | Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it. |
 | `hooks.compact_ghost_wait_seconds` | `number` | `5.0` | > `0`, ≤ `10` | live | public | Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it. |
+| `hooks.composer_submit_wait_seconds` | `number` | `120.0` | > `0`, ≤ `600` | live | public | Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item. |
 | `hooks.grok_pending_message_selection` | `integer` | `16` | > `0` | live | public | Maximum pending inter-session messages considered for one Native Grok briefing. |
+| `hooks.hold_answer_margin_seconds` | `number` | `30.0` | > `0`, ≤ `300` | live | public | Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install. |
 | `hooks.inline_mcp_credential_ttl_seconds` | `integer` | `30` | ≥ `1`, ≤ `60` | live | public | Lifetime in seconds of a per-call credential for inline MCP compatibility. |
 | `hooks.inline_mcp_shared_timeout_seconds` | `number` | `30.0` | > `0`, ≤ `120` | live | public | Timeout in seconds for a shared inline MCP execution. |
 | `hooks.inline_mcp_wait_seconds` | `number` | `10.0` | > `0`, ≤ `30` | live | public | Maximum hook wait for an inline MCP call, capped by the effect's limit. |
@@ -371,6 +374,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.pre_dispatch_error_queue_capacity` | `integer` | `256` | — | restart_required | public | Maximum pending Native pre-dispatch failure records. |
 | `hooks.pre_dispatch_error_writers` | `integer` | `4` | — | restart_required | public | Concurrent writers for Native pre-dispatch failure records. |
 | `hooks.provider_timeout` | `integer` | `120` | > `0` | live | public | Provider hook timeout in seconds emitted by supported installers. |
+| `hooks.terminal_probe_max_threads` | `integer` | `4` | ≥ `1`, ≤ `16` | restart_required | public | Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it. |
+| `hooks.terminal_probe_timeout_ms` | `integer` | `100` | ≥ `1`, ≤ `1000` | live | public | Milliseconds a native hook may spend proving that its CLI runs in the pane it reports. Over it the stored pane stays as it is. Python does not read it. |
 
 ### http_body_drain_timeout_ms
 
@@ -439,6 +444,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `mcp_client_proxy.connect_timeout` | `number` | `30.0` | — | live | public | Timeout in seconds for establishing connections to MCP servers |
+| `mcp_client_proxy.description_output_bytes` | `integer` | `1024` | ≥ `1` | live | public | Maximum UTF-8 bytes accepted from the native MCP description model. |
+| `mcp_client_proxy.description_prompt_bytes` | `integer` | `8192` | ≥ `1` | live | public | Maximum UTF-8 bytes in the native MCP description prompts combined. |
 | `mcp_client_proxy.enabled` | `boolean` | `true` | — | live | public | Enable MCP client proxy for downstream MCP servers |
 | `mcp_client_proxy.min_similarity` | `number` | `0.3` | — | live | public | Minimum similarity threshold for semantic search results (0.0-1.0) |
 | `mcp_client_proxy.proxy_timeout` | `integer` | `30` | — | live | public | Timeout in seconds for proxy calls to downstream MCP servers |
@@ -568,6 +575,12 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `provider_capabilities.refresh_enabled` | `boolean` | `true` | — | restart_required | public | Refresh provider capability catalogs at daemon start and every 24 hours. Each refresh launches the installed provider CLIs. |
 
+### python_worker
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `python_worker.queue_capacity` | `integer` | `4` | ≥ `1`, ≤ `64` | restart_required | public | Calls that can wait for the Python worker, from 1 to 64. The worker serves one call at a time, so a longer queue adds waiting. |
+
 ### recommend_tools
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
@@ -696,6 +709,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `terminal_host.binary_path` | `string or null` | `null` | — or null | live | public | Optional absolute gterm binary path. None uses resolve_native_bin. |
 | `terminal_host.commit_deadline_ms` | `integer` | `30000` | ≥ `1000` | live | public | Maximum wait for a prepared child to cross the exec-status barrier. |
+| `terminal_host.composer_ledger_save_interval_seconds` | `number` | `1.0` | ≥ `0.1`, ≤ `30.0` | restart_required | public | Seconds between native composer ledger save attempts. |
 | `terminal_host.enabled` | `boolean` | `true` | — | live | public | Enable gterm host supervision for native terminals. |
 | `terminal_host.frame_attach_ack_timeout_seconds` | `number` | `5.0` | > `0` | live | public | Maximum wait for the host to acknowledge a frame attachment. |
 | `terminal_host.health_interval_seconds` | `number` | `5.0` | > `0` | live | public | Seconds between control ping health checks. |
