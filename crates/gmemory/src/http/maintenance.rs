@@ -194,7 +194,7 @@ async fn status(
     Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<StatusQuery>,
     request: Request,
-) -> Result<Json<Value>, Response> {
+) -> Response {
     let (parts, _) = request.into_parts();
     let confined = matches!(
         caller_admission::of(&parts),
@@ -209,18 +209,18 @@ async fn status(
     let snapshot = match found {
         Ok(snapshot) => snapshot.into_inner(),
         Err(refusal) if refusal.status == StatusCode::NOT_FOUND => idle_snapshot(),
-        Err(refusal) => return Err(refusal.into_response()),
+        Err(refusal) => return refusal.into_response(),
     };
     if let Some(id) = query.job_id.filter(|id| !id.is_empty())
         && snapshot["job_id"].as_str() != Some(&id)
     {
-        return Err((
+        return (
             StatusCode::NOT_FOUND,
             Json(json!({"detail": format!("Rebuild job not found: {id}")})),
         )
-            .into_response());
+            .into_response();
     }
-    Ok(Json(snapshot))
+    Json(snapshot).into_response()
 }
 
 fn failure(public: &str, error: StoreError) -> (StatusCode, Json<Value>) {
