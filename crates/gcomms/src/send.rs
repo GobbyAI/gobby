@@ -6,6 +6,9 @@
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
+mod http;
+pub mod surfaces;
+
 /// One send, as the op's `mode` selects it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SendRequest {
@@ -15,6 +18,8 @@ pub enum SendRequest {
         content: String,
         session_id: Option<String>,
         metadata: Option<Map<String, Value>>,
+        /// Derived from the tool context when the caller supplies a keyboard.
+        callback_project_id: Option<String>,
     },
     /// `CommunicationsManager.send_proactive(channel_name, conversation_id, content,
     /// content_type)`.

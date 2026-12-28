@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::http::Request;
 use gobby_core::api_key_format;
 use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolRegistry};
@@ -12,7 +12,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_sessions::transcript_service::{HubTranscripts, HubTranscriptsSource};
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -24,13 +24,18 @@ use crate::front_door::auth::{AuthState, PostgresKeyResolver};
 use crate::front_door::health::BackendState;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::lifecycle::worker_ops::tests::{Answer, rig};
+use crate::mcp::authority::AuthorizedScope;
 use crate::mcp::caller_sessions::HubCallerSessions;
+use crate::mcp::in_process::{BoundDispatch, bind_verified_dispatch};
 use crate::mcp::intercept::CallerSessions;
 
 #[path = "bound_pane.rs"]
 mod bound_pane;
 #[path = "capture_scope.rs"]
 mod capture_scope;
+#[cfg(unix)]
+#[path = "target_gate/tests.rs"]
+mod gate_tests;
 #[path = "tests/recipient_admission.rs"]
 mod recipient_admission;
 #[cfg(unix)]
@@ -40,9 +45,9 @@ mod replay;
 const USER: &str = "26000000-0000-4000-8000-000000000001";
 const MACHINE: &str = "26000000-0000-4000-8000-000000000002";
 const PROJECT: &str = "26000000-0000-4000-8000-000000000003";
-const CALLER: &str = "26000000-0000-4000-8000-000000000004";
-const TARGET: &str = "26000000-0000-4000-8000-000000000005";
-const TERMINAL: &str = "26000000-0000-4000-8000-000000000006";
+pub(crate) const CALLER: &str = "26000000-0000-4000-8000-000000000004";
+pub(crate) const TARGET: &str = "26000000-0000-4000-8000-000000000005";
+pub(crate) const TERMINAL: &str = "26000000-0000-4000-8000-000000000006";
 /// How long the fixture waits for the scripted worker's reply: every script answers at once
 /// except a wedged one, which this bound ends.
 const WORKER_REPLY_BUDGET: Duration = Duration::from_secs(2);
@@ -64,11 +69,7 @@ enum State<'a> {
 }
 
 fn open_database() -> Result<Option<RunDatabase>> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     ensure!(
         std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "terminal tool tests require the protected test hub"
@@ -162,6 +163,11 @@ fn insert_terminal(client: &mut postgres::Client, machine: &str) -> Result<()> {
 }
 
 async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
+    let (context, _) = verified_dispatch(pool, key).await?;
+    Ok(context)
+}
+
+async fn verified_dispatch(pool: Arc<Pool>, key: &str) -> Result<(ToolContext, BoundDispatch)> {
     let home = tempfile::tempdir()?;
     let auth = AuthState::new(
         "terminal-fixture-proof".into(),
@@ -183,9 +189,10 @@ async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
         .resolve(&parts, CALLER, None)
         .await
         .ok_or_else(|| anyhow!("the seeded caller session did not resolve"))?;
-    let caller = verified
+    let authority = verified
         .effect_authority
-        .map(|authority| authority.tool_caller());
+        .ok_or_else(|| anyhow!("the fixture call has no verified authority"))?;
+    let caller = Some(authority.tool_caller());
     assert_eq!(
         caller,
         Some(ToolCaller::ApiKey {
@@ -193,12 +200,23 @@ async fn verified_context(pool: Arc<Pool>, key: &str) -> Result<ToolContext> {
         })
     );
     assert_eq!(verified.session_id, CALLER);
-    Ok(ToolContext {
-        caller,
-        session_id: Some(verified.session_id),
-        project_id: verified.project_id,
-        ..ToolContext::default()
-    })
+    let scope = AuthorizedScope::new(
+        authority,
+        Some(verified.session_id.clone()),
+        verified.project_id.clone(),
+        verified.project_id.clone(),
+    );
+    let dispatch = bind_verified_dispatch(&parts, &scope)
+        .map_err(|error| anyhow!("fixture dispatch admission failed: {error:?}"))?;
+    Ok((
+        ToolContext {
+            caller,
+            session_id: Some(verified.session_id),
+            project_id: verified.project_id,
+            ..ToolContext::default()
+        },
+        dispatch,
+    ))
 }
 
 struct ToolResult {
@@ -281,6 +299,32 @@ fn pool_for(run: &RunDatabase) -> Result<Arc<Pool>> {
             acquire_timeout: Duration::from_secs(5),
         },
     )?))
+}
+
+pub(crate) fn with_bound_terminal<F, Fut>(run_test: F) -> Result<()>
+where
+    F: FnOnce(Arc<Pool>, ToolContext) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    with_bound_terminal_dispatch(|pool, context, _| run_test(pool, context))
+}
+
+fn with_bound_terminal_dispatch<F, Fut>(run_test: F) -> Result<()>
+where
+    F: FnOnce(Arc<Pool>, ToolContext, BoundDispatch) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let key = api_key_format::generate();
+    let run =
+        database(&key, State::LiveTerminal)?.context("this test needs the isolated test hub")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let pool = pool_for(&run)?;
+        let (caller, dispatch) = verified_dispatch(Arc::clone(&pool), &key).await?;
+        run_test(pool, caller, dispatch).await
+    })
 }
 
 #[test]

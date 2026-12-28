@@ -452,9 +452,7 @@ impl Stage {
             None => pool,
         });
 
-        let isolated = isolated_falkor()
-            .expect("validate the isolated graph address")
-            .expect("configure the isolated graph credential");
+        let isolated = isolated_falkor().expect("validate the isolated graph address");
         assert_eq!(isolated.port, ISOLATED_FALKOR_PORT);
         let config = FalkorConfig {
             host: isolated.host,

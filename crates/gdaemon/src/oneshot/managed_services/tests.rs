@@ -10,6 +10,36 @@ use serde_json::json;
 
 use super::*;
 
+#[tokio::test]
+async fn qdrant_install_reports_the_committed_published_url() -> Result<()> {
+    let mut committed = None;
+    let message = qdrant_install_message(async {
+        let url = published_qdrant_url(Some("qdrant.fixture.invalid"), 16333)
+            .map_err(|error| error.to_string())?;
+        committed = Some(url.clone());
+        Ok(url)
+    })
+    .await
+    .map_err(|error| anyhow!(error))?;
+    assert_eq!(
+        committed.as_deref(),
+        Some("http://qdrant.fixture.invalid:16333")
+    );
+    assert_eq!(
+        message,
+        "Qdrant installed successfully\n  URL: http://qdrant.fixture.invalid:16333\n\nRestart the daemon to apply: gobby restart"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn qdrant_install_reports_unconfirmed_publication_as_an_error() {
+    let result = qdrant_install_message(async { Err("fixture write failed".into()) }).await;
+    let error = result.expect_err("a failed publication must not report success");
+    assert!(error.starts_with("Qdrant started, but its hub configuration could not be confirmed."));
+    assert!(error.contains("the same port"));
+}
+
 #[test]
 fn a_singleton_that_cannot_be_claimed_is_an_error() {
     let home = tempfile::tempdir().expect("home");

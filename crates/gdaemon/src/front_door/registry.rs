@@ -82,6 +82,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &HooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &MEMORY,
     &OBS,
+    &gobby_obs::feedback::http::FeedbackFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &PIPELINES,
     &PROJECTS,
     &PROVIDERS,
@@ -96,6 +97,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &UI,
     &VOICE,
     &WebhooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
+    &crate::mcp::registry::management::MCP_REGISTRY,
 ];
 
 /// The native surfaces the front door claims, in alphabetical order. The routing table

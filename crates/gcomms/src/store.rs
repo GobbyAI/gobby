@@ -6,6 +6,7 @@ use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::attachment_send::operator::OperatorIdentity;
 use crate::inbound::files::StoredInboundAttachment;
 use crate::inbound::{InboundIdentity, OperatorQuestionClaim, insert_with_attachments};
 use crate::inbound_access::allowed_senders;
@@ -75,7 +76,8 @@ pub async fn channel_id_by_name(pool: &Pool, name: &str) -> Result<Option<Uuid>,
     Ok(row.map(|row| row.try_get("id")).transpose()?)
 }
 
-const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
+/// The columns [`channel`] reads.
+pub const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
 
 /// Bind the first Telegram sender without replacing another writer's channel settings.
 pub async fn bind_first_sender(
@@ -134,7 +136,20 @@ pub async fn list_channels(
     rows.iter().map(channel).collect()
 }
 
-fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
+/// The channel `id` as `tx` sees it. With `hold`, nobody changes the row until `tx` ends.
+pub(crate) async fn channel_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    hold: bool,
+) -> Result<Option<ChannelConfig>, StoreError> {
+    let lock = if hold { " FOR SHARE" } else { "" };
+    let statement = format!("SELECT {CHANNEL_COLUMNS} FROM comms_channels WHERE id = $1{lock}");
+    let row = tx.query_opt(&statement, &[&id]).await?;
+    row.as_ref().map(channel).transpose()
+}
+
+/// The channel of a row with [`CHANNEL_COLUMNS`].
+pub fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
     let config: Value = row.try_get("config_json")?;
     Ok(ChannelConfig {
         id: row.try_get("id")?,
@@ -164,6 +179,32 @@ pub async fn identity_id_by_external(
         )
         .await?;
     Ok(row.map(|row| row.try_get("id")).transpose()?)
+}
+
+/// The linked identity and metadata used to find the enrolled operator's DM.
+pub async fn operator_identity(
+    pool: &Pool,
+    channel_id: Uuid,
+    external_user_id: &str,
+) -> Result<Option<OperatorIdentity>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(
+            "SELECT id, metadata_json FROM comms_identities \
+             WHERE channel_id = $1 AND external_user_id = $2",
+            &[&channel_id, &external_user_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let Value::Object(metadata) = row.try_get("metadata_json")? else {
+        return Ok(None);
+    };
+    Ok(Some(OperatorIdentity {
+        id: row.try_get("id")?,
+        metadata,
+    }))
 }
 
 /// The identities on `channel_id`, or every identity, in no stated order: Python's

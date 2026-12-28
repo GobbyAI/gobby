@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::hook_fact_reads::HookFactReads;
-use crate::hook_handlers::shell_receipts::{lock_checkout, overlaps};
+use crate::hook_handlers::shell_receipts::{CheckoutTries, lock_checkout, overlaps};
 use ledger::{CALLS, EDIT_KEYS};
 
 pub(crate) use claim::ClaimSpent;
@@ -231,9 +231,9 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             return Ok(());
         }
         let now = ledger::epoch(OffsetDateTime::now_utc());
-        let refusal = self
-            .pool
-            .transaction(None, async |tx| -> anyhow::Result<_> {
+        let tries = CheckoutTries::new(&self.pool, Some(scope.deadline));
+        let refusal = loop {
+            let tried = tries.run(async |tx| {
                 let roots = match id {
                     Some(_) => registered_roots(tx, scope, reservation_targets).await?,
                     None => BTreeSet::new(),
@@ -244,8 +244,8 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 let event_time = ledger::epoch(event.timestamp);
                 for (root, files) in &paths {
                     let task = ledger::checkout_task(&variables, root, event_time);
-                    if let Some(reason) = ledger::conflicts(&variables, task, root, files) {
-                        return Ok(Some(reason));
+                    if let Some(conflict) = ledger::conflicts(&variables, task, root, files) {
+                        return Ok(Some((root, conflict)));
                     }
                 }
                 let Some(id) = id else { return Ok(None) };
@@ -258,9 +258,20 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     .await?;
                 }
                 Ok(None)
-            })
-            .await?;
-        if let Some(reason) = refusal {
+            });
+            if let Some(refusal) = tried.await? {
+                break refusal;
+            }
+        };
+        if let Some((root, conflict)) = refusal {
+            let holder = scope.session.to_string();
+            let message = self
+                .pool
+                .read_snapshot(async |tx| conflict.message_in(tx, &holder, root).await);
+            let reason = match tokio::time::timeout_at(scope.deadline.into(), message).await {
+                Ok(Ok(reason)) => reason,
+                Ok(Err(_)) | Err(_) => conflict.to_string(),
+            };
             return Err(EditReservationError::Refused(reason));
         }
         Ok(())
@@ -283,8 +294,9 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             return Ok(());
         };
         let now = ledger::epoch(OffsetDateTime::now_utc());
-        self.pool
-            .transaction(None, async |tx| {
+        let tries = CheckoutTries::new(&self.pool, Some(scope.deadline));
+        loop {
+            let tried = tries.run(async |tx| {
                 // This read only names the checkouts to lock. The one under the locks decides.
                 let locked = release_roots(tx, scope, id).await?;
                 let peers = lock_calls(tx, scope, &locked, now).await?;
@@ -299,8 +311,11 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     .await?;
                 }
                 Ok(())
-            })
-            .await
+            });
+            if tried.await?.is_some() {
+                return Ok(());
+            }
+        }
     }
 
     pub async fn record_file_mutation(
@@ -403,8 +418,10 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                         };
                         let paths = if task.is_some() { eligible } else { paths };
                         if task.is_some()
-                            && let Some(reason) = ledger::conflicts(&variables, task, root, &paths)
+                            && let Some(conflict) = ledger::conflicts(&variables, task, root, &paths)
                         {
+                            let reason = conflict.message_in(tx, &scope.session.to_string(), root)
+                                .await.unwrap_or_else(|_| conflict.to_string());
                             bail!("{reason}");
                         }
                         edits.push((root, named, task, paths, digests));

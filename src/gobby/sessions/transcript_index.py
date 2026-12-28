@@ -78,6 +78,7 @@ from gobby.sessions.transcript_source import (
 from gobby.sessions.transcripts import get_parser
 from gobby.sessions.transcripts.base import (
     NON_MESSAGE_CONTENT_TYPES,
+    ParsedGroupEnd,
     ParsedMessage,
     ParsedToolEvent,
     RawLine,
@@ -179,6 +180,8 @@ class TranscriptIndex(IndexPersistenceOwner):
     next_parser_index: int | None = None  # parser resume position; counts every record
     next_raw_line_no: int | None = None
     safe_to_start_event: bool | None = None
+    # Whether a hidden prompt ended the last group, so the next message starts another.
+    last_group_closed: bool = False
     logical_size: int | None = None
     parser_state: dict[str, Any] = field(default_factory=dict)
 
@@ -465,7 +468,10 @@ class TranscriptIndexAppender:
                                 self.index, record.call_id, event.parsed_index + offset_in_event
                             )
                     continue
-                if not isinstance(record, ParsedMessage):
+                if isinstance(record, ParsedGroupEnd):
+                    _completed, self._state = render_incremental([record], self._state)
+                    self._prev_current_id = None
+                    self.index.last_group_closed = True
                     continue
 
                 # Session metadata (native titles, unmodeled-record sentinel) is
@@ -498,6 +504,7 @@ class TranscriptIndexAppender:
                 current = self._state.current_message
                 if current is not None and current.id != self._prev_current_id:
                     self._prev_current_id = current.id
+                    self.index.last_group_closed = False
                     self.index.boundaries.append(
                         GroupBoundary(
                             group_index=len(self.index.boundaries),

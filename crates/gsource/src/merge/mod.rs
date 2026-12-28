@@ -10,6 +10,8 @@ use gobby_core::project_metadata::MetadataRefusal;
 use serde_json::{Value, json};
 
 #[cfg(unix)]
+pub(crate) mod branch_checkout;
+#[cfg(unix)]
 pub mod checkout_guard;
 #[cfg(unix)]
 mod lifecycle;
@@ -25,6 +27,8 @@ mod repository;
 mod resolution;
 #[cfg(unix)]
 mod tools;
+#[cfg(unix)]
+mod verification;
 #[cfg(unix)]
 pub use tools::{MergeFamily, MergeResolver};
 
@@ -105,6 +109,8 @@ pub enum GitVerificationError {
     Metadata(MetadataRefusal),
     /// Git configuration trust has yet to be established for execution.
     ExecutionUnavailable,
+    /// The held Git child exceeded its deadline.
+    TimedOut,
     /// The repository sets something the guard does not admit, named by section and last part.
     RefusedSetting(String),
     /// The merge would add, change or remove the tracked link at this path.

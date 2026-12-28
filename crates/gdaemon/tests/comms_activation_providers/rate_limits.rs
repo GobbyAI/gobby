@@ -25,6 +25,7 @@ async fn send(
         channel_name: channel_name.to_owned(),
         content: "synthetic rate limit check".to_owned(),
         session_id: None,
+        callback_project_id: None,
         metadata: Some(
             [("platform_destination".to_owned(), json!(destination))]
                 .into_iter()
@@ -269,6 +270,7 @@ async fn telegram_429_reaches_only_its_channel_limiter() -> Result<()> {
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
             })),
+            chat_backend: None,
         }),
         ..RigOptions::default()
     })?;

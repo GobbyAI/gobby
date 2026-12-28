@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:c0e5f3c658da2f4987f3f822613db4130d3fe918"
+    "head:4ae22d0900519e7c3ee5f3cb409248c3d2079aa5"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -337,6 +337,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {
@@ -997,7 +998,9 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@pattern@"
+          "socket_dir": "@pattern@",
+          "wake_dispatch_timeout_ms": 4000,
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,
@@ -1531,6 +1534,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {
@@ -2191,7 +2195,9 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@pattern@"
+          "socket_dir": "@pattern@",
+          "wake_dispatch_timeout_ms": 4000,
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,

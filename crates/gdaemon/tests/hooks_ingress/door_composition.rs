@@ -1,5 +1,5 @@
 //! HOOK-3 C1: the door composed through production's `hook_extensions`. Hub-backed: without
-//! DATABASE_URL naming the isolated test hub each test prints a skip line.
+//! DATABASE_URL naming the isolated test hub each test fails.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -87,7 +87,7 @@ fn loop_progress(url: &str) -> (i64, Option<i32>) {
 /// leaves the unported provider roots absent.
 #[test]
 fn composition_binds_the_door_owners_and_leaves_the_rest_absent() {
-    // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line
+    // test-quality: allow UNCONDITIONAL_SKIP -- the else arm is never taken; a missing test hub panics
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
     };
@@ -143,7 +143,7 @@ fn composition_binds_the_door_owners_and_leaves_the_rest_absent() {
 /// and answers 503 again once the owner that holds the binding is dropped.
 #[test]
 fn adapter_port_answers_503_until_bound_and_after_its_owner_drops() {
-    // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line
+    // test-quality: allow UNCONDITIONAL_SKIP -- the else arm is never taken; a missing test hub panics
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
     };
@@ -185,7 +185,7 @@ fn adapter_port_answers_503_until_bound_and_after_its_owner_drops() {
 /// Row 6: shutdown drains the allow audit of a pass that allowed, within its bound.
 #[test]
 fn shutdown_drains_the_allow_audit_within_its_bound() {
-    // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line
+    // test-quality: allow UNCONDITIONAL_SKIP -- the else arm is never taken; a missing test hub panics
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
     };
@@ -239,7 +239,7 @@ fn shutdown_drains_the_allow_audit_within_its_bound() {
 /// (hook_execution.rs:464-467).
 #[test]
 fn a_marker_cwd_is_registered_and_served_once_the_checkout_port_is_bound() {
-    // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line
+    // test-quality: allow UNCONDITIONAL_SKIP -- the else arm is never taken; a missing test hub panics
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
     };
@@ -323,7 +323,7 @@ fn seed_project(url: &str, id: &str) {
 /// admission is `hook_execution::a_nodes_explicit_project_is_still_dropped`.
 #[test]
 fn a_node_start_with_an_api_key_is_refused_before_its_project_claim() {
-    // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line
+    // test-quality: allow UNCONDITIONAL_SKIP -- the else arm is never taken; a missing test hub panics
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
     };
@@ -380,7 +380,7 @@ fn a_node_start_with_an_api_key_is_refused_before_its_project_claim() {
 /// (record.md:9489, carried by TERM-HOST #26036), and that build flips this named assertion.
 #[test]
 fn a_local_explicit_project_is_trusted_as_python_trusts_it() {
-    // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line
+    // test-quality: allow UNCONDITIONAL_SKIP -- the else arm is never taken; a missing test hub panics
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
     };
@@ -447,7 +447,7 @@ fn a_local_explicit_project_is_trusted_as_python_trusts_it() {
 /// vacuous: it starts to discriminate only once an allowed call writes one.
 #[test]
 fn a_rule_refused_tool_call_writes_no_progress_row() {
-    // test-quality: allow UNCONDITIONAL_SKIP -- hub-backed; without the isolated test hub it prints a skip line
+    // test-quality: allow UNCONDITIONAL_SKIP -- the else arm is never taken; a missing test hub panics
     let Some(run) = crate::fixture_database::ready_database() else {
         return;
     };

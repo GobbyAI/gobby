@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from gobby.config.app import DaemonConfig
+from gobby.config.cron import CronConfig
 from gobby.config.registry import (
     CONFIG_REGISTRY,
     ConfigVisibility,
@@ -61,6 +62,19 @@ def _generated(flag: str) -> bytes:
 def test_checked_in_contract_matches_registry() -> None:
     """The checked-in Rust asset must equal fresh registry output byte-for-byte."""
     assert _generated("--stdout") == CONTRACT.read_bytes()
+
+
+def test_cron_shell_pipe_drain_grace_contract() -> None:
+    field = "shell_pipe_drain_grace_ms"
+    key = f"cron.{field}"
+    entry = next(entry for entry in _entries(_contract()) if entry["key"] == key)
+    assert entry["activation"] == "live"
+    assert entry["default"] == CronConfig().shell_pipe_drain_grace_ms == 50
+    for value in (0, 250):
+        assert CronConfig.model_validate({field: value}).shell_pipe_drain_grace_ms == value
+    for invalid in (-1, 251, "50", 50.0, True, None):
+        with pytest.raises(ValidationError, match=field):
+            CronConfig.model_validate({field: invalid})
 
 
 def test_native_hook_mailbox_defaults_match_python() -> None:

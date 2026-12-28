@@ -62,12 +62,13 @@ const CLONE: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7a0d";
 /// Fills every required string argument, naming no row.
 const MISSING: &str = "5e1a0b55-0d27-4c6b-9a43-2f1c9d4e7aff";
 
-/// Tools whose native handlers are unavailable on this platform or still pending.
+/// Tools whose native handlers are unavailable on this platform.
 const WITHOUT_NATIVE_HANDLER: &[&str] = &[
     #[cfg(not(unix))]
     "merge_worktree",
     #[cfg(not(unix))]
     "push_branch",
+    #[cfg(not(unix))]
     "create_clone",
     #[cfg(not(unix))]
     "merge_clone",
@@ -274,10 +275,9 @@ impl Fixture {
         let mut tools = Vec::new();
         for server in ["gobby-worktrees", "gobby-clones"] {
             for tool in self.registry.tools(server) {
-                // create_worktree needs `CreateEffects` and has no no-project answer here;
-                // its callers are pinned by `ag4_checkouts_create`.
+                // Creation uses real repositories and `CreateEffects` in ag4_checkouts_create.
                 if !WITHOUT_NATIVE_HANDLER.contains(&tool.name())
-                    && tool.name() != "create_worktree"
+                    && !matches!(tool.name(), "create_worktree" | "create_clone")
                 {
                     tools.push((
                         server.to_owned(),
@@ -576,7 +576,7 @@ fn not_caller_session(session: &str) -> (String, String) {
     )
 }
 
-async fn replay(machine_owner: &'static str) -> Result<()> {
+async fn replay(machine_owner: &'static str) -> Result<Vec<String>> {
     let fixture = Fixture::open(machine_owner).await?;
     let mut failures = Vec::new();
     for (server, tool, arguments) in fixture.handled() {
@@ -624,23 +624,21 @@ async fn replay(machine_owner: &'static str) -> Result<()> {
             }
         }
     }
-    assert!(
-        failures.is_empty(),
-        "{} mismatches:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-    Ok(())
+    Ok(failures)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_callers_answer_as_their_route_caller_on_an_owned_machine() -> Result<()> {
-    replay(OWNER).await
+    let failures = replay(OWNER).await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_callers_answer_as_their_route_caller_on_a_strangers_machine() -> Result<()> {
-    replay(STRANGER).await
+    let failures = replay(STRANGER).await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
 }
 
 /// Python's hub guard checks machine ownership before a guarded tool resolves its

@@ -10,7 +10,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 
 const DEPLOYMENT: &str = "ai-config-fixture";
@@ -161,14 +161,7 @@ fn decisions_validate_overrides() {
 }
 
 pub(super) fn isolated_database() -> Option<RunDatabase> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let identity = schema_identity();

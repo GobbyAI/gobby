@@ -2,7 +2,7 @@
 //! driven directly through `ActivationReconcile`, since the policy layer's `reconcile_ahead`
 //! fails open and so hides the body's outcome.
 //!
-//! The rows seed Python-shaped rows (D19) through a client outside the pool, and skip when no
+//! The rows seed Python-shaped rows (D19) through a client outside the pool, and fail when no
 //! test database URL is set. The three owner seams are synthetic recorders: each logs its
 //! call in order, counts the transactions the body's pool holds open while it is awaited,
 //! and may change the database mid-call as a concurrent writer would. Every definition and

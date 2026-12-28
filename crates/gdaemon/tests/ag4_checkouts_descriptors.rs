@@ -18,6 +18,11 @@ const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contra
 /// The recorded tools with no native handler yet; `create_worktree` is handled
 /// (`ag4_checkouts_create`).
 const UNHANDLED: &[&str] = &[
+    #[cfg(not(unix))]
+    "merge_worktree",
+    #[cfg(not(unix))]
+    "push_branch",
+    #[cfg(not(unix))]
     "create_clone",
     #[cfg(not(unix))]
     "merge_clone",
@@ -47,6 +52,7 @@ fn sha256(definition: &Value) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn merge_and_push_dispatch_to_native_caller_admission() {
     let registry =

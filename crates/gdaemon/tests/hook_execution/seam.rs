@@ -226,6 +226,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
         "use DeliveryOwners",
         "use DoorRuleDriver",
         "trait HelpRoutingSource",
+        "struct HoldAdmission",
         "struct HoldInput",
         "trait HoldOpen",
         "trait HookBroadcast",

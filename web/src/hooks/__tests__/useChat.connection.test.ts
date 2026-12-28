@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { StrictMode, createElement, type ReactNode } from "react";
+import { inspect } from "node:util";
 import {
   cleanupUseChatTestContext,
   createUseChatTestContext,
@@ -23,6 +24,26 @@ afterEach(() => {
 
 async function loadModule() {
   useChat = await loadUseChatModule();
+}
+
+function captureDiagnosticCalls(): () => unknown[][] {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  const trace = vi.spyOn(console, "trace").mockImplementation(() => {});
+  const spies = [...Object.values(context.consoleSpy), info, trace];
+  return () => spies.flatMap((spy) => spy.mock.calls);
+}
+
+function expectSafeDiagnostic(
+  calls: unknown[][],
+  label: string,
+  marker: string,
+) {
+  expect(
+    calls.some((args) => inspect(args, { depth: null }).includes(marker)),
+  ).toBe(false);
+  expect(
+    calls.filter(([firstArg]) => firstArg === label).map((args) => args.length),
+  ).toEqual([1]);
 }
 
 describe("useChat connection lifecycle", () => {
@@ -363,7 +384,51 @@ describe("useChat connection lifecycle", () => {
     expect(projectMsg).toBeUndefined();
   });
 
-  it("keeps malformed JSON local to the router", async () => {
+  it("logs the connection label and preserves the reconnect diagnostic", async () => {
+    const getCalls = captureDiagnosticCalls();
+    const marker = "fixture-private-connection";
+    await loadModule();
+    renderHook(() => useChat());
+    const ws = mockWs.instances[0];
+    act(() => ws.simulateOpen());
+    act(() =>
+      ws.simulateMessage({
+        type: "connection_established",
+        client_id: `${marker}-client`,
+        user_id: `${marker}-user`,
+        conversation_ids: ["test-conversation-id", `${marker}-conversation`],
+      }),
+    );
+
+    const calls = getCalls();
+    expect(calls).toContainEqual([
+      "Reconnected to existing conversation:",
+      "test-conversation-id",
+    ]);
+    expectSafeDiagnostic(calls, "Connection established:", marker);
+  });
+
+  it("logs the subscription label without event strings", async () => {
+    const getCalls = captureDiagnosticCalls();
+    const marker = "fixture-private-subscription";
+    await loadModule();
+    const { result } = renderHook(() => useChat());
+    const ws = mockWs.instances[0];
+    act(() => ws.simulateOpen());
+    act(() =>
+      ws.simulateMessage({
+        type: "subscribe_success",
+        events: [`${marker}-event`],
+      }),
+    );
+
+    expect(result.current.isConnected).toBe(true);
+    expectSafeDiagnostic(getCalls(), "Subscribed to events:", marker);
+  });
+
+  it("logs fixed parse text and keeps malformed JSON local to the router", async () => {
+    const getCalls = captureDiagnosticCalls();
+    const marker = "fixture-private";
     vi.useFakeTimers();
     try {
       await loadModule();
@@ -371,7 +436,7 @@ describe("useChat connection lifecycle", () => {
 
       const ws = mockWs.instances[0];
       act(() => ws.simulateOpen());
-      act(() => ws.simulateMessage("{"));
+      act(() => ws.simulateMessage(marker));
       act(() => {
         vi.advanceTimersByTime(2000);
       });
@@ -379,6 +444,11 @@ describe("useChat connection lifecycle", () => {
       expect(result.current.transportError).toBeNull();
       expect(mockWs.instances).toHaveLength(1);
       expect(ws.close).not.toHaveBeenCalled();
+      expectSafeDiagnostic(
+        getCalls(),
+        "Failed to parse WebSocket message:",
+        marker,
+      );
     } finally {
       vi.useRealTimers();
     }

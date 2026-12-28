@@ -227,6 +227,8 @@ fn record(home: &Path, id: &str) -> WorkspaceRecord {
         source_root: home.join("source"),
         reused: false,
         created: true,
+        #[cfg(unix)]
+        removal_witness: None,
     }
 }
 
@@ -579,8 +581,11 @@ async fn report_lists_accepted_and_live_agents() -> Result<()> {
 async fn report_tick_retries_removals() -> Result<()> {
     let mut f = Fixture::new(vec![]).await?;
     let workspace = record(f.home.path(), "pending-removal");
-    fs::create_dir_all(&workspace.path)?;
+    let source = super::source_repo(f.home.path())?;
+    super::clone_of(&source, &workspace.path)?;
+    super::git(&workspace.path, &["checkout", "-b", &workspace.branch_name])?;
     fs::write(workspace.path.join("marker"), "created by report test")?;
+    let workspace = super::created_workspace(workspace)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as u64;

@@ -29,7 +29,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use super::{HoldInput, HoldOpen, Interactions, LaneHandles};
+use super::{HoldAdmission, HoldInput, HoldOpen, Interactions, LaneHandles};
 use crate::front_door::hook_runtime::hold_open::{
     Delivery, Hook, Host, Interaction, Session, apply,
 };
@@ -310,7 +310,17 @@ impl Host for SessionHost<'_> {
     ) -> BoxFut<'a, anyhow::Result<Option<Value>>> {
         Box::pin(async move {
             self.interactions()?
-                .terminal_question(session, hook, call_id, arguments)
+                .terminal_question(
+                    session,
+                    hook,
+                    call_id,
+                    arguments,
+                    HoldAdmission {
+                        authority: self.authority,
+                        deadline: self.deadline,
+                        write_timeout: self.write_timeout,
+                    },
+                )
                 .await
         })
     }

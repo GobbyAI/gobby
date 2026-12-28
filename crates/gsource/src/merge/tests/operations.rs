@@ -61,6 +61,7 @@ pub(super) async fn start_main(fixture: &Fixture) -> Value {
         "topic",
         "auto",
         None,
+        None,
     )
     .await
 }

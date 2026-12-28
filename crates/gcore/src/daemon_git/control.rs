@@ -219,8 +219,9 @@ pub(super) async fn finish<T>(
     control: &Arc<Control>,
     timeout: Duration,
     report: oneshot::Receiver<T>,
+    cancel_on_drop: bool,
 ) -> Result<T, GitOutcome> {
-    let mut guard = CancelGuard(Some(Arc::clone(control)));
+    let mut guard = CancelGuard(cancel_on_drop.then(|| Arc::clone(control)));
     let mut report = report;
     let until_deadline = control.deadline.saturating_duration_since(Instant::now());
     let received = match tokio::time::timeout(until_deadline, &mut report).await {

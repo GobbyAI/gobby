@@ -46,6 +46,7 @@ pub enum FileError {
 
 pub struct PlanFolder {
     root: PathBuf,
+    project_id: String,
     checkout: File,
     plans: OwnedFd,
     metadata: MetadataGuard,
@@ -79,10 +80,26 @@ impl PlanFolder {
             .map_err(|error| path_error(error, &root.join(PLAN_FOLDER)))?;
         Ok(Self {
             root,
+            project_id: project_id.to_owned(),
             checkout,
             plans,
             metadata,
         })
+    }
+
+    pub fn verify_project(&self, project_id: &str) -> Result<(), FileError> {
+        if self.project_id != project_id {
+            return Err(FileError::WrongProject);
+        }
+        self.verify_folder()
+    }
+
+    /// Return the canonical root if the registry name still denotes this held checkout.
+    pub fn verify_checkout_root(&self, registered: &Path) -> Result<&Path, FileError> {
+        if !held_directory::still_names(registered, &self.checkout) {
+            return Err(FileError::Changed);
+        }
+        Ok(&self.root)
     }
 
     pub fn relative(&self, input: &Path) -> Result<PathBuf, FileError> {
@@ -117,16 +134,47 @@ impl PlanFolder {
     }
 
     pub fn read(&self, relative: &Path) -> Result<Vec<u8>, FileError> {
-        self.verify_folder()?;
-        let file = Target::below(&self.plans, relative)
-            .and_then(Target::open_file)
-            .map_err(|error| path_error(error, &self.absolute(relative)))?;
+        let file = self.open_plan(relative)?;
         let mut bytes = Vec::new();
         file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_PLAN_BYTES {
             return Err(FileError::Limit);
         }
         Ok(bytes)
+    }
+
+    pub fn checkout_root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Read a review citation beneath the same held checkout without following links.
+    pub fn read_review_source(&self, relative: &Path) -> Result<Vec<u8>, FileError> {
+        self.verify_folder()?;
+        let checkout = OwnedFd::from(self.checkout.try_clone()?);
+        let file = Target::below(&checkout, relative)
+            .and_then(Target::open_file)
+            .map_err(|error| path_error(error, &self.root.join(relative)))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_PLAN_BYTES {
+            return Err(FileError::Limit);
+        }
+        Ok(bytes)
+    }
+
+    /// Verify that a plan can be opened through the guard without reading its contents.
+    pub fn check_readable(&self, relative: &Path) -> Result<(), FileError> {
+        if self.open_plan(relative)?.metadata()?.len() > MAX_PLAN_BYTES {
+            return Err(FileError::Limit);
+        }
+        Ok(())
+    }
+
+    fn open_plan(&self, relative: &Path) -> Result<File, FileError> {
+        self.verify_folder()?;
+        Target::below(&self.plans, relative)
+            .and_then(Target::open_file)
+            .map_err(|error| path_error(error, &self.absolute(relative)))
     }
 
     pub(crate) fn optional(&self, path: &Path) -> Result<Option<Vec<u8>>, FileError> {
@@ -258,18 +306,51 @@ impl PlanFolder {
         expected: &[u8],
         replacement: &[u8],
     ) -> Result<(), FileError> {
+        let staged = self.stage_plan(path, expected, replacement)?;
+        self.publish_staged_plan(staged, expected)
+    }
+
+    /// Write and sync a replacement beside the original before a database row is locked.
+    pub fn stage_plan(
+        &self,
+        path: &Path,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> Result<StagedPlan, FileError> {
         self.verify_source(path, expected)?;
         let (parent, name) = self.parent(path, false)?;
         let stat =
             fs::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
-        Self::stage(
-            &parent,
-            &name,
+        let staged = StagedFile::new(
+            parent,
             replacement,
             Mode::from_raw_mode(stat.st_mode & 0o777),
-            true,
-            || self.verify_source(path, expected),
-        )
+        )?;
+        Ok(StagedPlan {
+            path: path.to_owned(),
+            staged,
+        })
+    }
+
+    pub fn publish_staged_plan(&self, plan: StagedPlan, expected: &[u8]) -> Result<(), FileError> {
+        self.verify_source(&plan.path, expected)?;
+        let (parent, name) = self.parent(&plan.path, false)?;
+        let current_parent = fs::fstat(&parent).map_err(io::Error::from)?;
+        let staged_parent = fs::fstat(&plan.staged.parent).map_err(io::Error::from)?;
+        if current_parent.st_dev != staged_parent.st_dev
+            || current_parent.st_ino != staged_parent.st_ino
+        {
+            return Err(FileError::Changed);
+        }
+        plan.staged.publish(&name, true)?;
+        File::from(parent).sync_all()?;
+        Ok(())
+    }
+
+    pub fn sync_plan_parent(&self, path: &Path) -> Result<(), FileError> {
+        let (parent, _) = self.parent(path, false)?;
+        File::from(parent).sync_all()?;
+        Ok(())
     }
 
     pub(crate) fn publish_coverage(
@@ -282,54 +363,12 @@ impl PlanFolder {
     ) -> Result<(), FileError> {
         self.verify_source(plan, plan_bytes)?;
         let (parent, name) = self.parent(path, true)?;
-        Self::stage(
-            &parent,
-            &name,
-            bytes,
-            Mode::from_raw_mode(0o600),
-            previous.is_some(),
-            || {
-                self.verify_source(plan, plan_bytes)?;
-                if self.optional(path)?.as_deref() != previous {
-                    return Err(FileError::Changed);
-                }
-                Ok(())
-            },
-        )
-    }
-
-    fn stage(
-        parent: &OwnedFd,
-        name: &std::ffi::OsStr,
-        bytes: &[u8],
-        mode: Mode,
-        replace: bool,
-        verify: impl FnOnce() -> Result<(), FileError>,
-    ) -> Result<(), FileError> {
-        let stage = format!(".plan-{}.tmp", uuid::Uuid::new_v4());
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut file = File::from(
-            fs::openat(parent, stage.as_str(), flags, Mode::from_raw_mode(0o600))
-                .map_err(io::Error::from)?,
-        );
-        let result = (|| {
-            file.write_all(bytes)?;
-            fs::fchmod(&file, mode).map_err(io::Error::from)?;
-            file.sync_all()?;
-            verify()?;
-            if replace {
-                fs::renameat(parent, stage.as_str(), parent, name).map_err(io::Error::from)?;
-            } else {
-                fs::renameat_with(parent, stage.as_str(), parent, name, RenameFlags::NOREPLACE)
-                    .map_err(io::Error::from)?;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::unlinkat(parent, stage.as_str(), AtFlags::empty());
+        let staged = StagedFile::new(parent, bytes, Mode::from_raw_mode(0o600))?;
+        self.verify_source(plan, plan_bytes)?;
+        if self.optional(path)?.as_deref() != previous {
+            return Err(FileError::Changed);
         }
-        result
+        staged.publish(&name, previous.is_some())
     }
 
     fn parent(&self, path: &Path, create: bool) -> Result<(OwnedFd, OsString), FileError> {
@@ -370,6 +409,62 @@ impl PlanFolder {
             return Err(FileError::Changed);
         }
         Ok(())
+    }
+}
+
+pub struct StagedPlan {
+    path: PathBuf,
+    staged: StagedFile,
+}
+
+struct StagedFile {
+    parent: OwnedFd,
+    name: Option<String>,
+}
+
+impl StagedFile {
+    fn new(parent: OwnedFd, bytes: &[u8], mode: Mode) -> Result<Self, FileError> {
+        let name = format!(".plan-{}.tmp", uuid::Uuid::new_v4());
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut file = File::from(
+            fs::openat(&parent, name.as_str(), flags, Mode::from_raw_mode(0o600))
+                .map_err(io::Error::from)?,
+        );
+        let staged = Self {
+            parent,
+            name: Some(name),
+        };
+        file.write_all(bytes)?;
+        fs::fchmod(&file, mode).map_err(io::Error::from)?;
+        file.sync_all()?;
+        Ok(staged)
+    }
+
+    fn publish(mut self, name: &std::ffi::OsStr, replace: bool) -> Result<(), FileError> {
+        let stage = self.name.as_deref().expect("unpublished staging file");
+        if replace {
+            fs::renameat(&self.parent, stage, &self.parent, name).map_err(io::Error::from)?;
+        } else {
+            fs::renameat_with(
+                &self.parent,
+                stage,
+                &self.parent,
+                name,
+                RenameFlags::NOREPLACE,
+            )
+            .map_err(io::Error::from)?;
+        }
+        self.name = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(name) = &self.name {
+            let _ = fs::unlinkat(&self.parent, name.as_str(), AtFlags::empty());
+        }
     }
 }
 

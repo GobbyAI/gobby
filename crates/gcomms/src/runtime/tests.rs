@@ -171,8 +171,7 @@ impl InboundSink for NoIo {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_retry_snapshot_cannot_replace_a_newer_selection() -> anyhow::Result<()> {
+fn runtime(ledger: &Arc<ConnectionLedger>) -> anyhow::Result<ChannelRuntime> {
     let pool = Pool::build(
         "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test",
         PoolSettings {
@@ -181,14 +180,10 @@ async fn a_retry_snapshot_cannot_replace_a_newer_selection() -> anyhow::Result<(
             acquire_timeout: Duration::from_secs(1),
         },
     )?;
-    let ledger = Arc::new(ConnectionLedger {
-        fail_first: AtomicBool::new(true),
-        ..Default::default()
-    });
     let policy = RetryPolicy::default();
-    let runtime = ChannelRuntime::new(
+    Ok(ChannelRuntime::new(
         Arc::new(pool),
-        Arc::new(Factory(Arc::clone(&ledger))),
+        Arc::new(Factory(Arc::clone(ledger))),
         Arc::new(NoIo),
         policy,
         Arc::new(PollingManager::new(
@@ -196,15 +191,98 @@ async fn a_retry_snapshot_cannot_replace_a_newer_selection() -> anyhow::Result<(
             Duration::from_secs(30),
             policy,
         )),
-    );
-    let prior = ChannelConfig {
+    ))
+}
+
+fn channel(name: &str) -> ChannelConfig {
+    ChannelConfig {
         id: Uuid::new_v4(),
         channel_type: "retry-fixture".into(),
-        name: "replacement-test".into(),
+        name: name.into(),
         enabled: true,
         config_json: Default::default(),
         webhook_secret: None,
-    };
+    }
+}
+
+/// Both calls were allowed when they began to wait for the transition lock.
+#[tokio::test(start_paused = true)]
+async fn a_queued_change_does_nothing_once_its_right_ended() -> anyhow::Result<()> {
+    let ledger = Arc::new(ConnectionLedger::default());
+    let runtime = runtime(&ledger)?;
+    let (kept, late) = (channel("kept"), channel("late"));
+    runtime.activate(&kept).await?;
+    let allowed = AtomicBool::new(true);
+    let may = || allowed.load(Ordering::SeqCst);
+    let held = runtime.inner.transition.lock().await;
+    let (deactivated, activated, ()) = tokio::join!(
+        runtime.deactivate_while(&kept.name, Some(&kept), &may),
+        runtime.activate_or_retry_while(&late, &may),
+        async {
+            allowed.store(false, Ordering::SeqCst);
+            drop(held);
+        },
+    );
+    assert_eq!((deactivated, activated), (false, false));
+    assert!(runtime.is_active(&kept.name));
+    assert!(!runtime.is_active(&late.name));
+    assert_eq!(
+        *ledger.events.lock().expect("connection ledger"),
+        [Event::Connect(kept.id)],
+    );
+    runtime.stop().await;
+    Ok(())
+}
+
+/// The right ends while the adapter connects, so that adapter is never published.
+#[tokio::test(start_paused = true)]
+async fn a_connected_adapter_is_not_published_once_the_right_ended() -> anyhow::Result<()> {
+    let ledger = Arc::new(ConnectionLedger::default());
+    let runtime = runtime(&ledger)?;
+    let late = channel("late");
+    let unconnected = || ledger.events.lock().expect("connection ledger").is_empty();
+    assert!(!runtime.activate_or_retry_while(&late, &unconnected).await);
+    assert!(!runtime.is_active(&late.name));
+    assert_eq!(
+        *ledger.events.lock().expect("connection ledger"),
+        [Event::Connect(late.id), Event::Disconnect(late.id)],
+    );
+    runtime.stop().await;
+    Ok(())
+}
+
+/// The activation waits behind a stop. The runtime runs again before the activation goes on.
+#[tokio::test(start_paused = true)]
+async fn an_activation_queued_across_a_restart_connects_nothing() -> anyhow::Result<()> {
+    let ledger = Arc::new(ConnectionLedger::default());
+    let runtime = runtime(&ledger)?;
+    let old = channel("old");
+    let stops = runtime.stops();
+    let unstopped = || !stops.has_changed().unwrap_or(true);
+    let held = runtime.inner.transition.lock().await;
+    let ((), activated, ()) = tokio::join!(
+        async {
+            runtime.stop().await;
+            runtime.state().stopping = false;
+        },
+        runtime.activate_or_retry_while(&old, &unstopped),
+        async { drop(held) },
+    );
+    assert!(!activated);
+    assert!(!runtime.is_active(&old.name));
+    assert_eq!(*ledger.events.lock().expect("connection ledger"), []);
+    runtime.stop().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_snapshot_cannot_replace_a_newer_selection() -> anyhow::Result<()> {
+    let ledger = Arc::new(ConnectionLedger {
+        fail_first: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let runtime = runtime(&ledger)?;
+    let prior = channel("replacement-test");
     let replacement = ChannelConfig {
         id: Uuid::new_v4(),
         ..prior.clone()
@@ -227,7 +305,12 @@ async fn a_retry_snapshot_cannot_replace_a_newer_selection() -> anyhow::Result<(
             observed.notify_one();
             release.notified().await;
             runtime
-                .activate_at(&snapshot, generation, Some((retry_id, &Notify::new())))
+                .activate_at(
+                    &snapshot,
+                    generation,
+                    Some((retry_id, &Notify::new())),
+                    &|| true,
+                )
                 .await
         },
         async {

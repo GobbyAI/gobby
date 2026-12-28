@@ -28,7 +28,6 @@ mod order;
 
 pub use order::reclassify_fenced_runs;
 
-#[cfg(all(test, unix))]
 pub(crate) use order::has_no_work;
 
 /// The completed slots of one no-worker recovery round, bound to its generation and lease.
@@ -218,6 +217,10 @@ impl RecoveryDriver {
         self.owners.get().map(Arc::as_ref)
     }
 
+    pub(crate) fn serve_pool(&self) -> Option<Arc<gobby_core::postgres_pool::Pool>> {
+        self.ctx.serve_pool()
+    }
+
     fn registration_for(&self, slot: RecoverySlot) -> Option<&Registration> {
         let family = match self.owner_for(slot) {
             OwnerSelection::Legacy => None,
@@ -227,6 +230,19 @@ impl RecoveryDriver {
         self.native
             .iter()
             .find(|entry| entry.slot == slot && family.is_none_or(|family| entry.family == family))
+    }
+
+    pub(crate) fn missing_periodic_slots(&self) -> Vec<RecoverySlot> {
+        crate::periodic::owners::missing_recovery_slots(self.order, self.mode, |slot| {
+            self.registration_for(slot).is_some()
+                || (slot == RecoverySlot::CronScheduler
+                    && matches!(self.owner_for(slot), OwnerSelection::Native(_))
+                    && self
+                        .cron_lease
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some())
+        })
     }
 
     pub fn with_admission(mut self, writer: AdmissionWriter) -> Self {

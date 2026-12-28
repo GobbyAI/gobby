@@ -8,6 +8,9 @@ use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, Type};
 use uuid::Uuid;
 
+mod output;
+pub use output::{append_log, list_for_task, mark_applying, save_apply_result};
+
 /// The status stored on an expansion run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,7 +25,7 @@ pub enum ExpansionStatus {
 }
 
 impl ExpansionStatus {
-    /// A committed, final outcome that can satisfy a pipeline wait.
+    /// A final run status.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
@@ -150,9 +153,16 @@ impl ExpansionRun {
         })
     }
 
-    /// Terminal completion payload for both the durable reader and the startup notifier.
+    /// Completion payload for a waiter, including a committed compile-only result.
     pub fn completion(&self) -> Option<Value> {
-        self.status.is_terminal().then(|| {
+        let compile_only = self.status == ExpansionStatus::Compiled
+            && self
+                .options
+                .as_ref()
+                .and_then(|options| options.get("auto_apply"))
+                .and_then(Value::as_bool)
+                == Some(false);
+        (self.status.is_terminal() || compile_only).then(|| {
             let mut result = json!({"status": self.status, "run": self.summarize()});
             if self.status == ExpansionStatus::Failed
                 && let Some(error) = &self.error
@@ -234,6 +244,7 @@ pub async fn cleanup_stale_runs(
             "UPDATE expansion_runs
              SET status = 'failed', error = $1, completed_at = NOW(), updated_at = NOW()
              WHERE status IN ('running', 'applying')
+               AND NOT COALESCE(checkpoints_json ? 'compile_prepare', false)
                AND updated_at < NOW() - make_interval(mins => $2)
                AND ($3::uuid IS NULL OR parent_task_id = $3)
              RETURNING *",

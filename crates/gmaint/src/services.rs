@@ -13,10 +13,14 @@ use gobby_core::child::{CancelSignal, ProviderEnvironment};
 pub mod compose;
 pub mod docker_guard;
 pub mod environment;
+mod install;
 pub mod lock;
+
+pub use install::InstallTarget;
 
 use docker_guard::{Docker, DockerError, Invocation};
 use environment::{Bootstrap, ComposeRuntime, Hub, Profile};
+use lock::ServicesLock;
 
 /// How long each step may take. The defaults are Python's.
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +70,19 @@ impl Services {
         require_schema_owner: bool,
         cancel: &CancelSignal,
     ) -> Result<String, String> {
-        let _lock = lock::acquire(&self.home, "services start", self.limits.lock, cancel).await?;
+        let lock = lock::acquire(&self.home, "services start", self.limits.lock, cancel).await?;
+        self.start_locked(&lock, hub, require_schema_owner, cancel)
+            .await
+    }
+
+    /// [`Self::start`] for a caller that holds the managed-services lock.
+    pub(crate) async fn start_locked(
+        &self,
+        _lock: &ServicesLock,
+        hub: &impl Hub,
+        require_schema_owner: bool,
+        cancel: &CancelSignal,
+    ) -> Result<String, String> {
         let bootstrap = Bootstrap::read(&self.home)
             .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
         if bootstrap.datastore_mode == DatastoreMode::Remote {
@@ -107,7 +123,36 @@ impl Services {
     /// Stops the containers and keeps them, so that the next start brings the same ones back.
     /// It never asks the hub, because PostgreSQL may already be unhealthy.
     pub async fn stop(&self, cancel: &CancelSignal) -> Result<(), String> {
-        let _lock = lock::acquire(&self.home, "services stop", self.limits.lock, cancel).await?;
+        let lock = lock::acquire(&self.home, "services stop", self.limits.lock, cancel).await?;
+        self.stop_locked(&lock, cancel).await
+    }
+
+    /// Whether compose reports a running service. Without a compose file there is none; every
+    /// other missing answer is an error.
+    pub(crate) async fn running(&self, cancel: &CancelSignal) -> Result<bool, String> {
+        let manifest = self.manifest();
+        let exists = manifest
+            .try_exists()
+            .map_err(|error| format!("Could not read {}: {error}", manifest.display()))?;
+        if !exists {
+            return Ok(false);
+        }
+        let docker = Docker::find(&self.environment).ok_or("Docker executable is unavailable")?;
+        let runtime = environment::resolve_postgres(&self.home, &self.assets)
+            .map_err(|error| format!("Could not resolve config for services: {error}"))?;
+        let action = ["ps", "--status", "running", "--services"];
+        let listed = self
+            .compose(&docker, &runtime, &[], &action, self.limits.query, cancel)
+            .await?;
+        Ok(!listed.trim_ascii().is_empty())
+    }
+
+    /// [`Self::stop`] for a caller that holds the managed-services lock.
+    pub(crate) async fn stop_locked(
+        &self,
+        _lock: &ServicesLock,
+        cancel: &CancelSignal,
+    ) -> Result<(), String> {
         let docker = Docker::find(&self.environment).ok_or("Docker executable is unavailable")?;
         let manifest = self.manifest();
         if !manifest.exists() {
@@ -125,6 +170,7 @@ impl Services {
             cancel,
         )
         .await
+        .map(drop)
     }
 
     /// Whether `profiles` could be started with the stored settings. Nothing is changed.
@@ -164,8 +210,10 @@ impl Services {
             cancel,
         )
         .await
+        .map(drop)
     }
 
+    /// What docker printed, when the action succeeds.
     async fn compose(
         &self,
         docker: &Docker,
@@ -174,8 +222,11 @@ impl Services {
         action: &[&str],
         limit: Duration,
         cancel: &CancelSignal,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<u8>, String> {
         let verb = action[0];
+        if cancel.is_cancelled() {
+            return Err(format!("Docker compose {verb} was interrupted"));
+        }
         let manifest = self.manifest();
         let output = docker
             .run(Invocation {
@@ -200,7 +251,7 @@ impl Services {
                 }
             })?;
         if output.code == 0 {
-            return Ok(());
+            return Ok(output.stdout);
         }
         let text = if output.stderr.is_empty() {
             output.stdout

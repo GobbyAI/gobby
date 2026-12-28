@@ -6,12 +6,16 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use anyhow::Context as _;
 use gobby_core::{
+    checkout_admission,
     hook_ledger::{EpochScope, Ledger},
-    postgres_pool::{FenceCapture, Pool},
+    postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
     route_family::BoxFut,
 };
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome, AdmittedDelivery};
+use gobby_ingress::adapters::parse_enqueued_at;
+use gobby_ingress::envelope::Envelope;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::receipt::{
     PreparedReceipt, ReceiptPreparation, ReceiptRequest, prepare_delivery_receipt,
@@ -33,7 +37,10 @@ use super::binding_reads::{bound_session, proven_row, refuse_missing_claude_node
 use super::lanes::{DoorPass, resolve_project};
 use super::run_session::refuse_session;
 use super::session_claim::settles;
-use super::{HookExecution, PassBinding, Passed, SweepMode, failed_pass, unavailable};
+use super::{
+    Held, HookExecution, PassBinding, Passed, SweepMode, archived_call::log_unproven, failed_pass,
+    unavailable,
+};
 use crate::hook_inbox_drain::{
     BARRIER_BUDGET, DispatchOutcome, ReplayBinding, ReplayDispatch, record_dispatch_settled,
 };
@@ -198,6 +205,22 @@ impl InboxReplay {
     }
 }
 
+/// What a queued hook is adapted for.
+#[derive(Clone, Copy)]
+pub(super) enum Detached {
+    Run(ReplayBinding),
+    /// Only to close the call it ended.
+    CloseArchived(ReplayBinding),
+}
+
+impl Detached {
+    pub(super) fn binding(self) -> ReplayBinding {
+        match self {
+            Self::Run(binding) | Self::CloseArchived(binding) => binding,
+        }
+    }
+}
+
 impl ReplayDispatch for InboxReplay {
     fn dispatch<'a>(
         &'a self,
@@ -212,11 +235,77 @@ impl ReplayDispatch for InboxReplay {
             self.replay_with(envelope_id, envelope, binding, move |delivery, binding| {
                 Box::pin(async move {
                     execution
-                        .adapt(delivery, SweepMode::Replay, &mut None, Some(binding))
+                        .adapt(
+                            delivery,
+                            SweepMode::Replay,
+                            &mut None,
+                            Some(Detached::Run(binding)),
+                        )
                         .await
                 })
             })
             .await
+        })
+    }
+
+    /// Runs outside the door's replay, which would claim the hook and mark it as run.
+    fn close_archived<'a>(
+        &'a self,
+        envelope: &'a Value,
+        binding: ReplayBinding,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let Some(session) = binding.session else {
+                return Ok(());
+            };
+            let Ok(envelope) = Envelope::parse(envelope) else {
+                log_unproven("envelope");
+                return Ok(());
+            };
+            // The adapters give a hook without a time the present one, which would make every
+            // later call look older than the hook.
+            let time = envelope.enqueued_at.as_deref().and_then(parse_enqueued_at);
+            if time.is_none() {
+                log_unproven("event_time");
+                return Ok(());
+            }
+            let execution = self
+                .execution
+                .get()
+                .and_then(Weak::upgrade)
+                .context("no hook execution is bound")?;
+            #[cfg(not(test))]
+            let budget = BARRIER_BUDGET;
+            #[cfg(test)]
+            let budget = self.test_budget;
+            let deadline = std::time::Instant::now() + budget;
+            let delivery = AdmittedDelivery {
+                envelope,
+                admitted_header: None,
+                live_decision_id: None,
+                platform_session_id: Some(session.id.to_string()),
+                verified_agent: None,
+                key_machine: None,
+                agent_run: false,
+                replayed: true,
+                interaction_authority: None,
+                peer: None,
+                scope: EpochScope::Local,
+                hub: Some(binding.hub_machine),
+                deadline,
+                admission: Box::new(Held),
+            };
+            let capture =
+                FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
+            let mut proven = None;
+            let close = execution.adapt(
+                delivery,
+                SweepMode::Replay,
+                &mut proven,
+                Some(Detached::CloseArchived(binding)),
+            );
+            tokio::time::timeout_at(deadline.into(), capture.scope(close)).await??;
+            Ok(())
         })
     }
 }
@@ -247,6 +336,107 @@ pub(super) async fn event_row(
             code: BINDING_CHANGED,
         })
     }
+}
+
+enum CheckoutStart {
+    Unregistered,
+    Bound,
+    Refused,
+}
+
+pub(super) async fn admit_replayed_start(
+    pool: &Pool,
+    home: &std::path::Path,
+    row: &SessionRow,
+    envelope: &gobby_ingress::envelope::Envelope,
+) -> Result<(), AdapterExecutionError> {
+    let session_start =
+        gobby_ingress::adapters::capabilities::provider_capabilities(&envelope.source)
+            .and_then(|capabilities| capabilities.get_hook(&envelope.hook_type))
+            .is_some_and(|hook| hook.event_type == HookEventType::SessionStart.as_str());
+    if session_start
+        && let Some(path) = envelope.input_data["cwd"]
+            .as_str()
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .or(row.workspace_path.as_deref())
+    {
+        let checkout = pool
+            .transaction(None, async |tx| check_replayed_binding(tx, row, path).await)
+            .await
+            .map_err(|_| unavailable("checkout admission deferred for replay"))?;
+        if matches!(checkout, CheckoutStart::Refused) {
+            return Err(AdapterExecutionError::Failed {
+                message: "Managed checkout session is no longer bound for replay".to_owned(),
+            });
+        }
+        if matches!(checkout, CheckoutStart::Unregistered) {
+            let home = home.to_owned();
+            let path = std::path::PathBuf::from(path);
+            let managed = tokio::task::spawn_blocking(move || {
+                use gobby_core::deployment::resolve_user_path;
+
+                let root = resolve_user_path(&home);
+                let path = resolve_user_path(&path);
+                path.starts_with(root.join("worktrees")) || path.starts_with(root.join("clones"))
+            })
+            .await
+            .map_err(|_| unavailable("checkout admission deferred for replay"))?;
+            if managed {
+                return Err(AdapterExecutionError::Failed {
+                    message: "Managed checkout has no registration for replay".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn check_replayed_binding(
+    tx: &Transaction<'_>,
+    row: &SessionRow,
+    path: &str,
+) -> Result<CheckoutStart, checkout_admission::Error> {
+    use checkout_admission::Error;
+
+    let previously_bound = row.workspace_path.as_deref();
+    let Some(admitted) = checkout_admission::admit_matching_path(
+        tx,
+        row.machine_id,
+        row.project_id,
+        path,
+        previously_bound,
+    )
+    .await?
+    else {
+        return Ok(CheckoutStart::Unregistered);
+    };
+    // The no-op start writes no registration. Read the current session under the admission key.
+    let binding = tx
+        .query_opt(
+            "SELECT workspace_path, status FROM sessions
+             WHERE id=$1 AND machine_id=$2 AND project_id=$3 FOR SHARE",
+            &[&row.id, &row.machine_id, &row.project_id],
+        )
+        .await?
+        .ok_or(Error::Stale)?;
+    let status: Option<&str> = binding.try_get(1).map_err(TransactionError::from)?;
+    if status.is_some_and(|status| gobby_sessions::lineage::TERMINAL_STATUSES.contains(&status)) {
+        return Ok(CheckoutStart::Refused);
+    }
+    let bound = binding
+        .try_get::<_, Option<&str>>(0)
+        .map_err(TransactionError::from)?
+        .ok_or(Error::Stale)?;
+    if Some(bound) != previously_bound {
+        return Err(Error::Stale);
+    }
+    if !admitted.matches_path {
+        return Ok(CheckoutStart::Refused);
+    }
+    if !checkout_admission::occupied_by_session(tx, row.machine_id, row.id, bound).await? {
+        return Err(Error::Stale);
+    }
+    Ok(CheckoutStart::Bound)
 }
 
 pub(super) async fn prepare_receipt(
@@ -318,7 +508,7 @@ async fn mailbox_caller_scope_refused_keeps_the_binding_changed_answer() {
                 scope: EpochScope::Local,
                 session_id: &id.to_string(),
                 envelope_id: "mailbox-refusal",
-                execution_num: None,
+                agy_turn_budget: None,
                 staged_effects: &effects,
                 skip_empty_receipt: false,
             },

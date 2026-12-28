@@ -2,12 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gobby_code::node::hub::job_reconcile::{
     NightlyReconcileReceipt, reconcile_project_with_gateway,
 };
-use gobby_core::child::CancelSignal;
+use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use gobby_core::project::code_index_id_for_root;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -16,16 +16,36 @@ use tokio::task::{JoinSet, spawn_blocking};
 use super::child::redact;
 use super::maintenance::{Eligibility, MaintenanceLaunch, resolve_indexed_project};
 use super::run::{JobOutcome, JobSlot};
-use super::sync::{IndexedProject, StoreError};
+use super::sync::{IndexedProject, ProjectionFailure, StoreError};
 use command::{ScopedGcode, UNCONFIRMED_CHILD};
 
 mod command;
+pub mod production;
+
+pub const DEFAULT_REPORT_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Inventory and receipt storage for a nightly run.
 pub trait NightlyStore: Send + Sync {
     fn list_projects(&self) -> Result<Vec<IndexedProject>, StoreError>;
     fn registry_state(&self, project_id: &str) -> Result<(bool, bool), StoreError>;
     fn record_receipt(&self, receipt: &NightlyReconcileReceipt) -> Result<(), StoreError>;
+
+    /// A local check that does not open a database connection.
+    fn check_admitted(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn add_child_authority(&self, _env: &mut ProviderEnvironment) {}
+
+    fn record_repair(
+        &self,
+        _run_id: &str,
+        _project_id: &str,
+        _root: &Path,
+        _duration: Duration,
+        _result: Result<(), &ProjectionFailure>,
+    ) {
+    }
 }
 
 /// Runs at most one nightly pass on this scheduler's project inventory.
@@ -48,6 +68,8 @@ pub struct NightlySettings {
     pub timeout: Duration,
     pub concurrency: usize,
     pub apply: bool,
+    /// Maximum bytes retained from a reconciliation JSON report.
+    pub report_limit_bytes: usize,
     pub receipt_dir: PathBuf,
 }
 
@@ -235,18 +257,32 @@ impl Pass {
         &self,
         project_id: &str,
         root: &Path,
-        environment: &gobby_core::child::ProviderEnvironment,
+        environment: &ProviderEnvironment,
     ) -> Result<(NightlyReconcileReceipt, bool), String> {
         self.check_stop()?;
+        let mut environment = environment.clone();
+        self.store.add_child_authority(&mut environment);
+        let admit = || self.check_stop();
         let mut gcode = ScopedGcode::new(
             &self.runtime,
             &self.binary,
             root,
-            environment,
+            &environment,
             self.settings.timeout,
+            self.settings.report_limit_bytes,
             &self.cancel,
+        )
+        .with_admission(&admit);
+        let started = Instant::now();
+        let repair = gcode.repair();
+        self.store.record_repair(
+            &self.run_id,
+            project_id,
+            root,
+            started.elapsed(),
+            repair.as_ref().copied(),
         );
-        gcode.repair().map_err(|error| error.to_string())?;
+        repair.map_err(|error| error.to_string())?;
         let receipt = reconcile_project_with_gateway(
             &mut gcode,
             &self.run_id,
@@ -266,7 +302,7 @@ impl Pass {
         {
             Err("nightly repair stopped".to_owned())
         } else {
-            Ok(())
+            self.store.check_admitted()
         }
     }
 }

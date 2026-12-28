@@ -14,16 +14,21 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 #[cfg(unix)]
 use tokio::sync::Mutex;
+#[cfg(unix)]
+use tokio::time::{Instant, timeout_at};
 
 #[cfg(unix)]
 use crate::composer_ledger::{BlockReason, ComposerLedger};
 #[cfg(unix)]
 use crate::control::{
-    ControlClient, ControlError, WriteBatchOp, WriteBatchTarget, WriteKind, WriteRequest,
+    ControlClient, ControlError, WriteBatchOp, WriteBatchTarget, WriteKind, WriteLimits,
+    WriteRequest,
 };
+#[cfg(not(unix))]
+use crate::host::HostFailure;
+use crate::host::HostOptions;
 #[cfg(unix)]
 use crate::host::open_control;
-use crate::host::{HostFailure, HostOptions};
 use crate::repository::Terminal;
 #[cfg(unix)]
 use crate::write::Kind;
@@ -38,6 +43,10 @@ const ENTER_DELAY: Duration = Duration::from_secs(1);
 
 #[cfg(unix)]
 const COMPOSER_RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// gterm refuses batches with a longer summed delay per target.
+#[cfg(unix)]
+const MAX_BATCH_TARGET_DELAY_MS: u64 = 5_000;
 
 /// Ledger refusals after which `ControlClient` must be discarded.
 #[cfg(unix)]
@@ -71,23 +80,28 @@ impl NativeWrite {
         Self {}
     }
 
-    /// The held connection, or a newly opened one.
+    /// Move the stream into the exchange. Dropping an in-flight exchange closes
+    /// its socket before the caller's connection lock is released.
     #[cfg(unix)]
-    async fn open<'s>(
+    async fn open(
         &self,
-        slot: &'s mut Option<Connection>,
-    ) -> Result<&'s mut Connection, HostFailure> {
-        let connection = match slot.take() {
-            Some(connection) => connection,
+        slot: &mut Option<Connection>,
+        deadline: Instant,
+        stage: Stage,
+    ) -> Result<Connection, WriteFailure> {
+        match slot.take() {
+            Some(connection) => Ok(connection),
             None => {
-                let (client, info) = open_control(&self.options).await?;
-                Connection {
+                let (client, info) = timeout_at(deadline, open_control(&self.options))
+                    .await
+                    .map_err(|_| admission_failure(stage))?
+                    .map_err(|error| refused(stage, "host_unavailable", error))?;
+                Ok(Connection {
                     client,
                     epoch: info.epoch,
-                }
+                })
             }
-        };
-        Ok(slot.insert(connection))
+        }
     }
 
     /// One `write` request. A refusal fails at `stage`; a lost connection
@@ -99,25 +113,35 @@ impl NativeWrite {
         request: WriteRequest,
         stage: Stage,
     ) -> Result<Delivery, WriteFailure> {
-        let mut slot = self.connection.lock().await;
+        let limits = WriteLimits {
+            admission: Instant::now() + self.options.write_ack_timeout,
+            acknowledgement: self.options.write_ack_timeout,
+        };
+        let mut slot = timeout_at(limits.admission, self.connection.lock())
+            .await
+            .map_err(|_| admission_failure(stage))?;
         discard_stale(&mut slot, terminal.host_epoch.as_deref().into_iter());
         let mut retried = false;
         loop {
-            let connection = self
-                .open(&mut slot)
-                .await
-                .map_err(|error| refused(stage, "host_unavailable", error))?;
+            let mut connection = self.open(&mut slot, limits.admission, stage).await?;
             if terminal.host_epoch.as_deref() != Some(connection.epoch.as_str()) {
                 return Err(refused(stage, "host_epoch_changed", "host epoch changed"));
             }
-            match connection.client.write(&request).await {
-                Ok(_) => return Ok(Delivery::Delivered),
+            match connection.client.write_bounded(&request, limits).await {
+                Ok(reply) if confirmed_write(&reply) => {
+                    *slot = Some(connection);
+                    return Ok(Delivery::Delivered);
+                }
+                Ok(_) => {
+                    return Ok(Delivery::Uncertain {
+                        detail: "host write reply did not confirm delivery".into(),
+                    });
+                }
                 Err(ControlError::NotSent(_)) if !retried => {
-                    *slot = None;
                     retried = true;
                 }
                 Err(error) => {
-                    return match settle(&mut slot, stage, error) {
+                    return match settle(&mut slot, connection, stage, error) {
                         Ok(failure) => Err(failure),
                         Err(detail) => Ok(Delivery::Uncertain { detail }),
                     };
@@ -220,10 +244,15 @@ impl NativeWrite {
             data: step_bytes(step.kind, &step.payload)?,
             submit: (step.kind == Kind::Text).then_some(false),
         };
+        let limits = WriteLimits {
+            admission: Instant::now() + self.options.write_ack_timeout,
+            acknowledgement: self.options.write_ack_timeout,
+        };
         // One operation per authenticated connection keeps its event unambiguous even on
         // cancellation. Ordinary and batch writes use separate connections and are never owned.
-        let (mut client, info) = open_control(&self.options)
+        let (client, info) = timeout_at(limits.admission, open_control(&self.options))
             .await
+            .map_err(|_| admission_failure(Stage::None))?
             .map_err(|error| refused(Stage::None, "host_unavailable", error))?;
         if terminal.host_epoch.as_deref() != Some(&info.epoch) {
             return Err(refused(
@@ -233,23 +262,25 @@ impl NativeWrite {
             ));
         }
         Self::exchange_receipted(
-            &mut client,
+            client,
             &info.epoch,
             terminal.id.to_string(),
             step,
             request,
             composer,
+            limits,
         )
         .await
     }
 
     async fn exchange_receipted<S: AsyncRead + AsyncWrite + Unpin>(
-        client: &mut ControlClient<S>,
+        mut client: ControlClient<S>,
         epoch: &str,
         key: String,
         step: &Step,
         request: WriteRequest,
         composer: &Mutex<ComposerLedger>,
+        limits: WriteLimits,
     ) -> Result<Delivery, WriteFailure> {
         let writer = client
             .connection_id()
@@ -261,9 +292,9 @@ impl NativeWrite {
                 )
             })?
             .to_owned();
-        let (receipt, applied) = composer
-            .lock()
+        let (receipt, applied) = timeout_at(limits.admission, composer.lock())
             .await
+            .map_err(|_| admission_failure(Stage::None))?
             .expect_verified_write(epoch, &key, &writer)
             .ok_or_else(|| {
                 refused(
@@ -273,19 +304,26 @@ impl NativeWrite {
                 )
             })?;
 
-        let outcome = tokio::time::timeout(COMPOSER_RECEIPT_TIMEOUT, async {
-            let reply = client.write(&request).await?;
-            if reply["written"].as_bool() != Some(true) || receipt.send(step.clone()).is_err() {
-                return Ok(false);
-            }
-            Ok::<_, ControlError>(matches!(applied.await, Ok(true)))
-        })
-        .await;
-        if matches!(outcome, Ok(Ok(true))) {
+        let reply = client.write_bounded(&request, limits).await;
+        drop(client);
+        let refusal = reply
+            .as_ref()
+            .err()
+            .and_then(|error| predispatch_failure(Stage::None, error));
+        if reply.is_ok_and(|reply| confirmed_write(&reply))
+            && receipt.send(step.clone()).is_ok()
+            && matches!(
+                tokio::time::timeout(COMPOSER_RECEIPT_TIMEOUT, applied).await,
+                Ok(Ok(true))
+            )
+        {
             return Ok(Delivery::Delivered);
         }
         let mut ledger = composer.lock().await;
         ledger.forget_verified_write(&writer);
+        if let Some(failure) = refusal {
+            return Err(failure);
+        }
         ledger.block(&key, BlockReason::Gap);
         Ok(Delivery::Uncertain {
             detail: "composer write receipt was not reconciled".into(),
@@ -304,25 +342,20 @@ impl BatchRuntime for NativeWrite {
         targets: Vec<BatchTarget>,
     ) -> BoxFuture<'_, Result<Vec<BatchResult>, String>> {
         Box::pin(async move {
-            let mut slot = self.connection.lock().await;
+            let deadline = Instant::now() + self.options.write_ack_timeout;
+            let mut slot = match timeout_at(deadline, self.connection.lock()).await {
+                Ok(slot) => slot,
+                Err(_) => return Ok(refuse_batch(targets, admission_failure(Stage::None))),
+            };
             discard_stale(
                 &mut slot,
                 targets
                     .iter()
                     .filter_map(|target| target.terminal.host_epoch.as_deref()),
             );
-            let connection = match self.open(&mut slot).await {
+            let mut connection = match self.open(&mut slot, deadline, Stage::None).await {
                 Ok(connection) => connection,
-                Err(error) => {
-                    let failure = refused(Stage::None, "host_unavailable", error);
-                    return Ok(targets
-                        .into_iter()
-                        .map(|target| BatchResult {
-                            result_id: target.result_id,
-                            outcome: Err(failure.clone()),
-                        })
-                        .collect());
-                }
+                Err(failure) => return Ok(refuse_batch(targets, failure)),
             };
             // Targets refused here never reach the host.
             let mut outcomes = Vec::with_capacity(targets.len());
@@ -359,14 +392,25 @@ impl BatchRuntime for NativeWrite {
                 outcomes.push(outcome);
             }
             let fates = if sent.is_empty() {
+                *slot = Some(connection);
                 Vec::new()
             } else {
-                let reply = connection.client.write_batch(&sent).await;
+                let limits = WriteLimits {
+                    admission: deadline,
+                    acknowledgement: self.options.write_ack_timeout + batch_delay(&sent),
+                };
+                let reply = connection.client.write_batch_bounded(&sent, limits).await;
                 match reply {
-                    Ok(reply) => decode(&reply, &sent).unwrap_or_else(|| {
-                        uncertain(&sent, "write_batch reply does not account for every target")
-                    }),
-                    Err(error) => match settle(&mut slot, Stage::None, error) {
+                    Ok(reply) => match decode(&reply, &sent) {
+                        Some(results) => {
+                            *slot = Some(connection);
+                            results
+                        }
+                        None => {
+                            uncertain(&sent, "write_batch reply does not account for every target")
+                        }
+                    },
+                    Err(error) => match settle(&mut slot, connection, Stage::None, error) {
                         Ok(failure) => sent.iter().map(|_| Err(failure.clone())).collect(),
                         Err(detail) => uncertain(&sent, &detail),
                     },
@@ -521,27 +565,87 @@ fn refused(stage: Stage, code: &str, detail: impl ToString) -> WriteFailure {
     }
 }
 
+#[cfg(unix)]
+fn confirmed_write(reply: &Value) -> bool {
+    reply["ok"].as_bool() == Some(true) && reply["written"].as_bool() == Some(true)
+}
+
+#[cfg(unix)]
+fn admission_failure(stage: Stage) -> WriteFailure {
+    refused(
+        stage,
+        "host_write_admission_timeout",
+        ControlError::AdmissionTimeout,
+    )
+}
+
+#[cfg(unix)]
+fn predispatch_failure(stage: Stage, error: &ControlError) -> Option<WriteFailure> {
+    match error {
+        ControlError::RequestTooLarge => Some(refused(stage, "request_too_large", error)),
+        ControlError::AdmissionTimeout => Some(admission_failure(stage)),
+        ControlError::NotSent(_) | ControlError::NotAuthenticated => Some(refused(
+            stage,
+            "host_unavailable",
+            "host write was not sent",
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn refuse_batch(targets: Vec<BatchTarget>, failure: WriteFailure) -> Vec<BatchResult> {
+    targets
+        .into_iter()
+        .map(|target| BatchResult {
+            result_id: target.result_id,
+            outcome: Err(failure.clone()),
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn batch_delay(targets: &[WriteBatchTarget]) -> Duration {
+    let longest = targets
+        .iter()
+        .map(|target| {
+            target.operations.iter().fold(0_u64, |sum, operation| {
+                sum.saturating_add(operation.delay_ms)
+            })
+        })
+        .max()
+        .unwrap_or_default();
+    Duration::from_millis(longest.min(MAX_BATCH_TARGET_DELAY_MS))
+}
+
 /// A failed request: `Ok` is a refusal at `stage` that never reached the
 /// PTY, and `Err` is a lost connection, dropped so the next request reopens,
 /// whose request may have landed.
 #[cfg(unix)]
 fn settle(
     slot: &mut Option<Connection>,
+    connection: Connection,
     stage: Stage,
     error: ControlError,
 ) -> Result<WriteFailure, String> {
     match error {
         ControlError::Host { error, detail, .. } => {
-            if DISCARDING_ERRORS.contains(&error.as_str()) {
-                *slot = None;
+            if !DISCARDING_ERRORS.contains(&error.as_str()) {
+                *slot = Some(connection);
             }
             let detail = detail.unwrap_or_else(|| error.clone());
             Ok(refused(stage, &error, detail))
         }
-        ControlError::RequestTooLarge => Ok(refused(stage, "request_too_large", error)),
-        error => {
-            *slot = None;
-            Err(error.to_string())
+        ControlError::AckTimeout => Err(error.to_string()),
+        _ => {
+            if matches!(
+                error,
+                ControlError::RequestTooLarge | ControlError::AdmissionTimeout
+            ) {
+                *slot = Some(connection);
+            }
+            predispatch_failure(stage, &error)
+                .ok_or_else(|| "host write acknowledgement was lost".into())
         }
     }
 }

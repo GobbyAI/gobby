@@ -31,6 +31,7 @@ pub fn compute_message_stats(format: CliFormat, records: &[TranscriptRecord]) ->
                 }
                 continue;
             }
+            TranscriptRecord::GroupEnd => continue,
         };
         stats.record_message(message);
     }

@@ -6,11 +6,13 @@ use std::sync::Mutex;
 use gobby_core::schema::{
     CATALOG_MANIFEST_JSON, SchemaRunner, catalog_manifest, render_catalog_manifest, schema_identity,
 };
-use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
+use gobby_test_support::hub_guard::{DbUrlError, database_url_for_tests, database_url_with_env};
 use postgres::error::SqlState;
 use postgres::{Client, Config, NoTls};
 use uuid::Uuid;
 
+#[path = "code_index_write_fence_schema.rs"]
+mod code_index_write_fence_schema;
 #[path = "project_update_schema.rs"]
 mod project_update_schema;
 
@@ -22,16 +24,9 @@ fn database_url_from(env: &dyn Fn(&str) -> Option<String>) -> Result<String, DbU
     database_url_with_env(env)
 }
 
-/// The test hub from the process environment, or `None` after printing a skip line.
+/// The test hub from the process environment. Always `Some`: a missing or refused hub panics.
 fn test_database_url() -> Option<String> {
-    match database_url_from(&|name| env::var(name).ok()) {
-        Ok(url) => Some(url),
-        Err(DbUrlError::Unset) => {
-            eprintln!("DATABASE_URL is unset; skipping PostgreSQL schema test");
-            None
-        }
-        Err(error) => panic!("{error}"),
-    }
+    Some(database_url_for_tests().unwrap_or_else(|error| panic!("{error}")))
 }
 
 #[test]

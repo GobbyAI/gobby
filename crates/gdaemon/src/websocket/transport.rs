@@ -22,6 +22,7 @@ use futures_util::future::{Fuse, FusedFuture};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, StreamExt};
 use gobby_terminals::write_api::TokenSlot;
+use gobby_terminals::ws::TerminalHandle;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
@@ -59,6 +60,8 @@ use leg_free::refuse;
 mod bridged;
 #[path = "leg_free.rs"]
 mod leg_free;
+#[path = "restamp.rs"]
+pub(super) mod restamp;
 
 /// Connect, handshake and the first private frame share this budget.
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -195,6 +198,7 @@ struct Binding {
     settings: Settings,
     token: String,
     legs: HashMap<ConnectionId, Leg>,
+    sets: Arc<Mutex<restamp::Sets>>,
 }
 
 #[derive(Default)]
@@ -270,6 +274,9 @@ pub(super) enum Op {
         filter: Value,
         batch: Batch,
     },
+    /// A Python terminal event that takes the native lease's stamp.
+    Stamp(restamp::Rebuilt),
+    Lost(restamp::Lost),
     Subscribe {
         leg: ConnectionId,
         events: Vec<String>,
@@ -305,6 +312,8 @@ pub struct NativeWs {
     inner: Arc<Inner>,
     admission: Option<AdmissionHandle>,
     lifetime_timing: ChannelTiming,
+    /// Set while this daemon serves the terminal family beside Python's host.
+    terminal: Option<Arc<TerminalHandle>>,
 }
 
 impl NativeWs {
@@ -318,6 +327,7 @@ impl NativeWs {
             mode: DEFAULT_MODE,
             admission: None,
             lifetime_timing: ChannelTiming::default(),
+            terminal: None,
             inner: Arc::new(Inner {
                 broker,
                 secret,
@@ -407,7 +417,7 @@ impl NativeWs {
             Err(refusal) => return *refusal,
         };
         let upgrade = hyper::upgrade::on(&mut request);
-        if refusal.is_some() {
+        if refusal.is_some() || self.lease_gap() {
             return self.unavailable_for(entry, response, upgrade);
         }
         let Some(captured) = self.captured() else {
@@ -582,6 +592,7 @@ impl NativeWs {
             settings,
             token: token.to_owned(),
             legs: HashMap::new(),
+            sets: Arc::default(),
         });
         if let Some(previous) = previous {
             self.retire(previous.legs, CloseCode::Restart, RESTART);
@@ -611,6 +622,8 @@ impl NativeWs {
         for op in ops {
             match op {
                 Op::Publish { filter, batch } => self.inner.broker.publish(&filter, &batch),
+                Op::Stamp(rebuilt) => self.stamp(rebuilt),
+                Op::Lost(lost) => self.resync(&lost),
                 Op::Subscribe { leg, events } => {
                     if let Some(leg) = binding.legs.get(&leg) {
                         self.inner
@@ -833,10 +846,11 @@ impl NativeWs {
         let (registration, socket) = {
             let mut state = self.lock_state();
             let closing = state.shutting_down;
+            let open = !closing && !self.lease_gap();
             match state
                 .binding
                 .as_mut()
-                .filter(|binding| !closing && binding.generation == captured.generation)
+                .filter(|binding| open && binding.generation == captured.generation)
             {
                 Some(binding) => {
                     let Ok(registration) =

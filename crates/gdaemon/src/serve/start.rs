@@ -345,6 +345,7 @@ where
         if let Some(admission) = &admission {
             extensions.insert(admission.clone());
         }
+        extensions.insert(crate::periodic::owners::PeriodicHealth::default());
         extensions.insert(gobby_sessions::activity_pulse::ActivityPulse::default());
         extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
             home.to_owned(),
@@ -355,8 +356,26 @@ where
             Arc::clone(&pool),
         )) as Arc<dyn gobby_agents::effects::MachineEffects>);
         extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
-        let composer_release = (form == StartForm::Worker && runner == RunnerMode::Rust)
-            .then(|| crate::front_door::sessions::composer_worker(supervisor.worker_ops()));
+        #[cfg(unix)]
+        crate::agent_spawn::production::Binding::install(&mut extensions, &path);
+        crate::agent_spawn_http::install(&mut extensions);
+        #[cfg(unix)]
+        let composer_release = if terminals.mode() == gobby_terminals::family::SupervisorMode::Owner {
+            let gate = crate::terminal_tools::target_gate::NativeTargetGate::new(
+                Arc::clone(&pool),
+                Arc::clone(&state.terminal_route),
+            );
+            gate.set_home(home.to_owned());
+            let release = gate.release_port();
+            extensions.insert_shared(gate);
+            Some(release)
+        } else {
+            (form == StartForm::Worker && runner == RunnerMode::Rust).then(|| {
+                crate::front_door::sessions::composer_worker(supervisor.worker_ops(), Arc::clone(&pool))
+            })
+        };
+        #[cfg(not(unix))]
+        let composer_release = None;
         if let Some(port) = composer_release.clone() {
             extensions.insert(port);
         }
@@ -430,6 +449,10 @@ where
         ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(gobby_core::bootstrap::DaemonPort(bootstrap.daemon_port));
+        extensions.insert(mcp::StatusPorts {
+            http: bootstrap.daemon_port,
+            websocket: bootstrap.websocket_port,
+        });
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());
         if let Some((registry, progress)) = &recovery {
@@ -557,6 +580,36 @@ where
         };
         #[cfg(unix)]
         if writer.is_some() {
+            use gobby_codeindex::jobs::nightly::production::{HANDLER, NightlyCron, Summary};
+            use gobby_cron::executor::ActionResult;
+            use gobby_cron::model::RunStatus;
+            use gobby_cron::scheduler::RunOutcome;
+
+            if let (Some(database_url), Ok(machine)) = (&bootstrap.database_url, &machine_id) {
+                let nightly = Arc::new(NightlyCron::new(
+                    Arc::clone(&pool),
+                    home.to_owned(),
+                    database_url.clone(),
+                    machine.clone(),
+                ));
+                let mut handlers = crate::cron_runtime::NativeCronHandlers::default();
+                handlers.register(HANDLER, move |claim, _, stop| {
+                    let nightly = Arc::clone(&nightly);
+                    async move {
+                        let (status, output) = match nightly.run(&claim.run.id, stop).await {
+                            Ok(Summary::Completed(output)) => (RunStatus::Completed, output),
+                            Ok(Summary::Skipped(output)) => (RunStatus::Skipped, output.to_owned()),
+                            Err(error) => return RunOutcome::Failed(error),
+                        };
+                        RunOutcome::Action(ActionResult {
+                            status,
+                            output: Some(output),
+                            error: None,
+                        })
+                    }
+                })?;
+                extensions.insert(handlers);
+            }
             let activation = crate::front_door::registry::activation_plan(
                 families,
                 &bootstrap.front_door.routes,
@@ -569,6 +622,11 @@ where
             families,
             &bootstrap.front_door.routes,
         );
+        if bootstrap.front_door.routes.get("voice") == Some(&RouteBackend::Native)
+            && families.iter().any(|family| family.name() == "voice")
+        {
+            super::speech::install(&mut extensions, home)?;
+        }
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -734,6 +792,24 @@ where
             let _ = cron_owner.set(Arc::downgrade(&driver));
             supervisor = supervisor.with_recovery(driver);
         }
+        #[cfg(unix)]
+        if form == StartForm::Worker
+            && runner == RunnerMode::Rust
+            && crate::front_door::routes::terminal_host_route(&bootstrap.front_door.routes)
+                == gobby_core::bootstrap::RouteBackend::Proxy
+            && let Ok(started) = &started
+            && started.activation.iter().any(|entry| {
+                entry.backend == gobby_core::bootstrap::RouteBackend::Native
+                    && entry.family.name() == gobby_terminals::FAMILY_NAME
+            })
+            && let Some(handle) = started.ctx.extension::<gobby_terminals::ws::TerminalHandle>()
+        {
+            supervisor = supervisor.with_terminal_focus(handle);
+        }
+        let speech = started
+            .as_ref()
+            .ok()
+            .and_then(|started| super::speech::SpeechTask::start(&started.ctx));
         stop_control = (runner == RunnerMode::Rust).then(|| supervisor.stop_control());
         let owner = Owner {
             state,
@@ -773,6 +849,9 @@ where
         let served = async {
             let tasks = tasks.into_iter().flatten().collect();
             let signalled = serve_owned(owner, doors, tasks, signal).await;
+            if let Some(speech) = speech {
+                speech.stop().await;
+            }
             hook_door::shutdown(hook_door).await;
             let signalled = signalled?;
             Ok(ServeExit::of(stop_control.as_ref(), signalled))

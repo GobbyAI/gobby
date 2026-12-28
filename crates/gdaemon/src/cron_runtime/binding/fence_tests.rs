@@ -30,7 +30,7 @@ async fn late_completion_cannot_adopt_rebound_pool_or_emit() -> Result<()> {
     let binding = CronBinding::new(
         Arc::clone(&db.pool),
         || anyhow::bail!("the test supplies scheduler settings directly"),
-        |_, _, _| async { None },
+        |_, _, _, _| async { None },
         move |_| {
             events.fetch_add(1, Ordering::Relaxed);
             async {}
@@ -127,7 +127,7 @@ async fn a_run_that_ends_after_the_loss_stays_open_until_the_next_lease_interrup
     let binding = CronBinding::new(
         Arc::clone(&db.pool),
         || anyhow::bail!("the test supplies scheduler settings directly"),
-        |_, _, _| async { None },
+        |_, _, _, _| async { None },
         |_| async {},
     );
     let runtime = CronRuntime {
@@ -157,12 +157,12 @@ async fn a_run_that_ends_after_the_loss_stays_open_until_the_next_lease_interrup
     let report = successor.recover().await?;
     let interrupted = Runs::get(&db.client, db.project, run).await?.expect("run");
     let repeat = admit(&successor, &db, job).await?;
-    let refused = lease.complete(repeat, RunOutcome::Completed).await;
+    let refused = lease.complete(repeat, RunOutcome::Completed).await?;
     let recorded = successor.complete(repeat, RunOutcome::Completed).await?;
 
     assert_eq!(report.interrupted, 1);
     assert_eq!(interrupted.status, RunStatus::Interrupted);
-    assert!(refused.is_err(), "the lost lease finished the repeat");
+    assert!(!refused, "the lost lease finished the repeat");
     assert!(recorded, "the new lease records the repeat");
     Ok(())
 }
@@ -217,6 +217,7 @@ async fn one_connection_serves_every_scheduler_step() -> Result<()> {
     let settings = || CronSettings {
         scheduler: SchedulerConfig::default(),
         running_timeout: Duration::from_secs(1_440),
+        shell_pipe_drain_grace: Duration::ZERO,
         check_interval_seconds: 60,
         cleanup_after_days: 7,
     };
@@ -224,7 +225,7 @@ async fn one_connection_serves_every_scheduler_step() -> Result<()> {
     let binding = CronBinding::new(
         Arc::new(pool),
         move || Ok(settings()),
-        |_, _, _| async { Some(RunOutcome::Completed) },
+        |_, _, _, _| async { Some(RunOutcome::Completed) },
         move |run| {
             let _ = finished.send(run);
             async {}

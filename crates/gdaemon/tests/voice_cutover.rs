@@ -21,6 +21,7 @@ use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
 use gobby_voice::VoiceSttProbe;
 use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerStreams, ListenerWire};
+use gobby_voice::stt::SttEngine;
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -191,19 +192,39 @@ fn dormant_voice_has_no_effects() {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn native_voice_composition_binds_one_lazy_engine() {
+    let root = tempfile::tempdir().unwrap();
+    place_ffmpeg_sentinel(root.path());
+    for mode in [RunMode::Hub, RunMode::Standalone] {
+        let native = context(mode, RouteBackend::Native, root.path());
+        let http = native
+            .extension::<Arc<dyn SttEngine>>()
+            .expect("native voice must bind the shared STT engine");
+        assert!(http.is_available());
+        let proxy = context(mode, RouteBackend::Proxy, root.path());
+        assert!(proxy.extension::<Arc<dyn SttEngine>>().is_none());
+    }
+    assert!(!root.path().join("unused-home").exists());
+    assert!(!root.path().join("ffmpeg-ran").exists());
+}
+
+#[test]
 fn wire_keeps_web_metadata_pcm_pair() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
     #[derive(Default)]
     struct WebWire {
-        audio: Vec<[WsFrame; 2]>,
+        audio: Vec<(FrameReceipt, [WsFrame; 2])>,
     }
 
     impl ListenerWire for WebWire {
         fn send_audio(
             &mut self,
-            _receipt: FrameReceipt,
+            receipt: FrameReceipt,
             frames: [WsFrame; 2],
         ) -> Result<(), WsSendRefused> {
-            self.audio.push(frames);
+            self.audio.push((receipt, frames));
             Ok(())
         }
 
@@ -216,25 +237,49 @@ fn wire_keeps_web_metadata_pcm_pair() {
         .unwrap();
     // A new subscription starts with speech off; this listener asked for audio.
     assert!(streams.set_enabled(WsConnectionId::new(1), true));
-    let mut reply = streams.begin_reply("session", "conversation", "reply", "spoken text");
-    let mut wire = WebWire::default();
-    streams.push(&mut reply, 24000, &[0, 1, 2, 3], &mut wire);
-    let [[WsFrame::Text(metadata), WsFrame::Binary(pcm)]] = wire.audio.as_slice() else {
-        panic!("expected one metadata frame followed by PCM");
-    };
-    let metadata: serde_json::Value = serde_json::from_str(metadata).unwrap();
-    assert_eq!(
-        metadata,
-        json!({
-            "type": "tts_audio",
-            "conversation_id": "conversation",
-            "sample_rate": 24000,
-            "format": "pcm_s16le",
-            "chunk_index": 0,
-            "session_id": "session",
-            "reply_id": "reply",
-            "subscription_generation": listener.generation(),
-        })
+    let corpus: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/contracts/voice/cases.json")).unwrap();
+    let row = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["id"] == "tts_order")
+        .unwrap();
+    let trace = row["trace"].as_array().unwrap();
+    let conversation = trace[0]["payload"]["conversation_id"].as_str().unwrap();
+    let mut reply = streams.begin_reply(
+        "session",
+        conversation,
+        "reply",
+        row["request"]["text"].as_str().unwrap(),
     );
-    assert_eq!(pcm, &[0, 1, 2, 3]);
+    let mut wire = WebWire::default();
+    let (pairs, remainder) = trace.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    let pcm: Vec<_> = pairs
+        .iter()
+        .map(|pair| {
+            STANDARD
+                .decode(pair[1]["base64"].as_str().unwrap())
+                .unwrap()
+        })
+        .collect();
+    for (index, bytes) in pcm.iter().enumerate() {
+        streams.push(&mut reply, 24_000, bytes, &mut wire);
+        assert_eq!(wire.audio.len(), index + 1);
+        streams.written(wire.audio[index].0);
+    }
+    assert_eq!(wire.audio.len() * 2, trace.len());
+    for (((_, frames), pair), bytes) in wire.audio.iter().zip(pairs).zip(pcm) {
+        let [WsFrame::Text(metadata), WsFrame::Binary(actual)] = frames else {
+            panic!("expected metadata followed by PCM");
+        };
+        let metadata: serde_json::Value = serde_json::from_str(metadata).unwrap();
+        let mut expected = pair[0]["payload"].clone();
+        expected["session_id"] = json!("session");
+        expected["reply_id"] = json!("reply");
+        expected["subscription_generation"] = json!(listener.generation());
+        assert_eq!(metadata, expected);
+        assert_eq!(actual.as_slice(), bytes);
+    }
 }

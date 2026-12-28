@@ -88,6 +88,15 @@ fn project_root(path: &Path, id: &str) -> Result<PathBuf> {
 }
 
 async fn hook(node: &NodeHome, cwd: &Path, envelope: &str) -> Result<(StatusCode, Value)> {
+    hook_with_key(node, cwd, envelope, NODE_KEY).await
+}
+
+async fn hook_with_key(
+    node: &NodeHome,
+    cwd: &Path,
+    envelope: &str,
+    key: &str,
+) -> Result<(StatusCode, Value)> {
     let payload = json!({
         "hook_type":"pre_tool_use", "response_capability":"hook-response.v1",
         "input_data":{"cwd":cwd, "tool_name":"Read", "tool_input":{"file_path":"README.md"}},
@@ -95,7 +104,7 @@ async fn hook(node: &NodeHome, cwd: &Path, envelope: &str) -> Result<(StatusCode
     let request = Request::builder()
         .method(Method::POST)
         .uri(HOOK)
-        .header("authorization", format!("Bearer {NODE_KEY}"))
+        .header("authorization", format!("Bearer {key}"))
         .header("content-type", "application/json")
         .header("x-gobby-envelope-id", envelope)
         .body(Body::from(serde_json::to_vec(&payload)?))?;
@@ -530,6 +539,138 @@ async fn check_registered_node_checkout(restart: bool) -> Result<usize> {
     );
     hub.shutdown().await;
     Ok(admissions)
+}
+
+#[test]
+fn file_tree_uses_the_shared_cookie_authorities() -> Result<()> {
+    use crate::admission_cookie::run_database;
+    use crate::project_admission::checkout_cookies::{Cookies, MACHINE_ID, PROJECT_ID};
+
+    let Some((run, mut client)) = run_database() else {
+        return Ok(());
+    };
+    let tree = tempfile::tempdir()?;
+    let root = project_root(&tree.path().join("checkout"), PROJECT_ID)?;
+    fs::create_dir(root.join("docs"))?;
+    fs::write(root.join("docs/guide.txt"), "fixture contents")?;
+    let cookies = Cookies::seed(&mut client, root.to_str().expect("UTF-8 fixture path"));
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let hub = FakeHub::with_routes(cookies.hub_routes(run.url()).await).await?;
+            let node = NodeHome::with_projects_key(&hub, MACHINE_ID.parse()?, &cookies.node_key)?;
+            hub.script(
+                HOOK,
+                vec![(StatusCode::FORBIDDEN, json!({"detail":"fixture hook"}))],
+            );
+            hub.script(
+                CHECKOUTS,
+                vec![(StatusCode::CREATED, json!({"root_path":root}))],
+            );
+            assert_eq!(
+                hook_with_key(
+                    &node,
+                    &root,
+                    "checkout-cookie-authorities",
+                    &cookies.node_key
+                )
+                .await?
+                .0,
+                StatusCode::FORBIDDEN
+            );
+            wait_until_registered(&node, &root).await;
+            let door = FrontDoor::node(node.node.clone(), false);
+            for (label, token, admitted) in cookies.cases {
+                let request = Request::builder()
+                    .uri(format!("/api/files/tree?project_id={PROJECT_ID}&path=docs"))
+                    .header("cookie", format!("gobby_session={token}"))
+                    .body(Body::empty())?;
+                let (response, reads) = observed_read(&door, request).await?;
+                let status = response.status();
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
+                if admitted {
+                    assert_eq!(status, StatusCode::OK, "{label}");
+                    assert_eq!(reads, 1, "{label} enters the held checkout reader");
+                    assert_eq!(body[0]["name"], "guide.txt", "{label}");
+                } else {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{label}");
+                    assert_eq!(body["code"], "node_admission_refused", "{label}");
+                    assert_eq!(reads, 0, "{label} cannot enter the checkout reader");
+                }
+            }
+            assert!(hub.requests().iter().all(|r| r.path != "/api/files/tree"));
+            hub.shutdown().await;
+            Ok(())
+        })
+}
+
+#[tokio::test]
+async fn node_relays_file_write_and_git_routes_to_the_hub() -> Result<()> {
+    let hub = FakeHub::start().await?;
+    let node = NodeHome::with_projects(&hub, uuid::Uuid::new_v4())?;
+    let tree = tempfile::tempdir()?;
+    let root = project_root(&tree.path().join("checkout"), PROJECT)?;
+    let file = root.join("guide.txt");
+    fs::write(&file, "node content")?;
+    hub.script(
+        HOOK,
+        vec![(StatusCode::FORBIDDEN, json!({"detail":"fixture hook"}))],
+    );
+    hub.script(
+        CHECKOUTS,
+        vec![(StatusCode::CREATED, json!({"root_path":root}))],
+    );
+    assert_eq!(
+        hook(&node, &root, "checkout-hub-only").await?.0,
+        StatusCode::FORBIDDEN
+    );
+    wait_until_registered(&node, &root).await;
+
+    let door = FrontDoor::node(node.node.clone(), false);
+    let write = json!({"project_id": PROJECT, "path": "guide.txt", "content": "new content"});
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/files/write",
+            Body::from(write.to_string()),
+        ),
+        (Method::GET, "/api/files/git-status", Body::empty()),
+        (Method::GET, "/api/files/git-diff", Body::empty()),
+    ] {
+        let refused = json!({"detail": "fixture hub refusal", "path": path});
+        hub.script(path, vec![(StatusCode::FORBIDDEN, refused.clone())]);
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(format!("{path}?project_id={PROJECT}&path=guide.txt"))
+            .header("content-type", "application/json")
+            .body(body)?;
+        let (response, reads) = observed_read(&door, request).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        let answer: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
+        assert_eq!(answer, refused, "{path} preserves the hub refusal");
+        assert_eq!(reads, 0, "{path} never enters the node checkout reader");
+        let requests = hub.requests();
+        let seen: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path == path)
+            .collect();
+        assert_eq!(seen.len(), 1, "{path} relays exactly once");
+        assert_eq!(seen[0].method, method);
+        if method == Method::POST {
+            assert_eq!(seen[0].body, write);
+        }
+        assert_eq!(fs::read_to_string(&file)?, "node content");
+    }
+    assert!(
+        hub.requests()
+            .iter()
+            .all(|r| r.path != gobby_core::admission::NODE_ADMISSION_PATH)
+    );
+    hub.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]

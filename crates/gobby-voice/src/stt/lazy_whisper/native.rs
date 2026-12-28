@@ -10,7 +10,10 @@ use whisper_rs::{
     WhisperVadContextParams, WhisperVadParams, get_lang_max_id, get_lang_str, get_lang_str_full,
 };
 
-use super::LazyWhisper;
+use super::{LazyWhisper, WhisperLoadControl};
+use crate::stt::artifact::ArtifactRequest;
+use crate::stt::artifact_client::ArtifactClients;
+use crate::stt::artifact_resolver::fetch_chunks;
 use crate::stt::{
     SttError, TranscriptSegment, Transcription, TranscriptionTask, WhisperInferenceOptions,
 };
@@ -40,19 +43,39 @@ impl LazyWhisper<NativeWhisper> {
         deadline: Instant,
         use_gpu: bool,
     ) -> io::Result<Arc<NativeWhisper>> {
-        self.initialize(deadline, move |model_file, vad_file, control| {
-            control.check()?;
-            let model = load_model(&descriptor_path(&model_file), use_gpu)?;
-            control.check()?;
-            let vad = load_vad(&descriptor_path(&vad_file), use_gpu)?;
-            control.check()?;
-            Ok(NativeWhisper {
-                model,
-                vad,
-                vad_file,
-            })
-        })
+        self.initialize(deadline, native_loader(use_gpu)).await
+    }
+
+    pub(in crate::stt) async fn initialize_fetching_native(
+        &self,
+        deadline: Instant,
+        use_gpu: bool,
+        model: String,
+    ) -> io::Result<Arc<NativeWhisper>> {
+        self.initialize_with_fetch(
+            deadline,
+            async move { fetch_chunks(&ArtifactClients::new()?, ArtifactRequest::Model(&model)).await },
+            async { fetch_chunks(&ArtifactClients::new()?, ArtifactRequest::Vad).await },
+            native_loader(use_gpu),
+        )
         .await
+    }
+}
+
+fn native_loader(
+    use_gpu: bool,
+) -> impl FnOnce(File, File, WhisperLoadControl) -> io::Result<NativeWhisper> {
+    move |model_file, vad_file, control| {
+        control.check()?;
+        let model = load_model(&descriptor_path(&model_file), use_gpu)?;
+        control.check()?;
+        let vad = load_vad(&descriptor_path(&vad_file), use_gpu)?;
+        control.check()?;
+        Ok(NativeWhisper {
+            model,
+            vad,
+            vad_file,
+        })
     }
 }
 

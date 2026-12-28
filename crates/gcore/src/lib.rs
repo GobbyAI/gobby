@@ -26,9 +26,12 @@ pub mod protocol_text;
 pub mod acp;
 pub mod activation;
 pub mod agent_build;
+pub mod agy_tools;
 pub mod ai_context;
 pub mod ai_types;
 pub mod casefold;
+#[cfg(feature = "postgres-pool")]
+pub mod checkout_admission;
 #[cfg(unix)]
 pub mod checkout_paths;
 #[cfg(feature = "child-process")]
@@ -78,6 +81,7 @@ pub mod pydantic_int;
 pub mod pyyaml;
 pub mod redaction;
 pub mod session_credential;
+pub mod shell_credit;
 pub mod startup_step;
 pub mod tailscale;
 #[cfg(feature = "tar-reader")]

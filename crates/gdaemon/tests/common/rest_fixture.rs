@@ -26,7 +26,7 @@ use gobby_core::admission::{
 };
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{
-    ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
+    RegisteredTool, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -752,7 +752,7 @@ impl AgentAuthority for EveryAgentLive {
 pub(crate) struct Hub {
     pub(crate) pool: Arc<Pool>,
     pub(crate) runtime: tokio::runtime::Runtime,
-    run: RunDatabase,
+    pub(crate) run: RunDatabase,
 }
 
 impl Hub {
@@ -988,6 +988,17 @@ impl Fixture {
         Self::built(hub, GatewayMount::Native, None, Extra::SessionArgument).await
     }
 
+    /// The native mount with every tool `families` contribute to `server` compiled Native, and
+    /// every probe answered.
+    pub(crate) async fn serving(
+        hub: &Hub,
+        server: &'static str,
+        families: Vec<Box<dyn ToolFamily>>,
+    ) -> Self {
+        let added = Some((server, families));
+        Self::composed(hub, GatewayMount::Native, None, Extra::None, added).await
+    }
+
     /// Opens the `/mcp` entry [`SESSION`] for the fixture's API key: whether one is held.
     pub(crate) fn open_mcp_entry(&self) -> bool {
         let Some(sessions) = self
@@ -1010,6 +1021,16 @@ impl Fixture {
         mount: GatewayMount,
         deadlines: Option<(Duration, Duration)>,
         extra: Extra,
+    ) -> Self {
+        Self::composed(hub, mount, deadlines, extra, None).await
+    }
+
+    async fn composed(
+        hub: &Hub,
+        mount: GatewayMount,
+        deadlines: Option<(Duration, Duration)>,
+        extra: Extra,
+        added: Option<(&'static str, Vec<Box<dyn ToolFamily>>)>,
     ) -> Self {
         let config_write = extra == Extra::ConfigWrite;
         let log = Arc::new(Log::default());
@@ -1061,7 +1082,20 @@ impl Fixture {
                 gobby_tasks::mcp::operator_fragments(Arc::new(pool)),
             ));
         }
+        let answers_probes = extra == Extra::SessionArgument || added.is_some();
+        let added_server = added.map(|(server, added)| {
+            families.extend(added);
+            server
+        });
         let registry = ToolRegistry::new(families).expect("the fixture family composes");
+        let added_tools: Vec<_> = added_server
+            .into_iter()
+            .flat_map(|server| {
+                let key = move |tool: &RegisteredTool| ToolKey::new(server, tool.name());
+                registry.tools(server).map(key)
+            })
+            .map(|key| (key, Backend::Native))
+            .collect();
         let entries = [
             "native_tool",
             "large_tool",
@@ -1092,7 +1126,8 @@ impl Fixture {
                     let server = gobby_tasks::mcp::OPS_SERVER;
                     (ToolKey::new(server, tool), Backend::Native)
                 }),
-        );
+        )
+        .chain(added_tools);
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries build with the preflight bound")
@@ -1117,7 +1152,7 @@ impl Fixture {
             Some((slack, route)) => client.with_deadlines(slack, route),
             None => client,
         };
-        let sessions: Arc<dyn CallerSessions> = if extra == Extra::SessionArgument {
+        let sessions: Arc<dyn CallerSessions> = if answers_probes {
             Arc::new(HubCallerSessions::new(Arc::clone(&hub.pool)))
         } else {
             Arc::new(crate::mcp_intercept::FixtureSessions)
@@ -1134,7 +1169,7 @@ impl Fixture {
         let mut extensions = Extensions::new();
         extensions.insert(tools);
         extensions.insert(log.slot.clone());
-        if extra == Extra::SessionArgument {
+        if answers_probes {
             extensions.insert(Arc::new(PingAnswered) as Arc<dyn InternalCall>);
         }
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });

@@ -1,3 +1,621 @@
-//! claude is unavailable until its provider host is installed.
-pub(super) struct Host;
-impl super::ProviderHost for Host {}
+//! Runs Claude Code as the provider of a web chat.
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use gobby_core::acp::claude::ClaudeEvent;
+use gobby_core::acp::{ClientError, PromptInput};
+use gobby_core::route_family::BoxFut;
+use serde_json::Value;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use super::launch::{LaunchHistory, ProviderLaunch};
+use super::state::Callbacks;
+use super::{ProviderHost, StopOutcome, UNAVAILABLE};
+use crate::turn_output::{TurnEvent, TurnStreamError};
+use crate::ws_config::{ChatMode, LiveConfig};
+use crate::ws_turn::{
+    TurnChunk, TurnCompletion, TurnIdentity, TurnOutput, TurnRequest, TurnSession,
+};
+
+mod context;
+mod delivery;
+mod events;
+mod hooks;
+mod permissions;
+mod plan_file;
+pub mod ports;
+mod process;
+#[cfg(all(test, unix))]
+mod tests;
+
+use delivery::Delivery;
+use hooks::{Staged, Turn};
+use ports::ClaudePort;
+use process::{Process, failure, permission_mode};
+
+/// Together they stay below the time the router gives an interrupt.
+const INTERRUPT_LIMIT: Duration = Duration::from_secs(2);
+const DRAIN_LIMIT: Duration = Duration::from_secs(1);
+const MODE_LIMIT: Duration = Duration::from_secs(2);
+const WINDOW_LIMIT: Duration = Duration::from_secs(2);
+
+/// Stands in for `Host` where the daemon has no Claude port yet.
+pub(super) struct Unavailable;
+impl ProviderHost for Unavailable {}
+
+pub struct Host {
+    port: Arc<dyn ClaudePort>,
+    chats: Mutex<HashMap<TurnIdentity, Arc<Chat>>>,
+}
+
+struct Chat {
+    target: TurnIdentity,
+    port: Arc<dyn ClaudePort>,
+    /// The inputs of the next process. Held while a process starts or ends.
+    launch: AsyncMutex<ProviderLaunch>,
+    /// Held by whoever reads the CLI's events.
+    reading: AsyncMutex<()>,
+    state: Mutex<ChatState>,
+}
+
+struct ChatState {
+    /// It stays here until it is known to be gone.
+    process: Option<Arc<Process>>,
+    /// A stop has begun, so no process may start or take a prompt.
+    stopped: bool,
+    /// The next turn needs a new process.
+    stale: bool,
+    /// A prompt was sent and its Result has not been read.
+    busy: bool,
+    model: Option<String>,
+    resume: Option<String>,
+    /// History Claude does not have yet.
+    history: LaunchHistory,
+    /// Context that did not fit an answer and is not known to be stored. It joins the queue at
+    /// the main agent's next answer. A daemon restart before that loses it.
+    owed: Vec<Value>,
+    /// The plan file this chat last wrote in plan mode, with links resolved.
+    plan_file: Option<PathBuf>,
+    transcript_reported: bool,
+    turn: Option<Arc<Turn>>,
+}
+
+impl Host {
+    pub fn new(port: Arc<dyn ClaudePort>) -> Self {
+        Self {
+            port,
+            chats: Mutex::default(),
+        }
+    }
+
+    fn chats(&self) -> MutexGuard<'_, HashMap<TurnIdentity, Arc<Chat>>> {
+        self.chats.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn chat(&self, target: &TurnIdentity) -> Option<Arc<Chat>> {
+        self.chats().get(target).cloned()
+    }
+
+    /// Stop the chat and forget it, but never another chat that took its place.
+    async fn end(&self, chat: &Arc<Chat>) -> Result<bool, String> {
+        let ended = chat.stop().await.map_err(|_| UNAVAILABLE)?;
+        let mut chats = self.chats();
+        if chats
+            .get(&chat.target)
+            .is_some_and(|current| Arc::ptr_eq(current, chat))
+        {
+            chats.remove(&chat.target);
+        }
+        Ok(ended)
+    }
+}
+
+/// Ends the authority of a turn's callbacks, also when its stream is dropped.
+struct Slot<'a>(&'a Chat);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.state().turn = None;
+    }
+}
+
+impl Chat {
+    fn new(target: TurnIdentity, port: Arc<dyn ClaudePort>, mut launch: ProviderLaunch) -> Self {
+        let history = std::mem::replace(&mut launch.history, LaunchHistory::None);
+        let state = ChatState {
+            process: None,
+            stopped: false,
+            stale: false,
+            busy: false,
+            model: launch.model.clone(),
+            resume: launch.provider_resume_id.clone(),
+            history,
+            owed: Vec::new(),
+            plan_file: None,
+            transcript_reported: false,
+            turn: None,
+        };
+        Self {
+            target,
+            port,
+            launch: AsyncMutex::new(launch),
+            reading: AsyncMutex::new(()),
+            state: Mutex::new(state),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, ChatState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The running process, or a new one that resumes the session. A caller that goes away
+    /// leaves the start running, so its process always reaches the state or is gone. Only the
+    /// end of the runtime cuts a start short, and then the client's own drop ends the process.
+    async fn ready(
+        self: &Arc<Self>,
+        mode: Option<ChatMode>,
+    ) -> Result<Arc<Process>, TurnStreamError> {
+        let chat = self.clone();
+        tokio::spawn(async move { chat.connect(mode).await })
+            .await
+            .unwrap_or(Err(TurnStreamError::Internal))
+    }
+
+    /// The old process has ended before the new one starts.
+    async fn connect(
+        self: &Arc<Self>,
+        mode: Option<ChatMode>,
+    ) -> Result<Arc<Process>, TurnStreamError> {
+        let mut launch = self.launch.lock().await;
+        {
+            let state = self.state();
+            if state.stopped {
+                return Err(TurnStreamError::Internal);
+            }
+            if let Some(process) = &state.process
+                && !state.stale
+                && !state.busy
+            {
+                return Ok(process.clone());
+            }
+        }
+        self.end_process().await.map_err(|error| failure(&error))?;
+        {
+            let state = self.state();
+            launch.model.clone_from(&state.model);
+            launch.provider_resume_id.clone_from(&state.resume);
+        }
+        if let Some(mode) = mode {
+            launch.permission_mode = mode;
+        }
+        let control = hooks::control(Arc::downgrade(self));
+        let process = Process::start(&*self.port, &self.target, &launch, control).await?;
+        let process = Arc::new(process);
+        let stopped = {
+            let mut state = self.state();
+            state.process = Some(process.clone());
+            // The model can have changed while the process started.
+            state.stale = state.model != launch.model;
+            state.busy = false;
+            state.stopped
+        };
+        if stopped {
+            // The stop may have given up waiting for `launch`.
+            self.end_process().await.map_err(|error| failure(&error))?;
+            return Err(TurnStreamError::Internal);
+        }
+        Ok(process)
+    }
+
+    /// End the process, if there is one. A call that is cut short can be repeated. The caller
+    /// holds `launch`, so no other process can take its place meanwhile.
+    async fn end_process(&self) -> Result<bool, ClientError> {
+        let Some(process) = self.state().process.clone() else {
+            return Ok(false);
+        };
+        process.client.read().await.disconnect().await?;
+        self.state().process = None;
+        Ok(true)
+    }
+
+    async fn stop(&self) -> Result<bool, ClientError> {
+        {
+            let mut state = self.state();
+            state.stopped = true;
+            state.turn = None;
+        }
+        let _launch = self.launch.lock().await;
+        self.end_process().await
+    }
+
+    /// History the next prompt owes. A failed read leaves it owed.
+    async fn owed_history(&self) -> Option<String> {
+        let unreadable = matches!(self.state().history, LaunchHistory::Unreadable);
+        if unreadable {
+            let source = self.launch.lock().await.source_session_id.clone();
+            let history = self.port.history(&self.target, source.as_deref()).await;
+            self.state().history = history;
+        }
+        match &self.state().history {
+            LaunchHistory::Loaded(messages) => context::history_text(messages),
+            LaunchHistory::None | LaunchHistory::Unreadable => None,
+        }
+    }
+
+    async fn stream(
+        self: &Arc<Self>,
+        request: &TurnRequest,
+        output: &mut TurnOutput<'_>,
+        callbacks: Callbacks,
+    ) -> Result<TurnCompletion, TurnStreamError> {
+        let _reading = self.reading.lock().await;
+        // Before anything is read that a commit of this turn compares.
+        let lease = self.port.lease().map_err(|_| TurnStreamError::Internal)?;
+        // Never looser than the stored mode. An unsettled mode counts as plan mode.
+        let mode = callbacks
+            .permission_state(&request.request_id)
+            .map_or(ChatMode::Plan, |(mode, _)| mode);
+        let process = self.ready(Some(mode)).await?;
+        self.sync_mode(mode).await;
+        let injected = request.injected_context.clone();
+        let mut parts: Vec<String> = injected
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect();
+        let history = self.owed_history().await;
+        let has_history = history.is_some();
+        parts.extend(history);
+        let turn = Arc::new(Turn {
+            callbacks,
+            request_id: request.request_id.clone(),
+            lease,
+            parts: Mutex::new(parts),
+            history: has_history,
+            delivery: AsyncMutex::new(Delivery::new()),
+            rests: AsyncMutex::default(),
+            decided: Mutex::default(),
+            failed: Notify::new(),
+        });
+        self.state().turn = Some(turn.clone());
+        let slot = Slot(self);
+        let result = self.follow(&process, &turn, request, output).await;
+        drop(slot);
+        let unfinished = result.is_err() && self.state().busy;
+        if unfinished {
+            self.request_interrupt(&process).await;
+            let ended = timeout(DRAIN_LIMIT, self.drain(&process)).await;
+            self.settle_interrupt(ended == Ok(true));
+        }
+        result
+    }
+
+    /// Send the prompt and pass on every event up to its Result.
+    async fn follow(
+        &self,
+        process: &Process,
+        turn: &Turn,
+        request: &TurnRequest,
+        output: &mut TurnOutput<'_>,
+    ) -> Result<TurnCompletion, TurnStreamError> {
+        let prompt = if request.content_blocks.is_empty() {
+            PromptInput::Text(request.content.clone())
+        } else {
+            PromptInput::Blocks(request.content_blocks.clone())
+        };
+        self.state().busy = true;
+        if let Err(error) = process.client.write().await.query(prompt).await {
+            self.lost();
+            return Err(failure(&error));
+        }
+        let client = process.client.read().await;
+        let mut translator = events::Translator::default();
+        let mut model = None;
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = turn.failed.notified() => return Err(TurnStreamError::Internal),
+                event = client.receive() => event,
+            };
+            let event = match event {
+                Some(Ok(event)) => event,
+                Some(Err(error)) => {
+                    self.lost();
+                    return Err(failure(&error));
+                }
+                None => {
+                    self.lost();
+                    return Err(TurnStreamError::Connection);
+                }
+            };
+            self.settle_delivery(turn, &event).await;
+            self.remember_session(&event);
+            if let ClaudeEvent::Assistant(message) = &event
+                && message["parent_tool_use_id"].is_null()
+                && let Some(name) = message["message"]["model"].as_str()
+            {
+                model = Some(name.to_owned());
+            }
+            for event in translator.translate(&event) {
+                emit(output, event).await?;
+            }
+            let ClaudeEvent::Result(result) = &event else {
+                continue;
+            };
+            self.state().busy = false;
+            let finished = translator.finish(result)?;
+            if let Some(content) = finished.text {
+                let chunk = TurnChunk {
+                    content,
+                    content_blocks: Vec::new(),
+                };
+                emit(output, TurnEvent::Text(chunk)).await?;
+            }
+            let (resume, configured) = {
+                let state = self.state();
+                (state.resume.clone(), state.model.clone())
+            };
+            let context_window = match model.or(configured) {
+                Some(model) => timeout(WINDOW_LIMIT, self.port.context_window(&model))
+                    .await
+                    .unwrap_or_default(),
+                None => None,
+            };
+            return Ok(TurnCompletion {
+                sdk_session_id: finished.session_id.or(resume).unwrap_or_default(),
+                tool_calls_count: finished.tool_calls_count,
+                usage: finished.usage,
+                context_window,
+                duration_ms: finished.duration_ms,
+            });
+        }
+    }
+
+    /// The process is gone or cannot be trusted. The next turn starts another one.
+    fn lost(&self) {
+        let mut state = self.state();
+        state.busy = false;
+        state.stale = true;
+    }
+
+    /// Keep the id that a new process has to resume.
+    fn remember_session(&self, event: &ClaudeEvent) {
+        let message = match event {
+            ClaudeEvent::System(message) if message["subtype"] == "init" => message,
+            ClaudeEvent::Result(message) => message,
+            _ => return,
+        };
+        if let Some(id) = message["session_id"].as_str().filter(|id| !id.is_empty()) {
+            self.state().resume = Some(id.into());
+        }
+    }
+
+    /// Store the queue once Claude has the answers. After a failure all of it stays owed,
+    /// so queued context can be repeated and is not lost.
+    async fn settle_delivery(&self, turn: &Turn, event: &ClaudeEvent) {
+        let mut delivery = turn.delivery.lock().await;
+        let Some(settled) = delivery.observe(event) else {
+            return;
+        };
+        let Staged { context, owed } = &settled.rest;
+        let stored = self.port.commit(&self.target, &turn.lease, context).await;
+        if stored.is_err() {
+            return;
+        }
+        self.state().owed.drain(..*owed);
+        if settled.prompt {
+            {
+                let mut state = self.state();
+                if matches!(state.history, LaunchHistory::Loaded(_)) {
+                    state.history = LaunchHistory::None;
+                }
+            }
+            let _ = turn.callbacks.prompt_delivered(&turn.request_id).await;
+        }
+    }
+
+    async fn request_interrupt(&self, process: &Process) {
+        let interrupt = async { process.client.read().await.interrupt().await };
+        // The drain shows whether it worked.
+        let _ = timeout(INTERRUPT_LIMIT, interrupt).await;
+    }
+
+    /// Read to the Result of the interrupted answer, so the next turn cannot show it.
+    async fn drain(&self, process: &Process) -> bool {
+        let client = process.client.read().await;
+        while let Some(Ok(event)) = client.receive().await {
+            self.remember_session(&event);
+            if matches!(event, ClaudeEvent::Result(_)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn settle_interrupt(&self, ended: bool) {
+        if ended {
+            self.state().busy = false;
+        } else {
+            self.lost();
+        }
+    }
+
+    async fn interrupt(&self) {
+        let process = {
+            let state = self.state();
+            state.process.clone().filter(|_| state.busy)
+        };
+        let Some(process) = process else {
+            return;
+        };
+        self.request_interrupt(&process).await;
+        let ended = timeout(DRAIN_LIMIT, async {
+            // A stream that is still alive reads the Result itself.
+            let _reading = self.reading.lock().await;
+            let busy = self.state().busy;
+            !busy || self.drain(&process).await
+        })
+        .await;
+        self.settle_interrupt(ended == Ok(true));
+    }
+
+    /// Tell the running CLI the chat's mode. The host judges every call itself, so a failure
+    /// only leaves the CLI behind until the next try.
+    async fn sync_mode(&self, mode: ChatMode) {
+        let Some(process) = self.state().process.clone() else {
+            return;
+        };
+        let wanted = permission_mode(mode);
+        let mut current = process.mode.lock().await;
+        if *current == Some(wanted) {
+            return;
+        }
+        let change = async {
+            let client = process.client.read().await;
+            client.set_permission_mode(wanted).await
+        };
+        // Unless the CLI confirms it, nobody knows whether it changed.
+        *current = None;
+        *current = matches!(timeout(MODE_LIMIT, change).await, Ok(Ok(()))).then_some(wanted);
+    }
+
+    async fn forget_mode(&self) {
+        let process = self.state().process.clone();
+        if let Some(process) = process {
+            *process.mode.lock().await = None;
+        }
+    }
+
+    async fn switch_model(&self, model: &str) {
+        let (process, from) = {
+            let mut state = self.state();
+            let from = state.model.replace(model.into());
+            (state.process.clone().filter(|_| !state.stale), from)
+        };
+        let switched = match process {
+            Some(process) if self.port.same_endpoint(from.as_deref(), model) => {
+                let client = process.client.read().await;
+                client.set_model(Some(model)).await.is_ok()
+            }
+            _ => false,
+        };
+        if !switched {
+            self.state().stale = true;
+        }
+    }
+}
+
+async fn emit(output: &mut TurnOutput<'_>, event: TurnEvent) -> Result<(), TurnStreamError> {
+    output
+        .event(event)
+        .await
+        .map_err(|_| TurnStreamError::OutputClosed)
+}
+
+impl ProviderHost for Host {
+    fn mode_context(
+        &self,
+        mode: ChatMode,
+        approved: bool,
+        feedback: Option<&str>,
+    ) -> Option<String> {
+        Some(context::mode_text(mode, approved, feedback))
+    }
+
+    fn start<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        launch: ProviderLaunch,
+    ) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            // A chat that is still here may own a process.
+            self.stop(&request.target).await?;
+            let config = LiveConfig {
+                mode: launch.permission_mode,
+                provider: Some("claude".into()),
+                workspace_generation: launch.workspace_generation,
+                ..request.live_config.clone().unwrap_or_default()
+            };
+            let session_ref = launch.session_ref.clone().unwrap_or_default();
+            let chat = Arc::new(Chat::new(request.target.clone(), self.port.clone(), launch));
+            // It is here before its process exists, so a stop finds a start that was dropped.
+            match self.chats().entry(request.target.clone()) {
+                Entry::Vacant(place) => {
+                    place.insert(chat.clone());
+                }
+                Entry::Occupied(_) => return Err(UNAVAILABLE.into()),
+            }
+            let Ok(process) = chat.ready(None).await else {
+                self.end(&chat).await?;
+                return Err(UNAVAILABLE.into());
+            };
+            Ok(TurnSession {
+                config,
+                message_id: request
+                    .message_id
+                    .clone()
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                session_ref,
+                current_branch: process.current_branch.clone(),
+                worktree_path: process.worktree_path.clone(),
+                plan_auto_switch: true,
+                available_commands: None,
+            })
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        output: &'a mut TurnOutput<'_>,
+        callbacks: Callbacks,
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
+        Box::pin(async move {
+            let chat = self
+                .chat(&request.target)
+                .ok_or(TurnStreamError::Internal)?;
+            chat.stream(request, output, callbacks).await
+        })
+    }
+
+    fn interrupt<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            if let Some(chat) = self.chat(target) {
+                chat.interrupt().await;
+            }
+            Ok(())
+        })
+    }
+
+    fn switch_model<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let chat = self.chat(target).ok_or(UNAVAILABLE)?;
+            if !self.port.accepts_model(model) {
+                return Err(UNAVAILABLE.into());
+            }
+            chat.switch_model(model).await;
+            Ok(())
+        })
+    }
+
+    fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(async move {
+            let Some(chat) = self.chat(target) else {
+                return Ok(StopOutcome::AlreadyGone);
+            };
+            Ok(if self.end(&chat).await? {
+                StopOutcome::Stopped
+            } else {
+                StopOutcome::AlreadyGone
+            })
+        })
+    }
+}

@@ -499,6 +499,8 @@ impl NativeLifecycle {
                         recovery::clear_edit_write(&mut state);
                     }
                     gates = replayed;
+                    // The full pass judged the input before this rewrite.
+                    response.plan_write = None;
                 }
             }
         }
@@ -550,6 +552,9 @@ impl NativeLifecycle {
                 mcp_calls,
             },
         );
+        if response.decision == HookDecision::Block {
+            response.plan_write = None;
+        }
         if turn_end {
             state.set(
                 "_blocked_turn_end_pending",

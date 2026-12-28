@@ -53,7 +53,7 @@ impl BackendSupervisor {
         let mut guard = match self.lock_lease(lease, limit).await {
             Ok(guard) => guard,
             Err(error) => {
-                tracing::warn!(target: "gobby.lifecycle", "lease not released: {error:#}");
+                tracing::warn!(target: "gobby.lifecycle", class = %crate::lease::failure_class(&error), "lease not released");
                 return Ok(());
             }
         };
@@ -75,7 +75,7 @@ fn report_settle(settled: Option<Result<()>>) {
     match settled {
         Some(Ok(())) => {}
         Some(Err(error)) => {
-            tracing::warn!(target: "gobby.lifecycle", "backend lease lost before release: {error:#}");
+            tracing::warn!(target: "gobby.lifecycle", class = %crate::lease::failure_class(&error), "backend lease lost before release");
         }
         None => {
             tracing::warn!(

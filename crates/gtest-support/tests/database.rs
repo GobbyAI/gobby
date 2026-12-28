@@ -1,5 +1,4 @@
-//! Per-run database lifecycle on the test hub. Tests that touch the hub
-//! skip with a printed line when DATABASE_URL is unset; the sweep refusals need no hub.
+//! Per-run database lifecycle on the test hub. The sweep refusals need no hub.
 
 use std::future::Future;
 use std::io::ErrorKind;
@@ -19,23 +18,18 @@ use gobby_test_support::database::{
     start_run_database, sweep_dead_pid,
 };
 use gobby_test_support::hub_guard::{
-    DbUrlError, GuardMode, HARNESS_DATABASE_PREFIX, HubGuard, SHARED_PORTS, check_test_hub,
+    GuardMode, HARNESS_DATABASE_PREFIX, HubGuard, SHARED_PORTS, check_test_hub,
     database_url_for_tests, derive_run_url, harness_database_name, maintenance_url,
     run_database_pid,
 };
 
 use super::guard::materialize_profile;
 
-/// The hub URL, or `None` after printing why the test is skipped.
+/// The hub URL. Always `Some`: a missing or refused hub panics.
 fn test_hub_url() -> Option<String> {
-    match database_url_for_tests() {
-        Ok(url) => Some(url),
-        Err(DbUrlError::Unset) => {
-            println!("skipping: DATABASE_URL is unset, so the test hub is not available");
-            None
-        }
-        Err(DbUrlError::Refused(error)) => panic!("DATABASE_URL is refused: {error}"),
-    }
+    Some(
+        database_url_for_tests().unwrap_or_else(|error| panic!("DATABASE_URL is refused: {error}")),
+    )
 }
 
 fn strict_guard(url: &str) -> HubGuard {

@@ -402,3 +402,32 @@ fn settings_use_one_epoch_and_next_capture_sees_changes() -> Result<()> {
     assert!(capture(&values).is_err());
     Ok(())
 }
+
+#[test]
+fn settings_validate_the_shell_pipe_drain_grace() -> Result<()> {
+    let key = "cron.shell_pipe_drain_grace_ms";
+    let mut values = serde_json::Map::new();
+    assert_eq!(
+        capture(&values)?.shell_pipe_drain_grace,
+        Duration::from_millis(50)
+    );
+    for milliseconds in [0, 250] {
+        values.insert(key.into(), json!(milliseconds));
+        assert_eq!(
+            capture(&values)?.shell_pipe_drain_grace,
+            Duration::from_millis(milliseconds)
+        );
+    }
+    for invalid in [
+        json!(-1),
+        json!(251),
+        json!("50"),
+        json!(50.0),
+        json!(true),
+        Value::Null,
+    ] {
+        values.insert(key.into(), invalid);
+        assert!(capture(&values).is_err());
+    }
+    Ok(())
+}

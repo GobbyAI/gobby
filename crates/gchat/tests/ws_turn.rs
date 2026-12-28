@@ -25,22 +25,24 @@ const MESSAGE_ID: &str = "fixture-message";
 
 #[path = "ws_turn/output_events.rs"]
 mod output_events;
+#[path = "ws_turn/recipients.rs"]
+mod recipients;
+#[path = "ws_turn/terminal_events.rs"]
+mod terminal_events;
 
 #[derive(Default)]
 struct Output(Mutex<Vec<Value>>, Notify);
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                self.0
-                    .lock()
-                    .expect("replies")
-                    .push(serde_json::from_str(&text).expect("JSON reply"));
-                self.1.notify_one();
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            self.0
+                .lock()
+                .expect("replies")
+                .push(serde_json::from_str(&text).expect("JSON reply"));
+            self.1.notify_one();
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -198,6 +200,7 @@ struct FakeHost {
     events: Mutex<Vec<Event>>,
     started: Notify,
     resume_configuration: Notify,
+    resume_recipients: Notify,
 }
 
 struct BlockedStream<'a>(&'a FakeHost, &'a str);
@@ -248,6 +251,9 @@ impl TurnHost for FakeHost {
                 .lock()
                 .expect("events")
                 .push(Event::Prepared(request.request_id.clone()));
+            if request.content == "startup failure" {
+                return Err("private fixture startup detail".into());
+            }
             let provider = fixture_provider(request);
             Ok(TurnSession {
                 config: LiveConfig {
@@ -275,6 +281,9 @@ impl TurnHost for FakeHost {
         output: &'a mut TurnOutput<'_>,
     ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
+            if request.content == recipients::STAGED_STREAM {
+                return recipients::staged_stream(self, output).await;
+            }
             if request.content == "block" {
                 let _stream = BlockedStream(self, &request.request_id);
                 self.started.notify_one();
@@ -294,6 +303,9 @@ impl TurnHost for FakeHost {
                 })
                 .await
                 .map_err(|_| TurnStreamError::OutputClosed)?;
+            if let Some(error) = terminal_events::stream_failure(&request.content) {
+                return Err(error);
+            }
             if let Some(completion) = output_events::completion(&request.content, provider) {
                 return Ok(completion);
             }
@@ -415,7 +427,7 @@ async fn turn_uses_resolved_scope_and_updates_binding() {
 }
 
 #[tokio::test]
-async fn stop_drops_the_active_stream_before_lifecycle_without_a_success_frame() {
+async fn stop_drops_the_active_stream_and_sends_one_interrupted_done() {
     let host = Arc::new(FakeHost::default());
     let runtime = ChatRuntime::default().with_turn_host(host.clone());
     let (connection, output) = scoped_connection(PROJECT, Some(SESSION));
@@ -427,6 +439,19 @@ async fn stop_drops_the_active_stream_before_lifecycle_without_a_success_frame()
     assert_eq!(
         preceding.last().expect("session frame")["type"],
         "session_info"
+    );
+    dispatch(
+        &runtime,
+        &connection,
+        json!({"type":"stop_chat", "conversation_id":"shared"}),
+    )
+    .await;
+    assert_eq!(
+        output.take(),
+        [json!({
+            "type": "chat_stream", "request_id": "old", "conversation_id": "shared",
+            "message_id": MESSAGE_ID, "content": "", "done": true, "interrupted": true,
+        })]
     );
     dispatch(
         &runtime,
@@ -672,7 +697,13 @@ async fn queued_implicit_stop_leaves_successor_on_another_socket() {
         ]
     );
     dispatch(&runtime, &second, json!({"type":"stop_chat"})).await;
-    assert!(output.take().is_empty());
+    assert_eq!(
+        output.take(),
+        [json!({
+            "type": "chat_stream", "request_id": "after-switch", "conversation_id": "shared",
+            "message_id": MESSAGE_ID, "content": "", "done": true, "interrupted": true,
+        })]
+    );
     assert!(host.events.lock().expect("events").ends_with(&[
         Event::Dropped("after-switch".into()),
         Event::Ended(target("shared", SESSION), TurnEnd::Stop),

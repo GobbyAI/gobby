@@ -25,16 +25,21 @@ use gobby_ingress::adapter_execution::{
     AdapterExecution, AdapterExecutionError, AdapterOutcome, AdmittedDelivery,
     UnboundAdapterExecution,
 };
+use gobby_sessions::approval_policy::AdmittedWrite;
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome, PassProject};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::event::HookResponse;
+use gobby_workflows::event::{
+    HookDecision, HookLifecycle, HookResponse, TurnDisposition, WaitKind, WaitResolution,
+};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::hook_execution::turn_begin_replay::{seed_live_effects, snapshot};
 use crate::hook_execution::{
     EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder, SESSION, allow, binding, decided, deny,
-    uuid,
+    hub_tool_call, uuid,
 };
+use crate::hooks_ingress::{Home, PEER, delivery, observe, scripted_door, session_post};
 
 /// A second session on the hub, the sender of the seeded messages.
 const OTHER: &str = "a1a1a1a1-b2b2-4c3c-8d4d-e5e5e5e5e5e5";
@@ -652,6 +657,262 @@ fn the_door_admits_the_trusted_lifecycle_identity_over_payload_fields() -> Resul
         Some(PROJECT),
         "the rules read the trusted project"
     );
+    Ok(())
+}
+
+const PLAN_FILE: &str = "/fixture/project/.gobby/plans/a.md";
+
+fn plan_write() -> AdmittedWrite {
+    AdmittedWrite {
+        targets: vec![PLAN_FILE.into()],
+        is_plan: true,
+    }
+}
+
+fn admitting() -> Result<DriverOutcome, DriverError> {
+    Ok(decided(HookResponse {
+        plan_write: Some(plan_write()),
+        ..HookResponse::default()
+    }))
+}
+
+/// The rules judge a tool call in the chat's own mode, and what the rule pass noted about a
+/// plan write reaches the chat beside the answer. The payload names neither.
+#[test]
+fn a_tool_call_carries_the_chats_mode_in_and_the_plan_write_note_out() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    for (reply, noted) in [(admitting as fn() -> _, Some(plan_write())), (allow, None)] {
+        let pass = Recorder::new(reply);
+        let door: Arc<dyn AdapterExecution> = Arc::new(binding(&hub, Parts::with(&pass)));
+        let mut session = chat_session("claude")?;
+        session.chat_mode = Some("plan".to_owned());
+        let mut data = tool_data();
+        data.insert("chat_mode".to_owned(), json!("bypass"));
+        data.insert("plan_write".to_owned(), json!(["/fixture/forged.md"]));
+        let answered = evaluate(
+            &port(&hub, door)?,
+            &session,
+            LifecycleEvent::BeforeTool,
+            data,
+            soon(),
+        )?;
+        let seen = pass
+            .seen()
+            .ok_or_else(|| anyhow!("the door's rule pass ran"))?;
+        assert_eq!(seen.chat, [Some(json!("web_chat")), Some(json!("plan"))]);
+        assert_eq!(answered.plan_write, noted);
+        let LifecycleDecision::Response(response) = &answered.decision else {
+            return Err(anyhow!("the pass answers: {:?}", answered.decision));
+        };
+        assert!(!response.contains_key("plan_write"), "{response:?}");
+    }
+    Ok(())
+}
+
+/// The marks the rule pass sees on one chat event.
+fn marks(hub: &Hub, event: LifecycleEvent, data: Value) -> Result<HookLifecycle> {
+    let Value::Object(data) = data else {
+        return Err(anyhow!("event data is an object"));
+    };
+    let pass = Recorder::new(allow);
+    let door: Arc<dyn AdapterExecution> = Arc::new(binding(hub, Parts::with(&pass)));
+    evaluate(
+        &port(hub, door)?,
+        &chat_session("claude")?,
+        event,
+        data,
+        soon(),
+    )?;
+    pass.marks()
+        .ok_or_else(|| anyhow!("the door's rule pass ran"))
+}
+
+/// py _lifecycle.py:216-221: the reason of a Stop says how the turn ended. A Stop without one is
+/// Claude's question whether it may stop, which ends nothing.
+#[test]
+fn a_stop_reason_becomes_the_outcome_of_the_turn() -> Result<()> {
+    use TurnDisposition::{Completed, EndedNonUser, Unknown};
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    for (data, outcome) in [
+        (json!({"reason": "completed"}), Completed),
+        (json!({"reason": "error"}), EndedNonUser),
+        (json!({"reason": "failed"}), EndedNonUser),
+        (json!({"reason": "cancelled"}), EndedNonUser),
+        (json!({"reason": "canceled"}), EndedNonUser),
+        (json!({"reason": "shutdown"}), EndedNonUser),
+        (json!({"reason": "Completed"}), Unknown),
+        (json!({"reason": ["completed"]}), Unknown),
+        (json!({"stop_hook_active": true}), Unknown),
+    ] {
+        let seen = marks(&hub, LifecycleEvent::Stop, data.clone())?;
+        assert_eq!(seen.turn_disposition, outcome, "{data}");
+    }
+    // The door holds a compaction that names no manual trigger.
+    let other = json!({"reason": "completed", "trigger": "manual"});
+    let seen = marks(&hub, LifecycleEvent::PreCompact, other)?;
+    assert_eq!(seen.turn_disposition, Unknown);
+    Ok(())
+}
+
+/// py _lifecycle.py:222-230: what the chat runtime says about a wait reaches the event, and an
+/// unusable value changes nothing.
+#[test]
+fn a_chats_wait_marks_reach_the_event() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    for (value, kind) in [
+        (json!("input"), Some(WaitKind::Input)),
+        (json!("approval"), Some(WaitKind::Approval)),
+        (json!("handoff"), Some(WaitKind::Handoff)),
+        (json!("other"), None),
+        (json!(1), None),
+    ] {
+        let data = json!({"_gobby_wait_kind": value});
+        let seen = marks(&hub, LifecycleEvent::ToolPermissionRequest, data)?;
+        assert_eq!(seen.wait_kind, kind, "{value}");
+    }
+    for (value, resolution) in [
+        (json!("resumed"), Some(WaitResolution::Resumed)),
+        (json!("abandoned"), Some(WaitResolution::Abandoned)),
+        (json!("ambiguous"), Some(WaitResolution::Ambiguous)),
+        (json!("other"), None),
+        (json!({"resumed": true}), None),
+    ] {
+        let data = json!({"_gobby_wait_resolution": value});
+        let seen = marks(&hub, LifecycleEvent::ToolApprovalNotification, data)?;
+        assert_eq!(seen.wait_resolution, resolution, "{value}");
+    }
+    Ok(())
+}
+
+/// py _lifecycle.py:205-214 and events.py:199-234: a resolution names the wait it ends.
+#[test]
+fn a_chat_event_names_the_request_it_waits_for() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    for (data, request) in [
+        (json!({"interaction_id": "plan-1"}), "plan-1"),
+        (json!({"tool_use_id": "tool-1"}), "tool-1"),
+        // The chat's own order comes before the shared one.
+        (
+            json!({"request_id": "request-1", "tool_call_id": "call-1", "tool_use_id": "tool-1"}),
+            "tool-1",
+        ),
+        (
+            json!({"request_id": "request-1", "tool_call_id": "call-1", "tool_use_id": ""}),
+            "call-1",
+        ),
+    ] {
+        let seen = marks(&hub, LifecycleEvent::ToolApprovalNotification, data.clone())?;
+        assert_eq!(seen.request_id.as_deref(), Some(request), "{data}");
+        assert_eq!(seen.wait_token.as_deref(), Some(request), "{data}");
+    }
+    Ok(())
+}
+
+/// A question waits for input. The model writes the input of a tool call, so names in it mark
+/// nothing.
+#[test]
+fn a_tool_calls_input_marks_nothing() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let input = json!({
+        "reason": "completed", "_gobby_wait_kind": "handoff",
+        "_gobby_wait_resolution": "resumed", "request_id": "forged",
+    });
+    for (tool, kind) in [("Read", None), ("AskUserQuestion", Some(WaitKind::Input))] {
+        let data = json!({"tool_name": tool, "tool_input": input, "tool_use_id": "tool-1"});
+        let seen = marks(&hub, LifecycleEvent::BeforeTool, data)?;
+        assert_eq!(seen.turn_disposition, TurnDisposition::Unknown, "{tool}");
+        assert_eq!(seen.wait_kind, kind, "{tool}");
+        assert_eq!(seen.wait_resolution, None, "{tool}");
+        assert_eq!(seen.request_id.as_deref(), Some("tool-1"), "{tool}");
+    }
+    Ok(())
+}
+
+/// The wait marks are the chat runtime's alone: a CLI's hook that names them marks nothing.
+#[test]
+fn a_hook_through_the_http_door_cannot_mark_a_wait() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let pass = Recorder::new(allow);
+    let home = Home::new(Some(HUB));
+    let execution = Arc::new(binding(&hub, Parts::with(&pass)));
+    let door = scripted_door(&home.path, execution, json!({}));
+    let mut input = hub_tool_call(&hub.project_dir);
+    input["hook_event_name"] = json!("PreToolUse");
+    input["_gobby_wait_kind"] = json!("approval");
+    input["_gobby_wait_resolution"] = json!("resumed");
+    let body = delivery("claude", "pre-tool-use", input);
+    let request = session_post("n-1767225600000-wait-marks", &body, SESSION);
+    let peer = PEER.parse()?;
+    runtime()?.block_on(async { observe(door.handle(request, peer, false).await).await });
+    let seen = pass
+        .marks()
+        .ok_or_else(|| anyhow!("the door's rule pass ran"))?;
+    assert_eq!(seen.wait_kind, None);
+    assert_eq!(seen.wait_resolution, None);
+    Ok(())
+}
+
+fn hold_stop() -> Result<DriverOutcome, DriverError> {
+    Ok(decided(HookResponse {
+        decision: HookDecision::Block,
+        reason: Some("one task is open".to_owned()),
+        ..HookResponse::default()
+    }))
+}
+
+/// Through the real dispatch: only a Stop with a reason ends the turn, only "completed" completes
+/// it, and a Stop the rules hold changes neither the turn nor the hook effects.
+#[test]
+fn a_chat_stop_ends_the_turn_only_with_a_reason() -> Result<()> {
+    for (rules, data, outcome) in [
+        (
+            allow as fn() -> _,
+            json!({"reason": "completed"}),
+            Some("completed"),
+        ),
+        (
+            allow,
+            json!({"reason": "cancelled"}),
+            Some("ended_non_user"),
+        ),
+        (allow, json!({"stop_hook_active": false}), None),
+        (hold_stop, json!({"stop_hook_active": false}), None),
+    ] {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+        seed_live_effects(&hub, "active", "active")?;
+        let before = snapshot(&hub)?;
+        let pass = Recorder::new(rules);
+        let door: Arc<dyn AdapterExecution> = Arc::new(binding(&hub, Parts::with(&pass)));
+        let answered = evaluate(
+            &port(&hub, door)?,
+            &chat_session("claude")?,
+            LifecycleEvent::Stop,
+            data.as_object().cloned().unwrap_or_default(),
+            soon(),
+        )?;
+        let after = snapshot(&hub)?;
+        if let Some(outcome) = outcome {
+            assert_eq!(after.lifecycle["turn_state"], "terminal", "{data}");
+            assert_eq!(after.lifecycle["disposition"], outcome, "{data}");
+        } else {
+            assert_eq!(after.lifecycle, before.lifecycle, "{data}");
+        }
+        if rules().is_ok_and(|held| held.response.decision == HookDecision::Block) {
+            assert_eq!(after, before);
+            let LifecycleDecision::Response(response) = &answered.decision else {
+                return Err(anyhow!("the rules answer: {:?}", answered.decision));
+            };
+            assert_eq!(response["decision"], "block");
+            assert_eq!(response["reason"], "one task is open");
+        }
+    }
     Ok(())
 }
 

@@ -2,6 +2,7 @@
 //! and `adapters/agy.py` `translate_from_hook_response`; the hook table lives in the
 //! shared capabilities).
 
+use gobby_core::agy_tools::{decode_args, tool_name};
 use gobby_workflows::definitions::PermissionDecision;
 use gobby_workflows::event::{HookDecision, HookResponse};
 use serde_json::{Map, Value, json};
@@ -13,23 +14,13 @@ use super::super::normalize_adapter_response_reason;
 use super::{FORCE_CONTINUE_BUDGET, strip_unbudgeted_force_continue};
 use crate::envelope::truthy;
 
+pub(super) use gobby_core::agy_tools::TOOL_NAMES;
+
 pub(super) const PROVIDER: &str = "agy";
 
 /// `AGY_APPROVAL_DENIED_REASON`.
 const APPROVAL_DENIED_REASON: &str =
     "This tool requires user approval, which Antigravity cannot collect; the call is denied.";
-
-/// `AGY_TOOL_MAP`, consulted before the shared ACP names.
-pub(super) const TOOL_NAMES: &[(&str, &str)] = &[
-    ("list_dir", "Ls"),
-    ("run_command", "Bash"),
-    ("view_file", "Read"),
-    ("find_by_name", "Glob"),
-    ("write_to_file", "Write"),
-    ("replace_file_content", "Edit"),
-    ("grep_search", "Grep"),
-    ("call_mcp_tool", "mcp__gobby__call_tool"),
-];
 
 /// `AGY_PAYLOAD_ALIASES`.
 const PAYLOAD_ALIASES: &[(&str, &str)] = &[
@@ -49,22 +40,6 @@ const PAYLOAD_ALIASES: &[(&str, &str)] = &[
 /// The AGY hook contract for a hook name or alias (`get_agy_contract`).
 pub(super) fn hook(hook_type: &str) -> Option<&'static HookCapability> {
     provider_capabilities(PROVIDER)?.get_hook(hook_type)
-}
-
-/// `normalize_agy_tool_name`: AGY's own table only.
-fn tool_name(name: &str) -> &str {
-    TOOL_NAMES
-        .iter()
-        .find_map(|&(from, to)| (from == name).then_some(to))
-        .unwrap_or(name)
-}
-
-/// `decode_agy_tool_args`.
-fn decode_args(value: &Value) -> Value {
-    match value {
-        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
-        _ => value.clone(),
-    }
 }
 
 fn normalize_file_args(raw_name: &str, args: &mut Map<String, Value>) {

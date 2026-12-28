@@ -44,7 +44,7 @@ const WRITE_TOKEN: &str = "task-close-snapshot-test";
 const FALLBACK_MACHINE: &str = "60000000-0000-0000-0000-000000000002";
 /// Facts `_evaluate_close` derives before the snapshot (`_lifecycle_close.py:182-196`), plus
 /// the intent Python's caller may set; everything else in `facts` is captured.
-const CALLER_FACTS: [&str; 13] = [
+const CALLER_FACTS: [&str; 14] = [
     "closure_intent",
     "superseded_by",
     "repository_available",
@@ -55,6 +55,7 @@ const CALLER_FACTS: [&str; 13] = [
     "task_files_clean",
     "dirty_checkouts",
     "unavailable_checkouts",
+    "uncredited_calls",
     "integration_ancestry",
     "candidate_paths",
     "candidate_paths_available",
@@ -423,8 +424,8 @@ impl Replay {
         Ok(expected)
     }
 
-    /// Replay into a fresh database and return the native capture; `None` when the support
-    /// harness skips for an unset `DATABASE_URL`.
+    /// Replay into a fresh database and return the native capture, always `Some`: an unset
+    /// `DATABASE_URL` is an error.
     fn prepare(&self) -> Result<Option<PreparedClosure>> {
         let mut prepared = None;
         with_database_url(async |client, url| {

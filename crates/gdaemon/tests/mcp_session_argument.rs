@@ -137,7 +137,7 @@ fn seed_hub(hub: &Hub) {
 
 /// The REST call route or the per-tool route.
 #[derive(Clone, Copy, Debug)]
-enum Route {
+pub(crate) enum Route {
     Call,
     PerTool,
 }
@@ -145,14 +145,14 @@ enum Route {
 /// How a REST call is sent: marked, so it runs the policy pass, or unmarked from an API key,
 /// so it runs none.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Mark {
+pub(crate) enum Mark {
     Wrapped,
     Unmarked,
 }
 
 type Reply = (u16, Value);
 
-fn request(target: &str, headers: &[(&str, String)], body: &Value) -> Request<Body> {
+pub(crate) fn request(target: &str, headers: &[(&str, String)], body: &Value) -> Request<Body> {
     let bytes = body.to_string().into_bytes();
     let mut request = Request::builder()
         .method(Method::POST)
@@ -170,7 +170,7 @@ fn request(target: &str, headers: &[(&str, String)], body: &Value) -> Request<Bo
     request
 }
 
-async fn send(fixture: &Fixture, request: Request<Body>) -> Reply {
+pub(crate) async fn send(fixture: &Fixture, request: Request<Body>) -> Reply {
     let peer: SocketAddr = PEER.parse().expect("a fixture peer");
     let response = tokio::time::timeout(
         Duration::from_secs(60),
@@ -190,7 +190,7 @@ async fn send(fixture: &Fixture, request: Request<Body>) -> Reply {
     (status, body)
 }
 
-fn api_key() -> (&'static str, String) {
+pub(crate) fn api_key() -> (&'static str, String) {
     (
         "authorization",
         format!("Bearer {}", api_key_format::generate()),
@@ -210,7 +210,7 @@ fn scope(fixture: &Fixture, project: &str) {
 }
 
 /// A REST call of `server:tool` with `arguments` on `route`, scoped to `project`.
-async fn rest(
+pub(crate) async fn rest(
     fixture: &Fixture,
     route: Route,
     mark: Mark,
@@ -239,19 +239,25 @@ async fn rest(
 
 /// A `/mcp` `call_tool` of `server:tool` with `arguments`, from the seeded caller session in
 /// the project the call names.
-async fn mcp(
+pub(crate) async fn mcp(
     fixture: &Fixture,
     (server, tool): (&str, &str),
     arguments: Value,
     project: &str,
 ) -> Reply {
+    let arguments = json!({
+        "server_name": server, "tool_name": tool, "arguments": arguments,
+        "session_id": CALLER_SESSION, "project_id": project,
+    });
+    mcp_tool(fixture, "call_tool", arguments).await
+}
+
+/// A `/mcp` call of the gateway tool `name`.
+pub(crate) async fn mcp_tool(fixture: &Fixture, name: &str, arguments: Value) -> Reply {
     assert!(fixture.open_mcp_entry(), "the /mcp entry is held");
     let body = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "call_tool", "arguments": {
-            "server_name": server, "tool_name": tool, "arguments": arguments,
-            "session_id": CALLER_SESSION, "project_id": project,
-        }},
+        "params": {"name": name, "arguments": arguments},
     });
     let headers = [
         ("host", HOST.to_owned()),
@@ -694,9 +700,9 @@ fn short_arguments() -> Map<String, Value> {
 }
 
 /// Captured log output.
-type Logs = Arc<Mutex<Vec<u8>>>;
+pub(crate) type Logs = Arc<Mutex<Vec<u8>>>;
 
-struct LogWriter(Logs);
+pub(crate) struct LogWriter(pub(crate) Logs);
 
 impl std::io::Write for LogWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

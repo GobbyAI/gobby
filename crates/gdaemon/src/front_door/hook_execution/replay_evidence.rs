@@ -9,7 +9,11 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::{
     adapters::{agy::start_clears_help_deferral, parse_enqueued_at},
     envelope::EnvelopeKey,
-    pipeline::{DispatchError, receipt::ReceiptRequest},
+    pipeline::{
+        DispatchError,
+        compaction::HookRoute,
+        receipt::{AgyTurnBudget, ReceiptRequest},
+    },
     sessions::cli_claim::ProvenCli,
 };
 use gobby_sessions::hook_rows::HookMutationScope;
@@ -57,6 +61,7 @@ impl DeliveryCaller {
 }
 
 pub(in crate::front_door::hook_execution) struct AdmittedHookDelivery {
+    pub(super) route: HookRoute,
     spool_key: Option<EnvelopeKey>,
     detached_replay: bool,
     replay: KeylessBeginReplay,
@@ -67,10 +72,11 @@ pub(in crate::front_door::hook_execution) struct AdmittedHookDelivery {
 }
 
 impl AdmittedHookDelivery {
-    /// An in-process delivery: no spool key and never a detached replay, so no begin is skipped.
-    /// No kernel proved a caller and no receipt addresses it.
+    /// An in-process delivery of a chat host: no spool key and never a detached replay, so no
+    /// begin is skipped. No kernel proved a caller and no receipt addresses it.
     pub(super) fn in_process() -> Self {
         Self {
+            route: HookRoute::Chat,
             spool_key: None,
             detached_replay: false,
             replay: KeylessBeginReplay { enqueued_at: None },
@@ -84,6 +90,7 @@ impl AdmittedHookDelivery {
     pub(super) fn project(adapter: &Translator, detached_replay: bool) -> (Self, Option<String>) {
         let delivery = adapter.delivery();
         let mut provenance = Self {
+            route: HookRoute::Terminal,
             spool_key: delivery.key,
             detached_replay,
             replay: KeylessBeginReplay {
@@ -184,7 +191,7 @@ pub(super) fn carry_paired_start(
 pub(super) fn receipt_request<'a>(
     scope: EpochScope,
     ids: Option<(&'a str, &'a str)>,
-    execution_num: Option<i64>,
+    agy_turn_budget: Option<AgyTurnBudget>,
     staged_effects: &'a StagedEffects,
     tool_decision: bool,
     skipped_begin: bool,
@@ -197,7 +204,7 @@ pub(super) fn receipt_request<'a>(
         scope,
         session_id,
         envelope_id,
-        execution_num,
+        agy_turn_budget,
         staged_effects,
         skip_empty_receipt: tool_decision,
     })

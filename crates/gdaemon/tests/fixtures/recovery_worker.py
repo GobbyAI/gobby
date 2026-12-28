@@ -39,7 +39,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 from gobby.worker.channel import (
     MAX_FRAME_BYTES,
@@ -69,11 +69,13 @@ COMPLETION = "recovery.completion_subscriber_recovery"
 MONITOR = "recovery.agent_lifecycle_monitor"
 PIPELINE = "recovery.pipeline_recovery"
 COMMUNICATIONS = "services.communications_start"
+TERMINAL_FOCUS = "terminal_focus_changed"
 RESTART_NOTICE = "restart_notice"
 START_PREFIX = "services.start."
 CRON = "cron.startup_reconcile"
 SERVED = (
     COMMUNICATIONS,
+    TERMINAL_FOCUS,
     RESTART_NOTICE,
     "spawn_web_terminal",
     DRAIN,
@@ -172,6 +174,30 @@ def _worker() -> _Worker:
     if WORKER is None:
         raise RuntimeError("no fixture worker")
     return WORKER
+
+
+async def terminal_focus_changed(
+    kind: Literal["refill_pending", "snapshot", "change"],
+    epoch: str,
+    generation: int,
+    sequence: int,
+    focused_terminals: tuple[str, ...] | None = None,
+    terminal_id: str | None = None,
+    focused: bool | None = None,
+) -> object:
+    return await _worker().answer(
+        TERMINAL_FOCUS,
+        {
+            "kind": kind,
+            "epoch": epoch,
+            "generation": generation,
+            "sequence": sequence,
+            "focused_terminals": focused_terminals,
+            "terminal_id": terminal_id,
+            "focused": focused,
+        },
+        True,
+    )
 
 
 async def hook_inbox_drain(*, restart_horizon_ms: int) -> object:

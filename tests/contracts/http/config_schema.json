@@ -2270,6 +2270,16 @@
           "default": 1440,
           "description": "Maximum duration for bounded cron actions"
         },
+        "cron.shell_pipe_drain_grace_ms": {
+          "type": "integer",
+          "namespace": "cron",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 50,
+          "description": "Maximum milliseconds to wait for native shell output to close after stopping"
+        },
         "cron.stale_run_grace_seconds": {
           "type": "integer",
           "namespace": "cron",
@@ -5459,6 +5469,16 @@
           "machineExport": false,
           "default": "~/.gobby",
           "description": "Directory for gterm sockets, pidfile, and control token."
+        },
+        "terminal_host.wake_dispatch_timeout_ms": {
+          "type": "integer",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 4000,
+          "description": "Maximum milliseconds the mailbox waits for wake dispatch, including preparation. A write already in flight keeps ownership until acknowledgement settles."
         },
         "terminal_host.write_ack_timeout_seconds": {
           "type": "number",

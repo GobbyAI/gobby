@@ -74,6 +74,7 @@ impl RunAssembly<'_> {
         let timestamp = match &record {
             TranscriptRecord::Message(message) => &message.timestamp,
             TranscriptRecord::ToolEvent(event) => &event.timestamp,
+            TranscriptRecord::GroupEnd => return,
         };
         let Some(at) = arm_time(&Value::String(timestamp.clone())) else {
             return;
@@ -121,6 +122,7 @@ impl RunAssembly<'_> {
                     _ => {}
                 }
             }
+            TranscriptRecord::GroupEnd => {}
             TranscriptRecord::ToolEvent(event) => match (event.phase.as_str(), event.call_id) {
                 ("begin", Some(id)) if !id.is_empty() => {
                     self.begin(id, event.tool, event.arguments, at)

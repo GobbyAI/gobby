@@ -8,11 +8,12 @@ use super::{
 };
 use crate::node_commands::{SpawnMode, SpawnWorkspace, WorkspaceMode};
 use anyhow::{Context, Result, ensure};
-use std::{
-    fs,
-    path::Path,
-    process::{Command as StdCommand, Stdio},
-};
+#[cfg(unix)]
+use gobby_core::checkout_admission::{self, removal::legacy_worktree_removed};
+#[cfg(unix)]
+use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
+use gobby_core::git_child::{GitExit, run_git};
+use std::{fs, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
 
 /// Resolves the workspace record a spawn asks for. `None` means `none` mode,
@@ -45,7 +46,7 @@ pub fn plan_workspace(
     };
     let base_branch = match &workspace.base_branch {
         Some(base) => base.clone(),
-        None => git_sync(source_root, &["rev-parse", "--abbrev-ref", "HEAD"])?,
+        None => default_base_branch(source_root)?,
     };
     Ok(Some(WorkspaceRecord {
         mode,
@@ -55,6 +56,8 @@ pub fn plan_workspace(
         source_root: source_root.to_owned(),
         reused: false,
         created: false,
+        #[cfg(unix)]
+        removal_witness: None,
     }))
 }
 
@@ -84,7 +87,7 @@ pub async fn prepare(
     checkpoint(cancel, "before create")?;
     if !record.reused {
         create(record).await?;
-        mark_created(agents, run_id).await?;
+        mark_created(agents, run_id, record).await?;
     }
     checkpoint(cancel, "before repair")?;
     repair::repair(&record.source_root, &record.path, provider, env).await
@@ -92,7 +95,9 @@ pub async fn prepare(
 
 /// Records in the run's state that its create made the tree, so a removal may retire it.
 #[cfg(unix)]
-async fn mark_created(agents: &NodeAgents, run_id: &str) -> Result<()> {
+async fn mark_created(agents: &NodeAgents, run_id: &str, planned: &WorkspaceRecord) -> Result<()> {
+    let mut observed = planned.clone();
+    observe_created(&mut observed).await;
     let mut state = agents.state.lock().await;
     let run = state
         .runs
@@ -102,9 +107,38 @@ async fn mark_created(agents: &NodeAgents, run_id: &str) -> Result<()> {
         .workspace
         .as_mut()
         .context("run has no workspace to mark created")?;
-    workspace.created = true;
+    ensure!(workspace == planned, "workspace changed during creation");
+    let proven = observed.removal_witness.is_some();
+    *workspace = observed;
     state.commit(&agents.home, &agents.changed)?;
+    ensure!(
+        !crate::periodic::natives::checkout_isolation_active() || proven,
+        "created workspace could not be verified for retirement"
+    );
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) async fn observe_created(record: &mut WorkspaceRecord) {
+    record.created = true;
+    let planned = record.clone();
+    record.removal_witness = tokio::task::spawn_blocking(move || {
+        let kind = match planned.mode {
+            WorkspaceMode::Worktree => checkout_admission::Kind::Worktree,
+            WorkspaceMode::Clone => checkout_admission::Kind::Clone,
+        };
+        checkout_admission::removal::Witness::observe(
+            kind,
+            &planned.path,
+            &planned.source_root,
+            Some(&planned.branch_name),
+            planned.base_branch.as_deref(),
+        )
+        .ok()
+    })
+    .await
+    .ok()
+    .flatten();
 }
 
 #[cfg(unix)]
@@ -115,6 +149,16 @@ fn checkpoint(cancel: &(dyn Fn() -> bool + Sync), step: &str) -> Result<()> {
 
 /// Removes a workspace and its branch. A missing path or branch counts as removed.
 pub async fn remove(record: &WorkspaceRecord) -> Result<()> {
+    remove_with_check(record, || true).await
+}
+
+pub(crate) async fn remove_with_check(
+    record: &WorkspaceRecord,
+    check: impl Fn() -> bool + Send + 'static,
+) -> Result<()> {
+    if !record.created {
+        return Ok(());
+    }
     // Held for the whole removal, so a deletion of the same tree in Python reads it as busy and
     // never as half-removed. A busy lock keeps the caller's record for a later retry.
     let _lock = RemovalLock::acquire(&record.path)?.with_context(|| {
@@ -123,16 +167,7 @@ pub async fn remove(record: &WorkspaceRecord) -> Result<()> {
             record.path.display()
         )
     })?;
-    match record.mode {
-        WorkspaceMode::Worktree => remove_worktree(record).await,
-        WorkspaceMode::Clone => {
-            if record.created && record.path.exists() {
-                fs::remove_dir_all(&record.path)
-                    .with_context(|| format!("remove clone {}", record.path.display()))?;
-            }
-            Ok(())
-        }
-    }
+    remove_owned(record, check).await
 }
 
 /// Tries every pending removal and deletes each record whose removal succeeds.
@@ -208,28 +243,51 @@ fn existing_record(
         source_root: source_root.to_owned(),
         reused: true,
         created: false,
+        #[cfg(unix)]
+        removal_witness: None,
     })
 }
 
 #[cfg(unix)]
-async fn create(record: &WorkspaceRecord) -> Result<()> {
+pub(crate) async fn create(record: &WorkspaceRecord) -> Result<()> {
+    create_for_retirement(
+        record,
+        crate::periodic::natives::checkout_isolation_active(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn create_for_retirement(record: &WorkspaceRecord, retirement_active: bool) -> Result<()> {
+    let git = DaemonGit::new();
     let base = record
         .base_branch
         .as_deref()
         .context("a new workspace needs a base branch")?;
-    // Resolve the base before any filesystem effect so a bad base leaves nothing behind.
-    let commit = git_output(
-        &record.source_root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{base}^{{commit}}"),
-        ],
-    )
-    .await
-    .with_context(|| format!("base {base} does not resolve to a commit"))?;
-    let commit = commit.trim();
+    let commit = if retirement_active {
+        let source = record.source_root.clone();
+        let base = base.to_owned();
+        tokio::task::spawn_blocking(move || {
+            checkout_admission::removal::Witness::creation_base(&source, &base)
+        })
+        .await?
+        .context("workspace source or local base cannot be verified for retirement")?
+    } else {
+        creation_git(
+            &git,
+            &record.source_root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{base}^{{commit}}"),
+            ],
+        )
+        .await
+        .with_context(|| format!("base {base} does not resolve to a commit"))?
+        .trim()
+        .to_owned()
+    };
     let parent = record
         .path
         .parent()
@@ -238,7 +296,8 @@ async fn create(record: &WorkspaceRecord) -> Result<()> {
     let path = path_str(&record.path)?;
     match record.mode {
         WorkspaceMode::Worktree => {
-            git_output(
+            creation_git(
+                &git,
                 &record.source_root,
                 &[
                     "worktree",
@@ -247,17 +306,18 @@ async fn create(record: &WorkspaceRecord) -> Result<()> {
                     "-b",
                     &record.branch_name,
                     path,
-                    commit,
+                    &commit,
                 ],
             )
             .await?;
         }
         WorkspaceMode::Clone => {
             let source = path_str(&record.source_root)?;
-            git_output(parent, &["clone", "-q", source, path]).await?;
-            git_output(
+            creation_git(&git, parent, &["clone", "-q", source, path]).await?;
+            creation_git(
+                &git,
                 &record.path,
-                &["checkout", "-q", "-b", &record.branch_name, commit],
+                &["checkout", "-q", "-b", &record.branch_name, &commit],
             )
             .await?;
         }
@@ -265,39 +325,107 @@ async fn create(record: &WorkspaceRecord) -> Result<()> {
     Ok(())
 }
 
-async fn remove_worktree(record: &WorkspaceRecord) -> Result<()> {
-    let path = path_str(&record.path)?;
-    // Only the tree and branch this record's create made are ours. A path or branch that already
-    // existed when create refused it stays as found.
-    let owned = record.created;
-    if owned
-        && record.path.exists()
-        && let Err(error) = git_output(
-            &record.source_root,
-            &["worktree", "remove", "--force", path],
-        )
+#[cfg(unix)]
+async fn creation_git(git: &DaemonGit, dir: &Path, args: &[&str]) -> Result<String> {
+    // The Git runner owns the child group and kills it at the operation deadline.
+    match git
+        .run(GitRequest::new(
+            dir,
+            args.iter().copied(),
+            super::commands::PREPARE_TIMEOUT,
+        ))
         .await
     {
-        // A checkout that still holds `.git` is not removable yet: keep the record.
-        if record.path.join(".git").exists() {
-            return Err(error);
+        GitOutcome::Exited {
+            code: 0, stdout, ..
+        } => Ok(String::from_utf8_lossy(&stdout).into_owned()),
+        GitOutcome::TimedOut { .. } => anyhow::bail!("agent workspace Git operation timed out"),
+        _ => anyhow::bail!("agent workspace Git operation failed"),
+    }
+}
+
+#[cfg(unix)]
+async fn remove_owned(
+    record: &WorkspaceRecord,
+    check: impl Fn() -> bool + Send + 'static,
+) -> Result<()> {
+    let record = record.clone();
+    tokio::task::spawn_blocking(move || {
+        use gobby_core::git_child::run_git_for_local_removal;
+
+        let present = match record.path.symlink_metadata() {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let Some(witness) = &record.removal_witness else {
+            if !present
+                && (record.mode == WorkspaceMode::Clone
+                    || legacy_worktree_removed(
+                        &record.path,
+                        &record.source_root,
+                        &record.branch_name,
+                    )
+                    .unwrap_or(false))
+            {
+                return Ok(());
+            }
+            anyhow::bail!("checkout removal proof is missing");
+        };
+        match record.mode {
+            WorkspaceMode::Clone => {
+                if present {
+                    witness.check_present(
+                        checkout_admission::Kind::Clone,
+                        &record.path,
+                        &record.source_root,
+                    )?;
+                    ensure!(check(), "checkout removal authority changed");
+                    fs::remove_dir_all(&record.path)?;
+                } else {
+                    witness.check_source(&record.path, &record.source_root)?;
+                }
+            }
+            WorkspaceMode::Worktree => {
+                if present {
+                    witness.check_present(
+                        checkout_admission::Kind::Worktree,
+                        &record.path,
+                        &record.source_root,
+                    )?;
+                    ensure!(check(), "checkout removal authority changed");
+                    let args = [
+                        "worktree",
+                        "remove",
+                        "--force",
+                        "--",
+                        path_str(&record.path)?,
+                    ]
+                    .map(Into::into);
+                    let output = run_git_for_local_removal(
+                        &record.source_root,
+                        &args,
+                        Duration::from_secs(30),
+                    )?;
+                    ensure!(
+                        output.status == GitExit::Code(0),
+                        "checkout tree removal failed"
+                    );
+                }
+                witness.delete_branch(&record.path, &record.source_root, check)?;
+            }
         }
-        fs::remove_dir_all(&record.path).with_context(|| format!("remove worktree {path}"))?;
-    }
-    git_output(&record.source_root, &["worktree", "prune"]).await?;
-    if !owned {
-        return Ok(());
-    }
-    let branch_ref = format!("refs/heads/{}", record.branch_name);
-    if git_succeeds(
-        &record.source_root,
-        &["show-ref", "--verify", "--quiet", &branch_ref],
-    )
+        Ok(())
+    })
     .await?
-    {
-        git_output(&record.source_root, &["branch", "-D", &record.branch_name]).await?;
-    }
-    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn remove_owned(
+    _record: &WorkspaceRecord,
+    _check: impl Fn() -> bool + Send + 'static,
+) -> Result<()> {
+    anyhow::bail!("checkout proof is unavailable on this platform")
 }
 
 fn root_dir(mode: WorkspaceMode) -> &'static str {
@@ -355,19 +483,20 @@ pub(super) async fn git_succeeds(dir: &Path, args: &[&str]) -> Result<bool> {
     Ok(status.success())
 }
 
-fn git_sync(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = StdCommand::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .with_context(|| format!("run git {} in {}", args.join(" "), dir.display()))?;
+fn default_base_branch(dir: &Path) -> Result<String> {
+    let output = run_git(
+        dir,
+        &["rev-parse", "--abbrev-ref", "HEAD"].map(Into::into),
+        None,
+        Duration::from_secs(10),
+    )
+    .context("resolve the agent workspace's base branch")?;
     ensure!(
-        output.status.success(),
-        "git {} failed in {}: {}",
-        args.join(" "),
-        dir.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
+        output.status == GitExit::Code(0),
+        "could not resolve the agent workspace's base branch"
     );
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
+
+#[cfg(all(test, unix))]
+mod tests;

@@ -1,6 +1,6 @@
 //! The tool host of pipeline `mcp` steps over a call entry with synthetic native tools.
 //!
-//! Every case seeds a run on an isolated migrated database and skips when `DATABASE_URL` is
+//! Every case seeds a run on an isolated migrated database and fails when `DATABASE_URL` is
 //! unset. The host checks the run, the launcher and the caller session before it calls; a
 //! refused call dispatches nothing. A dispatched call carries the launcher's scope and the
 //! verified run fact, its arguments filled as the tool proxy fills them, and its reply comes
@@ -332,6 +332,7 @@ fn call(
         execution_id: execution,
         step_execution_id: Some(row),
         session_id: session,
+        launcher: LauncherScope::unbound(),
     }
 }
 

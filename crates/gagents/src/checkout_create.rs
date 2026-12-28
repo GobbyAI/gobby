@@ -51,6 +51,11 @@ impl Failure {
         &self.error
     }
 
+    #[cfg(unix)]
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
     fn new(error: impl Into<String>, code: &'static str) -> Self {
         Self {
             error: error.into(),
@@ -85,7 +90,7 @@ fn unavailable() -> DomainError {
     )
 }
 
-fn effects(context: &FamilyContext) -> Option<Arc<dyn CreateEffects>> {
+pub(crate) fn effects(context: &FamilyContext) -> Option<Arc<dyn CreateEffects>> {
     context
         .extension::<Arc<dyn CreateEffects>>()
         .map(|effects| Arc::clone(&*effects))
@@ -261,7 +266,7 @@ async fn frozen(
 
 /// Python's `resolve_task_id_for_mcp`: a `#N`, bare number or path reference resolves in
 /// the context project; anything else is a task id, with `get_task`'s text when missing.
-async fn resolve(
+pub(crate) async fn resolve(
     tx: &gobby_core::postgres_pool::Transaction<'_>,
     reference: &str,
     project: Option<Uuid>,
@@ -670,7 +675,7 @@ fn invalid_arguments(arguments: &Value) -> Option<Value> {
 }
 
 /// The JSON type name Python's argument check reports.
-fn json_type(value: &Value) -> &'static str {
+pub(crate) fn json_type(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",

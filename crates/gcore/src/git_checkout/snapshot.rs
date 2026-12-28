@@ -10,7 +10,9 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use super::{Checkout, CheckoutIdentity};
+use sha2::{Digest as _, Sha256};
+
+use super::{Checkout, CheckoutIdentity, RemovalConfig};
 use crate::files_home::Identity;
 use crate::files_home::sys::{
     DIRECTORY_FLAGS, c_name, fstat, identity, kind, list_directory, open_at, stat_at,
@@ -31,10 +33,42 @@ fn refused() -> io::Error {
     io::Error::from(ErrorKind::InvalidData)
 }
 
+pub(super) fn removal_config(expected: &CheckoutIdentity) -> io::Result<RemovalConfig> {
+    let path = expected.root_path();
+    let root = crate::held_directory::open(path)?;
+    let (marker, metadata) = checkout_metadata(path, &root)?;
+    if &metadata.observation(path, &root, &marker)? != expected || has_grafts(&metadata.common)? {
+        return Err(refused());
+    }
+    let common = read_capped(&metadata.common, c"config", CONFIG_CAP)?;
+    let worktree = optional(&metadata.own, c"config.worktree", CONFIG_CAP)?;
+    reject_executable_config(&common)?;
+    Carried::parse(&common)?;
+    if let Some(config) = &worktree {
+        reject_executable_config(config)?;
+        Carried::parse(config)?;
+    }
+    metadata.recheck(&root, &marker)?;
+    if !crate::held_directory::still_names(path, &root) {
+        return Err(refused());
+    }
+    Ok(RemovalConfig {
+        common: Sha256::digest(common).into(),
+        worktree: worktree.map(|bytes| Sha256::digest(bytes).into()),
+    })
+}
+
 /// Verifies the checkout at `root_path` and writes its snapshot.
-pub(super) fn take(root_path: PathBuf, verified: Option<CheckoutIdentity>) -> io::Result<Checkout> {
+pub(super) fn take(
+    root_path: PathBuf,
+    verified: Option<CheckoutIdentity>,
+    strict_history: bool,
+) -> io::Result<Checkout> {
     let root = crate::held_directory::open(&root_path)?;
     let (marker, metadata) = checkout_metadata(&root_path, &root)?;
+    if strict_history && has_grafts(&metadata.common)? {
+        return Err(refused());
+    }
     if let Some(expected) = &verified
         && &metadata.observation(&root_path, &root, &marker)? != expected
     {
@@ -50,7 +84,14 @@ pub(super) fn take(root_path: PathBuf, verified: Option<CheckoutIdentity>) -> io
         return Err(refused());
     }
 
-    let config = Carried::parse(&read_capped(&metadata.common, c"config", CONFIG_CAP)?)?;
+    let config = read_capped(&metadata.common, c"config", CONFIG_CAP)?;
+    if strict_history {
+        reject_executable_config(&config)?;
+        if let Some(config) = optional(&metadata.own, c"config.worktree", CONFIG_CAP)? {
+            reject_executable_config(&config)?;
+        }
+    }
+    let config = Carried::parse(&config)?;
     let hex = config.hex_len();
     let snapshot = tempfile::Builder::new().prefix("gobby-git-").tempdir()?;
     let directory = snapshot.path();
@@ -258,6 +299,34 @@ fn stat_entry(directory: &OwnedFd, name: &CStr) -> io::Result<Option<libc::stat>
 }
 
 /// Whether the object directory lists alternates, which would send object reads elsewhere.
+fn has_grafts(common: &OwnedFd) -> io::Result<bool> {
+    match open_at(common.as_raw_fd(), c"info", DIRECTORY_FLAGS, 0) {
+        Ok(info) => Ok(stat_entry(&info, c"grafts")?.is_some()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn reject_executable_config(bytes: &[u8]) -> io::Result<()> {
+    let config = std::str::from_utf8(bytes).map_err(|_| refused())?;
+    for line in config.lines() {
+        if let Some(section) = line.trim().strip_prefix('[') {
+            let name = section
+                .trim_start()
+                .split([' ', '\t', '.', ']'])
+                .next()
+                .unwrap_or_default();
+            if ["filter", "include", "includeIf"]
+                .iter()
+                .any(|protected| name.eq_ignore_ascii_case(protected))
+            {
+                return Err(refused());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn holds_alternates(objects: &OwnedFd) -> io::Result<bool> {
     let Some(info) = stat_entry(objects, c"info")? else {
         return Ok(false);

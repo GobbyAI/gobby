@@ -8,6 +8,7 @@ use gobby_tasks::close::envelope::{
     CloseEnvelope, finalize_close_envelope, prepare_close_envelope,
 };
 
+use super::await_window::{Gated, Seen};
 use super::{
     CALLER, CHILD, Checkout, Client, GUARDED, MACHINE, Mutex, OPERATOR, PROJECT, Scripted, Value,
     closed, fs, json, with_close_database,
@@ -61,6 +62,378 @@ fn envelope<'a>() -> CloseEnvelope<'a> {
         superseded_by: None,
         expected_closure_revision: None,
     }
+}
+
+async fn configured_close_policy(
+    client: &Client,
+    project: Option<&str>,
+    name: &str,
+    branch: Value,
+) -> Result<()> {
+    let definition = json!({
+        "effects": [{
+            "type": "set_variable",
+            "variable": "project_policy",
+            "value": {"integration_branch": branch}
+        }]
+    });
+    client
+        .execute(
+            "INSERT INTO rule_definitions
+               (id, project_id, name, enabled, priority, definition_json, source)
+             VALUES (gen_random_uuid(), $1::text::uuid, $2, true, 10, $3, 'installed')",
+            &[&project, &name, &definition],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn close_branch_fixture(client: &Client) -> Result<(Checkout, String, String)> {
+    let checkout = checkout(client).await?;
+    let repo = &checkout.0;
+    git(repo, &["commit", "--allow-empty", "-m", "base"])?;
+    let base = git(repo, &["rev-parse", "HEAD"])?;
+    fs::write(repo.join("delivered.txt"), "linked change\n")?;
+    git(repo, &["add", "delivered.txt"])?;
+    git(repo, &["commit", "-m", "deliver"])?;
+    let linked = git(repo, &["rev-parse", "HEAD"])?;
+    client
+        .execute(
+            "UPDATE tasks SET commits = $2 WHERE id = $1::text::uuid",
+            &[&CHILD, &json!([&linked])],
+        )
+        .await?;
+    Ok((checkout, base, linked))
+}
+
+#[test]
+fn configured_close_branch_ignores_checkout_and_same_name_tag() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let (checkout, base, linked) = close_branch_fixture(&client).await?;
+        let repo = &checkout.0;
+        git(repo, &["branch", "delivery", &linked])?;
+        git(repo, &["branch", "default-delivery", &base])?;
+        git(repo, &["tag", "delivery", &base])?;
+        configured_close_policy(
+            &client,
+            None,
+            "synthetic-integration",
+            json!("default-delivery"),
+        )
+        .await?;
+        configured_close_policy(
+            &client,
+            Some(PROJECT),
+            "synthetic-integration",
+            json!("delivery"),
+        )
+        .await?;
+        configured_close_policy(
+            &client,
+            Some(super::FOREIGN_PROJECT),
+            "synthetic-foreign",
+            json!("absent"),
+        )
+        .await?;
+        configured_close_policy(
+            &client,
+            Some(PROJECT),
+            "synthetic-disabled-integration",
+            json!("absent"),
+        )
+        .await?;
+        client
+            .execute(
+                "UPDATE rule_definitions SET enabled = false WHERE name = $1",
+                &[&"synthetic-disabled-integration"],
+            )
+            .await?;
+        let mut request = envelope();
+        request.project_path = Some(repo);
+        request.commit_sha = Some(&linked);
+        git(repo, &["checkout", "--detach", &base])?;
+        let detached = prepare_close_envelope(&pool, &request).await?;
+        assert_eq!(detached.snapshot.facts["integration_ancestry"], true);
+        assert_eq!(
+            detached.snapshot.facts["candidate_paths"],
+            json!(["delivered.txt"])
+        );
+
+        git(repo, &["checkout", "-b", "unrelated", &base])?;
+        let attached = prepare_close_envelope(&pool, &request).await?;
+        assert_eq!(attached.snapshot.facts["integration_ancestry"], true);
+        assert_eq!(
+            attached.snapshot.facts["candidate_paths"],
+            detached.snapshot.facts["candidate_paths"]
+        );
+        client
+            .execute(
+                "UPDATE rule_definitions SET deleted_at = now()
+                 WHERE project_id = $1::text::uuid AND name = $2",
+                &[&PROJECT, &"synthetic-integration"],
+            )
+            .await?;
+        git(repo, &["checkout", "trunk"])?;
+        let global = prepare_close_envelope(&pool, &request).await?;
+        assert_eq!(global.snapshot.facts["integration_ancestry"], false);
+        Ok(())
+    })
+}
+
+#[test]
+fn unconfigured_close_branch_preserves_attached_and_detached_behavior() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let (checkout, _, linked) = close_branch_fixture(&client).await?;
+        let repo = &checkout.0;
+        let mut request = envelope();
+        request.project_path = Some(repo);
+        request.commit_sha = Some(&linked);
+        for name in ["synthetic-disabled", "synthetic-deleted"] {
+            configured_close_policy(&client, Some(PROJECT), name, json!("absent")).await?;
+        }
+        client
+            .batch_execute(
+                "UPDATE rule_definitions SET enabled = false WHERE name = 'synthetic-disabled';
+                 UPDATE rule_definitions SET deleted_at = now() WHERE name = 'synthetic-deleted'",
+            )
+            .await?;
+        let attached = prepare_close_envelope(&pool, &request).await?;
+        assert_eq!(attached.snapshot.facts["integration_ancestry"], true);
+        client
+            .execute(
+                "INSERT INTO rule_definitions
+                   (id, project_id, name, enabled, priority, definition_json, source)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'synthetic-other-policy',
+                         true, 10, $2, 'installed')",
+                &[
+                    &PROJECT,
+                    &json!({"effects": [{
+                        "type": "set_variable",
+                        "variable": "project_policy",
+                        "value": {"security_paths": []}
+                    }]}),
+                ],
+            )
+            .await?;
+        let missing_key = prepare_close_envelope(&pool, &request).await?;
+        assert_eq!(
+            missing_key.snapshot.facts["project_policy"],
+            json!({"security_paths": []})
+        );
+        assert_eq!(missing_key.snapshot.facts["integration_ancestry"], true);
+        git(repo, &["checkout", "--detach", &linked])?;
+        let detached = prepare_close_envelope(&pool, &request).await?;
+        assert_eq!(detached.snapshot.facts["integration_ancestry"], false);
+        Ok(())
+    })
+}
+
+#[test]
+fn configured_close_branch_requires_linked_ancestry_in_that_branch() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let (checkout, base, linked) = close_branch_fixture(&client).await?;
+        let repo = &checkout.0;
+        git(repo, &["branch", "delivery", &base])?;
+        configured_close_policy(
+            &client,
+            Some(PROJECT),
+            "synthetic-integration",
+            json!("delivery"),
+        )
+        .await?;
+        let mut request = envelope();
+        request.project_path = Some(repo);
+        request.commit_sha = Some(&linked);
+        let preview = prepare_close_envelope(&pool, &request).await?;
+        assert_eq!(
+            preview.snapshot.facts["candidate_covers_linked_commits"],
+            true
+        );
+        assert_eq!(preview.snapshot.facts["integration_ancestry"], false);
+        Ok(())
+    })
+}
+
+#[test]
+fn configured_close_branch_refuses_malformed_or_unresolvable_authority() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let (checkout, _, linked) = close_branch_fixture(&client).await?;
+        let repo = &checkout.0;
+        let mut request = envelope();
+        request.project_path = Some(repo);
+        request.commit_sha = Some(&linked);
+        git(repo, &["tag", "delivery", &linked])?;
+        git(
+            repo,
+            &["update-ref", "refs/remotes/origin/delivery", &linked],
+        )?;
+        configured_close_policy(
+            &client,
+            Some(PROJECT),
+            "synthetic-integration",
+            json!("delivery"),
+        )
+        .await?;
+        let unresolved = prepare_close_envelope(&pool, &request).await;
+        assert!(matches!(
+            unresolved,
+            Err(super::CloseRefusal::SnapshotUnavailable(
+                "The configured integration branch does not resolve to a local branch."
+            ))
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn configured_close_branch_refuses_malformed_values() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let (checkout, _, linked) = close_branch_fixture(&client).await?;
+        let mut request = envelope();
+        request.project_path = Some(&checkout.0);
+        request.commit_sha = Some(&linked);
+        for value in [
+            json!("bad..name"),
+            json!(null),
+            json!(12),
+            json!(""),
+            json!("-delivery"),
+            json!("refs/heads/delivery"),
+        ] {
+            configured_close_policy(
+                &client,
+                Some(PROJECT),
+                "synthetic-integration",
+                value.clone(),
+            )
+            .await?;
+            let malformed = prepare_close_envelope(&pool, &request).await;
+            assert!(
+                matches!(
+                    malformed,
+                    Err(super::CloseRefusal::SnapshotUnavailable(
+                        "The configured integration branch is not a valid local branch name."
+                    ))
+                ),
+                "expected malformed branch refusal for {value}"
+            );
+            client
+                .execute(
+                    "DELETE FROM rule_definitions WHERE name = $1",
+                    &[&"synthetic-integration"],
+                )
+                .await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn configured_close_branch_refuses_conflicting_policy() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let (checkout, _, linked) = close_branch_fixture(&client).await?;
+        let repo = &checkout.0;
+        git(repo, &["branch", "delivery", &linked])?;
+        for (name, branch) in [("synthetic-one", "delivery"), ("synthetic-two", "trunk")] {
+            configured_close_policy(&client, Some(PROJECT), name, json!(branch)).await?;
+        }
+        let mut request = envelope();
+        request.project_path = Some(repo);
+        request.commit_sha = Some(&linked);
+        let conflict = prepare_close_envelope(&pool, &request).await;
+        assert!(matches!(
+            conflict,
+            Err(super::CloseRefusal::SnapshotUnavailable(
+                "The installed project policy is unavailable for integration branch resolution."
+            ))
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn configured_close_branch_move_during_decision_stales_close() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let (checkout, _, linked) = close_branch_fixture(&client).await?;
+        let repo = &checkout.0;
+        git(repo, &["branch", "delivery", &linked])?;
+        git(repo, &["commit", "--allow-empty", "-m", "branch advance"])?;
+        let advanced = git(repo, &["rev-parse", "HEAD"])?;
+        configured_close_policy(
+            &client,
+            Some(PROJECT),
+            "synthetic-integration",
+            json!("delivery"),
+        )
+        .await?;
+        let mut request = envelope();
+        request.project_path = Some(repo);
+        request.commit_sha = Some(&linked);
+        let fixture = repo.clone();
+        let evaluator = Scripted::new(move |snapshot| {
+            if super::task_id(snapshot) == CHILD {
+                git(&fixture, &["update-ref", "refs/heads/delivery", &advanced]).unwrap();
+            }
+            Ok(super::allow(snapshot))
+        });
+        let outcome = finalize_close_envelope(&pool, &request, &evaluator, None).await;
+        assert!(
+            matches!(outcome, Err(super::CloseRefusal::Stale(_))),
+            "{outcome:?}"
+        );
+        assert!(!closed(&client, CHILD).await?.0);
+        Ok(())
+    })
+}
+
+#[test]
+fn configured_close_branch_policy_change_during_decision_stales_close() -> Result<()> {
+    with_close_database(async |client, pool| {
+        let (checkout, _, linked) = close_branch_fixture(&client).await?;
+        // Let Git rehydration see the changed setting before an ancestor can replay the leaf.
+        client
+            .execute(
+                "UPDATE tasks SET parent_task_id = NULL WHERE id = $1::text::uuid",
+                &[&CHILD],
+            )
+            .await?;
+        let repo = &checkout.0;
+        git(repo, &["branch", "delivery", &linked])?;
+        git(repo, &["branch", "new-delivery", &linked])?;
+        configured_close_policy(
+            &client,
+            Some(PROJECT),
+            "synthetic-integration",
+            json!("delivery"),
+        )
+        .await?;
+        let mut request = envelope();
+        request.project_path = Some(repo);
+        request.commit_sha = Some(&linked);
+        // A retarget to the same tip and a retarget to an invalid setting both stale the
+        // old decision. The latter would be a malformed-setting refusal on a fresh close.
+        for value in ["'\"new-delivery\"'", "'null'"] {
+            let evaluator = Gated::write(
+                &client,
+                &pool,
+                1,
+                format!(
+                    "UPDATE rule_definitions
+                     SET definition_json = jsonb_set(definition_json,
+                         '{{effects,0,value,integration_branch}}', {value})
+                     WHERE name = 'synthetic-integration'"
+                ),
+            );
+            let outcome = finalize_close_envelope(&pool, &request, &evaluator, None).await;
+            assert_eq!(evaluator.seen(), Some(Seen::Write(Ok(1))));
+            assert!(
+                matches!(outcome, Err(super::CloseRefusal::Stale(_))),
+                "changed to {value}: {outcome:?}"
+            );
+            assert!(!closed(&client, CHILD).await?.0);
+        }
+        Ok(())
+    })
 }
 
 /// The HTTP close applies no task protections; this path keeps them.
@@ -217,6 +590,72 @@ fn preview_uses_per_commit_scope_and_attributed_dirty_paths() -> Result<()> {
             "{outcome:?}"
         );
         assert!(!closed(&client, CHILD).await?.0);
+        Ok(())
+    })
+}
+
+/// RED (#27453): the gate reads no shell entry. A completed call of the attribution owner that
+/// still owes its file credit makes the attribution incomplete and is named by its call id and
+/// checkout. A credit removes the entry, and ten minutes after the completion, or without a usable
+/// completion time, no credit can come any more, so none of these states blocks a close. A call in
+/// flight has no completion time.
+#[test]
+fn an_uncredited_shell_call_blocks_the_close_until_its_credit_or_its_time_ends() -> Result<()> {
+    const ROOT: &str = "/fixture/checkout";
+    with_close_database(async |client, pool| {
+        client
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = $2::text::uuid WHERE id = $1::text::uuid",
+                &[&CHILD, &CALLER],
+            )
+            .await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs_f64();
+        let running = json!({"exec-1": {"root": ROOT, "started_at": now}});
+        let completed = |at: Value| {
+            let mut call = running.clone();
+            call["exec-1"]["completed_at"] = at;
+            call
+        };
+        // The task's own step of the credit is owed on the snapshot entry.
+        let adoption = json!({"exec-1": {"checkout_root": ROOT, "completed_at": now}});
+        let mut seen = Vec::new();
+        for (calls, snapshots) in [
+            (completed(json!(now)), Value::Null),
+            (Value::Null, adoption),
+            (running.clone(), Value::Null),
+            (completed(json!(now - 601.0)), Value::Null),
+            (completed(json!(now + 3_600.0)), Value::Null),
+            (completed(json!("unreadable")), Value::Null),
+            (completed(Value::Null), Value::Null),
+            (Value::Null, Value::Null),
+        ] {
+            let stored =
+                json!({"worktree_shell_calls": calls, "claimed_shell_snapshots": snapshots});
+            client
+                .execute(
+                    "UPDATE session_variables SET variables = variables || $2
+                     WHERE session_id = $1::text::uuid",
+                    &[&CALLER, &stored],
+                )
+                .await?;
+            let preview = prepare_close_envelope(&pool, &envelope()).await?;
+            let facts = &preview.snapshot.facts;
+            seen.push((
+                facts["attribution_complete"].clone(),
+                facts.get("uncredited_calls").cloned(),
+            ));
+        }
+        let clear = (json!(true), Some(json!({})));
+        let blocked = (json!(false), Some(json!({ROOT: ["exec-1"]})));
+        let mut expected = vec![blocked; 2];
+        expected.resize(8, clear);
+        assert_eq!(
+            seen, expected,
+            "credit owed, adoption owed; in flight, time ended, in the future, unreadable, null, \
+             credited"
+        );
         Ok(())
     })
 }

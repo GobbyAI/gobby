@@ -7,9 +7,13 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{CallbackMode, TelegramAdapter, TelegramBot, TelegramHttp, parse_telegram_update};
-use crate::adapter::InboundMessage;
+use crate::adapter::{AdapterError, InboundMessage};
+use crate::store::StoreError;
 use crate::telegram_callbacks::{CallbackResolution, callback_message, platform_identifier};
 use crate::telegram_inbound::valid_update_ids;
+
+// A fixed text: the cause can name a relation or the hub's address.
+const UNCHECKED: &str = "a Telegram button press could not be checked";
 
 /// The verified source and registered scope, without a token or selected value.
 pub struct CallbackCandidate {
@@ -29,7 +33,11 @@ pub struct CallbackGrant(pub u64);
 
 /// Authorizes a registered scope before the adapter can consume its callback.
 pub trait CallbackAdmission: Send + Sync {
-    fn admit<'a>(&'a self, candidate: &'a CallbackCandidate) -> BoxFut<'a, Option<CallbackGrant>>;
+    /// `None` refuses the press for good. An error decides nothing: Telegram delivers it again.
+    fn admit<'a>(
+        &'a self,
+        candidate: &'a CallbackCandidate,
+    ) -> BoxFut<'a, Result<Option<CallbackGrant>, StoreError>>;
 
     fn is_current(&self, grant: &CallbackGrant) -> bool;
 }
@@ -86,7 +94,7 @@ impl TelegramAdapter {
         &self,
         update: &Value,
         connection: &Arc<TelegramHttp>,
-    ) -> Option<InboundMessage> {
+    ) -> Option<Result<InboundMessage, AdapterError>> {
         let (policy, origin, candidate, binding) = {
             let mut state = self.state();
             let state = &mut *state;
@@ -101,7 +109,7 @@ impl TelegramAdapter {
                     username: selected.bot_username.as_deref(),
                     user_id: selected.bot_user_id.as_deref(),
                 };
-                return parse_telegram_update(update, bot, &mut state.callbacks);
+                return parse_telegram_update(update, bot, &mut state.callbacks).map(Ok);
             }
             let policy = self.callback_admission.as_ref()?;
             if !valid_update_ids(update) {
@@ -113,7 +121,10 @@ impl TelegramAdapter {
                 .inspect_native(&origin, selected.channel_id)?;
             (policy, origin, candidate, binding)
         };
-        let grant = policy.admit(&candidate).await?;
+        let grant = match policy.admit(&candidate).await {
+            Ok(grant) => grant?,
+            Err(_) => return Some(Err(AdapterError::Platform(UNCHECKED.to_owned()))),
+        };
         let selection = {
             let mut state = self.state();
             let selected = state.session.as_ref()?;
@@ -123,12 +134,12 @@ impl TelegramAdapter {
             {
                 return None;
             }
-            state.callbacks.consume_native(&binding)?
+            state.callbacks.select_native(&binding)?
         };
-        Some(callback_message(
+        Some(Ok(callback_message(
             update,
             origin,
             CallbackResolution::Selected(selection),
-        ))
+        )))
     }
 }

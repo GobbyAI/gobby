@@ -24,8 +24,9 @@ Declare the value type, default, visibility, activation, and secrecy alongside
 its validation schema. Define runtime limits as registry keys so they use the
 same validation and activation rules as other settings.
 
-From the repository root, regenerate the registry formatting and both Rust
-configuration assets, then run the freshness checks:
+From the repository root, regenerate the registry formatting, both Rust
+configuration assets, and the [configuration key reference](./configuration-keys.md).
+Then run the freshness checks.
 
 ```sh
 UPDATE_GCORE_CONFIG_REGISTRY=1 cargo nextest run -p gobby-core --features postgres-pool --test runtime_config_registry
@@ -1272,6 +1273,7 @@ or global scope, `enabled: true`, and that secret parameters resolve
 
 ## See Also
 
+- [configuration-keys.md](./configuration-keys.md) - Exact keys, key patterns, defaults, and allowed values
 - [cli-commands.md](./cli-commands.md) - CLI command reference
 - [memory.md](./memory.md) - Memory configuration and operations
 - [observability.md](./observability.md) - Logs, metrics, traces, and collector deployment

@@ -16,6 +16,8 @@
 use std::path::{Path, PathBuf};
 
 use gobby_core::route_family::BoxFut;
+#[cfg(unix)]
+use gobby_core::{checkout_admission::removal::Reservation, postgres_pool::FenceCapture};
 use uuid::Uuid;
 
 /// The kind of workspace a merge or removal addresses.
@@ -82,10 +84,14 @@ pub enum LocalRemovalSurface {
     Http,
     /// The start-time recovery pass.
     Recovery,
+    /// Unattended expiry, which requires proof that all local work is merged.
+    HourlyExpiry,
+    /// Remove derived build targets for an already absent checkout.
+    MissingRegistry,
 }
 
 /// A removal of a checkout this machine owns.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LocalWorkspaceRemove {
     /// The project the checkout belongs to.
     pub project_id: Uuid,
@@ -107,6 +113,29 @@ pub struct LocalWorkspaceRemove {
     pub merged_into: Option<String>,
     /// The surface the reply is shaped for.
     pub surface: LocalRemovalSurface,
+    /// A live standalone session explicitly leaving its worktree through the hook.
+    pub leaving_session: Option<Uuid>,
+    /// Exact reservation to revalidate in the local effect runner.
+    #[cfg(unix)]
+    pub admission: Option<LocalRemovalAdmission>,
+}
+
+/// The committed checkout reservation and the lease that authorized the effect.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct LocalRemovalAdmission {
+    pub reservation: Reservation,
+    pub authority: FenceCapture,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for LocalRemovalAdmission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalRemovalAdmission")
+            .field("reservation", &self.reservation)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The result of a local removal.
@@ -377,6 +406,19 @@ pub trait MachineEffects: Send + Sync {
         Box::pin(async { Err("checkout_adoption_not_bound".into()) })
     }
 
+    /// Inspect a checkout without running repository-configured helpers during maintenance.
+    fn local_checkout_inspect_for_reconciliation(
+        &self,
+        request: LocalCheckoutInspection,
+    ) -> BoxFut<'_, Result<InspectedCheckout, String>> {
+        self.local_checkout_inspect(request)
+    }
+
+    /// Acquire the same path guard used by local removal. Dropping the lease releases it.
+    fn local_checkout_removal_guard(&self, _path: PathBuf) -> BoxFut<'_, Option<Box<dyn Send>>> {
+        Box::pin(async { None })
+    }
+
     /// Returns each canonical directory checked by this daemon's sandbox policy.
     fn local_external_write_roots(
         &self,
@@ -391,9 +433,9 @@ pub trait MachineEffects: Send + Sync {
         request: LocalWorkspaceRemove,
     ) -> BoxFut<'_, LocalRemoveOutcome>;
 
-    /// Resolves configuration before the caller reserves a retained worktree.
+    /// Resolves configuration before the caller locks a checkout row for local removal.
     /// The prepared removal must not acquire a database connection.
-    fn prepare_retained_worktree_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
+    fn prepare_local_workspace_removal(&self) -> BoxFut<'_, Option<PreparedLocalRemoval>> {
         Box::pin(async { None })
     }
 }

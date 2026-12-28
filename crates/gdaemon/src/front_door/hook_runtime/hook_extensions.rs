@@ -13,11 +13,11 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::Door;
 use gobby_ingress::adapter_execution::{
-    AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome, AdmittedDelivery,
+    AdapterExecution, AdapterExecutionError, AdapterExecutionPort, AdapterOutcome,
+    AdmittedDelivery, LifecycleIdentity, LifecycleRun,
 };
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_workflows::engine::native_driver::RuleHelpers;
-use gobby_workflows::engine::receipt_effects::StagedEffects;
 use uuid::Uuid;
 
 use super::super::hook_execution::replay::{ExecutionSlot, InboxReplay};
@@ -36,6 +36,7 @@ use super::policy::{
 use super::proxy_hooks::native_proxy_hooks;
 use crate::codex_thread_credential::ThreadCredentialDoor;
 use crate::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
+use crate::hook_fact_reads::StopConfirmationModel;
 use crate::hook_flip_lifecycle::{AdmittedDispatch, HookFlipLifecycle};
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::hook_receipt_ack::HubReceiptAck;
@@ -147,12 +148,12 @@ impl AdapterExecution for AdapterExecutionSlot {
     fn execute_lifecycle(
         &self,
         delivery: AdmittedDelivery,
-        trusted_session: Uuid,
-    ) -> BoxFut<'_, Result<(AdapterOutcome, Option<StagedEffects>), AdapterExecutionError>> {
+        trusted: LifecycleIdentity,
+    ) -> BoxFut<'_, Result<LifecycleRun, AdapterExecutionError>> {
         let bound = self.0.get().and_then(Weak::upgrade);
         Box::pin(async move {
             match bound {
-                Some(execution) => execution.execute_lifecycle(delivery, trusted_session).await,
+                Some(execution) => execution.execute_lifecycle(delivery, trusted).await,
                 None => Err(AdapterExecutionError::Unavailable {
                     message: "adapter execution is not bound".to_owned(),
                 }),
@@ -253,6 +254,7 @@ pub(crate) async fn hook_extensions_for_backend(
             activation,
         },
         commands,
+        extensions.get::<StopConfirmationModel>(),
     );
     // One admission table for the live hooks, the replayed ones and the gateway's rule pass.
     let admission = Arc::clone(&passes.admission);

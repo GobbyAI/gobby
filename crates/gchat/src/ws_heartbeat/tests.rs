@@ -25,6 +25,7 @@ fn connection_conversation_id_answers_every_binding_and_none_only_when_unbound()
                 ChatBinding {
                     conversation_id: conversation_id.to_owned(),
                     project_id: project_id.map(str::to_owned),
+                    delivery: None,
                 },
             );
         }

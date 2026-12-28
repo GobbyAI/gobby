@@ -275,11 +275,12 @@ async fn due_and_direct_case(hub: &Hub, native_handler: &'static str) -> Result<
             Ok(CronSettings {
                 scheduler: SchedulerConfig::default(),
                 running_timeout: Duration::from_secs(60),
+                shell_pipe_drain_grace: Duration::ZERO,
                 check_interval_seconds: 1,
                 cleanup_after_days: 7,
             })
         },
-        |_, _, _| async { panic!("native handler bypassed the registry") },
+        |_, _, _, _| async { panic!("native handler bypassed the registry") },
         move |run| {
             let _ = finish.send(run);
             async {}

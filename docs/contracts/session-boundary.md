@@ -222,8 +222,13 @@ whose frame after Enter is unreadable, shows other text, or still shows the comm
 once the Enter retries run out stays pending the boundary rather than failing: that
 evidence is the screen's, not the provider's. The ledger keeps the typed command
 meanwhile, so a retry presses Enter alone and never types it twice; that Enter also
-submits whatever text survived the wipe. Wakes and the continuation pull keep
-refusing operator drafts in code. `send_keys` text and Enter over an occupied or
+submits whatever text survived the wipe. After a confirmed compact boundary, the first
+handoff continuation owns the tracked composer under the same lock. It uses that wipe
+for operator drafts, stale daemon text, and a composer blocked by a gap, interrupt, or
+cursor or control input. An empty composer needs no wipe, and an exact held pull prompt
+takes Enter alone. An untracked or unbound pane, a foreign foreground process, a newer
+turn, and approval or input waits receive no keys. Later attempts keep the protected
+submit checks. Wakes keep protecting drafts. `send_keys` text and Enter over an occupied or
 unconfirmed composer are refused by a bundled rule that a definition's capability
 can lift; its clear and interrupt keys pass.
 A session whose recorded CLI process no longer owns its terminal gets no keys.

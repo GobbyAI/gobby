@@ -268,6 +268,9 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
     install_handler(libc::SIGTERM, on_stop);
     install_handler(libc::SIGINT, on_stop);
     install_handler(libc::SIGCHLD, on_child);
+    // SAFETY: a watchdog may write a final receipt after its peer closed the socket.
+    // Ignore SIGPIPE so a failed write cannot interrupt reaping or replace the exit status.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
 
     let body = match read_frame(&mut channel) {
         Ok(Some(body)) => body,
@@ -348,13 +351,14 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
         unsafe { libc::poll(&raw mut poll, 1, POLL_INTERVAL_MS) };
     }
     let confirmed = tree.stop(ladder);
-    if asked {
-        write_reply(&mut channel, &LaunchReply::Stopped { confirmed });
+    if asked && !confirmed {
+        write_reply(&mut channel, &LaunchReply::Stopped { confirmed: false });
     }
     let status = tree.reap();
     if !confirmed {
         tree.finish();
     }
+    write_reply(&mut channel, &LaunchReply::Stopped { confirmed: true });
     mirror(status)
 }
 

@@ -12,17 +12,20 @@ use std::time::{Duration, Instant};
 
 use gobby_core::checkout_paths::Target;
 use gobby_core::git_checkout::{CheckoutIdentity, clean_git};
-use gobby_core::git_child::{GitExit, GitOutput, run_git_in_held_directory_capped};
+use gobby_core::git_child::{
+    GitExit, GitOutput, configure_git_in_held_directory, run_git_in_held_directory_capped,
+};
 use gobby_core::held_directory;
 use gobby_core::project_metadata::{self, MetadataGuard};
 use serde_json::{Value, json};
+use tokio::process::Command;
 
 use super::GitVerificationError as Error;
 
 /// The daemon's limit for reading a checkout, `OUTPUT_MAX` in `checkout_read.rs`.
 const OUTPUT_MAX: u64 = 8 * 1024 * 1024;
 /// The daemon's limit for one file, `FILE_MAX` in `checkout_create_effects.rs`.
-const FILE_MAX: u64 = 1024 * 1024;
+pub(super) const FILE_MAX: u64 = 1024 * 1024;
 /// The Python merge resolver's limit for one Git merge, in `worktrees/merge/resolver.py`.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 /// The mode Git gives a tracked symbolic link.
@@ -141,6 +144,11 @@ impl Repository {
         self.identity.root_path()
     }
 
+    pub(super) fn into_verification_directory(self) -> Result<(OwnedFd, CheckoutIdentity), Error> {
+        self.current()?;
+        Ok((self.root, self.identity))
+    }
+
     pub(super) fn owns_repository_of(&self, other: &Self) -> bool {
         self.identity.owns_common_directory_of(&other.identity)
     }
@@ -184,6 +192,14 @@ impl Repository {
         self.run_with_env(args, &[]).await
     }
 
+    pub(super) fn verify_ref_command(&self) -> Result<Command, Error> {
+        self.current()?;
+        let mut command = git_command(&["update-ref", "--stdin"], &[]);
+        configure_git_in_held_directory(&self.root, &mut command)
+            .map_err(|_| Error::ExecutionUnavailable)?;
+        Ok(command)
+    }
+
     pub(super) async fn run_with_env(
         &self,
         args: &[&str],
@@ -199,17 +215,7 @@ impl Repository {
         env: &[(&str, &OsStr)],
     ) -> Result<GitOutput, Error> {
         self.current()?;
-        let mut command = clean_git();
-        command
-            .envs(env.iter().copied())
-            .env("LC_ALL", "C")
-            .env("GIT_EDITOR", "false")
-            .args(
-                FIXED
-                    .iter()
-                    .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]),
-            )
-            .args(args);
+        let command = git_command(args, env);
         let remaining = self
             .deadline
             .lock()
@@ -217,7 +223,10 @@ impl Repository {
             .saturating_duration_since(Instant::now());
         let output = run_git_in_held_directory_capped(directory, command, remaining, OUTPUT_MAX)
             .await
-            .map_err(|_| Error::ExecutionUnavailable)?;
+            .map_err(|error| match error.kind() {
+                ErrorKind::TimedOut => Error::TimedOut,
+                _ => Error::ExecutionUnavailable,
+            })?;
         self.current()?;
         Ok(GitOutput {
             status: output
@@ -588,7 +597,9 @@ impl Repository {
 
     pub(super) async fn landing_preflight(&self, target: &str) -> Result<(), Error> {
         self.preflight_with(target, |error| match error {
-            Error::ExecutionUnavailable => Error::RefusedSetting("attributes".into()),
+            Error::ExecutionUnavailable | Error::TimedOut => {
+                Error::RefusedSetting("attributes".into())
+            }
             other => other,
         })
         .await
@@ -696,6 +707,21 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+pub(super) fn git_command(args: &[&str], env: &[(&str, &OsStr)]) -> Command {
+    let mut command = clean_git();
+    command
+        .envs(env.iter().copied())
+        .env("LC_ALL", "C")
+        .env("GIT_EDITOR", "false")
+        .args(
+            FIXED
+                .iter()
+                .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]),
+        )
+        .args(args);
+    command
 }
 
 /// Whether a lowercase key may hold this value. The list is closed: a setting is here because

@@ -1,7 +1,15 @@
 //! A8 witnesses for the native send owner (`comms_activation::outbound`): every send leaves a
 //! record of what happened to it. Rows run on an isolated hub with fake channels.
 
+mod channel_commits;
+mod channel_fixtures;
+mod channel_http;
+mod channel_recovery;
+mod channel_secrets;
+mod channel_tools;
 mod fixtures;
+mod send_http;
+mod send_tools;
 mod stored_channel;
 
 use std::sync::Arc;
