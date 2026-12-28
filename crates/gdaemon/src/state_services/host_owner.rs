@@ -109,7 +109,7 @@ fn in_doubt(ctx: &FamilyContext) -> Result<Duration> {
     Ok(duration)
 }
 
-struct OwnerEffects {
+pub(super) struct OwnerEffects {
     machine: Uuid,
     pool: Arc<Pool>,
     supervisor: Arc<HostSupervisor>,
@@ -117,6 +117,28 @@ struct OwnerEffects {
     sessions: StatusSink,
     viewers: Option<Arc<TerminalHandle>>,
     publisher: Arc<dyn FramePublisher>,
+}
+
+#[cfg(test)]
+impl OwnerEffects {
+    /// The effects of a daemon without viewers, over a supervisor that starts no host.
+    pub(super) fn fixture(
+        machine: Uuid,
+        pool: Arc<Pool>,
+        supervisor: Arc<HostSupervisor>,
+        sessions: StatusSink,
+        publisher: Arc<dyn FramePublisher>,
+    ) -> Self {
+        Self {
+            machine,
+            pool,
+            supervisor,
+            options: HostOptions::default(),
+            sessions,
+            viewers: None,
+            publisher,
+        }
+    }
 }
 
 impl Effects for OwnerEffects {

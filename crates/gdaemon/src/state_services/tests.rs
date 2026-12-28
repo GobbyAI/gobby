@@ -199,6 +199,41 @@ pub(crate) fn running_host(
     Ok((host, stdin, family))
 }
 
+/// Recovers `inventory` as the current host's and then loses that host, through the settler
+/// and the effects that the daemon itself uses.
+pub(crate) async fn lose_terminal_host(
+    pool: &Arc<gobby_core::postgres_pool::Pool>,
+    machine: Uuid,
+    fence: gobby_core::write_fence::WriteFence,
+    sessions: gobby_sessions::mutate::StatusSink,
+    inventory: &gobby_terminals::control::Inventory,
+) -> Result<()> {
+    let supervisor = Arc::new(gobby_terminals::host::HostSupervisor::new(
+        HostOptions::default(),
+        Arc::new(EmptyAuthority),
+    ));
+    let settler = gobby_terminals::settler::Settler::new(
+        Arc::clone(pool),
+        machine,
+        fence,
+        Duration::from_secs(150),
+        host_owner::OwnerEffects::fixture(
+            machine,
+            Arc::clone(pool),
+            supervisor,
+            sessions,
+            Arc::new(NoFrames),
+        ),
+    );
+    let epochs = gobby_terminals::host::EpochSnapshot {
+        machine_id: machine,
+        current_epoch: Some(inventory.epoch.clone()),
+        exited_epochs: std::collections::BTreeSet::new(),
+    };
+    settler.recover(&epochs, inventory, &[]).await?;
+    settler.host_died().await
+}
+
 /// Services that own only `terminals` and `retention`.
 pub(crate) fn services(
     terminals: Option<gobby_terminals::family::TerminalFamily>,
