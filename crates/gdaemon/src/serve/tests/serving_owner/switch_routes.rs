@@ -367,7 +367,8 @@ async fn production_context(
     routes: &BTreeMap<String, RouteBackend>,
 ) -> FamilyContext {
     let mut extensions = Extensions::new();
-    let source = crate::serve::ai::install_native(&mut extensions, &pool, home, None).unwrap();
+    let source = crate::serve::ai::install_for_routes(&mut extensions, &pool, home, None, routes)
+        .expect("production AI composition");
     let epoch = source.read().await.expect("published AI epoch");
     extensions.insert(ActiveCredentials::new(Arc::clone(&pool), home));
     extensions.insert(NativeToolsSlot::default());

@@ -11729,3 +11729,8 @@ Python dream status returns the stored run options and exposes the saved planner
 - Serve builds one `ExternalBackend` before the tool registry, so the gateway and the MCP management tools share it. This needs the Rust runner, the Native gateway mount and `NATIVE_EXTERNAL_MCP` (`crates/gdaemon/src/serve/start.rs`), which is false.
 - The isolated harness enters through `run_form_with_native_external_mcp` with its own `PoolConfig`. The daemon always uses the default one: its own executable hosts the child watchdog, and no setting selects another.
 - **Before `NATIVE_EXTERNAL_MCP` is on:** tests on a served daemon show that a management tool reaches the shared backend, and that a published configuration change reaches a tool call. The two `mcp_gw2_native` rows cover neither.
+
+### #27523 Native embedding switch production inputs
+
+- The production switch uses the native memory and tool rebuild seams when `ai-embedding-switch` is configured as `Native`.
+- On a restart in `Building`, Rust keeps the journal's replay watermark for retained staging collections. Python takes a fresh watermark on every entry to `Building`. Keeping the older bound lets Rust replay deletions that occurred while the switch was down and remove staged points whose source rows are already gone. Pruning `embedding_projection_changes` must retain every change after the oldest open `Building` watermark.

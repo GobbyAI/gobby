@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
 use gobby_core::{
     ai::embeddings::embed_batch,
-    config::EmbeddingConfig,
+    config::{EmbeddingConfig, QdrantConfig},
     embedding_generation::{CollectionRebuildSeam, EmbeddingGenerationError as Error},
     loopback::dial_localhost_as_loopback,
     postgres_pool::Pool,
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use super::production::LegacyWriteGuard;
+use super::{production::LegacyWriteGuard, switch::SwitchPointWrites};
 use crate::mcp::intercept::NativeTools;
 
 const CACHE_ROWS: &str = "SELECT tools.id, tools.name, tools.description, tools.input_schema,
@@ -31,7 +31,7 @@ const CACHE_ROWS: &str = "SELECT tools.id, tools.name, tools.description, tools.
 pub(super) struct ToolCollectionRebuild {
     pool: Arc<Pool>,
     catalog: Arc<NativeTools>,
-    guard: LegacyWriteGuard,
+    guard: ToolWriteGuard,
     dimension: u32,
 }
 
@@ -45,7 +45,21 @@ impl ToolCollectionRebuild {
         Self {
             pool,
             catalog,
-            guard,
+            guard: ToolWriteGuard::Legacy(guard),
+            dimension,
+        }
+    }
+
+    pub(super) fn for_switch(
+        pool: Arc<Pool>,
+        catalog: Arc<NativeTools>,
+        guard: SwitchPointWrites,
+        dimension: u32,
+    ) -> Self {
+        Self {
+            pool,
+            catalog,
+            guard: ToolWriteGuard::Switch(guard),
             dimension,
         }
     }
@@ -211,11 +225,14 @@ impl ToolCollectionRebuild {
         &self,
         project: Option<Uuid>,
         collection: &str,
-        operation: impl FnOnce(LegacyWriteGuard, String) -> F,
+        operation: impl FnOnce(ToolWriteGuard, String) -> F,
     ) -> Result<(), Error>
     where
         F: Future<Output = Result<(), Error>> + Send + 'static,
     {
+        if let ToolWriteGuard::Switch(guard) = &self.guard {
+            guard.require_target(collection)?;
+        }
         let fence = ProjectWriteFence::new(Arc::clone(&self.pool));
         let work = operation(self.guard.clone(), collection.to_owned());
         // The dedicated project fence remains attached until blocking I/O returns, even
@@ -233,6 +250,24 @@ impl ToolCollectionRebuild {
         })
         .await
         .map_err(|_| Error::Unavailable)?
+    }
+}
+
+#[derive(Clone)]
+enum ToolWriteGuard {
+    Legacy(LegacyWriteGuard),
+    Switch(SwitchPointWrites),
+}
+
+impl ToolWriteGuard {
+    async fn write(
+        &self,
+        operation: impl FnOnce(&QdrantConfig) -> Result<(), Error> + Send + 'static,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Legacy(guard) => guard.write(operation).await,
+            Self::Switch(guard) => guard.write(operation).await,
+        }
     }
 }
 

@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Dura
 use gobby_core::{
     ai::embeddings::embed_batch,
     config::{EmbeddingConfig, FalkorConfig, QdrantConfig},
-    embedding_generation::{CollectionRebuildSeam, EmbeddingGenerationError as Error},
+    embedding_generation::{CollectionRebuildSeam, EmbeddingGenerationError as Error, SwitchPhase},
     loopback::dial_localhost_as_loopback,
     postgres_pool::Pool,
     project_fence::{ProjectFenceError, ProjectWriteFence},
@@ -21,6 +21,7 @@ const PAGE: i64 = 100;
 type Result<T = ()> = std::result::Result<T, Error>;
 type SwitchFuture<'a> = Pin<Box<dyn Future<Output = Result> + Send + 'a>>;
 type PointWriteCheck = Arc<dyn Fn() -> SwitchFuture<'static> + Send + Sync>;
+type GraphWriteCheck = Arc<dyn Fn(SwitchPhase) -> SwitchFuture<'static> + Send + Sync>;
 
 /// Rebuilds memory points in the switch-owned physical collection and stages graph vectors.
 /// The switch owns collection creation, the change ledger, and the serving flip fence.
@@ -30,6 +31,7 @@ pub struct MemoryCollectionRebuild {
     graph: Option<(FalkorConfig, String)>,
     target_dimension: u32,
     point_write_check: Option<PointWriteCheck>,
+    graph_write_check: Option<GraphWriteCheck>,
 }
 
 impl MemoryCollectionRebuild {
@@ -49,6 +51,7 @@ impl MemoryCollectionRebuild {
             graph,
             target_dimension,
             point_write_check: None,
+            graph_write_check: None,
         })
     }
 
@@ -62,6 +65,19 @@ impl MemoryCollectionRebuild {
         F: Future<Output = Result> + Send + 'static,
     {
         self.point_write_check = Some(Arc::new(move || Box::pin(check())));
+        self
+    }
+
+    /// Run the switch owner's check inside the project fence before graph mutations.
+    #[must_use]
+    pub fn with_graph_write_check<F>(
+        mut self,
+        check: impl Fn(SwitchPhase) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result> + Send + 'static,
+    {
+        self.graph_write_check = Some(Arc::new(move |phase| Box::pin(check(phase))));
         self
     }
 
@@ -203,7 +219,11 @@ impl MemoryCollectionRebuild {
             }
             for (project, vectors) in projects {
                 let graph = graph.clone();
+                let check = self.graph_write_check.clone();
                 self.write(project, async move {
+                    if let Some(check) = check {
+                        check(SwitchPhase::Building).await?;
+                    }
                     writer::switch_graph_operation(graph, move |connection| {
                         writer::stage_entity_vectors(connection, dimension, &vectors)
                     })
@@ -217,6 +237,7 @@ impl MemoryCollectionRebuild {
 
     async fn update_graph(
         &self,
+        phase: SwitchPhase,
         update: impl FnOnce(&mut gobby_core::falkor::GraphClient) -> std::result::Result<(), StoreError>
         + Send
         + 'static,
@@ -224,7 +245,11 @@ impl MemoryCollectionRebuild {
         let Some(graph) = self.graph.clone() else {
             return Ok(());
         };
+        let check = self.graph_write_check.clone();
         self.write(None, async move {
+            if let Some(check) = check {
+                check(phase).await?;
+            }
             writer::switch_graph_operation(graph, update)
                 .await
                 .map_err(|_| Error::Unavailable)
@@ -284,11 +309,13 @@ impl CollectionRebuildSeam for MemoryCollectionRebuild {
 
     fn promote<'a>(&'a self, _config: &'a EmbeddingConfig) -> SwitchFuture<'a> {
         let dimension = self.target_dimension;
-        Box::pin(self.update_graph(move |graph| writer::promote_entity_vectors(graph, dimension)))
+        Box::pin(self.update_graph(SwitchPhase::Flipping, move |graph| {
+            writer::promote_entity_vectors(graph, dimension)
+        }))
     }
 
     fn discard(&self) -> SwitchFuture<'_> {
-        Box::pin(self.update_graph(writer::discard_entity_vectors))
+        Box::pin(self.update_graph(SwitchPhase::Aborted, writer::discard_entity_vectors))
     }
 }
 

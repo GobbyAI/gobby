@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
 use chrono::Utc;
 use gobby_core::{
@@ -19,6 +19,9 @@ use super::{
 use crate::{config::EmbeddingBinding, host::AiHost};
 
 const JOURNAL_KEY: &str = "ai.embeddings.switch_run";
+type StoreCheck = Arc<
+    dyn Fn(SwitchPhase) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync,
+>;
 
 /// Dormant switch orchestration with one projection owner for each active kind.
 pub struct NativeSwitchRunner {
@@ -29,6 +32,7 @@ pub struct NativeSwitchRunner {
     qdrant: QdrantConfig,
     memory: Arc<dyn CollectionRebuildSeam>,
     tools: Arc<dyn CollectionRebuildSeam>,
+    store_write_check: Option<StoreCheck>,
 }
 
 impl NativeSwitchRunner {
@@ -48,7 +52,21 @@ impl NativeSwitchRunner {
             qdrant,
             memory,
             tools,
+            store_write_check: None,
         }
+    }
+
+    /// Install the serving deployment's authority check for collection and alias operations.
+    #[must_use]
+    pub fn with_store_write_check<F>(
+        mut self,
+        check: impl Fn(SwitchPhase) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.store_write_check = Some(Arc::new(move |phase| Box::pin(check(phase))));
+        self
     }
 
     async fn drive(&self, input: SwitchRunInput) -> Result<(), String> {
@@ -161,8 +179,12 @@ impl NativeSwitchRunner {
 
     pub(super) async fn qdrant<T: Send + 'static>(
         &self,
+        phase: SwitchPhase,
         operation: impl FnOnce(&QdrantConfig) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
+        if let Some(check) = &self.store_write_check {
+            check(phase).await?;
+        }
         let config = self.qdrant.clone();
         tokio::task::spawn_blocking(move || operation(&config))
             .await

@@ -214,7 +214,7 @@ impl ServingSource for JointServingSource {
     }
 }
 
-fn config_values(epoch: &ConfigEpoch) -> DaemonServedConfig {
+pub(super) fn config_values(epoch: &ConfigEpoch) -> DaemonServedConfig {
     DaemonServedConfig::new(
         epoch.revision,
         epoch
