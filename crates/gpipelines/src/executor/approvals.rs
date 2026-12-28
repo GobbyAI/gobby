@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gobby_core::domain_error::DomainError;
+use gobby_core::mcp::LauncherScope;
 use rand::{RngCore, rngs::OsRng};
 use serde_json::Value;
 use uuid::Uuid;
@@ -112,10 +113,11 @@ impl ApprovalGate for ApprovalManager {
                 approval_timeout_seconds: timeout,
                 ..StepUpdate::default()
             };
-            self.store
+            let store = self.store.for_project(Some(execution.project_id));
+            store
                 .update_step_execution(step_execution.id, update)
                 .await?;
-            self.store
+            store
                 .update_execution_status(
                     execution.id,
                     ExecutionStatus::WaitingApproval,
@@ -123,11 +125,13 @@ impl ApprovalGate for ApprovalManager {
                     None,
                 )
                 .await?;
+            store.check_run_lease()?;
             if let Some(delivery) = &self.delivery {
                 delivery
                     .webhook_approval_pending(execution, pipeline, &step_id, &token, &message)
                     .await;
             }
+            store.check_run_lease()?;
             if let Some(events) = &self.events {
                 let payload = fields([
                     ("step_id", Value::String(step_id.clone())),
@@ -156,14 +160,23 @@ pub async fn approve_step(
     token: &str,
     approved_by: Option<&str>,
 ) -> Result<PipelineExecution, ExecError> {
-    let step = store
-        .consume_step_approval(token, StepStatus::Pending, approved_by, None)
+    Ok(approve_with_launcher(store, token, approved_by).await?.0)
+}
+
+pub(super) async fn approve_with_launcher(
+    store: &ExecutionStore,
+    token: &str,
+    approved_by: Option<&str>,
+) -> Result<(PipelineExecution, Option<LauncherScope>), ExecError> {
+    let (step, launcher) = store
+        .decide_step_approval(token, StepStatus::Pending, approved_by, None)
         .await?
         .ok_or_else(|| token_refused(token))?;
-    store
+    let execution = store
         .get_execution(step.execution_id)
         .await?
-        .ok_or_else(|| execution_missing(step.execution_id))
+        .ok_or_else(|| execution_missing(step.execution_id))?;
+    Ok((execution, launcher))
 }
 
 /// Reject the waiting step holding `token`: fail it, cancel its execution and close the

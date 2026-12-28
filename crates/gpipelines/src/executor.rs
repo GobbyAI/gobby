@@ -108,6 +108,7 @@ pub struct ExecuteRequest {
     pub pipeline_stack: BTreeSet<String>,
     /// The original caller's session, passed down to nested runs.
     pub parent_session_id: Option<Uuid>,
+    pub(crate) parent_execution_id: Option<Uuid>,
     /// The caller scope of the request that launched the run. Nested runs inherit it.
     pub launcher: LauncherScope,
 }
@@ -130,7 +131,12 @@ impl fmt::Debug for ExecuteRequest {
 
 impl ExecuteRequest {
     /// A top-level run of `pipeline` with `inputs`.
-    pub fn new(pipeline: Value, inputs: Map<String, Value>, project_id: Uuid) -> Self {
+    pub fn new(
+        pipeline: Value,
+        inputs: Map<String, Value>,
+        project_id: Uuid,
+        launcher: LauncherScope,
+    ) -> Self {
         Self {
             pipeline,
             inputs,
@@ -140,7 +146,8 @@ impl ExecuteRequest {
             depth: 0,
             pipeline_stack: BTreeSet::new(),
             parent_session_id: None,
-            launcher: LauncherScope::unbound(),
+            parent_execution_id: None,
+            launcher,
         }
     }
 }
@@ -237,6 +244,11 @@ impl Executor {
         self
     }
 
+    pub(crate) fn for_runtime(mut self, machine: Uuid) -> Self {
+        self.store = self.store.for_project(None).on_machine(machine);
+        self
+    }
+
     pub fn with_prompt_runners(mut self, source: PromptRunnerSource) -> Self {
         self.prompts = Some(source);
         self
@@ -315,6 +327,7 @@ impl Executor {
         epoch: &'a PipelineConfig,
     ) -> BoxFuture<'a, Result<PipelineExecution, ExecError>> {
         Box::pin(async move {
+            self.store.check_run_lease()?;
             let ExecuteRequest {
                 pipeline,
                 inputs,
@@ -324,6 +337,7 @@ impl Executor {
                 depth,
                 pipeline_stack: mut stack,
                 parent_session_id,
+                parent_execution_id,
                 launcher,
             } = request;
             let name = pipeline_name(&pipeline);
@@ -360,18 +374,27 @@ impl Executor {
                 None => {
                     let created = self
                         .store
-                        .create_execution(CreateExecution {
-                            pipeline_name: name.clone(),
-                            inputs_json: Some(python_json(&Value::Object(inputs.clone()))),
-                            session_id,
-                            definition_json: Some(python_json(&pipeline)),
-                            project_id: Some(project_id),
-                            ..CreateExecution::default()
-                        })
+                        .launch_execution(
+                            CreateExecution {
+                                pipeline_name: name.clone(),
+                                inputs_json: Some(python_json(&Value::Object(inputs.clone()))),
+                                session_id,
+                                parent_execution_id,
+                                definition_json: Some(python_json(&pipeline)),
+                                project_id: Some(project_id),
+                                ..CreateExecution::default()
+                            },
+                            &launcher,
+                        )
                         .await?;
                     (created, None)
                 }
             };
+            let launcher = self
+                .store
+                .stored_launcher(execution.id, project_id)
+                .await?
+                .unwrap_or(launcher);
             let mut run = Run {
                 pipeline: &pipeline,
                 name,
@@ -447,6 +470,9 @@ impl Executor {
     /// lease was lost: then nothing is announced. Any other storage failure inside the handler
     /// is ignored and the original error is returned.
     async fn fail(&self, run: &mut Run<'_>, mut error: ExecError) -> ExecError {
+        if FenceCapture::current_refused() || self.store.check_run_lease().is_err() {
+            return error;
+        }
         let text = error.to_string();
         if let Some(step) = run.running_step {
             let update = crate::executions::StepUpdate {
@@ -468,7 +494,7 @@ impl Executor {
         }
         // The lease this run started with is gone. The run may go on elsewhere, so a failure
         // that could not be recorded is not announced either.
-        if FenceCapture::current_refused() {
+        if FenceCapture::current_refused() || self.store.check_run_lease().is_err() {
             return error;
         }
         if let Some(delivery) = &self.delivery {
@@ -495,7 +521,9 @@ impl Executor {
     /// Emit one pipeline event; a failing callback is ignored
     /// (`pipeline_executor_events.py:18-34`).
     async fn emit(&self, event: &str, execution_id: Uuid, payload: Map<String, Value>) {
-        if let Some(events) = &self.events {
+        if let Some(events) = &self.events
+            && self.store.check_run_lease().is_ok()
+        {
             let _ = events.emit(event, execution_id, payload).await;
         }
     }

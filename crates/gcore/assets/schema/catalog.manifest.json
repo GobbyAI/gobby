@@ -2893,6 +2893,10 @@
       "definition": "jsonb|jsonb|YES||NEVER"
     },
     {
+      "name": "pipeline_executions.launch_scope",
+      "definition": "jsonb|jsonb|YES||NEVER"
+    },
+    {
       "name": "pipeline_executions.outputs_json",
       "definition": "jsonb|jsonb|YES||NEVER"
     },
