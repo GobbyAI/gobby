@@ -142,13 +142,14 @@ const PYTHON_POINT: &str = r#"
 import asyncio
 import json
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from gobby.mcp_proxy.semantic_search import SemanticToolSearch
 
 async def main():
     fixture = json.loads(sys.argv[1])
-    vectors = Mock(
+    vectors = SimpleNamespace(
         get_collection_dimension=AsyncMock(return_value=3),
         ensure_collection=AsyncMock(),
         upsert=AsyncMock(),
