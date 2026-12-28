@@ -8,6 +8,7 @@ use gobby_core::bootstrap::RunMode;
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::family::{ConfigEpoch, config_channel};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::recovery_step::{RecoveryProgress, RecoverySlot};
 use gobby_core::route_family::BoxFut;
@@ -32,12 +33,15 @@ use crate::lifecycle::recovery::{RECOVERY_ORDER, SlotSpec};
 use crate::lifecycle::services::StartEntry;
 use crate::lifecycle::test_channel::ScriptedChannel;
 use crate::lifecycle::worker_handshake::{RunnerMode, WorkerSession};
+use crate::mcp::registry_hook::{ServeDeps, production_registry};
 use crate::periodic::Registry;
 use crate::startup::progress::StartupProgress;
+use crate::terminal_tools::tests::{CALLER, with_bound_terminal};
 
 static HOOKS: HooksFamily<FrontDoorState> = HooksFamily::new(|state| state.context.as_ref());
 const SESSION: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);
+const MISSING: Uuid = Uuid::from_u128(3);
 const START: &[StartEntry] = &[
     StartEntry::MessageProcessor,
     StartEntry::HttpServe,
@@ -89,10 +93,15 @@ impl ProcessorHost for Host {
 
     fn session(&self, id: Uuid) -> BoxFut<'_, Result<Option<ProcessorSession>, DomainError>> {
         Box::pin(async move {
-            Ok((id == SESSION).then(|| ProcessorSession {
+            let name = match id {
+                SESSION => "session.jsonl",
+                MISSING => "missing.jsonl",
+                _ => return Ok(None),
+            };
+            Ok(Some(ProcessorSession {
                 machine_id: MACHINE,
                 source: "claude".into(),
-                transcript_path: Some(self.root.join("session.jsonl")),
+                transcript_path: Some(self.root.join(name)),
             }))
         })
     }
@@ -143,8 +152,6 @@ impl Fixture {
         backend: RouteBackend,
         override_processor: bool,
     ) -> Result<Self> {
-        let home = tempfile::tempdir()?;
-        let root = home.path().to_path_buf();
         let pool = Arc::new(
             Pool::build(
                 "postgresql://test@127.0.0.1:1/test",
@@ -156,6 +163,16 @@ impl Fixture {
             )?
             .with_fence(WriteFence::new("processor-test", 1)),
         );
+        Self::with_pool(pool, backend, override_processor).await
+    }
+
+    async fn with_pool(
+        pool: Arc<Pool>,
+        backend: RouteBackend,
+        override_processor: bool,
+    ) -> Result<Self> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().to_path_buf();
         let ctx = FamilyContext::unconfigured();
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let mut parts = ContextParts {
@@ -221,26 +238,171 @@ impl Fixture {
     }
 
     async fn register(&self) -> Result<()> {
-        let path = self.home.path().join("session.jsonl");
-        std::fs::write(&path, b"")?;
-        self.processor
-            .register(SESSION, &path, "claude")
-            .await
-            .map_err(|error| anyhow::anyhow!("fixture registration: {error:?}"))?;
-        std::fs::write(
-            path,
-            format!(
-                "{}\n",
-                json!({
-                    "type": "user",
-                    "timestamp": "2026-01-02T03:04:05Z",
-                    "message": {"id": "message", "role": "user",
-                        "content": [{"type": "text", "text": "fixture"}]},
-                })
-            ),
-        )?;
-        Ok(())
+        register_fixture_transcript(&self.processor, self.home.path()).await
     }
+}
+
+async fn register_fixture_transcript(processor: &Processor, root: &Path) -> Result<()> {
+    let path = root.join("session.jsonl");
+    std::fs::write(&path, b"")?;
+    processor
+        .register(SESSION, &path, "claude")
+        .await
+        .map_err(|error| anyhow::anyhow!("fixture registration: {error:?}"))?;
+    std::fs::write(path, transcript_record("message"))?;
+    Ok(())
+}
+
+async fn seed_processor_rows(pool: &Pool, root: &Path, caller: &ToolContext) -> Result<()> {
+    let project: Uuid = caller
+        .project_id
+        .as_deref()
+        .context("fixture project")?
+        .parse()?;
+    let caller: Uuid = CALLER.parse()?;
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id)
+             SELECT $1, m.owner_user_id FROM sessions s JOIN machines m ON m.id = s.machine_id
+             WHERE s.id = $2",
+            &[&MACHINE, &caller],
+        )
+        .await?;
+    for (session, name) in [(SESSION, "session.jsonl"), (MISSING, "missing.jsonl")] {
+        let path = root.join(name);
+        let path = path.to_str().context("fixture transcript path")?;
+        client
+            .execute(
+                "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, transcript_path)
+                 VALUES ($1, $2, $3, 'claude', $4, 'paused', $5)",
+                &[&session, &session.to_string(), &MACHINE, &project, &path],
+            )
+            .await?;
+    }
+    client
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ('processor-test', 1, 'fixture')",
+            &[],
+        )
+        .await?;
+    pool.rebind_fence(WriteFence::new("processor-test", 1));
+    Ok(())
+}
+
+fn transcript_record(id: &str) -> String {
+    format!(
+        "{}\n",
+        json!({
+            "type": "user",
+            "timestamp": "2026-01-02T03:04:05Z",
+            "message": {"id": id, "role": "user",
+                "content": [{"type": "text", "text": "fixture"}]}
+        })
+    )
+}
+
+#[test]
+fn native_pump_registers_existing_sessions_before_its_first_pass() -> Result<()> {
+    with_bound_terminal(|pool, caller| async move {
+        let mut fixture = Fixture::with_pool(Arc::clone(&pool), RouteBackend::Native, true).await?;
+        seed_processor_rows(&pool, fixture.home.path(), &caller).await?;
+        let text = transcript_record("preexisting");
+        std::fs::write(fixture.home.path().join("session.jsonl"), &text)?;
+
+        fixture.host.release.notify_one();
+        publish_door(fixture.served, &mut fixture.parts, true).await;
+        let ctx = FamilyContext::new(fixture.parts);
+        tokio::time::timeout(Duration::from_secs(2), fixture.host.idle.notified()).await?;
+        let observed = fixture.processor.state(SESSION);
+        let missing = fixture.processor.state(MISSING);
+        shutdown(bind(&ctx)).await;
+
+        let observed =
+            observed.context("the first pass must have an existing local registration")?;
+        assert_eq!(observed.mirror_start_offset, text.len() as u64);
+        assert!(observed.caught_up);
+        assert!(
+            missing.is_none(),
+            "a missing transcript cannot prevent a usable row from starting"
+        );
+        Ok(())
+    })
+}
+
+async fn write_status_line(registry: &ToolRegistry, caller: &ToolContext, text: &str) -> Result<Value> {
+    Ok(registry
+        .call(
+            "gobby-sessions",
+            "set_status_line",
+            caller.clone(),
+            json!({"status_line": text}),
+        )
+        .await?)
+}
+
+#[test]
+fn served_status_line_flushes_the_generation_processor() -> Result<()> {
+    with_bound_terminal(|pool, mut caller| async move {
+        let mut fixture = Fixture::with_pool(Arc::clone(&pool), RouteBackend::Native, true).await?;
+        seed_processor_rows(&pool, fixture.home.path(), &caller).await?;
+        caller.session_id = Some(SESSION.to_string());
+        caller.caller = Some(ToolCaller::Session {
+            session_id: SESSION.to_string(),
+            project_id: caller.project_id.clone().context("fixture project")?,
+            user_id: None,
+        });
+        let registry = production_registry(&mut ServeDeps {
+            pool: Arc::clone(&pool),
+            services: &mut fixture.parts.extensions,
+            composer_release: None,
+            #[cfg(unix)]
+            worker_ops: WorkerOps::new(tokio::sync::watch::channel(None).1),
+        })?;
+        publish_door(fixture.served, &mut fixture.parts, true).await;
+        let ctx = FamilyContext::new(fixture.parts);
+        tokio::time::timeout(Duration::from_secs(2), fixture.host.idle.notified()).await?;
+        assert!(
+            fixture.processor.state(SESSION).is_none(),
+            "no transcript at startup"
+        );
+        let unregistered = write_status_line(&registry, &caller, "unregistered").await?;
+        assert_eq!(
+            unregistered["success"], true,
+            "unregistered is a benign flush result"
+        );
+
+        register_fixture_transcript(&fixture.processor, fixture.home.path()).await?;
+        fixture.host.release.notify_one();
+        let registered = write_status_line(&registry, &caller, "registered").await?;
+        assert_eq!(registered["success"], true);
+        assert_eq!(fixture.host.completed.load(Ordering::SeqCst), 1);
+        assert!(
+            fixture
+                .processor
+                .state(SESSION)
+                .context("registered session")?
+                .caught_up
+        );
+
+        fixture.processor.stop().await;
+        let refused = write_status_line(&registry, &caller, "must not persist").await?;
+        assert_eq!(refused["error_code"], "status_line_transcript_unavailable");
+        let stored: Option<String> = pool
+            .get()
+            .await?
+            .query_one("SELECT status_line FROM sessions WHERE id = $1", &[&SESSION])
+            .await?
+            .get(0);
+        assert_eq!(stored.as_deref(), Some("registered"));
+        assert_eq!(
+            write_status_line(&registry, &caller, "").await?["success"],
+            true
+        );
+        shutdown(bind(&ctx)).await;
+        Ok(())
+    })
 }
 
 // Rust readiness requires the agent monitor and its recovery prerequisites.

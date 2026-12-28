@@ -51,6 +51,14 @@ impl WakeReplay {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_transcript_refresh(
+        self,
+        _refresh: impl Fn(Uuid) -> BoxFut<'static, ()> + Send + Sync + 'static,
+    ) -> Self {
+        self
+    }
+
     pub(crate) fn register(
         self: &Arc<Self>,
         registry: &RecoveryRegistry,

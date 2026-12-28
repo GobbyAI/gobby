@@ -294,6 +294,62 @@ async fn startup_retries_deferral_and_notices_committed_after_an_earlier_wake() 
 }
 
 #[tokio::test]
+async fn active_wake_refreshes_and_retries_without_a_status_transition() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let session = id(25);
+    hub.session(session, "active", 0, "terminal", None).await?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (delivered, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let events = Arc::clone(&events);
+        move |recipient| {
+            let events = Arc::clone(&events);
+            let delivered = delivered.clone();
+            Box::pin(async move {
+                assert_eq!(recipient, session);
+                let mut events = events.lock().unwrap();
+                let caught_up = events.last() == Some(&"refresh");
+                events.push("decision");
+                if caught_up {
+                    delivered.send(()).map_err(DomainError::internal)?;
+                    return Ok(LiveWake::Delivered(WakeMethod::Terminal));
+                }
+                Ok(LiveWake::Deferred(
+                    Some(WakeMethod::NextCallContext),
+                    "session_active",
+                ))
+            })
+        }
+    });
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch)
+        .with_transcript_refresh({
+            let events = Arc::clone(&events);
+            move |recipient| {
+                let events = Arc::clone(&events);
+                Box::pin(async move {
+                    assert_eq!(recipient, session);
+                    events.lock().unwrap().push("refresh");
+                })
+            }
+        });
+    replay.open(fence).await?;
+    let outcomes = replay.dispatch(&[notice(&hub, session).await?]).await?;
+    assert!(!outcomes[0].delivered, "active turns defer the first wake");
+    let retried = tokio::time::timeout(Duration::from_secs(2), deliveries.recv()).await;
+    replay.close().await?;
+    assert_eq!(
+        retried.ok().flatten(),
+        Some(()),
+        "the deferred wake must retry after refresh"
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["decision", "refresh", "decision"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_notice_offered_after_the_startup_scan_is_replayed_once() -> Result<()> {
     let (hub, fence) = fixture().await?;
     let session = id(25);
