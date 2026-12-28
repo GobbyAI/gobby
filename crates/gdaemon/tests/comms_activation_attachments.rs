@@ -723,7 +723,7 @@ impl Rig {
             _dir: dir,
             _database: database,
         };
-        for channel in [&rig.a, &rig.b, &rig.c] {
+        for channel in [&rig.a, &rig.b, &rig.c, &rig.directory.channel] {
             rig.connect(channel, adapter.on(&channel.name)).await?;
         }
         rig.activation.runtime().activate(&rig.a).await?;

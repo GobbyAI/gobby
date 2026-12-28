@@ -540,7 +540,11 @@ async fn regular_daemon_attachment_requires_the_invoking_execution_grant() -> Re
     let granted = report_step(&rig, true).await?;
     let payload = b"regular attachment";
     let path = rig.file("regular.bin", payload)?;
-    let arguments = json!({"channel": rig.b.name, "file_path": text(&path)});
+    let arguments = json!({
+        "channel": rig.b.name,
+        "file_path": text(&path),
+        "metadata": {"platform_destination": DEST_B},
+    });
     let mark = rig.mark().await?;
 
     let denied = rig.tool(SEND, ungranted, arguments.clone()).await?;
