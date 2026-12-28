@@ -113,8 +113,9 @@ impl Vectors {
         );
         lease.activate().await?;
         let slot = Arc::new(EmbeddingServingSlot::shared());
-        let capture = slot.begin_retarget(&binding)?;
-        slot.publish_retarget(capture, binding, lease)?;
+        let owner = slot.claim_owner()?;
+        let capture = owner.begin_retarget(&binding)?;
+        owner.publish_retarget(capture, binding, lease)?;
 
         let active_values = serde_json::Map::from_iter([
             ("databases.qdrant.url".into(), json!(self.base)),
