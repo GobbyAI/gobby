@@ -25,9 +25,20 @@ fn a_permanently_invalid_end_archives_and_the_dead_terminal_sweep_settles_once()
             .await?;
         std::fs::create_dir_all(inbox(&fixture).join("quarantine"))?;
         seed_replay_context(&fixture, &queued).await?;
+        let processor = fixture.lanes.processor().context("the end lane's processor")?;
+        let other = fixture.homes.transcript.with_file_name("other.jsonl");
+        std::fs::write(&other, record("user", "other", "Another live session"))?;
+        for (session, path) in [(SESSION, &fixture.homes.transcript), (OTHER, &other)] {
+            processor
+                .register(uuid(session), path, "claude")
+                .await
+                .map_err(|error| anyhow::anyhow!("register {session}: {error:?}"))?;
+            assert!(processor.state(uuid(session)).is_some());
+        }
         let active = rows(&fixture).await?;
         with_spawn_worker(&fixture, async |handles| {
-            let drain = with_terminal_proof(&fixture, handles, Presence::Absent, ready(), None)?;
+            let drain =
+                with_terminal_proof(&fixture, handles.clone(), Presence::Absent, ready(), None)?;
             drain.pass().await?;
             assert!(!queued.exists());
             assert_eq!(
@@ -39,7 +50,14 @@ fn a_permanently_invalid_end_archives_and_the_dead_terminal_sweep_settles_once()
 
             let deliveries = Arc::new(Deliveries::default());
             assert_eq!(
-                sweep_with_pane(&fixture, false, Arc::clone(&deliveries)).await?,
+                sweep_over(
+                    &fixture,
+                    false,
+                    Arc::clone(&deliveries),
+                    handles,
+                    Some(Arc::clone(processor)),
+                )
+                .await?,
                 [uuid(RUN)]
             );
             let settled = rows(&fixture).await?;
@@ -54,6 +72,8 @@ fn a_permanently_invalid_end_archives_and_the_dead_terminal_sweep_settles_once()
                 )
             );
             assert_eq!(settled["session"]["status"], "expired");
+            assert!(processor.state(uuid(SESSION)).is_none());
+            assert!(processor.state(uuid(OTHER)).is_some());
             assert_eq!(drain.pass().await?, (0, 0));
             assert!(sweep(&fixture).await?.is_empty());
             assert_eq!(rows(&fixture).await?, settled);
