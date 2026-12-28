@@ -1,0 +1,421 @@
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use chrono::{TimeDelta, Utc};
+use gobby_core::{postgres_pool::Transaction, write_fence::WriteFence};
+use gobby_terminals::{
+    control::{HostEvent, HostEventKind, Inventory},
+    host::EpochSnapshot,
+    reconcile::{Effects, ProcessStatus},
+    repository::{State, Terminal},
+    settler::{HostEffects, Ready, Settler},
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::common::{Hub, terminal};
+
+const EPOCH: &str = "epoch-E";
+const SEQ: u64 = 8;
+
+#[derive(Default)]
+struct Host {
+    killed: Mutex<Vec<String>>,
+    reaped: Mutex<Vec<Uuid>>,
+    interrupted: Mutex<Vec<Uuid>>,
+    /// Readiness as the hook found it, once per completed reconcile.
+    hooked: Mutex<Vec<(Ready, Option<Ready>)>>,
+    ready: Mutex<Option<tokio::sync::watch::Receiver<Option<Ready>>>>,
+    hook_fails: Mutex<bool>,
+}
+
+impl Effects for Host {
+    async fn process_status(&self, _terminal: &Terminal) -> anyhow::Result<ProcessStatus> {
+        Ok(ProcessStatus::Dead)
+    }
+
+    async fn kill(&self, _host_epoch: &str, host_terminal_id: &str) -> anyhow::Result<bool> {
+        self.killed
+            .lock()
+            .expect("kills")
+            .push(host_terminal_id.into());
+        Ok(true)
+    }
+
+    async fn settle_run(
+        &self,
+        _tx: &Transaction<'_>,
+        before: &Terminal,
+        after: &Terminal,
+    ) -> anyhow::Result<()> {
+        if after.state == State::Orphaned {
+            self.interrupted.lock().expect("runs").push(before.id);
+        }
+        Ok(())
+    }
+}
+
+impl HostEffects for Host {
+    async fn reconciled(&self, ready: &Ready) -> anyhow::Result<()> {
+        let published = self
+            .ready
+            .lock()
+            .expect("readiness")
+            .as_ref()
+            .and_then(|ready| ready.borrow().clone());
+        self.hooked
+            .lock()
+            .expect("hooks")
+            .push((ready.clone(), published));
+        anyhow::ensure!(
+            !*self.hook_fails.lock().expect("hook"),
+            "injected hook failure"
+        );
+        Ok(())
+    }
+
+    async fn reap(&self, terminal: &Terminal) {
+        self.reaped.lock().expect("reaps").push(terminal.id);
+    }
+}
+
+struct Case {
+    hub: Hub,
+    fence: WriteFence,
+    machine: Uuid,
+    settler: Settler<Host>,
+}
+
+impl Case {
+    async fn new() -> anyhow::Result<Self> {
+        let hub = Hub::new().await?;
+        let (_, fence) = hub.recovery_pool(7).await?;
+        let pool = hub.coordinator_pool()?;
+        pool.rebind_fence(fence.clone());
+        let machine = Uuid::new_v4();
+        let settler = Settler::new(
+            Arc::clone(&pool),
+            machine,
+            fence.clone(),
+            Duration::from_secs(30),
+            Host::default(),
+        );
+        *settler.effects().ready.lock().expect("readiness") = Some(settler.ready());
+        Ok(Self {
+            hub,
+            fence,
+            machine,
+            settler,
+        })
+    }
+
+    /// Stores a row of this machine whose attempt started `age` ago.
+    async fn row(
+        &self,
+        state: State,
+        epoch: Option<&str>,
+        age: TimeDelta,
+    ) -> anyhow::Result<Terminal> {
+        let mut row = terminal();
+        let slot = format!("slot-{}", row.id);
+        row.machine_id = self.machine;
+        row.state = state;
+        row.attempt_started_at = Utc::now() - age;
+        row.process = Some(json!({"host_terminal_id": slot, "pgid": 1234, "start_time": 123.25}));
+        if let Some(epoch) = epoch {
+            row.host_epoch = Some(epoch.into());
+            row.locator = Some(json!({"host_terminal_id": slot}));
+            row.locator_key = Some(format!("native:{epoch}:{slot}"));
+        }
+        self.hub.insert(&row).await?;
+        Ok(row)
+    }
+
+    async fn live(&self) -> anyhow::Result<Terminal> {
+        self.row(State::Live, Some(EPOCH), TimeDelta::zero()).await
+    }
+
+    async fn state(&self, row: &Terminal) -> anyhow::Result<State> {
+        Ok(self.hub.get(row.id).await?.state)
+    }
+
+    fn epochs(&self) -> EpochSnapshot {
+        EpochSnapshot {
+            machine_id: self.machine,
+            current_epoch: Some(EPOCH.into()),
+            exited_epochs: Default::default(),
+        }
+    }
+
+    fn expected(&self) -> Ready {
+        Ready {
+            machine_id: self.machine,
+            host_epoch: EPOCH.into(),
+            fence: self.fence.clone(),
+        }
+    }
+
+    fn published(&self) -> Option<Ready> {
+        self.settler.ready().borrow().clone()
+    }
+
+    async fn recover(&self, listed: Vec<Value>, replay: &[HostEvent]) -> anyhow::Result<()> {
+        self.settler
+            .recover(&self.epochs(), &inventory(listed), replay)
+            .await
+    }
+}
+
+fn inventory(terminals: Vec<Value>) -> Inventory {
+    Inventory {
+        epoch: EPOCH.into(),
+        seq: SEQ,
+        terminals,
+    }
+}
+
+fn slot(row: &Terminal) -> String {
+    format!("slot-{}", row.id)
+}
+
+fn listed(row: &Terminal, commit: &str) -> Value {
+    json!({
+        "terminal_id": row.id.to_string(), "spawn_key": row.spawn_key,
+        "host_terminal_id": slot(row), "commit_state": commit,
+        "pgid": 1234, "start_time": 123.25
+    })
+}
+
+fn exited(row: &Terminal, epoch: &str, seq: u64, slot: String) -> HostEvent {
+    HostEvent {
+        epoch: epoch.into(),
+        seq,
+        kind: HostEventKind::TerminalExited {
+            terminal_id: row.id.to_string(),
+            host_terminal_id: slot,
+            exit_code: Some(0),
+        },
+    }
+}
+
+#[tokio::test]
+async fn recovery_reconciles_and_runs_the_hook_before_it_is_ready() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let committed = case.row(State::Pending, None, TimeDelta::zero()).await?;
+    let absent = case.live().await?;
+
+    case.recover(vec![listed(&committed, "committed")], &[])
+        .await?;
+
+    assert_eq!(case.state(&committed).await?, State::Live);
+    assert_eq!(case.state(&absent).await?, State::Exited);
+    assert_eq!(
+        *case.settler.effects().hooked.lock().expect("hooks"),
+        vec![(case.expected(), None)],
+        "the hook runs once, while launches are still refused"
+    );
+    assert_eq!(case.published(), Some(case.expected()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn exits_seen_during_recovery_apply_only_after_the_inventory_cut() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let ended = case.live().await?;
+    let covered = case.live().await?;
+
+    case.recover(
+        vec![listed(&ended, "committed"), listed(&covered, "committed")],
+        &[
+            exited(&covered, EPOCH, SEQ, slot(&covered)),
+            exited(&ended, EPOCH, SEQ + 1, slot(&ended)),
+        ],
+    )
+    .await?;
+
+    assert_eq!(case.state(&ended).await?, State::Exited);
+    assert_eq!(
+        case.state(&covered).await?,
+        State::Live,
+        "the inventory already covers this event"
+    );
+    assert_eq!(case.published(), Some(case.expected()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exit_event_settles_only_its_own_slot_epoch_and_sequence() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let row = case.live().await?;
+    let pending = case.row(State::Pending, None, TimeDelta::zero()).await?;
+    case.recover(
+        vec![listed(&row, "committed"), listed(&pending, "prepared")],
+        &[],
+    )
+    .await?;
+
+    for ignored in [
+        exited(&row, "epoch-OTHER", SEQ + 1, slot(&row)),
+        exited(&row, EPOCH, SEQ, slot(&row)),
+        exited(&row, EPOCH, SEQ + 1, "slot-reused".into()),
+    ] {
+        case.settler.observe(&ignored).await?;
+        assert_eq!(case.state(&row).await?, State::Live, "{ignored:?}");
+    }
+
+    case.settler
+        .observe(&exited(&row, EPOCH, SEQ + 2, slot(&row)))
+        .await?;
+    case.settler
+        .observe(&exited(&pending, EPOCH, SEQ + 3, slot(&pending)))
+        .await?;
+    assert_eq!(case.state(&row).await?, State::Exited);
+    assert_eq!(case.state(&pending).await?, State::Exited);
+    assert_eq!(
+        case.published(),
+        Some(case.expected()),
+        "an exit in sequence keeps launches admitted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_stream_withdraws_readiness_until_the_next_recovery() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    case.recover(vec![], &[]).await?;
+    assert_eq!(case.published(), Some(case.expected()));
+
+    case.settler.interrupt();
+    assert_eq!(case.published(), None);
+
+    case.recover(vec![], &[]).await?;
+    assert_eq!(case.published(), Some(case.expected()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_uncertain_recovery_never_becomes_ready() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let row = case.live().await?;
+    let complete = listed(&row, "committed");
+    let mut unidentified = complete.clone();
+    unidentified["pgid"] = Value::Null;
+
+    case.recover(vec![complete.clone()], &[]).await?;
+    assert!(case.recover(vec![unidentified], &[]).await.is_err());
+    assert_eq!(case.published(), None, "an incomplete inventory");
+
+    case.recover(vec![complete.clone()], &[]).await?;
+    let mut replaced = case.epochs();
+    replaced.current_epoch = Some("epoch-NEW".into());
+    assert!(
+        case.settler
+            .recover(&replaced, &inventory(vec![complete.clone()]), &[])
+            .await
+            .is_err()
+    );
+    assert_eq!(case.published(), None, "an inventory of a replaced host");
+
+    case.recover(vec![complete.clone()], &[]).await?;
+    *case.settler.effects().hook_fails.lock().expect("hook") = true;
+    assert!(case.recover(vec![complete.clone()], &[]).await.is_err());
+    assert_eq!(case.published(), None, "a failed hook");
+    *case.settler.effects().hook_fails.lock().expect("hook") = false;
+
+    case.recover(vec![complete.clone()], &[]).await?;
+    case.fence.mark_lost();
+    assert!(case.recover(vec![complete], &[]).await.is_err());
+    assert_eq!(case.published(), None, "a lost write fence");
+    assert_eq!(case.state(&row).await?, State::Live);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gap_leaves_launches_in_progress_alone() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let prepared = case
+        .row(State::Pending, None, TimeDelta::minutes(5))
+        .await?;
+    let young = case.row(State::Pending, None, TimeDelta::zero()).await?;
+    let stale = case
+        .row(State::Pending, None, TimeDelta::minutes(5))
+        .await?;
+
+    case.recover(vec![listed(&prepared, "prepared")], &[])
+        .await?;
+
+    assert_eq!(case.state(&prepared).await?, State::Pending);
+    assert_eq!(case.state(&young).await?, State::Pending);
+    assert_eq!(
+        case.state(&stale).await?,
+        State::Exited,
+        "absent for longer than spawn_in_doubt"
+    );
+    assert!(
+        case.settler
+            .effects()
+            .killed
+            .lock()
+            .expect("kills")
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_death_orphans_live_rows_and_reaps_their_processes() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let live = case.live().await?;
+    let pending = case.row(State::Pending, None, TimeDelta::zero()).await?;
+    let mut elsewhere = terminal();
+    elsewhere.state = State::Live;
+    elsewhere.host_epoch = Some(EPOCH.into());
+    case.hub.insert(&elsewhere).await?;
+    case.recover(
+        vec![listed(&live, "committed"), listed(&pending, "prepared")],
+        &[],
+    )
+    .await?;
+
+    case.settler.host_died().await?;
+
+    assert_eq!(case.published(), None);
+    assert_eq!(case.state(&live).await?, State::Orphaned);
+    assert_eq!(case.state(&pending).await?, State::Pending);
+    assert_eq!(case.state(&elsewhere).await?, State::Live);
+    let effects = case.settler.effects();
+    assert_eq!(*effects.interrupted.lock().expect("runs"), vec![live.id]);
+    let mut reaped = effects.reaped.lock().expect("reaps").clone();
+    reaped.sort();
+    let mut expected = vec![live.id, pending.id];
+    expected.sort();
+    assert_eq!(reaped, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_orphans_live_rows_only_of_epochs_recorded_as_exited() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let dead = case
+        .row(State::Live, Some("epoch-DEAD"), TimeDelta::zero())
+        .await?;
+    let unproven = case
+        .row(State::Live, Some("epoch-UNPROVEN"), TimeDelta::zero())
+        .await?;
+    let mut epochs = case.epochs();
+    epochs.exited_epochs.insert("epoch-DEAD".into());
+
+    case.settler
+        .recover(&epochs, &inventory(vec![]), &[])
+        .await?;
+
+    assert_eq!(case.state(&dead).await?, State::Orphaned);
+    assert_eq!(case.state(&unproven).await?, State::Live);
+    assert_eq!(
+        *case.settler.effects().interrupted.lock().expect("runs"),
+        vec![dead.id]
+    );
+    Ok(())
+}
