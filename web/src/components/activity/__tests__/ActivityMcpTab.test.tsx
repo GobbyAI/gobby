@@ -165,6 +165,32 @@ describe("ActivityMcpTab", () => {
     expect(toolRow).toHaveAttribute("aria-level", "2");
   });
 
+  it("keeps a legacy WebSocket server selectable and shows its refusal", async () => {
+    const user = userEvent.setup();
+    renderMcp(
+      makeProps({
+        servers: [
+          ...servers,
+          {
+            name: "legacy-server",
+            state: "disconnected",
+            connected: false,
+            available: false,
+            transport: "websocket",
+          },
+        ],
+      }),
+    );
+
+    const serverRow = treeItemFor("legacy-server");
+    await user.click(serverRow);
+
+    expect(serverRow).toHaveAttribute("aria-selected", "true");
+    expect(
+      screen.getByText(/WebSocket transport is no longer supported/i),
+    ).toBeVisible();
+  });
+
   it("selects a server row on click without toggling expansion", async () => {
     const user = userEvent.setup();
     renderMcp();

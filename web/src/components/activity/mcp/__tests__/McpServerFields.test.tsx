@@ -99,6 +99,67 @@ afterEach(() => {
 });
 
 describe("McpServerFields", () => {
+  it("offers HTTP, stdio and SSE for manual setup", async () => {
+    const user = userEvent.setup();
+    vi.mocked(useProjects).mockReturnValue(makeProjectsState());
+
+    render(
+      <McpServerFields
+        mode="create"
+        source={makeDraft()}
+        onSave={vi.fn(async () => true)}
+      />,
+    );
+
+    const transport = screen.getByRole("combobox", { name: "Transport" });
+    expect(transport).toHaveValue("http");
+    expect(
+      within(transport).queryByRole("option", { name: /websocket/i }),
+    ).toBeNull();
+
+    await user.selectOptions(transport, "sse");
+    expect(screen.getByRole("textbox", { name: "URL" })).toBeVisible();
+
+    await user.selectOptions(transport, "stdio");
+    expect(screen.getByRole("textbox", { name: "Command" })).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "URL" })).toBeNull();
+  });
+
+  it("shows a stored WebSocket server without exposing its connection settings", () => {
+    vi.mocked(useProjects).mockReturnValue(makeProjectsState());
+    const onSave = vi.fn(async () => true);
+
+    const { container } = render(
+      <McpServerFields
+        mode="edit"
+        source={makeDraft({
+          name: "legacy-server",
+          transport: "websocket",
+          url: "https://legacy.example.test/mcp",
+          headers: { Authorization: "Bearer fixture-header" },
+          env: { API_TOKEN: "fixture-env" },
+          requires_oauth: true,
+        })}
+        onSave={onSave}
+      />,
+    );
+
+    expect(screen.getByText("legacy-server")).toBeVisible();
+    expect(
+      screen.getByText(/WebSocket transport is no longer supported/i),
+    ).toBeVisible();
+    expect(screen.queryByLabelText("Transport")).toBeNull();
+    expect(screen.queryByLabelText("URL")).toBeNull();
+    expect(screen.queryByLabelText("Headers")).toBeNull();
+    expect(screen.queryByLabelText("Environment")).toBeNull();
+    expect(screen.queryByLabelText("Requires OAuth")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(container.innerHTML).not.toMatch(
+      /legacy\.example\.test|fixture-header|fixture-env/,
+    );
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it("saves a draft with project selection and key/value records", async () => {
     const user = userEvent.setup();
     const onSave = vi.fn(async () => true);
