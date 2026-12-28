@@ -28,8 +28,8 @@ const GROK_EVENTS_FILENAME: &str = "events.jsonl";
 #[path = "tail_cursor/watchdog.rs"]
 mod watchdog;
 pub use watchdog::{
-    ProviderErrorKind, WatchdogEvent, WatchdogProviderError, WatchdogSnapshot, WatchdogTurn,
-    read_watchdog,
+    ProviderErrorKind, WatchdogActivity, WatchdogEvent, WatchdogProviderError, WatchdogSnapshot,
+    WatchdogTurn, read_watchdog,
 };
 
 #[cfg(test)]

@@ -2,14 +2,17 @@
 
 use super::{TailCursor, TranscriptFolders, decode_record, file_identity, object_record};
 use crate::transcripts::raw_read::reverse_positioned_lines;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[path = "watchdog/providers.rs"]
 mod providers;
+
+const TAIL_LIMIT: usize = 8;
 
 /// Structural location of a provider event. Line numbers begin at one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +27,33 @@ pub enum WatchdogTurn {
     Started,
     Completed,
     Aborted,
+}
+
+/// Latest activity classified from provider record structure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchdogActivity {
+    Reasoning,
+    Message,
+    Tool,
+    UserInput,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailKind {
+    Other,
+    ToolCall,
+    ToolUpdate,
+}
+
+impl TailKind {
+    fn from_payload(payload: &str) -> Self {
+        match payload {
+            "tool_call" => Self::ToolCall,
+            "tool_call_update" | "tool_result" => Self::ToolUpdate,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Provider-reported failure classification.
@@ -57,11 +87,46 @@ pub struct WatchdogSnapshot {
     latest_output: Option<usize>,
     error: Option<WatchdogProviderError>,
     malformed: bool,
+    activity: Option<WatchdogActivity>,
+    tail: VecDeque<(WatchdogEvent, TailKind)>,
+    agy: bool,
 }
 
 impl WatchdogSnapshot {
     pub fn latest_turn(&self) -> Option<(WatchdogTurn, WatchdogEvent)> {
         self.turn
+    }
+
+    /// Absolute transcript line of the latest model output in scope.
+    pub fn latest_model_output_line(&self) -> Option<usize> {
+        self.latest_output
+    }
+
+    pub fn latest_activity_kind(&self) -> Option<WatchdogActivity> {
+        self.activity
+    }
+
+    pub fn latest_tail_timestamp(&self) -> Option<DateTime<Utc>> {
+        self.tail
+            .iter()
+            .filter_map(|(event, _)| event.timestamp)
+            .max()
+    }
+
+    pub fn has_open_tool_call(&self) -> bool {
+        self.tail
+            .iter()
+            .rev()
+            .find(|(_, kind)| *kind != TailKind::Other)
+            .is_some_and(|(_, kind)| *kind == TailKind::ToolCall)
+    }
+
+    /// AGY tool starts remain subject to the idle timeout.
+    pub fn is_live_transcript_activity(&self, now: DateTime<Utc>, idle: TimeDelta) -> bool {
+        (!self.agy && self.has_open_tool_call())
+            || self
+                .latest_tail_timestamp()
+                .is_some_and(|stamp| now - stamp < idle)
     }
 
     pub fn current_provider_error(&self) -> Option<&WatchdogProviderError> {
@@ -127,6 +192,15 @@ impl WatchdogSnapshot {
         }
         if record.model_output {
             self.latest_output = Some(line);
+        }
+        if let Some(activity) = record.activity {
+            self.activity = Some(activity);
+        }
+        if let Some(kind) = record.tail {
+            if self.tail.len() == TAIL_LIMIT {
+                self.tail.pop_front();
+            }
+            self.tail.push_back((event, kind));
         }
         if let Some((kind, reason)) = record.error {
             self.error = Some(WatchdogProviderError {
@@ -217,7 +291,10 @@ fn scan(file: &mut File, provider: Source, length: u64) -> io::Result<WatchdogSn
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(file.take(length));
     let mut line = count_prefix_lines(&mut reader, start)?;
-    let mut snapshot = WatchdogSnapshot::default();
+    let mut snapshot = WatchdogSnapshot {
+        agy: provider == Source::Agy,
+        ..WatchdogSnapshot::default()
+    };
     let mut raw = Vec::new();
     while reader.read_until(b'\n', &mut raw)? != 0 {
         line += 1;

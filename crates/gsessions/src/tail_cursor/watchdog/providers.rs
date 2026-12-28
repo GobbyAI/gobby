@@ -1,4 +1,4 @@
-use super::{ProviderErrorKind, Source, WatchdogTurn};
+use super::{ProviderErrorKind, Source, TailKind, WatchdogActivity, WatchdogTurn};
 use crate::tail_cursor::stored_time;
 use chrono::{DateTime, Datelike, Utc};
 use serde_json::Value;
@@ -13,6 +13,8 @@ pub(super) struct Record {
     pub turn: Option<WatchdogTurn>,
     pub model_output: bool,
     pub error: Option<(ProviderErrorKind, String)>,
+    pub activity: Option<WatchdogActivity>,
+    pub tail: Option<TailKind>,
 }
 
 // None denotes an ignored record. Err denotes malformed structural fields.
@@ -54,6 +56,24 @@ fn blocks(message: &Value) -> Result<&[Value], ()> {
         .ok_or(())
 }
 
+fn has_block(blocks: &[Value], kind: &str) -> bool {
+    blocks.iter().any(|block| block["type"] == kind)
+}
+
+fn block_activity(blocks: &[Value], report_tool_result: bool) -> WatchdogActivity {
+    if has_block(blocks, "thinking") {
+        WatchdogActivity::Reasoning
+    } else if has_block(blocks, "tool_use")
+        || (report_tool_result && has_block(blocks, "tool_result"))
+    {
+        WatchdogActivity::Tool
+    } else if has_block(blocks, "text") {
+        WatchdogActivity::Message
+    } else {
+        WatchdogActivity::Other
+    }
+}
+
 fn claude_user_start(data: &Value) -> Result<bool, ()> {
     let message = &data["message"];
     if message["role"] != "user" {
@@ -62,20 +82,22 @@ fn claude_user_start(data: &Value) -> Result<bool, ()> {
     if message["content"].is_string() {
         return Ok(true);
     }
-    Ok(!blocks(message)?
-        .iter()
-        .any(|block| block["type"] == "tool_result"))
+    Ok(!has_block(blocks(message)?, "tool_result"))
 }
 
 fn claude(data: &Value) -> Classification {
     let mut record = Record {
         timestamp: timestamp(&data["timestamp"]),
+        tail: Some(TailKind::Other),
         ..Record::default()
     };
     match data["type"].as_str().ok_or(())? {
         "user" => {
             if claude_user_start(data)? {
                 record.turn = Some(WatchdogTurn::Started);
+                record.activity = Some(WatchdogActivity::UserInput);
+            } else {
+                record.tail = Some(TailKind::ToolUpdate);
             }
         }
         "assistant" => {
@@ -85,6 +107,7 @@ fn claude(data: &Value) -> Classification {
             }
             let content = blocks(message)?;
             record.model_output = true;
+            record.activity = Some(block_activity(content, false));
             if data
                 .get("isApiErrorMessage")
                 .map_or(Ok(false), |value| value.as_bool().ok_or(()))?
@@ -174,6 +197,18 @@ fn codex(data: &Value) -> Classification {
     };
     if kind == "response_item" {
         record.model_output = event != "message" || payload["role"] != "user";
+        record.tail = Some(TailKind::from_payload(event));
+        record.activity = Some(match event {
+            "reasoning" => WatchdogActivity::Reasoning,
+            "message" if payload["role"] == "user" => WatchdogActivity::UserInput,
+            "message" => WatchdogActivity::Message,
+            "custom_tool_call"
+            | "custom_tool_call_output"
+            | "function_call"
+            | "function_call_output"
+            | "web_search_call" => WatchdogActivity::Tool,
+            _ => WatchdogActivity::Other,
+        });
         return Ok(Some(record));
     }
     match event {
@@ -214,6 +249,7 @@ fn codex(data: &Value) -> Classification {
 fn droid(data: &Value) -> Classification {
     let mut record = Record {
         timestamp: timestamp(&data["timestamp"]),
+        tail: Some(TailKind::Other),
         ..Record::default()
     };
     match data["type"].as_str().ok_or(())? {
@@ -227,12 +263,21 @@ fn droid(data: &Value) -> Classification {
         }
         "message" => {
             let message = &data["message"];
+            let content = blocks(message)?;
             match message["role"].as_str() {
-                Some("assistant") => record.model_output = true,
-                Some("user") => {}
+                Some("assistant") => {
+                    record.model_output = true;
+                    record.activity = Some(block_activity(content, true));
+                }
+                Some("user") => record.activity = Some(WatchdogActivity::UserInput),
                 _ => return Err(()),
             }
-            blocks(message)?;
+            if has_block(content, "tool_result")
+                && !has_block(content, "thinking")
+                && !has_block(content, "tool_use")
+            {
+                record.tail = Some(TailKind::ToolUpdate);
+            }
         }
         _ => return Ok(None),
     }
@@ -255,20 +300,28 @@ fn grok(data: &Value) -> Classification {
         return Ok(None);
     };
     let params = &data["params"];
+    let kind = update["sessionUpdate"].as_str().ok_or(())?;
     let mut record = Record {
         timestamp: epoch(&data["timestamp"], 1.0)
             .or_else(|| epoch(&params["_meta"]["agentTimestampMs"], 1000.0)),
+        tail: Some(TailKind::from_payload(kind)),
         ..Record::default()
     };
-    match update["sessionUpdate"].as_str().ok_or(())? {
-        kind @ ("user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk") => {
+    match kind {
+        "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" => {
             if !update["content"].is_object() {
                 return Err(());
             }
             if kind == "user_message_chunk" {
                 record.turn = Some(WatchdogTurn::Started);
+                record.activity = Some(WatchdogActivity::UserInput);
             } else {
                 record.model_output = true;
+                record.activity = Some(if kind == "agent_thought_chunk" {
+                    WatchdogActivity::Reasoning
+                } else {
+                    WatchdogActivity::Message
+                });
             }
         }
         "turn_completed" => {
@@ -290,7 +343,10 @@ fn grok(data: &Value) -> Classification {
             }
             record.error = Some((ProviderErrorKind::Retry, "retrying".into()));
         }
-        kind if kind.starts_with("tool_call") => record.model_output = true,
+        kind if kind.starts_with("tool_call") => {
+            record.model_output = true;
+            record.activity = Some(WatchdogActivity::Tool);
+        }
         _ => return Ok(None),
     }
     Ok(Some(record))
@@ -307,15 +363,30 @@ fn agy(data: &Value) -> Classification {
     let kind = data["type"].as_str().ok_or(())?;
     let mut record = Record {
         timestamp: timestamp(&data["created_at"]),
+        tail: Some(TailKind::Other),
         ..Record::default()
     };
     match (source, kind) {
-        ("USER_EXPLICIT", "USER_INPUT") => record.turn = Some(WatchdogTurn::Started),
+        ("USER_EXPLICIT", "USER_INPUT") => {
+            record.turn = Some(WatchdogTurn::Started);
+            record.activity = Some(WatchdogActivity::UserInput);
+        }
         ("MODEL", "PLANNER_RESPONSE") => {
             record.model_output = true;
             let has_tools = data["tool_calls"]
                 .as_array()
                 .is_some_and(|calls| !calls.is_empty());
+            record.activity = Some(if has_tools {
+                record.tail = Some(TailKind::ToolCall);
+                WatchdogActivity::Tool
+            } else if data["thinking"]
+                .as_str()
+                .is_some_and(|thinking| !thinking.is_empty())
+            {
+                WatchdogActivity::Reasoning
+            } else {
+                WatchdogActivity::Message
+            });
             if !has_tools
                 && data["content"]
                     .as_str()
@@ -324,7 +395,10 @@ fn agy(data: &Value) -> Classification {
                 record.turn = Some(WatchdogTurn::Completed);
             }
         }
-        ("MODEL", _) => {}
+        ("MODEL", _) => {
+            record.activity = Some(WatchdogActivity::Tool);
+            record.tail = Some(TailKind::ToolUpdate);
+        }
         _ => return Ok(None),
     }
     Ok(Some(record))
