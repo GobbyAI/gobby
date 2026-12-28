@@ -135,6 +135,7 @@ struct Fixture {
     database: RunDatabase,
     home: tempfile::TempDir,
     project: tempfile::TempDir,
+    claude_transcripts: PathBuf,
     parts: ContextParts,
     served: ServedDoor,
     processor: Arc<Processor>,
@@ -217,9 +218,13 @@ impl Fixture {
         let database = registration_database()?;
         let home = tempfile::tempdir()?;
         let project = tempfile::tempdir()?;
+        let project_path = project.path().to_str().context("project path")?;
+        // Claude names the transcript directory after the working directory in the hook.
+        let claude_project = project_path.replace(|ch: char| !ch.is_ascii_alphanumeric(), "-");
+        let claude_transcripts = home.path().join(".claude/projects").join(claude_project);
         std::fs::write(home.path().join("machine_id"), MACHINE.to_string())?;
         ensure_capability_signing_key(home.path())?;
-        std::fs::create_dir_all(home.path().join(".claude/projects/fixture"))?;
+        std::fs::create_dir_all(&claude_transcripts)?;
         std::fs::create_dir_all(project.path().join(".gobby"))?;
         std::fs::write(
             project.path().join(".gobby/project.json"),
@@ -234,11 +239,7 @@ impl Fixture {
         ))?;
         client.execute(
             "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
-            &[
-                &MACHINE,
-                &PROJECT,
-                &project.path().to_str().context("project path")?,
-            ],
+            &[&MACHINE, &PROJECT, &project_path],
         )?;
         drop(client);
         let pool = Arc::new(
@@ -339,6 +340,7 @@ impl Fixture {
             database,
             home,
             project,
+            claude_transcripts,
             parts,
             served,
             processor,
@@ -347,10 +349,7 @@ impl Fixture {
     }
 
     fn transcript(&self, name: &str) -> PathBuf {
-        self.home
-            .path()
-            .join(".claude/projects/fixture")
-            .join(format!("{name}.jsonl"))
+        self.claude_transcripts.join(format!("{name}.jsonl"))
     }
 
     fn seed(&self, id: Uuid, path: &Path) -> Result<()> {
