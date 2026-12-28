@@ -42,8 +42,11 @@ use crate::front_door::admission::cookie::{is_py_space, py_strip};
 use super::dispatch::CallContext;
 use super::intercept::CallerSessions;
 
+mod agent;
 mod operator;
+pub(super) use agent::{AgentResolutionError, resolve_rest_agent};
 pub(super) use operator::OperatorResolutionError;
+pub(super) use operator::validate_rest_terminal_header;
 
 /// The request header naming the caller's own session.
 const SESSION_HEADER: &str = "x-gobby-session-id";

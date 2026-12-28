@@ -24,6 +24,7 @@ use gobby_core::admission::{
     AgentClaims, DispatchAuthority, InProcessDispatch, InProcessDispatchError, InternalCall,
     InternalCallError, OutboundRequest,
 };
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{
     RegisteredTool, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
@@ -31,9 +32,11 @@ use gobby_core::mcp::{
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::admission::agent::{
+    AgentAuthority, AuthorityUnavailable, HubAgentAuthority,
+};
 use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
-use gobby_daemon::front_door::auth::AuthState;
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::InternalCaller;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
@@ -50,7 +53,8 @@ use gobby_daemon::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
 use gobby_daemon::mcp::resolve::AliasTable;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
-use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp::session::OwnerKey;
+use gobby_daemon::mcp::surface::{GatewayMount, McpTransport};
 use gobby_daemon::mcp::{serve_completion, serve_proxy};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
@@ -65,6 +69,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
 
 use crate::common::fixture_args::fixture_args;
 use crate::fixture_database::migrated_database;
@@ -948,9 +953,20 @@ fn door_with_state(state: FrontDoorState, mount: Option<GatewayMount>) -> FrontD
     FrontDoor::new(state, routes)
 }
 
+/// Accepts any well-formed key as this one identity.
+struct SeededKey(KeyIdentity);
+
+impl KeyResolver for SeededKey {
+    fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async move { Ok(Some(self.0.clone())) })
+    }
+}
+
 pub(crate) struct Fixture {
     pub(crate) door: FrontDoor,
     pub(crate) state: FrontDoorState,
+    /// Who holds the `/mcp` entry the fixture's API key opens.
+    key_owner: OwnerKey,
     /// The stand-in for Python the door relays to.
     pub(crate) python: SocketAddr,
     pub(crate) log: Arc<Log>,
@@ -973,6 +989,21 @@ impl Fixture {
         Self::built(hub, mount, None, Extra::None).await
     }
 
+    pub(crate) fn discovery_door(&self) -> FrontDoor {
+        self.discovery_door_with_context(None)
+    }
+
+    pub(crate) fn discovery_door_with_context(
+        &self,
+        context: Option<gobby_core::family::FamilyContext>,
+    ) -> FrontDoor {
+        let state = state_over(self.python, context, &self._home, None);
+        let families = GatewayMount::Native.families(FAMILIES);
+        let backends = BTreeMap::from([("mcp_discovery".to_owned(), RouteBackend::Native)]);
+        let routes = RouteTable::new(&families, &backends, &state);
+        FrontDoor::new(state, routes)
+    }
+
     /// The native mount with the endpoint client's `slack` over a call's tool timeout and
     /// `route` deadline scaled down from 5 s and 30 s.
     pub(crate) async fn scaled(hub: &Hub, slack: Duration, route: Duration) -> Self {
@@ -987,6 +1018,30 @@ impl Fixture {
 
     pub(crate) async fn operator_caller(hub: &Hub) -> Self {
         Self::built(hub, GatewayMount::Native, None, Extra::OperatorCaller).await
+    }
+
+    pub(crate) async fn verified_agent_caller(hub: &Hub) -> Self {
+        Self::verified_agent_caller_with_transport(hub, McpTransport::Proxy).await
+    }
+
+    pub(crate) async fn verified_agent_caller_with_transport(
+        hub: &Hub,
+        transport: McpTransport,
+    ) -> Self {
+        let mut fixture = Self::built_with_transport(
+            hub,
+            GatewayMount::Native,
+            None,
+            Extra::OperatorCaller,
+            transport,
+        )
+        .await;
+        fixture.state = fixture
+            .state
+            .clone()
+            .with_agent_authority(Arc::new(HubAgentAuthority::new(Arc::clone(&hub.pool))));
+        fixture.door = door_with_state(fixture.state.clone(), Some(GatewayMount::Native));
+        fixture
     }
 
     /// The native mount with [`RELAY`] compiled Native.
@@ -1010,29 +1065,46 @@ impl Fixture {
     }
 
     /// The native mount with every tool `families` contribute to `server` compiled Native, and
-    /// every probe answered.
+    /// every probe answered. Its API key belongs to `user` on `machine`, both seeded by the caller.
     pub(crate) async fn serving(
         hub: &Hub,
         server: &'static str,
         families: Vec<Box<dyn ToolFamily>>,
+        user: Uuid,
+        machine: Uuid,
     ) -> Self {
         let added = Some((server, families));
-        Self::composed(hub, GatewayMount::Native, None, Extra::None, added).await
+        let mount = GatewayMount::Native;
+        let mut fixture =
+            Self::composed(hub, mount, None, Extra::None, added, McpTransport::Proxy).await;
+        let key = KeyIdentity {
+            user_id: user.to_string(),
+            machine_id: machine.to_string(),
+            key_id: KEY.into(),
+        };
+        fixture.key_owner = OwnerKey::ApiKey {
+            user_id: key.user_id.clone(),
+            machine_id: key.machine_id.clone(),
+            key_id: key.key_id.clone(),
+        };
+        fixture.state.auth = auth(Arc::new(SeededKey(key)));
+        fixture.door = door_with_state(fixture.state.clone(), Some(mount));
+        fixture
     }
 
     /// Opens the `/mcp` entry [`SESSION`] for the fixture's API key: whether one is held.
     pub(crate) fn open_mcp_entry(&self) -> bool {
-        self.open_mcp_entry_as(api_key_owner(KEY))
+        self.open_mcp_entry_as(self.key_owner.clone())
     }
 
     pub(crate) fn open_operator_mcp_entry(&self, token: &str) -> bool {
-        self.open_mcp_entry_as(gobby_daemon::mcp::session::OwnerKey::Browser {
+        self.open_mcp_entry_as(OwnerKey::Browser {
             user_id: CLASS_A_USER.into(),
             cookie_session: token_hash(token),
         })
     }
 
-    fn open_mcp_entry_as(&self, owner: gobby_daemon::mcp::session::OwnerKey) -> bool {
+    fn open_mcp_entry_as(&self, owner: OwnerKey) -> bool {
         let Some(sessions) = self
             .state
             .context
@@ -1054,7 +1126,17 @@ impl Fixture {
         deadlines: Option<(Duration, Duration)>,
         extra: Extra,
     ) -> Self {
-        Self::composed(hub, mount, deadlines, extra, None).await
+        Self::built_with_transport(hub, mount, deadlines, extra, McpTransport::Proxy).await
+    }
+
+    async fn built_with_transport(
+        hub: &Hub,
+        mount: GatewayMount,
+        deadlines: Option<(Duration, Duration)>,
+        extra: Extra,
+        transport: McpTransport,
+    ) -> Self {
+        Self::composed(hub, mount, deadlines, extra, None, transport).await
     }
 
     async fn composed(
@@ -1063,6 +1145,7 @@ impl Fixture {
         deadlines: Option<(Duration, Duration)>,
         extra: Extra,
         added: Option<(&'static str, Vec<Box<dyn ToolFamily>>)>,
+        transport: McpTransport,
     ) -> Self {
         let log = Arc::new(Log::default());
         let worker = Worker {
@@ -1202,6 +1285,9 @@ impl Fixture {
             ))
             .with_proxy(serve_proxy(WorkerHandle::new(current), client));
         let mut extensions = Extensions::new();
+        if transport == McpTransport::Native {
+            extensions.insert(transport);
+        }
         extensions.insert(tools);
         extensions.insert(log.slot.clone());
         if answers_probes {
@@ -1234,6 +1320,7 @@ impl Fixture {
         Self {
             door: door_with_state(state.clone(), Some(mount)),
             state,
+            key_owner: api_key_owner(KEY),
             python: address,
             log,
             worker,

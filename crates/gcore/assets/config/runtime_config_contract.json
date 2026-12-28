@@ -5073,6 +5073,42 @@
       "visibility": "public"
     },
     {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 5,
+      "description": "Seconds before the hub's first native remote reconciliation pass.",
+      "key": "node_reports.reconcile_initial_delay_seconds",
+      "machineExport": false,
+      "namespace": "node_reports",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 30,
+      "description": "Seconds between native remote reconciliation passes on the hub.",
+      "key": "node_reports.reconcile_interval_seconds",
+      "machineExport": false,
+      "namespace": "node_reports",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 5,
+      "description": "Seconds the hub waits for an exact stop reply during native reconciliation.",
+      "key": "node_reports.reconcile_stop_timeout_seconds",
+      "machineExport": false,
+      "namespace": "node_reports",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
       "activation": "live",
       "daemonKey": true,
       "default": 10,
@@ -5607,6 +5643,18 @@
         "string",
         "null"
       ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 30,
+      "description": "Seconds between native terminal session liveness checks",
+      "key": "session_lifecycle.liveness_poll_interval_seconds",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {

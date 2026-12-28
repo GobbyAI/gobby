@@ -204,6 +204,12 @@ pub fn start_time(pid: u32) -> Option<f64> {
     platform::start_time(pid)
 }
 
+/// The effective user id `pid` runs as, or `None` when it cannot be read, as for a zombie.
+#[cfg(unix)]
+pub fn effective_uid(pid: u32) -> Option<u32> {
+    platform::effective_uid(pid)
+}
+
 /// The argument vector of `pid`, or `None` when it cannot be read, as for a zombie.
 pub fn cmdline(pid: u32) -> Option<Vec<String>> {
     platform::cmdline(pid)

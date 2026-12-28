@@ -702,6 +702,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "voice",
             "webhooks",
             "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
             "ui",
         ]
@@ -894,6 +895,7 @@ fn families_list_holds_no_surface() {
             "voice",
             "webhooks",
             "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
         ]
     );
@@ -1412,6 +1414,7 @@ fn activation_plan_excludes_surfaces() {
             "voice",
             "webhooks",
             "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
             "ui",
         ],
@@ -1476,6 +1479,7 @@ async fn composition_preserves_startup() {
             "voice",
             "webhooks",
             "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
             "ui",
         ],
@@ -1528,6 +1532,7 @@ async fn composition_preserves_startup() {
                 "voice",
                 "webhooks",
                 "mcp-bridge",
+                "mcp-operations",
                 "mcp-registry",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.

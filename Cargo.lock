@@ -3262,6 +3262,7 @@ dependencies = [
  "temp-env",
  "tempfile",
  "toml",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",
@@ -3308,6 +3309,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-service",
+ "tracing",
  "url",
  "windows-sys 0.61.2",
 ]
@@ -3400,6 +3402,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-tungstenite 0.29.0",
  "toml",
+ "tracing",
  "unicode_names2",
  "ureq",
  "urlencoding",
@@ -3447,6 +3450,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "chrono-tz",
  "clap",
  "deadpool-postgres",
  "dirs",
@@ -3488,6 +3492,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "log",
  "md-5",
  "mime_guess",
  "nix 0.29.0",
@@ -3639,6 +3644,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tower",
+ "tracing",
  "unicode-normalization",
  "uuid",
 ]
@@ -3749,7 +3755,6 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "hyper-util",
- "log",
  "md-5",
  "percent-encoding",
  "rustix",
@@ -3758,6 +3763,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "uuid",
  "yaml_serde",
 ]
@@ -3902,6 +3908,7 @@ dependencies = [
  "gobby-plans",
  "gobby-templates",
  "gobby-test-support",
+ "percent-encoding",
  "postgres",
  "regex",
  "rustix",
@@ -8075,6 +8082,7 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",

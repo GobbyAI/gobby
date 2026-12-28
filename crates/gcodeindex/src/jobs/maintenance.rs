@@ -410,9 +410,9 @@ impl MaintenanceJob {
         };
         let projects = self.store.list_projects()?;
         if self.reindexer.is_none() {
-            log::warn!("gcode unavailable; skipping maintenance index. Run `gobby install`.");
+            tracing::warn!("gcode unavailable; skipping maintenance index. Run `gobby install`.");
         } else if self.launch.is_none() {
-            log::error!("Maintenance reindex skipped: launch factory is not configured");
+            tracing::error!("Maintenance reindex skipped: launch factory is not configured");
         }
         let mut active_local_ids = Vec::new();
         for project in projects {
@@ -507,14 +507,16 @@ impl MaintenanceJob {
                 {
                     sweep.list_through_root(pass, root, env);
                 }
-                if let Err(error) = lease.release() {
-                    log::warn!("Maintenance reindex for {project_id}: {error}");
+                if lease.release().is_err() {
+                    tracing::warn!(
+                        "Maintenance reindex launch lease could not be revoked for {project_id}"
+                    );
                 }
                 outcome
             }
             Err(_) => {
                 self.breaker().record_inconclusive();
-                log::error!(
+                tracing::error!(
                     "Maintenance reindex failed for {project_id}: its launch could not be opened"
                 );
                 report.failed.push(project_id);
@@ -524,19 +526,13 @@ impl MaintenanceJob {
         let failure = match outcome {
             Reindex::Failed(failure) if failure.kind == FailureKind::ConfigUnavailable => {
                 self.breaker().record_failure();
-                log::warn!(
-                    "Maintenance reindex for {project_id}: daemon config unavailable: {}",
-                    failure.detail
-                );
+                tracing::warn!("Maintenance reindex for {project_id}: daemon config unavailable");
                 report.failed.push(project_id);
                 return Ok(());
             }
             Reindex::Failed(failure) if failure.kind == FailureKind::Unavailable => {
                 self.breaker().record_inconclusive();
-                log::error!(
-                    "Maintenance reindex failed for {project_id}: {}",
-                    failure.detail
-                );
+                tracing::error!("Maintenance reindex unavailable for {project_id}");
                 report.failed.push(project_id);
                 return Ok(());
             }
@@ -560,16 +556,13 @@ impl MaintenanceJob {
                 report.purged.push(project_id);
             }
             FailureKind::Timeout => {
-                log::error!(
-                    "Maintenance reindex timed out for {project_id}: {}",
-                    failure.detail
-                );
+                tracing::error!("Maintenance reindex timed out for {project_id}");
                 report.failed.push(project_id);
             }
             _ => {
-                log::error!(
+                tracing::error!(
                     "Maintenance reindex failed for {project_id}: {}",
-                    failure.detail
+                    failure.kind.log_label()
                 );
                 report.failed.push(project_id);
             }
@@ -593,7 +586,7 @@ impl MaintenanceJob {
         match self.pass(ctx, settings) {
             Ok(report) => outcome(true, None, Some(report.reindexed.len() as u64)),
             Err(MaintenanceError::Store(error)) => {
-                log::error!("Code index maintenance error: {error}");
+                tracing::error!("Code index maintenance error: {}", error.log_label());
                 outcome(
                     false,
                     Some(format!("Code index maintenance error: {error}")),

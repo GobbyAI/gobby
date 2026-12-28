@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use gobby_chat::ws_heartbeat::ChatRuntime;
-use gobby_comms::adapter::InboundDelivery;
+use gobby_comms::adapter::{ChannelAdapter, InboundDelivery};
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::runtime::ActiveChannels;
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
@@ -37,8 +37,15 @@ pub(super) async fn chatting() -> Result<Native> {
 /// [`chatting`] with `chat` behind the comms sessions. The daemon's start creates the system
 /// session, which sends each answer.
 pub(super) async fn chatting_with(chat: Arc<ChatRuntime>) -> Result<Native> {
+    chatting_with_adapters(chat, []).await
+}
+
+pub(super) async fn chatting_with_adapters(
+    chat: Arc<ChatRuntime>,
+    adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
+) -> Result<Native> {
     let create = Map::from_iter([("communications.auto_create_sessions".into(), json!(true))]);
-    let native = Native::with_chat(create, Some(chat)).await?;
+    let native = Native::with_chat_adapters(create, Some(chat), adapters).await?;
     let machine = native.rig.machine;
     let client = native.rig.pool.get().await?;
     client

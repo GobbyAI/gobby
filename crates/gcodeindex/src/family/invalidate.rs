@@ -246,7 +246,7 @@ fn hub_unavailable() -> Box<Response> {
 }
 
 fn internal(operation: &str) -> Box<Response> {
-    log::error!("code_index: {operation} failed");
+    tracing::error!("code_index: {operation} failed");
     let error = DomainError::new(DomainErrorClass::Internal, operation);
     let (status, body) = http::python::internal_500(&error);
     Box::new(json_response(status, &body))

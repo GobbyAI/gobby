@@ -108,7 +108,10 @@ async fn writes_scope_and_tool_changes_commit_together() -> Result<()> {
         invalid.url = Some("https://fixture-user@fixture.invalid/mcp".into());
         assert!(create(tx, &invalid).await.is_err());
         assert_eq!(
-            replace_tools(tx, &journal, project_row.id, &[tool(" Old "), tool("OLD")]).await?,
+            replace_tools(tx, &journal, project_row.id, &[tool(" Old "), tool("OLD")])
+                .await?
+                .new
+                .len(),
             1
         );
         Ok(())
@@ -135,7 +138,10 @@ async fn writes_scope_and_tool_changes_commit_together() -> Result<()> {
         .transaction(None, async |tx| -> Result<()> {
             assert!(update(tx, &project_row).await?);
             assert_eq!(
-                replace_tools(tx, &journal, project_row.id, &[tool("New")]).await?,
+                replace_tools(tx, &journal, project_row.id, &[tool("New")])
+                    .await?
+                    .new
+                    .len(),
                 1
             );
             bail!("rollback witness")
@@ -157,7 +163,10 @@ async fn writes_scope_and_tool_changes_commit_together() -> Result<()> {
     pool.transaction(None, async |tx| -> Result<()> {
         assert!(update(tx, &project_row).await?);
         assert_eq!(
-            replace_tools(tx, &journal, project_row.id, &[tool("New")]).await?,
+            replace_tools(tx, &journal, project_row.id, &[tool("New")])
+                .await?
+                .new
+                .len(),
             1
         );
         Ok(())

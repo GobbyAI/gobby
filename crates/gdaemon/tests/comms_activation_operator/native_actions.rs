@@ -96,24 +96,33 @@ impl Native {
         config: Map<String, Value>,
         chat_backend: Option<Arc<ChatRuntime>>,
     ) -> Result<Self> {
+        Self::with_chat_adapters(config, chat_backend, []).await
+    }
+
+    pub(super) async fn with_chat_adapters(
+        config: Map<String, Value>,
+        chat_backend: Option<Arc<ChatRuntime>>,
+        adapters: impl IntoIterator<Item = Arc<dyn gobby_comms::adapter::ChannelAdapter>>,
+    ) -> Result<Self> {
         let inputs = OperatorIoInputs {
             chat_backend,
             ..Default::default()
         };
-        Self::with_inputs(config, inputs).await
+        Self::with_inputs(config, inputs, adapters).await
     }
 
     /// With `inputs`, over the rig's own Telegram.
     pub(super) async fn with_inputs(
         mut config: Map<String, Value>,
         inputs: OperatorIoInputs,
+        adapters: impl IntoIterator<Item = Arc<dyn gobby_comms::adapter::ChannelAdapter>>,
     ) -> Result<Self> {
         let loopback = TelegramLoopback::new().await?;
         config.extend(loopback.config());
         let root = loopback.root.clone();
         let wakes = Arc::new(Wakes::default());
         let rig = Rig::composed(
-            [],
+            adapters,
             config,
             OperatorIoInputs {
                 telegram_adapter: Some(Arc::new(move |writer| {

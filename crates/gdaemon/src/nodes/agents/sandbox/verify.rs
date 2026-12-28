@@ -421,6 +421,13 @@ fn check_node_version(node: &Path, timeout: Duration) -> Result<(), SandboxError
     let unverified = || lockout("Node.js version could not be verified");
     let mut child = Command::new(node)
         .arg("--version")
+        .env_clear()
+        // Version-manager shims may need both variables to find the selected Node.
+        .envs(
+            ["HOME", "PATH"]
+                .into_iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| (name, value))),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

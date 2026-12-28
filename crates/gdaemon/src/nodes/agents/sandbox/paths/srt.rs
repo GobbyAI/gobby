@@ -31,6 +31,7 @@ pub(in crate::nodes::agents::sandbox) struct ResolvedPaths {
     pub write_paths: Vec<String>,
     pub deny_read_paths: Vec<String>,
     pub deny_write_paths: Vec<String>,
+    pub literal_deny_write_paths: Vec<String>,
     pub allowed_domains: Vec<String>,
     pub denied_domains: Vec<String>,
     pub allow_unix_sockets: Vec<String>,
@@ -283,12 +284,16 @@ fn toolchain_credential_paths(home: &Path) -> Vec<String> {
 fn provider_control_write_paths(
     workspace: &Path,
     env: &BTreeMap<String, String>,
+    explicit: &BTreeMap<String, String>,
     extra_roots: &[PathBuf],
     home: &Path,
 ) -> Vec<String> {
     let mut paths = vec![text(&home.join(".claude.json"))];
     let mut auth_files: Vec<PathBuf> = Vec::new();
-    if let Some(configured) = non_empty(env, "GROK_AUTH_PATH") {
+    for configured in [env, explicit]
+        .into_iter()
+        .filter_map(|values| non_empty(values, "GROK_AUTH_PATH"))
+    {
         let auth = resolve_nonstrict(&expand_user(configured, home));
         auth_files.push(auth.with_file_name("auth.json.lock"));
         auth_files.push(auth);
@@ -332,22 +337,24 @@ fn provider_control_write_paths(
         }
     }
 
-    for (variable, directory) in tables::CONFIG_HOME_ENV {
-        if let Some(configured) = non_empty(env, variable) {
-            let root = expand_user(configured, home);
-            for name in tables::lookup(tables::PROVIDER_CONTROLS, directory) {
-                paths.push(text(&root.join(name)));
-            }
-            if *variable == "CLAUDE_CONFIG_DIR" {
-                paths.push(text(&root.join(".claude.json")));
+    for values in [env, explicit] {
+        for (variable, directory) in tables::CONFIG_HOME_ENV {
+            if let Some(configured) = non_empty(values, variable) {
+                let root = expand_user(configured, home);
+                for name in tables::lookup(tables::PROVIDER_CONTROLS, directory) {
+                    paths.push(text(&root.join(name)));
+                }
+                if *variable == "CLAUDE_CONFIG_DIR" {
+                    paths.push(text(&root.join(".claude.json")));
+                }
             }
         }
-    }
-    if let Some(configured) = non_empty(env, "GOBBY_DROID_HOOKS_FILE") {
-        paths.push(configured.to_string());
-    }
-    if let Some(configured) = non_empty(env, "GOBBY_HOOKS_DIR") {
-        paths.push(text(&expand_user(configured, home).join("hooks.json")));
+        if let Some(configured) = non_empty(values, "GOBBY_DROID_HOOKS_FILE") {
+            paths.push(configured.to_string());
+        }
+        if let Some(configured) = non_empty(values, "GOBBY_HOOKS_DIR") {
+            paths.push(text(&expand_user(configured, home).join("hooks.json")));
+        }
     }
     dedupe(paths)
 }
@@ -493,8 +500,15 @@ fn rtk_sandbox_paths(env: &BTreeMap<String, String>, home: &Path) -> RtkGrants {
     }
 }
 
-/// `_git_metadata_write_paths`: the Git metadata directories a worktree commit writes.
-fn git_metadata_write_paths(workspace: &Path, home: &Path) -> Result<Vec<String>> {
+#[derive(Default)]
+struct GitMetadataPaths {
+    writable: Vec<String>,
+    protected: Vec<String>,
+    future_worktree_patterns: Vec<String>,
+}
+
+fn git_metadata_paths(workspace: &Path, home: &Path, platform: &str) -> Result<GitMetadataPaths> {
+    const WORKTREE_CONTROL_FILES: [&str; 3] = ["config.worktree", "commondir", "gitdir"];
     let output = run_git(
         workspace,
         &["rev-parse", "--git-dir", "--git-common-dir"].map(Into::into),
@@ -505,7 +519,7 @@ fn git_metadata_write_paths(workspace: &Path, home: &Path) -> Result<Vec<String>
     if !matches!(output.status, GitExit::Code(0)) {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if stderr.to_lowercase().contains("not a git repository") {
-            return Ok(Vec::new());
+            return Ok(GitMetadataPaths::default());
         }
         let detail = if stderr.is_empty() {
             format!("{:?}", output.status)
@@ -514,20 +528,72 @@ fn git_metadata_write_paths(workspace: &Path, home: &Path) -> Result<Vec<String>
         };
         bail!("Failed to resolve Git metadata for sandbox: {detail}");
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut paths = Vec::new();
-    for raw in stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-    {
+    let stdout = std::str::from_utf8(&output.stdout).context("Git metadata paths are not UTF-8")?;
+    let lines: Vec<_> = stdout.lines().collect();
+    let [git_dir, common_dir] = lines.as_slice() else {
+        bail!("Git returned an unexpected number of metadata paths");
+    };
+    if git_dir.is_empty() || common_dir.is_empty() {
+        bail!("Git returned an empty metadata path");
+    }
+    let metadata_dir = |raw: &str| {
         let mut path = expand_user(raw, home);
         if !path.is_absolute() {
             path = workspace.join(path);
         }
-        paths.push(text(&resolve_nonstrict(&path)));
+        resolve_nonstrict(&path)
+    };
+    let git_dir = metadata_dir(git_dir);
+    let common_dir = metadata_dir(common_dir);
+    let mut protected: Vec<_> = ["config", "config.worktree", "hooks", "commondir"]
+        .map(|name| common_dir.join(name))
+        .into();
+    let dot_git = workspace.join(".git");
+    match fs::metadata(&dot_git) {
+        Ok(metadata) if metadata.is_file() => protected.push(dot_git),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Failed to inspect workspace Git metadata"),
     }
-    Ok(dedupe(paths))
+    let mut worktree_dirs = vec![git_dir.clone()];
+    let worktrees = common_dir.join("worktrees");
+    match fs::read_dir(&worktrees) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.context("Failed to list Git worktree metadata")?;
+                if entry.file_type()?.is_dir() {
+                    let path = entry.path();
+                    if path.to_str().is_none() {
+                        bail!("Git worktree metadata path is not UTF-8");
+                    }
+                    worktree_dirs.push(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Failed to read Git worktree metadata"),
+    }
+    worktree_dirs.sort();
+    worktree_dirs.dedup();
+    for dir in worktree_dirs {
+        protected.extend(WORKTREE_CONTROL_FILES.map(|name| dir.join(name)));
+    }
+    // Darwin can enforce a wildcard against paths added after launch. Keep
+    // the parent literal by using this form only when it has no glob syntax.
+    let future_worktree_patterns = if platform == "darwin"
+        && !text(&worktrees).contains(['*', '?', '[', ']', '{', '}', '\\'])
+    {
+        WORKTREE_CONTROL_FILES
+            .map(|name| text(&worktrees.join("*").join(name)))
+            .into()
+    } else {
+        Vec::new()
+    };
+    Ok(GitMetadataPaths {
+        writable: dedupe([text(&git_dir), text(&common_dir)]),
+        protected: deny_paths(protected.iter().map(|path| text(path)), None, home),
+        future_worktree_patterns,
+    })
 }
 
 /// `sandbox_policy.py::default_write_paths`: the workspace plus explicit write roots.
@@ -649,13 +715,13 @@ pub(in crate::nodes::agents::sandbox) fn compute(
     let provider_reads =
         provider_read_exceptions(provider, env, inputs.provider_executable.as_deref(), home);
     let credential_denies = credential_read_roots(home);
-    let git_paths = git_metadata_write_paths(&workspace, home)?;
+    let git_paths = git_metadata_paths(&workspace, home, &inputs.platform)?;
     let rtk = rtk_sandbox_paths(env, home);
     let write_paths = canonical_paths(
         default_write_paths(config, &workspace, home)
             .into_iter()
             .chain(darwin_toolchain_write_paths(inputs)?)
-            .chain(git_paths)
+            .chain(git_paths.writable)
             .chain(gcode_runtime_write_exceptions(&workspace, gobby, home))
             .chain(provider_write_exceptions(provider, home))
             .chain(rtk.write.iter().map(|path| text(path))),
@@ -694,12 +760,14 @@ pub(in crate::nodes::agents::sandbox) fn compute(
             .chain(provider_control_write_paths(
                 &workspace,
                 env,
+                &inputs.explicit_provider_controls,
                 &control_roots,
                 home,
             ))
             .chain(toolchain_credential_paths(home))
             // Seats sharing this checkout run its .venv Python; only the pre-spawn seed writes it.
             .chain(std::iter::once(text(&workspace.join(".venv"))))
+            .chain(git_paths.future_worktree_patterns)
             .chain(config.extra_deny_write_paths.iter().cloned()),
         Some(&workspace),
         home,
@@ -737,6 +805,7 @@ pub(in crate::nodes::agents::sandbox) fn compute(
         write_paths,
         deny_read_paths,
         deny_write_paths,
+        literal_deny_write_paths: git_paths.protected,
         allowed_domains: allowed_domains(config, provider),
         denied_domains: dedupe(
             config

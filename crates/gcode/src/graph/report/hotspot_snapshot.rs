@@ -142,8 +142,9 @@ pub(crate) fn invalidate_after_write<T>(
     match result {
         Err(error) => {
             if let Err(invalidation_error) = invalidation {
-                log::warn!(
-                    "hotspot snapshot invalidation for {project_id} failed after a failed write: {invalidation_error:#}"
+                tracing::warn!(
+                    "hotspot snapshot invalidation failed after a failed write: {}",
+                    gobby_core::postgres::error_class(invalidation_error.as_ref())
                 );
             }
             Err(error)
@@ -190,7 +191,10 @@ pub(crate) fn read_stored_hotspots(
     match read_snapshot(client, snapshot_project) {
         Ok(stored) => stored_hotspots_for(stored.as_ref(), digest, top_n),
         Err(error) => {
-            log::warn!("hotspot snapshot read failed; computing hotspots live: {error:#}");
+            tracing::warn!(
+                "hotspot snapshot read failed; computing hotspots live: {}",
+                gobby_core::postgres::error_class(error.as_ref())
+            );
             None
         }
     }
@@ -215,7 +219,10 @@ pub(crate) fn hotspots_on_miss<T>(
     }
     let mut hotspots = compute(state, DEFAULT_TOP_LIMIT)?;
     if let Err(error) = save(state, &hotspots) {
-        log::warn!("hotspot snapshot save after a report miss failed: {error:#}");
+        tracing::warn!(
+            "hotspot snapshot save after a report miss failed: {}",
+            gobby_core::postgres::error_class(error.as_ref())
+        );
     }
     truncate_hotspots(&mut hotspots, top_n);
     Ok(Some(hotspots))
@@ -231,7 +238,10 @@ pub(crate) fn report_hotspots_on_miss(
     top_n: usize,
 ) -> anyhow::Result<Option<GraphReportHotspots>> {
     let may_save = ctx.can_refresh_index().unwrap_or_else(|error| {
-        log::warn!("hotspot snapshot write authority check failed; computing live: {error:#}");
+        tracing::warn!(
+            "hotspot snapshot write authority check failed; computing live: {}",
+            gobby_core::postgres::error_class(error.as_ref())
+        );
         false
     });
     let nonce = snapshot_nonce();
@@ -243,8 +253,9 @@ pub(crate) fn report_hotspots_on_miss(
             // A failed reservation leaves nothing for the commit to match, so the
             // report still computes and the save drops.
             if let Err(error) = reserve_snapshot(client, &ctx.project_id, namespaces, &nonce) {
-                log::warn!(
-                    "hotspot snapshot reservation failed; computing without a save: {error:#}"
+                tracing::warn!(
+                    "hotspot snapshot reservation failed; computing without a save: {}",
+                    gobby_core::postgres::error_class(error.as_ref())
                 );
             }
             load_stored_hotspot_inputs(client, namespaces, limit)

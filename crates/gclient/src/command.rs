@@ -1,11 +1,13 @@
 //! One-shot workspace commands. Parsing is kept separate from the TUI startup parser.
 
+pub(crate) mod click;
 pub mod comms;
 pub mod config;
 pub mod cron;
 pub mod cutover;
 pub mod daemon_probe;
 pub mod datastores;
+mod feedback;
 pub mod gdaemon_exec;
 pub mod health;
 mod help;
@@ -15,10 +17,12 @@ pub mod install_assets;
 pub mod lease;
 pub mod mcp_proxy;
 pub mod memory;
+mod observations;
 pub mod operator;
 pub mod operator_dispatch;
 mod option_suggestion;
 pub mod pack;
+mod plans;
 pub mod postgres;
 pub mod postgres_admin;
 pub mod postgres_backup;
@@ -35,6 +39,8 @@ pub mod skills;
 pub mod start;
 pub mod status;
 pub mod stop;
+mod tokens;
+mod variables;
 mod verbs;
 
 use std::collections::{BTreeMap, BTreeSet};

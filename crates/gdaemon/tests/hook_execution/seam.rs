@@ -492,7 +492,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
         install,
         concat!(
             "pub(super)asyncfninstall(ctx:&FamilyContext,parts:&mutContextParts){",
-            "install_with_processor(ctx,parts,NATIVE_PROCESSOR_CUT).await;}"
+            "install_with_processor(ctx,parts,NATIVE_PROCESSOR_CUT,NATIVE_CUT).await;}"
         )
     );
     let install = squeezed(body(&door, "async fn install_with_processor(")?);

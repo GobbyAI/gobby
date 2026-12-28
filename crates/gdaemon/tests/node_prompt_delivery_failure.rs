@@ -23,6 +23,8 @@ use super::fixture_database::ready_database;
 
 #[path = "node_prompt_delivery_failure_exact_stop.rs"]
 mod exact_stop;
+#[path = "node_remote_release.rs"]
+mod remote_release;
 
 const HUB: Uuid = uuid!("90660000-0000-4000-8000-000000000001");
 const NODE: Uuid = uuid!("90660000-0000-4000-8000-000000000002");

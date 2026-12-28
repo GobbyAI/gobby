@@ -830,6 +830,67 @@ fn failure_burns_run_in_replacement_order_and_stop_at_the_first_unwritable_burn(
 }
 
 #[test]
+fn a_failed_restore_reports_its_warnings() {
+    let fixture = Fixture::new(&["gdaemon"]);
+    let members = preflight_with_probe(
+        RestoreRequest {
+            bin_dir: &fixture.bin,
+            generation_id: GENERATION,
+            names: &["gdaemon"],
+            all_members: false,
+            hold_token: None,
+            now: UNIX_EPOCH,
+        },
+        version,
+    )
+    .unwrap();
+    let stage = stage_checked_restore(&fixture.bin, GENERATION, members, version).unwrap();
+    let request = RestoreExecution {
+        stage: &stage,
+        generation_id: GENERATION,
+        releases: &BTreeMap::new(),
+        source_commits: &BTreeMap::new(),
+        hold_token: None,
+        now: moment(),
+        identity: None,
+    };
+    let mut progress = Progress {
+        outgoing: BTreeMap::from([("gdaemon", Some(OUTGOING.to_owned()))]),
+        ..Progress::default()
+    };
+    let warning = "gdaemon: could not write new release receipt: synthetic";
+    finished(
+        SwapReport {
+            promoted: vec!["gdaemon"],
+            warnings: vec![warning.into()],
+            failure: None,
+        },
+        &mut progress.replaced,
+        &mut progress.warnings,
+    )
+    .unwrap();
+    let message = failed_restore(
+        &fixture.bin,
+        &request,
+        &progress,
+        io::Error::other("synthetic restart check failure"),
+    )
+    .to_string();
+
+    assert!(
+        message.starts_with(&failure_frame("gdaemon", "none")),
+        "{message}"
+    );
+    assert!(
+        message.contains("synthetic restart check failure"),
+        "{message}"
+    );
+    assert!(message.ends_with(STOPPED), "{message}");
+    assert_eq!(burned_versions(&fixture)["gdaemon"], [OUTGOING]);
+    assert_eq!(message.matches(warning).count(), 1, "{message}");
+}
+
+#[test]
 fn a_failed_restart_check_names_every_replaced_member_burns_them_and_does_not_start() {
     let fixture = Fixture::new(&["gdaemon"]);
     let events = RefCell::new(Vec::new());

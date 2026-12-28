@@ -19,6 +19,7 @@ use uuid::Uuid;
 use super::{PREFIX, StoreState, error, internal_error, unavailable};
 use crate::{
     mark_due::Scheduled,
+    mcp::surface::class,
     store::{MemoryStore, MemoryType, StoreError},
     write::{
         policy::{MAX_SUPERSEDES, ScopeError, WriteScope, over_content_cap},
@@ -107,7 +108,7 @@ async fn create(State(state): State<StoreState>, parts: Parts, body: Bytes) -> W
     detached(async move {
         let store = started(&state)?;
         let created = store.create(&new).await.map_err(|error| {
-            log::error!("Failed to create memory: {error}");
+            tracing::error!(error_class = class(&error), "Failed to create memory");
             internal_error()
         })?;
         for id in &new.supersedes {
@@ -287,7 +288,7 @@ fn failure(raw_id: &str, cause: &StoreError) -> Failure {
         StoreError::NotFound => error(StatusCode::NOT_FOUND, &format!("Memory {raw_id} not found")),
         StoreError::Rejected(message) => error(StatusCode::NOT_FOUND, message),
         cause => {
-            log::error!("Memory write failed: {cause}");
+            tracing::error!(error_class = class(cause), "Memory write failed");
             internal_error()
         }
     }

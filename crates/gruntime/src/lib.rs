@@ -73,6 +73,7 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::routing::{MethodFilter, MethodRouter, on, post};
 use gobby_core::admission::{self, Admission, CallerClass};
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{FamilyContext, lifecycle::HookError};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, ForwardScreen, ProxiedCheck, RouteFamily};
@@ -421,6 +422,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
 
     fn name(&self) -> &'static str {
         "runtime"
+    }
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
     }
     fn prefixes(&self) -> &'static [&'static str] {
         &["/api/runtime", "/api/config"]

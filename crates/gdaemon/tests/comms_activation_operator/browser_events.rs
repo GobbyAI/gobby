@@ -166,7 +166,7 @@ async fn a_received_message_and_a_sent_text_publish_one_event_each() -> Result<(
             publisher: Some(browser.clone()),
             ..Default::default()
         };
-        let native = Native::with_inputs(Map::new(), inputs).await?;
+        let native = Native::with_inputs(Map::new(), inputs, []).await?;
         let channel = shared_channel(&native, "browser-events").await?;
         assert_eq!(browser.take(), vec![], "starting a channel changes nothing");
 

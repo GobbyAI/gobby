@@ -7,10 +7,9 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use uuid::Uuid;
 
 use super::{
-    AdmittedWrite, BoxFuture, Coordinator, Delivery, DeliveryMode, Kind, Origin, Outcome,
-    PromptIdentity, Refusal, RowCheck, Runtime, Stage, Step, Terminal,
-    UNRESOLVED_MAX_SERIALIZED_BYTES, WriteFailure, WriteRequest, ascii_json_len, fingerprint,
-    repository,
+    AdmittedWrite, BoxFuture, Coordinator, Delivery, Kind, Origin, Outcome, PromptIdentity,
+    Refusal, RowCheck, Runtime, Stage, Step, Terminal, UNRESOLVED_MAX_SERIALIZED_BYTES,
+    WriteFailure, WriteRequest, ascii_json_len, fingerprint, held::DeliveryMode, repository,
 };
 use crate::write_api::{ActionHold, MAX_PASTE_BYTES};
 
@@ -60,6 +59,7 @@ pub enum VerifiedWrite {
     Enter,
     ResumeEnter,
     Drain,
+    Control,
 }
 
 pub enum ComposerKey {
@@ -69,6 +69,9 @@ pub enum ComposerKey {
     KillRight,
     Backspace,
     Delete,
+    InterruptEscape,
+    InterruptCtrlC,
+    ConfirmCompact,
 }
 
 /// Recheck authority and composer provenance at the point of a guarded write.
@@ -670,6 +673,9 @@ impl VerifiedSubmitLease<'_> {
             ComposerKey::KillRight => (VerifiedWrite::Drain, Kind::Key, "ctrl_k".into()),
             ComposerKey::Backspace => (VerifiedWrite::Drain, Kind::Key, "backspace".into()),
             ComposerKey::Delete => (VerifiedWrite::Drain, Kind::Key, "delete".into()),
+            ComposerKey::InterruptEscape => (VerifiedWrite::Control, Kind::Key, "escape".into()),
+            ComposerKey::InterruptCtrlC => (VerifiedWrite::Control, Kind::Key, "ctrl_c".into()),
+            ComposerKey::ConfirmCompact => (VerifiedWrite::Control, Kind::Key, "enter".into()),
         };
         let coordinator = self.coordinator.get();
         let id = self.terminal_id;

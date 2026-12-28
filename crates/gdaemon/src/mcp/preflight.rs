@@ -39,6 +39,8 @@ pub enum Served {
     RestCall,
     /// A per-tool REST route.
     RestPerTool,
+    /// The WebSocket message `tool_call`. Its answer never names a tool's panic text.
+    Socket,
     /// A call daemon-owned execution makes in process.
     InProcess,
 }
@@ -491,13 +493,13 @@ pub fn outcome(request: &BeforeRequest, reply: &BeforeReply) -> Result<PolicyOut
     }
 }
 
-/// Whether a call served as `served` takes the policy pass: always on `/mcp`, never in
-/// process, and on REST when the wrapper marker is present or the credential is bound to
-/// a session.
+/// Whether a call served as `served` takes the policy pass: always on `/mcp`, never on the
+/// socket or in process, and on REST when the wrapper marker is present or the credential is
+/// bound to a session.
 pub fn pass_runs(served: Served, wrapper_marker: bool, caller: &Caller) -> bool {
     match served {
         Served::Mcp => true,
-        Served::InProcess => false,
+        Served::Socket | Served::InProcess => false,
         Served::RestCall | Served::RestPerTool => wrapper_marker || bound_session(caller).is_some(),
     }
 }

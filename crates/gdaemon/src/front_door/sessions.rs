@@ -11,6 +11,7 @@ use gobby_chat::resume_read::{
     ChatResumeObservations, ChatResumeReader, ChatResumeSource, CurrentChatPolicy,
 };
 use gobby_chat::ws_heartbeat::ChatRuntime;
+use gobby_core::admission::{self, Admission, Caller};
 use gobby_core::config::exact_key_default;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::ConfigEpoch;
@@ -43,7 +44,7 @@ use tokio::time::Instant;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
-use super::admission::local::{BreakGlassRequest, break_glass_admits};
+use super::admission::local::{BreakGlassRequest, break_glass_admits, presents_machine_bearer};
 use super::browser_testing::ObservedPeer;
 use super::{FrontDoorState, ws};
 #[cfg(unix)]
@@ -74,6 +75,15 @@ impl SessionsHost for FrontDoorState {
 
     fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>> {
         self.context.serve_pool().map(definition_capabilities)
+    }
+
+    fn proves_operator_variable_write<'a>(&'a self, parts: &'a Parts) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            matches!(
+                admission::of(parts),
+                Admission::Admitted(Caller::ApiKey { .. })
+            ) && presents_machine_bearer(&self.auth.bootstrap_path, &parts.headers).await
+        })
     }
 
     /// Admission names an API key before a recovery key, so the caller class cannot answer.
@@ -300,8 +310,14 @@ pub fn hub_tools(pool: &Arc<Pool>) -> HubSessions {
 }
 
 /// Checkout reads over the serve pool.
-struct PoolCheckoutRead {
+pub(crate) struct PoolCheckoutRead {
     pool: Arc<Pool>,
+}
+
+impl PoolCheckoutRead {
+    pub(crate) fn new(pool: Arc<Pool>) -> Self {
+        Self { pool }
+    }
 }
 
 impl CheckoutRead for PoolCheckoutRead {

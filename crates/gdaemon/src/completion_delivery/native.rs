@@ -2,7 +2,9 @@
 
 use std::sync::{Arc, OnceLock};
 
+use gobby_agents::completion_wait::{CompletionRead, CompletionWaiter, DurableCompletion};
 use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher};
+use gobby_agents::run_outcome::RunOutcomes;
 use gobby_agents::runs::completion::CompletionHandoff;
 use gobby_core::family::{Extensions, FamilyContext, lifecycle::HookError};
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
@@ -60,10 +62,13 @@ impl NativePort {
 
 pub(crate) fn install(
     ctx: &FamilyContext,
-    extensions: &Extensions,
+    extensions: &mut Extensions,
     pool: Arc<Pool>,
     machine: Uuid,
 ) {
+    // Run waits, pipeline waits and the expansion runtime all share this instance.
+    let waiter = Arc::new(CompletionWaiter::default());
+    extensions.insert_shared(Arc::clone(&waiter));
     let registry = extensions.get::<RecoveryRegistry>();
     let port = extensions.get::<NativePort>();
     let wakes = extensions.get::<Arc<dyn WakeDispatcher>>();
@@ -86,7 +91,7 @@ pub(crate) fn install(
         return;
     };
     let mailbox = Arc::new(Mailbox::new(Arc::clone(&pool), Arc::clone(wakes.as_ref())));
-    let delivery = Arc::new(NativeDelivery::new(pool, mailbox, machine));
+    let delivery = Arc::new(NativeDelivery::new(pool, mailbox, machine, waiter));
     if let Err(error) = registry.register(
         FAMILY,
         RecoverySlot::CompletionSubscriberRecovery,
@@ -244,14 +249,21 @@ pub(super) struct NativeDelivery {
     pool: Arc<Pool>,
     mailbox: Arc<Mailbox>,
     machine: Uuid,
+    waiter: Arc<CompletionWaiter>,
 }
 
 impl NativeDelivery {
-    pub(super) fn new(pool: Arc<Pool>, mailbox: Arc<Mailbox>, machine: Uuid) -> Self {
+    pub(super) fn new(
+        pool: Arc<Pool>,
+        mailbox: Arc<Mailbox>,
+        machine: Uuid,
+        waiter: Arc<CompletionWaiter>,
+    ) -> Self {
         Self {
             pool,
             mailbox,
             machine,
+            waiter,
         }
     }
 
@@ -307,15 +319,16 @@ impl NativeDelivery {
                 let runs = self
                     .pool
                     .read_snapshot(async |tx| -> Result<_, TransactionError> {
+                        // Runs of every machine: nodes deliver nothing themselves.
                         let rows = tx
                             .query(
                                 &format!(
                                     "SELECT DISTINCT run.id FROM agent_runs run
                                      JOIN completion_subscribers sub ON sub.completion_id = run.id
-                                     WHERE run.machine_id = $1 AND {TERMINAL_RUN}
+                                     WHERE {TERMINAL_RUN}
                                      ORDER BY run.id"
                                 ),
-                                &[&self.machine],
+                                &[],
                             )
                             .await?;
                         Ok(rows
@@ -342,13 +355,42 @@ impl NativeDelivery {
         .unwrap_or(Err(TransactionError::DeadlinePassed))
     }
 
+    /// Releases this process's waits on an ended run with its stored outcome. A failed or slow
+    /// read is left to each wait's own recheck of the row.
+    async fn release_waiters(&self, run: Uuid, deadline: Instant) -> Result<(), TransactionError> {
+        self.check_binding()?;
+        let limit = deadline.min(Instant::now() + RETRY);
+        if let Ok(Ok(DurableCompletion::Settled(outcome))) =
+            timeout_at(limit, RunOutcomes(&self.pool).read(run)).await
+        {
+            self.capture()
+                .with_current_binding(&self.pool, || self.waiter.notify(run, &outcome))?;
+        }
+        Ok(())
+    }
+
+    /// Releases the run's waits and settles its subscribers side by side, so neither holds up
+    /// the other.
     async fn settle_run(
         &self,
         run: Uuid,
         handoff: Option<&CompletionHandoff>,
         deadline: Instant,
     ) -> Result<(), TransactionError> {
-        let subscribers = self
+        let (released, settled) = tokio::join!(
+            self.release_waiters(run, deadline),
+            self.settle_subscribers(run, handoff, deadline),
+        );
+        released.and(settled)
+    }
+
+    async fn settle_subscribers(
+        &self,
+        run: Uuid,
+        handoff: Option<&CompletionHandoff>,
+        deadline: Instant,
+    ) -> Result<(), TransactionError> {
+        let read = self
             .pool
             .read_snapshot(async |tx| -> Result<_, TransactionError> {
                 let rows = tx
@@ -362,8 +404,10 @@ impl NativeDelivery {
                     .into_iter()
                     .map(|row| row.get(0))
                     .collect::<Vec<Uuid>>())
-            })
-            .await?;
+            });
+        let subscribers = timeout_at(deadline, read)
+            .await
+            .unwrap_or(Err(TransactionError::DeadlinePassed))?;
         let mut failed = Ok(());
         for subscriber in subscribers {
             self.check_binding()?;
@@ -378,11 +422,11 @@ impl NativeDelivery {
                                 &format!(
                                     "SELECT status, error FROM agent_runs run
                                      JOIN completion_subscribers sub
-                                       ON sub.completion_id = run.id AND sub.session_id = $3
-                                     WHERE run.id = $1 AND run.machine_id = $2 AND {TERMINAL_RUN}
+                                       ON sub.completion_id = run.id AND sub.session_id = $2
+                                     WHERE run.id = $1 AND {TERMINAL_RUN}
                                      FOR UPDATE OF run, sub"
                                 ),
-                                &[&run, &self.machine, &subscriber],
+                                &[&run, &subscriber],
                             )
                             .await?
                         else {
@@ -434,7 +478,7 @@ impl NativeDelivery {
                         "SELECT m.* FROM inter_session_messages m
                          JOIN sessions s ON s.id = m.to_session
                          JOIN agent_runs run ON run.id::text = m.metadata_json->>'completion_id'
-                         WHERE run.machine_id = $1 AND s.machine_id = $1 AND {TERMINAL_RUN}
+                         WHERE s.machine_id = $1 AND {TERMINAL_RUN}
                            AND ($2::uuid IS NULL OR run.id = $2)
                            AND NOT (s.id = ANY($3))
                            AND m.message_type = 'completion_notification' AND m.delivered_at IS NULL

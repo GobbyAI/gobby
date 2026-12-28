@@ -4,6 +4,10 @@
 #[path = "../tests/mock_daemon/transport.rs"]
 mod mock_daemon;
 
+#[cfg(test)]
+#[path = "../tests/variables_verb.rs"]
+mod variables_verb;
+
 pub mod app;
 pub mod command;
 pub mod copy_mode;

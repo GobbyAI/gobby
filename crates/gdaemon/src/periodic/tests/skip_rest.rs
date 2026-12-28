@@ -3,10 +3,169 @@
 //! the group shares (R41, R42d, R43, R45, R49), while a native scope failure keeps skipping only
 //! its own scope (R17).
 
+use crate::lifecycle::recovery::RECOVERY_ORDER;
 use crate::periodic::registry::AttemptContext;
 use gobby_core::family::ConfigEpoch;
+use gobby_core::recovery_step::RecoverySlot;
 
 use super::*;
+
+const MONITOR: &str = "agent-monitor";
+const RECLASSIFY: &str = "reconciliation-pending-reclassify";
+const ACKNOWLEDGED_SWEEP: &str = "acknowledged-stale-sweep";
+const MONITOR_TRANSFER: [&str; 17] = [
+    RECLASSIFY,
+    "reconcile-pending-terminations",
+    "reap-stale-pending",
+    "trust-prompts",
+    "loop-prompts",
+    "approval-prompts",
+    "queued-continuation-prompts",
+    "periodic-enters",
+    "attention-agents",
+    "daemon-stop-orphans",
+    "initialization-timeout",
+    "idle-agents",
+    "provider-stalls",
+    "completed-task-agents",
+    "autonomous-stuck-agents",
+    "dispatch-mutex-refresh",
+    ACKNOWLEDGED_SWEEP,
+];
+
+fn monitor_spec() -> GroupSpec {
+    steps::groups()
+        .into_iter()
+        .find(|spec| spec.group == MONITOR)
+        .expect("the agent monitor is scheduled")
+}
+
+#[test]
+fn agent_monitor_transfer_preserves_one_row_per_step_and_cadence() {
+    for selected in [&[][..], &MONITOR_TRANSFER[..2], &MONITOR_TRANSFER[..]] {
+        let registry = Registry::new(vec![monitor_spec()]);
+        for &step in selected {
+            registry
+                .bind_native(step, Arc::new(ProbeNative::new(step, SECOND)))
+                .unwrap();
+        }
+        let groups = registry.groups();
+        let [spec] = groups.as_slice() else {
+            panic!("expected exactly one monitor group");
+        };
+        assert_eq!(spec.group, MONITOR);
+        assert_eq!(spec.cadence.first_run, 5 * SECOND);
+        assert_eq!(spec.cadence.next, 30 * SECOND);
+        assert_eq!(spec.slots, [RecoverySlot::AgentLifecycleMonitor]);
+
+        let rows: Vec<_> = spec
+            .segments
+            .iter()
+            .flat_map(|segment| match segment {
+                SegmentSpec::Python { steps } => steps.as_slice(),
+                SegmentSpec::Native { step, .. } => std::slice::from_ref(step),
+            })
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            rows.iter()
+                .copied()
+                .filter(|step| MONITOR_TRANSFER.contains(step))
+                .collect::<Vec<_>>(),
+            MONITOR_TRANSFER
+        );
+        for step in MONITOR_TRANSFER {
+            assert_eq!(
+                registry.native(step).is_some(),
+                selected.contains(&step),
+                "{step}"
+            );
+        }
+
+        let first_monitor_step = rows.iter().position(|step| *step == MONITOR_TRANSFER[1]);
+        let parked_resume = rows
+            .iter()
+            .position(|step| *step == "parked-non-task-resume");
+        assert_eq!(parked_resume.map(|index| index + 1), first_monitor_step);
+        assert_eq!(rows.last().copied(), Some(ACKNOWLEDGED_SWEEP));
+        assert_eq!(
+            steps::python_rule(MONITOR, "parked-non-task-resume"),
+            (false, "resume-callback")
+        );
+        if selected.len() == MONITOR_TRANSFER.len() {
+            assert_eq!(
+                spec.native_error_rule(RECLASSIFY),
+                Some((true, "reconcile-callback"))
+            );
+            for &step in &MONITOR_TRANSFER[1..MONITOR_TRANSFER.len() - 1] {
+                assert_eq!(
+                    spec.native_error_rule(step),
+                    Some((true, "monitor-pass")),
+                    "{step}"
+                );
+            }
+            #[cfg(unix)]
+            assert_eq!(
+                spec.native_error_rule(ACKNOWLEDGED_SWEEP),
+                Some((false, ACKNOWLEDGED_SWEEP))
+            );
+        }
+    }
+}
+
+#[test]
+fn agent_monitor_recovery_order_keeps_barrier_and_sandbox_before_monitor() {
+    use RecoverySlot::{
+        AgentLifecycleMonitor, AgentRunReconciliation, HookBarrierClassification, HookInboxDrain,
+        SandboxReaping,
+    };
+
+    let expected = [
+        HookInboxDrain,
+        HookBarrierClassification,
+        AgentRunReconciliation,
+        SandboxReaping,
+        AgentLifecycleMonitor,
+    ];
+    let actual: Vec<_> = RECOVERY_ORDER
+        .iter()
+        .map(|entry| entry.slot)
+        .filter(|slot| expected.contains(slot))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_monitor_without_successful_recovery_starts_no_segment() {
+    // test-quality: allow SLEEP_IN_TEST -- start_paused clock: sleep advances virtual time only
+    let registry = Arc::new(Registry::new(vec![monitor_spec()]));
+    let probe = ProbeNative::new(RECLASSIFY, SECOND);
+    registry
+        .bind_native(probe.step, Arc::new(probe.clone()))
+        .unwrap();
+    let worker = FakeWorker::scheduling(&[(
+        MONITOR,
+        5_000,
+        &[
+            "python",
+            "native:reconciliation-pending-reclassify",
+            "python",
+        ],
+    )]);
+    let handle = driver(&registry);
+    attach(&handle, GENERATION, &worker);
+    sleep(40 * SECOND).await;
+
+    assert_eq!(probe.run_count(), 0);
+    assert!(worker.starts(MONITOR).is_empty());
+    assert_eq!(
+        registry
+            .statuses()
+            .group(MONITOR)
+            .and_then(|status| status.withheld.as_deref()),
+        Some("withheld:AgentLifecycleMonitor")
+    );
+}
 
 /// The first iteration of `name`, planned as a Python segment that fails with `skip_rest` after
 /// 4 s, then each of `natives` bound as a native segment with its error scope, then a closing
@@ -171,6 +330,47 @@ async fn r45_agent_monitor_skip_rest_skips_a_native_sharing_a_python_step_scope(
     );
     assert_eq!(own.run_count(), 1, "the own-scope native still runs");
     assert_eq!(python_starts(&worker, GROUP), [Some(0)]);
+    assert_eq!(
+        result.map(|result| (result.ok, result.skipped_rest)),
+        Some((false, true))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+#[cfg(unix)]
+async fn agent_monitor_acknowledged_stale_sweep_survives_worker_short_circuit() {
+    let monitor = ProbeNative::new("idle-agents", SECOND);
+    let tail = ProbeNative::new(ACKNOWLEDGED_SWEEP, SECOND);
+    let registry = Registry::new(vec![monitor_spec()]);
+    registry
+        .bind_native(monitor.step, Arc::new(monitor.clone()))
+        .unwrap();
+    registry
+        .bind_native(tail.step, Arc::new(tail.clone()))
+        .unwrap();
+    let spec = registry
+        .groups()
+        .into_iter()
+        .find(|spec| spec.group == MONITOR)
+        .expect("the agent monitor is scheduled");
+    let (_, monitor_scope) = spec.native_error_rule(monitor.step).unwrap();
+    let (_, tail_scope) = spec.native_error_rule(tail.step).unwrap();
+
+    let (worker, result, _) = skip_rest_iteration(
+        MONITOR,
+        &[(&monitor, monitor_scope), (&tail, tail_scope)],
+        true,
+        None,
+    )
+    .await;
+
+    assert_eq!(python_starts(&worker, MONITOR), [Some(0)]);
+    assert_eq!(monitor.run_count(), 0, "the monitor pass stopped");
+    assert_eq!(
+        tail.run_count(),
+        1,
+        "the acknowledged-stale tail still runs"
+    );
     assert_eq!(
         result.map(|result| (result.ok, result.skipped_rest)),
         Some((false, true))

@@ -293,6 +293,66 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 }
 
 #[tokio::test]
+async fn liveness_retirement_only_removes_the_observed_registration() {
+    let dir = TempDir::new().unwrap();
+    let original = dir.path().join("original.jsonl");
+    let replacement = dir.path().join("replacement.jsonl");
+    let host = Arc::new(FakeHost::default());
+    host.own(SESSION, Some(original.clone()), "claude");
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    assert!(processor.registration_snapshot(SESSION).is_none());
+    processor
+        .register(SESSION, &original, "claude")
+        .await
+        .unwrap();
+    let snapshot = processor.registration_snapshot(SESSION).unwrap();
+
+    host.own(SESSION, Some(replacement.clone()), "claude");
+    processor
+        .register(SESSION, &replacement, "claude")
+        .await
+        .unwrap();
+    assert!(!processor.unregister_if_current(&snapshot));
+    assert_eq!(
+        processor.state(SESSION).unwrap().transcript_path,
+        replacement
+    );
+
+    let current = processor.registration_snapshot(SESSION).unwrap();
+    assert!(processor.unregister_if_current(&current));
+    assert!(processor.state(SESSION).is_none());
+    assert!(!processor.unregister_if_current(&current));
+}
+
+#[tokio::test]
+async fn liveness_retirement_preserves_a_suspended_replacement() {
+    let dir = TempDir::new().unwrap();
+    let original = dir.path().join("original.jsonl");
+    let replacement = dir.path().join("replacement.jsonl");
+    let host = Arc::new(FakeHost::default());
+    host.own(SESSION, Some(original.clone()), "claude");
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    processor
+        .register(SESSION, &original, "claude")
+        .await
+        .unwrap();
+    let snapshot = processor.registration_snapshot(SESSION).unwrap();
+
+    host.own(SESSION, Some(replacement.clone()), "claude");
+    let release = host.suspend_lookup();
+    let mut registration = std::pin::pin!(processor.register(SESSION, &replacement, "claude"));
+    assert!(poll_once(registration.as_mut()).await.is_pending());
+    assert!(processor.unregister_if_current(&snapshot));
+    assert!(processor.state(SESSION).is_none());
+    release.send(()).unwrap();
+    registration.await.unwrap();
+    assert_eq!(
+        processor.state(SESSION).unwrap().transcript_path,
+        replacement
+    );
+}
+
+#[tokio::test]
 async fn unregister_cancels_suspended_registration() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("pending.jsonl");
@@ -1069,8 +1129,8 @@ async fn unfinished_chunk_holds_its_interrupt_until_caught_up() {
 
 #[tokio::test]
 async fn interrupt_and_turn_settlement_match_python() {
-    replay_processor(PROCESSOR, "processor_interrupt_reduction").await;
-    replay_processor(PROCESSOR, "processor_complete_turn_outcomes").await;
+    assert!(replay_processor(PROCESSOR, "processor_interrupt_reduction").await > 0);
+    assert!(replay_processor(PROCESSOR, "processor_complete_turn_outcomes").await > 0);
 }
 
 fn fixture_case(document: &str, id: &str) -> Value {
@@ -1286,7 +1346,7 @@ fn check_lifecycle_events(host: &FakeHost, expected: &Value, label: &str) {
     assert_eq!(observed, expected, "{label}: lifecycle event trace");
 }
 
-async fn replay_processor(document: &str, id: &str) {
+async fn replay_processor(document: &str, id: &str) -> usize {
     let case = fixture_case(document, id);
     let dir = TempDir::new().unwrap();
     let root = dir.path();
@@ -1381,13 +1441,14 @@ async fn replay_processor(document: &str, id: &str) {
         }
         check_lifecycle_events(&host, &expected["calls"], &label);
     }
+    steps.len()
 }
 
 macro_rules! processor_cases {
     ($($case:ident),+ $(,)?) => {$(
         #[tokio::test]
         async fn $case() {
-            replay_processor(PROCESSOR, stringify!($case)).await;
+            assert!(replay_processor(PROCESSOR, stringify!($case)).await > 0);
         }
     )+};
 }
@@ -1404,7 +1465,7 @@ processor_cases!(
 
 #[tokio::test]
 async fn compact_boundary_reconcile() {
-    replay_processor(COMPACT, "compact_boundary_reconcile").await;
+    assert!(replay_processor(COMPACT, "compact_boundary_reconcile").await > 0);
 }
 
 enum CursorSubject {

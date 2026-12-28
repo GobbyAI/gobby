@@ -161,6 +161,7 @@ impl Rig {
         let control = Arc::new(RunControl::new(
             fx.pool(),
             RunPorts {
+                machine_id: MACHINE,
                 executor,
                 loader,
                 sessions: sessions.clone(),
@@ -1264,6 +1265,12 @@ fn a_decision_needs_the_tokens_own_project() {
         let run = rig
             .fx
             .seed_run(OTHER_PROJECT, "synthetic-held", None, &json!({}));
+        // An approval continues the run under the scope it was launched with.
+        rig.fx.sql(&format!(
+            "UPDATE pipeline_executions SET launch_scope = jsonb_build_object(\
+             'project_id', '{OTHER_PROJECT}'::uuid, 'machine_id', '{MACHINE}'::uuid, \
+             'session_id', NULL, 'kind', 'no_request') WHERE id = '{run}'"
+        ));
         rig.fx.wait_at(run, "gate", &token);
         let before = rig.rows(run);
 

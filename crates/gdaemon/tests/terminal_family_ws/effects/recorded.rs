@@ -222,6 +222,7 @@ impl TerminalEffects for Effects {
 
     fn operator_write<'a>(
         &'a self,
+        _: &'a tokio::sync::OwnedMutexGuard<()>,
         _: &'a Terminal,
         _: &'a OperatorWrite,
     ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {

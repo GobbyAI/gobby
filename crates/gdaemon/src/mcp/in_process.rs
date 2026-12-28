@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority, EffectAuthority};
 use super::call_tool;
-use super::compat_client::{CallReq, CompatError};
+use super::compat_client::{CallReq, CompatClient, CompatError};
 use super::dispatch::{
     CallContext, CanonicalCall, InstalledScope, PolicyError, PreDispatch, ToolScopeEvaluation,
 };
@@ -128,6 +128,28 @@ pub fn dispatch_tool_scope(
 ) -> Option<ToolScope> {
     let (_, scope) = classified_receipt(authority, session_id, project_id, call)?;
     (scope == ToolScopeEvaluation::Decision(ToolScope::Restrict)).then_some(ToolScope::Restrict)
+}
+
+/// The project and caller bound to a live native invocation.
+pub(super) fn admitted_tool_project(context: &ToolContext) -> Option<(Uuid, &ToolCaller)> {
+    let caller = context.caller.as_ref()?;
+    let project = context.project_id.as_deref()?;
+    let lease = context.dispatch_authority.as_ref()?.receipt::<Lease>()?;
+    let receipt = lease.0.upgrade()?;
+    if &receipt.caller != caller
+        || receipt.session_id != context.session_id
+        || receipt.dispatch_project_id.as_deref() != Some(project)
+        || receipt.ended.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let project = Uuid::parse_str(project).ok()?;
+    if let ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. } = caller
+        && Uuid::parse_str(project_id).ok() != Some(project)
+    {
+        return None;
+    }
+    Some((project, caller))
 }
 
 fn classified_receipt(
@@ -777,7 +799,7 @@ async fn invoke_native(
     };
     let arguments = Value::Object(args);
     match intercept::invoke(tools.registry(), server, tool, context, arguments, metrics).await {
-        Invoked::Dispatched(result) => Ok(result),
+        Invoked::Dispatched(result) | Invoked::Panicked(result) => Ok(result),
         Invoked::Refused(refusal) => Err(InProcessDispatchError::ArgumentsRefused(refusal)),
     }
 }
@@ -792,29 +814,57 @@ async fn proxy(
     let Some(backend) = tools.proxy() else {
         return Err(InProcessDispatchError::SeamUnavailable);
     };
-    let request = CallReq {
-        surface: "mcp".to_owned(),
-        server_name: server.to_owned(),
-        tool_name: tool.to_owned(),
-        arguments: Value::Object(args),
-        body: None,
-        session_id: receipt.session_id.clone(),
-        project_id: receipt.project_id.clone(),
-        decided: None,
-        prepared: None,
-        timeout: None,
-        cli_internal: false,
-    };
+    let request = proxy_request(
+        (server, tool),
+        args,
+        receipt.session_id.clone(),
+        receipt.project_id.clone(),
+    );
     let reply = match &receipt.outbound {
         Outbound::Credential(credential) => {
             let mut inbound = Request::new(()).into_parts().0;
             inbound.extensions.insert(credential.clone());
             backend.client().call(&inbound, request).await
         }
-        Outbound::DaemonOwned(owned) => backend.client().call_daemon_owned(owned, request).await,
+        Outbound::DaemonOwned(owned) => {
+            return daemon_owned_proxy(backend.client(), owned, request).await;
+        }
         Outbound::NativeOnly => return Err(InProcessDispatchError::SeamUnavailable),
     };
     let mut reply = reply.map_err(compat_error)?;
+    tool_result(std::mem::take(&mut reply.reply))
+}
+
+pub(crate) fn proxy_request(
+    (server, tool): (&str, &str),
+    args: Map<String, Value>,
+    session_id: Option<String>,
+    project_id: Option<String>,
+) -> CallReq {
+    CallReq {
+        surface: "mcp".to_owned(),
+        server_name: server.to_owned(),
+        tool_name: tool.to_owned(),
+        arguments: Value::Object(args),
+        body: None,
+        session_id,
+        project_id,
+        decided: None,
+        prepared: None,
+        timeout: None,
+        cli_internal: false,
+    }
+}
+
+pub(crate) async fn daemon_owned_proxy(
+    client: &CompatClient,
+    authority: &DaemonOwnedAuthority,
+    request: CallReq,
+) -> Result<Value, InProcessDispatchError> {
+    let mut reply = client
+        .call_daemon_owned(authority, request)
+        .await
+        .map_err(compat_error)?;
     tool_result(std::mem::take(&mut reply.reply))
 }
 

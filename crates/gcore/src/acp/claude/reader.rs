@@ -124,10 +124,7 @@ fn parse_line(bytes: &[u8], credentials: &[String]) -> Result<Option<Value>, Fai
         return Ok(None);
     }
     if !line.starts_with('{') {
-        log::debug!(
-            "Skipping non-JSON Claude stdout line ({} bytes)",
-            line.len()
-        );
+        tracing::debug!(bytes = line.len(), "Skipping non-JSON Claude stdout line");
         return Ok(None);
     }
     serde_json::from_str(line)
@@ -370,7 +367,7 @@ impl Shared {
         };
         let reply = json!({"type": "control_response", "response": response});
         if self.writer.write_message(&reply).await.is_err() {
-            log::debug!("Claude control reply dropped: provider stdin closed");
+            tracing::debug!("Claude control reply dropped: provider stdin closed");
         }
     }
 
@@ -569,7 +566,7 @@ pub(super) async fn run<R: AsyncRead + Unpin>(
             Ok(None) => continue,
             Err(failure) if line.complete => break Some(failure),
             Err(_) => {
-                log::debug!("Dropping truncated JSON at end of Claude stdout");
+                tracing::debug!("Dropping truncated JSON at end of Claude stdout");
                 continue;
             }
         };

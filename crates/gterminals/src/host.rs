@@ -36,12 +36,14 @@ pub(crate) use connect::dial_control;
 #[cfg(unix)]
 pub use connect::open_control;
 
+mod record;
 #[cfg(unix)]
 mod recovery;
 #[cfg(unix)]
 use connect::{adopt_or_spawn, connect, handshake, read_pid, verify_pid};
 #[cfg(unix)]
 use process::{process_is_host, process_start_fingerprint};
+pub use record::HostRecord;
 
 pub const READY_DEADLINE: Duration = Duration::from_millis(2500);
 const DEFAULT_WRITE_ACK_TIMEOUT: Duration = Duration::from_secs(6);
@@ -384,6 +386,7 @@ struct Inner {
     task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(unix)]
     last_host: Mutex<Option<HostInfo>>,
+    record: Mutex<HostRecord>,
 }
 
 pub struct HostSupervisor {
@@ -410,6 +413,7 @@ impl HostSupervisor {
                 task: Mutex::new(None),
                 #[cfg(unix)]
                 last_host: Mutex::new(None),
+                record: Mutex::default(),
             }),
         }
     }
@@ -721,6 +725,7 @@ async fn supervise(inner: Arc<Inner>) {
                     if let Some(connected) = connected {
                         client = Some(connected);
                     }
+                    inner.record_ready(&info);
                     inner.status.send_replace(HostStatus::Ready(info));
                     backoff = Duration::from_secs(1);
                     inner.options.health_interval
@@ -735,6 +740,7 @@ async fn supervise(inner: Arc<Inner>) {
                         backoff.min(inner.options.retry_ceiling)
                     };
                     backoff = backoff.saturating_mul(2).min(inner.options.retry_ceiling);
+                    inner.record_backoff(delay);
                     delay
                 }
             }

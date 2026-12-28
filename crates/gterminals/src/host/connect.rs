@@ -55,6 +55,7 @@ pub(super) async fn adopt_or_spawn(
             // Never launch a second candidate while that process is alive.
             if child.is_none() {
                 *child = Some(spawn(inner).await?);
+                inner.record_spawn();
             }
             let Some(host) = child.as_ref().filter(|host| host.is_owned()) else {
                 return Err(HostFailure::Stopped);
@@ -114,6 +115,9 @@ async fn authenticate(
     spawned_pid: Option<u32>,
 ) -> Result<Adoption, HostFailure> {
     let adoption = handshake(&inner.options, stream, adopted, spawned_pid).await?;
+    if let Some(client) = &adoption.0 {
+        inner.record_greeting(client.frame_protocol_version(), client.capabilities());
+    }
     let bindings = inner.authority.bindings(&adoption.1.epoch).await?;
     if bindings
         .iter()

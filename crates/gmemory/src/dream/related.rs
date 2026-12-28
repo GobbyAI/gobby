@@ -387,7 +387,7 @@ async fn keyword_with_fallback(
             for query in queries {
                 match keyword(store, std::slice::from_ref(query), scope, limit, deadline).await {
                     Ok(result) => combined.extend(result),
-                    Err(error) if parse_error(&error) => log::warn!(
+                    Err(error) if parse_error(&error) => tracing::warn!(
                         "Dream evidence could not parse the keyword query for memory {}",
                         query.0
                     ),

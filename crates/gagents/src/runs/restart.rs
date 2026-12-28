@@ -1,6 +1,6 @@
 //! Proof-based reconciliation of machine-local runs after daemon restart.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_sessions::mutate::StatusSink;
 use gobby_tasks::write::dispatch_mutex::DispatchMutexRow;
@@ -9,9 +9,10 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{RunReadError, RunStatus};
+use crate::spawn_prepare::DISPATCH_LEASE_TTL;
 use crate::termination::{RunEnding, store_ending};
 
-mod credentials;
+pub(super) mod credentials;
 
 const PENDING: &str = "reconciliation_pending";
 const BLOCKED_REASON: &str = "reconciliation_blocked_reason";
@@ -172,16 +173,7 @@ async fn reconcile_one(
         }
         match terminal.state {
             State::Exited => {
-                if metadata.get("execution_mode").and_then(Value::as_str) != Some("interactive")
-                    && let Some(task) = task
-                    && tx
-                        .query_opt(
-                            "SELECT 1 FROM tasks WHERE id = $1 AND closed_at IS NOT NULL",
-                            &[&task],
-                        )
-                        .await?
-                        .is_some()
-                {
+                if work_is_done(tx, &metadata, task).await? {
                     return Ok(Reconciled::Unchanged);
                 }
                 if let Some(task_id) = task {
@@ -214,6 +206,27 @@ async fn reconcile_one(
     } else {
         Reconciled::Unchanged
     })
+}
+
+/// Whether a run that is not interactive has its task closed. Such a run never resumes.
+async fn work_is_done(
+    tx: &Transaction<'_>,
+    metadata: &Map<String, Value>,
+    task: Option<Uuid>,
+) -> Result<bool, RunReadError> {
+    let Some(task) = task else {
+        return Ok(false);
+    };
+    if metadata.get("execution_mode").and_then(Value::as_str) == Some("interactive") {
+        return Ok(false);
+    }
+    Ok(tx
+        .query_opt(
+            "SELECT 1 FROM tasks WHERE id = $1 AND closed_at IS NOT NULL",
+            &[&task],
+        )
+        .await?
+        .is_some())
 }
 
 async fn park(
@@ -260,14 +273,67 @@ async fn park(
     Ok(Reconciled::Parked)
 }
 
+/// Parks an active run whose terminal host died, in the caller's transaction, so that it
+/// resumes like one a daemon stop cancelled. Its terminal stays the caller's to settle.
+/// Returns `false`, changing nothing, for a run that is missing, ended, ending, on another
+/// machine or bound to another terminal, and for one whose work is done.
+pub async fn park_run_in(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    run: Uuid,
+    terminal: Uuid,
+    sessions: &StatusSink,
+) -> Result<bool, RunReadError> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT task_id, resume_metadata_json FROM agent_runs
+             WHERE id = $1 AND machine_id = $2 AND terminal_id = $3
+               AND status IN ('queued', 'pending', 'running')
+               AND pending_terminal_action IS NULL FOR UPDATE",
+            &[&run, &machine, &terminal],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let task: Option<Uuid> = row.get(0);
+    let metadata = metadata(row.get(1));
+    if work_is_done(tx, &metadata, task).await? {
+        return Ok(false);
+    }
+    if let Some(task_id) = task {
+        tx.acquire_lock(&DispatchMutexRow { task_id }).await?;
+    }
+    park(tx, run, metadata, sessions).await?;
+    Ok(true)
+}
+
+/// Retires the database access of a run [`park_run_in`] parked, once that has committed. A
+/// run that is no longer parked keeps its access. The periodic sweep retries what fails.
+pub async fn revoke_parked_run(pool: &Pool, machine: Uuid, run: Uuid) -> Result<(), RunReadError> {
+    let fence = FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence());
+    fence
+        .clone()
+        .scope(credentials::revoke_parked(
+            pool,
+            &fence,
+            machine,
+            Some(&[run]),
+            &[],
+        ))
+        .await
+}
+
 #[derive(PartialEq, Eq)]
-enum Lease {
+pub(super) enum Lease {
     Free,
     Foreign,
     Refreshed,
 }
 
-async fn renew_dispatch_lease(
+/// Renews the task's lease if `run` holds it, or restores a missing one that `run`'s own spawn
+/// took. The caller already holds the lock on the run's row.
+pub(super) async fn renew_dispatch_lease(
     tx: &Transaction<'_>,
     task: Uuid,
     run: Uuid,
@@ -275,7 +341,7 @@ async fn renew_dispatch_lease(
 ) -> Result<Lease, RunReadError> {
     tx.acquire_lock(&DispatchMutexRow { task_id: task }).await?;
     let now = Utc::now();
-    let until = now + TimeDelta::minutes(10);
+    let until = now + DISPATCH_LEASE_TTL;
     let row = tx
         .query_opt(
             "SELECT run_id, lease_holder, action_kind FROM task_dispatch_mutex
@@ -322,7 +388,7 @@ async fn renew_dispatch_lease(
     Ok(Lease::Refreshed)
 }
 
-fn metadata(stored: Option<Value>) -> Map<String, Value> {
+pub(super) fn metadata(stored: Option<Value>) -> Map<String, Value> {
     match stored {
         Some(Value::Object(metadata)) => metadata,
         Some(Value::String(legacy)) => serde_json::from_str(&legacy).unwrap_or_default(),
