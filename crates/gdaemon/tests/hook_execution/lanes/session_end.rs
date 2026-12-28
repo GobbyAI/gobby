@@ -61,7 +61,7 @@ fn fenced_hub() -> Result<Hub> {
         acquire_timeout: Duration::from_secs(5),
     };
     let pool = Pool::build(hub.database.url(), settings)?;
-    hub.pool = Arc::new(pool.with_fence(WriteFence::new(DEPLOYMENT, 1)));
+    hub.replace_pool(pool.with_fence(WriteFence::new(DEPLOYMENT, 1)));
     connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
         "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
          VALUES ('{DEPLOYMENT}', 1, 'synthetic')"
@@ -1009,7 +1009,10 @@ fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Re
         .build()?;
     match runtime.block_on(door.execute(managed_end(&hub).admitted())) {
         Err(AdapterExecutionError::Unavailable { message }) => {
-            assert_eq!(message, "seam unavailable: the SessionEnd commit is unbound");
+            assert_eq!(
+                message,
+                "seam unavailable: the SessionEnd commit is unbound"
+            );
         }
         other => anyhow::bail!("expected the moved end to be refused at commit: {other:?}"),
     }

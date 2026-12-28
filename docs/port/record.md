@@ -11156,6 +11156,8 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### COMMS-2
 
 <!-- gport:kept found:COMMS-2 -->
+- **Native Telegram chat activation (#27535).** Activate only after the runtime distinguishes a panicked turn task from an interrupted one.
+
 - **Dormant webhook verification (#26564).** Merge `1cb8251a5baa096e5dff47fa85c9841c06ede36c` landed at `7fa5a922fb828fce87cc62afe602a8169bc4da0d`. Order 4231 passed 75 tests. The verification core preserves Python's secret, raw-body and verifier order for Slack, Twilio, Telegram and Discord. Under coordinator `aea95c14`, native Slack timestamps must be finite and use ASCII digits. Python can parse non-ASCII decimal digits and its freshness comparison leaves NaN unchecked. Native still accepts surrounding whitespace and digit underscores. Live webhook mount remains separate.
 
 - **Dormant Telegram outbound formatting (#26607).** Candidate `506bf3ba3f7c9de3e4b7941073f94429107b1060` landed at `ff05d1114fa1c3d6a1647067fee55f37925b0ff8`. Rust uses Unicode 17.0 alphanumeric properties and NFKC normalization, versus Python 3.14 Unicode 16.0. Only codepoints first assigned in Unicode 17.0 can differ for those checks. Whitespace follows the fixed 29-codepoint Python set.
