@@ -1,6 +1,7 @@
 //! Ending a backend whose group leader has exited: the group gets a bounded wait to empty on its
 //! own, a live remainder is killed, and only then is the leader reaped.
 
+use gobby_core::child::wait_child_exit_unreaped;
 use std::{future::Future, io, process::ExitStatus, time::Duration};
 use tokio::{
     process::Child,
@@ -19,7 +20,7 @@ const POLL: Duration = Duration::from_millis(20);
 /// means the leader was already reaped and the group ID no longer belongs to it. The wait starts
 /// when this is called.
 pub(super) fn leader_exit(leader: i32) -> impl Future<Output = io::Result<bool>> + Send + 'static {
-    let wait = tokio::task::spawn_blocking(move || wait_exited_unreaped(leader));
+    let wait = tokio::task::spawn_blocking(move || wait_child_exit_unreaped(leader));
     async move { wait.await.map_err(io::Error::other)? }
 }
 
@@ -92,33 +93,6 @@ async fn wait_for_group_exit(group: i32, within: Duration) -> io::Result<bool> {
             return Ok(false);
         }
         sleep(POLL).await;
-    }
-}
-
-/// Blocks until child `pid` has exited, without reaping it (`WNOWAIT`). Returns false when it was
-/// already reaped.
-fn wait_exited_unreaped(pid: i32) -> io::Result<bool> {
-    loop {
-        // SAFETY: siginfo_t is a C POD struct; waitid writes only into it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: waitid with WNOWAIT only observes this process's own child; it reaps nothing.
-        let waited = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &raw mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if waited == 0 {
-            return Ok(true);
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::ECHILD) => return Ok(false),
-            _ => return Err(error),
-        }
     }
 }
 
