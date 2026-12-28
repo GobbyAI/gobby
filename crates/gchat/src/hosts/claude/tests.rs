@@ -1045,7 +1045,11 @@ async fn claude_receives_the_added_context_once_before_the_prompt() {
     assert_eq!(contexts.len(), 1);
     let context = &contexts[0];
     assert_eq!(context.matches("<gobby-context>").count(), 1, "{context:?}");
-    assert_eq!(context.matches("</gobby-context>").count(), 1, "{context:?}");
+    assert_eq!(
+        context.matches("</gobby-context>").count(),
+        1,
+        "{context:?}"
+    );
     assert_eq!(context.matches("wire-only note").count(), 1, "{context:?}");
     let (_, block) = context.split_once("<gobby-context>").unwrap();
     let (body, _) = block.split_once("</gobby-context>").unwrap();

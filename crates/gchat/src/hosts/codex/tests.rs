@@ -477,9 +477,9 @@ async fn codex_receives_the_added_context_once_before_the_prompt() {
     let frames = fixture.output.frames.lock().unwrap();
     assert!(
         terminal.is_ok()
-            && frames.iter().any(|frame| {
-                frame["request_id"] == "wire-context" && frame["done"] == true
-            }),
+            && frames
+                .iter()
+                .any(|frame| { frame["request_id"] == "wire-context" && frame["done"] == true }),
         "terminal: {terminal:?}, frames: {frames:?}, peer inputs: {inputs:?}"
     );
     drop(frames);
@@ -488,9 +488,16 @@ async fn codex_receives_the_added_context_once_before_the_prompt() {
     assert_eq!(input.len(), 2);
     assert_eq!(input[0]["type"], "text");
     let context = input[0]["text"].as_str().unwrap();
-    assert!(context.ends_with("wire-only note\n</gobby-context>"), "{context:?}");
+    assert!(
+        context.ends_with("wire-only note\n</gobby-context>"),
+        "{context:?}"
+    );
     assert_eq!(context.matches("<gobby-context>").count(), 1, "{context:?}");
-    assert_eq!(context.matches("</gobby-context>").count(), 1, "{context:?}");
+    assert_eq!(
+        context.matches("</gobby-context>").count(),
+        1,
+        "{context:?}"
+    );
     assert_eq!(context.matches("wire-only note").count(), 1, "{context:?}");
     assert_eq!(input[1], json!({"type": "text", "text": "fixture prompt"}));
 }
