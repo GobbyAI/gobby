@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::{OperatorContext, run};
+use super::{run, OperatorContext};
 
 fn context(home: &Path) -> OperatorContext {
     OperatorContext {
@@ -56,15 +56,15 @@ mod unix {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use anyhow::{Context, Result, ensure};
-    use gobby_core::bootstrap::{HubDatabaseBootstrap, parse_hub_database_bootstrap};
+    use anyhow::{ensure, Context, Result};
+    use gobby_core::bootstrap::{parse_hub_database_bootstrap, HubDatabaseBootstrap};
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::time::{sleep, timeout};
 
     use super::super::{launch, start};
-    use super::{OperatorContext, context, run};
+    use super::{context, run, OperatorContext};
 
     const SEAT_PROBE: &str = "GOBBY_TEST_START_SEAT_PROBE";
     const SERVE_PROBE: &str = "GOBBY_TEST_START_SERVE_PROBE";
@@ -153,6 +153,8 @@ case "$1" in
         fi
         if test -f "$GOBBY_HOME/exit-early"; then
             printf 'fixture daemon boot diagnostic\n'
+            printf 'postgresql://fixture-user:fixture-pass@fixture-db.invalid:5432/db\n'
+            printf 'token=fixture-secret-marker\n'
             exit 9
         fi
         exec '{executable_path}' --ignored --exact command::start::tests::unix::serve_fixture
@@ -350,16 +352,12 @@ esac
             })
             .await?;
             assert!(!fixture.path("gobby.pid").exists());
-            assert!(
-                timeout(Duration::from_millis(150), &mut pending)
-                    .await
-                    .is_err()
-            );
-            assert!(
-                timeout(Duration::from_millis(50), listener.accept())
-                    .await
-                    .is_err()
-            );
+            assert!(timeout(Duration::from_millis(150), &mut pending)
+                .await
+                .is_err());
+            assert!(timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err());
 
             let pid_file = fixture.path("gobby.pid");
             fs::write(fixture.path("allow-pid-only"), [])?;
@@ -420,6 +418,16 @@ esac
             "{}",
             actual.stderr
         );
+        for secret in [
+            "fixture-pass",
+            "fixture-db.invalid",
+            "fixture-secret-marker",
+        ] {
+            assert!(
+                !actual.stderr.contains(secret),
+                "startup log exposed {secret}"
+            );
+        }
         assert!(fixture.path("serve-entered").is_file());
         assert!(!fixture.path("status-read").exists());
         Ok(())

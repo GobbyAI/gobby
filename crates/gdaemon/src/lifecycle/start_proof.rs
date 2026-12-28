@@ -215,6 +215,54 @@ fn prepare_oneshot(
     {
         return Err(NODE_REFUSAL.to_owned());
     }
+    let binary = prepare_local(bin_dir, checkout, candidate_binary, expected_identity)?;
+
+    let url = bootstrap
+        .and_then(|bootstrap| bootstrap.database_url)
+        .filter(|url| !url.is_empty())
+        .ok_or(no_url)?;
+    let config = config::read(&url)?;
+    validate_build_root(config.build_root.as_deref())
+        .map_err(|error| format!("agent_build.build_root is invalid: {error}"))?;
+    if config.sandbox_enabled {
+        let home = bootstrap_path
+            .parent()
+            .ok_or("the Gobby home is unavailable")?;
+        restage_and_verify(home)
+            .map_err(|error| format!("Managed SRT sandbox preflight failed: {error}"))?;
+    }
+    Ok((binary, url))
+}
+
+pub(crate) fn prove_local_only(checkout: &Path) -> Result<(), String> {
+    let path = bootstrap_path().ok_or("the bootstrap path is unavailable")?;
+    let bin_dir = installed_set::native_bin_dir();
+    prove_local_at(&path, bin_dir.as_deref(), checkout)
+}
+
+fn prove_local_at(path: &Path, bin_dir: Option<&Path>, checkout: &Path) -> Result<(), String> {
+    let bootstrap = gobby_core::bootstrap::private::read(path)
+        .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
+    if bootstrap.mode == RunMode::Node {
+        return Err(NODE_REFUSAL.to_owned());
+    }
+    prepare_local(bin_dir, Some(checkout), None, None).map(|_| ())
+}
+
+pub(crate) fn verify_enabled_start_srt(home: &Path, url: &str) -> Result<(), String> {
+    if config::read(url)?.sandbox_enabled {
+        verify_srt_installation(home)
+            .map_err(|error| format!("Managed SRT sandbox preflight failed: {error}"))?;
+    }
+    Ok(())
+}
+
+fn prepare_local(
+    bin_dir: Option<&Path>,
+    checkout: Option<&Path>,
+    candidate_binary: Option<PathBuf>,
+    expected_identity: Option<&str>,
+) -> Result<PathBuf, String> {
     if let Some(checkout) = checkout {
         candidate::check_worktree(checkout)?;
     }
@@ -241,21 +289,7 @@ fn prepare_oneshot(
         candidate::check_checkout_pin(checkout, identity.as_ref())?;
     }
 
-    let url = bootstrap
-        .and_then(|bootstrap| bootstrap.database_url)
-        .filter(|url| !url.is_empty())
-        .ok_or(no_url)?;
-    let config = config::read(&url)?;
-    validate_build_root(config.build_root.as_deref())
-        .map_err(|error| format!("agent_build.build_root is invalid: {error}"))?;
-    if config.sandbox_enabled {
-        let home = bootstrap_path
-            .parent()
-            .ok_or("the Gobby home is unavailable")?;
-        restage_and_verify(home)
-            .map_err(|error| format!("Managed SRT sandbox preflight failed: {error}"))?;
-    }
-    Ok((binary, url))
+    Ok(binary)
 }
 
 fn restage_and_verify(
@@ -452,6 +486,25 @@ mod tests {
             }
         }
         let bootstrap = fixture.path().join("bootstrap.yaml");
+        let hub_sentinel = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        hub_sentinel.set_nonblocking(true)?;
+        fs::write(
+            &bootstrap,
+            format!(
+                "database_url: postgresql://{}/fixture\n",
+                hub_sentinel.local_addr()?
+            ),
+        )?;
+        fs::set_permissions(&bootstrap, Permissions::from_mode(0o600))?;
+        assert_eq!(
+            super::prove_local_at(&bootstrap, Some(&bin_dir), fixture.path()),
+            Ok(())
+        );
+        assert_eq!(
+            hub_sentinel.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
         fs::write(
             &bootstrap,
             format!("database_url: {}\n", serde_json::to_string(database.url())?),
@@ -466,6 +519,24 @@ mod tests {
             )
         };
         assert_eq!(proof().await, Ok(()));
+        assert_eq!(
+            super::verify_enabled_start_srt(fixture.path(), database.url()),
+            Ok(())
+        );
+        let mut client = connect_readwrite_without_grant(database.url())?;
+        client.execute(
+            "UPDATE config_store SET value = 'true' WHERE key = 'agent_sandbox.enabled'",
+            &[],
+        )?;
+        assert!(
+            super::config::read(database.url())
+                .map_err(anyhow::Error::msg)?
+                .sandbox_enabled
+        );
+        let refusal = super::verify_enabled_start_srt(fixture.path(), database.url());
+        assert!(
+            matches!(refusal, Err(reason) if reason.starts_with("Managed SRT sandbox preflight failed:"))
+        );
 
         fs::write(
             &bootstrap,
