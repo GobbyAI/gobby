@@ -150,6 +150,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "health" => health::run(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
         "lease" => lease::run(rest, context).await,
+        "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
         "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
         // Three modules answer for this group, so that each has one owner. `postgres` owns the
@@ -177,8 +178,8 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "tokens" => super::tokens::run(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
         "variables" => super::variables::run(rest, context).await,
-        "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "plans" | "projects" | "rules"
-        | "sessions" | "skills" | "tasks" => match context.client() {
+        "comms" | "cron" | "hooks" | "memory" | "plans" | "projects" | "rules" | "sessions"
+        | "skills" | "tasks" => match context.client() {
             Ok(client) => run_with_client(verb, rest, context, &client).await,
             Err(error) => OperatorOutput::from_error(error),
         },
@@ -203,7 +204,6 @@ async fn run_with_client(
         },
         "cron" => cron::run(arguments, cwd, client).await,
         "hooks" => hooks::run(arguments, cwd, client).await,
-        "mcp-proxy" => mcp_proxy::run(arguments, cwd, client).await,
         "memory" => memory::run(arguments, cwd, client).await,
         "plans" => plans::run(arguments, cwd, client).await,
         "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,

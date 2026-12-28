@@ -12,9 +12,11 @@ use super::click::{Arguments, Click, ValueOption};
 use super::operator::{
     escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply,
 };
+use super::operator_dispatch::OperatorContext;
 use super::CommandError;
 
 mod call;
+mod oauth;
 
 #[cfg(test)]
 #[path = "../../tests/mcp_proxy_verb.rs"]
@@ -58,6 +60,8 @@ enum Kind {
     Status,
     ListTemplates,
     ShowTemplate,
+    Auth,
+    OAuthShape,
 }
 
 /// One subcommand's Click contract.
@@ -195,6 +199,40 @@ Options:
         values: &[],
         arguments: &["NAME"],
     },
+    Verb {
+        name: "auth",
+        kind: Kind::Auth,
+        synopsis: "[OPTIONS] NAME",
+        help: "
+  Sign in to an HTTP/SSE MCP server in your browser.
+
+Options:
+  --global               Authorize a machine-wide instance
+  --timeout FLOAT RANGE  [default: 300; x>=1]
+  --help                 Show this message and exit.
+",
+        switches: &["--global"],
+        values: &[ValueOption {
+            long: "--timeout",
+            short: None,
+        }],
+        arguments: &["NAME"],
+    },
+    Verb {
+        name: "oauth-shape",
+        kind: Kind::OAuthShape,
+        synopsis: "[OPTIONS] NAME",
+        help: "
+  Print which stored OAuth fields exist, as types, never as values.
+
+Options:
+  --global  Inspect a machine-wide instance
+  --help    Show this message and exit.
+",
+        switches: &["--global"],
+        values: &[],
+        arguments: &["NAME"],
+    },
 ];
 
 impl Verb {
@@ -212,19 +250,47 @@ impl Verb {
     }
 }
 
-/// Run the words after `mcp-proxy`. `cwd` locates the project marker.
-pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
-    dispatch(arguments, cwd, client)
-        .await
-        .unwrap_or_else(|output| output)
+/// Run the words after `mcp-proxy`. Local shape inspection needs no HTTP client.
+pub async fn run_operator(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
+    let (verb, call) = match parse(arguments) {
+        Ok(command) => command,
+        Err(output) => return output,
+    };
+    let global = call.has("--global");
+    let result = match verb.kind {
+        Kind::Auth => {
+            let timeout = match call.value("--timeout").map(oauth::timeout).transpose() {
+                Ok(timeout) => timeout.unwrap_or(300.0),
+                Err(message) => {
+                    return Click {
+                        command: "mcp-proxy auth",
+                        usage: "Usage: gobby mcp-proxy auth [OPTIONS] NAME\n",
+                    }
+                    .usage_error(&message);
+                }
+            };
+            oauth::auth(context, call.positions[0], global, timeout).await
+        }
+        Kind::OAuthShape => oauth::shape(context, call.positions[0], global).await,
+        _ => match context.client() {
+            Ok(client) => dispatch(verb, &call, &context.cwd, &client).await,
+            Err(error) => return OperatorOutput::from_error(error),
+        },
+    };
+    result.unwrap_or_else(failure)
 }
 
-/// The error side is a finished output: help, a usage error or a failed request.
-async fn dispatch(
-    arguments: &[String],
-    cwd: &Path,
-    client: &OperatorClient,
-) -> Result<OperatorOutput, OperatorOutput> {
+#[cfg(test)]
+async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
+    match parse(arguments) {
+        Ok((verb, call)) => dispatch(verb, &call, cwd, client)
+            .await
+            .unwrap_or_else(failure),
+        Err(output) => output,
+    }
+}
+
+fn parse(arguments: &[String]) -> Result<(&'static Verb, Arguments<'_>), OperatorOutput> {
     let click = Click {
         command: "mcp-proxy",
         usage: GROUP_USAGE,
@@ -234,19 +300,29 @@ async fn dispatch(
         .iter()
         .find(|verb| verb.name == name)
         .ok_or_else(|| click.unknown_command(name))?;
-    let call = verb.parse(rest)?;
+    Ok((verb, verb.parse(rest)?))
+}
+
+async fn dispatch(
+    verb: &Verb,
+    call: &Arguments<'_>,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
     let json = call.has("--json");
     let global = call.has("--global");
-    let result = match verb.kind {
+    match verb.kind {
         Kind::ListServers => list_servers(cwd, client, json).await,
         Kind::ListTools => list_tools(cwd, client, call.value("--server"), json).await,
         Kind::GetSchema => get_schema(cwd, client, call.positions[0], call.positions[1]).await,
-        Kind::CallTool => call::run(cwd, client, &call).await,
+        Kind::CallTool => call::run(cwd, client, call).await,
         Kind::Status => status(client, json).await,
         Kind::ListTemplates => list_templates(cwd, client, global, json).await,
         Kind::ShowTemplate => show_template(cwd, client, global, call.positions[0]).await,
-    };
-    result.map_err(failure)
+        Kind::Auth | Kind::OAuthShape => {
+            Err(CommandError::usage("OAuth requires an operator context"))
+        }
+    }
 }
 
 async fn list_servers(

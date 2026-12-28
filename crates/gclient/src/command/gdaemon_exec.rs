@@ -98,7 +98,7 @@ impl Gdaemon {
         })
     }
 
-    fn command<I>(&self, arguments: I, environment: &[(&str, &str)]) -> Command
+    pub(super) fn command<I>(&self, arguments: I, environment: &[(&str, &str)]) -> Command
     where
         I: IntoIterator,
         I::Item: AsRef<OsStr>,
