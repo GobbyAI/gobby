@@ -360,7 +360,7 @@ impl SessionLaunch {
     }
 }
 
-fn check_live_history(live: &RunningClient) -> Result<(), String> {
+fn check_live_history(live: &mut RunningClient) -> Result<(), String> {
     let launch = live.launch.as_ref().ok_or(UNAVAILABLE)?;
     if !live.retiring
         && !live.client.process_has_exited()
@@ -623,13 +623,13 @@ impl ProviderHost for ConfiguredAcpHost {
             let Some(slot) = self.clients.get_for_turn(target)? else {
                 return Ok(());
             };
-            let running = tokio::time::timeout(STOP_LIMIT, slot.lock())
+            let mut running = tokio::time::timeout(STOP_LIMIT, slot.lock())
                 .await
                 .map_err(|_| UNAVAILABLE)?;
             if !self.clients.allows_turn(target, &slot) {
                 return Err(UNAVAILABLE.into());
             }
-            running.as_ref().map_or(Ok(()), check_live_history)
+            running.as_mut().map_or(Ok(()), check_live_history)
         })
     }
 
