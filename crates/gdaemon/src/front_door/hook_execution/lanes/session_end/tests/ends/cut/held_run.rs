@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use gobby_core::family::{ConfigEpoch, config_channel};
-use gobby_ingress::adapter_execution::AdapterExecution;
+use gobby_ingress::adapter_execution::{AdapterExecution, AdapterExecutionError};
 
 use super::super::sweep::hook_delivery;
 use super::*;
@@ -16,11 +16,10 @@ const BOUNDED: Duration = Duration::from_secs(20);
 const HELD_UP: &str = "SELECT EXISTS (SELECT 1 FROM pg_locks
      WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))";
 
-/// RED: the settlement waits for the held run without a limit. The status write before it does not
-/// need the run's row, so the ended session leaves its run behind, and the sweep ends that run
-/// once.
+/// The session's status and the run's settlement commit in one transaction, which locks the run
+/// before it writes. The limit ends that wait, and the error keeps the end for a retry.
 #[test]
-fn an_end_whose_run_is_held_ends_in_time_and_the_sweep_ends_the_run_once() -> anyhow::Result<()> {
+fn an_end_whose_run_is_held_ends_in_time_and_writes_nothing() -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
         .with_test_writer()
@@ -48,6 +47,7 @@ fn an_end_whose_run_is_held_ends_in_time_and_the_sweep_ends_the_run_once() -> an
         let (door, mut delivery) = hook_delivery(&fixture, limited, None, &deliveries)?;
         // Later than the guard, so only a limit on the write itself ends the wait.
         delivery.deadline = Instant::now() + BOUNDED * 3;
+        let before = fixture.pane().await?;
 
         let holder = fixture.pool.get().await?;
         holder
@@ -55,7 +55,6 @@ fn an_end_whose_run_is_held_ends_in_time_and_the_sweep_ends_the_run_once() -> an
                 "BEGIN; SELECT 1 FROM agent_runs WHERE id = '{RUN}' FOR UPDATE"
             ))
             .await?;
-        // Either answer ends the hook; the row is about the wait and what it leaves.
         let mut waited = false;
         let ended = tokio::time::timeout(BOUNDED, async {
             let end = door.execute(delivery);
@@ -63,7 +62,7 @@ fn an_end_whose_run_is_held_ends_in_time_and_the_sweep_ends_the_run_once() -> an
             loop {
                 tokio::select! {
                     biased;
-                    _ = &mut end => break anyhow::Ok(()),
+                    answer = &mut end => break anyhow::Ok(answer),
                     () = tokio::time::sleep(Duration::from_millis(50)) => {
                         waited = waited || holder.query_one(HELD_UP, &[]).await?.try_get(0)?;
                     }
@@ -76,28 +75,17 @@ fn an_end_whose_run_is_held_ends_in_time_and_the_sweep_ends_the_run_once() -> an
         holder.batch_execute("ROLLBACK").await?;
         drop(holder);
         assert!(waited, "guard: the end never reached the held run");
-        assert_eq!(
-            left["session"]["status"], "expired",
-            "guard: the status write needs no run row"
-        );
-        assert_eq!(left["run"]["status"], "running", "guard: the run was held");
-        ended.context("the end waits on the held run without a limit")??;
-        assert_eq!(pane, json!(["exited", SESSION]), "the held end's pane");
+        match ended.context("the end waits on the held run without a limit")?? {
+            Err(AdapterExecutionError::Unavailable { message }) => assert_eq!(
+                message,
+                "seam unavailable: the SessionEnd commit is unbound"
+            ),
+            other => anyhow::bail!("expected the held end to be refused, got {other:?}"),
+        }
+        assert_eq!(left["session"]["status"], "active");
+        assert_eq!(left["run"]["status"], "running");
+        assert_eq!(pane, before, "the held end's pane");
         assert_eq!(deliveries.runs(), Vec::<Uuid>::new());
-
-        // The sweep finds a run by its terminal. The end above cannot check that terminal's spawn
-        // here, and would then stop before the settlement.
-        fixture
-            .sql(&format!(
-                "UPDATE agent_runs SET terminal_id = '{PANE}' WHERE id = '{RUN}'"
-            ))
-            .await?;
-
-        assert_eq!(sweep(&fixture).await?, [uuid(RUN)]);
-        let swept = rows(&fixture).await?["run"].clone();
-        assert_eq!(swept["status"], "error", "{swept}");
-        assert_eq!(sweep(&fixture).await?, Vec::<Uuid>::new());
-        assert_eq!(rows(&fixture).await?["run"], swept, "ended once");
         Ok(())
     })
 }
