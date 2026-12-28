@@ -65,7 +65,7 @@ static ATTENTION: MountedAttention<FrontDoorState> =
     MountedAttention::new(|state| state.context.as_ref());
 static PIPELINES: workflow_reload::WorkflowReloadFamily = workflow_reload::WorkflowReloadFamily;
 static TASKS: gobby_tasks::family::TasksFamily =
-    gobby_tasks::family::TasksFamily::production(gobby_tasks::family::TasksActivation::Writes);
+    gobby_tasks::family::TasksFamily::production(gobby_tasks::family::TasksActivation::Close);
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]

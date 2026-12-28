@@ -51,11 +51,24 @@ pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 25] = [
     ("gobby-tasks-ops", "set_artifacts_atomic"),
 ];
 
-/// The individually reviewed Tasks MCP reads and writes selected by production serve.
 #[cfg(any(unix, windows))]
-static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 15 + TASK_WRITE_TOOLS.len()]> =
+pub(super) const CLOSE_AND_LANDING_TOOLS: [(&str, &str); 9] = [
+    ("gobby-tasks", "close_task"),
+    ("gobby-tasks", "repair_closed_candidate"),
+    ("gobby-tasks", "record_attestation"),
+    ("gobby-tasks", "list_attestations"),
+    ("gobby-tasks", "link_commit"),
+    ("gobby-tasks", "unlink_commit"),
+    ("gobby-tasks", "auto_link_commits"),
+    ("gobby-tasks-ops", "set_landing_freeze"),
+    ("gobby-tasks-ops", "land_commit"),
+];
+
+/// The individually reviewed Tasks MCP tools selected by production serve.
+#[cfg(any(unix, windows))]
+static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<Vec<ToolKey>> =
     std::sync::LazyLock::new(|| {
-        let reads = [
+        [
             ("gobby-hub", "list_cross_project_tasks"),
             ("gobby-tasks-ops", "find_file_overlaps"),
             ("gobby-tasks-ops", "get_affected_files"),
@@ -71,15 +84,12 @@ static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 15 + TASK_WRITE_TO
             ("gobby-tasks", "list_tasks"),
             ("gobby-tasks", "search_tasks"),
             ("gobby-tasks", "suggest_next_task"),
-        ];
-        std::array::from_fn(|index| {
-            let (server, tool) = if index < reads.len() {
-                reads[index]
-            } else {
-                TASK_WRITE_TOOLS[index - reads.len()]
-            };
-            ToolKey::new(server, tool)
-        })
+        ]
+        .into_iter()
+        .chain(TASK_WRITE_TOOLS)
+        .chain(CLOSE_AND_LANDING_TOOLS)
+        .map(|(server, tool)| ToolKey::new(server, tool))
+        .collect()
     });
 
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
@@ -90,7 +100,7 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
         crate::startup::START_FORM,
         RUNNER_DEFAULT,
         GatewayMount::default(),
-        &*PRODUCTION_NATIVE_TOOLS,
+        &PRODUCTION_NATIVE_TOOLS,
         crate::startup::readiness::ProductionProbes::new,
         inherited,
         None,
@@ -138,7 +148,7 @@ where
         form,
         runner,
         mount,
-        &*PRODUCTION_NATIVE_TOOLS,
+        &PRODUCTION_NATIVE_TOOLS,
         probes,
         None,
         None,
@@ -234,7 +244,7 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
         StartForm::NoWorker,
         RunnerMode::Rust,
         GatewayMount::default(),
-        &*PRODUCTION_NATIVE_TOOLS,
+        &PRODUCTION_NATIVE_TOOLS,
         crate::startup::readiness::ProductionProbes::new,
         None,
         None,
@@ -289,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn production_tasks_selectors_match_the_reviewed_reads_and_writes() {
+    fn production_tasks_selectors_match_the_reviewed_reads_writes_and_close() {
         let profile: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../tests/contracts/fixtures/b0_read/activation.json"
         ))
@@ -310,18 +320,25 @@ mod tests {
                 "gobby-tasks",
                 &[
                     "add_label",
+                    "auto_link_commits",
                     "backup_tasks",
                     "claim_task",
+                    "close_task",
                     "create_task",
                     "de_escalate_task",
                     "delegate_task",
                     "delete_task",
                     "escalate_task",
                     "hand_off_task_claim",
+                    "link_commit",
                     "link_task_to_session",
+                    "list_attestations",
+                    "record_attestation",
                     "release_task_claim",
                     "remove_label",
                     "reopen_task",
+                    "repair_closed_candidate",
+                    "unlink_commit",
                     "update_observed_files",
                     "update_task",
                 ][..],
@@ -334,11 +351,13 @@ mod tests {
                     "doctor_tasks",
                     "get_task_stats",
                     "get_validation_history",
+                    "land_commit",
                     "reindex_tasks",
                     "restore_tasks",
                     "set_affected_files",
                     "set_artifact",
                     "set_artifacts_atomic",
+                    "set_landing_freeze",
                 ][..],
             ),
         ] {
@@ -384,9 +403,9 @@ mod tests {
         assert!(!memory_native || hooks_native);
     }
 
-    /// The writes stage still proxies explicit HTTP close and assignment-dependent claim.
+    /// The Tasks family handles explicit close and proxies assignment-dependent claim.
     #[test]
-    fn task_writes_stage_claims_delete_and_leaves_close_and_claim_to_proxy() {
+    fn production_tasks_claims_close_and_leaves_assigned_claim_to_proxy() {
         use axum::http::{Method, Request};
 
         let tasks = activation_plan(FAMILIES, &BTreeMap::new())
@@ -397,7 +416,7 @@ mod tests {
         for (method, path, owned) in [
             (Method::GET, "/api/tasks/1", true),
             (Method::DELETE, "/api/tasks/1", true),
-            (Method::POST, "/api/tasks/1/close", false),
+            (Method::POST, "/api/tasks/1/close", true),
             (Method::POST, "/api/tasks/1/claim", false),
         ] {
             assert_eq!(tasks.family.preflight_owned(&method, path), owned);
@@ -409,15 +428,5 @@ mod tests {
                 .into_parts();
             assert_eq!(tasks.family.claims(&parts), owned, "{path}");
         }
-        assert!(
-            !PRODUCTION_NATIVE_TOOLS
-                .iter()
-                .any(|key| key.server == "gobby-tasks"
-                    && matches!(
-                        key.tool.as_str(),
-                        "close_task" | "repair_closed_candidate" | "record_attestation"
-                    )),
-            "a Tasks closure tool compiles Native"
-        );
     }
 }

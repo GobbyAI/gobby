@@ -29,6 +29,7 @@ const PREFIX: &str = "/api/tasks";
 pub enum TasksActivation {
     Reads,
     Writes,
+    Close,
 }
 
 /// The Tasks family and the services its start hook takes from the context.
@@ -75,7 +76,7 @@ impl TasksFamily {
             return true;
         }
         match self.activation {
-            None => write(method, path),
+            None | Some(TasksActivation::Close) => write(method, path),
             Some(TasksActivation::Reads) => false,
             Some(TasksActivation::Writes) => {
                 write(method, path) && !(method == Method::POST && path.ends_with("/close"))
