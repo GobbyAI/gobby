@@ -25,6 +25,10 @@ const CLAUDE_USER_REJECTED: &str = "user-rejected";
 const CLAUDE_LOCAL_COMMAND_PREFIXES: [&str; 2] = ["<command-name>", "<local-command-"];
 const GROK_EVENTS_FILENAME: &str = "events.jsonl";
 
+#[cfg(test)]
+#[path = "tail_cursor/watchdog_tests.rs"]
+mod watchdog_tests;
+
 /// Why a cursor could not open or continue reading a transcript.
 #[derive(Debug, thiserror::Error)]
 pub enum CursorError {
