@@ -51,6 +51,7 @@ use std::{
 // The native owner can be enabled once every bundled kind, including skills, is ready.
 const NATIVE_BUNDLED_CONTENT: bool = false;
 const NATIVE_LANDED_IMPORT: bool = false;
+const NATIVE_EXTERNAL_MCP: bool = false;
 
 #[derive(Clone, Copy)]
 pub(super) struct TemplateFixture {
@@ -97,6 +98,8 @@ pub(super) fn raise_nofile_limit(
 pub(super) enum ServeFixture {
     #[cfg(unix)]
     PublishTemplates(TemplateFixture),
+    /// The harness's pool policy: it serves from a binary without a child watchdog.
+    NativeExternalMcp(crate::mcp_client::PoolConfig),
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
@@ -417,14 +420,6 @@ where
             let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(memory_http_native)));
             extensions.insert(mcp::registry_hook::ServeMemory(memory));
         }
-        let mut deps = mcp::registry_hook::ServeDeps {
-            pool: Arc::clone(&pool),
-            services: &mut extensions,
-            composer_release,
-            #[cfg(unix)]
-            worker_ops: supervisor.worker_ops(),
-        };
-        let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
         let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
         let policy_http = InternalCaller::for_backend(target, Arc::clone(&auth), form);
         let policy_worker = || WorkerHandle::new(supervisor.exchange_watch())
@@ -434,6 +429,31 @@ where
             mcp::serve_policy(policy_worker()),
             &mut extensions,
         );
+        // Before the registry, whose management tools take the gateway's backend as they are built.
+        if runner == RunnerMode::Rust
+            && mount == GatewayMount::Native
+            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp(_))))
+        {
+            let policy = policy.as_ref().context("native external MCP requires a gateway policy")?;
+            let config = match &fixture {
+                Some(ServeFixture::NativeExternalMcp(config)) => config.clone(),
+                _ => crate::mcp_client::PoolConfig::default(),
+            };
+            extensions.insert(mcp::external::ExternalBackend::new(
+                Arc::clone(&pool),
+                home,
+                config,
+                Arc::clone(policy),
+            ));
+        }
+        let mut deps = mcp::registry_hook::ServeDeps {
+            pool: Arc::clone(&pool),
+            services: &mut extensions,
+            composer_release,
+            #[cfg(unix)]
+            worker_ops: supervisor.worker_ops(),
+        };
+        let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
         let reader = reader
             .with_native_gateway(
                 extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
@@ -759,6 +779,9 @@ where
         });
         let hook_door = started.as_ref().ok().and_then(|started| hook_door::bind(&started.ctx));
         if let Ok(started) = started.as_ref() {
+            if let Some(backend) = started.ctx.extension::<mcp::external::ExternalBackend>() {
+                backend.bind_config(started.ctx.subscribe_config());
+            }
             #[cfg(all(unix, feature = "memory-recovery-fixture"))]
             if let Some(ServeFixture::ObserveMemoryContext(observe)) = fixture {
                 observe(started.ctx.clone());
