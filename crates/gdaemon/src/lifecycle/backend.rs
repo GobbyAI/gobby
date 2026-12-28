@@ -46,6 +46,8 @@ mod spawn;
 mod stop;
 mod teardown;
 #[cfg(unix)]
+mod terminal_focus;
+#[cfg(unix)]
 mod worker_unix;
 
 #[cfg(unix)]
@@ -188,6 +190,8 @@ pub struct BackendSupervisor {
 
     native_templates: Option<NativeContentSteps>,
     native_landed_import: Option<ContentStep>,
+    #[cfg(unix)]
+    terminal_focus: Option<terminal_focus::TerminalFocus>,
     /// The lease's periodic and exchange drivers and the current-client watch.
     lease_work: periodic::LeaseWork,
     /// The one stop reservation the admin rows and the signals share.
@@ -262,6 +266,8 @@ impl BackendSupervisor {
             owners: None,
             native_templates: None,
             native_landed_import: None,
+            #[cfg(unix)]
+            terminal_focus: None,
             lease_work: periodic::LeaseWork::new(),
             stop,
             stop_requests: tokio::sync::Mutex::new(stop_requests),

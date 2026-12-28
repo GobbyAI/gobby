@@ -7,6 +7,7 @@ import subprocess  # nosec B404 # fixed install startup command
 import sys
 import webbrowser
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -526,10 +527,13 @@ def install(
         secret_store: SecretStore | None = None
         config_store: ConfigStore | None = None
         provider_hook_timeout_seconds = 120
+        hold_answer_margin_seconds = 30.0
         try:
             secret_store = SecretStore(db)
             config_store = ConfigStore(db)
-            provider_hook_timeout_seconds = runtime.require_config().hooks.provider_timeout
+            hooks_config = runtime.require_config().hooks
+            provider_hook_timeout_seconds = hooks_config.provider_timeout
+            hold_answer_margin_seconds = hooks_config.hold_answer_margin_seconds
         except (
             BootstrapConfigError,
             FileNotFoundError,
@@ -556,7 +560,7 @@ def install(
         install_state = prepare_install_state(config_store, secret_store)
 
         _standard_installers: dict[str, Callable[..., dict[str, Any]]] = {
-            "agy": install_agy,
+            "agy": partial(install_agy, hold_answer_margin_seconds=hold_answer_margin_seconds),
             "claude": install_claude,
             "grok": install_grok,
             "codex": install_codex,

@@ -51,7 +51,7 @@ use std::{
 };
 use workspace_fixtures::{
     FIXTURE_HOME, FIXTURE_HOOKS_DIR, PROJECT_ID, clone_of, fake_uv, git, golden_path,
-    is_git_ignored, source_repo,
+    is_git_ignored, pending_recovery, source_repo,
 };
 
 #[tokio::test]
@@ -324,7 +324,28 @@ fn workspace(root: &Path, reused: bool) -> WorkspaceRecord {
         source_root: root.join("source"),
         reused,
         created: !reused,
+        #[cfg(unix)]
+        removal_witness: None,
     }
+}
+
+#[cfg(unix)]
+fn created_workspace(mut record: WorkspaceRecord) -> Result<WorkspaceRecord> {
+    use gobby_core::checkout_admission::{Kind, removal::Witness};
+
+    let kind = match record.mode {
+        WorkspaceMode::Worktree => Kind::Worktree,
+        WorkspaceMode::Clone => Kind::Clone,
+    };
+    record.removal_witness = Some(Witness::observe(
+        kind,
+        &record.path,
+        &record.source_root,
+        Some(&record.branch_name),
+        record.base_branch.as_deref(),
+    )?);
+    record.created = true;
+    Ok(record)
 }
 
 fn run(phase: RunPhase, workspace: Option<WorkspaceRecord>) -> RunRecord {
@@ -773,12 +794,45 @@ async fn prepare_cancelled_after_create_skips_repair() -> Result<()> {
     let on_disk = persisted.runs.get("run-12").expect("run is persisted");
     assert_eq!(on_disk.phase, RunPhase::Preparing);
     // Create ran before the cancel, so the persisted record marks the tree as made.
-    assert_eq!(
-        on_disk.workspace.as_ref(),
-        Some(&WorkspaceRecord {
-            created: true,
-            ..planned.clone()
-        })
+    let expected = created_workspace(planned.clone())?;
+    assert_eq!(on_disk.workspace.as_ref(), Some(&expected));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dormant_checkout_retirement_preserves_node_creation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = source_repo(root.path())?;
+    git(&source, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    git(&source, &["config", "filter.fixture.clean", "cat"])?;
+    let home = canonical_home(root.path())?;
+    let run_id = "preflight-dormant";
+    let mut request = worktree_spawn("agent/dormant");
+    request.base_branch = Some("origin/main".into());
+    let planned = workspace::plan_workspace(run_id, PROJECT_ID, &source, &request, &home)?
+        .context("managed workspace must be planned")?;
+    let agents = NodeAgents::open(&home)?;
+    accept_run(&agents, run_id).await?;
+    let hooks = home.join("hooks");
+    let claude = root.path().join("claude.json");
+    let env = repair_env(&home, &hooks, &claude);
+
+    workspace::prepare(&agents, run_id, &planned, "codex", &env, &|| false).await?;
+
+    assert!(planned.path.is_dir());
+    let state = persisted_state(&home)?;
+    let created = state.runs[run_id]
+        .workspace
+        .as_ref()
+        .context("created workspace")?;
+    assert!(created.created);
+    assert!(created.removal_witness.is_none());
+    assert!(workspace::remove(created).await.is_err());
+    assert!(planned.path.is_dir());
+    assert!(
+        !git(&source, &["branch", "--list", &planned.branch_name])?
+            .trim()
+            .is_empty()
     );
     Ok(())
 }
@@ -915,6 +969,76 @@ async fn workspace_repair_per_provider() -> Result<()> {
     Ok(())
 }
 
+/// Repair reads the source's project metadata under its guard, before it writes anything.
+#[tokio::test]
+async fn workspace_repair_refuses_unreadable_project_metadata() -> Result<()> {
+    for refusal in ["PendingRecovery", "LockDeadline", "Malformed", "NotObject"] {
+        let root = tempfile::tempdir()?;
+        let source = source_repo(root.path())?;
+        fs::create_dir_all(source.join(".claude"))?;
+        fs::write(source.join(".claude/settings.json"), "{}\n")?;
+        let project = source.join(".gobby/project.json");
+        let mut held = None;
+        match refusal {
+            "PendingRecovery" => pending_recovery(&source)?,
+            "LockDeadline" => {
+                held = Some(
+                    gobby_core::project_metadata::lock(&source, Duration::ZERO)
+                        .expect("the test takes the free lock"),
+                );
+            }
+            "Malformed" => fs::write(&project, "{")?,
+            _ => fs::write(&project, "[]")?,
+        }
+        let home = canonical_home(root.path())?;
+        let claude_json = root.path().join("claude.json");
+        let hooks_dir = home.join("hooks");
+        let env = repair_env(&home, &hooks_dir, &claude_json);
+        let workspace = clone_of(&source, &home.join("workspace"))?;
+
+        let outcome = repair::repair(&source, &workspace, "claude", &env).await;
+        drop(held);
+
+        let error = outcome.expect_err(refusal);
+        assert!(format!("{error:#}").contains(refusal), "{error:#}");
+        for unwritten in [".gobby", ".claude", ".mcp.json"] {
+            assert!(
+                !workspace.join(unwritten).exists(),
+                "{refusal}: {unwritten} was written"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_repair_without_project_metadata_writes_no_marker() -> Result<()> {
+    for absent in [".gobby/project.json", ".gobby"] {
+        let root = tempfile::tempdir()?;
+        let source = source_repo(root.path())?;
+        fs::remove_file(source.join(".gobby/project.json"))?;
+        if absent == ".gobby" {
+            fs::remove_dir(source.join(".gobby"))?;
+        }
+        let home = canonical_home(root.path())?;
+        let claude_json = root.path().join("claude.json");
+        let hooks_dir = home.join("hooks");
+        let env = repair_env(&home, &hooks_dir, &claude_json);
+        let workspace = clone_of(&source, &home.join("workspace"))?;
+
+        repair::repair(&source, &workspace, "claude", &env).await?;
+
+        assert!(workspace.join(".mcp.json").is_file(), "{absent}");
+        for unwritten in [".gobby/project.json", ".gobby/isolation.json"] {
+            assert!(
+                !workspace.join(unwritten).exists(),
+                "{absent}: {unwritten} was written"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn failed_removal_keeps_record_and_retries() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -938,13 +1062,11 @@ async fn failed_removal_keeps_record_and_retries() -> Result<()> {
     {
         let mut state = agents.state.lock().await;
         // The queued record is the one the create marked as made, as `to_removals` would copy it.
-        state.removals.insert(
-            "run-4".into(),
-            WorkspaceRecord {
-                created: true,
-                ..record.clone()
-            },
-        );
+        let created = state.runs["run-4"]
+            .workspace
+            .clone()
+            .context("created workspace")?;
+        state.removals.insert("run-4".into(), created);
         state.commit(&agents.home, &agents.changed)?;
     }
 
@@ -1010,12 +1132,10 @@ async fn restart_at_each_boundary_cleans_up() -> Result<()> {
         )?
         .expect("worktree mode plans a record");
         // Only a boundary past create has a tree this run made.
-        let record = WorkspaceRecord {
-            created: boundary != Boundary::AfterRecord,
-            ..record
-        };
+        let mut record = record;
         if boundary != Boundary::AfterRecord {
             add_worktree(&source, &record)?;
+            record = created_workspace(record)?;
         }
         {
             let agents = NodeAgents::open(&home)?;
@@ -1221,13 +1341,11 @@ async fn retry_removals_defers_to_a_held_removal_lock() -> Result<()> {
     workspace::prepare(&agents, "run-locked", &record, "codex", &env, &never).await?;
     {
         let mut state = agents.state.lock().await;
-        state.removals.insert(
-            "run-locked".into(),
-            WorkspaceRecord {
-                created: true,
-                ..record.clone()
-            },
-        );
+        let created = state.runs["run-locked"]
+            .workspace
+            .clone()
+            .context("created workspace")?;
+        state.removals.insert("run-locked".into(), created);
         state.commit(&agents.home, &agents.changed)?;
     }
     // The Python deletion path, or another removal, holds this tree's lock.
@@ -2959,6 +3077,49 @@ fn chokepoint_grok_home() -> Result<()> {
             .contains("Linux SRT cannot safely persist Grok auth refresh"),
         "{refused}"
     );
+    Ok(())
+}
+
+/// Removes the short run tmp a launch registered under its run root.
+#[cfg(target_os = "macos")]
+struct ShortRunTmp(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for ShortRunTmp {
+    fn drop(&mut self) {
+        if let Ok(path) = fs::read_to_string(&self.0) {
+            // Only an empty folder goes, so a wrong registration cannot remove anything else.
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn chokepoint_reports_only_a_granted_socket_root() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for (name, granted) in [("no", false), ("yes", true)] {
+        // Each case has its own parent folder, which also holds its monitor socket.
+        let case_dir = root.path().join(name).join("case");
+        let (tree, inputs) = chokepoint_fixture(&case_dir, "claude", |inputs| {
+            inputs.allow_run_unix_sockets = granted;
+        })?;
+        let prompt = chokepoint_prompt(&tree)?;
+        let node = monitor_node(&tree, "exit 0\n")?;
+        let _monitor = StopMonitor(monitor_pidfile(&tree));
+        let _short_tmp = ShortRunTmp(tree.path("run_root").join("tmp-path"));
+
+        let launch = prepare_launch_with(&inputs, &prompt, &srt_installation(&tree, node))?;
+
+        let tmp = launch.env.get("TMPDIR").context("TMPDIR is not set")?;
+        assert_eq!(launch.run_socket_root.as_ref(), granted.then_some(tmp));
+        assert_eq!(
+            Path::new(tmp).starts_with(tree.path("run_root")),
+            !granted,
+            "{name}: {tmp}"
+        );
+        assert!(launch.write_paths.contains(&PathBuf::from(tmp)), "{name}");
+    }
     Ok(())
 }
 

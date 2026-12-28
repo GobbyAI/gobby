@@ -94,8 +94,9 @@ impl<'a> ComposedPreparationOwner<'a> {
         self
     }
 
-    /// Supply the pane a local terminal hook binds once its peer is proven to sit in it.
+    /// Supply the pane a local terminal hook stores and binds once its peer is proven to sit in it.
     pub fn with_proven_pane(mut self, pane: &'a ProvenPane) -> Self {
+        self.sessions.attach_proven_pane(pane);
         self.proven_pane = Some(pane);
         self
     }

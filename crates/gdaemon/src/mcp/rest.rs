@@ -35,12 +35,10 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
 use serde_json::{Map, Value, json};
 
-use super::authority::{AuthorizedScope, EffectAuthority};
+use super::authority::{AuthorityClass, AuthorizedScope, EffectAuthority};
 use super::cancel::{CALL_ID_HEADER, CallEntry, Refused, Registry, RestEntryCall, Scope, Upstream};
 use super::compare;
-use super::compat_client::{
-    CallReq, CompatClient, CompatError, ContextReply, ContextReq, REQUEST_MAX_BYTES,
-};
+use super::compat_client::{CallReq, CompatClient, CompatError, REQUEST_MAX_BYTES};
 use super::confined_lists;
 use super::dispatch::{CallContext, CanonicalCall};
 use super::intercept::NativeTools;
@@ -55,6 +53,10 @@ use super::surface::{Read, read_capped_to, resend};
 use crate::front_door::request_path::{self, DecodedPath};
 use crate::front_door::{FrontDoorState, proxy};
 
+mod caller_context;
+pub use caller_context::ContextBarrier;
+use caller_context::{NoContext, resolve_context, resolve_operator_context};
+
 /// `GET /api/mcp/tools`.
 pub const TOOLS_PATH: &str = "/api/mcp/tools";
 /// `POST /api/mcp/tools/call`.
@@ -67,7 +69,7 @@ pub const SERVER_TOOLS_TEMPLATE: &str = "/api/mcp/{}/tools";
 pub const PER_TOOL_TEMPLATE: &str = "/api/mcp/{}/tools/{}";
 
 /// The header a wrapper marks its calls with, carrying its protocol version.
-const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
+pub(super) const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
 /// The header a CLI marks its internal calls with.
 const CLI_INTERNAL_HEADER: &str = "x-gobby-cli-internal";
 
@@ -541,63 +543,6 @@ fn read_call(body: &Map<String, Value>) -> Result<Option<RestCall>, &'static str
     }))
 }
 
-/// Why a REST request got no caller context.
-enum NoContext {
-    /// Python refused the caller, answered verbatim.
-    Refused(Box<Response<Body>>),
-    /// The endpoint gave no usable answer in time: the front door's typed unavailable.
-    Unavailable(Box<Response<Body>>),
-}
-
-/// A hold inside context resolution, for tests: awaited after the endpoint's context reply
-/// arrives and before it is read, so a request parked there has asked for its context once
-/// and holds no pair yet. A test installs it in the family context; production installs
-/// none.
-pub trait ContextBarrier: Send + Sync {
-    /// Resolves when the request may read its context reply.
-    fn hold_context(&self) -> BoxFut<'_, ()>;
-}
-
-/// The caller context the endpoint derives for a REST request with `arguments` and `body`.
-/// A context that times out or arrives malformed never relays the call: the call would
-/// then run under Python's route without the gateway's pass and fence. Nothing in a route
-/// runs until this resolves, the [`ContextBarrier`] included.
-async fn resolve_context(
-    state: &FrontDoorState,
-    client: &CompatClient,
-    parts: &Parts,
-    arguments: Value,
-    body: &Value,
-) -> Result<ContextReply, NoContext> {
-    let request = ContextReq {
-        surface: "rest".to_owned(),
-        arguments,
-        body: Some(body.clone()),
-        session_id: None,
-        project_id: None,
-    };
-    let reply = client.context(parts, request).await;
-    if let Some(barrier) = state.context.extension::<Arc<dyn ContextBarrier>>() {
-        barrier.hold_context().await;
-    }
-    match reply {
-        Ok(reply) => Ok(reply),
-        // The admission gate refused before any route ran: the gateway answers its own copy.
-        Err(error) if error.is_shutdown_refusal() => Err(NoContext::Refused(Box::new(
-            rest_shapes::shutdown_in_progress(),
-        ))),
-        Err(CompatError::Status(status, refusal)) if status < 500 => {
-            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            Err(NoContext::Refused(Box::new(rest_shapes::answer(
-                status, &refusal,
-            ))))
-        }
-        Err(_) => Err(NoContext::Unavailable(Box::new(
-            state.backend_unavailable(),
-        ))),
-    }
-}
-
 /// The endpoint request a call would send undecided, encoded.
 fn outbound(call: &RestCall, body: &Value, cli_internal: bool, timeout: Option<f64>) -> String {
     let request = CallReq {
@@ -710,6 +655,7 @@ async fn call(
             body,
             served,
             pass_runs,
+            wrapper: wrapper.is_some(),
             cli_internal,
             scope: scope.as_ref(),
             call_id,
@@ -751,6 +697,7 @@ struct CallRequest<'a> {
     body: Value,
     served: Served,
     pass_runs: bool,
+    wrapper: bool,
     cli_internal: bool,
     scope: Option<&'a Scope>,
     call_id: Option<&'a str>,
@@ -768,6 +715,7 @@ async fn dispatch_call(
         body,
         served,
         pass_runs,
+        wrapper,
         cli_internal,
         scope,
         call_id,
@@ -808,23 +756,43 @@ async fn dispatch_call(
     // checks alone (staging); the name they resolve, maybe a Native entry, is classified anew.
     let checked =
         !external && !per_tool && ready.tools.registry().tools(&rest.server).next().is_none();
-    // A Native or Compare call takes its caller context from the endpoint, pass or not.
     let contextual = external || backend != Backend::Proxy || pass_runs;
-    let reply = if contextual || checked {
+    let operator_store = (native || external)
+        .then(|| ready.tools.sessions().operator_store())
+        .flatten()
+        .filter(|_| {
+            matches!(
+                authority.class(),
+                AuthorityClass::Browser | AuthorityClass::ApiKey
+            )
+        });
+    let resolved = if let Some(store) = operator_store {
+        Some(
+            resolve_operator_context(
+                state,
+                store,
+                authority.class(),
+                parts,
+                wrapper,
+                ready.tools.machine(),
+            )
+            .await,
+        )
+    } else if contextual || checked {
         let arguments = Value::Object(rest.arguments.clone());
-        match resolve_context(state, ready.client, parts, arguments, &body).await {
-            Ok(reply) => Some(reply),
-            // A failed verdict-only ask leaves the call as it stands without one.
-            Err(_) if !contextual => None,
-            Err(NoContext::Refused(refusal)) => {
-                return Outcome::Answer(*refusal);
-            }
-            Err(NoContext::Unavailable(unavailable)) => {
-                return Outcome::ContextUnavailable(*unavailable);
-            }
-        }
+        Some(resolve_context(state, ready.client, parts, arguments, &body).await)
     } else {
         None
+    };
+    let reply = match resolved {
+        Some(Ok(reply)) => Some(reply),
+        // A failed verdict-only ask leaves the call as it stands without one.
+        Some(Err(_)) if !contextual => None,
+        Some(Err(NoContext::Refused(refusal))) => return Outcome::Answer(*refusal),
+        Some(Err(NoContext::Unavailable(unavailable))) => {
+            return Outcome::ContextUnavailable(*unavailable);
+        }
+        None => None,
     };
     if let Some(reply) = reply.as_ref().filter(|_| checked)
         && let Some(answer) =
@@ -835,8 +803,8 @@ async fn dispatch_call(
     let backend = rest.backend(ready.tools.table(), per_tool);
     let contextual = external || backend != Backend::Proxy || pass_runs;
     let mut context = if let Some(reply) = reply.filter(|_| contextual) {
-        // An unbound pass-running call is never dispatched natively: Python answers it. A
-        // Proxy call goes to the endpoint, behind which Python dispatches it anyway.
+        // The worker still runs policy for an unbound call. The native gateway policy
+        // requires a session, while unmarked direct REST can dispatch without that pass.
         if pass_runs && reply.session_id.is_none() && (external || backend != Backend::Proxy) {
             return Outcome::Relay;
         }

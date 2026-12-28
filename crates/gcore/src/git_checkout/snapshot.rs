@@ -10,7 +10,9 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use super::{Checkout, CheckoutIdentity};
+use sha2::{Digest as _, Sha256};
+
+use super::{Checkout, CheckoutIdentity, RemovalConfig};
 use crate::files_home::Identity;
 use crate::files_home::sys::{
     DIRECTORY_FLAGS, c_name, fstat, identity, kind, list_directory, open_at, stat_at,
@@ -29,6 +31,31 @@ const GITLINK: u32 = 0o160000;
 
 fn refused() -> io::Error {
     io::Error::from(ErrorKind::InvalidData)
+}
+
+pub(super) fn removal_config(expected: &CheckoutIdentity) -> io::Result<RemovalConfig> {
+    let path = expected.root_path();
+    let root = crate::held_directory::open(path)?;
+    let (marker, metadata) = checkout_metadata(path, &root)?;
+    if &metadata.observation(path, &root, &marker)? != expected || has_grafts(&metadata.common)? {
+        return Err(refused());
+    }
+    let common = read_capped(&metadata.common, c"config", CONFIG_CAP)?;
+    let worktree = optional(&metadata.own, c"config.worktree", CONFIG_CAP)?;
+    reject_executable_config(&common)?;
+    Carried::parse(&common)?;
+    if let Some(config) = &worktree {
+        reject_executable_config(config)?;
+        Carried::parse(config)?;
+    }
+    metadata.recheck(&root, &marker)?;
+    if !crate::held_directory::still_names(path, &root) {
+        return Err(refused());
+    }
+    Ok(RemovalConfig {
+        common: Sha256::digest(common).into(),
+        worktree: worktree.map(|bytes| Sha256::digest(bytes).into()),
+    })
 }
 
 /// Verifies the checkout at `root_path` and writes its snapshot.

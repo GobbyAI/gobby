@@ -448,6 +448,7 @@ impl TerminalLease {
     /// daemon calls this after it retires the lease, because the disconnect hooks
     /// that follow no longer find it.
     pub async fn settle(&self) {
+        self.stop_turn_observer();
         for attachment in self.registry.close_admission().await {
             let _ = self.registry.finalize_shutdown(attachment).await;
         }

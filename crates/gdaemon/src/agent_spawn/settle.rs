@@ -38,11 +38,6 @@ pub(super) async fn started(
     }
     let seats = SessionVariableTransfer::new([attempt.actor, parent, child]);
     tx.acquire_lock(&seats).await?;
-    tx.query(
-        "SELECT id FROM sessions WHERE id = ANY($1) ORDER BY id FOR UPDATE",
-        &[&seats.session_ids()],
-    )
-    .await?;
     if tx
         .query_opt(
             "SELECT id FROM inter_session_messages WHERE id = $1",
@@ -83,6 +78,12 @@ pub(super) async fn started(
             "launch placement is no longer owned"
         );
     }
+    // Match SessionEnd: the run and any terminal lock precede the seat rows.
+    tx.query(
+        "SELECT id FROM sessions WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        &[&seats.session_ids()],
+    )
+    .await?;
     let updated = tx
         .execute(
             "UPDATE sessions SET status = 'active', updated_at = now()
@@ -153,11 +154,6 @@ pub(super) async fn failed(
     let child = id.child_session_id;
     tx.acquire_lock(&SessionVariableTransfer::new([child]))
         .await?;
-    tx.query_opt(
-        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
-        &[&child],
-    )
-    .await?;
     if let Some(recovered) = recovered_terminal
         && !lock_recovered_terminal(tx, attempt, recovered, None).await?
     {
@@ -167,7 +163,8 @@ pub(super) async fn failed(
         .query_opt(
             "UPDATE agent_runs SET status = $4, error = $5, completed_at = now(), updated_at = now(),
              resume_metadata_json = CASE WHEN $6 THEN COALESCE(resume_metadata_json, '{}'::jsonb)
-                 || '{\"native_spawn_phase\":\"retire\"}'::jsonb ELSE resume_metadata_json END
+                 || '{\"native_spawn_phase\":\"retire\",\"native_spawn_stop_completion\":true}'::jsonb
+                 ELSE resume_metadata_json END
          WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
            AND terminal_id IS NOT DISTINCT FROM $7
            AND status IN ('pending', 'running') AND ($4 <> 'cancelled' OR status = 'pending')
@@ -187,6 +184,11 @@ pub(super) async fn failed(
             rollback_owned(tx, placement, &terminal).await?;
         }
     }
+    tx.query_opt(
+        "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+        &[&child],
+    )
+    .await?;
     release_failed_seat(tx, attempt, started).await?;
     if !retire_grant {
         clear_dispatch_mutex_by_run_in(tx, run).await?;

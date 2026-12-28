@@ -92,7 +92,11 @@ fn unexpected<'a, T>() -> BoxFut<'a, anyhow::Result<T>> {
 }
 
 impl TurnComposer for Recorder {
-    fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+    fn submitted<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         unexpected()
     }
 
@@ -108,7 +112,11 @@ impl TurnComposer for Recorder {
         Box::pin(async { Ok(()) })
     }
 
-    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+    fn clear_submit<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         unexpected()
     }
 
@@ -300,6 +308,7 @@ fn handles(pool: Arc<Pool>, home: PathBuf, user_home: PathBuf) -> LaneHandles {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         transcripts: Arc::new(
             TranscriptHost::new(Arc::clone(&pool), home.clone()).with_user_home(user_home.clone()),
         ),
@@ -371,6 +380,7 @@ impl Fixture {
             status: worker.status.clone(),
             processor: Arc::clone(&worker.processor),
             terminal: Arc::clone(&worker.terminal),
+            attached_speech: worker.attached_speech.clone(),
             resume_wake: Arc::new(resume),
         };
         Ok(ports(Arc::new(runtime), EXTERNAL))

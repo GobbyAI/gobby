@@ -278,6 +278,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `cron.enabled` | `boolean` | `true` | — | live | public | Enable the cron scheduler |
 | `cron.max_concurrent_jobs` | `integer` | `5` | — | live | public | Maximum number of concurrently running cron jobs |
 | `cron.running_timeout_seconds` | `integer` | `1440` | — | live | public | Maximum duration for bounded cron actions |
+| `cron.shell_pipe_drain_grace_ms` | `integer` | `50` | ≥ `0`, ≤ `250` | live | public | Maximum milliseconds to wait for native shell output to close after stopping |
 | `cron.stale_run_grace_seconds` | `integer` | `120` | — | live | public | Additional grace before running cron records are considered stale |
 
 ### daemon_health_check_interval
@@ -360,7 +361,9 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.codex_window_screen_lines` | `integer` | `400` | > `0`, ≤ `10000` | live | public | Lines read from the end of each pane while the daemon looks for a Codex window code. Python does not read it. |
 | `hooks.codex_window_search_seconds` | `number` | `2.0` | > `0`, ≤ `10` | live | public | Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it. |
 | `hooks.compact_ghost_wait_seconds` | `number` | `5.0` | > `0`, ≤ `10` | live | public | Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it. |
+| `hooks.composer_submit_wait_seconds` | `number` | `120.0` | > `0`, ≤ `600` | live | public | Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item. |
 | `hooks.grok_pending_message_selection` | `integer` | `16` | > `0` | live | public | Maximum pending inter-session messages considered for one Native Grok briefing. |
+| `hooks.hold_answer_margin_seconds` | `number` | `30.0` | > `0`, ≤ `300` | live | public | Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install. |
 | `hooks.inline_mcp_credential_ttl_seconds` | `integer` | `30` | ≥ `1`, ≤ `60` | live | public | Lifetime in seconds of a per-call credential for inline MCP compatibility. |
 | `hooks.inline_mcp_shared_timeout_seconds` | `number` | `30.0` | > `0`, ≤ `120` | live | public | Timeout in seconds for a shared inline MCP execution. |
 | `hooks.inline_mcp_wait_seconds` | `number` | `10.0` | > `0`, ≤ `30` | live | public | Maximum hook wait for an inline MCP call, capped by the effect's limit. |
@@ -567,6 +570,12 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `provider_capabilities.refresh_enabled` | `boolean` | `true` | — | restart_required | public | Refresh provider capability catalogs at daemon start and every 24 hours. Each refresh launches the installed provider CLIs. |
 
+### python_worker
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `python_worker.queue_capacity` | `integer` | `4` | ≥ `1`, ≤ `64` | restart_required | public | Calls that can wait for the Python worker, from 1 to 64. The worker serves one call at a time, so a longer queue adds waiting. |
+
 ### recommend_tools
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
@@ -695,6 +704,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `terminal_host.binary_path` | `string or null` | `null` | — or null | live | public | Optional absolute gterm binary path. None uses resolve_native_bin. |
 | `terminal_host.commit_deadline_ms` | `integer` | `30000` | ≥ `1000` | live | public | Maximum wait for a prepared child to cross the exec-status barrier. |
+| `terminal_host.composer_ledger_save_interval_seconds` | `number` | `1.0` | ≥ `0.1`, ≤ `30` | restart_required | public | Seconds between native composer ledger save attempts. |
 | `terminal_host.enabled` | `boolean` | `true` | — | live | public | Enable gterm host supervision for native terminals. |
 | `terminal_host.frame_attach_ack_timeout_seconds` | `number` | `5.0` | > `0` | live | public | Maximum wait for the host to acknowledge a frame attachment. |
 | `terminal_host.health_interval_seconds` | `number` | `5.0` | > `0` | live | public | Seconds between control ping health checks. |

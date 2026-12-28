@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{SchemaIdentityContract, SchemaRunner};
-use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
+use gobby_test_support::hub_guard::database_url_for_tests;
 use postgres::config::Host;
 
 use super::CountingPgConnector;
@@ -25,17 +25,9 @@ const RECEIPTS_READ: &[u8] = b"SELECT version, filename, checksum FROM";
 /// The statement the head check sends first.
 const HEAD_READ: &[u8] = b"SELECT tablename FROM pg_tables";
 
-/// The test hub from `DATABASE_URL`, or `None` after printing a skip line.
-#[allow(clippy::print_stderr)]
+/// The test hub from `DATABASE_URL`. Always `Some`: a missing or refused hub panics.
 pub(super) fn test_database_url() -> Option<String> {
-    match database_url_with_env(&|name| std::env::var(name).ok()) {
-        Ok(url) => Some(url),
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            None
-        }
-        Err(error) => panic!("{error}"),
-    }
+    Some(database_url_for_tests().unwrap_or_else(|error| panic!("{error}")))
 }
 
 /// Forwards each accepted connection to the hub and cuts the first `limit` connections whose

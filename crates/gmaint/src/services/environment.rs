@@ -111,9 +111,9 @@ impl ComposeRuntime {
 /// The fields of `bootstrap.yaml` that the services need.
 pub(super) struct Bootstrap {
     pub(super) datastore_mode: DatastoreMode,
-    files_home: Option<String>,
+    pub(super) files_home: Option<String>,
     bind_address: String,
-    database_url: Option<String>,
+    pub(super) database_url: Option<String>,
 }
 
 impl Bootstrap {
@@ -134,9 +134,13 @@ impl Bootstrap {
         require_private(&metadata)?;
         let text = fs::read_to_string(&path)
             .map_err(|error| format!("cannot read bootstrap.yaml: {error}"))?;
+        Self::parse(&text)
+    }
+
+    pub(super) fn parse(text: &str) -> Result<Self, String> {
         // The parser's message could quote the file, and the file holds a password.
         let document: serde_yaml::Value =
-            serde_yaml::from_str(&text).map_err(|_| "bootstrap.yaml is not valid YAML")?;
+            serde_yaml::from_str(text).map_err(|_| "bootstrap.yaml is not valid YAML")?;
         let bind_address = match document.get("services_bind_address") {
             None => "127.0.0.1",
             Some(value) => value
@@ -145,8 +149,8 @@ impl Bootstrap {
         };
         // This parser's texts are fixed once the YAML is valid. The next one's can quote a key
         // or an address of the file.
-        let view = parse_files_home_view(&text).map_err(|error| error.to_string())?;
-        let hub = parse_hub_database_bootstrap(&text)
+        let view = parse_files_home_view(text).map_err(|error| error.to_string())?;
+        let hub = parse_hub_database_bootstrap(text)
             .map_err(|_| "a database, daemon address or front_door field is invalid")?;
         Ok(Self {
             datastore_mode: view.datastore_mode,
@@ -211,12 +215,7 @@ pub async fn resolve(
                 "Qdrant config is required; {QDRANT_URL} must be set by `gobby install`"
             ));
         }
-        let http = port(&settings, QDRANT_PORT, 6333)?;
-        let grpc = http
-            .checked_add(1)
-            .ok_or_else(|| "GOBBY_QDRANT_GRPC_PORT must be between 1 and 65535".to_owned())?;
-        runtime.set("GOBBY_QDRANT_HTTP_PORT", http.to_string())?;
-        runtime.set("GOBBY_QDRANT_GRPC_PORT", grpc.to_string())?;
+        set_qdrant_ports(&mut runtime, port(&settings, QDRANT_PORT, 6333)?)?;
     }
     if falkor {
         let host = match settings.get(FALKOR_HOST) {
@@ -249,19 +248,50 @@ pub async fn resolve(
     Ok(runtime)
 }
 
+pub(super) fn resolve_qdrant_install(
+    bootstrap: &Bootstrap,
+    path: &Path,
+    assets: &Path,
+    port: u16,
+) -> Result<ComposeRuntime, String> {
+    let mut runtime = postgres_runtime(bootstrap, path, assets)?;
+    runtime.profiles = vec![Profile::Qdrant];
+    set_qdrant_ports(&mut runtime, port)?;
+    Ok(runtime)
+}
+
+fn set_qdrant_ports(runtime: &mut ComposeRuntime, http: u16) -> Result<(), String> {
+    let grpc = http
+        .checked_add(1)
+        .ok_or_else(|| "GOBBY_QDRANT_GRPC_PORT must be between 1 and 65535".to_owned())?;
+    runtime.set("GOBBY_QDRANT_HTTP_PORT", http.to_string())?;
+    runtime.set("GOBBY_QDRANT_GRPC_PORT", grpc.to_string())
+}
+
 /// The variables that every compose run needs, without the hub: compose fills in the whole file
 /// whatever the profiles are.
 pub fn resolve_postgres(home: &Path, assets: &Path) -> Result<ComposeRuntime, String> {
     let path = home.join("bootstrap.yaml");
     let bootstrap =
         Bootstrap::read(home).map_err(|error| format!("Invalid {}: {error}", path.display()))?;
+    postgres_runtime(&bootstrap, &path, assets)
+}
+
+pub(super) fn postgres_runtime(
+    bootstrap: &Bootstrap,
+    path: &Path,
+    assets: &Path,
+) -> Result<ComposeRuntime, String> {
     if bootstrap.datastore_mode == DatastoreMode::Remote {
         return Err(
             "this machine is in datastore_mode: remote; compose management runs on the hub".into(),
         );
     }
-    let files_home = bootstrap.files_home.ok_or("files_home is not configured")?;
-    let database_url = bootstrap.database_url.ok_or_else(|| {
+    let files_home = bootstrap
+        .files_home
+        .as_deref()
+        .ok_or("files_home is not configured")?;
+    let database_url = bootstrap.database_url.as_deref().ok_or_else(|| {
         format!(
             "{} must define a PostgreSQL database_url for managed services",
             path.display()
@@ -273,11 +303,11 @@ pub fn resolve_postgres(home: &Path, assets: &Path) -> Result<ComposeRuntime, St
         profiles: vec![Profile::Postgres],
         passwords: Vec::new(),
     };
-    set_postgres(&mut runtime, &database_url)?;
+    set_postgres(&mut runtime, database_url)?;
     set_pg_search(&mut runtime, assets)?;
     runtime.environment.insert(
         "GOBBY_SERVICES_BIND_ADDRESS".into(),
-        bootstrap.bind_address.into(),
+        bootstrap.bind_address.as_str().into(),
     );
     runtime.set("GOBBY_FILES_HOME", files_home)?;
     Ok(runtime)

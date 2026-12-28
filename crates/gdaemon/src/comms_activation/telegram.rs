@@ -1,18 +1,15 @@
-//! Dormant native Telegram question, decision and chat services.
+//! Dormant native Telegram question and decision services.
 
-mod decision_callbacks;
-mod sender_label;
+pub(super) mod decision_callbacks;
+pub(super) mod sender_label;
 
 use std::sync::Arc;
 
-use gobby_chat::{caller_turn::CallerTurn, ws_heartbeat::ChatRuntime};
 use gobby_comms::adapter::AdapterError;
 use gobby_comms::attachments::{BindingComms, BindingError, BindingSession, ConversationBindings};
 use gobby_comms::decision_store::HubDecisionStore;
-use gobby_comms::inbound::InboundCall;
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::outbound::SessionFacts;
-use gobby_comms::polling::SinkError;
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
 use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_decisions::{
@@ -20,8 +17,6 @@ use gobby_comms::telegram_decisions::{
     KeyboardEdit, StoredEdit, edit_keyboard_for_source,
 };
 use gobby_comms::telegram_questions::QuestionComms;
-use gobby_core::admission::Caller;
-use gobby_core::family::websocket::WsSender;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -31,133 +26,11 @@ use super::outbound::{NativeSend, NativeSendParts, Outgoing, Unsent};
 
 const TELEGRAM: &str = "telegram";
 
-/// Looks up the chat authority for an admitted Telegram sender.
-pub trait TelegramChatPolicy: Send + Sync {
-    fn caller<'a>(
-        &'a self,
-        channel: Uuid,
-        sender: &'a str,
-        conversation: &'a str,
-    ) -> InboundCall<'a, Option<Caller>>;
-}
-
-/// The trusted policy, chat runtime and response sink supplied by the owner.
-pub struct TelegramChatInputs {
-    pub policy: Arc<dyn TelegramChatPolicy>,
-    pub runtime: Arc<ChatRuntime>,
-    pub output: Arc<dyn WsSender>,
-}
-
-pub(super) struct TelegramChatAction {
-    inputs: TelegramChatInputs,
-    pool: Arc<Pool>,
-}
-
-impl TelegramChatAction {
-    pub(super) fn new(inputs: TelegramChatInputs, pool: Arc<Pool>) -> Self {
-        Self { inputs, pool }
-    }
-
-    pub(super) fn dispatch<'a>(
-        &'a self,
-        channel: &'a ChannelConfig,
-        message: &'a CommsMessage,
-    ) -> InboundCall<'a, bool> {
-        Box::pin(async move {
-            let Some((caller, destination)) = self.admitted(channel, message).await? else {
-                return Ok(false);
-            };
-            let conversation_id = format!("{}:{destination}", channel.id);
-            let runtime = &self.inputs.runtime;
-            let result = if matches!(message.content.trim(), "/new" | "/reset") {
-                runtime
-                    .reset_caller_conversation(&caller, &conversation_id)
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| ())
-            } else {
-                let (provider, model) =
-                    runtime.resolve_caller_binding(&caller, &conversation_id, None, None, None);
-                runtime
-                    .run_caller_turn(
-                        &caller,
-                        CallerTurn {
-                            conversation_id,
-                            request_id: message.id.to_string(),
-                            content: message.content.clone(),
-                            provider: Some(provider),
-                            model,
-                            project_id: None,
-                        },
-                        Arc::clone(&self.inputs.output),
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| ())
-            };
-            if result.is_err() {
-                tracing::warn!(message_id = %message.id, "Telegram chat action refused or failed");
-            }
-            Ok(true)
-        })
-    }
-
-    /// The chat authority and destination of a message the chat takes; `None` for any other.
-    async fn admitted<'a>(
-        &self,
-        channel: &ChannelConfig,
-        message: &'a CommsMessage,
-    ) -> Result<Option<(Caller, &'a str)>, SinkError> {
-        if !enabled_telegram(channel)
-            || channel.id != message.channel_id
-            || message.direction != Direction::Inbound
-            || message.content_type != "text"
-            || message
-                .metadata_json
-                .get("conversation_type")
-                .and_then(Value::as_str)
-                != Some("private")
-        {
-            return Ok(None);
-        }
-        let (Some(identity), Some(destination)) = (
-            message.identity_id,
-            message
-                .metadata_json
-                .get("platform_destination")
-                .and_then(Value::as_str),
-        ) else {
-            return Ok(None);
-        };
-        let Some(sender) = self.sender(channel.id, identity).await? else {
-            return Ok(None);
-        };
-        let caller = self
-            .inputs
-            .policy
-            .caller(channel.id, &sender, destination)
-            .await?;
-        Ok(caller.map(|caller| (caller, destination)))
-    }
-
-    async fn sender(&self, channel: Uuid, identity: Uuid) -> Result<Option<String>, StoreError> {
-        let client = self.pool.get().await?;
-        let row = client
-            .query_opt(
-                "SELECT external_user_id FROM comms_identities WHERE id = $1 AND channel_id = $2",
-                &[&identity, &channel],
-            )
-            .await?;
-        Ok(row.map(|row| row.try_get("external_user_id")).transpose()?)
-    }
-}
-
 pub(super) struct TelegramComms {
     publisher: Arc<TelegramPublisher>,
     decisions: Arc<dyn DecisionStore>,
     locks: Arc<DecisionLocks>,
     context: Option<DecisionContext>,
-    chat: Option<TelegramChatAction>,
     sender: NativeSend,
 }
 
@@ -214,7 +87,6 @@ impl TelegramComms {
         machine_id: Uuid,
         view: Arc<dyn ActiveChannels>,
         sender: NativeSend,
-        chat: Option<TelegramChatInputs>,
         context: Option<DecisionContext>,
         locks: Arc<DecisionLocks>,
     ) -> Self {
@@ -222,7 +94,6 @@ impl TelegramComms {
             .as_ref()
             .map(|context| Arc::clone(&context.store))
             .unwrap_or_else(|| Arc::new(HubDecisionStore::new(Arc::clone(&pool), Uuid::nil())));
-        let chat = chat.map(|chat| TelegramChatAction::new(chat, Arc::clone(&pool)));
         Self {
             decisions,
             publisher: Arc::new(TelegramPublisher {
@@ -233,34 +104,12 @@ impl TelegramComms {
             }),
             locks,
             context,
-            chat,
             sender,
         }
     }
 
     pub(super) fn publisher(&self) -> &dyn DecisionPublisher {
         self.publisher.as_ref()
-    }
-
-    pub(super) fn dispatch_chat<'a>(
-        &'a self,
-        channel: &'a ChannelConfig,
-        message: &'a CommsMessage,
-    ) -> InboundCall<'a, bool> {
-        match &self.chat {
-            Some(chat) => chat.dispatch(channel, message),
-            None => Box::pin(async { Ok(false) }),
-        }
-    }
-
-    /// Whether [`Self::dispatch_chat`] would take the message. A failed check is `false`, so
-    /// the sender is told that nobody has it.
-    pub(super) async fn will_chat(&self, message: &CommsMessage) -> bool {
-        let (Some(chat), Some(active)) = (&self.chat, self.publisher.select(message.channel_id))
-        else {
-            return false;
-        };
-        matches!(chat.admitted(&active.config, message).await, Ok(Some(_)))
     }
 
     async fn bindings(&self, channel_id: Uuid) -> Result<ConversationBindings, StoreError> {

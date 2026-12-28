@@ -54,7 +54,7 @@ from gobby.sessions.transcript_renderer import (
     render_incremental,
 )
 from gobby.sessions.transcripts import get_parser
-from gobby.sessions.transcripts.base import ParsedMessage, RawLine
+from gobby.sessions.transcripts.base import ParsedToolEvent, RawLine
 
 if TYPE_CHECKING:
     from gobby.sessions.transcript_index import GroupBoundary, TranscriptIndex
@@ -373,7 +373,7 @@ def render_window(
 
     for event in parser.iter_parse_events(tracked, start_index=resume_boundary.parsed_index_start):
         for record in normalize_transcript_records(event.records, source):
-            if not isinstance(record, ParsedMessage):
+            if isinstance(record, ParsedToolEvent):
                 continue
             done, state = render_incremental(
                 [record],

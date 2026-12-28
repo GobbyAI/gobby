@@ -330,6 +330,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {
@@ -652,6 +653,7 @@
           "codex_window_screen_lines": 400,
           "codex_window_search_seconds": 2.0,
           "compact_ghost_wait_seconds": 5.0,
+          "composer_submit_wait_seconds": 120.0,
           "grok_pending_message_selection": 16,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
@@ -661,7 +663,9 @@
           "pre_dispatch_error_deadline_ms": 5000,
           "pre_dispatch_error_queue_capacity": 256,
           "pre_dispatch_error_writers": 4,
-          "provider_timeout": 120
+          "provider_timeout": 120,
+          "terminal_probe_max_threads": 4,
+          "terminal_probe_timeout_ms": 100
         },
         "import_mcp_server": {
           "candidates": [
@@ -855,6 +859,9 @@
         },
         "provider_capabilities": {
           "refresh_enabled": false
+        },
+        "python_worker": {
+          "queue_capacity": 4
         },
         "recommend_tools": {
           "candidates": [
@@ -1526,6 +1533,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {
@@ -1848,6 +1856,7 @@
           "codex_window_screen_lines": 400,
           "codex_window_search_seconds": 2.0,
           "compact_ghost_wait_seconds": 5.0,
+          "composer_submit_wait_seconds": 120.0,
           "grok_pending_message_selection": 16,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
@@ -1857,7 +1866,9 @@
           "pre_dispatch_error_deadline_ms": 5000,
           "pre_dispatch_error_queue_capacity": 256,
           "pre_dispatch_error_writers": 4,
-          "provider_timeout": 120
+          "provider_timeout": 120,
+          "terminal_probe_max_threads": 4,
+          "terminal_probe_timeout_ms": 100
         },
         "import_mcp_server": {
           "candidates": [
@@ -2051,6 +2062,9 @@
         },
         "provider_capabilities": {
           "refresh_enabled": false
+        },
+        "python_worker": {
+          "queue_capacity": 4
         },
         "recommend_tools": {
           "candidates": [

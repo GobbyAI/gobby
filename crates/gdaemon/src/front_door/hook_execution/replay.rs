@@ -8,8 +8,9 @@ use std::sync::{
 
 use anyhow::Context as _;
 use gobby_core::{
+    checkout_admission,
     hook_ledger::{EpochScope, Ledger},
-    postgres_pool::{FenceCapture, Pool},
+    postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
     route_family::BoxFut,
 };
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome, AdmittedDelivery};
@@ -55,13 +56,25 @@ tokio::task_local! {
 struct ReplayContext {
     deadline: std::time::Instant,
     binding: Option<(Uuid, HookMutationScope)>,
+    spool_key: String,
     report: Arc<ReplayReport>,
 }
 
 #[derive(Default)]
 struct ReplayReport {
+    archive: OnceLock<&'static str>,
     binding_changed: AtomicBool,
     adapter_succeeded: AtomicBool,
+}
+
+pub(crate) fn replay_spool_key() -> Option<String> {
+    DETACHED_REPLAY
+        .try_with(|context| context.spool_key.clone())
+        .ok()
+}
+
+pub(crate) fn archive_replay_end(reason: &'static str) {
+    let _ = DETACHED_REPLAY.try_with(|context| context.report.archive.set(reason));
 }
 
 pub(crate) fn replay_binding_changed() {
@@ -135,6 +148,7 @@ impl InboxReplay {
     ) -> DispatchOutcome {
         let report = Arc::<ReplayReport>::default();
         let adapter_report = Arc::clone(&report);
+        let spool_key = envelope_id.to_owned();
         let capture =
             FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
         let outcome = capture
@@ -155,6 +169,7 @@ impl InboxReplay {
                         let context = ReplayContext {
                             deadline: delivery.deadline,
                             binding: binding.mutation_scope(),
+                            spool_key,
                             report: Arc::clone(&adapter_report),
                         };
                         let result = DETACHED_REPLAY
@@ -170,7 +185,9 @@ impl InboxReplay {
                                 .binding_changed
                                 .store(true, Ordering::Relaxed);
                         }
-                        if adapter_report.binding_changed.load(Ordering::Relaxed) {
+                        if let Some(&code) = adapter_report.archive.get() {
+                            Err(AdapterExecutionError::Forbidden { code })
+                        } else if adapter_report.binding_changed.load(Ordering::Relaxed) {
                             Err(AdapterExecutionError::Forbidden {
                                 code: BINDING_CHANGED,
                             })
@@ -196,6 +213,9 @@ impl InboxReplay {
             ReplayOutcome::Duplicate => DispatchOutcome::Duplicate,
             ReplayOutcome::AdapterTimeout => DispatchOutcome::AdapterTimeout,
             ReplayOutcome::MachineMismatch => DispatchOutcome::MachineMismatch,
+            ReplayOutcome::Failed if report.archive.get().is_some() => DispatchOutcome::Archived(
+                report.archive.get().copied().unwrap_or("superseded_hook"),
+            ),
             ReplayOutcome::Failed if report.binding_changed.load(Ordering::Relaxed) => {
                 DispatchOutcome::BindingChanged
             }
@@ -221,6 +241,42 @@ impl Detached {
 }
 
 impl ReplayDispatch for InboxReplay {
+    fn recover_end(
+        &self,
+        pending: crate::hook_inbox_drain::session_end::PendingEnd,
+    ) -> BoxFut<'_, DispatchOutcome> {
+        Box::pin(async move {
+            let Some(execution) = self.execution.get().and_then(Weak::upgrade) else {
+                return DispatchOutcome::Failed;
+            };
+            let Some(door) = execution.door() else {
+                return DispatchOutcome::Failed;
+            };
+            #[cfg(not(test))]
+            let budget = BARRIER_BUDGET;
+            #[cfg(test)]
+            let budget = self.test_budget;
+            let deadline = tokio::time::Instant::now() + budget;
+            let session = pending.session.to_string();
+            let Some(_admission) = self
+                .door
+                .admission()
+                .acquire(&session, budget, deadline)
+                .await
+            else {
+                return DispatchOutcome::Duplicate;
+            };
+            let capture =
+                FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
+            tokio::time::timeout_at(
+                deadline,
+                capture.scope(door.lanes.recover_pending_session_end(pending)),
+            )
+            .await
+            .unwrap_or(DispatchOutcome::Failed)
+        })
+    }
+
     fn dispatch<'a>(
         &'a self,
         envelope_id: &'a str,
@@ -335,6 +391,107 @@ pub(super) async fn event_row(
             code: BINDING_CHANGED,
         })
     }
+}
+
+enum CheckoutStart {
+    Unregistered,
+    Bound,
+    Refused,
+}
+
+pub(super) async fn admit_replayed_start(
+    pool: &Pool,
+    home: &std::path::Path,
+    row: &SessionRow,
+    envelope: &gobby_ingress::envelope::Envelope,
+) -> Result<(), AdapterExecutionError> {
+    let session_start =
+        gobby_ingress::adapters::capabilities::provider_capabilities(&envelope.source)
+            .and_then(|capabilities| capabilities.get_hook(&envelope.hook_type))
+            .is_some_and(|hook| hook.event_type == HookEventType::SessionStart.as_str());
+    if session_start
+        && let Some(path) = envelope.input_data["cwd"]
+            .as_str()
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .or(row.workspace_path.as_deref())
+    {
+        let checkout = pool
+            .transaction(None, async |tx| check_replayed_binding(tx, row, path).await)
+            .await
+            .map_err(|_| unavailable("checkout admission deferred for replay"))?;
+        if matches!(checkout, CheckoutStart::Refused) {
+            return Err(AdapterExecutionError::Failed {
+                message: "Managed checkout session is no longer bound for replay".to_owned(),
+            });
+        }
+        if matches!(checkout, CheckoutStart::Unregistered) {
+            let home = home.to_owned();
+            let path = std::path::PathBuf::from(path);
+            let managed = tokio::task::spawn_blocking(move || {
+                use gobby_core::deployment::resolve_user_path;
+
+                let root = resolve_user_path(&home);
+                let path = resolve_user_path(&path);
+                path.starts_with(root.join("worktrees")) || path.starts_with(root.join("clones"))
+            })
+            .await
+            .map_err(|_| unavailable("checkout admission deferred for replay"))?;
+            if managed {
+                return Err(AdapterExecutionError::Failed {
+                    message: "Managed checkout has no registration for replay".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn check_replayed_binding(
+    tx: &Transaction<'_>,
+    row: &SessionRow,
+    path: &str,
+) -> Result<CheckoutStart, checkout_admission::Error> {
+    use checkout_admission::Error;
+
+    let previously_bound = row.workspace_path.as_deref();
+    let Some(admitted) = checkout_admission::admit_matching_path(
+        tx,
+        row.machine_id,
+        row.project_id,
+        path,
+        previously_bound,
+    )
+    .await?
+    else {
+        return Ok(CheckoutStart::Unregistered);
+    };
+    // The no-op start writes no registration. Read the current session under the admission key.
+    let binding = tx
+        .query_opt(
+            "SELECT workspace_path, status FROM sessions
+             WHERE id=$1 AND machine_id=$2 AND project_id=$3 FOR SHARE",
+            &[&row.id, &row.machine_id, &row.project_id],
+        )
+        .await?
+        .ok_or(Error::Stale)?;
+    let status: Option<&str> = binding.try_get(1).map_err(TransactionError::from)?;
+    if status.is_some_and(|status| gobby_sessions::lineage::TERMINAL_STATUSES.contains(&status)) {
+        return Ok(CheckoutStart::Refused);
+    }
+    let bound = binding
+        .try_get::<_, Option<&str>>(0)
+        .map_err(TransactionError::from)?
+        .ok_or(Error::Stale)?;
+    if Some(bound) != previously_bound {
+        return Err(Error::Stale);
+    }
+    if !admitted.matches_path {
+        return Ok(CheckoutStart::Refused);
+    }
+    if !checkout_admission::occupied_by_session(tx, row.machine_id, row.id, bound).await? {
+        return Err(Error::Stale);
+    }
+    Ok(CheckoutStart::Bound)
 }
 
 pub(super) async fn prepare_receipt(
@@ -502,29 +659,39 @@ impl HookExecution {
         let completion = self
             .context
             .extension::<std::sync::Arc<dyn gobby_agents::runs::completion::CompletionDelivery>>();
-        let dispatched = door
-            .lanes
-            .dispatch(
-                DoorPass {
-                    delivery: binding.delivery,
-                    skipped_begin: &skipped_begin,
-                    manager: &door.manager,
-                    pass: binding.pass,
-                    rows: binding.rows,
-                    project,
-                    row: row.as_ref(),
-                    adopts: row.is_none()
-                        && binding.header.is_none()
-                        && binding.scope == EpochScope::Local,
-                    picked: &picked,
-                    agent: binding.agent,
-                    matches_no_row: binding.matches_no_row,
-                    scope: binding.scope,
-                    deadline: binding.deadline,
-                    completion: completion.as_deref().map(AsRef::as_ref),
-                },
-                event,
-                admission,
+        let end_proof = crate::hook_session_end::durable::EndProof {
+            progress: self
+                .context
+                .extension::<crate::startup::progress::StartupProgress>(),
+            host: self
+                .context
+                .extension::<crate::periodic::unhealthy_agents::SweepHost>(),
+        };
+        let dispatched = crate::hook_session_end::durable::END_PROOF
+            .scope(
+                end_proof,
+                door.lanes.dispatch(
+                    DoorPass {
+                        delivery: binding.delivery,
+                        skipped_begin: &skipped_begin,
+                        manager: &door.manager,
+                        pass: binding.pass,
+                        rows: binding.rows,
+                        project,
+                        row: row.as_ref(),
+                        adopts: row.is_none()
+                            && binding.header.is_none()
+                            && binding.scope == EpochScope::Local,
+                        picked: &picked,
+                        agent: binding.agent,
+                        matches_no_row: binding.matches_no_row,
+                        scope: binding.scope,
+                        deadline: binding.deadline,
+                        completion: completion.as_deref().map(AsRef::as_ref),
+                    },
+                    event,
+                    admission,
+                ),
             )
             .await;
         if DETACHED_REPLAY

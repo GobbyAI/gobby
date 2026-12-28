@@ -153,7 +153,7 @@ fn done<'a>() -> BoxFut<'a, Result<()>> {
 }
 
 impl TurnComposer for Turns {
-    fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, Result<()>> {
+    fn submitted<'a>(&'a self, _: WakeBinding<'a>, _: DateTime<Utc>) -> BoxFut<'a, Result<()>> {
         done()
     }
 
@@ -165,7 +165,7 @@ impl TurnComposer for Turns {
         done()
     }
 
-    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, Result<()>> {
+    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>, _: DateTime<Utc>) -> BoxFut<'a, Result<()>> {
         done()
     }
 
@@ -568,19 +568,57 @@ fn a_git_operation_begins_and_finishes_through_the_door() -> Result<()> {
 /// live is blocked and names that task; an edit of a free path is allowed and bound.
 #[test]
 fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
-    for (name, held) in [("held.rs", true), ("free.rs", false)] {
+    for (name, bound, owner_has_worktree) in [
+        ("held.rs", false, false),
+        ("free.rs", true, true),
+        ("held.rs", true, true),
+        ("held.rs", true, false),
+    ] {
         let claimed = Claimed::new("claude")?;
-        connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        let mut hub = connect_readwrite_without_grant(claimed.hub.database.url())?;
+        hub.execute(
             "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
              VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
             &[&OTHER_TASK, &PROJECT, &SESSION],
         )?;
+        if !bound {
+            hub.execute(
+                "DELETE FROM worktrees WHERE worktree_path = $1",
+                &[&claimed.root],
+            )?;
+        }
+        let owner_worktree = tempfile::tempdir()?;
+        let owner_path = owner_worktree.path().canonicalize()?;
+        let owner_path = owner_path.to_str().context("owner worktree path")?;
+        if owner_has_worktree {
+            hub.execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path,
+                                        task_id, status)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, 'other', $3,
+                         $4::text::uuid, 'active')",
+                &[&PROJECT, &HUB, &owner_path, &OTHER_TASK],
+            )?;
+        }
+        let expected = match (name, bound, owner_has_worktree) {
+            ("free.rs", _, _) => None,
+            (_, true, true) => Some(format!(
+                "Paths held.rs are live-attributed to #2; edit them in #2's worktree at {owner_path}."
+            )),
+            (_, true, false) => Some(
+                "Paths held.rs are live-attributed to #2, which has no registered worktree; finish #2 before editing them.".into(),
+            ),
+            _ => Some(
+                "Paths held.rs are live-attributed to #2; select #2 with claim_task or finish that task before editing them.".into(),
+            ),
+        };
+        let selected = if bound { OTHER_TASK } else { TASK };
         claimed.hub.variables(
             SESSION,
             &json!({
                 "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
+                "active_task_id": selected,
                 "task_selection_history": [
-                    {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
+                    {"epoch": "1970-01-01T00:01:40.000000", "task_id": selected},
                 ],
                 "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {"held.rs": 100.0}}},
             }),
@@ -589,17 +627,23 @@ fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
 
         let response = claimed.answer_with(allow, "pre-tool-use", pre)?;
 
-        assert_eq!(denied(&response), held, "{name}: {response:?}");
         assert_eq!(
-            text(&response).contains("are live-attributed to #2"),
-            held,
+            denied(&response),
+            expected.is_some(),
             "{name}: {response:?}"
         );
+        if let Some(expected) = &expected {
+            assert_eq!(
+                response["hookSpecificOutput"]["permissionDecisionReason"],
+                json!(expected),
+                "{name}: {response:?}"
+            );
+        }
         // A refused edit completes its binding as a failure (_tool.py): the key stays, no longer
         // pending.
         let pending = claimed.variables()?["task_tool_bindings"][format!("claude:{CALL}")]["pending"]
             == json!(true);
-        assert_eq!(pending, !held, "{name}: task binding pending");
+        assert_eq!(pending, expected.is_none(), "{name}: task binding pending");
     }
     Ok(())
 }
@@ -607,43 +651,8 @@ fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
 #[test]
 fn agy_current_write_attributes_only_an_admitted_path() -> Result<()> {
     for (name, held) in [("held.rs", true), ("free.rs", false)] {
-        let claimed = Claimed::new("agy")?;
-        connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
-            "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
-             VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
-            &[&OTHER_TASK, &PROJECT, &SESSION],
-        )?;
-        claimed.hub.variables(
-            SESSION,
-            &json!({
-                "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
-                "task_selection_history": [
-                    {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
-                ],
-                "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {"held.rs": 100.0}}},
-            }),
-        )?;
-        let answer = |hook, envelope| -> Result<Map<String, Value>> {
-            let input = json!({
-                "conversationId": EXTERNAL,
-                "workspacePaths": [claimed.root],
-                "machine_id": HUB,
-                "tool_use_id": CALL,
-                "toolCall": {"name": "write_file", "args": {"Path": name, "Content": "fixture"}},
-            });
-            let delivery = Delivery::claude(hook, EpochScope::Local, input)
-                .source("agy")
-                .header(SESSION)
-                .envelope(envelope);
-            Ok(run(
-                &binding(&claimed.hub, Parts::with(&Recorder::new(allow))),
-                &delivery,
-            )?
-            .map_err(|error| anyhow::anyhow!("AGY delivery failed: {error:?}"))?
-            .response)
-        };
-
-        let pre = answer("PreToolUse", "n-1767225600000-agy-edit-pre")?;
+        let tool_call = json!({"name": "write_file", "args": {"Path": name, "Content": "fixture"}});
+        let (pre, edited) = agy_file_attribution(name, tool_call)?;
         assert_eq!(
             pre.get("decision").and_then(Value::as_str) == Some("deny"),
             held,
@@ -656,14 +665,102 @@ fn agy_current_write_attributes_only_an_admitted_path() -> Result<()> {
                     .is_some_and(|text| text.contains("are live-attributed to #2")),
                 "{pre:?}"
             );
-            assert_eq!(claimed.edited()?, Value::Null);
+            assert_eq!(edited, Value::Null);
         } else {
-            claimed.write(name)?;
-            answer("PostToolUse", "n-1767225600000-agy-edit-post")?;
-            assert_eq!(claimed.edited()?, json!([name]));
+            assert_eq!(edited, json!([name]));
         }
     }
     Ok(())
+}
+
+#[test]
+fn agy_current_edit_refuses_a_path_attributed_to_another_task() -> Result<()> {
+    let (pre, edited) = agy_file_attribution(
+        "held.rs",
+        json!({"name": "edit_file", "args": {"Path": "held.rs", "Target": "beta", "Replacement": "gamma"}}),
+    )?;
+    assert_eq!(
+        pre.get("decision").and_then(Value::as_str),
+        Some("deny"),
+        "{pre:?}"
+    );
+    assert!(
+        pre.get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("are live-attributed to #2")),
+        "{pre:?}"
+    );
+    assert_eq!(edited, Value::Null);
+    Ok(())
+}
+
+#[test]
+fn agy_current_edit_attributes_the_admitted_path() -> Result<()> {
+    let (pre, edited) = agy_file_attribution(
+        "agy-check.txt",
+        json!({"name": "edit_file", "args": {"Path": "agy-check.txt", "Target": "beta", "Replacement": "gamma"}}),
+    )?;
+    assert_ne!(
+        pre.get("decision").and_then(Value::as_str),
+        Some("deny"),
+        "{pre:?}"
+    );
+    assert_eq!(edited, json!(["agy-check.txt"]));
+    Ok(())
+}
+
+fn agy_file_attribution(name: &str, tool_call: Value) -> Result<(Map<String, Value>, Value)> {
+    let claimed = Claimed::new("agy")?;
+    connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+         VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
+        &[&OTHER_TASK, &PROJECT, &SESSION],
+    )?;
+    claimed.hub.variables(
+        SESSION,
+        &json!({
+            "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
+            "task_selection_history": [
+                {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
+            ],
+            "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {"held.rs": 100.0}}},
+        }),
+    )?;
+    let answer = |hook, envelope| -> Result<Map<String, Value>> {
+        let input = json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [claimed.root],
+            "machine_id": HUB,
+            "tool_use_id": CALL,
+            "toolCall": tool_call,
+        });
+        let delivery = Delivery::claude(hook, EpochScope::Local, input)
+            .source("agy")
+            .header(SESSION)
+            .envelope(envelope);
+        Ok(run(
+            &binding(&claimed.hub, Parts::with(&Recorder::new(allow))),
+            &delivery,
+        )?
+        .map_err(|error| anyhow::anyhow!("AGY delivery failed: {error:?}"))?
+        .response)
+    };
+
+    let edit = tool_call["name"] == "edit_file";
+    let path = Path::new(&claimed.root).join(name);
+    if edit {
+        std::fs::write(&path, "beta")?;
+    }
+    let pre = answer("PreToolUse", "n-1767225600000-agy-edit-pre")?;
+    if name != "held.rs" && pre.get("decision").and_then(Value::as_str) != Some("deny") {
+        if edit {
+            std::fs::write(path, "gamma")?;
+        } else {
+            claimed.write(name)?;
+        }
+        answer("PostToolUse", "n-1767225600000-agy-edit-post")?;
+    }
+    Ok((pre, claimed.edited()?))
 }
 
 /// A native Codex shell write on the node, at `hook`.

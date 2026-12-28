@@ -1230,6 +1230,38 @@ fn marker(id: u128, variable: &str, tags: &[&str], extra: Value) -> StoredRule {
     }
 }
 
+#[tokio::test]
+async fn ordinary_rule_cannot_write_the_chat_clear_marker() {
+    let probe = Arc::new(Probe::default());
+    let driver = subject(
+        vec![
+            marker(1, "_web_chat_cleared", &[], json!({"mandatory": true})),
+            marker(2, "fixture_visible", &[], json!({"mandatory": true})),
+        ],
+        probe.clone(),
+        Arc::new(ObserveNote::standard(probe)),
+    );
+    let classes = ToolClassPolicy::new(std::iter::empty::<&str>());
+    let mut hook = event(SessionSource::Codex);
+    hook.event_type = HookEventType::Stop;
+    let mut admission = Admission(0);
+    let outcome = driver
+        .evaluate(input(
+            &mut hook,
+            Some(Uuid::from_u128(111)),
+            &classes,
+            &mut admission,
+        ))
+        .await
+        .expect("fixture turn-end evaluation");
+
+    assert_eq!(
+        outcome.eager_changes.get("fixture_visible"),
+        Some(&Value::Bool(true))
+    );
+    assert!(!outcome.eager_changes.contains_key("_web_chat_cleared"));
+}
+
 fn definition(name: &str, rules: &[&str], include: &[&str], exclude: &[&str]) -> DefinitionRecord {
     let owned = |values: &[&str]| values.iter().map(|&value| value.to_owned()).collect();
     DefinitionRecord {

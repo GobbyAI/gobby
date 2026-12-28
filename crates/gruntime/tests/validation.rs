@@ -294,6 +294,28 @@ fn timezone_accepts_exactly_tzdata_zones() -> Result<()> {
 const FIELD_LIMIT_WAIVER: &str = "a1-config.per-key.field-limits";
 
 #[test]
+fn worker_queue_capacity_config_validation_is_strict_and_bounded() -> Result<()> {
+    let key = "python_worker.queue_capacity";
+    assert_eq!(activation_of(key), Some(Activation::RestartRequired));
+    for value in ["1", "4", "64"] {
+        assert_eq!(json::dumps(&validate_value(key, &parse(value)?)?), value);
+    }
+    for (value, reason) in [
+        ("0", "Input should be greater than or equal to 1"),
+        ("-1", "Input should be greater than or equal to 1"),
+        ("65", "Input should be less than or equal to 64"),
+        ("\"4\"", "Input should be a valid integer"),
+    ] {
+        let error = validate_value(key, &parse(value)?).expect_err("must be refused");
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid value for configuration key '{key}': {reason}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn native_pool_share_config_validation_is_strict_and_bounded() -> Result<()> {
     let key = "database_concurrency.native_pool_share";
     assert_eq!(activation_of(key), Some(Activation::RestartRequired));
@@ -310,6 +332,49 @@ fn native_pool_share_config_validation_is_strict_and_bounded() -> Result<()> {
         ("3.0", "Input should be a valid integer"),
     ] {
         let error = validate_value(key, &parse(value)?).expect_err("invalid share must be refused");
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid value for configuration key '{key}': {reason}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_pipe_drain_grace_config_is_strict_and_bounded() -> Result<()> {
+    let key = "cron.shell_pipe_drain_grace_ms";
+    assert_eq!(activation_of(key), Some(Activation::Live));
+    for value in ["0", "50", "250"] {
+        assert_eq!(json::dumps(&validate_value(key, &parse(value)?)?), value);
+    }
+    for (value, reason) in [
+        ("-1", "Input should be greater than or equal to 0"),
+        ("251", "Input should be less than or equal to 250"),
+        ("\"50\"", "Input should be a valid integer"),
+        ("50.0", "Input should be a valid integer"),
+    ] {
+        let error = validate_value(key, &parse(value)?).expect_err("invalid grace must be refused");
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid value for configuration key '{key}': {reason}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn terminal_probe_timeout_is_live_and_bounded() -> Result<()> {
+    let key = "hooks.terminal_probe_timeout_ms";
+    assert_eq!(activation_of(key), Some(Activation::Live));
+    for value in ["1", "100", "1000"] {
+        assert_eq!(json::dumps(&validate_value(key, &parse(value)?)?), value);
+    }
+    for (value, reason) in [
+        ("0", "Input should be greater than or equal to 1"),
+        ("1001", "Input should be less than or equal to 1000"),
+        ("null", "Input should be a valid integer"),
+    ] {
+        let error = validate_value(key, &parse(value)?).expect_err("invalid limit must be refused");
         assert_eq!(
             error.to_string(),
             format!("Invalid value for configuration key '{key}': {reason}"),

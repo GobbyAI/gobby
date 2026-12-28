@@ -89,7 +89,70 @@ pub(super) fn definition(verb: Verb) -> (&'static str, &'static str, Value) {
             "Compare reviewed plan sections with the immutable evidence manifest.",
             evidence_schema(json!({"plan_path": text}), &["plan_path"]),
         ),
+        Verb::DeriveReviewManifest => (
+            "derive_plan_review_manifest",
+            "Derive canonical manifest entries from the immutable review snapshot.",
+            evidence_schema(
+                json!({"routing_decisions": {"type": "object"}}),
+                &["routing_decisions"],
+            ),
+        ),
+        Verb::ApplyReviewManifest => (
+            "apply_plan_review_manifest",
+            "Apply the evidence-bound canonical manifest as the admitted coordinator.",
+            evidence_schema(
+                json!({"plan_path": text, "round_result": {"type": "object"}}),
+                &["plan_path", "round_result"],
+            ),
+        ),
+        Verb::DeriveHandoffManifest => (
+            "derive_plan_handoff_manifest",
+            "Derive a canonical manifest and its source and rendered plan hashes.",
+            handoff_schema(false),
+        ),
+        Verb::ApplyHandoffManifest => (
+            "apply_plan_handoff_manifest",
+            "Publish the canonical handoff manifest if its source and rendered hashes match.",
+            handoff_schema(true),
+        ),
+        Verb::ApplyRepairs => (
+            "apply_plan_review_repairs",
+            "Apply accepted typed repairs from a finalized rejection as its writer.",
+            evidence_schema(
+                json!({"accepted_finding_ids": {"type": "array", "items": {"type": "string"}}}),
+                &["accepted_finding_ids"],
+            ),
+        ),
+        Verb::RenderChangelog => (
+            "render_plan_changelog_round",
+            "Render the canonical checkpoint for a review round.",
+            evidence_schema(json!({"round_result": {"type": "object"}}), &[]),
+        ),
+        Verb::AppendChangelog => (
+            "append_plan_changelog_round",
+            "Atomically append changelog prose and the canonical review checkpoint.",
+            evidence_schema(
+                json!({"prose": text, "round_result": {"type": "object"}}),
+                &["prose"],
+            ),
+        ),
     }
+}
+
+fn handoff_schema(apply: bool) -> Value {
+    let mut properties = json!({
+        "plan_path": {"type": "string"},
+        "routing_decisions": {"type": "object"},
+        "project": {"type": "string", "description": crate::plans_registry::PROJECT}
+    });
+    let mut required = vec!["plan_path", "routing_decisions"];
+    if apply {
+        for field in ["source_plan_hash", "rendered_plan_hash", "manifest_digest"] {
+            properties[field] = json!({"type": "string"});
+            required.push(field);
+        }
+    }
+    json!({"type": "object", "properties": properties, "required": required})
 }
 
 fn evidence_schema(properties: Value, fields: &[&str]) -> Value {

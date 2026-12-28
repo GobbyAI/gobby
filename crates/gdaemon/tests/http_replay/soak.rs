@@ -35,7 +35,7 @@ use crate::common::close_read_client;
 use super::backend::{Backends, Leg, native_family, read_records, start_listener_task};
 use super::body_placeholders::holds_body_placeholders;
 use super::corpus::{Case, Kind, parse_case};
-use super::differential::recorded_target_task;
+use super::differential::{recorded_target_task, recorded_target_with_close_trace};
 
 /// The front-door families whose corpus cases this fixture serves without a database:
 /// communications and cron (`comms_messages_missing_auth` and `cron_list_missing_auth` refuse
@@ -824,24 +824,24 @@ async fn runs_until_budget() {
     assert_eq!(read_records(&run.home).len() as u64, 4 * run.iterations);
 }
 
-/// Whether `127.0.0.1:port` binds without `SO_REUSEADDR`. A socket in TIME_WAIT on the port
+/// The error binding `127.0.0.1:port` without `SO_REUSEADDR`. A socket in TIME_WAIT on the port
 /// refuses the bind, and the ephemeral allocator skips the port, for twice the MSL (30 s on
 /// macOS).
-fn port_is_free(port: u16) -> bool {
+fn port_bind_error(port: u16) -> Option<std::io::Error> {
     let socket = tokio::net::TcpSocket::new_v4().expect("socket");
     socket
         .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
-        .is_ok()
+        .err()
 }
 
 /// The ports of `ports` still held after up to 2 s, far less than a TIME_WAIT lasts.
-async fn held_ports(ports: &[u16]) -> Vec<u16> {
+async fn held_ports(ports: &[u16]) -> Vec<(u16, std::io::Error)> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let held: Vec<u16> = ports
+        let held: Vec<_> = ports
             .iter()
             .copied()
-            .filter(|&port| !port_is_free(port))
+            .filter_map(|port| port_bind_error(port).map(|error| (port, error)))
             .collect();
         if held.is_empty() || Instant::now() >= deadline {
             return held;
@@ -881,7 +881,7 @@ async fn the_recorded_target_resets_a_connection_its_client_hung_up_first() {
     // The front door's proxy pool keeps its backend connection alive and hangs up first, which
     // would leave the pool's own port in TIME_WAIT.
     let recorded = json!({"status": 200, "headers": {"content-type": "text/plain"}, "body": "ok"});
-    let recorded_target = recorded_target_task(&recorded).await;
+    let recorded_target = recorded_target_with_close_trace(&recorded, true).await;
     let mut stream = TcpStream::connect(recorded_target.addr)
         .await
         .expect("connect");
@@ -905,13 +905,38 @@ async fn the_recorded_target_resets_a_connection_its_client_hung_up_first() {
     }
     drop(stream);
     let held = held_ports(&[client.port()]).await;
+    #[cfg(target_os = "linux")]
+    if !held.is_empty() {
+        report_loopback_states(client.port(), recorded_target.addr.port());
+    }
     assert!(
         held.is_empty(),
-        "the client's port {} was still held 2 s after it hung up",
-        client.port()
+        "the client's port was still held 2 s after it hung up: {held:?}"
     );
     recorded_target
         .stop()
         .await
         .expect("the recorded target closes the connection");
+}
+
+#[cfg(target_os = "linux")]
+fn report_loopback_states(client: u16, target: u16) {
+    let address = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+    let client = format!("{address:08X}:{client:04X}");
+    let target = format!("{address:08X}:{target:04X}");
+    match std::fs::read_to_string("/proc/net/tcp") {
+        Ok(table) => {
+            let states: Vec<_> = table
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace().skip(1);
+                    let (local, remote, state) = (fields.next()?, fields.next()?, fields.next()?);
+                    ((local == client && remote == target) || (local == target && remote == client))
+                        .then_some((local, remote, state))
+                })
+                .collect();
+            eprintln!("recorded target TCP states for {client} / {target}: {states:?}");
+        }
+        Err(error) => eprintln!("recorded target TCP state probe failed: {error}"),
+    }
 }

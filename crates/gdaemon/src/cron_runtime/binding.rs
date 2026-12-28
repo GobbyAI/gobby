@@ -1,17 +1,19 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
+use std::sync::{Arc, Mutex as SyncMutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{SubsecRound, Utc};
+use gobby_codeindex::jobs::prune as code_index_prune;
 use gobby_core::domain_error::{DomainError, DomainErrorClass as Class};
 use gobby_core::family::LeaseState;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::write_fence::WriteFence;
 use gobby_cron::admission::ManualAdmission;
 use gobby_cron::executor::{ActionResult, action_timeout};
+use gobby_cron::jobs::CODE_INDEX_PRUNE_HANDLER;
 use gobby_cron::model::{ActionType, CronJob, RunStatus};
 use gobby_cron::output_files::OutputFiles;
 use gobby_cron::protection::{self, ProtectedRun};
@@ -28,6 +30,7 @@ use uuid::Uuid;
 use crate::agent_workspace_maintenance::run_workspace_cron;
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, LEASE_LOSS_BOUND};
 use crate::periodic::driver::Backoff;
+use crate::periodic::registry::BoundStep;
 use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry};
 
 use super::actions::DomainActions;
@@ -47,13 +50,17 @@ pub struct CronSettings {
     pub scheduler: SchedulerConfig,
     /// The action deadline, before the stale-run reconciliation grace period.
     pub running_timeout: Duration,
+    pub shell_pipe_drain_grace: Duration,
     pub check_interval_seconds: u64,
     pub cleanup_after_days: i64,
 }
 
 type Work = Pin<Box<dyn Future<Output = Option<RunOutcome>> + Send>>;
 type Event = Pin<Box<dyn Future<Output = ()> + Send>>;
-type Dispatch = dyn Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>) -> Work + Send + Sync;
+type StopDeadline = watch::Receiver<Option<std::time::Instant>>;
+type Dispatch = dyn Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>, StopDeadline) -> Work
+    + Send
+    + Sync;
 
 /// Services supplied when the native cron family is activated on a hub.
 pub struct CronBinding {
@@ -73,7 +80,7 @@ impl CronBinding {
     pub fn new<W, E>(
         pool: Arc<Pool>,
         capture: impl Fn() -> Result<CronSettings> + Send + Sync + 'static,
-        dispatch: impl Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>) -> W
+        dispatch: impl Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>, StopDeadline) -> W
         + Send
         + Sync
         + 'static,
@@ -89,8 +96,8 @@ impl CronBinding {
             native_names: Vec::new(),
             authority: None,
             capture: Box::new(capture),
-            dispatch: Box::new(move |claimed, settings, stop| {
-                Box::pin(dispatch(claimed, settings, stop))
+            dispatch: Box::new(move |claimed, settings, stop, deadline| {
+                Box::pin(dispatch(claimed, settings, stop, deadline))
             }),
             emit: Box::new(move |id| Box::pin(emit(id))),
             output_files: None,
@@ -207,7 +214,10 @@ pub(crate) struct CronLease {
     authority: FenceCapture,
     runtime: Mutex<CronRuntime>,
     stop: StopSignal,
+    stop_deadline: watch::Sender<Option<std::time::Instant>>,
     worker_proof: Option<SyncMutex<Option<ExchangeClient>>>,
+    // User jobs share the R4 step's fence and overlap guard after the system row retires.
+    code_index_prune: OnceLock<Arc<dyn NativeStep>>,
 }
 
 impl CronLease {
@@ -230,7 +240,9 @@ impl CronLease {
             authority,
             runtime: Mutex::new(runtime),
             stop,
+            stop_deadline: watch::channel(None).0,
             worker_proof: require_worker_proof.then(|| SyncMutex::new(None)),
+            code_index_prune: OnceLock::new(),
         }))
     }
 
@@ -264,7 +276,7 @@ impl CronLease {
             let state = *authority.borrow();
             let closed = authority.has_changed().is_err();
             if state == LeaseState::Lost || closed {
-                self.stop.request();
+                self.request_stop_by(Instant::now() + LEASE_LOSS_BOUND);
             }
             if state != LeaseState::Active || closed {
                 return Err(DomainError::new(
@@ -277,7 +289,7 @@ impl CronLease {
     }
 
     pub(crate) fn successor(&self, owner_id: Uuid) -> Result<CronRuntime> {
-        self.stop.request();
+        self.request_stop_by(Instant::now() + LEASE_LOSS_BOUND);
         let predecessor = self
             .runtime
             .try_lock()
@@ -298,6 +310,11 @@ impl CronLease {
                     }),
                 )
                 .map_err(|error| anyhow::anyhow!("native cron binding refused: {error:?}"))?;
+        }
+        if let Some(BoundStep::Shared(step)) = registry.native(code_index_prune::STEP) {
+            self.code_index_prune
+                .set(step)
+                .map_err(|_| anyhow::anyhow!("code-index prune is already bound to native cron"))?;
         }
         Ok(())
     }
@@ -362,9 +379,22 @@ impl CronLease {
         Ok(runs)
     }
 
-    pub(crate) async fn stop(&self, bound: Duration) {
+    fn request_stop_by(&self, deadline: Instant) {
+        let deadline = deadline.into_std();
+        self.stop_deadline.send_if_modified(|previous| {
+            if previous.is_some_and(|previous| previous <= deadline) {
+                return false;
+            }
+            *previous = Some(deadline);
+            true
+        });
         self.stop.request();
-        if tokio::time::timeout(bound, async {
+    }
+
+    pub(crate) async fn stop(&self, bound: Duration) {
+        let deadline = Instant::now() + bound;
+        self.request_stop_by(deadline);
+        if tokio::time::timeout_at(deadline, async {
             self.runtime.lock().await.scheduler.stop().await;
         })
         .await
@@ -434,7 +464,7 @@ impl CronLease {
                     () = &mut work => return,
                 }
                 // Release the watch borrow before waiting for cooperative cleanup.
-                lease.stop.request();
+                lease.request_stop_by(Instant::now() + LEASE_LOSS_BOUND);
                 work.await;
             } else {
                 work.await;
@@ -454,8 +484,7 @@ impl CronLease {
         }
         let handler = (claim.job.action_type == ActionType::Handler)
             .then(|| claim.job.action_config.get("handler")?.as_str())
-            .flatten()
-            .filter(|name| self.binding.native_names.contains(name));
+            .flatten();
         let outcome = if let Some(root) = self.binding.workspace_maintenance_for(&claim.job) {
             let work = run_native_workspace_job(root, &claim.job, settings.running_timeout);
             tokio::select! {
@@ -463,7 +492,31 @@ impl CronLease {
                 _ = stop.wait_for(|stopping| *stopping) => None,
                 result = work => Some(result),
             }
-        } else if let Some(name) = handler {
+        } else if handler == Some(CODE_INDEX_PRUNE_HANDLER)
+            && let Some(step) = self.code_index_prune.get()
+        {
+            let step = Arc::clone(step);
+            let prune = move |_, _, stop| {
+                let work = step.run(NativeStop(stop));
+                let outcome: Pin<Box<dyn Future<Output = RunOutcome> + Send>> =
+                    Box::pin(async move {
+                        let result = work.await;
+                        if !result.ok {
+                            RunOutcome::Failed(
+                                result
+                                    .error
+                                    .unwrap_or_else(|| "code-index prune failed".into()),
+                            )
+                        } else if result.count.is_some() {
+                            RunOutcome::Completed
+                        } else {
+                            RunOutcome::Skipped
+                        }
+                    });
+                outcome
+            };
+            Some(super::production::run_handler(&prune, claim, settings, stop.clone()).await)
+        } else if let Some(name) = handler.filter(|name| self.binding.native_names.contains(name)) {
             let callback = self
                 .binding
                 .handlers
@@ -487,7 +540,13 @@ impl CronLease {
             }
             return;
         } else {
-            (self.binding.dispatch)(claim, settings, stop.clone()).await
+            (self.binding.dispatch)(
+                claim,
+                settings,
+                stop.clone(),
+                self.stop_deadline.subscribe(),
+            )
+            .await
         };
         let Some(outcome) = outcome else {
             return;

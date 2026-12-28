@@ -96,7 +96,7 @@ pub fn focus_observer(
     })
 }
 
-/// Reads the composer from the ledger snapshot. The daemon never saves it.
+/// Reads the current composer proof from the shared host ledger.
 pub struct LedgerProbe(pub Arc<Mutex<ComposerLedger>>);
 
 impl ComposerProbe for LedgerProbe {
@@ -124,12 +124,11 @@ impl ComposerProbe for LedgerProbe {
 }
 
 /// The composer ledger snapshot under `home`, read once; a missing file reads as an empty
-/// ledger, and an unreadable one as an empty ledger awaiting its subscription.
+/// ledger, and an unreadable one as blocked.
 pub fn load_ledger(home: &Path) -> ComposerLedger {
-    ComposerLedger::load(&home.join("runtime/composer_ledger.json")).unwrap_or_else(|_| {
-        let mut ledger = ComposerLedger::default();
-        ledger.await_subscription();
-        ledger
+    ComposerLedger::load(&home.join("runtime/composer_ledger.json")).unwrap_or_else(|error| {
+        tracing::warn!(target: super::TARGET, kind = ?error.kind(), "Composer snapshot could not be recovered");
+        ComposerLedger::unreadable()
     })
 }
 

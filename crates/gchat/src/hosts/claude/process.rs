@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
-use super::ports::{ClaudePort, SandboxLists};
+use super::ports::{ClaudeProcess, SandboxLists};
 use crate::hosts::launch::{ProviderLaunch, SandboxPolicy};
 use crate::turn_output::TurnStreamError;
 use crate::ws_config::ChatMode;
@@ -19,11 +19,12 @@ use crate::ws_turn::TurnIdentity;
 
 /// Longer than the 600 seconds a user has for a decision.
 const HOOK_TIMEOUT_SECONDS: u32 = 660;
-const HOOKS: [&str; 4] = [
+const HOOKS: [&str; 5] = [
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
     "PreCompact",
+    "Stop",
 ];
 
 pub(super) struct Process {
@@ -40,13 +41,12 @@ pub(super) struct Process {
 impl Process {
     /// A failed or cancelled start leaves neither a process nor a prompt file.
     pub async fn start(
-        port: &dyn ClaudePort,
+        inputs: ClaudeProcess,
         target: &TurnIdentity,
         launch: &ProviderLaunch,
         control: ClaudeControlCallback,
     ) -> Result<Self, TurnStreamError> {
         let internal = TurnStreamError::Internal;
-        let inputs = port.process(target, launch).await.map_err(|_| internal)?;
         let mut sandboxed_by_settings = false;
         let settings = match &inputs.settings {
             Some(file) => {
@@ -117,7 +117,7 @@ impl Process {
             parent_env: inputs.parent_env,
             env_overrides: inputs.env_overrides,
             required_env: inputs.required_env,
-            model: launch.model.clone(),
+            model: inputs.model.map(|model| model.name),
             effort: launch.reasoning_effort.clone(),
             system_prompt_file: Some(prompt.path()),
             permission_mode: Some(permission_mode(launch.permission_mode).into()),

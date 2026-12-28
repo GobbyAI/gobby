@@ -70,7 +70,24 @@ pub fn close_read_client(stream: &TcpStream) -> std::io::Result<()> {
 /// a reset. When the server closes first (it answered `Connection: close`), the close is a
 /// normal FIN, so the answer is delivered whole; a client that then resets
 /// ([`close_read_client`]) leaves no TIME_WAIT either.
-pub async fn serve_http1<S, B>(mut stream: TcpStream, service: S) -> std::io::Result<()>
+pub async fn serve_http1<S, B>(stream: TcpStream, service: S) -> std::io::Result<()>
+where
+    S: hyper::service::Service<
+            hyper::Request<hyper::body::Incoming>,
+            Response = hyper::Response<B>,
+        >,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    B: hyper::body::Body + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    serve_http1_with_close_trace(stream, service, false).await
+}
+
+pub async fn serve_http1_with_close_trace<S, B>(
+    mut stream: TcpStream,
+    service: S,
+    trace_close: bool,
+) -> std::io::Result<()>
 where
     S: hyper::service::Service<
             hyper::Request<hyper::body::Incoming>,
@@ -88,21 +105,30 @@ where
         )
         .await;
     let mut probe = [0_u8; 1];
-    match stream.try_read(&mut probe) {
+    let read = stream.try_read(&mut probe);
+    let endpoints = trace_close.then(|| (stream.local_addr(), stream.peer_addr()));
+    let (branch, result) = match read {
         // The peer closed first, exactly the case `close_read_client` handles for a client.
-        Ok(0) => close_read_client(&stream),
+        Ok(0) => ("eof-zero-linger", close_read_client(&stream)),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-            match stream.shutdown().await {
+            let result = match stream.shutdown().await {
                 Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(()),
                 result => result,
-            }
+            };
+            ("would-block-shutdown", result)
         }
         // Unread bytes: the kernel resets the close itself.
-        Ok(_) => Ok(()),
+        Ok(_) => ("unread-bytes", Ok(())),
         // The peer reset the connection, so nothing of it is left to close.
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
-        Err(error) => Err(error),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => ("peer-reset", Ok(())),
+        Err(error) => ("read-error", Err(error)),
+    };
+    if let Some((local, peer)) = endpoints {
+        eprintln!(
+            "recorded target close: local={local:?} peer={peer:?} branch={branch} result={result:?}"
+        );
     }
+    result
 }
 
 /// A stream whose write-side shutdown is left to [`serve_http1`], which needs the write side

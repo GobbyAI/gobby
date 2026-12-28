@@ -20,6 +20,7 @@ use gobby_ingress::pipeline::DispatchError;
 use gobby_sessions::hook_rows::HookRows;
 use gobby_workflows::event::{
     HookDecision, HookEvent, HookEventType, HookLifecycle, HookResponse, SessionSource,
+    TurnDisposition, WaitKind, WaitResolution,
 };
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
@@ -102,6 +103,7 @@ impl HookExecution {
             metadata.insert("chat_mode".to_owned(), json!(mode));
         }
         let cwd = data.get("cwd").and_then(Value::as_str).map(str::to_owned);
+        let lifecycle = lifecycle_marks(event_type, &data);
         let mut event = HookEvent {
             event_type,
             session_id: row.external_id.clone(),
@@ -115,7 +117,7 @@ impl HookExecution {
             task_id: None,
             workflow_id: None,
             metadata,
-            lifecycle: HookLifecycle::default(),
+            lifecycle,
         };
         let picked = OnceLock::new();
         // An in-process call is never a detached replay, so no begin is skipped and no receipt
@@ -174,6 +176,35 @@ impl HookExecution {
                 .plan_write
                 .filter(|_| response.decision != HookDecision::Block),
         })
+    }
+}
+
+/// What the chat runtime says about its turn (_lifecycle.py:205-230). Only this in-process route
+/// reads these names; in a CLI's payload they mean nothing. An unusable value marks nothing, and
+/// the dispatch correlates what is left open.
+fn lifecycle_marks(event_type: HookEventType, data: &Map<String, Value>) -> HookLifecycle {
+    let text = |key: &str| data.get(key).and_then(Value::as_str);
+    let turn_disposition = match text("reason").filter(|_| event_type == HookEventType::Stop) {
+        Some("completed") => TurnDisposition::Completed,
+        Some("error" | "failed" | "cancelled" | "canceled" | "shutdown") => {
+            TurnDisposition::EndedNonUser
+        }
+        _ => TurnDisposition::Unknown,
+    };
+    let asks =
+        event_type == HookEventType::BeforeTool && text("tool_name") == Some("AskUserQuestion");
+    HookLifecycle {
+        request_id: ["tool_use_id", "tool_call_id", "request_id"]
+            .into_iter()
+            .filter_map(text)
+            .find(|value| !value.is_empty())
+            .map(str::to_owned),
+        turn_disposition,
+        wait_kind: text("_gobby_wait_kind")
+            .and_then(WaitKind::from_wire)
+            .or(asks.then_some(WaitKind::Input)),
+        wait_resolution: text("_gobby_wait_resolution").and_then(WaitResolution::from_wire),
+        ..HookLifecycle::default()
     }
 }
 

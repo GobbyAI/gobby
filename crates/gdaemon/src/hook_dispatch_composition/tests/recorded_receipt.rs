@@ -617,6 +617,7 @@ async fn execute_recorded_after_tool(
     let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
     extensions.insert(LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         hub: HUB,
         ..fixture_handles(Arc::clone(pool), publisher)
     });

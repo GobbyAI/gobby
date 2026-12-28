@@ -2270,6 +2270,16 @@
           "default": 1440,
           "description": "Maximum duration for bounded cron actions"
         },
+        "cron.shell_pipe_drain_grace_ms": {
+          "type": "integer",
+          "namespace": "cron",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 50,
+          "description": "Maximum milliseconds to wait for native shell output to close after stopping"
+        },
         "cron.stale_run_grace_seconds": {
           "type": "integer",
           "namespace": "cron",
@@ -3217,6 +3227,16 @@
           "default": 5.0,
           "description": "Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it."
         },
+        "hooks.composer_submit_wait_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 120.0,
+          "description": "Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item."
+        },
         "hooks.grok_pending_message_selection": {
           "type": "integer",
           "namespace": "hooks",
@@ -3316,6 +3336,26 @@
           "machineExport": false,
           "default": 120,
           "description": "Provider hook timeout in seconds emitted by supported installers."
+        },
+        "hooks.terminal_probe_max_threads": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 4,
+          "description": "Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it."
+        },
+        "hooks.terminal_probe_timeout_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 100,
+          "description": "Milliseconds a native hook may spend proving that its CLI runs in the pane it reports. Over it the stored pane stays as it is. Python does not read it."
         },
         "http_body_drain_timeout_ms": {
           "type": "integer",
@@ -4465,6 +4505,16 @@
           "machineExport": false,
           "default": true,
           "description": "Refresh provider capability catalogs at daemon start and every 24 hours. Each refresh launches the installed provider CLIs."
+        },
+        "python_worker.queue_capacity": {
+          "type": "integer",
+          "namespace": "python_worker",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 4,
+          "description": "Calls that can wait for the Python worker, from 1 to 64. The worker serves one call at a time, so a longer queue adds waiting."
         },
         "recommend_tools.candidates": {
           "type": [

@@ -907,6 +907,26 @@ fn an_idle_threads_pane_moves_to_the_proven_thread() -> anyhow::Result<()> {
     })
 }
 
+/// The bind that moves the window's pane to SESSION also releases SESSION's other open pane. A
+/// refused proof releases nothing, and OLD keeps its other pane.
+#[test]
+fn a_proven_window_releases_the_sessions_other_open_pane() -> anyhow::Result<()> {
+    with_old_thread(CLI, CLI_START, async |scene| {
+        scene.fixture.add_open_panes().await?;
+        let before = [Some(OLD), Some(SESSION), Some(SESSION), Some(OLD)];
+        *scene.turn.0.lock().expect("turn") = Some(true);
+        assert_eq!(scene.prove(SESSION).await, unbound(Refusal::HolderBusy));
+        assert_eq!(scene.fixture.holders().await?, before);
+        *scene.turn.0.lock().expect("turn") = Some(false);
+        assert_eq!(scene.prove(SESSION).await, BOUND);
+        assert_eq!(
+            scene.fixture.holders().await?,
+            [Some(SESSION), None, Some(SESSION), Some(OLD)]
+        );
+        Ok(())
+    })
+}
+
 /// M2 and M5 (FAIL at RED: no pane found). OLD's agent may have shown the code while its own
 /// window was covered, so an open turn refuses, and so does a turn that cannot be read. The
 /// refusal is no failed proof (S6).

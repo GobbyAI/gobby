@@ -13,7 +13,7 @@ use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::adapter_execution::{AdapterExecution, AdmittedDelivery};
 use gobby_ingress::envelope::Envelope;
 use gobby_test_support::database::start_migrated_run_database;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
     SessionBinding,
@@ -120,13 +120,8 @@ fn hook_binding() -> SessionBinding {
 
 /// Run one pre-tool-use delivery and one gateway call for the stored session within `project`,
 /// with `extra` added to the delivery's payload, and return the hook pass and the gateway pass.
-/// None without a test database.
 fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
     let db = start_migrated_run_database(
@@ -171,6 +166,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
     let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
     extensions.insert(LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         hub,
         ..fixture_handles(Arc::clone(&pool), publisher)
     });

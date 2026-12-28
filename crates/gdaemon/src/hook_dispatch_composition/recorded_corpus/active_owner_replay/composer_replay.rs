@@ -147,6 +147,7 @@ pub(super) struct ObservedComposer {
     startup_setups: AtomicUsize,
     startup_target: AtomicBool,
     expectation: TargetExpectation,
+    pub(super) strict: bool,
 }
 
 impl ObservedComposer {
@@ -156,6 +157,7 @@ impl ObservedComposer {
             startup_setups: AtomicUsize::new(0),
             startup_target: AtomicBool::new(false),
             expectation,
+            strict: false,
         }
     }
 
@@ -291,6 +293,7 @@ pub(super) struct ObservedDelivery<'a> {
     pub trace: &'a ObservedComposer,
     pub inner: &'a dyn HookHandlers,
     pub setup: bool,
+    pub(super) steps: Option<&'a Mutex<Vec<ReplayStep>>>,
 }
 
 impl HookHandlers for ObservedDelivery<'_> {
@@ -310,6 +313,18 @@ impl HookHandlers for ObservedDelivery<'_> {
                 self.trace.startup_setups.fetch_add(1, Ordering::Relaxed);
                 Ok(response)
             })
+        } else if let Some(steps) = self.steps {
+            self.trace.record(
+                event_type,
+                Box::pin(async move {
+                    let response = response.await?;
+                    steps
+                        .lock()
+                        .unwrap()
+                        .push(ReplayStep::EventHandler(event_type));
+                    Ok(response)
+                }),
+            )
         } else {
             self.trace.record(event_type, response)
         }
@@ -352,6 +367,55 @@ fn bypasses_inner(row: &Value) -> bool {
                 | "claude-worktree-create"
         )
     )
+}
+
+fn replay_strict(corpus: &str, id: &str) -> Result<ReplayResult> {
+    let manifest: Value = serde_json::from_str(corpus_file!("manifest.json"))?;
+    let corpus: Value = serde_json::from_str(corpus)?;
+    let row = super::super::recorded_case(&corpus, id)?;
+    let mut composer = ObservedComposer::new(TargetExpectation::Recorded);
+    composer.strict = true;
+    replay_inner(row, &manifest, false, false, Some(&composer))
+        .with_context(|| format!("strict replay of {id}"))
+}
+
+#[test]
+fn strict_claude_rule_block() -> Result<()> {
+    let result = replay_strict(
+        corpus_file!("cases/edge.json"),
+        "claude-rule-block-short-circuits-handler",
+    )?;
+    assert_eq!(
+        result.summary.0, "native rule driver",
+        "{}",
+        result.summary.2
+    );
+    Ok(())
+}
+
+#[test]
+fn strict_claude_webhook_block() -> Result<()> {
+    let result = replay_strict(
+        corpus_file!("cases/edge.json"),
+        "claude-blocking-webhook-denies-tool",
+    )?;
+    assert_eq!(
+        result.summary.0, "native blocking webhook",
+        "{}",
+        result.summary.2
+    );
+    Ok(())
+}
+
+#[test]
+fn strict_claude_local_start() -> Result<()> {
+    let result = replay_strict(corpus_file!("cases/handlers.json"), "claude-session-start")?;
+    assert_eq!(
+        result.summary.0, "native adapter or direct dispatch",
+        "{}",
+        result.summary.2
+    );
+    Ok(())
 }
 
 #[test]

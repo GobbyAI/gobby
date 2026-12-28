@@ -10,7 +10,12 @@ from weakref import WeakValueDictionary
 from gobby.sessions.message_stats import MessageStats, StatsRecord
 from gobby.sessions.transcript_index import TranscriptIndexAppender
 from gobby.sessions.transcript_renderer import RenderState
-from gobby.sessions.transcripts.base import ParsedMessage, TokenUsage, TranscriptParser
+from gobby.sessions.transcripts.base import (
+    ParsedGroupEnd,
+    ParsedMessage,
+    TokenUsage,
+    TranscriptParser,
+)
 from gobby.storage.hub.protocol import HubDatabase
 from gobby.storage.token_events import TokenEventStore
 
@@ -231,7 +236,7 @@ class ProcessorHost(Protocol):
     async def _render_and_broadcast_messages(
         self,
         session_id: str,
-        messages: list[ParsedMessage],
+        messages: Sequence[ParsedMessage | ParsedGroupEnd],
         *,
         record_observations: bool = False,
     ) -> None: ...

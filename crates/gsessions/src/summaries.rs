@@ -49,7 +49,6 @@ const MAX_RECORDS: usize = 20_000;
 /// The sources Python's `get_parser` serves.
 const PARSED_SOURCES: [&str; 5] = ["claude", "grok", "codex", "droid", "agy"];
 const PROMPT_KEY: &str = "session_summary.prompt";
-const FEATURE_PREFIX: &str = "session_summary.";
 /// Python's answer for a summary that is not valid.
 pub(crate) const INVALID_SUMMARY: &str = "Unable to generate a valid session summary";
 pub(crate) const SESSION_CHANGED: &str = "Session changed during summary generation";
@@ -718,16 +717,10 @@ fn prompt_template(config: &ConfigEpoch) -> String {
         .to_owned()
 }
 
-/// The `session_summary` feature section, its keys without the section prefix.
+/// The `session_summary` feature section without its prompt.
 fn feature_config(config: &ConfigEpoch) -> Value {
-    let section: Map<String, Value> = config
-        .active_values
-        .iter()
-        .filter_map(|(key, value)| {
-            let name = key.strip_prefix(FEATURE_PREFIX)?;
-            (name != "prompt").then(|| (name.to_owned(), value.clone()))
-        })
-        .collect();
+    let mut section = config.section("session_summary");
+    section.remove("prompt");
     Value::Object(section)
 }
 

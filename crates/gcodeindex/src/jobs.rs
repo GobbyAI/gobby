@@ -10,6 +10,7 @@ pub mod maintenance_log;
 pub mod maintenance_sweep;
 pub mod native;
 pub mod nightly;
+pub mod prune;
 mod run;
 pub mod sync;
 pub mod sync_hub;

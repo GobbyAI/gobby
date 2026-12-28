@@ -270,6 +270,7 @@ async fn telegram_429_reaches_only_its_channel_limiter() -> Result<()> {
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
             })),
+            chat_backend: None,
         }),
         ..RigOptions::default()
     })?;

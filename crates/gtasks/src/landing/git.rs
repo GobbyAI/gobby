@@ -47,7 +47,7 @@ pub(super) struct Git(pub(super) Arc<DaemonGit>);
 
 impl Git {
     pub(super) async fn run(&self, cwd: &Path, args: &[&str]) -> Ran {
-        finish(&self.0, cwd, args, TIMEOUT).await
+        finish(&self.0, GitRequest::new(cwd, args.iter().copied(), TIMEOUT)).await
     }
 
     /// `git merge --ff-only`, named in the reflog by `action`. `LC_ALL` keeps the messages the
@@ -58,7 +58,11 @@ impl Git {
             ("GOBBY_LAND_COMMIT", "1"),
             ("GIT_REFLOG_ACTION", action),
         ]);
-        finish(&git, main, &["merge", "--ff-only", target], LANDING_TIMEOUT).await
+        // A killed Git can strand its reference transaction lock. Keep the bounded worker
+        // alive through runtime teardown so the next landing can use the reflog.
+        let request = GitRequest::new(main, ["merge", "--ff-only", target], LANDING_TIMEOUT)
+            .finish_after_drop();
+        finish(&git, request).await
     }
 
     pub(super) async fn text(&self, cwd: &Path, args: &[&str]) -> Result<String, GitError> {
@@ -200,9 +204,8 @@ impl Git {
     }
 }
 
-async fn finish(git: &DaemonGit, cwd: &Path, args: &[&str], timeout: Duration) -> Ran {
+async fn finish(git: &DaemonGit, request: GitRequest) -> Ran {
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-    let request = GitRequest::new(cwd, args.iter().copied(), timeout);
     let (code, timed_out, stdout, stderr) = match git.run(request).await {
         GitOutcome::Exited {
             code,

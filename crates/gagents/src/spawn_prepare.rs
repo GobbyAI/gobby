@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::{
+    checkout_admission::{self, Error as CheckoutError, Kind as CheckoutKind},
     domain_error::DomainError,
     postgres_pool::{Pool, Transaction, TransactionError},
     session_variables::SessionVariableMutation,
@@ -40,6 +41,7 @@ pub struct FreshSpawn<'a> {
     pub workflow_name: Option<&'a str>,
     pub git_branch: Option<&'a str>,
     pub workspace_path: Option<&'a str>,
+    pub owns_workspace: bool,
     pub is_local: bool,
     pub sandbox_enabled: bool,
     pub sandbox_policy_hash: Option<&'a str>,
@@ -67,6 +69,7 @@ pub enum SpawnPrepareError {
     RunConflict,
     LeaseConflict,
     LeaseWrite(WriteError),
+    Checkout(CheckoutError),
     Transaction(TransactionError),
 }
 
@@ -77,6 +80,7 @@ impl std::fmt::Display for SpawnPrepareError {
             Self::RunConflict => "agent run conflicts with existing state",
             Self::LeaseConflict => "task dispatch is already in progress",
             Self::LeaseWrite(_) => "could not reserve the task dispatch lease",
+            Self::Checkout(error) => return std::fmt::Display::fmt(error, formatter),
             Self::Transaction(_) => "could not prepare the agent run transaction",
         })
     }
@@ -108,6 +112,7 @@ pub async fn prepare_fresh_spawn_in(
     tx: &Transaction<'_>,
     spawn: &FreshSpawn<'_>,
 ) -> Result<PreparedFreshSpawn, SpawnPrepareError> {
+    admit_workspace(tx, spawn).await?;
     let observed_effort = [
         spawn.reasoning.effective_effort,
         spawn.reasoning.requested_effort,
@@ -162,6 +167,7 @@ pub async fn prepare_resume_spawn_in(
     spawn: &FreshSpawn<'_>,
     prior_run: Option<Uuid>,
 ) -> Result<(), SpawnPrepareError> {
+    admit_workspace(tx, spawn).await?;
     let target = spawn.child_id;
     tx.acquire_lock(&SessionVariableMutation { session_id: target })
         .await?;
@@ -169,7 +175,11 @@ pub async fn prepare_resume_spawn_in(
         .await?;
     let attached = tx
         .execute(
-            "UPDATE sessions SET agent_run_id = $2, updated_at = now()
+            "UPDATE sessions SET agent_run_id = $2, updated_at = now(),
+                workspace_generation = workspace_generation + CASE
+                    WHEN $6::text IS NOT NULL AND workspace_path IS DISTINCT FROM $6 THEN 1
+                    ELSE 0 END,
+                workspace_path = COALESCE($6, workspace_path)
          WHERE id = $1 AND project_id = $3 AND machine_id = $4
            AND agent_run_id IS NOT DISTINCT FROM $5
            AND status IN ('expired', 'idle', 'paused', 'waiting')",
@@ -179,6 +189,7 @@ pub async fn prepare_resume_spawn_in(
                 &spawn.project_id,
                 &spawn.machine_id,
                 &prior_run,
+                &spawn.workspace_path,
             ],
         )
         .await?;
@@ -195,6 +206,26 @@ pub async fn prepare_resume_spawn_in(
     )
     .await?;
     insert_pending_run(tx, spawn).await
+}
+
+async fn admit_workspace(
+    tx: &Transaction<'_>,
+    spawn: &FreshSpawn<'_>,
+) -> Result<(), SpawnPrepareError> {
+    let Some(path) = spawn.workspace_path.filter(|_| spawn.owns_workspace) else {
+        return Ok(());
+    };
+    let selected = spawn
+        .worktree_id
+        .map(|id| (CheckoutKind::Worktree, id))
+        .or_else(|| spawn.clone_id.map(|id| (CheckoutKind::Clone, id)));
+    let admitted = checkout_admission::admit_path(tx, spawn.machine_id, spawn.project_id, path)
+        .await
+        .map_err(SpawnPrepareError::Checkout)?;
+    if selected.is_some() && selected != admitted {
+        return Err(SpawnPrepareError::Checkout(CheckoutError::Stale));
+    }
+    Ok(())
 }
 
 async fn insert_pending_run(

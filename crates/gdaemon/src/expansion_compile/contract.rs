@@ -2,12 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_plans::checkout::select_registered_plan_root;
 use gobby_plans::completed_sections::LandingRoots;
 use gobby_plans::expansion::{ContractCompileInput, compile_contract_structure};
 use gobby_plans::expansion_runs::ExpansionRun;
-use gobby_plans::guarded_files::PlanFolder;
+use gobby_plans::guarded_files::{FileError, PlanFolder};
 use gobby_plans::plan_validation::{
     PlanCompletionOutcome, PlanValidationOptions, validate_plan_through_completion,
 };
@@ -17,22 +17,37 @@ use gobby_tasks::git::require_root_in;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::checkout::{CheckoutId, CheckoutPin};
+use super::checkout::{CheckoutId, CheckoutLookup, CheckoutPin};
 use super::inputs::{Agents, ParentTask};
+
+pub(crate) const PLAN_CHECKOUT_OPTION: &str = "plan_checkout";
+
+pub(crate) struct AdmittedPlan {
+    pub(crate) path: String,
+    pub(crate) checkout: Value,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Admitted plan checkout is unavailable or changed")]
+pub(crate) struct AdmittedCheckoutUnavailable;
+
+async fn primary_root(tx: &Transaction<'_>, machine: Uuid, project: Uuid) -> Result<String> {
+    let machine_id = machine.to_string();
+    let project_id = project.to_string();
+    require_root_in(tx, &project_id, &machine_id)
+        .await?
+        .map_err(|error| anyhow::anyhow!("{}", error.message(&project_id, &machine_id)))
+}
 
 async fn resolve_root(
     pool: &Pool,
     machine: Uuid,
-    run: &ExpansionRun,
+    project: Uuid,
+    session: Option<Uuid>,
+    requested: PathBuf,
 ) -> Result<(PathBuf, PathBuf, CheckoutId)> {
-    let project = run.project_id;
-    let requested = PathBuf::from(run.plan_file.as_deref().context("run has no plan file")?);
-    let machine_id = machine.to_string();
-    let project_id = project.to_string();
-    let session = run.triggering_session_id;
     let (primary, workspace, overlays) = pool.read_snapshot(async |tx| -> Result<_> {
-        let primary = require_root_in(tx, &project_id, &machine_id).await?
-            .map_err(|error| anyhow::anyhow!("{}", error.message(&project_id, &machine_id)))?;
+        let primary = primary_root(tx, machine, project).await?;
         let workspace = tx.query_opt(
             "SELECT workspace_path FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3",
             &[&session, &project, &machine],
@@ -70,6 +85,33 @@ async fn resolve_root(
     .await?
 }
 
+pub(super) async fn preflight_plan(
+    pool: &Pool,
+    machine: Uuid,
+    project: Uuid,
+    session: Uuid,
+    requested: &str,
+) -> Result<AdmittedPlan> {
+    let requested = PathBuf::from(requested);
+    let (root, _, checkout) =
+        resolve_root(pool, machine, project, Some(session), requested.clone()).await?;
+    tokio::task::spawn_blocking(move || {
+        let folder = PlanFolder::open(root.clone(), &project.to_string())?;
+        let checkout = CheckoutPin::capture(checkout, &folder, &root)?;
+        let path = folder.relative(&requested)?;
+        folder.check_readable(&path)?;
+        let stored = PlanFolder::stored_path(&path);
+        Ok(AdmittedPlan {
+            path: stored
+                .to_str()
+                .context("plan path is not UTF-8")?
+                .to_owned(),
+            checkout: serde_json::to_value(checkout)?,
+        })
+    })
+    .await?
+}
+
 pub(super) async fn open_folder(root: PathBuf, project: Uuid) -> Result<PlanFolder> {
     Ok(tokio::task::spawn_blocking(move || PlanFolder::open(root, &project.to_string())).await??)
 }
@@ -90,7 +132,36 @@ pub(super) async fn read_source(
     run: &ExpansionRun,
     parent: &ParentTask,
 ) -> Result<Source> {
-    let (root, primary, checkout) = resolve_root(pool, machine, run).await?;
+    let project = run.project_id;
+    let plan_file = PathBuf::from(run.plan_file.as_deref().context("run has no plan file")?);
+    let admitted = run
+        .options
+        .as_ref()
+        .and_then(|options| options.get(PLAN_CHECKOUT_OPTION))
+        .map(|value| serde_json::from_value::<CheckoutPin>(value.clone()))
+        .transpose()
+        .context(AdmittedCheckoutUnavailable)?;
+    let (root, primary, checkout) = if let Some(pin) = &admitted {
+        pool.read_snapshot(async |tx| -> Result<_> {
+            let registered = pin
+                .id
+                .registered_root(tx, project, machine, CheckoutLookup::Read)
+                .await?;
+            let primary = primary_root(tx, machine, project).await?;
+            Ok((registered, PathBuf::from(primary), pin.id))
+        })
+        .await
+        .context(AdmittedCheckoutUnavailable)?
+    } else {
+        resolve_root(
+            pool,
+            machine,
+            project,
+            run.triggering_session_id,
+            plan_file.clone(),
+        )
+        .await?
+    };
     let reference = parent
         .seq
         .map_or_else(|| parent.id.to_string(), |seq| format!("#{seq}"));
@@ -99,11 +170,22 @@ pub(super) async fn read_source(
             Ok(registry::get_plan(tx, &reference, Some(run.project_id)).await?)
         })
         .await?;
-    let plan_file = PathBuf::from(run.plan_file.as_deref().context("run has no plan file")?);
-    let project = run.project_id;
     tokio::task::spawn_blocking(move || {
-        let folder = PlanFolder::open(root.clone(), &project.to_string())?;
-        let checkout = CheckoutPin::capture(checkout, &folder, &root)?;
+        let folder = PlanFolder::open(root.clone(), &project.to_string()).map_err(|error| {
+            if admitted.is_some() && matches!(&error, FileError::Io(_) | FileError::WrongProject) {
+                anyhow::Error::new(error).context(AdmittedCheckoutUnavailable)
+            } else {
+                error.into()
+            }
+        })?;
+        let checkout = match admitted {
+            Some(pin) => {
+                pin.verify(&folder, &root)
+                    .context(AdmittedCheckoutUnavailable)?;
+                pin
+            }
+            None => CheckoutPin::capture(checkout, &folder, &root)?,
+        };
         let path = folder.relative(&plan_file)?;
         let bytes = folder.read(&path)?;
         let roots = folder

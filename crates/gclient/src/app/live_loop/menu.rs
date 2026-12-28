@@ -17,7 +17,10 @@ use ratatui::layout::{Margin, Position, Rect};
 use crate::app::PaneId;
 use crate::daemon::Daemon;
 use crate::theme::ThemeName;
+use crate::ui::hit::SidebarSection;
 use crate::ui::menu_bar::MenuBarMenu;
+use crate::ui::settings::AgentSort;
+use crate::ui::sidebar::agents::SORT_COLUMN;
 use crate::ui::sidebar::ALL_MACHINES;
 use crate::ui::{Action, Chrome, Mode, WorkspaceView};
 
@@ -80,6 +83,7 @@ pub struct ArrangeTarget {
 /// What the menu was opened on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuKind {
+    AgentSort,
     Pane(PaneId),
     Tab(usize),
     Project(String),
@@ -105,6 +109,7 @@ pub enum ArrangeLayout {
 /// What an item does when activated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
+    SetAgentSort(AgentSort),
     /// Close a menu after re-picking the value already in force.
     Noop,
     /// Lay out the target tab's panes; refused once the tab is gone or the
@@ -206,6 +211,7 @@ pub fn build_menu<W: WorkspaceView>(
     anchor: (u16, u16),
 ) -> ContextMenuState {
     let items = match &kind {
+        ContextMenuKind::AgentSort => agent_sort_items(chrome.prefs.agent_sort),
         ContextMenuKind::Pane(pane) => pane_items(ws, chrome, *pane),
         ContextMenuKind::Tab(index) => tab_items(chrome, *index),
         ContextMenuKind::Global => global_items(),
@@ -215,7 +221,33 @@ pub fn build_menu<W: WorkspaceView>(
         ContextMenuKind::MenuBar(menu) => super::menu_bar::menu_bar_items(ws, chrome, *menu),
         ContextMenuKind::Submenu(submenu) => submenu_items(chrome, submenu),
     };
-    menu_state(kind, anchor, items)
+    let mut menu = menu_state(kind, anchor, items);
+    if menu.kind == ContextMenuKind::AgentSort {
+        menu.selected = AgentSort::OPTIONS
+            .iter()
+            .position(|&option| option == chrome.prefs.agent_sort.option())
+            .unwrap_or(0);
+    }
+    menu
+}
+
+fn agent_sort_items(active: AgentSort) -> Vec<MenuItem> {
+    AgentSort::OPTIONS
+        .into_iter()
+        .map(|option| {
+            let selected = option == active.option();
+            let marker = if selected { "●" } else { " " };
+            let arrow = if selected {
+                active.arrow().unwrap_or(" ")
+            } else {
+                " "
+            };
+            item(
+                format!("{marker} {:<14} {arrow}", option.title()),
+                MenuAction::SetAgentSort(option),
+            )
+        })
+        .collect()
 }
 
 /// A menu shows only what can act now: a disabled row is left out rather
@@ -273,19 +305,45 @@ pub fn open_menu<W: WorkspaceView>(
     chrome.mode = Mode::ContextMenu;
 }
 
-/// Drop the menu and return the chrome to the terminal.
-pub fn close_menu(chrome: &mut Chrome) {
-    chrome.menu = None;
-    chrome.mode = Mode::Terminal;
+pub(super) fn open_agent_sort<W: WorkspaceView>(ws: &W, chrome: &mut Chrome) {
+    if chrome.view.sidebar_rect.is_empty() {
+        chrome.sidebar.overlay = true;
+        chrome.mode = Mode::ContextMenu;
+        let area = chrome.view.menu_bar_rect.union(chrome.view.status_rect);
+        chrome.compute_view(ws, area);
+    }
+    let heading = chrome.view.sidebar_section_rects[SidebarSection::Agents.index()];
+    let anchor = (
+        heading.x.saturating_add(SORT_COLUMN),
+        heading.y.saturating_add(1),
+    );
+    open_menu(ws, chrome, ContextMenuKind::AgentSort, anchor);
 }
 
-/// Close the menu and hand back the selected item's action, when the item
+/// Drop the menu and keep an overlaid Agents sidebar available for navigation.
+pub fn close_menu(chrome: &mut Chrome) {
+    let menu = chrome.menu.take();
+    chrome.mode = if chrome.sidebar.overlay
+        && menu.is_some_and(|menu| menu.kind == ContextMenuKind::AgentSort)
+    {
+        Mode::Navigate
+    } else {
+        Mode::Terminal
+    };
+}
+
+/// Hand back the selected item's action, when the item
 /// is enabled. An enabled row that opens a submenu leaves the menu open so
 /// the submenu cascades from it.
 pub fn activate_menu(chrome: &mut Chrome) -> Option<(ContextMenuKind, MenuAction)> {
     if let Some(menu) = chrome.menu.as_ref() {
         if let Some(item) = menu.items.get(menu.selected) {
-            if item.enabled && matches!(item.action, MenuAction::OpenSubmenu(_)) {
+            if item.enabled
+                && matches!(
+                    item.action,
+                    MenuAction::OpenSubmenu(_) | MenuAction::SetAgentSort(_)
+                )
+            {
                 return Some((menu.kind.clone(), item.action.clone()));
             }
         }
@@ -309,6 +367,23 @@ where
 {
     match action {
         MenuAction::Noop => {}
+        MenuAction::SetAgentSort(option) => {
+            let current = chrome.prefs.agent_sort;
+            chrome.prefs.agent_sort = if *option == current.option() {
+                current.flipped()
+            } else {
+                option.option()
+            };
+            persist_prefs(workspace.gobby_home(), chrome);
+            if let Some(menu) = &chrome.menu {
+                chrome.menu = Some(build_menu(
+                    workspace,
+                    chrome,
+                    menu.kind.clone(),
+                    menu.anchor,
+                ));
+            }
+        }
         MenuAction::SwapWithFocused(pane) => swap_with_focused(chrome, *pane),
         MenuAction::ClearPaneName(pane) => {
             if let Some(pane) = workspace.panes.get_mut(pane) {

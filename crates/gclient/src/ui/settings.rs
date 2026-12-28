@@ -60,11 +60,19 @@ impl PassthroughModifier {
 /// Order of the sidebar's agent rows: `grouped` keeps
 /// the tab order, `priority` puts the most urgent row first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum AgentSort {
     #[default]
     Grouped,
     Priority,
+    SessionAsc,
+    SessionDesc,
+    NameAsc,
+    NameDesc,
+    TaskAsc,
+    TaskDesc,
+    ModelAsc,
+    ModelDesc,
 }
 
 /// The edge the sidebar keeps, pinned or as an overlay.
@@ -129,19 +137,74 @@ impl TitleScrolling {
 }
 
 impl AgentSort {
-    /// The prefs-file spelling, which the settings row and the sidebar
-    /// header show.
+    pub const OPTIONS: [Self; 6] = [
+        Self::Grouped,
+        Self::Priority,
+        Self::SessionAsc,
+        Self::NameAsc,
+        Self::TaskAsc,
+        Self::ModelAsc,
+    ];
+
+    /// The prefs-file spelling shown in Settings.
     pub fn label(self) -> &'static str {
         match self {
-            AgentSort::Grouped => "grouped",
-            AgentSort::Priority => "priority",
+            Self::Grouped => "grouped",
+            Self::Priority => "priority",
+            Self::SessionAsc => "session-asc",
+            Self::SessionDesc => "session-desc",
+            Self::NameAsc => "name-asc",
+            Self::NameDesc => "name-desc",
+            Self::TaskAsc => "task-asc",
+            Self::TaskDesc => "task-desc",
+            Self::ModelAsc => "model-asc",
+            Self::ModelDesc => "model-desc",
+        }
+    }
+
+    pub fn option(self) -> Self {
+        match self {
+            Self::SessionDesc => Self::SessionAsc,
+            Self::NameDesc => Self::NameAsc,
+            Self::TaskDesc => Self::TaskAsc,
+            Self::ModelDesc => Self::ModelAsc,
+            option => option,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Grouped => "Tab order",
+            Self::Priority => "Priority",
+            Self::SessionAsc | Self::SessionDesc => "Session ref",
+            Self::NameAsc | Self::NameDesc => "Pane name",
+            Self::TaskAsc | Self::TaskDesc => "Task ref",
+            Self::ModelAsc | Self::ModelDesc => "Provider/model",
+        }
+    }
+
+    pub fn arrow(self) -> Option<&'static str> {
+        match self {
+            Self::Grouped | Self::Priority => None,
+            _ if self == self.option() => Some("▲"),
+            _ => Some("▼"),
+        }
+    }
+
+    pub fn flipped(self) -> Self {
+        match self {
+            Self::SessionAsc => Self::SessionDesc,
+            Self::NameAsc => Self::NameDesc,
+            Self::TaskAsc => Self::TaskDesc,
+            Self::ModelAsc => Self::ModelDesc,
+            other => other.option(),
         }
     }
 
     pub fn toggled(self) -> Self {
         match self {
-            AgentSort::Grouped => AgentSort::Priority,
-            AgentSort::Priority => AgentSort::Grouped,
+            Self::Priority => Self::Grouped,
+            _ => Self::Priority,
         }
     }
 }

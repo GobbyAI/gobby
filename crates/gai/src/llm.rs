@@ -10,6 +10,7 @@ pub(crate) mod embed_cache;
 pub(crate) mod embed_transport;
 mod endpoint;
 pub mod endpoint_chat;
+pub mod endpoint_prepare;
 pub mod generate;
 pub mod generation;
 pub(crate) mod images;
@@ -20,7 +21,7 @@ pub mod tool_chat;
 pub mod tool_lease;
 pub mod tools;
 
-pub use candidates::{FeatureRoutingError, validate_feature_routing};
+pub use candidates::{ChatCandidate, FeatureRoutingError, chat_candidates, validate_feature_routing};
 pub(crate) use endpoint::vllm_origin;
 pub use generate::generation_router;
 pub use generation::{

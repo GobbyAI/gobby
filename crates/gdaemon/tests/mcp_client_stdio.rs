@@ -28,6 +28,11 @@ use tempfile::TempDir;
 const FIXTURE: &str = env!("CARGO_BIN_EXE_gdaemon-mcp-fixture");
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 
+fn fixture_dir() -> TempDir {
+    let base = fs::canonicalize(std::env::temp_dir()).expect("resolve the system temporary root");
+    tempfile::tempdir_in(base).expect("create a private fixture directory")
+}
+
 /// The production policy with no connect retry, the daemon binary as watchdog host (a test
 /// binary cannot host it) and the server log in `dir`.
 fn one_shot_config(dir: &Path) -> PoolConfig {
@@ -85,7 +90,7 @@ async fn seen(pool: &Pool, server: &ServerSpec, name: &str) -> Option<String> {
 /// env over them, and no other daemon variable reaches the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pool_launches_with_the_prepared_environment() {
-    let dir = tempfile::tempdir().expect("a record directory");
+    let dir = fixture_dir();
     let home = dir.path().join("spec-home").display().to_string();
     let server = spec(
         "prepared-env",
@@ -132,7 +137,7 @@ async fn pool_launches_with_the_prepared_environment() {
 async fn the_command_is_never_expanded() {
     let command = format!("${{GDAEMON_MCP_STDIO_TEST_UNSET:-{FIXTURE}}}");
     let server = spec("literal-command", &command, &[]);
-    let dir = tempfile::tempdir().expect("a log directory");
+    let dir = fixture_dir();
     let pool = Pool::new(one_shot_config(dir.path()));
     let reply = pool.request(getenv(&server, "PATH")).await;
     pool.shutdown().await;
@@ -152,7 +157,7 @@ async fn the_command_is_never_expanded() {
 /// without its loopback confinement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_loopback_hook_starts_no_process() {
-    let dir = tempfile::tempdir().expect("a record directory");
+    let dir = fixture_dir();
     let server = ServerSpec {
         runtime_hook: Some("loopback_browser".to_owned()),
         ..spec(
@@ -193,7 +198,7 @@ struct Tree {
 }
 
 fn new_tree() -> Tree {
-    let dir = tempfile::tempdir().expect("a candidate tree");
+    let dir = fixture_dir();
     let root = dir.path().join("root");
     let home = dir.path().join("home");
     let gobby_home = dir.path().join("gobby");
@@ -471,8 +476,8 @@ struct Owner {
 #[cfg(unix)]
 impl Owner {
     fn start(mode: &str, text: &str) -> Self {
-        let dir = tempfile::tempdir().expect("a record directory");
-        let home = tempfile::tempdir().expect("a Gobby home");
+        let dir = fixture_dir();
+        let home = fixture_dir();
         let harness = Command::new(FIXTURE)
             .arg("--own-pool")
             .arg(dir.path())
@@ -650,7 +655,7 @@ fn stderr_reaches_server_log() {
 /// whether a server process started.
 #[cfg(unix)]
 async fn call_with_log(log: &Path) -> (bool, bool) {
-    let dir = tempfile::tempdir().expect("a record directory");
+    let dir = fixture_dir();
     let record = dir.path().display().to_string();
     let server = spec(
         "log-target",
@@ -661,13 +666,26 @@ async fn call_with_log(log: &Path) -> (bool, bool) {
         server_log: log.to_owned(),
         ..one_shot_config(dir.path())
     });
-    let reply = pool.request(getenv(&server, "PATH")).await;
+    let reply = pool
+        .request(McpRequest {
+            call_id: "stdio-start-admission".to_owned(),
+            op: McpOp::CallTool,
+            server,
+            tool: Some("stderr".to_owned()),
+            arguments: json!({"text": LOG_MARKER}).as_object().cloned(),
+            uri: None,
+            timeout_ms: 60_000,
+        })
+        .await;
     pool.shutdown().await;
     (
         matches!(reply, McpReply::Ok { .. }),
         dir.path().join("launches").exists(),
     )
 }
+
+#[cfg(unix)]
+const LOG_MARKER: &str = "stdio-start-admission-marker";
 
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
@@ -685,12 +703,11 @@ fn mode_of(path: &Path) -> u32 {
         & 0o777
 }
 
-/// A private log keeps its content, and a readable directory is made private. A log that others
-/// could read is refused and left as it was, because they may still hold it open.
+/// A private log keeps its content, and a readable directory is made private.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_existing_server_log_is_kept_only_if_private() {
-    let dir = tempfile::tempdir().expect("a log directory");
+async fn an_existing_private_server_log_is_kept() {
+    let dir = fixture_dir();
     let log = dir.path().join("mcp-servers.log");
     fs::write(&log, "earlier\n").expect("an existing log");
     set_mode(&log, 0o600);
@@ -701,16 +718,36 @@ async fn an_existing_server_log_is_kept_only_if_private() {
     assert!(mode_of(dir.path()) == 0o700, "the directory is now private");
     assert!(
         fs::read_to_string(&log).is_ok_and(|text| text.starts_with("earlier\n")),
-        "the existing log is appended to"
+        "the existing log contents are retained"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_formerly_readable_server_log_gets_a_private_inode() {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
 
     for mode in [0o640, 0o604] {
+        let dir = fixture_dir();
+        let log = dir.path().join("mcp-servers.log");
+        fs::write(&log, "earlier\n").expect("an existing log");
         set_mode(&log, mode);
-        assert!(
-            call_with_log(&log).await == (false, false),
-            "a mode {mode:o} log starts no server"
+        let mut old = fs::File::open(&log).expect("an existing read handle");
+        let old_inode = old.metadata().expect("old inode metadata").ino();
+
+        assert_eq!(call_with_log(&log).await, (true, true));
+
+        assert_ne!(
+            fs::metadata(&log).expect("new inode metadata").ino(),
+            old_inode
         );
-        assert!(mode_of(&log) == mode, "a refused log keeps its mode");
+        assert_eq!(mode_of(&log), 0o600);
+        let mut old_contents = String::new();
+        old.read_to_string(&mut old_contents)
+            .expect("read old inode");
+        assert_eq!(old_contents, "earlier\n");
+        assert!(fs::read_to_string(&log).is_ok_and(|text| text.contains(LOG_MARKER)));
     }
 }
 
@@ -719,7 +756,7 @@ async fn an_existing_server_log_is_kept_only_if_private() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_linked_server_log_starts_no_process() {
     for kind in ["symlink", "hard link"] {
-        let dir = tempfile::tempdir().expect("a log directory");
+        let dir = fixture_dir();
         let other = dir.path().join("other");
         let log = dir.path().join("mcp-servers.log");
         fs::write(&other, "").expect("another file");
@@ -744,7 +781,7 @@ async fn a_fifo_server_log_is_refused_without_blocking() {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let dir = tempfile::tempdir().expect("a log directory");
+    let dir = fixture_dir();
     let log = dir.path().join("mcp-servers.log");
     let name = std::ffi::CString::new(log.as_os_str().as_bytes()).expect("a path with no NUL");
     // SAFETY: `name` is a valid NUL-terminated string that outlives the call.
@@ -778,7 +815,7 @@ async fn a_fifo_server_log_is_refused_without_blocking() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_untrusted_log_directory_starts_no_process() {
-    let dir = tempfile::tempdir().expect("a parent directory");
+    let dir = fixture_dir();
     let group = dir.path().join("group");
     fs::create_dir(&group).expect("a directory");
     set_mode(&group, 0o770);
@@ -803,6 +840,90 @@ async fn an_untrusted_log_directory_starts_no_process() {
         );
         assert!(!log.exists(), "no log is created in a {kind} directory");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_untrusted_log_ancestor_is_refused_before_creation() {
+    let dir = fixture_dir();
+    let ancestor = dir.path().join("ancestor");
+    fs::create_dir(&ancestor).expect("an ancestor of the log directory");
+    set_mode(&ancestor, 0o770);
+    let logs = ancestor.join("logs");
+
+    assert_eq!(
+        call_with_log(&logs.join("mcp-servers.log")).await,
+        (false, false)
+    );
+    assert!(
+        !logs.exists(),
+        "the unsafe ancestor was rejected before creation"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_symlink_above_the_log_directory_starts_no_process() {
+    let dir = fixture_dir();
+    let actual = dir.path().join("actual");
+    fs::create_dir(&actual).expect("the real ancestor");
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&actual, &alias).expect("a symlink ancestor");
+
+    assert_eq!(
+        call_with_log(&alias.join("logs/mcp-servers.log")).await,
+        (false, false)
+    );
+    assert!(
+        !actual.join("logs").exists(),
+        "the target directory was untouched"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn add_launch_fixture_acl(path: &Path, entry: &str) {
+    let status = Command::new("/bin/chmod")
+        .args(["+a", entry])
+        .arg(path)
+        .status()
+        .expect("install a macOS ACL on the temporary fixture");
+    assert!(status.success(), "the ACL fixture was installed");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ancestor_deny_delete_acl_allows_a_private_stdio_launch() {
+    let dir = fixture_dir();
+    add_launch_fixture_acl(dir.path(), "group:everyone deny delete");
+    let log = dir.path().join("logs/mcp-servers.log");
+
+    assert_eq!(call_with_log(&log).await, (true, true));
+    assert_eq!(mode_of(&log), 0o600);
+    assert!(fs::read_to_string(&log).is_ok_and(|text| text.contains(LOG_MARKER)));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acl_exposed_log_directory_is_refused_before_creation() {
+    let dir = fixture_dir();
+    add_launch_fixture_acl(dir.path(), "group:everyone allow list,search");
+    let log = dir.path().join("mcp-servers.log");
+
+    assert_eq!(call_with_log(&log).await, (false, false));
+    assert!(!log.exists(), "the exposed directory gains no log");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acl_exposed_server_log_starts_no_process() {
+    let dir = fixture_dir();
+    let log = dir.path().join("mcp-servers.log");
+    fs::write(&log, "earlier\n").expect("an existing log");
+    set_mode(&log, 0o600);
+    add_launch_fixture_acl(&log, "group:everyone allow read");
+
+    assert_eq!(call_with_log(&log).await, (false, false));
+    assert!(fs::read_to_string(&log).is_ok_and(|text| text == "earlier\n"));
 }
 
 // MUX-2: a stored `runtime_launch` declaration at launch. It is checked before any process
@@ -1209,12 +1330,79 @@ fn a_config_root_below_a_writable_ancestor_is_refused() {
             prepare(&declared(content_declaration(), &[]), &env).is_err(),
             "a root below a {mode:o} ancestor is refused"
         );
+        assert!(
+            !tree.launch_root.exists(),
+            "the unsafe root was never created"
+        );
     }
     set_mode(&gobby_home, 0o1777);
     let prepared =
         prepare(&declared(content_declaration(), &[]), &env).expect("a sticky ancestor is trusted");
     passed_file(&prepared.args);
     set_mode(&gobby_home, 0o755);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_above_the_config_root_is_refused_before_creation() {
+    let tree = new_tree();
+    let actual = tree.launch_root.parent().expect("the real home");
+    let alias = actual.with_file_name("alias");
+    std::os::unix::fs::symlink(actual, &alias).expect("a symlink ancestor");
+    let env = Host {
+        launch_root: Some(alias.join("mcp")),
+        ..host(&tree, &[])
+    };
+
+    assert!(prepare(&declared(content_declaration(), &[]), &env).is_err());
+    assert!(
+        !tree.launch_root.exists(),
+        "the target directory was untouched"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_config_symlink_to_a_file_in_the_same_root_is_refused() {
+    let tree = new_tree();
+    private_root(&tree);
+    let actual = tree.launch_root.join("actual.json");
+    fs::write(&actual, "{}").expect("a private config");
+    set_mode(&actual, 0o600);
+    let alias = tree.launch_root.join("alias.json");
+    std::os::unix::fs::symlink(&actual, &alias).expect("a symlink to the config");
+
+    let declaration = declared(path_declaration("alias.json"), &[]);
+    assert!(prepare(&declaration, &host(&tree, &[])).is_err());
+    assert!(fs::read_to_string(&actual).is_ok_and(|text| text == "{}"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_acl_exposed_config_root_is_refused_before_writing() {
+    let tree = new_tree();
+    private_root(&tree);
+    add_launch_fixture_acl(&tree.launch_root, "group:everyone allow list,search");
+
+    let declaration = declared(content_declaration(), &[]);
+    assert!(prepare(&declaration, &host(&tree, &[])).is_err());
+    let entries = fs::read_dir(&tree.launch_root).expect("read the fixture directory");
+    assert_eq!(entries.count(), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_acl_exposed_config_file_is_refused() {
+    let tree = new_tree();
+    private_root(&tree);
+    let path = tree.launch_root.join("config.json");
+    fs::write(&path, "{}").expect("a private config");
+    set_mode(&path, 0o600);
+    add_launch_fixture_acl(&path, "group:everyone allow read");
+
+    let declaration = declared(path_declaration("config.json"), &[]);
+    assert!(prepare(&declaration, &host(&tree, &[])).is_err());
+    assert!(fs::read_to_string(&path).is_ok_and(|text| text == "{}"));
 }
 
 /// A spec without a declaration keeps its wire form, so its pool fingerprint is unchanged, and a

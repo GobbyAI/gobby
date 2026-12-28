@@ -1,7 +1,8 @@
 name: openapi
 description: MCP tools generated from an OpenAPI 3.x specification (AWS Labs openapi-mcp-server)
-version: 1
+version: 2
 enabled: true
+output_repair: true
 transport: stdio
 command: uvx
 args: ["awslabs.openapi-mcp-server@1.1.5", "--log-level", "ERROR"]

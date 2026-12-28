@@ -4,11 +4,13 @@
 
 use gobby_core::admission::{PeerClaimant, VerifiedSocketPeer};
 use gobby_ingress::sessions::cli_claim::{StartupPin, same_process};
+use gobby_sessions::hook_rows::{HookMutationScope, HookRows};
 use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES};
 use gobby_workflows::event::{HookEventType, SessionSource};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::reported_pane::{PaneProbe, reported_terminal, without_pane};
 use super::{NativeTerminalStore, parse_context};
 use crate::hook_handlers::session_start::admission::{StartRow, StartRowKind};
 use crate::hook_handlers::session_start::terminal_owner::{LocalCliProof, TerminalStore};
@@ -16,6 +18,7 @@ use crate::hook_handlers::session_start::terminal_owner::{LocalCliProof, Termina
 /// The pane binding one local delivery may make for its session.
 pub struct ProvenPane {
     store: NativeTerminalStore,
+    probe: PaneProbe,
     peer: Option<VerifiedSocketPeer>,
     /// The delivery's own claim brought the session back.
     revived: bool,
@@ -25,14 +28,52 @@ impl ProvenPane {
     /// `peer` is the delivery's kernel-verified local peer, never anything its body names.
     pub fn new(
         store: NativeTerminalStore,
+        probe: PaneProbe,
         peer: Option<VerifiedSocketPeer>,
         revived: bool,
     ) -> Self {
         Self {
             store,
+            probe,
             peer,
             revived,
         }
+    }
+
+    /// Merges the terminal context this delivery reported into `session`. The pane it names is
+    /// stored and bound only when the delivery's own peer is proven to sit in it.
+    pub(crate) async fn backfill(
+        &self,
+        rows: &HookRows<'_>,
+        session: Uuid,
+        scope: HookMutationScope,
+        context: &Map<String, Value>,
+    ) -> anyhow::Result<Option<SessionRow>> {
+        let Some(reported) = reported_terminal(context) else {
+            return Ok(rows
+                .backfill_terminal_context_in_scope(session, scope, Some(&without_pane(context)))
+                .await?);
+        };
+        // A session bound to the pane it reports costs no kernel read.
+        if self.store.held_pane(session).await? != Some(reported) {
+            let cli = match &self.peer {
+                Some(peer) => LocalCliProof::from_verified_peer(peer).await,
+                None => None,
+            };
+            if let Some(probed) = self
+                .store
+                .probe_pane(&self.probe, session, reported, cli)
+                .await?
+            {
+                return self
+                    .store
+                    .backfill_probed(session, scope, context, probed)
+                    .await;
+            }
+        }
+        Ok(rows
+            .backfill_terminal_context_in_scope(session, scope, Some(context))
+            .await?)
     }
 
     /// Binds the pane `row` stores. A pane the session holds already is proven again only when

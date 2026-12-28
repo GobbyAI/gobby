@@ -206,9 +206,7 @@ struct GraphFixture {
 
 impl GraphFixture {
     fn new(db: &RunDatabase) -> Self {
-        let isolated = isolated_falkor()
-            .expect("validate isolated graph address")
-            .expect("configure isolated graph credential");
+        let isolated = isolated_falkor().expect("validate isolated graph address");
         assert_eq!(isolated.port, ISOLATED_FALKOR_PORT);
         let config = FalkorConfig {
             host: isolated.host,

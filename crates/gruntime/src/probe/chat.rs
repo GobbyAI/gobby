@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use super::tls::trusted;
 use super::{
-    Failure, ProbeEndpoint, ProbeImage, TEXT_PROMPT, TEXT_TOKEN, VISION_PROMPT, member,
-    shown_hiding, text_member, truthy,
+    Failure, ProbeEndpoint, ProbeFailure, ProbeImage, TEXT_PROMPT, TEXT_TOKEN, VISION_PROMPT,
+    member, shown_hiding, text_member, truthy,
 };
 use crate::json::{self, Json};
 use crate::pystr;
@@ -81,15 +81,19 @@ impl<'a> Adapter<'a> {
         &self.model
     }
 
-    pub(super) async fn probe_text(&self) -> Result<(), Failure> {
+    pub(super) async fn probe_text(&self) -> Result<(), ProbeFailure> {
         let reply = self.generate(TEXT_PROMPT, DEFAULT_SYSTEM, None).await?;
         if reply.contains(TEXT_TOKEN) {
             return Ok(());
         }
-        Err("Chat-completions text probe returned an unexpected response".to_owned())
+        Err(
+            "Chat-completions text probe returned an unexpected response"
+                .to_owned()
+                .into(),
+        )
     }
 
-    pub(super) async fn probe_json(&self) -> Result<(), Failure> {
+    pub(super) async fn probe_json(&self) -> Result<(), ProbeFailure> {
         const PROMPT: &str = r#"Reply with JSON {"ok": true} and nothing else."#;
         const SYSTEM: &str = "You are a helpful assistant. Respond with valid JSON.";
         let reply = match &self.provider {
@@ -107,13 +111,17 @@ impl<'a> Adapter<'a> {
         };
         match parse_reply(&reply)? {
             Json::Object(_) => Ok(()),
-            _ => Err("Chat-completions JSON probe returned a non-object".to_owned()),
+            _ => Err("Chat-completions JSON probe returned a non-object"
+                .to_owned()
+                .into()),
         }
     }
 
-    pub(super) async fn probe_tools(&self) -> Result<(), Failure> {
+    pub(super) async fn probe_tools(&self) -> Result<(), ProbeFailure> {
         let Provider::OpenAi(url) = &self.provider else {
-            return Err("Endpoint adapter has no client for tool probing".to_owned());
+            return Err("Endpoint adapter has no client for tool probing"
+                .to_owned()
+                .into());
         };
         let body = json!({
             "model": self.model,
@@ -137,15 +145,19 @@ impl<'a> Adapter<'a> {
         if member(first_message(&answer)?, "tool_calls").is_some_and(truthy) {
             return Ok(());
         }
-        Err("Chat-completions tool probe returned no tool call".to_owned())
+        Err("Chat-completions tool probe returned no tool call"
+            .to_owned()
+            .into())
     }
 
-    pub(super) async fn probe_vision(&self) -> Result<(), Failure> {
+    pub(super) async fn probe_vision(&self) -> Result<(), ProbeFailure> {
         let image = ProbeImage::random()?;
         let reply = self
             .generate(VISION_PROMPT, "You are a vision assistant.", Some(&image))
             .await?;
-        image.check_reply("Chat-completions", &reply, self.endpoint.api_key.as_deref())
+        image
+            .check_reply("Chat-completions", &reply, self.endpoint.api_key.as_deref())
+            .map_err(ProbeFailure::from)
     }
 
     /// Returns the model's words. The SDK's format has no blank answer.
@@ -154,7 +166,7 @@ impl<'a> Adapter<'a> {
         prompt: &str,
         system: &str,
         image: Option<&ProbeImage>,
-    ) -> Result<String, Failure> {
+    ) -> Result<String, ProbeFailure> {
         let encoded = image.map(|image| STANDARD.encode(&image.png));
         let data_url = encoded
             .as_ref()
@@ -175,7 +187,8 @@ impl<'a> Adapter<'a> {
                         "OpenAI-compatible provider at {} using model {} returned blank content",
                         pystr::repr(&self.endpoint.api_base),
                         pystr::repr(&self.model)
-                    ));
+                    )
+                    .into());
                 }
                 Ok(reply)
             }
@@ -220,14 +233,17 @@ impl<'a> Adapter<'a> {
         })
     }
 
-    async fn complete(&self, url: &str, body: &Value) -> Result<Json, Failure> {
+    async fn complete(&self, url: &str, body: &Value) -> Result<Json, ProbeFailure> {
         let request = authorized(self.client.post(url), self.endpoint)?.json(body);
-        let answer = exchange(request).await.map_err(transport_text)?;
+        let answer = exchange(request).await.map_err(transport_failure)?;
         if !answer.status.is_success() {
             let key = self.endpoint.api_key.as_deref().unwrap_or_default();
-            return Err(sdk_status_text(answer.status, &answer.body, key));
+            return Err(ProbeFailure {
+                detail: sdk_status_text(answer.status, &answer.body, key),
+                class: format!("HTTP {}", answer.status.as_u16()).into(),
+            });
         }
-        json::parse(&answer.body).map_err(|error| error.to_string())
+        json::parse(&answer.body).map_err(|error| error.to_string().into())
     }
 
     fn ollama_chat(&self, prompt: &str, system: &str, image: Option<String>) -> Value {
@@ -245,7 +261,7 @@ impl<'a> Adapter<'a> {
     }
 
     /// Ollama's requests carry no key.
-    async fn ollama_answer(&self, url: &str, body: &Value) -> Result<Json, Failure> {
+    async fn ollama_answer(&self, url: &str, body: &Value) -> Result<Json, ProbeFailure> {
         native_answer(self.client.post(url).json(body), "Ollama").await
     }
 }
@@ -311,6 +327,20 @@ fn transport_text(error: reqwest::Error) -> Failure {
     text
 }
 
+fn transport_failure(error: reqwest::Error) -> ProbeFailure {
+    let class = if error.is_timeout() {
+        "HTTP timeout"
+    } else if error.is_connect() {
+        "HTTP connection failure"
+    } else {
+        "HTTP transport failure"
+    };
+    ProbeFailure {
+        detail: transport_text(error),
+        class: class.into(),
+    }
+}
+
 /// The text of the SDK's `APIStatusError`, which names the status only when the body is
 /// JSON or empty. A JSON body that echoes `key` hides it before its repr.
 fn sdk_status_text(status: StatusCode, body: &[u8], key: &str) -> Failure {
@@ -350,14 +380,17 @@ fn httpx_status_text(answer: &HttpAnswer) -> Failure {
     )
 }
 
-async fn native_answer(request: RequestBuilder, provider: &str) -> Result<Json, Failure> {
-    let answer = exchange(request).await.map_err(transport_text)?;
+async fn native_answer(request: RequestBuilder, provider: &str) -> Result<Json, ProbeFailure> {
+    let answer = exchange(request).await.map_err(transport_failure)?;
     if !answer.status.is_success() {
-        return Err(httpx_status_text(&answer));
+        return Err(ProbeFailure {
+            detail: httpx_status_text(&answer),
+            class: format!("HTTP {}", answer.status.as_u16()).into(),
+        });
     }
     match json::parse(&answer.body).map_err(|error| error.to_string())? {
         answer @ Json::Object(_) => Ok(answer),
-        _ => Err(format!("{provider} returned a non-object response")),
+        _ => Err(format!("{provider} returned a non-object response").into()),
     }
 }
 

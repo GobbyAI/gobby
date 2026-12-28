@@ -62,6 +62,7 @@ fn a_codex_seat_never_joins_a_shared_host() -> Result<()> {
         read_paths: vec![],
         write_paths: vec![],
         deny_paths: vec![],
+        run_socket_root: None,
     };
     for (name, resumed) in [("codex-fresh", false), ("codex-resume", true)] {
         let case = cases.iter().find(|case| case["name"] == name);

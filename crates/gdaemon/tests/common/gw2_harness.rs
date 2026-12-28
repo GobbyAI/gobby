@@ -553,14 +553,44 @@ impl GatewayHarness {
             Some(old),
             "the held op runs in the worker"
         );
-        let killed = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{old}")])
-            .status()
-            .expect("run kill");
-        assert!(killed.success(), "kill the held worker's group");
+        #[cfg(unix)]
+        let old_group = {
+            use nix::sys::signal::{Signal, killpg};
+            use nix::unistd::{Pid, getpgid, getpgrp};
+
+            let leader = Pid::from_raw(i32::try_from(old).expect("worker PID fits in pid_t"));
+            assert!(leader.as_raw() > 1, "worker PID must name one process");
+            let group = getpgid(Some(leader))
+                .unwrap_or_else(|error| panic!("read the held worker {old}'s group: {error}"));
+            assert_eq!(group, leader, "the held worker must lead its own group");
+            assert_ne!(
+                group,
+                getpgrp(),
+                "the worker must be outside the test group"
+            );
+            killpg(group, Signal::SIGKILL)
+                .unwrap_or_else(|error| panic!("kill the held worker group {old}: {error}"));
+            leader
+        };
+        #[cfg(not(unix))]
+        {
+            let killed = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{old}")])
+                .status()
+                .expect("run kill");
+            assert!(killed.success(), "kill the held worker's group");
+        }
         loop {
             match self.daemon.current_worker_pid() {
-                Some(new) if new != old => return (old, new),
+                Some(new) if new != old => {
+                    #[cfg(unix)]
+                    assert_eq!(
+                        nix::unistd::getpgid(Some(old_group)),
+                        Err(nix::errno::Errno::ESRCH),
+                        "gdaemon must reap held worker {old} before replacing it with {new}"
+                    );
+                    return (old, new);
+                }
                 _ => {
                     assert!(Instant::now() < deadline, "gdaemon launched no new worker");
                     std::thread::sleep(Duration::from_millis(50));
@@ -951,19 +981,19 @@ pub const STDIO_REPLAYS: [(&str, &str); 11] = [
     ),
     (
         "mux_stdio_list_mcp_servers",
-        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
+        "http_replay::v3_cases_proxy_self_replay",
     ),
     (
         "mux_stdio_add_mcp_server",
-        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
+        "http_replay::v3_cases_proxy_self_replay",
     ),
     (
         "mux_stdio_remove_mcp_server",
-        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
+        "http_replay::v3_cases_proxy_self_replay",
     ),
     (
         "mux_stdio_import_mcp_server",
-        "mcp_gw2_stdio::successful_stdio_cases_match_pythons_recordings",
+        "http_replay::v3_cases_proxy_self_replay",
     ),
     (
         "mux_stdio_add_mcp_server_unbound",
@@ -1113,6 +1143,15 @@ impl GmcpStdio {
     /// naming the aliased project. Any other seed or credential is refused, and so is a case
     /// this driver's test does not own or has already replayed.
     pub fn replay(&self, case: &Value) -> Result<Value, String> {
+        self.replay_with(case, |_, seed| seed(), |_, call| call())
+    }
+
+    pub(crate) fn replay_with(
+        &self,
+        case: &Value,
+        mut observe_seed: impl FnMut(&GatewayHarness, &mut dyn FnMut() -> (u16, Value)) -> (u16, Value),
+        observe_call: impl FnOnce(&GatewayHarness, &dyn Fn() -> Value) -> Value,
+    ) -> Result<Value, String> {
         let harness = &self.0;
         let name = case["name"].as_str().ok_or("a case names itself")?;
         REPLAYED.claim(&self.1, name)?;
@@ -1156,12 +1195,14 @@ impl GmcpStdio {
                     if body["credential"] != "operator" {
                         return Err(format!("{name}: an HTTP seed is sent as the operator only"));
                     }
-                    let (status, answer) = harness.request(
-                        body["method"].as_str().unwrap_or("POST"),
-                        body["path"].as_str().unwrap_or_default(),
-                        json!({"Authorization": format!("Bearer {}", harness.operator_key())}),
-                        sent,
-                    );
+                    let (status, answer) = observe_seed(harness, &mut || {
+                        harness.request(
+                            body["method"].as_str().unwrap_or("POST"),
+                            body["path"].as_str().unwrap_or_default(),
+                            json!({"Authorization": format!("Bearer {}", harness.operator_key())}),
+                            sent.take(),
+                        )
+                    });
                     if status >= 300 {
                         return Err(format!("{name}: the HTTP seed answered {status}: {answer}"));
                     }
@@ -1187,7 +1228,9 @@ impl GmcpStdio {
         let tool = invocation["tool"]
             .as_str()
             .ok_or_else(|| format!("{name}: no tool"))?;
-        Ok(self.call(tool, &invocation["arguments"], binding))
+        Ok(observe_call(harness, &|| {
+            self.call(tool, &invocation["arguments"], binding)
+        }))
     }
 }
 

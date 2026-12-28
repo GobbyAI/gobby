@@ -757,3 +757,146 @@ async fn a_second_final_reply_waits_and_is_then_spoken_in_full() {
         ]
     );
 }
+
+/// A rendered message as the transcript processor announces it: `content` joins every text.
+fn rendered(id: &str, role: &str, blocks: &[Option<&str>]) -> Value {
+    let texts: Vec<_> = blocks.iter().copied().flatten().collect();
+    let blocks: Vec<_> = blocks
+        .iter()
+        .map(|text| match text {
+            Some(text) => json!({"type": "text", "content": text}),
+            None => json!({"type": "tool_chain", "content": null}),
+        })
+        .collect();
+    json!({"id": id, "role": role, "content": texts.join(" "), "content_blocks": blocks})
+}
+
+impl Fixture {
+    async fn announce(&self, session: &str, message: Value) {
+        let message = message.as_object().unwrap();
+        self.voice
+            .feed_attached_session(session, message, true)
+            .await
+            .unwrap();
+    }
+
+    async fn reply(&self, session: &str, id: &str, text: &str) {
+        self.announce(session, rendered(id, "assistant", &[Some(text)]))
+            .await;
+    }
+
+    /// Runs one more ordinary turn and requires its reply to be the only one started,
+    /// so an earlier reply that was wrongly kept shows up before it.
+    async fn next_turn_is_the_first_heard(&self, session: &str) {
+        self.reply(session, "fresh", "Fresh reply.").await;
+        self.voice.finish_turn(session, true);
+        self.driver.wait_started(1).await;
+        self.driver.step("fresh", Step::Finish).await;
+        assert_eq!(
+            self.driver.started(),
+            [(session.to_owned(), "fresh".to_owned())]
+        );
+    }
+
+    async fn wait_retired(&self, replies: &[&str]) {
+        timeout(TEST_BOUND, async {
+            while self.driver.retired().len() < replies.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("speech must be dropped");
+        assert_eq!(self.driver.retired(), replies);
+    }
+}
+
+#[tokio::test]
+async fn a_finished_turn_speaks_only_its_last_text_and_only_once() {
+    let fixture = Fixture::new();
+    fixture.listen(1, "session").await;
+    let turn = [Some("Let me check."), None, Some("All done.")];
+    fixture
+        .announce("session", rendered("turn", "assistant", &turn))
+        .await;
+    fixture.voice.finish_turn("session", true);
+    fixture.driver.wait_started(1).await;
+    fixture.driver.step("turn", Step::Finish).await;
+    fixture.voice.finish_turn("session", true);
+    fixture.reply("session", "next", "Next reply.").await;
+    fixture.voice.finish_turn("session", true);
+    fixture.driver.wait_started(2).await;
+    fixture.driver.step("next", Step::Finish).await;
+    assert_eq!(
+        *fixture.driver.fed.lock().unwrap(),
+        [
+            ("turn".to_owned(), "All done.".to_owned()),
+            ("next".to_owned(), "Next reply.".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_turn_without_text_never_speaks_the_previous_turns_reply() {
+    let fixture = Fixture::new();
+    fixture.listen(1, "session").await;
+    // An interrupted turn has no Stop, so nothing took its message.
+    fixture.reply("session", "stale", "Interrupted.").await;
+    fixture
+        .announce("session", rendered("ask", "user", &[Some("Go on.")]))
+        .await;
+    fixture
+        .announce("session", rendered("tools", "assistant", &[None]))
+        .await;
+    fixture.voice.finish_turn("session", true);
+    fixture.next_turn_is_the_first_heard("session").await;
+}
+
+#[tokio::test]
+async fn a_failed_flush_speaks_nothing_then_or_later() {
+    let fixture = Fixture::new();
+    fixture.listen(1, "session").await;
+    fixture.reply("session", "unflushed", "Unconfirmed.").await;
+    fixture.voice.finish_turn("session", false);
+    fixture.voice.finish_turn("session", true);
+    fixture.next_turn_is_the_first_heard("session").await;
+}
+
+#[tokio::test]
+async fn a_reply_from_before_speech_was_turned_on_is_not_spoken() {
+    let fixture = Fixture::new();
+    fixture.reply("session", "unheard", "Nobody listens.").await;
+    fixture.listen(1, "session").await;
+    fixture.voice.finish_turn("session", true);
+    fixture.next_turn_is_the_first_heard("session").await;
+}
+
+#[tokio::test]
+async fn releasing_a_session_ends_its_turn_reply_and_forgets_the_next() {
+    let fixture = Fixture::new();
+    fixture.listen(1, "session").await;
+    fixture.reply("session", "speaking", "Still going.").await;
+    fixture.voice.finish_turn("session", true);
+    fixture.driver.wait_started(1).await;
+    fixture.reply("session", "waiting", "Not yet taken.").await;
+    fixture.voice.release("session");
+    fixture.wait_retired(&["speaking"]).await;
+    fixture.voice.finish_turn("session", true);
+    fixture.reply("session", "fresh", "Fresh reply.").await;
+    fixture.voice.finish_turn("session", true);
+    fixture.driver.wait_started(2).await;
+    assert_eq!(
+        fixture.driver.started()[1],
+        ("session".to_owned(), "fresh".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn daemon_stop_ends_a_turn_reply() {
+    let fixture = Fixture::new();
+    fixture.listen(1, "session").await;
+    fixture.reply("session", "speaking", "Still going.").await;
+    fixture.voice.finish_turn("session", true);
+    fixture.driver.wait_started(1).await;
+    fixture.voice.drain();
+    fixture.wait_retired(&["speaking"]).await;
+}

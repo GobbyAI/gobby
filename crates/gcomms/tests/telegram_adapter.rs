@@ -619,6 +619,35 @@ async fn a_call_can_have_its_own_time_limit() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typing_is_shown_in_the_chat_or_its_topic() {
+    let (channel, mut answers) = connected_case(json!({}), None);
+    let done = (200, json!({"ok": true, "result": true}));
+    let refused = (200, json!({"ok": false, "description": "no"}));
+    answers.extend([done.clone(), done, refused]);
+    let (root, heard) = serve(answers, Duration::ZERO);
+    let adapter = TelegramAdapter::with_api_root(&root, Arc::new(Writer::default()));
+    adapter
+        .connect(&channel, &Secrets(Map::new()))
+        .await
+        .expect("connect");
+    let before = heard.lock().expect("heard").len();
+    assert_eq!(adapter.send_typing("123", None).await, Ok(()));
+    assert_eq!(adapter.send_typing("-42", Some("7")).await, Ok(()));
+    let refused = adapter.send_typing("123", None).await;
+    assert!(
+        matches!(refused, Err(AdapterError::Platform(_))),
+        "{refused:?}"
+    );
+    let typing = json!(["sendChatAction", {"chat_id": "123", "action": "typing"}]);
+    let in_topic = json!([
+        "sendChatAction",
+        {"chat_id": "-42", "action": "typing", "message_thread_id": 7},
+    ]);
+    let heard = heard.lock().expect("heard")[before..].to_vec();
+    assert_eq!(heard, [typing.clone(), in_topic, typing]);
+}
+
 /// Every keyboard button shown gets a fresh callback token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyboard_buttons_carry_callback_tokens() {

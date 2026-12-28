@@ -11,9 +11,10 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, Literal, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -420,7 +421,7 @@ async def test_deferred_refresh_releases_the_session_lock_at_the_dispatch_deadli
 
 
 @pytest.mark.asyncio
-async def test_retry_stops_after_recording_a_started_write_fails(
+async def test_retry_stops_after_an_acknowledged_write_even_if_recording_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dispatcher, _ = _dispatcher([SLOW_ID], _empty_composer)
@@ -450,12 +451,115 @@ async def test_retry_stops_after_recording_a_started_write_fails(
 
     (outcome,) = retry_result
     assert outcome["session_id"] == SLOW_ID
-    assert outcome["delivered"] is False
-    assert outcome["method"] == "live_wake"
-    assert outcome["indeterminate"] is True
+    assert outcome["delivered"] is True
+    assert outcome["method"] == "terminal"
     sender.assert_awaited_once()
     record.assert_awaited_once()
     backoff.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_native_ack_survives_record_failure_and_retires_old_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatcher, sender = _dispatcher([SLOW_ID, READY_ID], _empty_composer)
+    retry_waiting = asyncio.Event()
+    retry_sender = AsyncMock()
+    submitted_at = datetime(2026, 12, 27, 20, 0, tzinfo=UTC)
+    next_submit = submitted_at.replace(second=1)
+    slow_ack, ready_ack = (
+        {
+            "session_id": session_id,
+            "delivered": True,
+            "method": "terminal",
+            "submit_dispatched_at": submitted_at.isoformat(),
+        }
+        for session_id in (SLOW_ID, READY_ID)
+    )
+    next_ack = {**slow_ack, "submit_dispatched_at": next_submit.isoformat()}
+    sender.side_effect = [[slow_ack, ready_ack], [next_ack]]
+
+    async def record_wake(session_id: str, timestamp: datetime) -> None:
+        if session_id == SLOW_ID and timestamp == submitted_at:
+            # A new withheld wake can be scheduled after ACK, even before the
+            # retired retry's done callback gets a turn on the loop.
+            dispatcher._schedule_composer_retry(session_id)
+            raise RuntimeError("wake timestamp write failed")
+
+    record = AsyncMock(side_effect=record_wake)
+
+    async def wait_for_retry(_delay: float) -> None:
+        retry_waiting.set()
+        await asyncio.Future[None]()
+
+    monkeypatch.setattr(dispatcher, "_composer_retry_wait", wait_for_retry)
+    monkeypatch.setattr(dispatcher, "_terminal_sender", retry_sender)
+    monkeypatch.setattr(dispatcher, "_record_live_wake", record)
+    monkeypatch.setattr(dispatcher, "_should_send_live_wake", AsyncMock(return_value=True))
+    monkeypatch.setattr(wake_batch, "target_gate", AsyncMock(return_value=None))
+    monkeypatch.setattr("gobby.events.wake.target_gate", AsyncMock(return_value=None))
+
+    dispatcher._schedule_composer_retry(SLOW_ID)
+    old_retry = dispatcher._composer_retries[SLOW_ID]
+    try:
+        await asyncio.wait_for(retry_waiting.wait(), 2)
+        results = await dispatcher.dispatch_live_wakes([SLOW_ID, READY_ID])
+
+        assert results == [slow_ack, ready_ack]
+        assert record.await_args_list == [call(SLOW_ID, submitted_at), call(READY_ID, submitted_at)]
+        await asyncio.wait_for(asyncio.gather(old_retry, return_exceptions=True), 2)
+        assert old_retry.cancelled()
+        replacement = dispatcher._composer_retries[SLOW_ID]
+        assert replacement is not old_retry
+        assert not replacement.done()
+        retry_sender.assert_not_awaited()
+
+        # New work for the same seat can still enter the native batch path.
+        assert await dispatcher.dispatch_live_wakes([SLOW_ID]) == [next_ack]
+        assert _sent_session_ids(sender) == [SLOW_ID, READY_ID, SLOW_ID]
+        assert record.await_args_list == [
+            call(SLOW_ID, submitted_at),
+            call(READY_ID, submitted_at),
+            call(SLOW_ID, next_submit),
+        ]
+    finally:
+        retries = {old_retry}
+        pending = dispatcher._composer_retries.get(SLOW_ID)
+        if pending is not None:
+            retries.add(pending)
+        for retry in retries:
+            retry.cancel()
+        await asyncio.gather(*retries, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_single_terminal_ack_survives_record_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    dispatcher, _ = _dispatcher([SLOW_ID], _empty_composer)
+    submitted_at = datetime(2026, 12, 27, 20, 0, tzinfo=UTC)
+
+    async def send_terminal(*_args: Any, **_kwargs: Any) -> datetime:
+        wake_batch.mark_wake_dispatch([SLOW_ID])
+        return submitted_at
+
+    sender = AsyncMock(side_effect=send_terminal)
+    record = AsyncMock(side_effect=RuntimeError("wake timestamp write failed"))
+    monkeypatch.setattr(dispatcher, "_terminal_sender", sender)
+    monkeypatch.setattr(dispatcher, "_record_live_wake", record)
+    monkeypatch.setattr(dispatcher, "_should_send_live_wake", AsyncMock(return_value=True))
+    monkeypatch.setattr("gobby.events.wake.target_gate", AsyncMock(return_value=None))
+
+    result = await wake_batch.dispatch_mailbox_wake(dispatcher, SLOW_ID)
+
+    sender.assert_awaited_once()
+    record.assert_awaited_once_with(SLOW_ID, submitted_at)
+    assert result["session_id"] == SLOW_ID
+    assert result["method"] == "terminal"
+    assert result["delivered"] is True
+    assert any(
+        entry.levelname == "WARNING" and SLOW_ID in entry.message for entry in caplog.records
+    )
 
 
 @pytest.mark.asyncio

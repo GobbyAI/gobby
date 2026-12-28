@@ -154,6 +154,10 @@ fn production_families_with_broker(
         slot: Slot::HubCrossProjectSessions,
         family: Box::new(sessions::hub_tools(&deps.pool)),
     });
+    fragments.push(Fragment {
+        slot: Slot::HubStats,
+        family: gobby_obs::hub_stats::family(Arc::clone(&deps.pool), HUB_DESCRIPTION),
+    });
     let mut families = compose(fragments);
     families.push(Box::new(
         super::registry::management::tools::ManagementTools(
@@ -258,6 +262,9 @@ fn production_families_with_broker(
     families.push(Box::new(crate::plans_registry::PlansTools(Arc::clone(
         &deps.pool,
     ))));
+    families.push(Box::new(crate::feedback_tools::FeedbackTools::new(
+        gobby_obs::feedback::FeedbackReviewService::new(Arc::clone(&deps.pool), Default::default()),
+    )));
     families
 }
 

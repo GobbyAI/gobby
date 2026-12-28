@@ -12,8 +12,12 @@ use gobby_workflows::templates::{RenderError, Templates};
 use serde_json::{Map, Value, json};
 
 const TODAY: &str = "2026-03-04";
-const DATABASE_CREDENTIAL_NAMES: [&str; 3] =
-    ["DATABASE_URL", "GCODE_DATABASE_URL", "GOBBY_POSTGRES_DSN"];
+const DATABASE_CREDENTIAL_NAMES: [&str; 4] = [
+    "DATABASE_URL",
+    "GCODE_DATABASE_URL",
+    "GOBBY_POSTGRES_DSN",
+    "GOBBY_DATABASE_URL",
+];
 const DATABASE_SECRET: &str = "postgresql://seat-must-not-see-this@example.invalid/daemon";
 const VISIBLE: &str = "visible-sentinel-5d1c";
 const HIDDEN: &str = "hidden-sentinel-9e2a";

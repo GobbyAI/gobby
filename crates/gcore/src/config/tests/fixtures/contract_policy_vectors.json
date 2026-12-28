@@ -1756,6 +1756,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "cron.shell_pipe_drain_grace_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "cron.stale_run_grace_seconds",
       "public": "plain",
       "removed": false
@@ -2220,7 +2228,23 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.composer_submit_wait_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.grok_pending_message_selection",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.hold_answer_margin_seconds",
       "public": "plain",
       "removed": false
     },
@@ -2293,6 +2317,22 @@
       "export": "plain",
       "identityField": null,
       "key": "hooks.provider_timeout",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.terminal_probe_max_threads",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.terminal_probe_timeout_ms",
       "public": "plain",
       "removed": false
     },
@@ -2525,6 +2565,22 @@
       "export": "plain",
       "identityField": null,
       "key": "mcp_client_proxy.connect_timeout",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "skip",
+      "identityField": null,
+      "key": "mcp_client_proxy.description_output_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "skip",
+      "identityField": null,
+      "key": "mcp_client_proxy.description_prompt_bytes",
       "public": "plain",
       "removed": false
     },
@@ -3261,6 +3317,14 @@
       "export": "plain",
       "identityField": null,
       "key": "provider_capabilities.refresh_enabled",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "skip",
+      "identityField": null,
+      "key": "python_worker.queue_capacity",
       "public": "plain",
       "removed": false
     },

@@ -3,12 +3,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 #[cfg(target_os = "macos")]
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+
+#[cfg(target_os = "macos")]
+mod acl;
 
 /// Open the directory itself. Refuse a final symlink or a non-directory.
 pub fn open(path: &Path) -> io::Result<File> {
@@ -35,6 +38,18 @@ pub fn still_names(path: &Path, directory: &File) -> bool {
 #[cfg(target_os = "macos")]
 pub fn has_extended_acl(directory: &File) -> io::Result<bool> {
     crate::files_home::sys::has_extended_acl(directory.as_fd())
+}
+
+/// Check an open file or directory for any extended ACL allow entry.
+#[cfg(target_os = "macos")]
+pub fn acl_allows_access(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    acl::grants_access(fd, false)
+}
+
+/// Check an open directory for an ACL entry allowing mutation or removal.
+#[cfg(target_os = "macos")]
+pub fn acl_allows_write(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    acl::grants_access(fd, true)
 }
 
 /// Makes `command` start in `directory`. It overrides [`Command::current_dir`], and the command

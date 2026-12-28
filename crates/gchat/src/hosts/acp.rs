@@ -1,22 +1,21 @@
 //! acp is unavailable until its provider host is installed.
 
-#[cfg(test)]
 use std::sync::Arc;
 
-#[cfg(test)]
 use gobby_core::acp::{PreToolCallback, PreToolDecision, normalize_acp_tool_name};
-#[cfg(test)]
 use gobby_sessions::approval_policy::approval_key_for_tool;
 
-#[cfg(test)]
 use super::state::Callbacks;
-#[cfg(test)]
 use crate::turn_hooks::{ToolCall, ToolGate, ToolInput, ToolRefusal};
+
+mod configured;
+pub use configured::{AcpProviderConfig, ConfiguredAcpHost};
+mod output;
+mod running;
 
 pub(super) struct Host;
 impl super::ProviderHost for Host {}
 
-#[cfg(test)]
 pub(super) fn permission_callback(callbacks: Callbacks, turn: String) -> PreToolCallback {
     Arc::new(move |request| {
         let callbacks = callbacks.clone();
@@ -40,7 +39,15 @@ pub(super) fn permission_callback(callbacks: Callbacks, turn: String) -> PreTool
             let Ok(hooks) = callbacks.hooks(&turn) else {
                 return Ok(deny);
             };
-            let name = normalize_acp_tool_name(&request.tool_name);
+            let name = tool_name(&request.tool_name);
+            if !known_tool(name)
+                || (matches!(
+                    scope.tool_call["kind"].as_str(),
+                    Some("edit" | "delete" | "move")
+                ) && !matches!(name, "Write" | "Edit" | "NotebookEdit"))
+            {
+                return Ok(deny);
+            }
             let answer = hooks
                 .before_tool(ToolCall {
                     name: name.into(),
@@ -81,7 +88,38 @@ pub(super) fn permission_callback(callbacks: Callbacks, turn: String) -> PreTool
     })
 }
 
-#[cfg(test)]
+fn tool_name(name: &str) -> &str {
+    match name {
+        "fs/write_text_file" | "write_text_file" => "Write",
+        _ => normalize_acp_tool_name(name),
+    }
+}
+
+fn known_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "Read"
+            | "Glob"
+            | "Grep"
+            | "Ls"
+            | "Fetch"
+            | "Write"
+            | "Edit"
+            | "NotebookEdit"
+            | "Bash"
+            | "Task"
+            | "Skill"
+            | "mcp__gobby__call_tool"
+            | "mcp__gobby__list_mcp_servers"
+            | "mcp__gobby__list_tools"
+            | "mcp__gobby__get_tool_schema"
+            | "mcp__gobby__search_tools"
+            | "mcp__gobby__recommend_tools"
+            | "mcp__gobby__set_variable"
+            | "mcp__gobby__get_variable"
+    )
+}
+
 pub(super) fn permission_reply(input: ToolInput) -> PreToolDecision {
     match input {
         ToolInput::Unchanged(_) => PreToolDecision::Allow {

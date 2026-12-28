@@ -4,8 +4,7 @@
 //! The `examples/rust_runner_serve_fixture` starts the Python worker with the recovery park
 //! bootstrap. Its `drain` directive records the worker's signal, shutdown
 //! entry, clean exit and channel frames, and parks one drain point. Rows are seeded and read back
-//! through `tests/e2e/recovery_seed.py`. Tests print the skip line and return when `DATABASE_URL`
-//! is unset.
+//! through `tests/e2e/recovery_seed.py`. Tests fail when `DATABASE_URL` is unset.
 
 mod before_ready;
 mod late_marker;
@@ -22,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gobby_test_support::full_daemon::{
-    FullDaemon, SeedContext, checkout_python, pid_alive, test_hub_url_or_skip,
+    FullDaemon, SeedContext, checkout_python, pid_alive, required_test_hub_url,
 };
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
@@ -34,17 +33,7 @@ const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const BOOTSTRAP: &str = "tests/e2e/recovery_park_bootstrap.py";
 const SEED_SCRIPT: &str = "tests/e2e/recovery_seed.py";
-/// `gobby` with the restart preflight's Docker health check answered healthy: the isolated hub
-/// has no managed services, and GOBBY_TEST_PROTECT refuses a real Docker call.
-const ISOLATED_CLI: &str = "\
-import sys
-from unittest.mock import patch
-
-from gobby.cli import cli
-
-with patch('gobby.cli.service_preflight.managed_services_refusal', return_value=None):
-    cli(sys.argv[1:], prog_name='gobby')
-";
+const ISOLATED_CLI: &str = "tests/e2e/service_lifecycle_cli.py";
 /// The files the park bootstrap and the seed write in the daemon's home.
 const BOOTED: &str = "recovery-booted";
 const BOOTS: &str = "recovery-boots.jsonl";
@@ -72,8 +61,9 @@ const PARK_WAIT: Duration = Duration::from_secs(120);
 const EXIT_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 
+/// Always `Some`: a missing hub panics.
 fn test_hub() -> Option<String> {
-    test_hub_url_or_skip(&|name| std::env::var(name).ok())
+    Some(required_test_hub_url())
 }
 
 /// One drain case: a name, the seeded sessions, the snapshot tables and the drain directive.
@@ -530,7 +520,8 @@ impl Drain {
 fn gobby_cli(home: &Path, bin_dir: &Path, args: &[&str]) -> Result<Output, String> {
     let repo = Path::new(REPO_ROOT);
     Command::new(checkout_python(repo))
-        .args(["-c", ISOLATED_CLI])
+        .arg(repo.join(ISOLATED_CLI))
+        .arg("--drain-fixture")
         .args(args)
         .current_dir(repo)
         .env_clear()

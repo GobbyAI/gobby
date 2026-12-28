@@ -374,6 +374,11 @@ pub(super) async fn admit_session_start_verified(
                     .insert("source".into(), Value::String("compact".into()));
             }
             Ok(_) if mode == StartMode::Compact && row.is_none() => {
+                tracing::warn!(
+                    target: "gobby.hooks",
+                    session_id = %event.session_id,
+                    "Compact restart found no persisted session"
+                );
                 mode = StartMode::Startup;
                 event
                     .data

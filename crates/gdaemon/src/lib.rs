@@ -11,6 +11,7 @@ pub(crate) mod agent_spawn_facts;
 pub mod agent_spawn_http;
 pub mod agent_spawn_preview;
 mod agent_tools;
+pub mod feedback_tools;
 pub use agent_tools::coordination_wait;
 #[cfg(unix)]
 pub mod agy_activation;
@@ -23,6 +24,9 @@ pub mod ai_transport;
 mod ai_transport_tests;
 pub mod auth_family;
 mod casefold;
+#[cfg(unix)]
+pub mod chat_hosts;
+pub mod chat_launch;
 pub mod checkout_cargo_link;
 pub mod checkout_create_effects;
 pub mod closure_evaluator;
@@ -37,6 +41,7 @@ pub mod completion_delivery;
 pub mod cron_runtime;
 pub mod cwd_marker_checkouts;
 pub mod expansion_compile;
+pub mod expansion_runtime;
 pub mod family_start;
 pub mod front_door;
 pub mod heartbeat;
@@ -117,6 +122,7 @@ pub mod ui_serving;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod unhealthy_ports;
 pub mod voice_audio;
+pub mod voice_speech;
 pub mod wake_host;
 pub mod web_chat_health;
 pub mod websocket;

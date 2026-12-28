@@ -8,7 +8,7 @@ use gobby_core::admission::VerifiedSocketPeer;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::{hook_rows::HookMutationScope, model::SessionRow};
-use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
+use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
 use gobby_terminals::repository::{self, Backend, Ownership, RepositoryError, State, Terminal};
 use gobby_terminals::write::verified_submit::{
     ComposerKey, ComposerProbe, ComposerState, VerifiedSubmitLease, VerifiedSubmitOutcome,
@@ -71,6 +71,11 @@ pub trait ComposerAttempt: Send + Sync {
     ) -> BoxFut<'a, Effect<Box<dyn PromptReceipt + 'a>>>;
     fn acknowledge_command(&self, command: &'static str) -> BoxFut<'_, Effect<bool>>;
     fn read(&self) -> BoxFut<'_, Effect<ComposerRead>>;
+    fn wipe_initial<'a>(
+        &'a self,
+        prompt: &'a str,
+        observed: ComposerRead,
+    ) -> BoxFut<'a, Effect<bool>>;
     fn drain<'a>(&'a self, prompt: &'a str, observed: ComposerRead) -> BoxFut<'a, Effect<bool>>;
     fn prove_empty(&self) -> BoxFut<'_, Effect<bool>>;
     /// Revalidate both writes and arm only at the admitted Enter dispatch.
@@ -415,6 +420,45 @@ impl ComposerAttempt for NativeAttempt<'_> {
         Box::pin(async { Ok(self.read_ledger().await) })
     }
 
+    fn wipe_initial<'a>(
+        &'a self,
+        prompt: &'a str,
+        observed: ComposerRead,
+    ) -> BoxFut<'a, Effect<bool>> {
+        Box::pin(async move {
+            let terminal_id = self.terminal.id.to_string();
+            if self
+                .host
+                .ledger
+                .lock()
+                .await
+                .tracked_read_for_delivery(&terminal_id)
+                != Some(observed)
+            {
+                return Ok(false);
+            }
+            let guard = InitialWipeCheck {
+                attempt: self,
+                prompt,
+            };
+            let request = self.request(prompt);
+            if !matches!(
+                self.lease
+                    .wipe_composer(&request, self.host.probe, &guard, PROOF_WINDOW, PROOF_POLL)
+                    .await,
+                Ok(true)
+            ) {
+                return Ok(false);
+            }
+            let mut ledger = self.host.ledger.lock().await;
+            if !wipe_still_allowed(ledger.tracked_read_for_delivery(&terminal_id), prompt) {
+                return Ok(false);
+            }
+            ledger.release(&terminal_id);
+            Ok(true)
+        })
+    }
+
     fn drain<'a>(&'a self, prompt: &'a str, observed: ComposerRead) -> BoxFut<'a, Effect<bool>> {
         Box::pin(async move {
             let ComposerRead::Held {
@@ -546,6 +590,30 @@ impl ComposerAttempt for NativeAttempt<'_> {
                 }
                 _ => TerminalWrite::Uncertain,
             })
+        })
+    }
+}
+
+struct InitialWipeCheck<'a> {
+    attempt: &'a NativeAttempt<'a>,
+    prompt: &'a str,
+}
+
+impl VerifiedWriteGuard for InitialWipeCheck<'_> {
+    fn allows<'a>(&'a self, terminal: &'a Terminal, write: VerifiedWrite) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            let attempt = self.attempt;
+            if !matches!(write, VerifiedWrite::Drain)
+                || !attempt.same_pane(terminal)
+                || !attempt.writable().await
+            {
+                return false;
+            }
+            let ledger = attempt.host.ledger.lock().await;
+            wipe_still_allowed(
+                ledger.tracked_read_for_delivery(&terminal.id.to_string()),
+                self.prompt,
+            )
         })
     }
 }
@@ -700,13 +768,11 @@ impl Submission<'_> {
         match self.attempt.read().await {
             Ok(observed) if holds(&observed, self.prompt) => self.enter(observed).await,
             Ok(ComposerRead::Empty) => self.paste().await,
-            Ok(
-                observed @ ComposerRead::Held {
-                    text: Some(_),
-                    unsubmitted: true,
-                },
-            ) => {
-                if self.drain(observed).await {
+            Ok(observed) if can_replace_composer(&observed) => {
+                if matches!(
+                    self.attempt.wipe_initial(self.prompt, observed).await,
+                    Ok(true)
+                ) {
                     self.paste().await
                 } else {
                     TerminalWrite::Refused
@@ -784,6 +850,21 @@ impl Submission<'_> {
 
 fn holds(observed: &ComposerRead, prompt: &str) -> bool {
     matches!(observed, ComposerRead::Held { text: Some(text), .. } if text == prompt)
+}
+
+fn can_replace_composer(observed: &ComposerRead) -> bool {
+    matches!(
+        observed,
+        ComposerRead::Draft { .. }
+            | ComposerRead::Held { .. }
+            | ComposerRead::Blocked(BlockReason::Gap | BlockReason::Interrupt)
+    )
+}
+
+fn wipe_still_allowed(observed: Option<ComposerRead>, prompt: &str) -> bool {
+    observed.is_some_and(|state| {
+        state == ComposerRead::Empty || (can_replace_composer(&state) && !holds(&state, prompt))
+    })
 }
 
 impl<H: ContinuationHost> ContinuationDelivery<H> {

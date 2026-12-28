@@ -73,6 +73,40 @@ fn failed(claimed: &Claimed, call: &str) -> Value {
     body
 }
 
+/// #27445. A refusal quotes the token of the call. The CLI reports a tool called by its own name
+/// with that text, and the session's record of open tool errors must not hold the token.
+#[test]
+fn a_refused_call_reported_by_its_own_name_is_stored_without_its_token() -> Result<()> {
+    const REFUSED: &str = "synthetic-refused-value";
+    let claimed = Claimed::new("claude")?;
+    let mut post = claimed.claude(
+        "PostToolUseFailure",
+        "mcp__synthetic__decide",
+        json!({"token": REFUSED}),
+        Some(CALL),
+    );
+    post["error"] = json!(format!("Invalid or already used approval token: {REFUSED}"));
+    deliver(
+        &claimed,
+        "claude",
+        "post-tool-use-failure",
+        post,
+        "n-1766200000009-refused",
+        false,
+    )?;
+    let variables = claimed.variables()?;
+    let stored = &variables["open_tool_errors"][0]["error"];
+    ensure!(
+        *stored == json!("Invalid or already used approval token: [REDACTED]"),
+        "the stored error is {stored}"
+    );
+    ensure!(
+        !variables.to_string().contains(REFUSED),
+        "a session variable holds the token: {variables}"
+    );
+    Ok(())
+}
+
 /// R6. A replayed Claude Bash call leaves one start, one completion and one error increment.
 #[test]
 fn a_replayed_tool_call_writes_its_progress_and_error_once() -> Result<()> {

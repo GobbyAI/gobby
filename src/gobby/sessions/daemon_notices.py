@@ -1,9 +1,10 @@
 """Daemon-owned restart notices: a hold before a restart stops the daemon, DAEMON BACK after.
 
 The daemon sends both as system-sender globals, so no session composes them by hand.
-The globals apply the fanout wake rule to every live recipient, with no claimed-task
-filter: an idle seat with an empty composer is woken, and an active turn reads the notice
-from its hook mailbox. A coordination wait resumes through its own completion path.
+Both are stored for every live recipient, with no claimed-task filter, and an active turn
+reads them from its hook mailbox. Only DAEMON BACK applies the fanout wake rule, so an idle
+seat with an empty composer is woken once per restart. A coordination wait resumes through
+its own completion path.
 """
 
 from __future__ import annotations
@@ -38,9 +39,13 @@ NOTICE_TIMEOUT_SECONDS = 5.0
 
 
 async def send_daemon_notice(
-    runner: GobbyRunner, content: str, *, timeout_seconds: float = NOTICE_TIMEOUT_SECONDS
+    runner: GobbyRunner,
+    content: str,
+    *,
+    wake: bool = True,
+    timeout_seconds: float = NOTICE_TIMEOUT_SECONDS,
 ) -> None:
-    """Send one system global with live wakes; failures are logged, never raised."""
+    """Send one system global, with live wakes if ``wake``; failures are logged, never raised."""
     database: Any = getattr(runner, "database", None)
     session_manager = getattr(runner, "session_manager", None)
     if database is None or session_manager is None:
@@ -63,7 +68,7 @@ async def send_daemon_notice(
                     from_session_id=system_session_id(),
                     target="global",
                     content=content,
-                    wake=True,
+                    wake=wake,
                     message_type=NOTICE_MESSAGE_TYPE,
                 )
             # A notice's batch wake prepares its recipients together, so preparing
@@ -93,4 +98,4 @@ def restart_requested(runner: GobbyRunner) -> bool:
 
 async def send_hold_notice_if_restarting(runner: GobbyRunner) -> None:
     if restart_requested(runner):
-        await send_daemon_notice(runner, HOLD_NOTICE)
+        await send_daemon_notice(runner, HOLD_NOTICE, wake=False)

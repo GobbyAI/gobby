@@ -277,11 +277,13 @@ fn hold(
     let mut connections = locked(&lease.connections);
     let state = connections.entry(connection.id).or_default();
     if proxied && state.relay.is_none() {
-        let observer = request
-            .context
-            .extension::<Arc<dyn TerminalTurnObserver>>()
-            .as_deref()
-            .cloned();
+        let observer = lease.turn_observer().or_else(|| {
+            request
+                .context
+                .extension::<Arc<dyn TerminalTurnObserver>>()
+                .as_deref()
+                .cloned()
+        });
         state.relay = Some(Relay::start(
             lease,
             connection.id,
