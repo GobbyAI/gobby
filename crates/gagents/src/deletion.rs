@@ -396,8 +396,7 @@ async fn remove(
             }
             let remote = machine != local;
             if (remote || hourly.is_some())
-                && matches!(kind, Kind::Worktree)
-                && crate::remote_stop::workspace_held_in(tx, id, machine)
+                && crate::remote_stop::checkout_blocked_in(tx, machine, &path)
                     .await
                     .map_err(|_| unavailable("remote workspace hold unavailable"))?
             {

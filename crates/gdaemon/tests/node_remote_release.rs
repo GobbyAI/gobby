@@ -65,7 +65,6 @@ async fn release(fixture: &Fixture, hub: &HubNodes, caller: Caller, body: &Value
         pool: &fixture.pool,
         nodes: hub,
         sessions: Arc::new(|_| {}),
-        held_terminals: &[],
     };
     remote_release::serve(request, &HUB.to_string(), Some(&services)).await
 }

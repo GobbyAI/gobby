@@ -5279,6 +5279,15 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
   and first-issuance status predicate. Releasing a hold requires independent
   workspace authority and must also end the held terminal row. A known CLI exit
   without process-group proof leaves the hold in place.
+- #27386 lands dormant with schema step 521. `nodes::remote_release::serve`
+  lets only the operator release a held run on a lost machine, after its
+  credentials are revoked with `gobby postgres force-revoke-run`. The release
+  leaves the terminal row unchanged and keeps the exact stop pending. Launch and
+  deletion of that checkout stay refused until the stop is proven, and only that
+  proof ends the terminal row.
+- No activation without the durable notice for a held run. That notice belongs
+  to the CP-WAVE5-CUT activation. Two parts are separate work: retiring a machine
+  that never returns, and the node's `workspace.remove` receiver.
 - Before activation, cover prompt failure with unreadable or non-object resume
   metadata both with and without a terminal. Both paths must preserve the
   workspace hold.

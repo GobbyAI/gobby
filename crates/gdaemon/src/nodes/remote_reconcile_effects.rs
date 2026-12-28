@@ -635,11 +635,10 @@ async fn settle_exact_stop(
             return Ok(None);
         }
         let held = run_workspace_held_in(tx, row.run_id).await?;
-        if held {
-            let matched = record_terminal_stopped_in(tx, row.run_id, &terminal).await?;
-            if !matched || !authority.permits_release() {
-                return Ok(None);
-            }
+        // A released marker no longer holds, but its checkout still waits for this proof.
+        let matched = record_terminal_stopped_in(tx, row.run_id, &terminal).await?;
+        if held && (!matched || !authority.permits_release()) {
+            return Ok(None);
         }
         let (dead, run_state) = if run.active {
             let dead_run = dead_terminal_run(tx, row.run_id, &inputs).await?;

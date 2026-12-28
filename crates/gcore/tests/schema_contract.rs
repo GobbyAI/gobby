@@ -18,14 +18,14 @@ fn embedded_assets_publish_a_complete_schema_identity() {
     assert_eq!(identity.runner_protocol_version, RUNNER_PROTOCOL_VERSION);
     assert_eq!(identity.baseline.version, BASELINE_VERSION);
     assert_eq!(identity.baseline.checksum, BASELINE_CHECKSUM);
-    assert_eq!(identity.latest_asset.version, 517);
+    assert_eq!(identity.latest_asset.version, 521);
     assert_eq!(
         identity.latest_asset.filename,
-        "517_loop_progress_call_index.sql"
+        "521_fence_agent_run_credentials.sql"
     );
     assert_eq!(
         identity.latest_asset.checksum,
-        "a98781c7c20bd705f24ee3249bbcd8b9b2ab906bbc9cf7c3b14bade5441889d5"
+        "a17781e410618839cedcd87555cc39958822dac7ded65cf53a973b9413d37f0e"
     );
     assert_eq!(
         identity.root_hash,

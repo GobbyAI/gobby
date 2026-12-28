@@ -1,6 +1,6 @@
 //! Run-bound holds for remote terminals whose process group may still be alive.
 
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_terminals::repository::Terminal;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -151,34 +151,50 @@ pub async fn run_workspace_held_in(
     tx: &Transaction<'_>,
     run_id: Uuid,
 ) -> Result<bool, RunReadError> {
-    held_in(tx, Some(run_id), None, None).await
+    let blocks = marker_blocks("true");
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM agent_runs r {blocks} AND r.id = $1)");
+    Ok(tx.query_one(&sql, &[&run_id]).await?.get(0))
 }
 
-pub(crate) async fn workspace_held_in(
+/// Whether an earlier run may still work in the registered checkout that contains `path`:
+/// its hold stands, or an operator released it and its exact stop is not proven yet.
+pub async fn checkout_blocked_in(
     tx: &Transaction<'_>,
-    worktree_id: Uuid,
     machine_id: Uuid,
-) -> Result<bool, RunReadError> {
-    held_in(tx, None, Some(worktree_id), Some(machine_id)).await
+    path: &str,
+) -> Result<bool, TransactionError> {
+    let blocks = marker_blocks("marker -> 'terminal_stop_pending' = 'false'::jsonb");
+    // A run launched by path carries no checkout ID, so its session's path is read too.
+    let sql = format!(
+        "WITH checkout AS (
+             SELECT id AS worktree_id, NULL::uuid AS clone_id,
+                    rtrim(worktree_path, '/') || '/' AS root
+             FROM worktrees WHERE machine_id = $1
+             UNION ALL
+             SELECT NULL, id, rtrim(clone_path, '/') || '/' FROM clones WHERE machine_id = $1
+         )
+         SELECT EXISTS (
+             SELECT 1 FROM checkout c JOIN agent_runs r ON r.machine_id = $1
+             {blocks}
+             AND starts_with(rtrim($2::text, '/') || '/', c.root)
+             AND (r.worktree_id = c.worktree_id OR r.clone_id = c.clone_id OR EXISTS (
+                 SELECT 1 FROM sessions s WHERE s.id = r.child_session_id
+                     AND starts_with(rtrim(s.workspace_path, '/') || '/', c.root)))
+         )"
+    );
+    Ok(tx.query_one(&sql, &[&machine_id, &path]).await?.get(0))
 }
 
-async fn held_in(
-    tx: &Transaction<'_>,
-    run_id: Option<Uuid>,
-    worktree_id: Option<Uuid>,
-    machine_id: Option<Uuid>,
-) -> Result<bool, RunReadError> {
-    // Only a well-formed marker for another run can be ignored. An unreadable marker
-    // may hold this workspace and must block both per-run and per-worktree cleanup.
-    let sql = format!(
-        "SELECT EXISTS (
-             SELECT 1 FROM agent_runs r
-             CROSS JOIN LATERAL (SELECT ({NORMALIZE_METADATA}) -> 'remote_stop' AS marker) decoded
-             WHERE (r.id = $1 OR (r.worktree_id = $2 AND r.machine_id = $3))
-             AND (
+/// Join and filter the runs `r` whose marker blocks. A readable marker is ignored when it
+/// names another run, or when an operator released it and `released_when` holds. An
+/// unreadable marker may hold the workspace, so it always blocks.
+fn marker_blocks(released_when: &str) -> String {
+    format!(
+        "CROSS JOIN LATERAL (SELECT ({NORMALIZE_METADATA}) -> 'remote_stop' AS marker) decoded
+             WHERE (
                  (jsonb_typeof(resume_metadata_json) = 'string'
                   AND NOT pg_input_is_valid(resume_metadata_json #>> '{{}}', 'jsonb'))
-                 OR (marker IS NOT NULL AND NOT CASE WHEN
+                 OR (marker IS NOT NULL AND NOT COALESCE(CASE WHEN
                      jsonb_typeof(marker) = 'object'
                      AND jsonb_typeof(marker -> 'run_id') = 'string'
                      AND pg_input_is_valid(marker ->> 'run_id', 'uuid')
@@ -194,16 +210,19 @@ async fn held_in(
                               AND marker ->> 'expected_host_epoch' <> ''))
                      AND (marker -> 'terminal_stop_pending' IS NULL
                           OR jsonb_typeof(marker -> 'terminal_stop_pending') = 'boolean')
-                     THEN (marker ->> 'run_id')::uuid <> r.id
-                          AND (marker ->> 'attempt_generation')::integer > 0
-                     ELSE false END)
-             )
-         )"
-    );
-    let row = tx
-        .query_one(&sql, &[&run_id, &worktree_id, &machine_id])
-        .await?;
-    Ok(row.get(0))
+                     THEN (marker ->> 'attempt_generation')::integer > 0
+                          AND ((marker ->> 'run_id')::uuid <> r.id
+                               OR (marker -> 'workspace_held' = 'false'::jsonb
+                                   AND jsonb_typeof(marker #> '{{released,by}}') = 'string'
+                                   AND marker #>> '{{released,by}}' <> ''
+                                   AND jsonb_typeof(marker #> '{{released,at}}') = 'string'
+                                   AND marker #>> '{{released,at}}' <> ''
+                                   AND jsonb_typeof(marker #> '{{released,reason}}') = 'string'
+                                   AND marker #>> '{{released,reason}}' <> ''
+                                   AND {released_when}))
+                     ELSE false END, false))
+             )"
+    )
 }
 
 struct RemoteStop<'a> {
@@ -222,7 +241,6 @@ impl RemoteStop<'_> {
             "terminal_id": self.terminal_id,
             "attempt_generation": self.attempt_generation,
             "expected_host_epoch": self.expected_host_epoch,
-            "workspace_held": true,
         })
         .to_string()
     }
@@ -252,7 +270,8 @@ pub async fn hold_in(
          ), inserted AS (
              UPDATE agent_runs SET resume_metadata_json = jsonb_set(
                  COALESCE(NULLIF(metadata, 'null'::jsonb), '{{}}'::jsonb),
-                 '{{remote_stop}}', $3::text::jsonb || '{{\"terminal_stop_pending\": true}}'::jsonb)
+                 '{{remote_stop}}', $3::text::jsonb
+                     || '{{\"workspace_held\": true, \"terminal_stop_pending\": true}}'::jsonb)
              FROM normalized WHERE id = $1 AND machine_id = $2
                  AND (metadata IS NULL OR jsonb_typeof(metadata) IN ('null', 'object'))
                  AND metadata -> 'remote_stop' IS NULL
@@ -260,7 +279,8 @@ pub async fn hold_in(
          )
          SELECT EXISTS (SELECT 1 FROM inserted) OR EXISTS (
              SELECT 1 FROM normalized
-             WHERE (metadata -> 'remote_stop') @> $3::text::jsonb
+             WHERE (metadata -> 'remote_stop')
+                     @> ($3::text::jsonb || '{{\"workspace_held\": true}}'::jsonb)
                  AND (metadata #> '{{remote_stop,terminal_stop_pending}}' IS NULL
                       OR jsonb_typeof(metadata #> '{{remote_stop,terminal_stop_pending}}') = 'boolean')
          )"
@@ -275,7 +295,73 @@ pub async fn hold_in(
     }
 }
 
-/// Record group stop for this exact held attempt. Authority over the workspace is separate.
+/// The attempt a held marker names. `None` when a field is missing or unreadable.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HeldStop {
+    pub machine_id: Uuid,
+    pub terminal_id: Uuid,
+    pub attempt_generation: i32,
+    pub expected_host_epoch: Option<String>,
+}
+
+impl HeldStop {
+    fn read(marker: &Value, run_id: Uuid) -> Option<Self> {
+        let id = |field: &str| Uuid::parse_str(marker[field].as_str()?).ok();
+        let expected_host_epoch = match marker.get("expected_host_epoch")? {
+            Value::Null => None,
+            epoch => Some(epoch.as_str().filter(|epoch| !epoch.is_empty())?.to_owned()),
+        };
+        let stop_readable = marker
+            .get("terminal_stop_pending")
+            .is_none_or(Value::is_boolean);
+        let attempt_generation = i32::try_from(marker["attempt_generation"].as_i64()?).ok()?;
+        (id("run_id")? == run_id
+            && attempt_generation > 0
+            && marker["workspace_held"] == true
+            && stop_readable)
+            .then_some(Self {
+                machine_id: id("machine_id")?,
+                terminal_id: id("terminal_id")?,
+                attempt_generation,
+                expected_host_epoch,
+            })
+    }
+}
+
+/// Read the marker of a held run whose row the caller has locked.
+pub(crate) async fn held_stop_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<Option<HeldStop>, RunReadError> {
+    let sql =
+        format!("SELECT ({NORMALIZE_METADATA}) -> 'remote_stop' FROM agent_runs WHERE id = $1");
+    let marker: Option<Value> = tx.query_one(&sql, &[&run_id]).await?.get(0);
+    Ok(marker.and_then(|marker| HeldStop::read(&marker, run_id)))
+}
+
+/// End the workspace hold of a locked run. The stop obligation stays, and the prompt-failure
+/// flag makes the existing replay deliver it once the machine is back.
+pub(crate) async fn release_hold_in(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+    by: &str,
+    reason: &str,
+) -> Result<(), RunReadError> {
+    let sql = format!(
+        "UPDATE agent_runs SET resume_metadata_json = jsonb_set(
+             {NORMALIZE_METADATA}, '{{remote_stop}}',
+             ({NORMALIZE_METADATA}) -> 'remote_stop' || jsonb_build_object(
+                 'workspace_held', false, 'prompt_failure', true,
+                 'released', jsonb_build_object(
+                     'by', $2::text, 'at', clock_timestamp(), 'reason', $3::text)))
+         WHERE id = $1"
+    );
+    tx.execute(&sql, &[&run_id, &by, &reason]).await?;
+    Ok(())
+}
+
+/// Record group stop for this exact held or released attempt. Authority over the workspace
+/// is separate.
 pub async fn record_terminal_stopped_in(
     tx: &Transaction<'_>,
     run_id: Uuid,
@@ -322,7 +408,8 @@ pub(crate) async fn hold_prompt_failure_in(
     Ok(())
 }
 
-/// Read the stop obligation of an exact prompt-failure hold under the run lock.
+/// Read the stop obligation of an exact prompt-failure hold, standing or released, under the
+/// run lock.
 pub async fn prompt_failure_stop_pending_in(
     tx: &Transaction<'_>,
     run_id: Uuid,
