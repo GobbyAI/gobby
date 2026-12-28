@@ -59,17 +59,21 @@ pub struct Runners(BTreeMap<Uuid, Vec<Seen>>);
 /// `active_run_ids`, returning how many processes it signalled. The caller reads the active
 /// runs after it discovered the runners: a run spawned in between is then in neither set, or
 /// in the active one.
+///
+/// Python waits for each run in turn. Here all of them share one `waits`, because the caller
+/// holds the deployment fence meanwhile.
 pub fn reap_orphaned_runner_trees(
     runners: Runners,
     active_run_ids: &BTreeSet<Uuid>,
     waits: RunnerWaits,
 ) -> usize {
-    runners
+    let orphans: Vec<Seen> = runners
         .0
         .into_iter()
         .filter(|(run_id, _)| !active_run_ids.contains(run_id))
-        .map(|(_, roots)| reap_roots(&roots, waits))
-        .sum()
+        .flat_map(|(_, roots)| roots)
+        .collect();
+    reap_roots(&orphans, waits)
 }
 
 /// A process seen at discovery, with the start time that tells it from a later process

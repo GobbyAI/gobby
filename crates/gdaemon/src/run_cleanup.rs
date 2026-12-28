@@ -15,7 +15,7 @@ use gobby_agents::attention::{AttentionStore, AttentionTransition};
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::unhealthy::SweepPass;
 use gobby_core::family::Extensions;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use uuid::Uuid;
 
 use crate::front_door::hook_execution::lanes::LaneHandles;
@@ -112,12 +112,17 @@ impl RunCleanup {
 
     /// Discovers the runners before it reads the active runs, so a run that starts in between
     /// keeps its runner. A failed read, or a lost lease, reaps nothing.
+    ///
+    /// The transaction of that read holds the deployment fence until the reap has ended, so a
+    /// successor cannot take over between them. Its own task owns it: a cancelled caller ends
+    /// neither. The reap waits at most [`RunnerWaits::default`], 4 seconds in all, which is
+    /// less than one wait of the successor's gate for the fence.
     async fn reap_orphans_once(&self, machine_id: Uuid) -> anyhow::Result<()> {
         let home = self.home.clone();
         let runners = tokio::task::spawn_blocking(move || discover_runners(&home)).await?;
-        let active: BTreeSet<Uuid> = self
-            .pool
-            .fenced_transaction(None, async |tx| {
+        let pool = Arc::clone(&self.pool);
+        tokio::spawn(FenceCapture::carry(async move {
+            pool.fenced_transaction(None, async |tx| {
                 let rows = tx
                     .query(
                         "SELECT id FROM agent_runs
@@ -126,16 +131,19 @@ impl RunCleanup {
                         &[&machine_id],
                     )
                     .await?;
-                rows.iter()
-                    .map(|row| Ok(row.try_get(0)?))
-                    .collect::<anyhow::Result<_>>()
+                let active = rows
+                    .iter()
+                    .map(|row| row.try_get(0))
+                    .collect::<Result<BTreeSet<Uuid>, _>>()?;
+                tokio::task::spawn_blocking(move || {
+                    reap_orphaned_runner_trees(runners, &active, RunnerWaits::default())
+                })
+                .await?;
+                anyhow::Ok(())
             })
-            .await?;
-        tokio::task::spawn_blocking(move || {
-            reap_orphaned_runner_trees(runners, &active, RunnerWaits::default())
-        })
-        .await?;
-        Ok(())
+            .await
+        }))
+        .await?
     }
 
     /// The committed row of `run_id`, or `None` while the run has not ended.
