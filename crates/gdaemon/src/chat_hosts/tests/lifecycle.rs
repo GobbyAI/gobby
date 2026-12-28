@@ -19,7 +19,7 @@ use gobby_core::family::websocket::{
 };
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::route_family::BoxFut;
-use gobby_projects::attachments::repository::published_record;
+use gobby_projects::{ProjectServices, attachments};
 use serde_json::{Map, Value, json};
 use tower_service::Service;
 
@@ -91,6 +91,7 @@ struct ChatFixture {
     ports: Arc<StoredPorts>,
     runtime: Arc<ChatRuntime>,
     reads: Router,
+    projects: ProjectServices,
     frames: Arc<Frames>,
     connection: WsConnection,
 }
@@ -146,9 +147,26 @@ impl ChatFixture {
             ports,
             runtime,
             reads,
+            projects: ProjectServices::from_context(&ctx),
             frames,
             connection,
         })
+    }
+
+    async fn assert_attachment_content(&self, id: Uuid) -> Result<()> {
+        let request = Request::builder()
+            .uri(format!("{}/{id}/content", attachments::PATH))
+            .extension(Admission::Admitted(Caller::BreakGlass))
+            .body(Body::empty())?;
+        let Err(response) = attachments::serve(Some(&self.projects), request).await else {
+            anyhow::bail!("the native attachment route did not claim the content read");
+        };
+        assert_eq!(response.status(), StatusCode::OK, "attachment {id}");
+        assert_eq!(
+            to_bytes(response.into_body(), 64).await?.as_ref(),
+            b"fixture"
+        );
+        Ok(())
     }
 
     async fn send(&self, kind: &'static str, conversation: &str) -> Result<Value> {
@@ -243,13 +261,7 @@ fn websocket_clear_removes_stored_messages_before_marker_consumption() -> Result
                 &[&terminal_attachment, &CHAT],
             )
             .await?;
-        let terminal_record = published_record(&pool, terminal_attachment)
-            .await?
-            .context("watched-terminal attachment must be visible before clear")?;
-        let terminal_binding: Value = serde_json::from_str(&terminal_record)?;
-        assert_eq!(terminal_binding["target_session_id"], CHAT.to_string());
-        assert!(terminal_binding["conversation_id"].is_null());
-        assert!(terminal_binding["message_id"].is_null());
+        chat.assert_attachment_content(terminal_attachment).await?;
         pool.get()
             .await?
             .execute(
@@ -309,13 +321,19 @@ fn websocket_clear_removes_stored_messages_before_marker_consumption() -> Result
         assert!(!path.try_exists()?);
         assert_eq!(fs::read_to_string(other_path)?, "fixture");
         assert_eq!(fs::read_to_string(terminal_path)?, "fixture");
-        assert_eq!(
-            published_record(&pool, terminal_attachment)
-                .await?
-                .as_deref(),
-            Some(terminal_record.as_str())
-        );
+        chat.assert_attachment_content(terminal_attachment).await?;
         let client = pool.get().await?;
+        assert!(
+            client
+                .query_opt(
+                    "SELECT id FROM chat_attachments WHERE id = $1 AND target_session_id = $2
+                     AND conversation_id IS NULL AND message_id IS NULL AND bound_at IS NOT NULL",
+                    &[&terminal_attachment, &CHAT],
+                )
+                .await?
+                .is_some(),
+            "clear must leave the watched-terminal binding in place"
+        );
         assert!(
             client
                 .query_opt(
