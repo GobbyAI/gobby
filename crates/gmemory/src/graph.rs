@@ -10,9 +10,11 @@ pub(crate) mod prompts;
 pub(crate) mod reads;
 pub(crate) mod writer;
 
-pub(crate) use maintenance::dream_vectors;
 #[doc(hidden)]
 pub use maintenance::{GraphQueue, MaintenanceCoordination};
+pub(crate) use maintenance::{
+    Maintenance, MaintenanceBinding, dream_vectors, invalidate_claims, invalidate_router,
+};
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},

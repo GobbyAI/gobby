@@ -59,7 +59,7 @@ pub(crate) mod native;
 
 #[cfg(test)]
 #[path = "completion_delivery_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 pub(crate) use tests::attempt_for_worker_test;

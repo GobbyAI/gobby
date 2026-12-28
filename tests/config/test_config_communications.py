@@ -70,10 +70,11 @@ def test_communications_config_default() -> None:
         ("webhook_max_body_bytes", 1048576),
         ("webhook_read_timeout_seconds", 10),
         ("webhook_max_verifications", 16),
+        ("chat_stop_timeout_seconds", 30),
     ],
 )
-def test_webhook_limits_default_and_reject_non_positive(field: str, default: int) -> None:
-    """The native webhook ingress reads its limits from these keys."""
+def test_native_limits_default_and_reject_non_positive(field: str, default: int) -> None:
+    """The native webhook ingress and the native chat read their limits from these keys."""
     assert CommunicationsConfig().model_dump().get(field) == default
     assert CommunicationsConfig.model_validate({field: 3}).model_dump()[field] == 3
     with pytest.raises(ValidationError) as exc_info:

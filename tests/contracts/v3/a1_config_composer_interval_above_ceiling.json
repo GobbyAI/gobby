@@ -1,0 +1,45 @@
+{
+  "schema_version": 3,
+  "name": "a1_config_composer_interval_above_ceiling",
+  "kind": "http",
+  "family": "a1_config",
+  "backend": "up",
+  "credential": "operator",
+  "tags": [
+    "head:209ac5b795eacb0bb8309c37f76590961e11db19"
+  ],
+  "ledger_key": "HTTP PATCH /api/config/values",
+  "request": {
+    "method": "PATCH",
+    "path": "/api/config/values",
+    "query": {},
+    "headers": {},
+    "body": {
+      "expected_revision": 1,
+      "values": {
+        "terminal_host.composer_ledger_save_interval_seconds": 30.1
+      },
+      "unset": []
+    }
+  },
+  "seed": [],
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": "validation_error",
+        "message": "Complete configuration candidate is invalid: terminal_host.composer_ledger_save_interval_seconds: Input should be less than or equal to 30",
+        "path": [
+          "values",
+          "terminal_host.composer_ledger_save_interval_seconds"
+        ],
+        "retryable": false
+      }
+    }
+  },
+  "db_delta": [],
+  "mask": []
+}

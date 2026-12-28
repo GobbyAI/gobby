@@ -237,10 +237,7 @@ async fn obs_dormant_has_exact_inventory_and_single_health_owner() {
     let auth = Arc::new(
         AuthState::new("synthetic-obs-auth".into(), None, Default::default()).expect("OBS auth"),
     );
-    for (forwards, target, expected_status) in [
-        (true, upstream, StatusCode::OK),
-        (false, common::refused_addr().await, StatusCode::NOT_FOUND),
-    ] {
+    for (forwards, target) in [(true, upstream), (false, common::refused_addr().await)] {
         let mut state = FrontDoorState::new(target, BackendState::Down, Arc::clone(&auth));
         if !forwards {
             state.client = client_for(StartForm::NoWorker);
@@ -274,6 +271,11 @@ async fn obs_dormant_has_exact_inventory_and_single_health_owner() {
             }) {
                 let uri = format!("{path}?limit=1&tag=%20");
                 let expected = answer(&baseline, &uri).await;
+                let expected_status = match (forwards, *path) {
+                    (true, _) => StatusCode::OK,
+                    (false, "/api/feedback/status") => StatusCode::SERVICE_UNAVAILABLE,
+                    (false, _) => StatusCode::NOT_FOUND,
+                };
                 assert_eq!(expected.0, expected_status, "baseline GET {uri}");
                 if forwards {
                     assert_eq!(expected.2, Bytes::from(format!("GET {uri}")));

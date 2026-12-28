@@ -103,7 +103,17 @@ fn context_with_extensions(
     epoch: ConfigEpoch,
     extensions: Extensions,
 ) -> FamilyContext {
+    context_at_home(pool, epoch, extensions, PathBuf::new())
+}
+
+fn context_at_home(
+    pool: Arc<Pool>,
+    epoch: ConfigEpoch,
+    mut extensions: Extensions,
+    home: PathBuf,
+) -> FamilyContext {
     let (config_publisher, config) = config_channel(epoch);
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     FamilyContext::new(ContextParts {
         publisher: Arc::new(RefusingPublisher),
         backend: None,
@@ -111,7 +121,7 @@ fn context_with_extensions(
         budget: None,
         serve_pool: Some(pool),
         config,
-        home: PathBuf::new(),
+        home,
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,

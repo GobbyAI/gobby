@@ -325,6 +325,7 @@ filter = '''package(gobby-daemon) & binary(suite) & (
     test(/^mcp_gw2_stdio::/) |
     test(=http_replay::mcp_session_tests::a_stdio_mcp_case_replays_through_gmcp_and_sends_nothing_over_http) |
     test(=http_replay::v3_cases_proxy_self_replay) |
+    test(=http_replay::mcp_stdio::mux_stdio_unbound_mutations_refuse_locally) |
     test(=http_replay::mcp_session_tests::bound_stdio_discovery_replays_and_reports_a_response_mismatch) |
     test(=http_replay::mcp_session_tests::an_unbound_stdio_mcp_case_replays_without_daemon_discovery) |
     test(=http_replay::mcp_session_tests::run_differential_admits_the_http_and_stdio_mcp_transports)

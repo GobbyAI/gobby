@@ -20,6 +20,16 @@ pub struct Checkpoint {
     offset: usize,
 }
 
+impl Checkpoint {
+    fn same_round(&self, other: &Self) -> bool {
+        self.evidence_id == other.evidence_id
+            && self.plan_hash == other.plan_hash
+            && self.round_number == other.round_number
+            && self.session_id == other.session_id
+            && self.round_result == other.round_result
+    }
+}
+
 /// Read the canonical V1 checkpoint envelopes, leaving older round results opaque.
 pub fn parse_checkpoints(bytes: &[u8]) -> Result<Vec<Checkpoint>, EvidenceError> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid_checkpoint())?;
@@ -35,7 +45,11 @@ pub fn parse_checkpoints(bytes: &[u8]) -> Result<Vec<Checkpoint>, EvidenceError>
     let end = headings
         .get(position + 1)
         .map_or(lines.len(), |heading| heading.line_index);
-    let mut lines = lines[start..end].iter().copied();
+    checkpoints_in_lines(text, &lines[start..end])
+}
+
+fn checkpoints_in_lines(text: &str, lines: &[&str]) -> Result<Vec<Checkpoint>, EvidenceError> {
+    let mut lines = lines.iter().copied();
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
     while let Some(line) = lines.next() {
@@ -108,4 +122,90 @@ fn invalid_checkpoint() -> EvidenceError {
         "checkpoint_reconciliation_error",
         "review checkpoint is malformed or conflicts with the recorded round",
     )
+}
+pub fn append_round_entry(
+    path: &std::path::Path,
+    current: &[u8],
+    prose: &str,
+    fence: &[u8],
+) -> Result<Option<Vec<u8>>, EvidenceError> {
+    use crate::document::{collect_headings, compute_fence_mask, split_plan_lines};
+    use crate::validation::validate_implementation_structure;
+
+    let invalid = |message| EvidenceError::refusal("invalid_round_entry", message);
+    let prose = prose.trim();
+    if prose.is_empty() {
+        return Err(invalid("round entry prose cannot be empty"));
+    }
+    let fence =
+        std::str::from_utf8(fence).map_err(|_| invalid("checkpoint must be valid UTF-8"))?;
+    let [checkpoint]: [Checkpoint; 1] = checkpoints_in_lines(fence, &split_plan_lines(fence))?
+        .try_into()
+        .map_err(|_| {
+            invalid("round entry checkpoint must contain exactly one canonical checkpoint")
+        })?;
+    let mut expected = parse_checkpoints(current)?;
+    if let Some(existing) = expected
+        .iter()
+        .find(|item| item.evidence_id == checkpoint.evidence_id)
+    {
+        return if existing.same_round(&checkpoint) {
+            Ok(None)
+        } else {
+            Err(EvidenceError::refusal(
+                "checkpoint_reconciliation_error",
+                "conflicting V1 checkpoint for evidence",
+            ))
+        };
+    }
+    expected.push(checkpoint);
+    let text = std::str::from_utf8(current).map_err(|_| invalid("plan must be valid UTF-8"))?;
+    let lines = split_plan_lines(text);
+    if compute_fence_mask(&lines).1.is_some() {
+        return Err(EvidenceError::refusal(
+            "invalid_plan_fence",
+            "plan has an unclosed fence",
+        ));
+    }
+    let headings = collect_headings(&lines);
+    let mut matches = headings
+        .iter()
+        .enumerate()
+        .filter(|(_, heading)| heading.section_id == Some("V1"));
+    let (index, heading) = matches
+        .next()
+        .ok_or_else(|| EvidenceError::refusal("missing_plan_section", "plan has no V1 section"))?;
+    if matches.next().is_some() {
+        return Err(EvidenceError::refusal(
+            "duplicate_manifest_key",
+            "duplicate manifest key: V1",
+        ));
+    }
+    let offset = |raw: &str| raw.as_ptr().addr() - text.as_ptr().addr();
+    let start = offset(heading.raw);
+    let end = headings
+        .get(index + 1)
+        .map_or(text.len(), |heading| offset(heading.raw));
+    let section = text[start..end].trim_end();
+    let suffix = &text[end..];
+    let separator = if suffix.is_empty() { "" } else { "\n" };
+    let updated = format!(
+        "{}{section}\n\n{prose}\n\n{fence}{separator}{suffix}",
+        &text[..start]
+    )
+    .into_bytes();
+    validate_implementation_structure(path, &updated, None)
+        .map_err(|_| invalid("plan does not parse after round entry"))?;
+    let actual = parse_checkpoints(&updated)?;
+    if actual.len() != expected.len()
+        || !actual
+            .iter()
+            .zip(&expected)
+            .all(|(left, right)| left.same_round(right))
+    {
+        return Err(invalid(
+            "round entry checkpoint list must equal current checkpoints plus the supplied canonical checkpoint",
+        ));
+    }
+    Ok(Some(updated))
 }

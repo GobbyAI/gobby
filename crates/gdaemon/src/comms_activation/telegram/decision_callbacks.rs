@@ -135,7 +135,7 @@ pub(in crate::comms_activation) fn native_context(
 }
 
 /// Leaves an answer pending in the ledger, where the chat responder finds it once it holds the
-/// lease. The daemon does not run that responder yet.
+/// lease. The composition puts that responder in its place for every context that takes answers.
 struct Owed;
 
 impl Responder for Owed {

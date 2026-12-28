@@ -16,6 +16,7 @@ pub struct StoredChat {
     pub project_root: Option<PathBuf>,
     pub approved_tools: Vec<String>,
     pub ended: bool,
+    pub cleared_external_id: Option<String>,
 }
 
 pub trait HostPorts: Send + Sync {
@@ -33,7 +34,13 @@ pub trait HostPorts: Send + Sync {
     ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
         Box::pin(async { Err(crate::turn_output::STREAM_UNAVAILABLE.into()) })
     }
-    fn activate<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>>;
+    fn activate<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        cleared_external_id: Option<&'a str>,
+    ) -> BoxFut<'a, Result<bool, String>>;
+    /// Persist Clear after teardown. `Ok(false)` means the target row is ineligible.
+    fn clear<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>>;
     /// Store only the approved key in one transaction. Dropping before commit
     /// leaves no write; dropping during commit leaves its outcome uncertain.
     fn persist_approval<'a>(

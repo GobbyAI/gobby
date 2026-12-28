@@ -163,6 +163,7 @@ pub(super) fn payload(
         }),
         provider: selected.provider.clone(),
         model: selected.model.clone(),
+        prompt_transport: None,
         prompt,
         provider_args: Vec::new(),
         reasoning_effort: selected.reasoning(args).effective_effort,
@@ -181,7 +182,9 @@ pub(super) fn payload(
             .as_ref()
             .map(|resume| resume.target.provider_thread.clone()),
         execution_mode: Some(execution_mode.to_owned()),
-        code_index_preflight: None,
+        code_index_preflight: (matches!(mode, SpawnMode::Worktree | SpawnMode::Clone)
+            && !attempt.docs_task)
+            .then(|| "best_effort".to_owned()),
         task_id: args.task_id.clone(),
         extra_env: Default::default(),
         codex_config_overrides: Vec::new(),
@@ -205,6 +208,7 @@ pub(super) async fn run(
     attempt: &Attempt,
     payload: SpawnPayload,
     budget: Duration,
+    prompt: Option<&mut crate::wake_host::LaunchRegistration<'_>>,
 ) -> LaunchOutcome {
     let deadline = Instant::now() + budget;
     let plan;
@@ -230,6 +234,12 @@ pub(super) async fn run(
                 return LaunchOutcome::NotDispatched;
             }
         };
+        if let Some(prompt) = prompt {
+            let Some(path) = plan.prompt_path.clone() else {
+                return LaunchOutcome::NotDispatched;
+            };
+            prompt.attach_prompt(path);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         LaunchRoute::Hub(HubLaunchRequest {
             argv: &plan.argv,

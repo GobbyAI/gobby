@@ -749,7 +749,7 @@ impl VectorProjectionState<'_> {
         })?
         else {
             let Some(pin) = self.ctx.write_index(&mut self.conn, |tx| {
-                pinned::begin_vector_attempt(tx, &self.ctx.project_id, file_path)
+                pinned::begin_vector_attempt(tx, self.ctx, file_path)
             })?
             else {
                 return Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile);
