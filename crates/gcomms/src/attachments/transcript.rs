@@ -1,5 +1,5 @@
 use super::{
-    BindingError, BindingKey, ConversationBindings, TELEGRAM, attachable, managed_kind,
+    BindingError, BindingKey, ConversationBindings, Refusal, TELEGRAM, attachable, managed_kind,
     owns_channel,
 };
 use crate::model::ChannelConfig;
@@ -57,14 +57,12 @@ impl TranscriptBindingGuard<'_> {
         let Ok(session) = attachable(self.bindings.comms.session(session_id).await?) else {
             return Ok(None);
         };
+        let mut denied_project = false;
         for (key, stamp) in candidates {
             let Some(channel) = self.bindings.comms.channel(key.channel_id).await? else {
                 continue;
             };
-            if channel.channel_type != TELEGRAM
-                || !owns_channel(&channel, &session)
-                || managed_kind(&key.conversation_id).is_err()
-            {
+            if channel.channel_type != TELEGRAM || managed_kind(&key.conversation_id).is_err() {
                 continue;
             }
             let Some((_, address)) = key.conversation_id.split_once(':') else {
@@ -83,8 +81,14 @@ impl TranscriptBindingGuard<'_> {
                 stamp,
             };
             if self.if_current(&binding, || ()).is_some() {
-                return Ok(Some(binding));
+                if owns_channel(&binding.channel, &session) {
+                    return Ok(Some(binding));
+                }
+                denied_project = true;
             }
+        }
+        if denied_project {
+            return Err(Refusal::ProjectOwnership.into());
         }
         Ok(None)
     }

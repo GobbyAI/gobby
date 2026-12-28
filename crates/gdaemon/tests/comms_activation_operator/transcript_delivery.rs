@@ -199,6 +199,19 @@ async fn an_unknown_detach_commit_unpublishes_the_binding_and_keeps_the_queue() 
     let conversation = format!("dm:{CHAT}");
     let before = rig.config(&channel).await?;
     let expected = seed_transcript_queue(&rig, channel.id, session).await?;
+    let mut queue_before = Vec::new();
+    for (id, status) in expected {
+        let queued = store::get_message(&rig.pool, id)
+            .await?
+            .context("seeded transcript row")?;
+        assert_eq!(
+            queued.status, status,
+            "fixture must have the expected status"
+        );
+        assert_eq!(queued.session_id, Some(session));
+        assert_eq!(queued.channel_id, channel.id);
+        queue_before.push(queued);
+    }
     fixture_schema_change(
         &rig,
         "CREATE SEQUENCE transcript_detach_fault_fired;
@@ -241,11 +254,18 @@ async fn an_unknown_detach_commit_unpublishes_the_binding_and_keeps_the_queue() 
         )
         .await?;
     assert_eq!(listed["attachments"], json!([]));
-    for (id, status) in expected {
-        let queued = store::get_message(&rig.pool, id)
+    rig.activation
+        .new_transcript_mirror()
+        .retry_transcript_deliveries(&session.to_string())
+        .await?;
+    for before in queue_before {
+        let queued = store::get_message(&rig.pool, before.id)
             .await?
             .context("rolled-back transcript row")?;
-        assert_eq!(queued.status, status, "queue shares the target transaction");
+        assert_eq!(
+            queued, before,
+            "retry preserves the queue after an unknown detach"
+        );
     }
     assert!(telegram.calls("sendMessage").is_empty());
     rig.activation.runtime().stop().await;

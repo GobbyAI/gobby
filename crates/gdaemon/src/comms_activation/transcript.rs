@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use gobby_comms::adapter::{OutboundMessage, TranscriptSendError};
-use gobby_comms::attachments::{ConversationBindings, TranscriptBinding};
+use gobby_comms::attachments::{
+    BindingError, ConversationBindings, Refusal, TranscriptBinding, TranscriptBindingGuard,
+};
 use gobby_comms::model::{CommsMessage, Direction};
 use gobby_comms::outbound::{rate_limits, transcript as ledger};
 use gobby_comms::rate_limiter::TokenBucketRateLimiter;
@@ -107,10 +109,7 @@ impl NativeTranscriptMirror {
                 return Ok(());
             }
         }
-        let Some(binding) = gate.resolve(session).await.map_err(storage)? else {
-            store::cancel_transcript_messages(&self.pool, session)
-                .await
-                .map_err(storage)?;
+        let Some(binding) = self.resolve_binding(&gate, session).await? else {
             return Ok(());
         };
         let row = match existing {
@@ -127,11 +126,6 @@ impl NativeTranscriptMirror {
         gate.if_current(&binding, || ()).ok_or_else(unavailable)?;
         if hold {
             ledger::hold(&self.pool, &row).await.map_err(storage)?;
-            if gate.if_current(&binding, || ()).is_none() {
-                store::cancel_transcript_messages(&self.pool, session)
-                    .await
-                    .map_err(storage)?;
-            }
             return Ok(());
         }
         let reservation = ledger::reserve(&self.pool, &row).await.map_err(storage)?;
@@ -177,10 +171,7 @@ impl NativeTranscriptMirror {
     async fn retry(&self, session: Uuid) -> Result<(), MirrorError> {
         {
             let gate = self.bindings.transcript_gate().await;
-            let Some(binding) = gate.resolve(session).await.map_err(storage)? else {
-                store::cancel_transcript_messages(&self.pool, session)
-                    .await
-                    .map_err(storage)?;
+            let Some(binding) = self.resolve_binding(&gate, session).await? else {
                 return Ok(());
             };
             self.retire_other_routes(session, &binding).await?;
@@ -200,6 +191,23 @@ impl NativeTranscriptMirror {
             let _ = self.submit(session, key, &row.content, None, false).await;
         }
         Ok(())
+    }
+
+    async fn resolve_binding(
+        &self,
+        gate: &TranscriptBindingGuard<'_>,
+        session: Uuid,
+    ) -> Result<Option<TranscriptBinding>, MirrorError> {
+        match gate.resolve(session).await {
+            Ok(binding) => Ok(binding),
+            Err(BindingError::Refused(Refusal::ProjectOwnership)) => {
+                store::cancel_transcript_messages(&self.pool, session)
+                    .await
+                    .map_err(storage)?;
+                Ok(None)
+            }
+            Err(error) => Err(storage(error)),
+        }
     }
 
     async fn retire_other_routes(
@@ -269,11 +277,8 @@ impl NativeTranscriptMirror {
             }
             let _permit = self.permits.try_take(row.id).ok_or_else(unavailable)?;
             let gate = self.bindings.transcript_gate().await;
-            let Some(current) = gate.resolve(session).await.map_err(storage)? else {
-                store::cancel_transcript_messages(&self.pool, session)
-                    .await
-                    .map_err(storage)?;
-                return Err(unavailable());
+            let Some(current) = self.resolve_binding(&gate, session).await? else {
+                return self.defer_claim(row, claim).await;
             };
             if !binding.same_installation(&current) || !matches_route(row, &current) {
                 self.retire_other_routes(session, &current).await?;
