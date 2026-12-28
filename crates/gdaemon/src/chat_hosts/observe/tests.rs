@@ -489,7 +489,7 @@ fn serial_db_continue_releases_local_terminal_before_converting_its_identity() -
             Some(source.as_str()),
             "expected resume to preserve the terminal's durable ID"
         );
-        let continued = result(outcome)?;
+        let continued = outcome?;
         assert!(continued.resumed);
         assert!(continued.injected_context.is_none());
         let client = f.pool.get().await?;
