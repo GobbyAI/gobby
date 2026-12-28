@@ -59,7 +59,7 @@ libc = "0.2"
 log = "0.4"
 # The PID record's generations, which Python writes as unbounded integers.
 num-bigint = "0.4"
-uuid = { version = "1", features = ["v4", "v5"] }
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 schemars = "1.2"
