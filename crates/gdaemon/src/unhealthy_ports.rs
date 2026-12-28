@@ -62,6 +62,7 @@ pub(crate) struct DaemonUnhealthyPorts {
     hub: Uuid,
     terminals: Arc<RunTerminals>,
     completion: Arc<dyn DeadRunCompletion>,
+    processor: Option<Arc<Processor>>,
     /// Whether a stored provider source ends turns through Stop and has no SessionEnd hook;
     /// `provider_exits_without_session_end` in production.
     exits_without_session_end: fn(&str) -> bool,
@@ -74,12 +75,14 @@ impl DaemonUnhealthyPorts {
         terminals: Arc<RunTerminals>,
         completion: Arc<dyn DeadRunCompletion>,
         exits_without_session_end: fn(&str) -> bool,
+        processor: Option<Arc<Processor>>,
     ) -> Self {
         Self {
             pool,
             hub,
             terminals,
             completion,
+            processor,
             exits_without_session_end,
         }
     }
@@ -137,6 +140,17 @@ impl DaemonUnhealthyPorts {
 }
 
 impl UnhealthyPorts for DaemonUnhealthyPorts {
+    fn prepare_session_retirement(
+        &self,
+        session_id: Uuid,
+    ) -> Option<Box<dyn FnOnce() + Send + '_>> {
+        let processor = self.processor.as_ref()?;
+        let registration = processor.registration_snapshot(session_id)?;
+        Some(Box::new(move || {
+            processor.unregister_if_current(&registration);
+        }))
+    }
+
     fn terminal(&self, run_id: Uuid, terminal_id: Uuid) -> Box<dyn RunTerminal + '_> {
         Box::new(self.terminals.terminal(run_id, terminal_id))
     }
@@ -276,7 +290,7 @@ pub(crate) fn install(extensions: &mut Extensions) {
         delivery: Arc::clone(&*delivery),
         sessions: sessions.clone(),
         sandbox,
-        processor,
+        processor: processor.clone(),
     };
     let ports = DaemonUnhealthyPorts::new(
         pool,
@@ -284,6 +298,7 @@ pub(crate) fn install(extensions: &mut Extensions) {
         terminals,
         Arc::new(completion),
         provider_exits_without_session_end,
+        processor,
     );
     extensions.insert(SweepHost {
         ports: Arc::new(ports),

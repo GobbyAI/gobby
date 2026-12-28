@@ -209,6 +209,7 @@ fn ports(hub: &Hub, completion: &Arc<Completion>) -> DaemonUnhealthyPorts {
         terminals,
         Arc::clone(completion) as Arc<dyn DeadRunCompletion>,
         exits_without_session_end,
+        None,
     )
 }
 
