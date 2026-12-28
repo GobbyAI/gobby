@@ -8,6 +8,7 @@ use std::time::Duration;
 use gobby_agents::capture::{Held, RunTerminal, StopOutcome, TerminalIncarnation};
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
+use gobby_ai::providers::capabilities::CapabilityCoordinator;
 use gobby_core::bootstrap::HubDatabaseBootstrap;
 use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
@@ -166,6 +167,7 @@ impl Binding {
             bootstrap_path: self.bootstrap_path.clone(),
             config: context.subscribe_config(),
             fence,
+            capabilities: context.extension::<CapabilityCoordinator>(),
         };
         if let Ok(host) = SpawnHost::new(
             Arc::clone(pool),
@@ -209,6 +211,7 @@ struct HostIo {
     bootstrap_path: PathBuf,
     config: watch::Receiver<ConfigEpoch>,
     fence: WriteFence,
+    capabilities: Option<Arc<CapabilityCoordinator>>,
 }
 
 fn credential_authority_roots(home: &Path, bound_bootstrap: &Path) -> io::Result<Vec<String>> {
@@ -395,6 +398,15 @@ impl SpawnIo for HostIo {
                 .await
                 .ok()
                 .and_then(Result::ok)
+        })
+    }
+
+    fn recollect_capabilities<'a>(&'a self, provider: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            match &self.capabilities {
+                Some(capabilities) => capabilities.refresh_provider(provider).await,
+                None => false,
+            }
         })
     }
 

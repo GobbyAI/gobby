@@ -1,4 +1,5 @@
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use gobby_agents::spawn_eligibility::MAX_AGENT_DEPTH;
 use serde_json::{Map, Value};
@@ -203,8 +204,9 @@ pub(super) async fn run(
     host: &SpawnHost,
     attempt: &Attempt,
     payload: SpawnPayload,
+    budget: Duration,
 ) -> LaunchOutcome {
-    let deadline = Instant::now() + PREPARE_TIMEOUT;
+    let deadline = Instant::now() + budget;
     let plan;
     let machine = attempt.identity.machine_id.to_string();
     let route = if attempt.identity.machine_id == host.machine {

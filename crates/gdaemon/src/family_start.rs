@@ -187,6 +187,9 @@ async fn prepare_from(
     #[cfg(unix)]
     let parts = crate::serve::install_mcp_runtime(parts).await;
     let ctx = FamilyContext::new(parts);
+    if let Some(preview) = ctx.extension::<crate::agent_tools::PreviewCapabilities>() {
+        preview.bind(ctx.extension());
+    }
     #[cfg(unix)]
     bind_terminal_transcripts(&ctx);
     #[cfg(not(unix))]

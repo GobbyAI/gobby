@@ -216,12 +216,16 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         sessions::definition_capabilities(Arc::clone(&deps.pool)),
     ));
+    let capabilities = crate::agent_tools::PreviewCapabilities::default();
+    capabilities.bind(deps.services.get());
+    deps.services.insert(capabilities.clone());
     families.push(crate::agent_tools::family(
         Arc::clone(&deps.pool),
         broker,
         deps.services.get::<gobby_terminals::WorkspaceRead>(),
         deps.services,
         deps.services.get::<crate::agent_spawn::SpawnSlot>(),
+        capabilities,
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));

@@ -11556,3 +11556,9 @@ The agents cut binds the native completion port once during startup, before fami
 - `run_layout` (`crates/gdaemon/src/nodes/agents/sandbox/caches.rs`) ports `prepare_short_run_tmp`: an SRT run with the socket grant on macOS, and every SRT run on Linux, gets one `gobby-` folder in the machine's temp folder, registered in the run root's `tmp-path`. Every other run keeps `tmp` under its run root. Layout and reaper share one check of that registration, which opens it without following links.
 - A launch on the hub's own machine stores the granted root in the child session's `_agent_srt_socket_root`, or withdraws an earlier one, before the process starts. A failed write refuses the launch. Launches on another machine do not record the root.
 - `inherit_run_socket_root` is not ported: it has had no production caller in Python since #25935.
+
+### #26001 A launch checks its model against the provider catalog
+
+- `SpawnHost::check_model` (`crates/gdaemon/src/agent_spawn/model.rs`) refuses a model its provider does not serve with `incompatible_model_provider`, before the launch writes anything. A refusal first gets one new collection of that provider's catalog, under the existing cooldown. New and resumed launches pass the same check, and `evaluate_spawn` refreshes in the same way.
+- A failed or declined collection keeps the refusal. The time the collection takes is subtracted from the launch limit. A model that changes between the check and the admission refuses the launch.
+- A provider without an authoritative catalog launches as before, unless another spawn provider serves the model; then the launch is refused, as in Python.

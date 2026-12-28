@@ -6,6 +6,7 @@ mod checkout;
 mod dispatch;
 #[cfg(unix)]
 mod isolation;
+mod model;
 mod preflight;
 #[cfg(unix)]
 pub(crate) mod production;
@@ -38,6 +39,7 @@ use uuid::Uuid;
 
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
 use crate::node_commands::{SpawnMode, SpawnPayload};
+use crate::nodes::agents::commands::PREPARE_TIMEOUT;
 
 use self::admission::{Attempt, Reservation};
 use self::request::{SpawnArgs, refusal, routed_refusal};
@@ -226,6 +228,11 @@ impl SpawnHost {
         if !self.authorized().await {
             return Err(SpawnError::Unavailable);
         }
+        // A resumed launch takes its stored provider and model through this check too.
+        let budget = match self.check_model(&selection).await? {
+            Ok(spent) => PREPARE_TIMEOUT.saturating_sub(spent),
+            Err(refusal) => return Ok(refusal),
+        };
         let Some(credential_roots) = self.io.credential_authority_roots().await else {
             return Ok(routed_refusal(
                 "sandbox_required",
@@ -333,6 +340,7 @@ impl SpawnHost {
                     || current.machine != selection.machine
                     || current.project != selection.project
                     || current.provider != selection.provider
+                    || current.model != selection.model
                     || current.root != selection.root
                     || current.depth != selection.depth
                     || current.checkout != selection.checkout
@@ -350,7 +358,6 @@ impl SpawnHost {
                         "Spawn authority or checkout changed during admission",
                     )));
                 }
-                selection.model = current.model;
                 selection.effort = current.effort;
                 selection.body = current.body;
                 selection.resume = current.resume;
@@ -462,7 +469,7 @@ impl SpawnHost {
             work.spawn(FenceCapture::carry(async move {
                 tokio::select! {
                     _ = stop.wait_for(|stopping| *stopping) => {}
-                    () = host.execute(attempt, payload, args, response) => {}
+                    () = host.execute(attempt, payload, args, budget, response) => {}
                 }
             }));
         }
@@ -546,10 +553,11 @@ impl SpawnHost {
         attempt: Attempt,
         payload: SpawnPayload,
         args: SpawnArgs,
+        budget: Duration,
         response: tokio::sync::oneshot::Sender<RemoteAnswer>,
     ) {
         let clean_isolation = args.cleanup_isolation_on_failure;
-        match dispatch::run(self, &attempt, payload).await {
+        match dispatch::run(self, &attempt, payload, budget).await {
             LaunchOutcome::HubReply(reply) if reply.success => {
                 let id = &attempt.identity;
                 let receipt_terminal = reply.terminal_id.as_deref().and_then(|id| id.parse().ok());

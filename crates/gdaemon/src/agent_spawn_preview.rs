@@ -17,7 +17,9 @@ use gobby_agents::spawn_provider::{SpawnProviderInput, resolve_spawn_provider};
 use gobby_agents::spawn_reasoning::{
     CatalogReasoning, MetadataReasoning, SpawnReasoningInput, resolve_spawn_reasoning,
 };
-use gobby_ai::providers::capabilities::{ProviderCatalogReadError, ReasoningSupport};
+use gobby_ai::providers::capabilities::{
+    CapabilityCoordinator, ProviderCatalogReadError, ReasoningSupport,
+};
 use gobby_ai::providers::model_metadata::{ReasoningMetadata, read_reasoning_metadata};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -29,7 +31,7 @@ use gobby_runtime::pystr::{repr, strip};
 use serde_json::{Number, Value, json};
 use uuid::Uuid;
 
-const SPAWN_PROVIDERS: &[&str] = &["agy", "claude", "codex", "droid", "grok"];
+pub(crate) const SPAWN_PROVIDERS: &[&str] = &["agy", "claude", "codex", "droid", "grok"];
 
 /// The request and facts collected after project and parent resolution.
 pub struct SpawnPreviewInput<'a> {
@@ -59,9 +61,11 @@ pub struct SpawnPreviewAgent<'a> {
 }
 
 /// Evaluate using the installed policy and persisted provider catalogs. The caller
-/// supplies the admitted scope and remaining observations. No collector runs here.
+/// supplies the admitted scope and remaining observations. A refused model gets one
+/// new collection from `capabilities` before the refusal stands.
 pub async fn read_spawn_preview(
     pool: &Pool,
+    capabilities: Option<&CapabilityCoordinator>,
     project_id: Option<Uuid>,
     input: SpawnPreviewInput<'_>,
 ) -> Result<Value, ProviderCatalogReadError> {
@@ -70,7 +74,39 @@ pub async fn read_spawn_preview(
     } else {
         Ok(ProjectModelPolicy::default())
     };
-    evaluate_spawn_preview(input, policy.as_ref(), HubReaders(pool)).await
+    evaluate_spawn_preview(input, policy.as_ref(), HubReaders { pool, capabilities }).await
+}
+
+/// Catalog facts for one model, read again when a refusal caused a new collection.
+pub(crate) struct ModelCatalog {
+    pub(crate) initial: SpawnCatalogFacts<'static>,
+    pub(crate) refreshed: Option<SpawnCatalogFacts<'static>>,
+}
+
+impl ModelCatalog {
+    pub(crate) fn check<'a>(
+        &'a self,
+        provider: &'a str,
+        model: &'a str,
+    ) -> Result<(), SpawnModelIncompatibility<'a>> {
+        check_spawn_model_compatibility(
+            provider,
+            Some(model),
+            capability_facts(&self.initial),
+            self.refreshed.as_ref().map(capability_facts),
+        )
+    }
+
+    fn current(&self) -> &SpawnCatalogFacts<'static> {
+        self.refreshed.as_ref().unwrap_or(&self.initial)
+    }
+}
+
+fn capability_facts<'a>(facts: &'a SpawnCatalogFacts<'static>) -> ModelCapabilityFacts<'a> {
+    ModelCapabilityFacts {
+        target: facts.target,
+        serving_providers: &facts.serving_providers,
+    }
 }
 
 trait PreviewReaders: Send {
@@ -85,9 +121,15 @@ trait PreviewReaders: Send {
         provider: &'a str,
         model: &'a str,
     ) -> BoxFut<'a, Result<Option<ReasoningMetadata>, ProviderCatalogReadError>>;
+
+    /// Collect the provider's catalog again. Returns whether a collection ran.
+    fn recollect<'a>(&'a mut self, provider: &'a str) -> BoxFut<'a, bool>;
 }
 
-struct HubReaders<'a>(&'a Pool);
+struct HubReaders<'a> {
+    pool: &'a Pool,
+    capabilities: Option<&'a CapabilityCoordinator>,
+}
 
 impl PreviewReaders for HubReaders<'_> {
     fn catalog<'a>(
@@ -96,7 +138,7 @@ impl PreviewReaders for HubReaders<'_> {
         model: &'a str,
     ) -> BoxFut<'a, Result<SpawnCatalogFacts<'static>, ProviderCatalogReadError>> {
         Box::pin(read_spawn_catalog_facts(
-            self.0,
+            self.pool,
             provider,
             model,
             SPAWN_PROVIDERS,
@@ -108,8 +150,33 @@ impl PreviewReaders for HubReaders<'_> {
         provider: &'a str,
         model: &'a str,
     ) -> BoxFut<'a, Result<Option<ReasoningMetadata>, ProviderCatalogReadError>> {
-        Box::pin(read_reasoning_metadata(self.0, provider, model))
+        Box::pin(read_reasoning_metadata(self.pool, provider, model))
     }
+
+    fn recollect<'a>(&'a mut self, provider: &'a str) -> BoxFut<'a, bool> {
+        let capabilities = self.capabilities;
+        Box::pin(async move {
+            match capabilities {
+                Some(capabilities) => capabilities.refresh_provider(provider).await,
+                None => false,
+            }
+        })
+    }
+}
+
+async fn read_model_catalog(
+    provider: &str,
+    model: &str,
+    readers: &mut impl PreviewReaders,
+) -> Result<ModelCatalog, ProviderCatalogReadError> {
+    let mut catalog = ModelCatalog {
+        initial: readers.catalog(provider, model).await?,
+        refreshed: None,
+    };
+    if catalog.check(provider, model).is_err() && readers.recollect(provider).await {
+        catalog.refreshed = Some(readers.catalog(provider, model).await?);
+    }
+    Ok(catalog)
 }
 
 async fn evaluate_spawn_preview(
@@ -134,16 +201,13 @@ async fn evaluate_spawn_preview(
             if matches!(model, "local" | "endpoint") || model.starts_with("endpoint:") {
                 None
             } else {
-                let facts = readers.catalog(provider, model).await?;
-                compatibility(provider, model, &facts).err().map(|failure| {
-                    let message = incompatibility_message(&failure);
-                    let mut detail = json!({
-                        "error_code": "incompatible_model_provider", "model": model, "provider": provider
-                    });
-                    if !failure.compatible_providers.is_empty() {
-                        detail["compatible_providers"] = json!(failure.compatible_providers);
-                    }
-                    ("INCOMPATIBLE_MODEL_PROVIDER", message, detail)
+                let catalog = read_model_catalog(provider, model, &mut readers).await?;
+                catalog.check(provider, model).err().map(|failure| {
+                    (
+                        "INCOMPATIBLE_MODEL_PROVIDER",
+                        incompatibility_message(&failure),
+                        incompatibility_detail(&failure),
+                    )
                 })
             }
         } else {
@@ -299,23 +363,19 @@ fn argument<'a>(code: &'a str, message: &'a str, detail: Value) -> SpawnDiagnost
     }
 }
 
-fn compatibility<'a>(
-    provider: &'a str,
-    model: &'a str,
-    facts: &'a SpawnCatalogFacts<'_>,
-) -> Result<(), SpawnModelIncompatibility<'a>> {
-    check_spawn_model_compatibility(
-        provider,
-        Some(model),
-        ModelCapabilityFacts {
-            target: facts.target,
-            serving_providers: &facts.serving_providers,
-        },
-        None,
-    )
+pub(crate) fn incompatibility_detail(failure: &SpawnModelIncompatibility<'_>) -> Value {
+    let mut detail = json!({
+        "error_code": "incompatible_model_provider",
+        "model": failure.model,
+        "provider": failure.provider,
+    });
+    if !failure.compatible_providers.is_empty() {
+        detail["compatible_providers"] = json!(failure.compatible_providers);
+    }
+    detail
 }
 
-fn incompatibility_message(failure: &SpawnModelIncompatibility<'_>) -> String {
+pub(crate) fn incompatibility_message(failure: &SpawnModelIncompatibility<'_>) -> String {
     let mut message = format!(
         "Model {} is not supported by provider {}.",
         repr(failure.model),
@@ -354,8 +414,8 @@ async fn preview_model<'a>(
         Ok(primary) => primary,
         Err(error) => return Ok(Err(selection_message(error, provider, agent.name))),
     };
-    let facts = readers.catalog(provider, primary.model).await?;
-    if let Err(failure) = compatibility(provider, primary.model, &facts) {
+    let catalog = read_model_catalog(provider, primary.model, readers).await?;
+    if let Err(failure) = catalog.check(provider, primary.model) {
         return Ok(Err(incompatibility_message(&failure)));
     }
     let requested = launch_reasoning_request(
@@ -371,7 +431,7 @@ async fn preview_model<'a>(
         },
     );
     let requested_effort = requested.effort.unwrap_or("medium");
-    let model = facts.matched_model.as_ref();
+    let model = catalog.current().matched_model.as_ref();
     let supported_efforts = model
         .and_then(|model| model.supported_efforts.as_ref())
         .map(|efforts| efforts.iter().map(String::as_str).collect::<Vec<_>>());
@@ -507,6 +567,10 @@ mod tests {
             model: &'a str,
         ) -> BoxFut<'a, Result<Option<ReasoningMetadata>, ProviderCatalogReadError>> {
             Box::pin(std::future::ready(Ok((self.metadata)(provider, model))))
+        }
+
+        fn recollect<'a>(&'a mut self, _: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(std::future::ready(false))
         }
     }
 
