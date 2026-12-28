@@ -40,7 +40,7 @@ fn launch_uses_owned_workspace_and_current_resume_state() -> Result<()> {
         let epoch = ConfigEpoch {
             revision: 1,
             active_values: Arc::new(
-                [("sandbox.enabled".into(), json!(false))]
+                [("web_chat_sandbox.enabled".into(), json!(false))]
                     .into_iter()
                     .collect(),
             ),
