@@ -2097,13 +2097,19 @@ fn a_claude_node_tool_with_no_session_row_is_refused_before_the_pass() -> Result
         .find(|case| case["id"] == "claude-node-session-missing-row")
         .context("recorded Claude node missing-row case")?;
     let mut input = case["payload"].clone();
+    let external_id = case["payload"]["session_id"]
+        .as_str()
+        .context("recorded Claude external session ID")?;
     input["cwd"] = json!("/srv/node-app");
     input["machine_id"] = json!(NODE);
     let hub = Hub::new(Some(HUB))?;
     let pass = Recorder::new(allow);
     let delivery = Delivery::claude("pre-tool-use", node()?, input);
 
-    let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    let receipts = Receipts::new(|| Ok(None));
+    let mut parts = Parts::with(&pass);
+    parts.receipts = Some(receipts.clone());
+    let outcome = run(&binding(&hub, parts), &delivery)?;
 
     assert_eq!(
         outcome,
@@ -2111,6 +2117,21 @@ fn a_claude_node_tool_with_no_session_row_is_refused_before_the_pass() -> Result
         "the claim answers before the session lookup can miss"
     );
     assert!(pass.seen().is_none(), "the rule pass must not run");
+    assert!(
+        receipts.seen().is_empty(),
+        "refusal must not prepare a receipt"
+    );
+    let row = connect_readwrite_without_grant(hub.database.url())?.query_one(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE source = 'claude' AND external_id = $1),
+                EXISTS (SELECT 1 FROM session_startup_marks
+                        WHERE source = 'claude' AND external_id = $1)",
+        &[&external_id],
+    )?;
+    assert_eq!(
+        (row.get::<_, bool>(0), row.get::<_, bool>(1)),
+        (false, false),
+        "the refused node delivery must leave neither a session nor a startup mark"
+    );
     Ok(())
 }
 
