@@ -1730,6 +1730,11 @@ async fn missing_sweep_leaves_absent_deleting_worktree_for_recovery() -> Result<
         Some(branch),
         Some("main"),
     )?;
+    // A surviving branch may only be deleted at the OID recorded in the receipt.
+    git(
+        &checkout,
+        &["commit", "--allow-empty", "-m", "advance after the witness"],
+    )?;
     git(&fixture.source, &["worktree", "remove", path(&checkout)?])?;
     let target = fixture
         .home
@@ -1839,7 +1844,7 @@ async fn missing_sweep_leaves_absent_deleting_worktree_for_recovery() -> Result<
     let recovery = recover_deleting(&fixture.family).await;
     assert_eq!(recovery.completed, 0, "{recovery:?}");
     assert!(target.join("keep").is_file());
-    git(&fixture.source, &["branch", "-d", branch])?;
+    git(&fixture.source, &["branch", "-D", branch])?;
     let recovery = recover_deleting(&fixture.family).await;
     assert_eq!(recovery.completed, 1, "{recovery:?}");
     assert_eq!(
