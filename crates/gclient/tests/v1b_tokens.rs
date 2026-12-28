@@ -67,6 +67,64 @@ async fn help_and_usage_match_existing_cli_goldens_without_requests() {
 }
 
 #[tokio::test]
+async fn stats_unknown_option_replays_without_requests() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    let golden = golden("stats_unknown_option");
+    assert_golden(&golden, &replay(&daemon, &golden).await);
+    assert!(daemon.requests().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn stats_renders_the_native_read_and_forwards_the_project_as_one_argument() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let home = tempfile::tempdir().expect("temporary operator home");
+    let operator = home.path().join("gobby");
+    std::fs::copy(env!("CARGO_BIN_EXE_gclient"), &operator).expect("copy operator binary");
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).expect("temporary native binary directory");
+    let daemon = bin.join("gdaemon");
+    std::fs::write(
+        &daemon,
+        r#"#!/bin/sh
+case "$#:$1:$2:$3" in
+    '1:token-ledger-stats::')
+        printf '%s\n' '{"rows":0,"input_tokens":0,"output_tokens":0,"cache_creation_tokens":0,"cache_read_tokens":0,"sessions":0}' ;;
+    '3:token-ledger-stats:--project:Token Project')
+        printf '%s\n' '{"rows":3,"input_tokens":12,"output_tokens":9,"cache_creation_tokens":6,"cache_read_tokens":4,"sessions":2}' ;;
+    *) exit 7 ;;
+esac
+"#,
+    )
+    .expect("write native stats fixture");
+    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755))
+        .expect("make native stats fixture executable");
+
+    let run = |arguments: &[&str]| {
+        Command::new(&operator)
+            .args(arguments)
+            .current_dir(home.path())
+            .env_clear()
+            .env("GOBBY_HOME", home.path())
+            .env("GOBBY_NATIVE_BIN_DIR", &bin)
+            .output()
+            .expect("run stats")
+    };
+    let golden = golden("stats");
+    let args: Vec<_> = golden.invocation.argv.iter().map(String::as_str).collect();
+    assert_golden(&golden, &run(&args));
+    let scoped = run(&["tokens", "stats", "--project", "Token Project"]);
+    assert_eq!(scoped.status.code(), Some(0));
+    assert_eq!(
+        stdout(&scoped),
+        "rows=3\ntotals: in=12 out=9 cache_write=6 cache_read=4\nsessions=2\n"
+    );
+    assert!(scoped.stderr.is_empty());
+}
+
+#[tokio::test]
 async fn quota_replays_the_unknown_provider_golden() {
     let daemon = MockDaemon::start(TOKEN).await;
     let golden = golden("quota_unknown_provider");
