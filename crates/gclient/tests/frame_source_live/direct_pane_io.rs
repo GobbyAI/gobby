@@ -165,6 +165,9 @@ async fn without_direct_the_two_verbs_still_require_daemon_credentials() {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("daemon token"), "wrong refusal: {stderr}");
+        assert!(
+            stderr.contains("token file missing-token"),
+            "wrong refusal: {stderr}"
+        );
     }
 }
