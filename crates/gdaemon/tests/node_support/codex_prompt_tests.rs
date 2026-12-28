@@ -59,6 +59,7 @@ impl PromptFixture {
                 accepted_at_ms: 1,
                 workspace: None,
                 host_terminal_id: Some(HOST.into()),
+                prompt_exit_pending: false,
             },
         );
         state.commit(&agents.home, &agents.changed)?;

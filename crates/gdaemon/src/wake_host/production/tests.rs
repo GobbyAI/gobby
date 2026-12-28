@@ -191,6 +191,124 @@ async fn the_ledger_probe_reads_the_snapshot_for_delivery() -> Result<()> {
     Ok(())
 }
 
+fn launched_prompt_target() -> crate::hub_launch::composition::LaunchIdentity {
+    crate::hub_launch::composition::LaunchIdentity {
+        attempt_id: id(100),
+        machine_id: LOCAL,
+        project_id: PROJECT,
+        run_id: id(103),
+        child_session_id: id(104),
+        parent_session_id: id(105),
+        terminal_id: Some(id(106)),
+    }
+}
+
+#[tokio::test]
+async fn launch_prompt_requires_the_exact_authenticated_start_for_the_empty_terminal() {
+    let launch = launched_prompt_target();
+    let pane = terminal(id(106), Some(launch.child_session_id));
+    let mut ledger = ComposerLedger::default();
+    ledger.record_spawn(&pane.id.to_string(), "fixture");
+    let probe = LedgerProbe(Arc::new(Mutex::new(ledger)));
+
+    assert!(!probe.launch_prompt_ready(&launch, None, &pane).await);
+    let mut start = launch.clone();
+    start.run_id = id(203);
+    assert!(
+        !probe
+            .launch_prompt_ready(&launch, Some(&start), &pane)
+            .await
+    );
+    start = launch.clone();
+    start.terminal_id = Some(id(206));
+    assert!(
+        !probe
+            .launch_prompt_ready(&launch, Some(&start), &pane)
+            .await
+    );
+    start = launch.clone();
+    start.child_session_id = id(204);
+    assert!(
+        !probe
+            .launch_prompt_ready(&launch, Some(&start), &pane)
+            .await
+    );
+    start = launch.clone();
+    start.attempt_id = id(200);
+    assert!(
+        !probe
+            .launch_prompt_ready(&launch, Some(&start), &pane)
+            .await
+    );
+    start = launch.clone();
+    start.machine_id = id(101);
+    assert!(
+        !probe
+            .launch_prompt_ready(&launch, Some(&start), &pane)
+            .await
+    );
+    start = launch.clone();
+    start.project_id = id(102);
+    assert!(
+        !probe
+            .launch_prompt_ready(&launch, Some(&start), &pane)
+            .await
+    );
+    assert!(
+        probe
+            .launch_prompt_ready(&launch, Some(&launch), &pane)
+            .await
+    );
+}
+
+#[tokio::test]
+async fn launch_prompt_rechecks_the_real_composer_at_dispatch() {
+    use gobby_terminals::write::{Kind, Origin, Step};
+
+    let launch = launched_prompt_target();
+    let pane = terminal(id(106), Some(launch.child_session_id));
+    let key = pane.id.to_string();
+    let mut ledger = ComposerLedger::default();
+    ledger.record_spawn(&key, "fixture");
+    let probe = LedgerProbe(Arc::new(Mutex::new(ledger)));
+    let was_ready = probe
+        .launch_prompt_ready(&launch, Some(&launch), &pane)
+        .await;
+
+    let _ = probe.0.lock().await.observe_write(
+        &key,
+        Origin::Operator,
+        &Step {
+            kind: Kind::Text,
+            payload: "operator draft".into(),
+            submit: false,
+        },
+        true,
+        1.0,
+    );
+    assert!(matches!(
+        probe.0.lock().await.read_for_delivery(&key),
+        ComposerRead::Draft { .. }
+    ));
+    assert!(matches!(probe.read(&pane).await, ComposerState::Unreadable));
+    assert!(
+        !probe
+            .launch_prompt_ready(&launch, Some(&launch), &pane)
+            .await
+    );
+    probe.0.lock().await.block(&key, BlockReason::Gap);
+    assert!(matches!(probe.read(&pane).await, ComposerState::Unreadable));
+    assert!(
+        !probe
+            .launch_prompt_ready(&launch, Some(&launch), &pane)
+            .await
+    );
+    assert!(
+        was_ready,
+        "a verified empty composer must allow initial dispatch"
+    );
+}
+
 /// One recorded CLI process with a scripted name.
 struct ScriptedSeat {
     name: Result<String, ProbeError>,

@@ -10,7 +10,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::{
     Coordinator, Delivery, Origin, Outcome, Refusal, Runtime, Stage, WriteFailure, WriteRequest,
-    blocked_automatic, invalid_key, payload_fingerprint,
+    blocked_automatic, invalid_key, payload_fingerprint, refuse_pending_launch,
 };
 use crate::repository::Terminal;
 use crate::write_api::Fence;
@@ -65,6 +65,7 @@ impl Coordinator {
         }
         let terminal = self.require(request.terminal_id).await?;
         require_row(&terminal, same)?;
+        refuse_pending_launch(&terminal, request.origin)?;
         let fingerprint = request
             .idempotency_key
             .as_ref()
@@ -96,6 +97,7 @@ impl Coordinator {
                 request.origin,
                 fingerprint.as_deref(),
                 same,
+                None,
             )
             .await?;
         }

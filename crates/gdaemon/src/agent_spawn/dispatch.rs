@@ -162,6 +162,7 @@ pub(super) fn payload(
         }),
         provider: selected.provider.clone(),
         model: selected.model.clone(),
+        prompt_transport: None,
         prompt,
         provider_args: Vec::new(),
         reasoning_effort: selected.reasoning(args).effective_effort,
@@ -205,6 +206,7 @@ pub(super) async fn run(
     host: &SpawnHost,
     attempt: &Attempt,
     payload: SpawnPayload,
+    prompt: Option<&mut crate::wake_host::LaunchRegistration<'_>>,
 ) -> LaunchOutcome {
     let deadline = Instant::now() + PREPARE_TIMEOUT;
     let plan;
@@ -230,6 +232,12 @@ pub(super) async fn run(
                 return LaunchOutcome::NotDispatched;
             }
         };
+        if let Some(prompt) = prompt {
+            let Some(path) = plan.prompt_path.clone() else {
+                return LaunchOutcome::NotDispatched;
+            };
+            prompt.attach_prompt(path);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         LaunchRoute::Hub(HubLaunchRequest {
             argv: &plan.argv,

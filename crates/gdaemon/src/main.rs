@@ -131,9 +131,12 @@ fn main() -> Result<()> {
     if let Some(code) = gobby_core::child::dispatch_watchdog() {
         std::process::exit(code);
     }
+    if let Some(code) = gobby_daemon::nodes::agents::launch::dispatch_private_stdin() {
+        std::process::exit(code);
+    }
     let agent_seat = std::env::var_os("GOBBY_AGENT_RUN_ID").is_some_and(|value| !value.is_empty());
-    // SAFETY: only the watchdog dispatch, which starts no thread when it returns, runs before
-    // this, so no other thread reads the environment.
+    // SAFETY: both early dispatches return without starting a thread, so no other thread reads
+    // the environment.
     let inherited = unsafe { InheritedClaimInput::capture() };
     // Before the loop below removes the agent token that marks a spawned caller.
     let caller = Caller::capture();

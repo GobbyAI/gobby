@@ -1,18 +1,120 @@
 use gobby_agents::capture::TerminalIncarnation;
 use gobby_core::degradation::redact_terminal_output;
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{PoolError, Transaction, TransactionError};
 use gobby_core::session_variables::SessionVariableTransfer;
 use gobby_tasks::write::claims::record_successful_claim;
 use gobby_tasks::write::dispatch_mutex::clear_dispatch_mutex_by_run_in;
 use gobby_tasks::write::run_claim_release::{
     ClaimKind, RunClaim, lock_run_claim_in, release_run_claim_in,
 };
-use gobby_terminals::repository;
+use gobby_terminals::repository::{self, RepositoryError};
 use gobby_terminals::workspace_placement::{bind_owned, rollback_owned};
+use gobby_terminals::write::Refusal as WriteRefusal;
+use gobby_terminals::write::verified_submit::{
+    LaunchPromptMarker, launch_prompt_marker, reserve_launch_prompt_in,
+};
 use serde_json::json;
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::admission::{Attempt, Seat, TASK_ACTIONABLE};
+use crate::wake_host::LaunchProof;
+
+#[derive(Debug)]
+struct PromptBindingChanged;
+
+impl std::fmt::Display for PromptBindingChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("launch prompt settlement binding changed")
+    }
+}
+
+impl std::error::Error for PromptBindingChanged {}
+
+pub(super) fn retry_prompt_settlement(error: &anyhow::Error) -> bool {
+    let transaction = error.downcast_ref::<TransactionError>().or_else(|| {
+        let repository = error.downcast_ref::<RepositoryError>().or_else(|| {
+            match error.downcast_ref::<WriteRefusal>() {
+                Some(WriteRefusal::Repository(error)) => Some(error),
+                _ => None,
+            }
+        });
+        match repository {
+            Some(RepositoryError::Database(error)) => Some(error),
+            _ => None,
+        }
+    });
+    match transaction {
+        Some(
+            TransactionError::DeadlinePassed
+            | TransactionError::IndeterminateCommit(_)
+            | TransactionError::IndeterminateCommitTimeout
+            | TransactionError::RollbackUnconfirmed(_),
+        )
+        | Some(TransactionError::Pool(PoolError::AcquireTimeout | PoolError::Unavailable { .. })) => {
+            true
+        }
+        Some(TransactionError::Server(error)) => {
+            error.is_closed()
+                || error.code().is_some_and(|code| {
+                    [
+                        SqlState::LOCK_NOT_AVAILABLE,
+                        SqlState::T_R_SERIALIZATION_FAILURE,
+                        SqlState::T_R_DEADLOCK_DETECTED,
+                        SqlState::ADMIN_SHUTDOWN,
+                        SqlState::CRASH_SHUTDOWN,
+                        SqlState::CANNOT_CONNECT_NOW,
+                    ]
+                    .contains(code)
+                })
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn prompt_settlement_retries_only_recognized_database_outcomes() -> anyhow::Result<()> {
+    let url = gobby_test_support::hub_guard::database_url_for_tests()?;
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+    let connection = tokio::spawn(connection);
+    let lock = client
+        .batch_execute("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '55P03'; END $$")
+        .await
+        .expect_err("the fixture raises lock_not_available");
+    let stopped = client
+        .batch_execute("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '57P01'; END $$")
+        .await
+        .expect_err("the fixture raises admin_shutdown");
+    let unobserved = client
+        .batch_execute("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '40003'; END $$")
+        .await
+        .expect_err("the fixture raises statement_completion_unknown");
+    drop(client);
+    connection.await??;
+
+    let wrapped =
+        WriteRefusal::Repository(RepositoryError::Database(TransactionError::Server(lock)));
+    for error in [
+        anyhow::Error::from(wrapped),
+        TransactionError::Server(stopped).into(),
+        TransactionError::IndeterminateCommit(unobserved).into(),
+        TransactionError::IndeterminateCommitTimeout.into(),
+        TransactionError::RollbackUnconfirmed(Box::new(TransactionError::Aborted)).into(),
+        TransactionError::DeadlinePassed.into(),
+    ] {
+        assert!(retry_prompt_settlement(&error), "{error:#}");
+    }
+    for error in [
+        anyhow::Error::from(PromptBindingChanged),
+        TransactionError::Unfenced.into(),
+        TransactionError::Aborted.into(),
+        WriteRefusal::StaleLease.into(),
+    ] {
+        assert!(!retry_prompt_settlement(&error), "{error:#}");
+    }
+    Ok(())
+}
 
 /// Commit the launch receipt, state and claim together. Only the admission's
 /// owner can transfer a claim, and a task changed since admission is left alone.
@@ -22,15 +124,13 @@ pub(super) async fn started(
     claim: bool,
     pid: Option<i64>,
     recovered_terminal: Option<&TerminalIncarnation>,
+    prompt_pending: bool,
 ) -> anyhow::Result<bool> {
     let id = &attempt.identity;
     let child = id.child_session_id;
     let parent = id.parent_session_id;
     let run = id.run_id;
-    let receipt = Uuid::new_v5(
-        &Uuid::NAMESPACE_URL,
-        format!("gobby:agent-started:{parent}:{run}").as_bytes(),
-    );
+    let receipt = start_receipt(parent, run);
     if let Some(task) = attempt.claimed_task {
         // Ordinary task claims lock this row before taking session-variable locks.
         tx.query_opt("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", &[&task])
@@ -61,7 +161,8 @@ pub(super) async fn started(
          resume_metadata_json = resume_metadata_json
              - 'native_spawn_phase' - 'native_spawn_claim_requested' - 'native_spawn_last_probe'
          WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
-         AND status IN ('pending', 'running')",
+         AND status IN ('pending', 'running')
+         AND COALESCE(resume_metadata_json ->> 'native_spawn_phase', '') <> 'prompt'",
             &[&run, &child, &id.machine_id, &pid],
         )
         .await?
@@ -77,6 +178,30 @@ pub(super) async fn started(
             bind_owned(tx, placement, &terminal).await?,
             "launch placement is no longer owned"
         );
+    }
+    if prompt_pending {
+        let terminal_id = id
+            .terminal_id
+            .ok_or_else(|| anyhow::anyhow!("launch terminal missing"))?;
+        let row = repository::get_for_update(tx, terminal_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("launch terminal missing"))?;
+        anyhow::ensure!(
+            row.agent_run_id == Some(run)
+                && row.session_id == Some(child)
+                && row.machine_id == id.machine_id
+                && row.project_id == id.project_id,
+            "launch terminal changed owner"
+        );
+        reserve_launch_prompt_in(tx, &row, &format!("launch:{}", id.attempt_id)).await?;
+        let phase = json!({"native_spawn_phase": "prompt",
+            "native_spawn_prompt_terminal_generation": row.attempt_generation});
+        tx.execute(
+            "UPDATE agent_runs SET resume_metadata_json =
+            COALESCE(resume_metadata_json, '{}'::jsonb) || $2 WHERE id = $1",
+            &[&run, &phase],
+        )
+        .await?;
     }
     // Match SessionEnd: the run and any terminal lock precede the seat rows.
     tx.query(
@@ -96,18 +221,133 @@ pub(super) async fn started(
         transfer_claim(tx, attempt, task).await?;
     }
     clear_dispatch_mutex_by_run_in(tx, run).await?;
-    let content = format!(
-        "Agent started: run {run}, session {child}. This receipt survives an interrupted spawn response. Use stop_agent(run_id=\"{run}\") if this run is no longer wanted."
+    if !prompt_pending {
+        report_started(tx, attempt, claim, None).await?;
+    }
+    Ok(true)
+}
+
+fn start_receipt(parent: Uuid, run: Uuid) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_URL,
+        format!("gobby:agent-started:{parent}:{run}").as_bytes(),
+    )
+}
+
+pub(super) async fn finish_prompt(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    claim: bool,
+    bound: &TerminalIncarnation,
+    proof: Option<&LaunchProof>,
+) -> anyhow::Result<bool> {
+    let id = &attempt.identity;
+    let reason = proof.is_none().then_some(super::LAUNCH_PROMPT_DRAFT);
+    let updated = tx
+        .execute(
+            "UPDATE agent_runs SET error = COALESCE($5, error), updated_at = now(),
+           resume_metadata_json = CASE WHEN $5::text IS NULL THEN resume_metadata_json
+             - 'native_spawn_phase' - 'native_spawn_prompt_terminal_generation'
+             ELSE resume_metadata_json || '{\"native_spawn_phase\":\"prompt_attention\"}'::jsonb END
+         WHERE id = $1 AND child_session_id = $2 AND machine_id = $3 AND terminal_id = $4
+           AND status = 'running' AND resume_metadata_json ->> 'native_spawn_phase' = 'prompt'
+           AND resume_metadata_json -> 'native_spawn_prompt_terminal_generation' = to_jsonb($6::int)",
+            &[
+                &id.run_id,
+                &id.child_session_id,
+                &id.machine_id,
+                &id.terminal_id,
+                &reason,
+                &bound.attempt_generation,
+            ],
+        )
+        .await?;
+    if updated == 0 {
+        let receipt = start_receipt(id.parent_session_id, id.run_id);
+        return Ok(tx.query_opt(
+            "SELECT id FROM inter_session_messages WHERE id = $1 AND from_session = $2
+               AND to_session = $3 AND metadata_json ->> 'error_code' IS NOT DISTINCT FROM $4::text",
+            &[&receipt, &id.child_session_id, &id.parent_session_id, &reason],
+        ).await?.is_some());
+    }
+    anyhow::ensure!(
+        id.terminal_id == Some(bound.terminal_id),
+        PromptBindingChanged
     );
-    let metadata = json!({"run_id": run, "child_session_id": child, "claim": claim});
+    if let Some(proof) = proof {
+        anyhow::ensure!(proof.confirm_in(tx).await?, PromptBindingChanged);
+    } else {
+        anyhow::ensure!(
+            lock_recovered_terminal(tx, attempt, bound, Some(repository::State::Live)).await?,
+            PromptBindingChanged
+        );
+        let row = repository::get_for_update(tx, bound.terminal_id)
+            .await?
+            .ok_or(PromptBindingChanged)?;
+        anyhow::ensure!(
+            launch_prompt_marker(&row, &format!("launch:{}", id.attempt_id))
+                == Some(LaunchPromptMarker::Reserved),
+            PromptBindingChanged
+        );
+    }
+    report_started(tx, attempt, claim, reason).await?;
+    Ok(true)
+}
+
+async fn report_started(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    claim: bool,
+    reason: Option<&str>,
+) -> anyhow::Result<()> {
+    let id = &attempt.identity;
+    report_start(
+        tx,
+        id.run_id,
+        id.child_session_id,
+        id.parent_session_id,
+        claim,
+        reason,
+    )
+    .await
+}
+
+pub(super) async fn report_start(
+    tx: &Transaction<'_>,
+    run: Uuid,
+    child: Uuid,
+    parent: Uuid,
+    claim: bool,
+    reason: Option<&str>,
+) -> anyhow::Result<()> {
+    let receipt = start_receipt(parent, run);
+    let mut metadata = json!({"run_id": run, "child_session_id": child, "claim": claim});
+    let (kind, content) = if let Some(reason) = reason {
+        metadata["error_code"] = json!(reason);
+        let content = if reason == super::LAUNCH_PROMPT_DRAFT {
+            format!(
+                "Agent is running without its launch prompt because the pane held an operator draft. Run {run}, session {child}."
+            )
+        } else {
+            format!("Agent launch failed with {reason}. Run {run}, session {child}.")
+        };
+        ("agent_launch_prompt_failed", content)
+    } else {
+        (
+            "agent_started",
+            format!(
+                "Agent started: run {run}, session {child}. This receipt survives an interrupted spawn response. Use stop_agent(run_id=\"{run}\") if this run is no longer wanted."
+            ),
+        )
+    };
     tx.execute(
         "INSERT INTO inter_session_messages
          (id, from_session, to_session, content, sent_at, message_type, metadata_json)
-         VALUES ($1, $2, $3, $4, now(), 'agent_started', $5) ON CONFLICT (id) DO NOTHING",
-        &[&receipt, &child, &parent, &content, &metadata],
+         VALUES ($1, $2, $3, $4, now(), $5, $6) ON CONFLICT (id) DO NOTHING",
+        &[&receipt, &child, &parent, &content, &kind, &metadata],
     )
     .await?;
-    Ok(true)
+    Ok(())
 }
 
 async fn transfer_claim(tx: &Transaction<'_>, attempt: &Attempt, task: Uuid) -> anyhow::Result<()> {

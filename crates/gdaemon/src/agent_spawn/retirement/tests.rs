@@ -416,7 +416,8 @@ fn overlap_with_session_end(settlement: SpawnSettlement) -> Result<(bool, EndedR
                     let changed = match settlement {
                         SpawnSettlement::Started => {
                             pool.transaction(None, async |tx| {
-                                settle::started(tx, &attempt, false, Some(1), Some(&bound)).await
+                                settle::started(tx, &attempt, false, Some(1), Some(&bound), false)
+                                    .await
                             })
                             .await?
                         }

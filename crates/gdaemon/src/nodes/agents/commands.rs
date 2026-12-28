@@ -372,6 +372,14 @@ async fn spawn(
     request_id: &str,
     payload: SpawnPayload,
 ) -> Dispatched {
+    if payload.has_private_composer_prompt() {
+        return Dispatched::answer(reply_err(
+            request_id,
+            "remote_composer_ledger_unavailable",
+            "Launch node has no bound composer ledger",
+            Stage::None,
+        ));
+    }
     if !PROVIDERS.contains(&payload.provider.as_str()) {
         let message = format!("unsupported provider `{}`", payload.provider);
         return Dispatched::answer(reply_err(
@@ -462,6 +470,7 @@ async fn spawn(
             accepted_at_ms: now_ms(),
             workspace: None,
             host_terminal_id: None,
+            prompt_exit_pending: false,
         },
     );
     if let Err(error) = next.commit(&agents.home, &agents.changed) {

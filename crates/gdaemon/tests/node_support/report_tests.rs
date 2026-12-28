@@ -212,6 +212,7 @@ impl Fixture {
                 accepted_at_ms: 1,
                 workspace,
                 host_terminal_id: (phase == RunPhase::Launched).then(|| format!("host-{id}")),
+                prompt_exit_pending: false,
             },
         );
         state.commit(self.home.path(), &self.node.agents.changed)
@@ -372,6 +373,7 @@ async fn exits_page_oldest_first_until_acknowledged() -> Result<()> {
                 accepted_at_ms: 0,
                 host_terminal_id: Some("fixture-host-terminal".into()),
                 workspace: Some(workspace.clone()),
+                prompt_exit_pending: false,
             },
         );
         state.commit(f.home.path(), &f.node.agents.changed)?;
@@ -666,6 +668,7 @@ async fn node_registers_report_job() -> Result<()> {
                 accepted_at_ms: 1,
                 workspace: None,
                 host_terminal_id: Some("fixture-host-terminal".into()),
+                prompt_exit_pending: false,
             },
         );
         state.commit(home.path(), &agents.changed)?;
@@ -771,6 +774,7 @@ async fn non_200_success_keeps_exits_until_200() -> Result<()> {
                 accepted_at_ms: 0,
                 host_terminal_id: Some("fixture-host-terminal".into()),
                 workspace: Some(workspace.clone()),
+                prompt_exit_pending: false,
             },
         );
         state.exits.push(ended("exit-0000", 1, Some(&workspace)));

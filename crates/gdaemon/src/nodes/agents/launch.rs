@@ -1,4 +1,14 @@
 //! Provider launch, exits and host reconciliation for node-local agent runs.
+#[path = "launch/private_stdin.rs"]
+mod private_stdin;
+#[cfg(unix)]
+#[path = "launch/prompt_cleanup.rs"]
+pub(super) mod prompt_cleanup;
+
+pub use private_stdin::dispatch_private_stdin;
+#[cfg(all(test, unix))]
+use private_stdin::exec_with_private_stdin;
+
 use super::sandbox::runtime::SrtInstallation;
 #[cfg(unix)]
 use super::{
@@ -29,9 +39,9 @@ use std::{
 #[cfg(unix)]
 use std::{
     collections::BTreeSet,
-    fs::{self, OpenOptions, Permissions},
+    fs::{self, File, OpenOptions, Permissions},
     io::{ErrorKind, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{
         Arc,
@@ -248,6 +258,16 @@ pub(crate) fn prepare(
         )
         .map_err(prepare_error)?;
     }
+    let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
+    if private_prompt
+        && payload.provider == "droid"
+        && payload.droid_mode == crate::node_commands::DroidMode::Exec
+    {
+        return Err(LaunchFailure::new(
+            ExitReason::PrepareFailed,
+            "droid_exec_stdin_unverified",
+        ));
+    }
     if payload.provider == "agy" {
         ensure_agy_support(&context.path_env, cwd)
             .map_err(|refusal| LaunchFailure::new(ExitReason::PrepareFailed, refusal))?;
@@ -275,9 +295,50 @@ pub(crate) fn prepare(
         },
     )
     .map_err(prepare_error)?;
-    let command = build_command(payload, cwd, gobby_home, &sandbox, &provider_env.env)
+    let mut command = build_command(payload, cwd, gobby_home, &sandbox, &provider_env.env)
         .map_err(prepare_error)?;
-    let argv = wrap_with_prefix(&sandbox, &provider_env.argv_prefix, &command);
+    if private_prompt
+        && payload.provider == "grok"
+        && payload.execution_mode.as_deref() != Some("interactive")
+    {
+        let unavailable =
+            || LaunchFailure::new(ExitReason::PrepareFailed, "grok_prompt_file_unavailable");
+        let prompt = sandbox
+            .settings
+            .parent()
+            .ok_or_else(unavailable)?
+            .join("prompt.md");
+        open_private_prompt(&prompt).map_err(|_| unavailable())?;
+        command.extend([
+            "--prompt-file".into(),
+            prompt.to_str().ok_or_else(unavailable)?.into(),
+        ]);
+    }
+    let mut argv = wrap_with_prefix(&sandbox, &provider_env.argv_prefix, &command);
+    if private_prompt
+        && payload.provider == "agy"
+        && payload.execution_mode.as_deref() != Some("interactive")
+    {
+        let failure =
+            || LaunchFailure::new(ExitReason::PrepareFailed, "prompt_stdin_prepare_failed");
+        let daemon = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(|_| failure())?;
+        let stdin = private_stdin_path(gobby_home, run_id).ok_or_else(failure)?;
+        let mut prefix = vec![
+            daemon.to_str().ok_or_else(failure)?.to_owned(),
+            private_stdin::COMMAND.into(),
+            stdin.to_str().ok_or_else(failure)?.to_owned(),
+        ];
+        let line = serde_json::json!({
+            "event": "user",
+            "message": { "content": payload.prompt },
+        });
+        let parent = stdin.parent().ok_or_else(failure)?;
+        write_private(parent, &stdin, &format!("{line}\n")).map_err(|_| failure())?;
+        prefix.extend(argv);
+        argv = prefix;
+    }
     Ok((argv, provider_env.env, sandbox.run_socket_root))
 }
 
@@ -538,6 +599,13 @@ async fn record_launched(
     next.commit(&agents.home, &agents.changed)
         .map_err(|error| format!("{error:#}"))?;
     *state = next;
+    if state
+        .runs
+        .get(run_id)
+        .is_some_and(|run| run.phase == RunPhase::Exited)
+    {
+        prompt_cleanup::retire_prompt(&agents.home, run_id);
+    }
     Ok(!cancelled)
 }
 
@@ -561,6 +629,9 @@ pub(super) async fn record_failure(
         .is_some_and(|run| matches!(run.phase, RunPhase::Launched | RunPhase::Exited));
     if launched {
         return failure;
+    }
+    if !failure.maybe_launched {
+        prompt_cleanup::retire_prompt(&agents.home, run_id);
     }
     // A commit whose outcome is unknown may have launched the child, so its tree is never queued
     // for removal. The run settles as launched and its tree stays with the completion owner.
@@ -594,6 +665,11 @@ pub(super) async fn record_failure(
     };
     let mut state = agents.state.lock().await;
     let mut next = state.clone();
+    if failure.maybe_launched
+        && let Some(run) = next.runs.get_mut(run_id)
+    {
+        run.prompt_exit_pending = true;
+    }
     settle(
         &mut next,
         run_id,
@@ -647,8 +723,38 @@ fn write_private(directory: &Path, path: &Path, prompt: &str) -> std::io::Result
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(prompt.as_bytes())?;
-    file.sync_all()
+    let written = file
+        .write_all(prompt.as_bytes())
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _removed = fs::remove_file(path);
+    }
+    written
+}
+
+#[cfg(unix)]
+fn private_stdin_path(home: &Path, run_id: &str) -> Option<PathBuf> {
+    prompt_cleanup::valid_artifact_id(run_id)
+        .then(|| home.join("node/prompts").join(format!("{run_id}.stdin")))
+}
+
+#[cfg(unix)]
+pub(crate) fn open_private_prompt(path: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid takes no arguments and does not access Rust memory.
+    let owner = unsafe { libc::geteuid() };
+    if !metadata.is_file()
+        || metadata.uid() != owner
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.nlink() != 1
+    {
+        return Err(std::io::Error::from(ErrorKind::PermissionDenied));
+    }
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -723,12 +829,24 @@ async fn settle_exit(
         }
         // The launch has not recorded this run as launched yet; `record_launched` settles it.
         RunPhase::Preparing => {
-            next.pending_exits.insert(run_id, exit_code);
+            next.pending_exits.insert(run_id.clone(), exit_code);
         }
-        RunPhase::Accepted | RunPhase::Exited => return Ok(()),
+        RunPhase::Exited => {
+            next.resolve_prompt_exit(&run_id);
+            if next != *state {
+                next.commit(&agents.home, &agents.changed)?;
+                *state = next;
+            }
+            prompt_cleanup::retire_prompt(&agents.home, &run_id);
+            return Ok(());
+        }
+        RunPhase::Accepted => return Ok(()),
     }
     next.commit(&agents.home, &agents.changed)?;
     *state = next;
+    if phase == RunPhase::Launched {
+        prompt_cleanup::retire_prompt(&agents.home, &run_id);
+    }
     Ok(())
 }
 
@@ -744,36 +862,48 @@ pub async fn reconcile(agents: &NodeAgents) -> anyhow::Result<()> {
         .await
         .runs
         .iter()
-        .filter(|(_, run)| run.phase == RunPhase::Launched)
+        .filter(|(_, run)| matches!(run.phase, RunPhase::Launched | RunPhase::Exited))
         .map(|(run_id, run)| (run_id.clone(), run.clone()))
         .collect();
     let inventory = agents
         .host
         .call(|client| Box::pin(async move { client.list().await }))
         .await?;
-    let live: BTreeSet<String> = inventory
+    let Some(live): Option<BTreeSet<&str>> = inventory
         .terminals
         .iter()
-        .filter_map(|terminal| terminal["terminal_id"].as_str().map(str::to_owned))
-        .collect();
+        .map(|terminal| terminal["terminal_id"].as_str())
+        .collect()
+    else {
+        return Ok(());
+    };
     let mut state = agents.state.lock().await;
-    let absent: Vec<String> = eligible
+    let absent: Vec<_> = eligible
         .into_iter()
         .filter(|(run_id, run)| {
-            state.runs.get(run_id) == Some(run) && !live.contains(&run.terminal_id)
+            state.runs.get(run_id) == Some(run) && !live.contains(run.terminal_id.as_str())
         })
-        .map(|(run_id, _)| run_id)
         .collect();
     if absent.is_empty() {
         return Ok(());
     }
     let mut next = state.clone();
-    for run_id in &absent {
-        let reason = next.exit_reason(run_id);
-        settle(&mut next, run_id, reason, true, None, now_ms());
+    for (run_id, run) in &absent {
+        if run.phase == RunPhase::Launched {
+            let reason = next.exit_reason(run_id);
+            settle(&mut next, run_id, reason, true, None, now_ms());
+        }
+        if run.phase == RunPhase::Exited {
+            next.resolve_prompt_exit(run_id);
+        }
     }
-    next.commit(&agents.home, &agents.changed)?;
-    *state = next;
+    if next != *state {
+        next.commit(&agents.home, &agents.changed)?;
+        *state = next;
+    }
+    for (run_id, _) in absent {
+        prompt_cleanup::retire_prompt(&agents.home, &run_id);
+    }
     Ok(())
 }
 

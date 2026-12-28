@@ -515,6 +515,7 @@ pub struct Lanes {
     terminal_repair: TerminalRepair,
     worktree: WorktreeLane,
     start: StartLane,
+    pub(super) launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
 }
 
 impl Lanes {
@@ -600,8 +601,17 @@ impl Lanes {
             worker_handoff,
             worktree,
             start,
+            launch_attention: None,
             handles,
         }
+    }
+
+    pub(crate) fn with_launch_attention(
+        mut self,
+        host: Option<Arc<crate::wake_host::NativeAttentionHost>>,
+    ) -> Self {
+        self.launch_attention = host;
+        self
     }
 
     /// The session-start admission lane.

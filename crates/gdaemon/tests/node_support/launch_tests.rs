@@ -2,7 +2,7 @@
 #[cfg(unix)]
 use super::*;
 #[cfg(unix)]
-use gobby_daemon::node_commands::{CONTRACT_VERSION, SpawnPayload};
+use gobby_daemon::node_commands::{CONTRACT_VERSION, PromptTransport, SpawnPayload};
 #[cfg(unix)]
 use gobby_daemon::nodes::agents::{
     agy_gate::ensure_agy_support_within,
@@ -25,6 +25,83 @@ mod command_tests;
 #[cfg(unix)]
 #[path = "codex_prompt_tests.rs"]
 mod codex_prompt_tests;
+
+#[cfg(unix)]
+#[test]
+fn private_stdin_entry_preserves_pid_and_environment_and_closes_extra_fds() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::tempdir()?;
+    let prompt = root.path().join("stdin");
+    let body = "synthetic first line\nsynthetic second line\n";
+    fs::write(&prompt, body)?;
+    fs::set_permissions(&prompt, fs::Permissions::from_mode(0o600))?;
+    let child = Command::new("/bin/sh")
+        .args(["-c", "exec 9</dev/null; exec \"$@\"", "fixture"])
+        .arg(env!("CARGO_BIN_EXE_gdaemon"))
+        .arg("__gobby_private_stdin")
+        .arg(&prompt)
+        .args(["/bin/sh", "-c", "test ! -e /dev/fd/9 || exit 9; printf '%s %s\\n' \"$$\" \"$GOBBY_TEST_STDIN_IDENTITY\"; /bin/cat"])
+        .env("GOBBY_TEST_STDIN_IDENTITY", "fixture-identity")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        format!("{pid} fixture-identity\n{body}").into_bytes()
+    );
+    assert!(!prompt.try_exists()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn private_stdin_entry_refuses_links_wrong_mode_and_failed_exec() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    let root = tempfile::tempdir()?;
+    let prompt = root.path().join("stdin");
+    let symbolic = root.path().join("symbolic");
+    let hard = root.path().join("hard");
+    let run = |file: &Path, program: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_gdaemon"))
+            .arg("__gobby_private_stdin")
+            .arg(file)
+            .arg(program)
+            .output()
+    };
+    fs::write(&prompt, "synthetic private prompt")?;
+    fs::set_permissions(&prompt, fs::Permissions::from_mode(0o644))?;
+    let output = run(&prompt, Path::new("/bin/cat"))?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"prompt_stdin_open_failed\n");
+    fs::set_permissions(&prompt, fs::Permissions::from_mode(0o600))?;
+    symlink(&prompt, &symbolic)?;
+    let output = run(&symbolic, Path::new("/bin/cat"))?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"prompt_stdin_open_failed\n");
+    fs::hard_link(&prompt, &hard)?;
+    let output = run(&hard, Path::new("/bin/cat"))?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"prompt_stdin_open_failed\n");
+    assert_eq!(fs::read(&prompt)?, b"synthetic private prompt");
+    fs::remove_file(hard)?;
+    let output = run(&prompt, &root.path().join("absent-executable"))?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"prompt_stdin_exec_failed\n");
+    assert!(!prompt.try_exists()?);
+    Ok(())
+}
 
 #[cfg(unix)]
 fn corpus() -> Result<Value> {
@@ -135,17 +212,7 @@ macro_rules! command_case {
             )?;
             let expected = serde_json::from_value::<Vec<String>>(case.expected["command"].clone())?;
             if case.payload.provider == "claude" {
-                let at = expected
-                    .iter()
-                    .position(|arg| arg == "--settings")
-                    .context("oracle settings argument")?
-                    + 1;
-                let mut settings: Value = serde_json::from_str(&expected[at])?;
-                settings["disableAllHooks"] = json!(false);
-                settings["env"] = expected_claude_settings_env(&case.home, &environment.env)?;
-                let actual_settings = actual.get_mut(at).context("native settings payload")?;
-                assert_eq!(serde_json::from_str::<Value>(actual_settings)?, settings);
-                actual_settings.clone_from(&expected[at]);
+                check_claude_settings(&mut actual, &expected, &case.home, &environment.env)?;
             }
             assert_eq!(
                 actual, expected,
@@ -188,6 +255,113 @@ command_case!(provider_commands_match_python_agy_resume, "agy-resume");
 
 #[cfg(unix)]
 #[test]
+fn unmarked_python_remote_launch_matches_the_legacy_argv_for_each_mode() -> Result<()> {
+    let cases = [
+        ("claude", "interactive", "claude-fresh", "claude-resume"),
+        ("claude", "one_shot", "claude-fresh", "claude-resume"),
+        ("codex", "interactive", "codex-fresh", "codex-resume"),
+        ("codex", "one_shot", "codex-fresh", "codex-resume"),
+        ("droid", "interactive", "droid-exec", "droid-exec-resume"),
+        ("droid", "one_shot", "droid-exec", "droid-exec-resume"),
+        ("grok", "interactive", "grok-terminal", "grok-resume"),
+        ("grok", "one_shot", "grok-agent", "grok-resume"),
+        ("agy", "interactive", "agy-fresh", "agy-resume"),
+        ("agy", "one_shot", "agy-fresh", "agy-resume"),
+    ];
+    let mut mismatches = Vec::new();
+    for (provider, mode, fresh, resume) in cases {
+        for name in [fresh, resume] {
+            let mut case = CommandCase::new(name)?;
+            case.payload.execution_mode = Some(mode.to_owned());
+            let mut expected: Vec<String> =
+                serde_json::from_value(case.expected["command"].clone())?;
+            // The frozen resume fixture is one-shot. The legacy interactive form omits --single.
+            if name == "grok-resume" && mode == "interactive" {
+                expected.retain(|arg| arg != "--single");
+            }
+            if provider == "agy" && mode == "interactive" {
+                let flag = expected
+                    .iter_mut()
+                    .find(|arg| arg.as_str() == "--print")
+                    .context("frozen AGY prompt flag")?;
+                *flag = "--prompt-interactive".to_owned();
+            }
+            let environment = case.environment()?;
+            let mut actual = build_command(
+                &case.payload,
+                &case.cwd,
+                &case.home,
+                &case.sandbox,
+                &environment.env,
+            )?;
+            if provider == "claude" {
+                check_claude_settings(&mut actual, &expected, &case.home, &environment.env)?;
+            }
+            if actual != expected {
+                mismatches.push((provider, mode, name, expected, actual));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "legacy argv differs: {mismatches:#?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn marked_remote_launch_uses_prompt_free_provider_arguments() -> Result<()> {
+    for (mode, fresh, resume) in [
+        ("interactive", "claude-fresh", "claude-resume"),
+        ("one_shot", "claude-fresh", "claude-resume"),
+        ("interactive", "codex-fresh", "codex-resume"),
+        ("one_shot", "codex-fresh", "codex-resume"),
+        (
+            "interactive",
+            "droid-interactive",
+            "droid-interactive-resume",
+        ),
+        ("one_shot", "droid-exec", "droid-exec-resume"),
+        ("interactive", "grok-terminal", "grok-resume"),
+        ("one_shot", "grok-agent", "grok-resume"),
+        ("interactive", "agy-fresh", "agy-resume"),
+        ("one_shot", "agy-fresh", "agy-resume"),
+    ] {
+        for name in [fresh, resume] {
+            let mut case = CommandCase::new(name)?;
+            let mut wire = serde_json::to_value(&case.payload)?;
+            wire["prompt_transport"] = json!("private_v1");
+            wire["execution_mode"] = json!(mode);
+            case.payload = serde_json::from_value(wire).with_context(|| {
+                format!("decode the native private transport for {name} ({mode})")
+            })?;
+            let environment = case.environment()?;
+            let argv = build_command(
+                &case.payload,
+                &case.cwd,
+                &case.home,
+                &case.sandbox,
+                &environment.env,
+            )?;
+            assert!(
+                argv.iter().all(|arg| !arg.contains(&case.payload.prompt)),
+                "marked {name} ({mode}) exposed its prompt in argv"
+            );
+            assert!(
+                environment
+                    .env
+                    .values()
+                    .all(|value| !value.contains(&case.payload.prompt)),
+                "marked {name} ({mode}) exposed its prompt in the environment"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn provider_env_layers() -> Result<()> {
     for entry in corpus()?["cases"].as_array().context("corpus cases")? {
         let name = entry["name"].as_str().context("case name")?;
@@ -210,6 +384,42 @@ fn provider_env_layers() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_launch_environment_does_not_embed_the_prompt() -> Result<()> {
+    let corpus = corpus()?;
+    let cases = corpus["cases"].as_array().context("corpus cases")?;
+    assert!(!cases.is_empty(), "the launch corpus has test cases");
+    for entry in cases {
+        let name = entry["name"].as_str().context("case name")?;
+        let mut case = CommandCase::new(name)?;
+        case.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+        case.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+        let actual = case.environment()?;
+        assert!(
+            actual
+                .env
+                .keys()
+                .chain(actual.env.values())
+                .chain(actual.argv_prefix.iter())
+                .all(|entry| !contains_private_prompt(entry)),
+            "{name}: launch environment or argument prefix exposed the prompt"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+const PRIVATE_PROMPT_LINES: [&str; 2] = [
+    "native-launch-envelope-first-marker",
+    "native-launch-envelope-second-marker",
+];
+
+#[cfg(unix)]
+fn contains_private_prompt(text: &str) -> bool {
+    PRIVATE_PROMPT_LINES.iter().any(|line| text.contains(line))
 }
 
 /// Agent Cargo builds are plain incremental builds (#25825). The native host hands every
@@ -407,6 +617,28 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_claude_settings(
+    actual: &mut [String],
+    expected: &[String],
+    home: &Path,
+    launch: &BTreeMap<String, String>,
+) -> Result<()> {
+    let at = expected
+        .iter()
+        .position(|arg| arg == "--settings")
+        .context("oracle settings argument")?
+        + 1;
+    let expected_settings = expected.get(at).context("oracle settings payload")?;
+    let mut settings: Value = serde_json::from_str(expected_settings)?;
+    settings["disableAllHooks"] = json!(false);
+    settings["env"] = expected_claude_settings_env(home, launch)?;
+    let actual_settings = actual.get_mut(at).context("native settings payload")?;
+    assert_eq!(serde_json::from_str::<Value>(actual_settings)?, settings);
+    actual_settings.clone_from(expected_settings);
     Ok(())
 }
 
@@ -687,6 +919,49 @@ async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Resul
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn node_refuses_an_unknown_prompt_transport_before_accepting() -> Result<()> {
+    let reply = dispatch_refused_prompt_transport("future_transport").await?;
+    assert_eq!(reply["error"]["code"], "invalid_payload");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_refuses_a_private_composer_prompt_before_accepting() -> Result<()> {
+    let reply = dispatch_refused_prompt_transport("private_v1").await?;
+    assert_eq!(reply["error"]["code"], "remote_composer_ledger_unavailable");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn dispatch_refused_prompt_transport(transport: &str) -> Result<Value> {
+    let case = LaunchFixture::build(false).await?;
+    let mut payload = serde_json::to_value(&case.payload)?;
+    let run = "refused-prompt-transport";
+    payload["run_id"] = json!(run);
+    payload["prompt_transport"] = json!(transport);
+    let frame = json!({
+        "type": "command",
+        "v": CONTRACT_VERSION,
+        "request_id": run,
+        "command": "agent.spawn",
+        "payload": payload,
+    });
+    let reply = commands::dispatch(case.agents.clone(), Arc::new(case.context), frame).await;
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["stage"], "none");
+    assert!(!case.agents.state.lock().await.runs.contains_key(run));
+    assert!(
+        case.host
+            .requests()
+            .iter()
+            .all(|request| request["method"] != "spawn")
+    );
+    Ok(reply)
+}
+
+#[cfg(unix)]
 struct LaunchFixture {
     tree: SrtTree,
     context: LaunchContext,
@@ -705,14 +980,25 @@ const CODE_INDEX_FIXTURE_MACHINE: &str = "8c1c9d1d-8ad8-417b-bfa8-db226fcbc1df";
 
 #[cfg(unix)]
 impl LaunchFixture {
+    fn set_private_prompt(&mut self) {
+        self.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
+        self.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+    }
+
     async fn new() -> Result<Self> {
         Self::build(false).await
     }
 
     /// `block_policy` holds the sandbox policy compile at its entry until a test releases it.
     async fn build(block_policy: bool) -> Result<Self> {
+        Self::build_case(block_policy, "claude-fresh").await
+    }
+
+    async fn build_case(block_policy: bool, case: &str) -> Result<Self> {
+        let mut payload = CommandCase::new(case)?.payload;
         let root = tempfile::tempdir()?;
-        let (mut tree, inputs) = chokepoint_fixture(&root.path().join("case"), "claude", |_| {})?;
+        let (mut tree, inputs) =
+            chokepoint_fixture(&root.path().join("case"), &payload.provider, |_| {})?;
         // The nextest TMPDIR is already long on macOS; keep the control socket <104 bytes.
         let gobby_home = fs::canonicalize(root.path())?.join("g");
         fs::create_dir_all(&gobby_home)?;
@@ -757,7 +1043,6 @@ impl LaunchFixture {
         };
         let node = monitor_node(&tree, &body)?;
         let installation = srt_installation(&tree, node);
-        let mut payload = CommandCase::new("claude-fresh")?.payload;
         // The payload's build root must be this fixture's cache: the node refuses a missing one,
         // and the case's own temporary home was already dropped when its payload was taken.
         let cache = tree.path("gobby_home").join("cache");
@@ -1003,6 +1288,490 @@ async fn launch_spawns_and_commits() -> Result<()> {
         assert!(!fs::read_to_string(path)?.contains(token));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_keeps_the_prompt_out_of_spawn_requests_and_durable_state() -> Result<()> {
+    let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    fixture.set_private_prompt();
+    fixture.launch().await?;
+
+    let requests = fixture.host.requests();
+    let spawn = requests
+        .iter()
+        .find(|request| request["method"] == "spawn")
+        .context("spawn request")?;
+    let state_path = fixture.agents.home.join("node/agents.json");
+    let state = fs::read_to_string(state_path)?;
+    assert!(
+        !contains_private_prompt(&state),
+        "the node persisted prompt bytes in the run record"
+    );
+    assert!(
+        !contains_private_prompt(&serde_json::to_string(spawn)?),
+        "the node included prompt bytes in the terminal spawn request"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_agent_launch_supplies_a_private_prompt_file() -> Result<()> {
+    let (removed, resume) = grok_private_prompt_launch("grok-agent", GrokEnd::Exit).await?;
+    assert!(resume.is_none(), "a fresh launch has no resume selector");
+    assert!(removed, "terminal exit must remove the prompt file");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_resume_supplies_a_private_prompt_file_and_keeps_resume_identity() -> Result<()> {
+    let expected = CommandCase::new("grok-resume")?
+        .payload
+        .resume_session_id
+        .context("fixture resume identity")?;
+    let (removed, resume) = grok_private_prompt_launch("grok-resume", GrokEnd::Exit).await?;
+    assert_eq!(resume.as_deref(), Some(expected.as_str()));
+    assert!(removed, "terminal exit must remove the prompt file");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_prompt_file_is_removed_on_failed_launch() -> Result<()> {
+    let (removed, _) = grok_private_prompt_launch("grok-agent", GrokEnd::CommitRefused).await?;
+    assert!(removed, "a refused commit must remove the prompt file");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_prompt_file_is_removed_on_restart_after_the_child_disappears() -> Result<()> {
+    let (removed, _) = grok_private_prompt_launch("grok-agent", GrokEnd::Restart).await?;
+    assert!(removed, "restart must remove the orphan prompt file");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_prompt_file_is_removed_even_when_the_run_root_is_kept() -> Result<()> {
+    let (removed, _) = grok_private_prompt_launch("grok-agent", GrokEnd::DiagnosticsKept).await?;
+    assert!(removed, "retained diagnostics must omit the prompt");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_prompt_file_survives_an_uncertain_commit_until_reconciliation() -> Result<()> {
+    let (removed, _) = grok_private_prompt_launch("grok-agent", GrokEnd::CommitUncertain).await?;
+    assert!(
+        removed,
+        "reconciliation must remove the prompt after the missing child is confirmed"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_removes_an_orphan_prompt_and_preserves_a_live_grok_prompt() -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    const ORPHAN_RUN: &str = "2b1c6a79-781c-4e2e-8edf-101925f27112";
+    const NON_UUID_RUN: &str = "interrupted_run-9";
+    let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    fixture.set_private_prompt();
+    fixture.launch().await?;
+    let live_root = fixture.tree.path("run_root");
+    let live_prompt = live_root.join("assets/prompt.md");
+    let orphan_dir = live_root.with_file_name(ORPHAN_RUN).join("assets");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&orphan_dir)?;
+    let orphan = orphan_dir.join("prompt.md");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&orphan)?;
+    std::io::Write::write_all(&mut file, fixture.payload.prompt.as_bytes())?;
+    drop(file);
+    let stdin_dir = fixture.agents.home.join("node/prompts");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&stdin_dir)?;
+    let stdin_orphan = stdin_dir.join(format!("{NON_UUID_RUN}.stdin"));
+    fs::copy(&orphan, &stdin_orphan)?;
+
+    let state = persisted_state(&fixture.agents.home)?;
+    assert!(!state.runs.contains_key(ORPHAN_RUN));
+    assert!(!state.runs.contains_key(NON_UUID_RUN));
+    assert_eq!(
+        state.runs[&fixture.payload.run_id].phase,
+        RunPhase::Launched
+    );
+    assert!(orphan.try_exists()?);
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    reconcile(&reopened).await?;
+
+    assert!(
+        fs::read(&live_prompt)? == fixture.payload.prompt.as_bytes(),
+        "startup must keep the live child's prompt"
+    );
+    assert!(
+        !orphan.try_exists()?,
+        "startup must remove the prompt left before its run was persisted"
+    );
+    assert!(
+        !stdin_orphan.try_exists()?,
+        "startup must remove private stdin for an accepted non-UUID run ID"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_preserves_the_prompt_of_an_uncertain_grok_run_with_a_live_child() -> Result<()> {
+    let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    fixture.set_private_prompt();
+    fixture.host.lose_next_commit_reply();
+    assert!(fixture.launch().await.is_err(), "the commit reply was lost");
+    let state = persisted_state(&fixture.agents.home)?;
+    let run = &fixture.payload.run_id;
+    assert!(state.runs[run].prompt_exit_pending);
+    {
+        let mut state = fixture.agents.state.lock().await;
+        state.exits.retain(|report| &report.exit.run_id != run);
+        state.acknowledge_exit(run);
+        assert!(state.runs[run].prompt_exit_pending);
+        state.commit(&fixture.agents.home, &fixture.agents.changed)?;
+    }
+    let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
+    fixture
+        .host
+        .set_inventory(vec![json!({"terminal_id": fixture.payload.terminal_id})]);
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    reconcile(&reopened).await?;
+
+    assert!(
+        fs::read(&prompt)? == fixture.payload.prompt.as_bytes(),
+        "startup must keep the prompt while the child may still read it"
+    );
+    fixture
+        .host
+        .set_inventory(vec![json!({"terminal_id": null})]);
+    reconcile(&reopened).await?;
+    assert!(prompt.try_exists()?);
+    fixture.host.clear_inventory();
+    reconcile(&reopened).await?;
+    assert!(!prompt.try_exists()?);
+    assert!(!persisted_state(&reopened.home)?.runs.contains_key(run));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_prompt_sweep_does_not_follow_a_run_or_assets_directory_link() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    let managed = fixture.tree.path("run_root");
+    let workspace = fixture.tree.path("workspace");
+    let external_run = workspace.join("external-run");
+    let external_assets = workspace.join("external-assets");
+    fs::create_dir_all(external_run.join("assets"))?;
+    fs::create_dir_all(&external_assets)?;
+    let via_run_link = external_run.join("assets/prompt.md");
+    let via_assets_link = external_assets.join("prompt.md");
+    fs::write(&via_run_link, b"outside through run")?;
+    fs::write(&via_assets_link, b"outside through assets")?;
+    let linked_run = managed.with_file_name("0d9be383-f6e9-497e-8164-9bc921ebe559");
+    let linked_assets = managed.with_file_name("ca92c19f-20a1-4f9d-a5eb-89101d175f75");
+    fs::create_dir_all(&linked_assets)?;
+    symlink(external_run, linked_run)?;
+    symlink(external_assets, linked_assets.join("assets"))?;
+
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    reconcile(&reopened).await?;
+
+    assert_eq!(fs::read(via_run_link)?, b"outside through run");
+    assert_eq!(fs::read(via_assets_link)?, b"outside through assets");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_refuses_spawn_if_the_sandbox_prompt_disappears() -> Result<()> {
+    let mut fixture = LaunchFixture::build_case(true, "grok-agent").await?;
+    fixture.set_private_prompt();
+    let (entered, release) = fixture.policy.as_ref().context("preflight barrier")?;
+    let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
+    let remove_during_preflight = async {
+        let removal = tokio::time::timeout(Duration::from_secs(45), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(10));
+            while !entered.try_exists()? {
+                poll.tick().await;
+            }
+            fs::remove_file(&prompt)
+        })
+        .await;
+        fs::write(release, [])?;
+        removal.context("waiting for sandbox preflight")??;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (launched, removed) = tokio::join!(fixture.launch(), remove_during_preflight);
+    removed?;
+    let error = launched.expect_err("Grok must refuse to start without its prompt file");
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("grok_prompt_file_unavailable"));
+    assert!(!contains_private_prompt(&diagnostic));
+    assert!(
+        !fixture
+            .host
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "spawn"),
+        "terminal spawn must not receive an unreadable prompt path"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_exit_cleanup_preserves_a_prompt_symlink_target_outside_the_run() -> Result<()> {
+    let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    fixture.set_private_prompt();
+    fixture.launch().await?;
+    let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
+    let external = fixture.tree.path("workspace").join("outside-prompt.md");
+    fs::write(&external, b"unrelated fixture data")?;
+    fs::remove_file(&prompt)?;
+    std::os::unix::fs::symlink(&external, &prompt)?;
+
+    record_grok_terminal_exit(&fixture).await?;
+
+    assert_eq!(fs::read(&external)?, b"unrelated fixture data");
+    let state = persisted_state(&fixture.agents.home)?;
+    assert_eq!(state.runs[&fixture.payload.run_id].phase, RunPhase::Exited);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grok_prompt_cleanup_failure_logs_a_fixed_reason_and_settles_the_exit() -> Result<()> {
+    let mut fixture = LaunchFixture::build_case(false, "grok-agent").await?;
+    fixture.set_private_prompt();
+    fixture.launch().await?;
+    let prompt = fixture.tree.path("run_root").join("assets/prompt.md");
+    fs::remove_file(&prompt)?;
+    fs::create_dir(&prompt)?;
+    fs::write(prompt.join("keep"), b"directory contents")?;
+    fixture.host.clear_inventory();
+
+    let trace = fixture.tree.path("gobby_home").join("prompt-cleanup.log");
+    let log_output = fs::File::create(&trace)?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || log_output.try_clone().expect("clone fixture log writer"))
+        .finish();
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    {
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        reconcile(&reopened).await?;
+    }
+
+    let state = persisted_state(&fixture.agents.home)?;
+    assert_eq!(state.runs[&fixture.payload.run_id].phase, RunPhase::Exited);
+    assert!(prompt.join("keep").try_exists()?);
+    let diagnostic = fs::read_to_string(trace)?;
+    assert!(diagnostic.contains("grok_prompt_file_cleanup_failed"));
+    assert!(!contains_private_prompt(&diagnostic));
+    assert!(!diagnostic.contains(prompt.to_string_lossy().as_ref()));
+    Ok(())
+}
+
+#[cfg(unix)]
+enum GrokEnd {
+    Exit,
+    CommitRefused,
+    CommitUncertain,
+    DiagnosticsKept,
+    Restart,
+}
+
+#[cfg(unix)]
+async fn grok_private_prompt_launch(case: &str, end: GrokEnd) -> Result<(bool, Option<String>)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = LaunchFixture::build_case(false, case).await?;
+    fixture.set_private_prompt();
+    match end {
+        GrokEnd::CommitRefused => fixture.host.reject_next_commit(),
+        GrokEnd::CommitUncertain => fixture.host.lose_next_commit_reply(),
+        _ => {}
+    }
+    fixture.host.hold_next_reply("spawn");
+    let observe = async {
+        let held = tokio::time::timeout(
+            Duration::from_secs(45),
+            fixture.host.wait_for_held_reply("spawn"),
+        )
+        .await;
+        let observed = (|| {
+            held.context("waiting for the terminal spawn request")?;
+            let requests = fixture.host.requests();
+            let spawn = requests
+                .iter()
+                .find(|request| request["method"] == "spawn")
+                .context("spawn request")?;
+            let argv = spawn["argv"].as_array().context("spawn arguments")?;
+            let file = argv
+                .windows(2)
+                .find(|pair| pair[0] == "--prompt-file")
+                .and_then(|pair| pair[1].as_str())
+                .context("Grok must receive a private prompt-file path")?;
+            let path = Path::new(file).to_path_buf();
+            let directory = path.parent().context("prompt directory")?;
+            let modes = (
+                fs::metadata(&path)?.permissions().mode() & 0o777,
+                fs::metadata(directory)?.permissions().mode() & 0o777,
+            );
+            let exact_bytes = fs::read(&path)? == fixture.payload.prompt.as_bytes();
+            let exposed = contains_private_prompt(&serde_json::to_string(spawn)?);
+            let resume = argv
+                .windows(2)
+                .find(|pair| pair[0] == "--resume")
+                .and_then(|pair| pair[1].as_str())
+                .map(str::to_owned);
+            Ok::<_, anyhow::Error>((path, modes, exact_bytes, exposed, resume))
+        })();
+        fixture.host.release_held_reply("spawn");
+        observed
+    };
+    let (launched, observed) = tokio::join!(fixture.launch(), observe);
+    let (path, modes, exact_bytes, exposed, resume) = observed?;
+    assert_eq!(modes, (0o600, 0o700));
+    assert!(
+        exact_bytes,
+        "the prompt file must contain both lines exactly"
+    );
+    assert!(
+        !exposed,
+        "spawn arguments and environment must omit prompt bytes"
+    );
+    assert!(path.is_absolute() && !path.starts_with(fixture.tree.path("workspace")));
+    assert_eq!(
+        path,
+        fixture.tree.path("run_root").join("assets/prompt.md"),
+        "Grok should use the existing sandbox copy"
+    );
+    assert_ne!(
+        path,
+        fixture
+            .agents
+            .home
+            .join(format!("node/prompts/{SRT_RUN_ID}.md")),
+        "the provider file must be separate from the sandbox input file"
+    );
+    if matches!(end, GrokEnd::CommitRefused) {
+        assert!(launched.is_err(), "the test host refused the commit");
+        assert!(
+            fixture
+                .host
+                .requests()
+                .iter()
+                .any(|r| r["method"] == "kill")
+        );
+        return Ok((!path.try_exists()?, resume));
+    }
+
+    if matches!(end, GrokEnd::CommitUncertain) {
+        assert!(launched.is_err(), "the commit result was lost");
+        assert_eq!(
+            fixture
+                .host
+                .requests()
+                .iter()
+                .filter(|r| r["method"] == "spawn_commit")
+                .count(),
+            2,
+            "the host did not accept the retry"
+        );
+    } else {
+        launched?;
+    }
+    // A spawn acknowledgement can arrive before the provider opens its prompt file.
+    // Model that late open through the exact path handed to the terminal host.
+    assert!(
+        fs::read(&path)? == fixture.payload.prompt.as_bytes(),
+        "the prompt remains readable with exact bytes after launch returns"
+    );
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    match end {
+        GrokEnd::Exit => record_grok_terminal_exit(&fixture).await?,
+        GrokEnd::DiagnosticsKept => {
+            record_grok_terminal_exit(&fixture).await?;
+            assert_grok_diagnostics_kept(&fixture)?;
+        }
+        GrokEnd::Restart | GrokEnd::CommitUncertain => {
+            fixture.host.clear_inventory();
+            let reopened = NodeAgents::open(&fixture.agents.home)?;
+            reconcile(&reopened).await?;
+        }
+        GrokEnd::CommitRefused => unreachable!("refused commits return before reading the file"),
+    }
+    let state = persisted_state(&fixture.agents.home)?;
+    assert_eq!(state.runs[&fixture.payload.run_id].phase, RunPhase::Exited);
+    Ok((!path.try_exists()?, resume))
+}
+
+#[cfg(unix)]
+fn assert_grok_diagnostics_kept(fixture: &LaunchFixture) -> Result<()> {
+    use gobby_daemon::nodes::agents::sandbox::reaper::SandboxReaper;
+
+    let violations = fixture.tree.path("run_root").join("logs/violations.jsonl");
+    fs::write(&violations, "{}\n")?;
+    let log_root = fixture.agents.home.join("logs");
+    fs::create_dir_all(&log_root)?;
+    // A file at the retention directory makes the reaper preserve the run root.
+    fs::write(log_root.join("sandbox-violations"), "fixture blocker")?;
+    let reaper = SandboxReaper::new(fixture.agents.home.clone(), &BTreeMap::new());
+    let result = reaper.reap_roots(&fixture.payload.run_id)?;
+    assert_eq!(result.skipped_roots, 1);
+    assert!(violations.exists(), "the diagnostics root was retained");
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn record_grok_terminal_exit(fixture: &LaunchFixture) -> Result<()> {
+    let observe = async {
+        fixture.host.wait_for_requests("list", 1).await;
+        let host_terminal_id = fixture.agents.state.lock().await.runs[&fixture.payload.run_id]
+            .host_terminal_id
+            .clone()
+            .context("the launch recorded its host terminal")?;
+        fixture
+            .host
+            .terminal_exited_for(&fixture.payload.terminal_id, &host_terminal_id)?;
+        loop {
+            let changed = fixture.agents.changed.notified();
+            let exited = fixture.agents.state.lock().await.runs[&fixture.payload.run_id].phase
+                == RunPhase::Exited;
+            if exited {
+                return Ok(());
+            }
+            changed.await;
+        }
+    };
+    tokio::select! {
+        result = watch_exits(&fixture.agents) => {
+            result?;
+            anyhow::bail!("exit watcher stopped before settling the terminal");
+        }
+        result = tokio::time::timeout(Duration::from_secs(5), observe) => result?,
+    }
 }
 
 #[cfg(unix)]

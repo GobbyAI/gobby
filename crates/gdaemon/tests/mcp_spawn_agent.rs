@@ -81,6 +81,9 @@ pub(crate) struct FakeIo {
     received_credential_roots: Mutex<Vec<String>>,
     sandbox_settings: Option<Arc<Map<String, Value>>>,
     received_sandbox: Mutex<Option<Sandbox>>,
+    received_prompt_transport: Mutex<Option<Value>>,
+    received_nonempty_prompt: AtomicBool,
+    node_prompt_contract_missing: bool,
     compensation_finished: tokio::sync::Notify,
     credentials: Option<Arc<gobby_runtime::managed::ManagedCredentials>>,
     last_launch: Mutex<Option<LaunchIdentity>>,
@@ -136,6 +139,10 @@ impl SpawnIo for FakeIo {
 
     fn node_connected(&self, machine: Uuid) -> bool {
         machine.to_string() == NODE && !self.node_offline
+    }
+
+    fn node_private_prompt_supported(&self, machine: Uuid) -> bool {
+        self.node_connected(machine) && !self.node_prompt_contract_missing
     }
 
     fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>> {
@@ -204,6 +211,12 @@ impl SpawnIo for FakeIo {
                     }))
                 }
                 LaunchRoute::Node(payload) => {
+                    let wire =
+                        serde_json::to_value(&payload).expect("fixture spawn payload serializes");
+                    *self.received_prompt_transport.lock().unwrap() =
+                        wire.get("prompt_transport").cloned();
+                    self.received_nonempty_prompt
+                        .store(!payload.prompt.is_empty(), Ordering::SeqCst);
                     *self.received_credential_roots.lock().unwrap() =
                         payload.credential_authority_roots.clone();
                     *self.received_sandbox.lock().unwrap() = Some(payload.sandbox.clone());
@@ -328,6 +341,10 @@ impl SpawnIo for PausedPreparation {
 
     fn node_connected(&self, machine: Uuid) -> bool {
         self.effects.node_connected(machine)
+    }
+
+    fn node_private_prompt_supported(&self, machine: Uuid) -> bool {
+        self.effects.node_private_prompt_supported(machine)
     }
 
     fn launch<'a>(
@@ -463,6 +480,86 @@ fn spawn_agent_replays_hub_launch_and_records_the_transferred_claim() -> Result<
 }
 
 #[test]
+fn spawn_agent_refuses_a_remote_interactive_prompt_without_a_composer_ledger() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        let before = launch_rows(pool).await?;
+        let mut args = spawn_arguments();
+        args["provider"] = json!("claude");
+        args["machine"] = json!(NODE);
+        args["execution_mode"] = json!("interactive");
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(answer["success"], false);
+        assert_eq!(answer["error_code"], "remote_composer_ledger_unavailable");
+        assert!(!serde_json::to_string(&answer)?.contains(FIXTURE_PROMPT));
+        assert_eq!(io.node.load(Ordering::SeqCst), 0);
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+        assert_eq!(launch_rows(pool).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn native_spawn_marks_the_prompt_transport_on_its_node_payload() -> Result<()> {
+    fixture(FakeIo::default(), async |_, registry, io| {
+        let mut args = spawn_arguments();
+        args["machine"] = json!(NODE);
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(
+            answer["success"], true,
+            "connected fixture node accepts launch"
+        );
+        assert_eq!(io.node.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *io.received_prompt_transport.lock().unwrap(),
+            Some(json!("private_v1")),
+            "the native producer must opt into private prompt delivery"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn native_spawn_marks_an_interactive_suffix_without_a_raw_prompt() -> Result<()> {
+    fixture(FakeIo::default(), async |_, registry, io| {
+        let mut args = spawn_arguments();
+        args["machine"] = json!(NODE);
+        args["execution_mode"] = json!("interactive");
+        args["prompt"] = json!("");
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(answer["success"], true);
+        assert!(io.received_nonempty_prompt.load(Ordering::SeqCst));
+        assert_eq!(
+            *io.received_prompt_transport.lock().unwrap(),
+            Some(json!("private_v1"))
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn native_spawn_refuses_unproved_node_prompt_transport_before_reservation() -> Result<()> {
+    fixture(
+        FakeIo {
+            node_prompt_contract_missing: true,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            assert!(io.node_prompt_contract_missing);
+            let before = launch_rows(pool).await?;
+            let mut args = spawn_arguments();
+            args["machine"] = json!(NODE);
+            let answer = call(registry, PARENT, args).await?;
+            assert_eq!(answer["error_code"], "remote_prompt_transport_unavailable");
+            assert_eq!(answer["success"], false);
+            assert_eq!(io.node.load(Ordering::SeqCst), 0);
+            assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+            assert_eq!(launch_rows(pool).await?, before);
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn native_spawn_selects_code_index_preflight_for_non_docs_isolation() -> Result<()> {
     fixture(FakeIo::default(), async |pool, registry, io| {
         for (mode, task_id, category) in [
@@ -520,6 +617,7 @@ fn spawn_agent_does_not_redispatch_or_compensate_a_remote_launch_in_doubt() -> R
             let mut args = spawn_arguments();
             args["machine"] = json!(NODE);
             args["task_id"] = json!(TASK);
+            args["provider"] = json!("codex");
             let first = call(registry, PARENT, args.clone()).await?;
             let run = read_id(&first, "run_id");
             let terminal = read_id(&first, "terminal_id");
@@ -726,11 +824,12 @@ fn context(session: &str) -> ToolContext {
 }
 
 fn spawn_arguments() -> Value {
+    // These lifecycle fixtures have a launch runtime but no interactive provider hook.
     json!({
         "agent": "synthetic-open-recipient",
         "prompt": FIXTURE_PROMPT,
         "parent_session_id": PARENT,
-        "provider": "claude"
+        "provider": "codex"
     })
 }
 
@@ -739,7 +838,7 @@ async fn seed(pool: &Pool, path: &str) -> Result<()> {
     let definition = json!({
         "name": "synthetic-open-recipient",
         "surfaces": ["spawn"],
-        "provider": "claude",
+        "provider": "codex",
         "model": "synthetic-model",
         "reasoning_effort": "medium",
         "prompts": {"agent": "Synthetic caller."},
@@ -759,12 +858,12 @@ async fn seed(pool: &Pool, path: &str) -> Result<()> {
             VALUES ('{MACHINE}', 'spawn-hub', '{USER}'), ('{NODE}', 'spawn-node', '{USER}');
          INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'spawn-fixture');
          INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
-            VALUES ('{CALLER}', 'spawn-caller', '{MACHINE}', 'claude', '{PROJECT}', 1, 'active'),
-                   ('{PARENT}', 'spawn-parent', '{MACHINE}', 'claude', '{PROJECT}', 2, 'active');
+            VALUES ('{CALLER}', 'spawn-caller', '{MACHINE}', 'codex', '{PROJECT}', 1, 'active'),
+                   ('{PARENT}', 'spawn-parent', '{MACHINE}', 'codex', '{PROJECT}', 2, 'active');
          INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
                                 provider, prompt, agent_name, status)
             VALUES ('97000000-0000-4000-8000-000000000001', '{MACHINE}', '{PARENT}', '{CALLER}',
-                    'claude', 'Synthetic caller.', 'synthetic-open-recipient', 'running');
+                    'codex', 'Synthetic caller.', 'synthetic-open-recipient', 'running');
          UPDATE sessions SET agent_run_id = '97000000-0000-4000-8000-000000000001',
                              agent_depth = 1, parent_session_id = '{PARENT}' WHERE id = '{CALLER}';
          INSERT INTO session_variables (session_id, variables)

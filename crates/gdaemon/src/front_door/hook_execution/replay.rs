@@ -656,6 +656,7 @@ impl HookExecution {
             .door()
             .ok_or_else(|| unavailable("no hook lanes are bound"))?;
         let skipped_begin = OnceLock::new();
+        let launch_submission = OnceLock::new();
         let completion = self
             .context
             .extension::<std::sync::Arc<dyn gobby_agents::runs::completion::CompletionDelivery>>();
@@ -674,6 +675,7 @@ impl HookExecution {
                     DoorPass {
                         delivery: binding.delivery,
                         skipped_begin: &skipped_begin,
+                        launch_submission: &launch_submission,
                         manager: &door.manager,
                         pass: binding.pass,
                         rows: binding.rows,
@@ -720,6 +722,7 @@ impl HookExecution {
                 session: pass.session,
                 verdict: pass.verdict,
                 skipped_begin: skipped_begin.get().is_some(),
+                launch_submission: launch_submission.into_inner(),
                 row,
                 exported: pass.exported,
             }),

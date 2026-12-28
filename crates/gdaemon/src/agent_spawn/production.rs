@@ -183,7 +183,11 @@ impl Binding {
                 .as_deref()
                 .cloned();
             let occupancy = context.extension::<SpawnOccupancy>();
-            let host = Arc::new(host.with_completion(completion).with_occupancy(occupancy));
+            let host = Arc::new(
+                host.with_completion(completion)
+                    .with_occupancy(occupancy)
+                    .with_launch_attention(context.extension()),
+            );
             host.start_retirement_sweep();
             self.slot.send_replace(Some(host));
         } else {
@@ -390,12 +394,21 @@ impl SpawnIo for HostIo {
                 .await
                 .ok()??;
             }
+            let prompt_path = super::launch_prompt_source(&payload)
+                .and_then(|_| runtime.grant_path.parent())
+                .map(|root| root.join("assets/prompt.md"));
             let (plan, socket_root) = tokio::task::spawn_blocking(move || {
                 let (argv, mut env, socket_root) =
                     prepare(&home, &context, &payload.run_id, &payload, &cwd).ok()?;
                 env.extend(runtime.env);
                 let cwd = cwd.into_os_string().into_string().ok()?;
-                Some((LaunchPlan::new(argv, env, cwd), socket_root))
+                let plan = LaunchPlan {
+                    argv,
+                    env,
+                    cwd,
+                    prompt_path,
+                };
+                Some((plan, socket_root))
             })
             .await
             .ok()
