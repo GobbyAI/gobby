@@ -499,9 +499,15 @@ fn liveness_stale_expiry_cleanup_preserves_revived_session_resources() -> Result
         drop(db);
         fixture.terminal(terminal, id, "live", "gobby").await?;
 
-        fixture.monitor.clean_up(&expired, TERMINAL_PROBE).await;
+        fixture
+            .monitor
+            .clean_up(&expired, TERMINAL_PROBE, None)
+            .await;
+        // Terminal settlement can also race with revival after hook retirement succeeds.
+        assert!(!fixture.monitor.settle_terminal(&expired).await?);
 
         assert_eq!(fixture.status(id).await?, "active");
+        assert!(fixture.summaries.0.lock().unwrap().is_empty());
         let db = fixture.monitor.pool.get().await?;
         let resources = db
             .query_one(

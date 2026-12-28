@@ -4,14 +4,14 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use gobby_core::family::FamilyContext;
-use gobby_core::postgres_pool::Pool;
-use gobby_ingress::maintenance::retire_session_hook_effects;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_ingress::maintenance::retire_session_hook_effects_in;
 use gobby_sessions::{
     guarded_expiry::{expire_if_active, expire_if_paused_terminal_exited},
     hook_rows::HookMutationScope,
     model::{SessionRow, TERMINAL_OWNER_STATUSES},
     mutate::StatusSink,
-    processor::Processor,
+    processor::{Processor, RegistrationSnapshot},
 };
 use gobby_terminals::{
     host::HostStatus,
@@ -246,34 +246,48 @@ impl Monitor {
         let Some(row) = expired else {
             return Ok(false);
         };
-        if let (Some(processor), Some(snapshot)) = (&self.processor, &registration) {
-            processor.unregister_if_current(snapshot);
-        }
-        self.clean_up(&row, terminal).await;
+        self.clean_up(&row, terminal, registration.as_ref()).await;
         Ok(true)
     }
 
-    async fn clean_up(&self, row: &SessionRow, terminal: TerminalProbe<'_>) {
+    async fn clean_up(
+        &self,
+        row: &SessionRow,
+        terminal: TerminalProbe<'_>,
+        registration: Option<&RegistrationSnapshot>,
+    ) {
         let scope = HookMutationScope {
             machine_id: row.machine_id,
             project_id: row.project_id,
         };
-        if let Err(error) = retire_session_hook_effects(
-            &self.pool,
-            row.id,
-            scope,
-            &row.source,
-            &row.external_id,
-            Utc::now(),
-        )
-        .await
+        match self
+            .pool
+            .transaction(None, async |tx| -> Result<bool, TransactionError> {
+                if !lock_expired_version(tx, row).await? {
+                    return Ok(false);
+                }
+                if let (Some(processor), Some(snapshot)) = (&self.processor, registration) {
+                    processor.unregister_if_current(snapshot);
+                }
+                retire_session_hook_effects_in(tx, row.id, Utc::now()).await?;
+                Ok(true)
+            })
+            .await
         {
-            tracing::warn!(session_id = %row.id, %error, "failed to retire session hook effects");
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(session_id = %row.id, %error, "failed to retire session hook effects");
+            }
         }
-        if !matches!(terminal, TerminalProbe::Unavailable)
-            && let Err(error) = self.settle_terminal(row, scope).await
-        {
-            tracing::warn!(session_id = %row.id, %error, "failed to settle expired session terminal");
+        if !matches!(terminal, TerminalProbe::Unavailable) {
+            match self.settle_terminal(row).await {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(error) => {
+                    tracing::warn!(session_id = %row.id, %error, "failed to settle expired session terminal");
+                }
+            }
         }
         if self
             .summaries
@@ -284,20 +298,19 @@ impl Monitor {
         }
     }
 
-    async fn settle_terminal(
-        &self,
-        row: &SessionRow,
-        scope: HookMutationScope,
-    ) -> anyhow::Result<()> {
+    async fn settle_terminal(&self, row: &SessionRow) -> anyhow::Result<bool> {
         self.pool
             .transaction(None, async |tx| {
+                if !lock_expired_version(tx, row).await? {
+                    return Ok(false);
+                }
                 let bound = tx
                     .query_opt(
                         "SELECT id, ownership = 'gobby' AND agent_run_id IS NULL
                          FROM terminals WHERE session_id = $1 AND machine_id = $2 AND project_id = $3
                            AND state IN ('pending', 'live')
                          ORDER BY updated_at DESC LIMIT 1 FOR UPDATE",
-                        &[&row.id, &scope.machine_id, &scope.project_id],
+                        &[&row.id, &row.machine_id, &row.project_id],
                     )
                     .await?;
                 if let Some(bound) = bound {
@@ -312,10 +325,34 @@ impl Monitor {
                         mark_exited_in(tx, id).await?;
                     }
                 }
-                Ok(())
+                Ok(true)
             })
             .await
     }
+}
+
+async fn lock_expired_version(
+    tx: &Transaction<'_>,
+    row: &SessionRow,
+) -> Result<bool, TransactionError> {
+    // Revival updates this row. SHARE blocks that update while allowing terminal FK checks.
+    Ok(tx
+        .query_opt(
+            "SELECT id FROM sessions
+             WHERE id = $1 AND machine_id = $2 AND project_id = $3
+               AND source = $4 AND external_id = $5 AND status = 'expired' AND updated_at = $6
+             FOR SHARE",
+            &[
+                &row.id,
+                &row.machine_id,
+                &row.project_id,
+                &row.source,
+                &row.external_id,
+                &row.updated_at,
+            ],
+        )
+        .await?
+        .is_some())
 }
 
 struct Candidate {
