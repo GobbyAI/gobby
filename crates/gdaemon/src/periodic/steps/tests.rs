@@ -34,6 +34,7 @@ const OBS_HELD_BACK: &[(&str, &str)] = &[
 /// own cut. `terminal-run-sessions` waits for a production host terminal. The three cleanup steps
 /// wait for `CP-WAVE2-CUT`. Whoever activates a held step removes it from this list.
 const HELD_BACK: &[(&str, &str)] = &[
+    ("remote-run-reconcile", "remote-run-reconcile"),
     ("agent-monitor", "terminal-run-sessions"),
     ("zombie-message-cleanup", "zombie-message-cleanup"),
     ("comms-message-cleanup", "delivered-mailbox-retention"),
