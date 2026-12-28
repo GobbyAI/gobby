@@ -31,6 +31,7 @@ use uuid::Uuid;
 use crate::{
     config::GraphRead,
     dream::{recovery as dream_recovery, service::DreamBinding},
+    mcp::surface::class,
     search::{open_graph, run_cypher},
     store::{MemoryStore, RECORD, Result, StoreError, decode},
     write::projection::reconcile_vector,
@@ -181,8 +182,11 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
         match reconcile_vector(store, &row).await {
             Ok(true) => vectors_repaired += 1,
             Ok(false) => {}
-            Err(_) => {
-                tracing::warn!("Memory vector scope repair failed");
+            Err(error) => {
+                tracing::warn!(
+                    error_class = class(&error),
+                    "Memory vector scope repair failed"
+                );
                 failures += 1;
             }
         }
@@ -195,9 +199,12 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
         None => Ok((0, 0)),
     };
     let (memories, entities) = *graph.as_ref().unwrap_or(&(0, 0));
-    if graph.is_err() {
+    if let Err(error) = &graph {
         // Python logs the graph failure and reports it; here it also keeps admission closed.
-        tracing::warn!("Memory graph scope repair failed");
+        tracing::warn!(
+            error_class = class(error),
+            "Memory graph scope repair failed"
+        );
         failures += 1;
     }
     let pending = pending_vectors(store).await?.len();

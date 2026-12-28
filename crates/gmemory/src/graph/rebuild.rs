@@ -215,8 +215,11 @@ impl Maintenance {
         .await;
         match result {
             Ok(result) => json!({"success": true, "result": result}),
-            Err(_) => {
-                tracing::warn!("Knowledge graph densification failed");
+            Err(error) => {
+                tracing::warn!(
+                    error_class = crate::mcp::surface::class(&error),
+                    "Knowledge graph densification failed"
+                );
                 json!({"success": false, "error": "Knowledge graph densify failed"})
             }
         }
@@ -785,10 +788,13 @@ async fn settle(
     match persisted {
         Ok(false) => return Ok(changed()),
         Ok(true) => {}
-        Err(StoreError::Transaction(gobby_core::postgres_pool::TransactionError::Server(_)))
-            if !outcome.status.completed() && !session.client().is_closed() =>
-        {
-            tracing::warn!("Failed to persist graph retry state: database operation failed");
+        Err(
+            error @ StoreError::Transaction(gobby_core::postgres_pool::TransactionError::Server(_)),
+        ) if !outcome.status.completed() && !session.client().is_closed() => {
+            tracing::warn!(
+                error_class = crate::mcp::surface::class(&error),
+                "Failed to persist graph retry state: database operation failed"
+            );
             outcome
                 .errors
                 .push("Failed to persist graph retry state: database operation failed".to_owned());

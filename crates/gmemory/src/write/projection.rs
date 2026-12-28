@@ -26,6 +26,7 @@ use super::{
 };
 use crate::{
     config::{CrossrefSettings, GraphRead, SearchSettings},
+    mcp::surface::class,
     search::{embed, remove_memory_node},
     store::{MemoryStore, Result, StoreError},
 };
@@ -329,8 +330,11 @@ async fn within<T: Send + 'static>(
     let capture = FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence());
     match tokio::time::timeout(budget, tokio::spawn(capture.scope(work))).await {
         Ok(Ok(Ok(done))) => Some(done),
-        Ok(Ok(Err(_))) => {
-            tracing::warn!("Memory projection failed for {id}");
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(
+                error_class = class(&error),
+                "Memory projection failed for {id}"
+            );
             None
         }
         Ok(Err(_)) => {
@@ -481,8 +485,11 @@ impl Projector {
         // Read before admission: the fence takes its own connection.
         let targets = match self.targets().await {
             Ok(targets) => targets,
-            Err(_) => {
-                tracing::warn!("Memory vector targets unavailable");
+            Err(error) => {
+                tracing::warn!(
+                    error_class = class(&error),
+                    "Memory vector targets unavailable"
+                );
                 return (VectorWrite::Stopped, None);
             }
         };

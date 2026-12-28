@@ -13,7 +13,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{GraphClearMode, Maintenance, jobs::Reservation, rebuild::GraphRun};
-use crate::{graph::prompts::PromptError, http::admission::admit_operator, store::StoreError};
+use crate::{
+    graph::prompts::PromptError, http::admission::admit_operator, mcp::surface::class,
+    store::StoreError,
+};
 
 #[derive(Deserialize)]
 struct RebuildQuery {
@@ -101,8 +104,11 @@ async fn execute(
             reservation.finish(Some(result.clone()));
             Json(result).into_response()
         }
-        Err(_) => {
-            tracing::warn!("Knowledge graph rebuild failed");
+        Err(error) => {
+            tracing::warn!(
+                error_class = class(&error),
+                "Knowledge graph rebuild failed"
+            );
             reservation.fail("Knowledge graph rebuild failed");
             detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -162,8 +168,11 @@ async fn resolve_project(
         Err(StoreError::NotFound | StoreError::Rejected(_)) => {
             Err(Box::new(detail(StatusCode::NOT_FOUND, "Project not found")))
         }
-        Err(_) => {
-            tracing::warn!("Knowledge graph project lookup failed");
+        Err(error) => {
+            tracing::warn!(
+                error_class = class(&error),
+                "Knowledge graph project lookup failed"
+            );
             Err(Box::new(detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Project lookup failed",

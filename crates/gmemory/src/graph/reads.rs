@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::{GraphQueryError, VECTOR_QUERY, nonempty};
 use crate::{
     config::GraphRead,
+    mcp::surface::class,
     search::{embed, open_graph, run_cypher},
     store::{MemoryStore, Result as StoreResult},
 };
@@ -235,16 +236,18 @@ async fn visualize(
     // decides visibility. Python serves the unfiltered graph here; Rust refuses instead.
     match backing {
         Ok(backing) => {
-            if filter_active(store, project_id.as_deref(), &mut graph, &backing)
-                .await
-                .is_err()
+            if let Err(error) =
+                filter_active(store, project_id.as_deref(), &mut graph, &backing).await
             {
-                tracing::warn!("Active backing lookup failed for memory graph");
+                tracing::warn!(
+                    error_class = class(&error),
+                    "Active backing lookup failed for memory graph"
+                );
                 return Err(ReadError::Backing);
             }
         }
-        Err(_) => {
-            tracing::warn!("Graph backing lookup failed for memory graph");
+        Err(cause) => {
+            tracing::warn!(error_class = ?cause, "Graph backing lookup failed for memory graph");
             return Err(ReadError::Backing);
         }
     }
@@ -489,8 +492,8 @@ pub(crate) async fn search_in(
             tracing::warn!(error_class = ?cause, "Knowledge graph search failed");
             json!({"success": true, "results": []})
         }
-        Err(_) => {
-            tracing::warn!("Knowledge graph search failed");
+        Err(cause) => {
+            tracing::warn!(error_class = ?cause, "Knowledge graph search failed");
             json!({"success": false, "error": "Knowledge graph search failed"})
         }
     }

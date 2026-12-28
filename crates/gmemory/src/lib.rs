@@ -256,8 +256,11 @@ impl MemoryFamily {
         let store = self
             .record_store()
             .ok_or(RestoreFixtureError::Unavailable)?;
-        store.restore_records(records).await.map_err(|_| {
-            tracing::error!("Memory restore failed");
+        store.restore_records(records).await.map_err(|error| {
+            tracing::error!(
+                error_class = mcp::surface::class(&error),
+                "Memory restore failed"
+            );
             RestoreFixtureError::Failed
         })
     }

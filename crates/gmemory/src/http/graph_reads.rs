@@ -15,6 +15,7 @@ use crate::{
         crossrefs,
         reads::{self, ReadError},
     },
+    mcp::surface::class,
     store::MemoryStore,
 };
 
@@ -67,8 +68,8 @@ async fn memory_graph(
     crossrefs::memory_graph(store, project.as_deref(), limit)
         .await
         .map(Json)
-        .map_err(|_| {
-            tracing::warn!("Memory graph read failed");
+        .map_err(|cause| {
+            tracing::warn!(error_class = class(&cause), "Memory graph read failed");
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Memory graph lookup failed",
@@ -82,7 +83,7 @@ async fn counts(State(state): State<StoreState>, Query(query): Query<ProjectQuer
         .await
         .map(Json)
         .map_err(|failure| {
-            tracing::warn!("FalkorDB graph counts failed");
+            tracing::warn!(error_class = ?failure, "FalkorDB graph counts failed");
             let detail = match failure {
                 ReadError::Unreachable(_) => "FalkorDB unreachable",
                 ReadError::Failed(_) | ReadError::Backing => "Graph count lookup failed",
