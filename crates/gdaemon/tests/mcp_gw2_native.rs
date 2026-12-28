@@ -83,6 +83,49 @@ fn external_harness(native_tools: &[&str]) -> GatewayHarness {
     )
 }
 
+/// The recorded REST call of an external tool, against the recorder's own server.
+#[cfg(feature = "mcp-fixture")]
+#[test]
+fn a_rest_call_of_an_external_server_answers_as_recorded() {
+    let harness = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
+                crate::common::gw2_harness::seed_recorded_stdio_server(context, "mux-stdio")
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        &[NATIVE_EXTERNAL_FIXTURE],
+    );
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/mux_rest_call_stdio_fixed.json"
+    ))
+    .expect("the recording");
+    let before = mark(&harness);
+    let (status, mut answer) = post(
+        &harness,
+        recording["request"]["path"].as_str().expect("a path"),
+        &[(
+            "authorization",
+            format!("Bearer {}", harness.operator_key()),
+        )],
+        &recording["request"]["body"],
+    );
+    let mut expected = recording["response"]["body"].clone();
+    for body in [&mut answer, &mut expected] {
+        body["result"] = gobby_daemon::mcp::external::legacy_fixture_result(body["result"].take());
+    }
+    assert_eq!(json!(status), recording["response"]["status"]);
+    assert_eq!(answer, expected);
+    assert_eq!(
+        events(&harness, &before, "dispatch").len(),
+        0,
+        "the worker dispatches nothing"
+    );
+}
+
 #[test]
 fn serve_external_mcp_scopes_cancellation_before_and_after_send() {
     let harness = external_harness(&[NATIVE_EXTERNAL_FIXTURE]);

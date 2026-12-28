@@ -842,3 +842,9 @@ pub fn authorize_fixture_scope(context: &super::dispatch::CallContext) {
     );
     let _ = context.authorized_scope.set(scope);
 }
+
+/// A recorded tool result in the shape an external dispatch answers, for the replays.
+#[cfg(feature = "mcp-fixture")]
+pub fn legacy_fixture_result(result: Value) -> Value {
+    legacy_tool_result(result)
+}

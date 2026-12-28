@@ -13,6 +13,9 @@
 //! `spawn_grandchild` (starts a lingering process in the server's group) and `stderr` (writes its
 //! `text` argument to stderr). Resource: `fixture://hello`.
 //!
+//! With `GDAEMON_MCP_FIXTURE_META` set, `echo` also names that server, version 1.0.0, in its
+//! result's `_meta`, as the recorder's scripted server does.
+//!
 //! Two other command lines serve the supervision tests. `--linger [<dir>]` is the grandchild: it
 //! lives until it is signalled, `<dir>` is removed or [`LINGER_CAP`] passes, so a test that fails
 //! leaves no process behind without signalling one it cannot prove it owns. `--own-pool <dir> <mode> [<text>]` is the owner harness: it holds a
@@ -38,9 +41,9 @@ use gobby_daemon::mcp_client::{
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
-    Implementation, InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    ResourcesCapability, ServerCapabilities, ServerConfig, ToolsCapability,
+    Implementation, InitializeResult, ListResourcesResult, ListToolsResult, MetaObject,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, ResourcesCapability, ServerCapabilities, ServerConfig, ToolsCapability,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -336,7 +339,17 @@ impl ServerHandler for Fixture {
         self.record("calls", &name);
         let arguments = request.arguments.unwrap_or_default();
         match name.as_str() {
-            "echo" => Ok(text_result(string_argument(&arguments, "text"))),
+            "echo" => {
+                let text = ContentBlock::text(string_argument(&arguments, "text"));
+                let meta = std::env::var("GDAEMON_MCP_FIXTURE_META").ok().map(|name| {
+                    let info = json!({"name": name, "version": "1.0.0"});
+                    MetaObject(Map::from_iter([(
+                        "io.modelcontextprotocol/serverInfo".to_owned(),
+                        info,
+                    )]))
+                });
+                Ok(CallToolResult::success(vec![text]).with_meta(meta).into())
+            }
             "whoami" => {
                 let identity = json!({
                     "pid": std::process::id(),
