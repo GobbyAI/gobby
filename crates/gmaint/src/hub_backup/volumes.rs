@@ -17,7 +17,9 @@ use crate::services::lock;
 
 const ARCHIVE_LIMIT: Duration = Duration::from_secs(3600);
 const CONTROL_LIMIT: Duration = Duration::from_secs(15);
-const RESTART_LIMIT: Duration = Duration::from_secs(90);
+const STOP_LIMIT: Duration = Duration::from_secs(60);
+const STOP_GRACE_SECONDS: &str = "45";
+const RESTART_LIMIT: Duration = Duration::from_secs(120);
 #[cfg(unix)]
 const BYTES_LIMIT: u64 = 32 * 1024 * 1024 * 1024;
 #[cfg(unix)]
@@ -141,17 +143,27 @@ pub async fn capture_cold(
         control: &control,
         running: &running,
         lock: Some(lock),
+        stop: None,
     };
     let archived = async {
         if !running.is_empty() {
-            control.action("stop", &running, cancel).await?;
+            restart.stop().await?;
         }
         for id in services.containers {
-            if control.state(id, cancel).await?.running {
-                return Err(io::Error::other(
-                    "managed container still running after stop",
-                ));
+            let state = control.state(id, cancel).await?;
+            if state.running {
+                return Err(io::Error::other(format!(
+                    "managed container {id} still running after stop"
+                )));
             }
+            if state.exit_code == 137 {
+                return Err(io::Error::other(format!(
+                    "managed container {id} had an unclean stop (exit 137)"
+                )));
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(interrupted());
         }
         for volume in volumes {
             let filter = format!("volume={volume}");
@@ -166,6 +178,9 @@ pub async fn capture_cold(
                     "a running container still mounts a backup volume",
                 ));
             }
+        }
+        if cancel.is_cancelled() {
+            return Err(interrupted());
         }
         capture(docker, environment, root, volumes, image, cancel).await
     }
@@ -186,9 +201,30 @@ struct RestoreServices<'a> {
     control: &'a ServiceControl<'a>,
     running: &'a [&'a str],
     lock: Option<lock::ServicesLock>,
+    stop: Option<tokio::task::JoinHandle<io::Result<()>>>,
 }
 
 impl RestoreServices<'_> {
+    async fn stop(&mut self) -> io::Result<()> {
+        let docker = self.control.docker.clone();
+        let environment = self.control.environment.clone();
+        let home = self.control.home.to_owned();
+        let ids: Vec<_> = self.running.iter().map(|id| (*id).to_owned()).collect();
+        // Retain the running stop through cancellation or abandonment of capture.
+        let pending = self.stop.insert(tokio::spawn(async move {
+            let control = ServiceControl {
+                docker: &docker,
+                environment: &environment,
+                home: &home,
+            };
+            let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+            control.stop(&ids).await
+        }));
+        let result = pending.await;
+        self.stop = None;
+        result.map_err(io::Error::other)?
+    }
+
     async fn finish(&mut self) -> io::Result<()> {
         let result = self.control.restart(self.running).await;
         self.lock = None;
@@ -209,9 +245,18 @@ impl Drop for RestoreServices<'_> {
         let environment = self.control.environment.clone();
         let home = self.control.home.to_owned();
         let ids: Vec<_> = self.running.iter().map(|id| (*id).to_owned()).collect();
+        let stop = self.stop.take();
         // Keep the service lock until the compensating restart finishes.
         drop(runtime.spawn(async move {
             let _lock = lock;
+            if let Some(stop) = stop
+                && let Err(error) = stop
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|result| result)
+            {
+                eprintln!("Hub backup service stop after abandonment failed: {error}");
+            }
             let control = ServiceControl {
                 docker: &docker,
                 environment: &environment,
@@ -235,6 +280,7 @@ struct ServiceControl<'a> {
 #[serde(rename_all = "PascalCase")]
 struct ContainerState {
     running: bool,
+    exit_code: i32,
     health: Option<ContainerHealth>,
 }
 
@@ -246,6 +292,15 @@ struct ContainerHealth {
 
 impl ServiceControl<'_> {
     async fn run(&self, args: &[&str], cancel: &CancelSignal) -> io::Result<Vec<u8>> {
+        self.run_with_limit(args, CONTROL_LIMIT, cancel).await
+    }
+
+    async fn run_with_limit(
+        &self,
+        args: &[&str],
+        limit: Duration,
+        cancel: &CancelSignal,
+    ) -> io::Result<Vec<u8>> {
         let output = self
             .docker
             .run(Invocation {
@@ -254,7 +309,7 @@ impl ServiceControl<'_> {
                 directory: self.home,
                 environment: self.environment,
                 overlay: ProviderEnvironment::default(),
-                limit: CONTROL_LIMIT,
+                limit,
                 cancel,
             })
             .await
@@ -266,6 +321,24 @@ impl ServiceControl<'_> {
             )));
         }
         Ok(output.stdout)
+    }
+
+    async fn stop(&self, ids: &[&str]) -> io::Result<()> {
+        let mut args = vec!["stop", "-t", STOP_GRACE_SECONDS];
+        args.extend_from_slice(ids);
+        let cancel = CancelSignal::new();
+        let Err(first) = self.run_with_limit(&args, STOP_LIMIT, &cancel).await else {
+            return Ok(());
+        };
+        // A failed client may leave the engine stopping containers. Wait on
+        // a second bounded stop before attempting to start them again.
+        match self.run_with_limit(&args, STOP_LIMIT, &cancel).await {
+            Ok(_) => Err(first),
+            Err(retry) => Err(io::Error::new(
+                first.kind(),
+                format!("{first}. Stop retry also failed: {retry}"),
+            )),
+        }
     }
 
     async fn state(&self, id: &str, cancel: &CancelSignal) -> io::Result<ContainerState> {

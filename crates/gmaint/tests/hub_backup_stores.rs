@@ -192,14 +192,15 @@ ps)
     fi
     exit 0
     ;;
-stop|start)
+stop)
+    [ "$#" = 4 ] && [ "$2" = -t ] && [ "$3" = 45 ] && [ "$4" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ] || exit 69
+    : > "$FIXTURE_ROOT/services-stopped"
+    exit 0
+    ;;
+start)
     [ "$#" = 2 ] && [ "$2" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ] || exit 69
-    if [ "$1" = stop ]; then
-        : > "$FIXTURE_ROOT/services-stopped"
-    else
-        [ ! -f "$FIXTURE_ROOT/restart-fails" ] || exit 70
-        /bin/rm "$FIXTURE_ROOT/services-stopped"
-    fi
+    [ ! -f "$FIXTURE_ROOT/restart-fails" ] || exit 70
+    /bin/rm "$FIXTURE_ROOT/services-stopped"
     exit 0
     ;;
 volume)
@@ -216,9 +217,11 @@ inspect)
     for name do :; done
     if [ -f "$FIXTURE_ROOT/service-id" ] && [ "$name" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ]; then
         if [ -f "$FIXTURE_ROOT/services-stopped" ]; then
-            printf '{"Running":false,"Health":{"Status":"unhealthy"}}\n'
+            code=0
+            if [ -f "$FIXTURE_ROOT/unclean-stop" ]; then code=137; fi
+            printf '{"Running":false,"ExitCode":%s,"Health":{"Status":"unhealthy"}}\n' "$code"
         else
-            printf '{"Running":true,"Health":{"Status":"healthy"}}\n'
+            printf '{"Running":true,"ExitCode":0,"Health":{"Status":"healthy"}}\n'
         fi
         exit 0
     fi
@@ -1093,6 +1096,49 @@ async fn cold_volume_capture_restarts_services_even_on_failure()
             fault == "restart-fails"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_volume_capture_refuses_an_unclean_stop() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let fake = volume_fixture(b"before");
+    let service = "a".repeat(64);
+    fs::write(fake.root.path().join("service-id"), format!("{service}\n"))?;
+    fs::write(fake.root.path().join("require-cold"), [])?;
+    fs::write(fake.root.path().join("unclean-stop"), [])?;
+    let docker = Docker::find(&fake.environment).ok_or("fake Docker was not found")?;
+    let error = tokio::time::timeout(
+        WAIT,
+        volumes::capture_cold(
+            &docker,
+            &fake.environment,
+            root.path(),
+            &["fixture_data"],
+            IMAGE,
+            volumes::VolumeServices {
+                home: fake.root.path(),
+                containers: &[service.as_str()],
+            },
+            &CancelSignal::new(),
+        ),
+    )
+    .await?
+    .expect_err("a killed service is not a cold backup source")
+    .to_string();
+    assert!(
+        error.contains("unclean stop") && error.contains(&service),
+        "{error}"
+    );
+    let calls = fake.calls("docker-argv");
+    let stop = calls.find("<stop>").ok_or("service was never stopped")?;
+    let start = calls.find("<start>").ok_or("service was never restarted")?;
+    assert!(stop < start, "{calls}");
+    assert!(
+        !calls.contains("<ps>") && !calls.contains("<run>"),
+        "{calls}"
+    );
+    assert!(!fake.root.path().join("services-stopped").exists());
     Ok(())
 }
 
