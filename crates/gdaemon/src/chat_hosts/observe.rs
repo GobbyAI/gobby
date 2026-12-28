@@ -73,8 +73,14 @@ impl ObserveTerminal for NativeObserveTerminal {
         fence: &'a FenceCapture,
     ) -> BoxFut<'a, Result<Option<Terminal>, ObserveError>> {
         Box::pin(async move {
+            let recorded_terminal = source
+                .terminal_context
+                .as_ref()
+                .and_then(|context| context.get("gobby_terminal_id"))
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok());
             self.terminals
-                .release_for_chat(source.id, source.project_id, fence)
+                .release_for_chat(source.id, source.project_id, recorded_terminal, fence)
                 .await
                 .map_err(|_| unavailable())
         })

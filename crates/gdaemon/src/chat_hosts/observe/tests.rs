@@ -573,7 +573,14 @@ fn serial_db_continue_requires_the_lease_that_released_the_terminal() -> Result<
         let caller = confined();
         let source = SOURCE.to_string();
         let project = PROJECT.to_string();
+        let context = json!({"parent_pid": 1234, "gobby_terminal_id": TRACKED});
         let client = f.pool.get().await?;
+        client
+            .execute(
+                "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+                &[&SOURCE, &context],
+            )
+            .await?;
         client
             .execute(
                 "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
@@ -611,7 +618,7 @@ fn serial_db_continue_requires_the_lease_that_released_the_terminal() -> Result<
             )
             .await?;
         assert_eq!(released.get::<_, String>(0), "exited");
-        assert_eq!(released.get::<_, Value>(1), json!({"parent_pid":1234}));
+        assert_eq!(released.get::<_, Value>(1), context);
         client
             .execute(
                 "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
@@ -638,7 +645,7 @@ fn serial_db_continue_requires_the_lease_that_released_the_terminal() -> Result<
             )
             .await?;
         assert_eq!(row.get::<_, String>(0), "terminal");
-        assert_eq!(row.get::<_, Value>(1), json!({"parent_pid":1234}));
+        assert_eq!(row.get::<_, Value>(1), context);
         drop(client);
         result(observe.release_source(&caller, &source).await)?;
         let retried = continuation(&source, &project, &source, Some(&source));

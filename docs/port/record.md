@@ -4704,6 +4704,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:CHAT-2 -->
+- Continuing a spawned agent session as chat requires the operator to stop the agent first. Native Observe refuses a terminal row with an `agent_run_id`, while Python stops the agent run before continuing.
 <!-- gport:end debt:CHAT-2 -->
 
 ### VOICE: Voice

@@ -387,6 +387,7 @@ impl SessionTerminals {
         &self,
         session_id: Uuid,
         project_id: Uuid,
+        recorded_terminal: Option<Uuid>,
         fence: &FenceCapture,
     ) -> Result<Option<Terminal>, DomainError> {
         let Some(host) = &self.host else {
@@ -409,29 +410,16 @@ impl SessionTerminals {
         {
             return Ok(None);
         }
-        let row =
-            self.pool
-                .transaction(None, async |tx| -> Result<_, RepositoryError> {
-                    let id = match tracked {
-                        Some(id) => id,
-                        None => {
-                            let Some(settled) = tx.query_opt(
-                        "SELECT id FROM terminals WHERE session_id = $1 AND project_id = $2
-                         AND machine_id = $3 AND state = 'exited' AND backend = 'native'
-                         AND agent_run_id IS NULL ORDER BY updated_at DESC, id DESC LIMIT 1",
-                        &[&session_id, &project_id, &machine],
-                    ).await? else {
-                        return Ok(None);
-                    };
-                            settled
-                                .try_get(0)
-                                .map_err(gobby_core::postgres_pool::TransactionError::from)?
-                        }
-                    };
-                    repository::get(tx, id).await
-                })
-                .await
-                .map_err(DomainError::internal)?;
+        // If nothing is tracked, only the row named by the source can prove a
+        // prior release. An older exited row may predate an untracked resume.
+        let Some(id) = tracked.or(recorded_terminal) else {
+            return Ok(None);
+        };
+        let row = self
+            .pool
+            .transaction(None, async |tx| repository::get(tx, id).await)
+            .await
+            .map_err(DomainError::internal)?;
         let Some(row) = row.filter(|row| settled_chat_owner(row, session_id, project_id, machine))
         else {
             return Ok(None);
