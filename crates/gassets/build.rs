@@ -90,11 +90,13 @@ fn watch_git_inputs(workspace: &Path, asset_root: &Path) -> io::Result<()> {
 }
 
 fn watch_ignore_inputs(workspace: &Path, asset_root: &Path) -> io::Result<()> {
-    // The bundle directory watch covers nested ignore files.
+    // The bundle directory and Git index watches cover nested and staged ignore files.
+    // A new unstaged ancestor .gitignore, info/exclude, or external ignore file
+    // outside the bundle waits for another watched change.
     for ancestor in asset_root.ancestors().skip(1) {
-        watch(&workspace.join(ancestor).join(".gitignore"))?;
+        watch_optional(&workspace.join(ancestor).join(".gitignore"))?;
     }
-    watch(&git_path(workspace, "info/exclude")?)?;
+    watch_optional(&git_path(workspace, "info/exclude")?)?;
 
     let config = git(
         workspace,
@@ -130,15 +132,23 @@ fn watch_ignore_inputs(workspace: &Path, asset_root: &Path) -> io::Result<()> {
                     .map(|home| PathBuf::from(home).join(".config"))
             });
         if let Some(config_home) = config_home {
-            watch(&config_home.join("git/ignore"))?;
+            watch_optional(&config_home.join("git/ignore"))?;
         }
     } else {
         require_git_success(&excludes)?;
         let path = str::from_utf8(&excludes.stdout).map_err(io::Error::other)?;
         let path = path.trim_end_matches('\0');
         if !path.is_empty() {
-            watch(&workspace.join(path))?;
+            watch_optional(&workspace.join(path))?;
         }
+    }
+    Ok(())
+}
+
+fn watch_optional(path: &Path) -> io::Result<()> {
+    // Cargo treats missing watched paths as dirty on every build.
+    if path.try_exists()? {
+        watch(path)?;
     }
     Ok(())
 }
