@@ -263,8 +263,14 @@ pub async fn register_local_session_in(
     }
 }
 
+const WEB_CHAT_BOOTSTRAP_PREFIX: &str = "web-chat-bootstrap:";
+
 pub fn web_chat_bootstrap_id() -> String {
-    format!("web-chat-bootstrap:{}", Uuid::new_v4())
+    format!("{WEB_CHAT_BOOTSTRAP_PREFIX}{}", Uuid::new_v4())
+}
+
+pub fn is_web_chat_bootstrap_id(id: &str) -> bool {
+    id.starts_with(WEB_CHAT_BOOTSTRAP_PREFIX)
 }
 
 /// Run a registration's whole transaction once more when its session row went while it waited

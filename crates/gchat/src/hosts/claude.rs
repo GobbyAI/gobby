@@ -36,7 +36,7 @@ mod tests;
 use delivery::Delivery;
 use hooks::{Staged, Turn};
 use ports::{ClaudePort, PreparedModel};
-use process::{Process, failure, permission_mode};
+use process::{Process, StartError, failure, permission_mode};
 
 /// Together they stay below the time the router gives an interrupt.
 const INTERRUPT_LIMIT: Duration = Duration::from_secs(2);
@@ -248,12 +248,32 @@ impl Chat {
         if let Some(mode) = mode {
             launch.permission_mode = mode;
         }
-        // Only this wait ends with a stop. Once the CLI starts, its process has an owner.
-        let inputs = self.unless_stopped(self.port.process(&self.target, &launch));
-        let inputs = inputs.await.and_then(Result::ok).ok_or(internal)?;
-        let prepared = inputs.model.clone();
-        let control = hooks::control(Arc::downgrade(self));
-        let process = Process::start(inputs, &self.target, &launch, control).await?;
+        let (process, prepared) = match self.start_process(&launch).await {
+            Ok(started) => started,
+            Err(StartError::ResumeUnconfirmed(error)) => {
+                let history = self
+                    .port
+                    .history(&self.target, launch.source_session_id.as_deref());
+                let history = self.unless_stopped(history).await.ok_or(internal)?;
+                let LaunchHistory::Loaded(messages) = &history else {
+                    return Err(error);
+                };
+                if context::history_text(messages).is_none_or(|text| !self.port.deliverable(&text))
+                {
+                    return Err(error);
+                }
+                launch.provider_resume_id = None;
+                let started = self
+                    .start_process(&launch)
+                    .await
+                    .map_err(StartError::into_stream)?;
+                let mut state = self.state();
+                state.resume = None;
+                state.history = history;
+                started
+            }
+            Err(error) => return Err(error.into_stream()),
+        };
         let process = Arc::new(process);
         {
             let mut state = self.state();
@@ -267,6 +287,23 @@ impl Chat {
             return Err(internal);
         }
         Ok(process)
+    }
+
+    async fn start_process(
+        self: &Arc<Self>,
+        launch: &ProviderLaunch,
+    ) -> Result<(Process, Option<PreparedModel>), StartError> {
+        let internal = || StartError::Failed(TurnStreamError::Internal);
+        let inputs = self.unless_stopped(self.port.process(&self.target, launch));
+        let inputs = inputs.await.and_then(Result::ok).ok_or_else(internal)?;
+        if self.is_stopped() {
+            return Err(internal());
+        }
+        // Once the CLI starts, this call owns it through initialization and any teardown.
+        let prepared = inputs.model.clone();
+        let control = hooks::control(Arc::downgrade(self));
+        let process = Process::start(inputs, &self.target, launch, control).await?;
+        Ok((process, prepared))
     }
 
     /// End the process, if there is one. A call that is cut short can be repeated. The caller

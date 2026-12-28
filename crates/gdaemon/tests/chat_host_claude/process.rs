@@ -3,9 +3,12 @@ use std::ffi::OsString;
 use std::os::unix::fs::symlink;
 
 use gobby_ai::llm::endpoint_prepare::{CREDENTIAL, MODEL_NAME, REMOVED, SELECTOR, UNKNOWN};
+use gobby_chat::hosts::ProviderHost;
+use gobby_chat::hosts::claude::Host;
 use gobby_chat::hosts::claude::ports::{ClaudePort, ClaudeProcess};
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use gobby_chat::ws_config::ChatMode;
+use gobby_chat::ws_turn::TurnRequest;
 use gobby_core::acp::ChildEnvironment;
 use gobby_daemon::chat_hosts::claude::{NO_CLI, NO_ENDPOINT_KEY, NO_FOLDER, NO_GMCP};
 use serde_json::json;
@@ -474,6 +477,8 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         "session-credentials",
         "capability_signing_key",
         ".capability_signing_key-staging",
+        "gcode-runtime",
+        "runtime/managed-executions",
     ] {
         let path = files.at("other-gobby-home").join(protected);
         for (name, entries) in [
@@ -490,10 +495,52 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         }
     }
     policy["extra_read_paths"] = json!([files.at("other-gobby-home/bootstrap.yaml")]);
-    launch.sandbox.policy = SandboxPolicy::Enabled(policy);
-    assert!(files.refusal(&launch).await.is_some());
+    let denied = ProviderLaunch {
+        sandbox: SandboxSnapshot {
+            policy_hash: launch.sandbox.policy_hash.clone(),
+            policy: SandboxPolicy::Enabled(policy),
+        },
+        ..files.launch()
+    };
+    assert!(files.refusal(&denied).await.is_some());
+    fs::write(files.at("bin/claude"), SETTINGS_CHILD)?;
+    let request = TurnRequest {
+        target: files.target.clone(),
+        request_id: "sandbox-start".into(),
+        message_id: None,
+        provider: None,
+        model: None,
+        content: String::new(),
+        content_blocks: vec![],
+        pending: None,
+        live_config: None,
+        injected_context: None,
+    };
+    let host = Host::new(Arc::new(files.port));
+    host.start(&request, launch)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    host.stop(&request.target)
+        .await
+        .map_err(anyhow::Error::msg)?;
     Ok(())
 }
+
+/// Only initializes when the real host passes its checked native settings document.
+const SETTINGS_CHILD: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ] || [ "$1" = "-v" ]; then
+    printf '%s\n' '2.1.0 (Claude Code)'
+    exit 0
+fi
+while [ "$#" -ge 2 ] && [ "$1" != "--settings" ]; do shift; done
+case "$2" in *'"enabled":true'*) ;; *) exit 1 ;; esac
+IFS= read -r frame || exit 1
+id=${frame#*\"request_id\":\"}
+id=${id%%\"*}
+case "$id" in ''|*[!a-zA-Z0-9_]*) exit 1 ;; esac
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+while IFS= read -r frame; do :; done
+"#;
 
 #[tokio::test]
 async fn configured_endpoint_is_checked_again_for_each_process() -> Result<()> {

@@ -6,6 +6,7 @@ use gobby_chat::ws_turn::TurnIdentity;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::chat_launch::{load_launch_history, resolve_sandbox_snapshot};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 #[tokio::test]
 async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() -> Result<()> {
@@ -26,6 +27,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
         session_id: "32000000-0000-4000-8000-000000000002".into(),
     };
     let source = "32000000-0000-4000-8000-000000000004";
+    let machine = Uuid::parse_str("32000000-0000-4000-8000-000000000006")?;
     let client = pool.get().await?;
     client
         .batch_execute(
@@ -43,7 +45,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
               '32000000-0000-4000-8000-000000000006', 'claude', '32000000-0000-4000-8000-000000000003', 'web_chat', 'active');",
         )
         .await?;
-    let empty = load_launch_history(&pool, &target, None).await;
+    let empty = load_launch_history(&pool, machine, &target, None).await;
 
     client
         .execute(
@@ -62,7 +64,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
             &[&source],
         )
         .await?;
-    let own_history = load_launch_history(&pool, &target, None).await;
+    let own_history = load_launch_history(&pool, machine, &target, None).await;
 
     // Both conversations have readable history. A guarded source request
     // must also finish while PostgreSQL would block any history read.
@@ -74,7 +76,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
         .await?;
     let source_result = tokio::time::timeout(
         Duration::from_secs(2),
-        load_launch_history(&pool, &target, Some(source)),
+        load_launch_history(&pool, machine, &target, Some(source)),
     )
     .await?;
     assert!(matches!(source_result, LaunchHistory::Unreadable));
@@ -83,14 +85,14 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
     let mut foreign = target.clone();
     foreign.project_id = "32000000-0000-4000-8000-000000000099".into();
     assert!(!matches!(
-        load_launch_history(&pool, &foreign, None).await,
+        load_launch_history(&pool, machine, &foreign, None).await,
         LaunchHistory::Loaded(_)
     ));
     owner
         .batch_execute("ALTER TABLE session_variables RENAME TO fixture_unreadable_variables")
         .await?;
     assert!(matches!(
-        load_launch_history(&pool, &target, None).await,
+        load_launch_history(&pool, machine, &target, None).await,
         LaunchHistory::Unreadable
     ));
     owner
@@ -104,7 +106,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
             &[&target.session_id],
         )
         .await?;
-    let cleared = load_launch_history(&pool, &target, None).await;
+    let cleared = load_launch_history(&pool, machine, &target, None).await;
     client
         .execute(
             "DELETE FROM session_variables WHERE session_id = $1::text::uuid",
@@ -115,7 +117,7 @@ async fn chat_launch_history_pages_own_text_and_refuses_source_substitution() ->
         .batch_execute("ALTER TABLE chat_messages RENAME TO fixture_unreadable_history")
         .await?;
     assert!(matches!(
-        load_launch_history(&pool, &target, None).await,
+        load_launch_history(&pool, machine, &target, None).await,
         LaunchHistory::Unreadable
     ));
     owner

@@ -1,9 +1,10 @@
 use std::{path::PathBuf, sync::Arc};
 
 use gobby_ai::{AiState, llm::endpoint_prepare};
+use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy};
 use gobby_chat::hosts::ports::{HostPorts, StoredChat};
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
-use gobby_chat::ws_turn::TurnIdentity;
+use gobby_chat::ws_turn::{TurnIdentity, TurnRequest};
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -12,13 +13,15 @@ use gobby_sessions::approval_policy::{
     normalize_approved_tool_keys, normalize_stored_approval_key,
 };
 use gobby_sessions::chat_rows;
-use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES};
+use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES, session_ref};
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::register::is_web_chat_bootstrap_id;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::context_route::{self, ChatOwner, UNAVAILABLE};
+use crate::chat_launch::{load_launch_history, web_chat_sandbox};
 
 pub(super) struct StoredPorts {
     pool: Arc<Pool>,
@@ -26,6 +29,7 @@ pub(super) struct StoredPorts {
     config: watch::Receiver<ConfigEpoch>,
     status: StatusSink,
     ai: Option<Arc<AiState>>,
+    launch_ports: (u16, u16),
 }
 
 impl StoredPorts {
@@ -35,6 +39,7 @@ impl StoredPorts {
         config: watch::Receiver<ConfigEpoch>,
         status: StatusSink,
         ai: Option<Arc<AiState>>,
+        launch_ports: (u16, u16),
     ) -> Self {
         Self {
             pool,
@@ -42,6 +47,7 @@ impl StoredPorts {
             config,
             status,
             ai,
+            launch_ports,
         }
     }
 
@@ -191,6 +197,102 @@ impl HostPorts for StoredPorts {
             self.read_chat(session)
                 .await
                 .map_err(|_| UNAVAILABLE.into())
+        })
+    }
+
+    fn launch<'a>(
+        &'a self,
+        provider: &'a str,
+        request: &'a TurnRequest,
+        row: &'a StoredChat,
+    ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
+        Box::pin(async move {
+            if request.target != row.target
+                || !matches!(provider, "claude" | "codex" | "droid" | "grok")
+            {
+                return Err(UNAVAILABLE.into());
+            }
+            let owner = ChatOwner::from_turn(&request.target, self.machine).ok_or(UNAVAILABLE)?;
+            let sandbox = web_chat_sandbox(&self.config.borrow())?;
+            let (stored, cleared, cwd) = self
+                .pool
+                .transaction(None, async |tx| {
+                    let Some((stored, cleared)) =
+                        chat_rows::read_for_prepare(tx, owner.session, owner.project)
+                            .await?
+                            .filter(|(stored, _)| {
+                                stored.machine_id == owner.machine
+                                    && stored.status.as_deref() != Some("deleted")
+                                    && stored.source == provider
+                            })
+                    else {
+                        return Ok(None);
+                    };
+                    let root = project_root(tx, &stored).await?;
+                    Ok(root.map(|cwd| (stored, cleared, cwd)))
+                })
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .ok_or(UNAVAILABLE)?;
+            let workspace_generation =
+                u64::try_from(stored.workspace_generation).map_err(|_| UNAVAILABLE)?;
+            if workspace_generation != row.config.workspace_generation
+                || row.project_root.as_ref() != Some(&cwd)
+                || !cwd.is_absolute()
+                || !cwd.is_dir()
+                || stored
+                    .sandbox_policy_hash
+                    .as_deref()
+                    .filter(|hash| !hash.is_empty())
+                    .is_some_and(|hash| hash != sandbox.policy_hash)
+                || (stored.sandbox_enabled == Some(true)
+                    && matches!(sandbox.policy, SandboxPolicy::Disabled))
+            {
+                return Err(UNAVAILABLE.into());
+            }
+            let provider_resume_id = (!cleared
+                && !stored.external_id.trim().is_empty()
+                && !is_web_chat_bootstrap_id(&stored.external_id))
+            .then(|| stored.external_id.clone());
+            let history = if cleared || provider_resume_id.is_some() {
+                LaunchHistory::None
+            } else {
+                load_launch_history(&self.pool, owner.machine, &row.target, None).await
+            };
+            let stored_mode = stored
+                .chat_mode
+                .as_deref()
+                .and_then(ChatMode::parse)
+                .unwrap_or_default();
+            let permission_mode = [
+                stored_mode,
+                row.config.mode,
+                request
+                    .live_config
+                    .as_ref()
+                    .map_or(stored_mode, |config| config.mode),
+            ]
+            .into_iter()
+            .min_by_key(|mode| mode.level())
+            .unwrap_or_default();
+            let session_ref = Some(session_ref(&stored));
+            let (daemon_port, websocket_port) = self.launch_ports;
+            Ok(ProviderLaunch {
+                cwd,
+                workspace_generation,
+                model: request.model.clone().or(stored.model),
+                reasoning_effort: None,
+                permission_mode,
+                sandbox,
+                daemon_port,
+                websocket_port,
+                provider_resume_id,
+                session_ref,
+                source_session_id: None,
+                history,
+                system_prompt_override: None,
+                agy_hook_proof: None,
+            })
         })
     }
 

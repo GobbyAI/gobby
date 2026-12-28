@@ -268,6 +268,45 @@ pub(crate) async fn validate_destination(
     Ok(peers)
 }
 
+/// Check the configured origin for this CLI start. The CLI would otherwise resolve its
+/// own HTTP peer, so give it a checked literal. HTTPS keeps the configured TLS name.
+pub(crate) async fn configured_model_cli_base(base: &str) -> Result<String, TransportError> {
+    let mut destination =
+        Destination::configured_model(base).ok_or_else(|| other(REFUSED_DESTINATION))?;
+    let named_http = !destination.origin.https && matches!(&destination.origin.host, Host::Name(_));
+    if named_http
+        && matches!(&destination.origin.host, Host::Name(name) if gobby_core::loopback::is_localhost(name))
+    {
+        destination.origin.host = Host::Ip(gobby_core::loopback::LOCALHOST_DIAL_ADDR);
+    }
+    let peers = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        validate_destination(&destination, &SystemResolver),
+    )
+    .await
+    .map_err(|_| connect(RESOLVE_FAILED))??;
+    if !named_http {
+        return Ok(base.to_owned());
+    }
+    let peer = peers
+        .iter()
+        .find(|peer| peer.ip().to_canonical().is_ipv4())
+        .or_else(|| peers.first())
+        .ok_or_else(|| connect(RESOLVE_FAILED))?;
+    let uri: Uri = base.parse().map_err(|_| other(REFUSED_DESTINATION))?;
+    let mut parts = uri.into_parts();
+    let literal = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+    parts.authority = Some(
+        literal
+            .to_string()
+            .parse()
+            .map_err(|_| other(REFUSED_PEER))?,
+    );
+    Uri::from_parts(parts)
+        .map(|uri| uri.to_string())
+        .map_err(|_| other(REFUSED_DESTINATION))
+}
+
 /// The granted, closable HTTP/1.1 transport.
 pub struct AiHttpTransport {
     destinations: Vec<Destination>,

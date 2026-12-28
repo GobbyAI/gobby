@@ -1,5 +1,5 @@
 //! The daemon's port of the Claude chat host. Rows with a database run on an isolated hub;
-//! no row starts a process.
+//! the native start witness uses a local fixture CLI.
 
 #[path = "chat_host_claude/endpoint.rs"]
 mod endpoint;
@@ -26,6 +26,7 @@ use gobby_chat::ws_turn::TurnIdentity;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::chat_hosts::claude::ClaudeChatPort;
+use gobby_daemon::nodes::agents::sandbox::chat::ChatSandbox;
 use gobby_daemon::sessions_ports::PoolContextOverridesRead;
 use gobby_daemon::sessions_windows::AiModelWindows;
 use gobby_test_support::database::RunDatabase;
@@ -68,6 +69,12 @@ fn port(root: &Path, pool: Arc<Pool>, machine_id: Uuid) -> ClaudeChatPort {
         status: Arc::new(|_| {}),
         machine_id,
         gobby_home: root.join("other-gobby-home"),
+        sandbox: Arc::new(ChatSandbox {
+            home: root.join("home"),
+            gobby_home: root.join("other-gobby-home"),
+            build_root: root.canonicalize().expect("fixture root exists"),
+            credential_authority_roots: Vec::new(),
+        }),
         ambient: BTreeMap::from([("PATH".into(), path), ("HOME".into(), home)]),
         windows: Arc::new(AiModelWindows::new(pool.clone(), None)),
         overrides: Arc::new(PoolContextOverridesRead::new(pool)),

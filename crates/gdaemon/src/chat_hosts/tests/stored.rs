@@ -2,6 +2,7 @@ use gobby_chat::hosts::launch::{LaunchHistory, SandboxPolicy};
 use gobby_chat::hosts::ports::HostPorts;
 use gobby_chat::ws_config::ChatMode;
 use gobby_chat::ws_turn::TurnRequest;
+use gobby_core::bootstrap::{DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT};
 use gobby_core::family::ConfigEpoch;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -10,7 +11,14 @@ use super::*;
 use crate::chat_hosts::stored::StoredPorts;
 
 fn ports(pool: Arc<Pool>, config: watch::Receiver<ConfigEpoch>) -> StoredPorts {
-    StoredPorts::new(pool, MACHINE, config, Arc::new(|_| {}), None)
+    StoredPorts::new(
+        pool,
+        MACHINE,
+        config,
+        Arc::new(|_| {}),
+        None,
+        (DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT),
+    )
 }
 
 pub(super) fn unpublished(pool: Arc<Pool>) -> StoredPorts {

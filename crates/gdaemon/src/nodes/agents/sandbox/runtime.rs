@@ -341,7 +341,10 @@ pub fn prepare_launch_with(
 
 /// Creates the run's directories, each private to the daemon user.
 #[cfg(unix)]
-fn create_run_directories(layout: &caches::RunLayout, assets: &Path) -> Result<(), SandboxError> {
+pub(super) fn create_run_directories(
+    layout: &caches::RunLayout,
+    assets: &Path,
+) -> Result<(), SandboxError> {
     let cargo_home = layout.cargo_home();
     let dirs = [
         layout.root.as_path(),

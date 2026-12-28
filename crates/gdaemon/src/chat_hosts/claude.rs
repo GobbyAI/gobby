@@ -14,6 +14,8 @@ use gobby_chat::hosts::claude::ports::{
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy};
 use gobby_chat::ws_turn::TurnIdentity;
 use gobby_core::acp::ChildEnvironment;
+#[cfg(unix)]
+use gobby_core::acp::{SandboxOptions, SandboxRequest};
 use gobby_core::config::context_delivery::page_room;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -32,9 +34,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::context_route::{self, ChatOwner};
+use crate::ai_transport::configured_model_cli_base;
 use crate::chat_launch::load_launch_history;
 use crate::nodes::agents::executable::find_on_path;
 use crate::nodes::agents::provider_env::allowed_ambient;
+#[cfg(unix)]
+use crate::nodes::agents::sandbox::chat::ChatSandbox;
 
 pub const NO_CLI: &str = "The Claude CLI was not found";
 pub const NO_GMCP: &str = "The managed gmcp helper was not found";
@@ -42,7 +47,7 @@ pub const NO_FOLDER: &str = "The chat's working directory is not an existing abs
 /// Given to the CLI as the key of an endpoint without one, so that it does not use the user's
 /// own sign-in there. It is no secret.
 pub const NO_ENDPOINT_KEY: &str = "gobby-endpoint-without-key";
-pub const SANDBOX: &str = "Claude chats cannot start with an enabled sandbox yet";
+pub const SANDBOX: &str = "Claude chat sandbox policy is unavailable";
 pub const NO_LEASE: &str = "The daemon does not hold its write lease";
 pub const QUEUE_UNREADABLE: &str = "The chat's waiting context could not be read";
 pub const QUEUE_CHANGED: &str = "The chat's waiting context changed meanwhile";
@@ -59,12 +64,19 @@ pub struct ClaudeChatPort {
     pub machine_id: Uuid,
     /// The daemon's own Gobby home. It holds the managed gmcp helper.
     pub gobby_home: PathBuf,
+    #[cfg(unix)]
+    pub sandbox: Arc<ChatSandbox>,
     /// The daemon's environment. Only listed names reach the CLI.
     pub ambient: BTreeMap<String, String>,
     pub windows: Arc<dyn ModelWindows>,
     pub overrides: Arc<dyn ContextOverridesRead>,
     /// Prepares the model of a generation endpoint and observes its context limit.
     pub ai: Arc<AiState>,
+}
+
+struct EndpointLaunch {
+    endpoint: endpoint_prepare::PreparedEndpoint,
+    child_base: String,
 }
 
 /// Every refusal is a fixed text, so neither a log nor the caller gets a path or an entry.
@@ -193,10 +205,7 @@ impl ClaudeChatPort {
 
     /// The CLI's variables from the daemon. On an endpoint it gets that endpoint's address and
     /// key, and nothing of the daemon's own provider settings or sign-in.
-    fn environment(
-        &self,
-        endpoint: Option<&endpoint_prepare::PreparedEndpoint>,
-    ) -> BTreeMap<String, String> {
+    fn environment(&self, endpoint: Option<&EndpointLaunch>) -> BTreeMap<String, String> {
         let provider = if endpoint.is_some() { "" } else { "claude" };
         let mut env = allowed_ambient(provider, &self.ambient);
         // A relative entry would be looked up in the chat's folder.
@@ -213,9 +222,9 @@ impl ClaudeChatPort {
         if let Some(value) = self.ambient.get(own).filter(|value| !value.is_empty()) {
             env.insert(own.into(), value.clone());
         }
-        if let Some(endpoint) = endpoint {
-            let key = endpoint.key.as_deref().unwrap_or(NO_ENDPOINT_KEY);
-            env.insert("ANTHROPIC_BASE_URL".into(), endpoint.api_base.clone());
+        if let Some(launch) = endpoint {
+            let key = launch.endpoint.key.as_deref().unwrap_or(NO_ENDPOINT_KEY);
+            env.insert("ANTHROPIC_BASE_URL".into(), launch.child_base.clone());
             env.insert("ANTHROPIC_AUTH_TOKEN".into(), key.into());
         }
         env
@@ -227,9 +236,6 @@ impl ClaudeChatPort {
         target: &TurnIdentity,
         launch: &ProviderLaunch,
     ) -> Result<ClaudeProcess, &'static str> {
-        if !matches!(launch.sandbox.policy, SandboxPolicy::Disabled) {
-            return Err(SANDBOX);
-        }
         if !launch.cwd.is_absolute() || !launch.cwd.is_dir() {
             return Err(NO_FOLDER);
         }
@@ -266,16 +272,64 @@ impl ClaudeChatPort {
         launch: &ProviderLaunch,
     ) -> Result<ClaudeProcess, &'static str> {
         let mut inputs = self.inputs(target, launch)?;
-        let Some(model) = launch.model.as_deref() else {
+        if let Some(model) = launch.model.as_deref() {
+            let (model, endpoint) = self.prepared(target, model).await?;
+            inputs.model = Some(model);
+            if let Some(endpoint) = &endpoint {
+                inputs.parent_env = child(self.environment(Some(endpoint)));
+            }
+        } else {
             self.store_route(target, None).await;
-            return Ok(inputs);
-        };
-        let (model, endpoint) = self.prepared(target, model).await?;
-        inputs.model = Some(model);
-        if endpoint.is_some() {
-            inputs.parent_env = child(self.environment(endpoint.as_ref()));
+        }
+        if let SandboxPolicy::Enabled(policy) = &launch.sandbox.policy {
+            #[cfg(unix)]
+            self.prepare_sandbox(&mut inputs, launch, policy).await?;
+            #[cfg(not(unix))]
+            {
+                let _ = policy;
+                return Err(SANDBOX);
+            }
         }
         Ok(inputs)
+    }
+
+    #[cfg(unix)]
+    async fn prepare_sandbox(
+        &self,
+        inputs: &mut ClaudeProcess,
+        launch: &ProviderLaunch,
+        policy: &Value,
+    ) -> Result<(), &'static str> {
+        let mut env = inputs.parent_env.clone();
+        env.extend(inputs.env_overrides.clone());
+        env.extend(inputs.required_env.clone());
+        let request = SandboxRequest {
+            options: SandboxOptions {
+                policy: policy.clone(),
+                run_id: None,
+            },
+            provider: "claude".into(),
+            workspace: launch.cwd.clone(),
+            prompt_file: None,
+            daemon_port: launch.daemon_port,
+            websocket_port: launch.websocket_port,
+            api_base: None,
+            argv: vec![inputs.cli_path.clone().into()],
+            env,
+        };
+        let sandbox = self.sandbox.clone();
+        let native = tokio::task::spawn_blocking(move || sandbox.claude_settings(request))
+            .await
+            .map_err(|_| SANDBOX)?
+            .map_err(|_| SANDBOX)?;
+        if let Some(native) = native {
+            inputs.settings = Some(native.path);
+            inputs.sandbox_lists = Some(native.lists);
+            inputs.sandbox_prepare = Some(native.prepare);
+        } else {
+            inputs.sandbox_prepare = Some(self.sandbox.prepare());
+        }
+        Ok(())
     }
 
     /// Makes a model available and stores where it runs. A failure leaves the stored route
@@ -284,7 +338,7 @@ impl ClaudeChatPort {
         &self,
         target: &TurnIdentity,
         model: &str,
-    ) -> Result<(PreparedModel, Option<endpoint_prepare::PreparedEndpoint>), &'static str> {
+    ) -> Result<(PreparedModel, Option<EndpointLaunch>), &'static str> {
         let Some(endpoint) = endpoint_prepare::prepare(&self.ai, model).await? else {
             self.store_route(target, None).await;
             let plain = PreparedModel {
@@ -293,6 +347,9 @@ impl ClaudeChatPort {
             };
             return Ok((plain, None));
         };
+        let child_base = configured_model_cli_base(&endpoint.api_base)
+            .await
+            .map_err(|_| endpoint_prepare::ADDRESS)?;
         let mut observed = None;
         if let (Some(route), Some(service)) = (&endpoint.route, self.ai.local_context()) {
             service.refresh(route.clone()).await;
@@ -310,7 +367,13 @@ impl ClaudeChatPort {
                 limit: limit.and_then(|limit| u64::try_from(limit).ok()),
             }),
         };
-        Ok((prepared, Some(endpoint)))
+        Ok((
+            prepared,
+            Some(EndpointLaunch {
+                endpoint,
+                child_base,
+            }),
+        ))
     }
 
     /// Stores the local route and its observation, or removes both. The chat runs without them,
@@ -512,7 +575,12 @@ impl ClaudePort for ClaudeChatPort {
         target: &'a TurnIdentity,
         source_session_id: Option<&'a str>,
     ) -> BoxFut<'a, LaunchHistory> {
-        Box::pin(load_launch_history(&self.pool, target, source_session_id))
+        Box::pin(load_launch_history(
+            &self.pool,
+            self.machine_id,
+            target,
+            source_session_id,
+        ))
     }
 
     fn deliverable(&self, text: &str) -> bool {
