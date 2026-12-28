@@ -312,7 +312,10 @@ mod tests {
 
         let mut selected: Vec<_> = PRODUCTION_NATIVE_TOOLS
             .iter()
-            .filter(|key| matches!(key.server.as_str(), "gobby-tasks" | "gobby-tasks-ops"))
+            .filter(|key| {
+                matches!(key.server.as_str(), "gobby-tasks" | "gobby-tasks-ops")
+                    || (key.server == "gobby-hub" && key.tool == "list_cross_project_tasks")
+            })
             .map(|key| format!("{}:{}", key.server, key.tool))
             .collect();
         selected.sort_unstable();
