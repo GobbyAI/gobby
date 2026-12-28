@@ -336,7 +336,7 @@ pub fn prepare_launch_with(
             .chain(&resolved.deny_write_paths)
             .map(PathBuf::from)
             .collect(),
-        run_socket_root: None,
+        run_socket_root: caches::native_cargo_grants(inputs, &layout).0,
     };
     preflight(&launch, &inputs.workspace)?;
     Ok(launch)

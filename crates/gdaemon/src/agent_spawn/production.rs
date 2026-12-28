@@ -447,8 +447,13 @@ impl SpawnIo for HostIo {
 /// `record_run_socket_root`: the child session carries the socket root this launch was granted.
 /// A launch without one withdraws an earlier root. `None` when the write fails, so the launch
 /// is refused.
-async fn record_socket_root(_pool: &Pool, _child: Uuid, _root: Option<&str>) -> Option<()> {
-    Some(())
+async fn record_socket_root(pool: &Pool, child: Uuid, root: Option<&str>) -> Option<()> {
+    gobby_sessions::variables::set_srt_run_socket_root(pool, child, root)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(session_id = %child, %error, "Run socket root not recorded; launch refused");
+        })
+        .ok()
 }
 
 #[cfg(test)]
