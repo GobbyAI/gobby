@@ -9,17 +9,19 @@
 
 use std::time::{Duration, Instant};
 
+use gobby_core::process_identity::process_birth_identity;
 use gobby_daemon::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
-    AgentSession, GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_MACHINE_ID,
-    SEED_PROJECT_ID, seed_project,
+    AgentSession, GatewayHarness, HarnessOptions, NATIVE_EXTERNAL_FIXTURE, POLICY_PROBE_BOOTSTRAP,
+    SEED_MACHINE_ID, SEED_PROJECT_ID, seed_project, seed_recording_server,
 };
 use crate::mcp_gw2_agent::{
-    CALL_PATH, Counts, MARKS, Mark, NOTHING, OPEN_ERRORS, OTHER_PROJECT, assert_blocked, cancel,
-    counts, events, mark, poll_fixture, post, sessions_with_variables, stored_state, with,
+    CALL_PATH, Counts, MARKS, Mark, NOTHING, OPEN_ERRORS, OTHER_PROJECT, assert_blocked,
+    assert_completed, call as call_recording, cancel, counts, events, mark, poll_fixture, post,
+    sessions_with_variables, stored_state, with,
 };
 use crate::mcp_gw2_harness::create_rule;
 
@@ -34,6 +36,87 @@ const OTHER_TASK: &str = "7e000000-0000-4000-8000-000000000b02";
 const TASK_REF: &str = "#1";
 const NATIVE_HITS: &str = "fixture_native_gateway_hits";
 const NATIVE_PROJECT: &str = "fixture_native_gateway_project";
+
+#[test]
+fn serve_owns_the_external_mcp_dispatch_only_on_explicit_admission() {
+    for (native_tools, proxied_dispatches) in [(&[][..], 1), (&[NATIVE_EXTERNAL_FIXTURE][..], 0)] {
+        let harness = external_harness(native_tools);
+        let agent = harness.agent_session(SEED_PROJECT_ID);
+        let before = mark(&harness);
+        assert_completed(
+            &call_recording(&harness, &agent, "reply", "daemon-owned fixture"),
+            "daemon-owned fixture",
+        );
+        assert_eq!(events(&harness, &before, "op").len(), 1, "one policy pass");
+        assert_eq!(
+            events(&harness, &before, "dispatch").len(),
+            proxied_dispatches,
+            "the worker dispatches only without explicit native admission",
+        );
+        let pid = harness.recording_server_pid();
+        let child = process_birth_identity(pid).expect("the server stays alive for reuse");
+        drop(harness);
+        assert!(
+            poll_fixture(Instant::now() + Duration::from_secs(5), || {
+                (process_birth_identity(pid).as_ref() != Some(&child)).then_some(())
+            })
+            .is_some(),
+            "the daemon shut down the stdio child",
+        );
+    }
+}
+
+fn external_harness(native_tools: &[&str]) -> GatewayHarness {
+    GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
+                seed_recording_server(context)
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        native_tools,
+    )
+}
+
+#[test]
+fn serve_external_mcp_scopes_cancellation_before_and_after_send() {
+    let harness = external_harness(&[NATIVE_EXTERNAL_FIXTURE]);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let other = harness.agent_session(SEED_PROJECT_ID);
+    let before = mark(&harness);
+    assert_eq!(
+        cancel(&harness, &agent, "before-send"),
+        (200, json!({"cancelled": true})),
+    );
+    let (_, reply) = call_recording(&harness, &agent, "before-send", "do not send");
+    assert_eq!(reply["error_code"], "CANCELLED", "{reply}");
+    assert_eq!(counts(&harness, &before), NOTHING);
+
+    let (reply, own_cancel) = std::thread::scope(|scope| {
+        let held = harness.hold_recording_tool();
+        let running = scope.spawn(|| call_recording(&harness, &agent, "running", "hold"));
+        poll_fixture(Instant::now() + Duration::from_secs(5), || {
+            (!harness.recorded_calls().is_empty()).then_some(())
+        })
+        .expect("the child received the call");
+        assert_eq!(
+            cancel(&harness, &other, "running"),
+            (200, json!({"cancelled": true})),
+        );
+        assert!(
+            !running.is_finished(),
+            "another session cannot cancel this call"
+        );
+        let own_cancel = cancel(&harness, &agent, "running");
+        drop(held);
+        (running.join().expect("the call answers"), own_cancel)
+    });
+    assert_eq!(own_cancel, (200, json!({"cancelled": true})));
+    assert_eq!(reply.1["error_code"], "CANCELLED", "{reply:?}");
+}
 
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;

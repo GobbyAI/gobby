@@ -32,6 +32,7 @@ const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const RUNNER_TEST: &str = "mcp_gw2_harness::lists_tools_from_a_seeded_stdio_server";
 /// The echo fixture stdio server every harness seeds unless told not to.
 pub const FIXTURE_NAME: &str = "fixture-echo";
+pub const NATIVE_EXTERNAL_FIXTURE: &str = "native-external-fixture";
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
 /// The project and machine the seed's operator key and runtime rows use.
 pub const SEED_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000e2e";
@@ -716,6 +717,13 @@ impl GatewayHarness {
     /// The daemon's Gobby home, which is also its `HOME`.
     pub fn gobby_home(&self) -> PathBuf {
         self.daemon.home().join("home")
+    }
+
+    pub fn recording_server_pid(&self) -> u32 {
+        fs::read_to_string(recording_dir(&self.gobby_home()).join("pid"))
+            .expect("the recording server wrote its PID")
+            .parse()
+            .expect("the recorded PID is numeric")
     }
 
     /// Seeds one project named `name` under a fresh id, as the contract recorder seeds a
@@ -1627,6 +1635,7 @@ pub fn seed_recording_server(context: &SeedContext<'_>) -> Result<(), String> {
 
 /// Serves the recording server over stdio from `dir`, until its client closes standard input.
 fn run_recording_server(dir: &Path) -> ! {
+    fs::write(dir.join("pid"), std::process::id().to_string()).expect("record the server PID");
     let mut replies = std::io::stderr();
     let worker = parent_id();
     for line in std::io::stdin().lock().lines() {
@@ -1702,7 +1711,7 @@ fn run_rust_daemon() -> ! {
     let native_tools: Vec<ToolKey> = std::env::var(NATIVE_TOOLS_VARIABLE)
         .unwrap_or_default()
         .split(',')
-        .filter(|key| !key.is_empty())
+        .filter(|key| !key.is_empty() && *key != NATIVE_EXTERNAL_FIXTURE)
         .map(|key| {
             let (server, tool) = key.split_once(':').expect("a server:tool key");
             ToolKey::new(server, tool)
