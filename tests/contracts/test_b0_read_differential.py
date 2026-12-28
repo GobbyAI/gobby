@@ -7,21 +7,25 @@ import os
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
-from shutil import copyfile
 from typing import Any, cast
 
 import pytest
 
 from scripts.parity_waivers import cite_waiver, load_waivers
-from tests.contracts import pilot_family, pilot_replay, recorder_v3
+from tests.contracts import pilot_family, pilot_replay
 
 FIXTURES = Path(__file__).with_name("fixtures") / "b0_read"
 DETAIL_CASE = "tasks_http_get_uuid"
 RELAY_COUNTS = {"default": (1, 0), "proxy": (1, 0), "compare": (1, 1), "native": (0, 1)}
 OBSERVATION_TEST = "tasks_read::tasks_differential_observations"
 OBSERVATION_PREFIX = "B0-READ observations "
+CONFINEMENT_CASES = {
+    "tasks.http-detail.foreign-object": "tasks_http_get_browser_cross_project",
+    "tasks.http-comments.foreign-object": "tasks_http_comments_list_browser_cross_project",
+    "tasks.http-dependencies.foreign-root": "tasks_http_dependencies_foreign_browser_root",
+    "tasks.http-dependencies.foreign-branch": "tasks_http_dependencies_foreign_browser_branch",
+}
 
 
 @dataclass(frozen=True)
@@ -160,12 +164,7 @@ def test_each_b0_read_has_isolated_dual_replay() -> None:
         assert not pilot_family.has_recorded_delta(case), name
 
     waivers = load_waivers(FIXTURES / "parity-waivers.json", surfaces=expected)
-    assert set(waivers) == {
-        "tasks.http-detail.foreign-object",
-        "tasks.http-comments.foreign-object",
-        "tasks.http-dependencies.foreign-root",
-        "tasks.http-dependencies.foreign-branch",
-    }
+    assert waivers.keys() == CONFINEMENT_CASES.keys()
 
 
 def test_b0_read_activation_profile_names_the_owned_rows() -> None:
@@ -197,50 +196,21 @@ def test_b0_read_replay_preserves_database_and_proxy_authority(
         assert observed.compare_matched == (mode == "compare"), label
 
 
-def _confinement_variants() -> dict[str, dict[str, Any]]:
-    vectors = json.loads((FIXTURES / "confinement.json").read_text(encoding="utf-8"))
-    return {variant["waiver"]: variant for variant in vectors}
-
-
-@pytest.mark.parametrize("waiver_id", tuple(_confinement_variants()))
+@pytest.mark.parametrize("waiver_id", tuple(CONFINEMENT_CASES))
 def test_b0_read_replays_approved_confinement_difference(
-    waiver_id: str, tmp_path: Path, replay_suite: Path, monkeypatch: pytest.MonkeyPatch
+    waiver_id: str, tmp_path: Path, replay_suite: Path
 ) -> None:
-    variant = _confinement_variants()[waiver_id]
-    case = _case(variant["source"])
+    path = pilot_family.V3_DIR / f"{CONFINEMENT_CASES[waiver_id]}.json"
+    case = cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
+    assert case["waiver"] == waiver_id
     request = case["request"]
-    request["path"] += variant.get("path_suffix", "")
-    case["waiver"] = waiver_id
     waivers = load_waivers(FIXTURES / "parity-waivers.json", surfaces=_owned_keys())
     waiver = cite_waiver(
         waivers, waiver_id, kind="http", method=request["method"], path=request["path"]
     )
-    case["ledger_key"] = waiver.surface
+    assert case["ledger_key"] == waiver.surface
     response = case["response"]
-    native = {**response, "status": 404, "body": {"detail": "Not Found"}}
-    if "python_blocker" in variant:
-        native = response.copy()
-        blockers = [*response["body"]["blockers"], variant["python_blocker"]]
-        response = {**response, "body": {**response["body"], "blockers": blockers}}
-        case["normalizers"] = {"/response/body/blockers": {"name": "unordered", "key": "title"}}
-        response["body"]["blockers"].sort(key=lambda blocker: blocker["title"])
-    elif "python_body" in variant:
-        response = {**response, "body": variant["python_body"]}
-    case["response"] = response
-    case["native_response"] = native
-
-    if "seed" in variant:
-        seed_dir = tmp_path / "seeds"
-        seed_dir.mkdir()
-        for step in case["seed"]:
-            if "sql" in step:
-                copyfile(recorder_v3.SEED_DIR / step["sql"], seed_dir / step["sql"])
-        copyfile(FIXTURES / variant["seed"], seed_dir / variant["seed"])
-        case["seed"].append({"sql": variant["seed"]})
-        monkeypatch.setattr(recorder_v3, "SEED_DIR", seed_dir)
-        monkeypatch.setattr(
-            recorder_v3, "apply_seed", partial(recorder_v3.apply_seed, seed_dir=seed_dir)
-        )
+    native = case["native_response"]
 
     observations = _isolated_observations(case, scratch=tmp_path, suite=replay_suite)
     assert observations.keys() == RELAY_COUNTS.keys()
