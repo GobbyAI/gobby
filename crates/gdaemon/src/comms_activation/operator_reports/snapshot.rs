@@ -95,7 +95,10 @@ impl ReportData {
         snapshot.insert("gaps".into(), Value::Object(gaps));
         let load = match self.breaching_load() {
             Some(load) => {
-                json!({"load": dumps(&Json::from(&json!([load, self.threshold])), PYTHON)?})
+                let claim = dumps(&Json::from(&json!([load, self.threshold])), PYTHON).map_err(
+                    |error| anyhow::anyhow!("cannot encode report load claim: {error:?}"),
+                )?;
+                json!({"load": claim})
             }
             None => json!({}),
         };
@@ -160,7 +163,8 @@ fn row_snapshot(section: Section, row: &Value) -> anyhow::Result<String> {
     if matches!(section, Section::Worktrees) {
         body.remove("change_at");
     }
-    Ok(dumps(&Json::from(&Value::Object(body)), CANONICAL)?)
+    dumps(&Json::from(&Value::Object(body)), CANONICAL)
+        .map_err(|error| anyhow::anyhow!("cannot encode report snapshot row: {error:?}"))
 }
 
 fn row_key(row: &Value, encoded: &str) -> String {
