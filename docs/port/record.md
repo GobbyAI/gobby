@@ -3264,10 +3264,10 @@ after the cut. The task-detail case reuses the existing browser recording.
 - D84 and B0-READ H1 approve four confined HTTP differences. Native detail,
   comments, and dependencies return the shared 404 for a foreign task. Native
   dependencies rooted in the caller's project omit foreign branches. The
-  [isolated cases](../../tests/contracts/fixtures/b0_read/confinement.json) cite
-  the [shadow waiver manifest](../../tests/contracts/fixtures/b0_read/parity-waivers.json).
-  The activation commit adds the live citations and entries when it flips the
-  corresponding routes.
+  [public v3 cases](../../tests/contracts/v3/) cite the
+  [shadow waiver manifest](../../tests/contracts/fixtures/b0_read/parity-waivers.json)
+  in the differential test. The
+  [live waiver manifest](../contracts/parity-waivers.json) names the four case files.
 - An attestation record answers its stored `created_at` text, where Python parses
   the body and writes UTC as `Z`. Only a hand-written body that stores `+00:00`
   differs: every writer stores `TaskAttestation.model_dump_json()`, which writes
