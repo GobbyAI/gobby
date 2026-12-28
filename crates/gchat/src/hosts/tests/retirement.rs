@@ -4,19 +4,9 @@ use crate::lifecycle::{
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
 use crate::ws_config::ConfigTarget;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{TimeDelta, Utc};
 use serde_json::Map;
 use tokio::time::{Instant, timeout};
-
-// Tests-first signatures. The RED changes no production entry points and adds
-// no cleanup behavior. Move these operations to the runtime in the GREEN.
-impl ChatRuntime {
-    async fn sweep_idle(&self, _: DateTime<Utc>) {}
-
-    fn close_intake(&self) {}
-
-    async fn shutdown_chats(&self, _: Instant, _: bool) {}
-}
 
 struct Ends {
     fake: Arc<Fake>,

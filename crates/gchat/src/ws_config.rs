@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Weak};
 
+use chrono::{DateTime, Utc};
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{WsClaim, WsConnection, WsFrame, WsHandlerError, WsSchedule};
 use gobby_core::route_family::BoxFut;
@@ -74,6 +75,7 @@ pub struct PendingChatConfig {
     pub worktree_path: Option<String>,
     session_id: Option<String>,
     pub(crate) reset_plan_target: Option<TurnIdentity>,
+    pub(crate) updated_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,10 +345,13 @@ impl ChatRuntime {
         conversation: LiveConversation,
         config: LiveConfig,
     ) {
-        self.state()
-            .conversations
-            .entry(id)
-            .or_insert((conversation, config));
+        let mut state = self.state();
+        if !*state.intake_closed.borrow() {
+            state
+                .conversations
+                .entry(id)
+                .or_insert((conversation, config));
+        }
     }
 
     pub fn pending_configuration(&self, conversation_id: &str) -> Option<PendingChatConfig> {
@@ -461,6 +466,7 @@ impl ChatRuntime {
                 } else {
                     pending.mode = Some(mode.as_str().into());
                     pending.reset_plan_target = None;
+                    pending.updated_at = Some(Utc::now());
                     self.state()
                         .pending_configuration
                         .insert(id.into(), pending);
@@ -610,6 +616,7 @@ impl ChatRuntime {
                 let mut state = runtime.state();
                 if live.is_some() {
                     state.conversations.remove(&id);
+                    state.retirement_events.remove(&id);
                     state.provider_modes.remove(&id);
                     state.tool_contexts.remove(&id);
                     if state.unsettled_modes.remove(&id) {
@@ -622,6 +629,7 @@ impl ChatRuntime {
                         .connections
                         .retain(|_, binding| binding.conversation_id != id);
                 }
+                pending.updated_at = Some(Utc::now());
                 state.pending_configuration.insert(id.clone(), pending);
             }
             Ok::<_, ConfigError>(guard)

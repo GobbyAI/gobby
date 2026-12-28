@@ -22,6 +22,7 @@ use crate::turn_storage::{TurnMetadata, TurnStore, WriteResult};
 use crate::ws_config::{ConfigTarget, LiveConfig, PendingChatConfig};
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, ChatState, LiveConversation, caller_permits};
 use crate::ws_lifecycle::{LIFECYCLE_DEADLINE, live_provider};
+use crate::ws_retirement::INTAKE_CLOSED;
 
 mod cleanup;
 mod preparation;
@@ -301,6 +302,9 @@ impl ChatRuntime {
     ) -> Result<(), WsHandlerError> {
         let sender = connection.sender.as_ref();
         let request_id = field(frame, "request_id").unwrap_or_default();
+        if self.intake_is_closed() {
+            return error(sender, request_id, INTAKE_CLOSED).await;
+        }
         let provider = field(frame, "provider");
         if provider.is_none() && frame.get("provider").is_some_and(|value| !value.is_null()) {
             return error(sender, request_id, "Invalid provider").await;
@@ -554,6 +558,9 @@ impl ChatRuntime {
             lifecycle.evaluate(LifecycleEvent::SessionStart, data).await;
         }
         let mut state = self.state();
+        if *state.intake_closed.borrow() {
+            return Err(INTAKE_CLOSED.into());
+        }
         let token = Arc::new(());
         let hooks = TurnHooks::new(
             self.shared_state(),
@@ -584,6 +591,7 @@ impl ChatRuntime {
             }
             request.injected_context = Some(carryover);
         }
+        state.retirement_events.remove(&id);
         state.conversations.insert(
             id.clone(),
             (
@@ -781,7 +789,21 @@ impl ChatRuntime {
 
     /// Cancels the turn, then stops the session's speech whether or not a turn ran.
     pub(crate) async fn interrupt(&self, target: &TurnIdentity) -> Result<bool, String> {
-        let cancelled = self.cancel_turn(target, Cancellation::Interrupted).await;
+        self.cancel_with_speech(target, Cancellation::Interrupted)
+            .await
+    }
+
+    pub(crate) async fn shutdown_turn(&self, target: &TurnIdentity) -> Result<bool, String> {
+        self.cancel_with_speech(target, Cancellation::Shutdown)
+            .await
+    }
+
+    async fn cancel_with_speech(
+        &self,
+        target: &TurnIdentity,
+        reason: Cancellation,
+    ) -> Result<bool, String> {
+        let cancelled = self.cancel_turn(target, reason).await;
         if let Some(speech) = &self.speech {
             speech.stop(&target.session_id).await;
         }

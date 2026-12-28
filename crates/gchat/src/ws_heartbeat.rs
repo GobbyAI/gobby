@@ -54,7 +54,9 @@ pub struct LiveConversation {
 
 #[derive(Default)]
 pub(crate) struct ChatState {
+    pub(crate) intake_closed: tokio::sync::watch::Sender<bool>,
     pub(crate) conversations: HashMap<String, (LiveConversation, LiveConfig)>,
+    pub(crate) retirement_events: HashMap<String, TurnIdentity>,
     pub(crate) continuation_sources: HashMap<String, String>,
     pub(crate) continuation_contexts: HashMap<TurnIdentity, String>,
     pub(crate) pending_configuration: HashMap<String, PendingChatConfig>,

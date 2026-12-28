@@ -102,7 +102,12 @@ impl ChatRuntime {
         let owner = delivery.owner();
         let (mut ended, receiver) = oneshot::channel();
         let target = &request.target;
-        if let Err(message) = self.supersede_running(host.as_ref(), target, owner).await {
+        let superseded = if self.intake_is_closed() {
+            Err(INTAKE_CLOSED.into())
+        } else {
+            self.supersede_running(host.as_ref(), target, owner).await
+        };
+        if let Err(message) = superseded {
             let result =
                 preparation_error(delivery.sender.as_ref(), &request, owner, &message).await;
             let _ = ended.send(result);
@@ -116,17 +121,31 @@ impl ChatRuntime {
         let (cancellation, mut interrupted) = watch::channel(None);
         let (completion, finished) = watch::channel(None);
         let token = Arc::new(());
-        self.state().pending_turns.insert(
-            target.conversation_id.clone(),
-            PendingTurn {
-                owner,
-                target: target.clone(),
-                token: token.clone(),
-                cancellation,
-                finished,
-                host: host.clone(),
-            },
-        );
+        let intake = {
+            let mut state = self.state();
+            if *state.intake_closed.borrow() {
+                None
+            } else {
+                state.pending_turns.insert(
+                    target.conversation_id.clone(),
+                    PendingTurn {
+                        owner,
+                        target: target.clone(),
+                        token: token.clone(),
+                        cancellation,
+                        finished,
+                        host: host.clone(),
+                    },
+                );
+                Some(state.intake_closed.subscribe())
+            }
+        };
+        let Some(mut intake) = intake else {
+            let result =
+                preparation_error(delivery.sender.as_ref(), &request, owner, INTAKE_CLOSED).await;
+            let _ = ended.send(result);
+            return receiver;
+        };
         tokio::spawn(async move {
             let target = request.target.clone();
             let selection = host.preparation_selection(&target);
@@ -149,6 +168,7 @@ impl ChatRuntime {
                 {
                     let _guard = tokio::select! {
                         biased;
+                        _ = intake.changed() => break,
                         _ = interrupted.changed() => break,
                         () = ended.closed(), if abandoned => break,
                         guard = lock.clone().lock_owned() => guard,
@@ -169,9 +189,11 @@ impl ChatRuntime {
                         .as_ref()
                         .and_then(|pending| pending.mode.as_deref().and_then(ChatMode::parse));
                     if let Some(mode) = mode {
-                        let saved = runtime
-                            .persist_turn_mode(&caller, &target.session_id, mode)
-                            .await;
+                        let saved = tokio::select! {
+                            biased;
+                            _ = intake.changed() => break,
+                            saved = runtime.persist_turn_mode(&caller, &target.session_id, mode) => saved,
+                        };
                         if interrupted.borrow().is_some() || (abandoned && ended.is_closed()) {
                             break;
                         }
@@ -187,6 +209,7 @@ impl ChatRuntime {
                 }
                 let prepared = tokio::select! {
                     biased;
+                    _ = intake.changed() => None,
                     _ = interrupted.changed() => None,
                     () = ended.closed(), if abandoned => None,
                     result = prepare(host.as_ref(), &request, owner, launched, effort.as_deref()) => Some(result),
@@ -203,6 +226,7 @@ impl ChatRuntime {
                 }
                 let guard = tokio::select! {
                     biased;
+                    _ = intake.changed() => break,
                     _ = interrupted.changed() => break,
                     () = ended.closed(), if abandoned => break,
                     guard = lock.clone().lock_owned() => guard,
@@ -243,28 +267,36 @@ impl ChatRuntime {
                         }
                     }
                 }
-                let mut ended = Some(ended);
+                let mut launch_end = Some(ended);
                 let outcome = match prepared {
                     Ok(mut prepared) => {
                         prepared.saved_mode = saved_mode;
-                        runtime
-                            .launch_selected_turn(
+                        tokio::select! {
+                            biased;
+                            _ = intake.changed() => None,
+                            result = runtime.launch_selected_turn(
                                 &host,
                                 request.clone(),
                                 &delivery,
                                 effort.as_deref(),
                                 prepared,
-                                &mut ended,
-                            )
-                            .await
+                                &mut launch_end,
+                            ) => Some(result),
+                        }
                     }
-                    Err(message) => Err(message),
+                    Err(message) => Some(Err(message)),
+                };
+                let Some(outcome) =
+                    outcome.filter(|result| result.is_ok() || !runtime.intake_is_closed())
+                else {
+                    ended = launch_end.expect("unpublished turn retains completion sender");
+                    break;
                 };
                 if let Err(message) = outcome {
                     let result =
                         preparation_error(delivery.sender.as_ref(), &request, owner, &message)
                             .await;
-                    if let Some(ended) = ended {
+                    if let Some(ended) = launch_end {
                         let _ = ended.send(result);
                     }
                 }
@@ -277,8 +309,17 @@ impl ChatRuntime {
                     runtime.pending_configuration(id) != request.pending
                         || runtime.live_configuration(id) != request.live_config
                 });
+            // The shutdown owner stops an existing live provider after SessionEnd.
+            // Unpublished providers still belong to preparation cleanup.
+            let shutting_down_live = reopen().is_some_and(|runtime| {
+                runtime.intake_is_closed()
+                    && runtime.conversation(id).is_some_and(|live| {
+                        live.project_id == target.project_id && live.session_id == target.session_id
+                    })
+            });
             let cleanup = match cleanup_failure {
                 Some(message) => Err(message),
+                None if shutting_down_live => Ok(()),
                 None => {
                     host.cancel_preparation(
                         &target,
@@ -299,7 +340,7 @@ impl ChatRuntime {
                 let result =
                     preparation_error(delivery.sender.as_ref(), &request, owner, message).await;
                 let _ = ended.send(result);
-            } else {
+            } else if !*intake.borrow() {
                 let frame = json!({
                     "type": "chat_stream", "request_id": request.request_id,
                     "conversation_id": target.conversation_id,

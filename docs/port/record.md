@@ -4712,6 +4712,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:CHAT-2 -->
+- December 28, 2026. Josh approved two deliberate differences from Python. A web chat keeps an explicitly chosen Plan mode after 30 idle minutes until the user changes it. The 30-minute idle sweep leaves a running answer alone.
 - Continuing a spawned agent session as chat requires the operator to stop the agent first. Native Observe refuses a terminal row with an `agent_run_id`, while Python stops the agent run before continuing.
 - Native `clear_chat` also clears stored conversations without a live provider. History removal, attachment binding, and the session marker and status commit together. A database failure returns an error and preserves the chat, where Python warns and acknowledges. After commit, the existing attachment cleanup removes files inside the files home. Repeating clear retries retained attachment rows. Remote files run in Node mode without a native serve pool, and the front door forwards WebSockets to the hub (`gcore/src/bootstrap/run_mode.rs`, `gdaemon/src/serve/start.rs`).
 <!-- gport:end debt:CHAT-2 -->
