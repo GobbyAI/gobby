@@ -433,6 +433,7 @@ fn restart_transcript_owner(rig: &Rig, telegram: &TelegramLoopback) -> Result<Co
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: vec![root.clone()],
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&api_root, writer)
@@ -493,6 +494,7 @@ async fn rig_with_channel(attach: bool) -> Result<(Rig, TelegramLoopback, Uuid)>
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
