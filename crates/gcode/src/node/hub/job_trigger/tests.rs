@@ -467,7 +467,8 @@ fn a_failed_graph_cleanup_is_one_warning_and_keeps_the_index() {
 /// The deletion reaches the batch through the queue alone.
 #[test]
 fn a_failed_graph_cleanup_in_a_drain_is_one_warning() {
-    let warning = run_cleanup_and_capture_warning(&["src/lib.rs"], &["src/gone.rs"], &["src/lib.rs"]);
+    let warning =
+        run_cleanup_and_capture_warning(&["src/lib.rs"], &["src/gone.rs"], &["src/lib.rs"]);
     assert_eq!(warning.lines().count(), 1, "{warning}");
 }
 

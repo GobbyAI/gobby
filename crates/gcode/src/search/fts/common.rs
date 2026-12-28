@@ -226,7 +226,7 @@ pub(super) fn push_path_filter(
 ) -> bool {
     let requires_post_filter = !paths.is_empty();
     let Some(prefixes) = path_like_prefixes(paths) else {
-        for path in paths
+        for _ in paths
             .iter()
             .filter(|path| glob_to_like_prefix(path).is_none())
         {
