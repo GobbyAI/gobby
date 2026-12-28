@@ -97,7 +97,7 @@ impl Signed {
             &request_key(&signature(payload)?),
             &MacFields {
                 operation,
-                method,
+                method: method.as_str(),
                 path,
                 query,
                 body,
@@ -199,7 +199,7 @@ fn request_mac_matches_pythons_vector() -> Result<()> {
             &request_key(&signature),
             &MacFields {
                 operation: &text(case, "operation")?,
-                method: &text(case, "method")?.parse()?,
+                method: &text(case, "method")?,
                 path: &text(case, "path")?,
                 query: &text(case, "query")?,
                 body: text(case, "body")?.as_bytes(),

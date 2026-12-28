@@ -70,6 +70,7 @@ serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 # which serde hides; the version yaml_serde already locks.
 libyaml-rs = "0.3.0"
 regex = "1"
+form_urlencoded = "1.2.2"
 toml = "1"
 thiserror = "2"
 

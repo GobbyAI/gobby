@@ -333,7 +333,7 @@ impl Capability {
             &request_key(&self.signature),
             &MacFields {
                 operation,
-                method,
+                method: method.as_str(),
                 path,
                 query: "",
                 body,
