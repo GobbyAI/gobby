@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::generations::{GenerationLock, promotion_refusal};
+use super::release::native::probe_native_version;
 use super::release::{
     ReleaseIdentity, open_regular, recheck_component_release, write_release_identity,
 };
@@ -99,17 +100,7 @@ fn swap_component_locked(
 
     check_component_stage(&bin_dir, directory, &source, staged)?;
     admit(&bin_dir, staged, request.hold_token)?;
-    for installed_input in [
-        native_bin_name(name),
-        format!(".{name}-release-identity.json"),
-        format!(".{name}-source-sha256"),
-    ] {
-        match fs::symlink_metadata(bin_dir.join(installed_input)) {
-            Ok(metadata) => require_owner_controlled(&metadata, false, 0o022)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
-        }
-    }
+    require_trusted_release_inputs(&bin_dir, name)?;
     let receipt = recheck_component_release(name, &source, &bin_dir, receipt, probe_version)
         .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
     check_component_stage(&bin_dir, directory, &source, staged)?;
@@ -197,6 +188,21 @@ fn require_owner_controlled(metadata: &fs::Metadata, directory: bool, mask: u32)
 #[cfg(not(unix))]
 fn require_owner_controlled(_: &fs::Metadata, _: bool, _: u32) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(super) fn require_trusted_release_inputs(bin_dir: &Path, name: &str) -> io::Result<()> {
+    for installed_input in [
+        native_bin_name(name),
+        format!(".{name}-release-identity.json"),
+        format!(".{name}-source-sha256"),
+    ] {
+        match fs::symlink_metadata(bin_dir.join(installed_input)) {
+            Ok(metadata) => require_owner_controlled(&metadata, false, 0o022)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -296,6 +302,7 @@ pub fn swap_staged(
     match PreparedSwap::new(request) {
         Ok(prepared) => swap_prepared(
             prepared,
+            ReleaseCheck::Skip,
             |_, name, staged| settle(name, staged),
             |_, _| Ok(()),
         ),
@@ -313,6 +320,7 @@ fn swap_with(
     match PreparedSwap::new(request) {
         Ok(prepared) => swap_prepared_with(
             prepared,
+            ReleaseCheck::Skip,
             |_, name, staged| settle(name, staged),
             |_, _| Ok(()),
             rename,
@@ -322,13 +330,21 @@ fn swap_with(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ReleaseCheck {
+    Skip,
+    Workspace,
+}
+
 pub(super) fn swap_prepared(
     prepared: PreparedSwap<'_>,
+    release_check: ReleaseCheck,
     settle: impl FnMut(&Path, &str, &StagedCandidate) -> io::Result<()>,
     finish: impl FnOnce(&Path, bool) -> io::Result<()>,
 ) -> SwapReport {
     swap_prepared_with(
         prepared,
+        release_check,
         settle,
         finish,
         |from, to| fs::rename(from, to),
@@ -338,6 +354,7 @@ pub(super) fn swap_prepared(
 
 fn swap_prepared_with(
     prepared: PreparedSwap<'_>,
+    release_check: ReleaseCheck,
     mut settle: impl FnMut(&Path, &str, &StagedCandidate) -> io::Result<()>,
     finish: impl FnOnce(&Path, bool) -> io::Result<()>,
     mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
@@ -353,18 +370,24 @@ fn swap_prepared_with(
         Ok(progress) => progress,
         Err(cause) => return SwapReport::preparation_failed(cause),
     };
-    for (entry, _) in &ordered {
-        if let Err(cause) = admit(&bin_dir, entry.staged, hold_token) {
-            report.failure = Some(SwapFailure::Swap {
-                member: entry.staged.member,
-                cause,
-            });
-            return report;
+    let mut checked_receipts = Vec::with_capacity(ordered.len());
+    for (entry, source) in &ordered {
+        let result = admit(&bin_dir, entry.staged, hold_token)
+            .and_then(|()| checked_workspace_release(release_check, &bin_dir, source, entry));
+        match result {
+            Ok(receipt) => checked_receipts.push(receipt),
+            Err(cause) => {
+                report.failure = Some(SwapFailure::Swap {
+                    member: entry.staged.member,
+                    cause,
+                });
+                return report;
+            }
         }
     }
 
     let mut earlier_swap = None;
-    for (entry, source) in &ordered {
+    for ((entry, source), checked_receipt) in ordered.iter().zip(&checked_receipts) {
         let name = entry.staged.member;
         let result = admit(&bin_dir, entry.staged, hold_token)
             .and_then(|()| replace_binary(&bin_dir, name, source, &mut rename));
@@ -374,7 +397,7 @@ fn swap_prepared_with(
         }
         progress.promoted.push(name);
         progress.source_commits.push((name, entry.source_commit));
-        if let Some(receipt) = entry.receipt
+        if let Some(receipt) = checked_receipt.as_ref().or(entry.receipt)
             && let Err(error) = write_receipt(&bin_dir, name, receipt)
         {
             report.warnings.push(format!(
@@ -415,6 +438,22 @@ fn swap_prepared_with(
     }
     report.promoted = std::mem::take(&mut progress.promoted);
     report
+}
+
+fn checked_workspace_release(
+    check: ReleaseCheck,
+    bin_dir: &Path,
+    source: &Path,
+    entry: &SwapMember<'_>,
+) -> io::Result<Option<ReleaseIdentity>> {
+    let (ReleaseCheck::Workspace, Some(receipt)) = (check, entry.receipt) else {
+        return Ok(None);
+    };
+    let name = entry.staged.member;
+    require_trusted_release_inputs(bin_dir, name)?;
+    recheck_component_release(name, source, bin_dir, receipt.clone(), probe_native_version)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
 }
 
 type OrderedMembers<'a> = Vec<(&'a SwapMember<'a>, PathBuf)>;

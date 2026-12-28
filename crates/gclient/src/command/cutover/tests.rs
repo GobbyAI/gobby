@@ -7,13 +7,10 @@ use gobby_core::installed_set::promotion::release::native::probe_native_version;
 use gobby_core::installed_set::promotion::release::{
     check_binary_release, write_release_identity, ReleaseIdentity,
 };
-use gobby_core::installed_set::promotion::stage::{stage_candidate, StageRequest, StagedCandidate};
-use gobby_core::installed_set::promotion::stamps::WorkspaceRequest;
-use gobby_core::installed_set::promotion::swap::{SwapMember, SwapRequest};
 use gobby_core::installed_set::{validate_identity, Identity, SET_MEMBERS};
 use serde_json::json;
 
-use super::promote::workspace;
+use super::promote::{workspace, AdmittedMember, WorkspacePromotion};
 
 const VERSION: &str = "1.2.3";
 const SOURCE: &str = "workspace:fixture-source";
@@ -22,8 +19,7 @@ struct Fixture {
     _root: tempfile::TempDir,
     bin: PathBuf,
     identity: Identity,
-    stages: Vec<StagedCandidate>,
-    receipts: Vec<ReleaseIdentity>,
+    members: [(PathBuf, ReleaseIdentity); SET_MEMBERS.len()],
 }
 
 impl Fixture {
@@ -36,45 +32,29 @@ impl Fixture {
             "latest_checksum": "latest", "latest_version": 2, "runner_protocol": 3,
         }))
         .expect("fixture schema identity is valid");
-        let (stages, receipts) = SET_MEMBERS
-            .into_iter()
-            .map(|name| {
-                let candidate = root.path().join(name);
-                executable(&candidate, name, "candidate");
-                let receipt = check_binary_release(
-                    name,
-                    &candidate,
-                    &bin,
-                    true,
-                    Some(SOURCE),
-                    probe_native_version,
-                    |_, _| false,
-                )
-                .expect("admit the stub build before installing an outgoing copy");
-                let stage = stage_candidate(
-                    StageRequest {
-                        member: name,
-                        source: &candidate,
-                        bin_dir: &bin,
-                        version: VERSION,
-                        allow_unstamped_ghook: false,
-                    },
-                    None,
-                    |_| Ok(()),
-                )
-                .expect("stage the fixture's candidate");
-                executable(&bin.join(name), name, "outgoing");
-                write_release_identity(&bin, name, &receipt)
-                    .expect("install the fixture's existing release receipt");
-                (stage, receipt)
-            })
-            .unzip();
+        let members = SET_MEMBERS.map(|name| {
+            let candidate = root.path().join(name);
+            executable(&candidate, name, "candidate");
+            let receipt = check_binary_release(
+                name,
+                &candidate,
+                &bin,
+                true,
+                Some(SOURCE),
+                probe_native_version,
+                |_, _| false,
+            )
+            .expect("admit the stub build before installing an outgoing copy");
+            executable(&bin.join(name), name, "outgoing");
+            write_release_identity(&bin, name, &receipt)
+                .expect("install the fixture's existing release receipt");
+            (candidate, receipt)
+        });
         Self {
             _root: root,
             bin,
             identity,
-            stages,
-            receipts,
+            members,
         }
     }
 
@@ -84,29 +64,22 @@ impl Fixture {
         stop: impl FnOnce() -> Result<(), String>,
         start: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        let members: Vec<_> = self
-            .stages
-            .iter()
-            .zip(&self.receipts)
-            .map(|(staged, receipt)| SwapMember {
-                staged,
-                receipt: Some(receipt),
-                source_commit: None,
-            })
-            .collect();
         workspace(
-            WorkspaceRequest {
-                swap: SwapRequest {
-                    bin_dir: &self.bin,
-                    members: &members,
-                    hold_token,
-                },
+            WorkspacePromotion {
+                bin_dir: &self.bin,
+                members: self
+                    .members
+                    .each_ref()
+                    .map(|(artifact, receipt)| AdmittedMember { artifact, receipt }),
                 identity: &self.identity,
+                hold_token,
+                signing_identity: None,
                 metadata: None,
             },
             stop,
             start,
         )
+        .map(drop)
     }
 
     fn member_bytes(&self) -> Vec<Vec<u8>> {
@@ -180,13 +153,10 @@ fn same_version_is_decided_under_the_lock() {
         },
     );
     assert!(
-        calls.borrow().contains(&"stop"),
-        "the installed release changed after admission"
-    );
-    assert!(
         matches!(result, Err(ref error) if error.contains("changed or unverified source under installed version")),
         "{result:?}"
     );
+    assert_eq!(calls.into_inner(), ["stop"]);
     assert_eq!(raced.member_bytes(), outgoing);
 }
 
