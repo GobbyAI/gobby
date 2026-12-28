@@ -155,7 +155,7 @@ pub async fn recover_approval_continuations(
                         entry_id: &entry_id,
                         state: Some("blocked"),
                         reason: Some("Pipeline approval could not be recovered"),
-                        kind: Some("pipeline-approval-recovery"),
+                        kind: Some("actionable"),
                         fingerprint: Some(&entry_id),
                         payload: Some(&payload),
                         ..Default::default()
