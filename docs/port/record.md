@@ -11753,3 +11753,11 @@ Native related-memory lookup requires the resolved dispatch project to match the
 - The host health block carries fixed failure names; the detail is in the daemon log. A terminal count that fails or takes longer than one second omits the block, because health clients give up after two.
 - The host is not upgraded in place. A new gterm binary takes effect once the old host has exited, as after a stop that drains the terminals.
 - The terminal turn observer stays off for viewers of an owned host until its own activation.
+
+### #27538 Native cleanup after the unhealthy-run sweep ends a run
+
+- After each pass the sweep hands every run it ended to the completion delivery, which tells the waiters and revokes the run's credentials. It then clears the run's attention entry and makes the six releases of a session end: worktrees, clone, dispatch mutex, spawn lease, step instances and sandbox. A run parked for a daemon stop, or one that its session end settled, loses only the attention entry. The sweep's step refuses to build without this cleanup. All of it is dormant with the sweep.
+- A failed step is logged and not repeated. A run without a child session is handed off, but its releases are skipped, because they are bound to that session; its leases expire.
+- A hand-off that is refused while the daemon stops has no retry of its own. It depends on the worker op `recovery.agent_run_reconciliation`, which revokes the credentials at the next daemon start. That op is skipped without an agent runner or after an earlier rotation error, and it runs only at a start. Whoever ports it keeps the revocation, and it needs a native owner before Gobby runs without Python.
+- The first pass of a daemon reaps the runners without an active run. It discovers them before it reads the active runs, so a run that starts in between keeps its runner; Python reads the runs first. A failed read or a lost lease reaps nothing.
+- A runner is signalled only when its settings or violation path lies under this home's `run/sandbox/<run id>` or `runtime/managed-executions/<run id>`, the daemon's user owns it, and its start time is still the one read at discovery. Python compares text and checks neither the owner nor the start time at discovery.

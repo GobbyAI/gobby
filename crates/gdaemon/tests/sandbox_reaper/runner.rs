@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gobby_core::process_identity::table;
 use gobby_daemon::nodes::agents::sandbox::runner_reap::{
-    RunnerWaits, reap_orphaned_runner_trees, reap_runner_tree,
+    RunnerWaits, discover_runners, reap_orphaned_runner_trees, reap_runner_tree,
 };
 use tempfile::TempDir;
 
@@ -213,8 +213,8 @@ fn orphaned_runners_are_reaped_and_active_ones_kept() -> TestResult {
     let mut orphan = Runner::srt(EXITS_ON_TERM, &[managed_log(home.path(), OTHER)])?;
 
     let signalled = reap_orphaned_runner_trees(
-        home.path(),
-        &BTreeSet::from([RUN.to_owned()]),
+        discover_runners(home.path()),
+        &BTreeSet::from([RUN.parse()?]),
         RunnerWaits::default(),
     );
 
