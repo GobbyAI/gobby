@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:4ae22d0900519e7c3ee5f3cb409248c3d2079aa5"
+    "head:13d2d79ce05ee26f7ba1ded7c078e9c1b1c70956"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -2038,6 +2038,16 @@
           "activation": "live",
           "machineExport": false,
           "default": 3
+        },
+        "communications.chat_stop_timeout_seconds": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Seconds a native chat command waits for a stopped turn to end"
         },
         "communications.enabled": {
           "type": "boolean",

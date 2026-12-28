@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:4ae22d0900519e7c3ee5f3cb409248c3d2079aa5"
+    "head:13d2d79ce05ee26f7ba1ded7c078e9c1b1c70956"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -298,6 +298,7 @@
         "communications": {
           "attachment_max_bytes": 65536,
           "auto_create_sessions": true,
+          "chat_stop_timeout_seconds": 30,
           "enabled": false,
           "operator_alert_channel": "",
           "webhook_base_url": "",
@@ -1495,6 +1496,7 @@
         "communications": {
           "attachment_max_bytes": 65536,
           "auto_create_sessions": true,
+          "chat_stop_timeout_seconds": 30,
           "enabled": false,
           "operator_alert_channel": "",
           "webhook_base_url": "",

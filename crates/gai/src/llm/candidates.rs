@@ -17,6 +17,8 @@ const ENDPOINT_PREFIX: &str = "endpoint:";
 const REMOVED_LOCAL_PREFIX: &str = "local:";
 /// Providers with a reasoning flag (agents/provider_capabilities.py:24-55).
 const REASONING_FLAG_PROVIDERS: [&str; 5] = ["claude", "codex", "droid", "grok", "agy"];
+/// The providers that run a chat (servers/websocket/chat/_session_binding.py).
+const CHAT_PROVIDERS: [&str; 5] = ["claude", "grok", "codex", "droid", "agy"];
 /// `FEATURE_CLI_PROVIDERS` (_image_routing.py:35).
 const IMAGE_CLI_PROVIDERS: [&str; 3] = ["agy", "droid", "grok"];
 /// `IMAGE_ELIGIBLE_PROTOCOLS` (_image_routing.py:36-38).
@@ -238,6 +240,34 @@ fn feature_candidate(value: &Value) -> Result<Entry, Option<String>> {
         candidate: format!("{provider}/{model}"),
         reasoning_effort,
     })
+}
+
+/// An entry of `chat.candidates` whose provider can run a chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatCandidate {
+    pub provider: String,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+}
+
+/// The usable entries of a `chat.candidates` value, in order. The first one is the default chat
+/// binding (`_first_configured_chat_binding`, servers/websocket/chat/_session_binding.py:28-48).
+/// An entry that does not parse, or whose provider runs no chat, is left out.
+pub fn chat_candidates(configured: &Value) -> Vec<ChatCandidate> {
+    let entries = configured.as_array().into_iter().flatten();
+    let usable = entries.filter_map(|entry| {
+        let entry = feature_candidate(entry).ok()?;
+        let (provider, model) = entry.candidate.split_once('/')?;
+        let provider = lower(strip(provider));
+        CHAT_PROVIDERS
+            .contains(&provider.as_str())
+            .then(|| ChatCandidate {
+                provider,
+                model: model.to_owned(),
+                reasoning_effort: entry.reasoning_effort.clone(),
+            })
+    });
+    usable.collect()
 }
 
 /// `_parse_feature_candidate_label` (feature_base.py:35-43).

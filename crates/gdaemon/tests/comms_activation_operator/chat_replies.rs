@@ -33,7 +33,7 @@ const RAW_ERROR: &str = "Blocked by rule: see /private/notes";
 
 /// Records what one turn sends and shows.
 #[derive(Default)]
-struct Comms {
+pub(super) struct Comms {
     /// The attached destination; `Err` is a failed lookup.
     attached: Mutex<Option<Result<String, ()>>>,
     looked_up: Mutex<Vec<(Uuid, Uuid)>>,
@@ -66,14 +66,14 @@ impl Comms {
         self.sent.lock().unwrap().clone()
     }
 
-    fn texts(&self) -> Vec<String> {
+    pub(super) fn texts(&self) -> Vec<String> {
         let sent = self.sent();
         let text = |sent: &Value| sent["content"].as_str().unwrap_or_default().to_owned();
         sent.iter().map(text).collect()
     }
 
     /// The seconds after `start` at which the bot was shown typing.
-    fn typed_at(&self, start: Instant) -> Vec<u64> {
+    pub(super) fn typed_at(&self, start: Instant) -> Vec<u64> {
         let typed = self.typed.lock().unwrap();
         typed.iter().map(|at| (*at - start).as_secs()).collect()
     }
@@ -156,7 +156,7 @@ impl ChatComms for Comms {
 
 /// Where a turn's message was written.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Place {
+pub(super) enum Place {
     Private,
     Group,
     Topic,
@@ -235,7 +235,7 @@ fn context_of(channel: ChannelConfig, message: CommsMessage, place: Place) -> Re
     }
 }
 
-fn context(place: Place, content: &str) -> ResponderContext {
+pub(super) fn context(place: Place, content: &str) -> ResponderContext {
     context_of(telegram(), row(place, content, None), place)
 }
 
@@ -318,6 +318,40 @@ async fn an_unfinished_reply_is_not_sent() {
     let finished = [chunk("This"), done()];
     assert_eq!(turn(&comms, Place::Private, &finished).await, Ok(()));
     assert_eq!(comms.texts(), ["This"]);
+}
+
+/// Nothing shows that a turn waits for an approval, which only the web chat can give. A turn
+/// that ends after such a wait with nothing to say tells the sender so once.
+#[tokio::test]
+async fn a_wait_for_approval_is_not_shown_and_never_ends_in_silence() {
+    const SECRET: &str = "synthetic-tool-argument";
+    let tool = json!({
+        "type": "tool_status", "status": "pending_approval", "tool_call_id": "c",
+        "tool_name": "t", "arguments": {"key": SECRET},
+    });
+    let plan = json!({
+        "type": "plan_pending_approval", "conversation_id": "c", "plan_content": SECRET,
+    });
+    let interrupted = json!({"type": "chat_stream", "done": true, "interrupted": true});
+    for place in [Place::Private, Place::Group, Place::Topic] {
+        for pending in [&tool, &plan] {
+            let comms = Arc::new(Comms::default());
+            let waiting = [chunk("Checking."), pending.clone()];
+            assert_eq!(turn(&comms, place, &waiting).await, Ok(()));
+            assert_eq!(comms.sent(), [] as [Value; 0], "{place:?}: {pending}");
+
+            let answered = [pending.clone(), chunk("The answer."), done()];
+            assert_eq!(turn(&comms, place, &answered).await, Ok(()));
+            assert_eq!(comms.texts(), ["The answer."], "{place:?}: {pending}");
+
+            for end in [interrupted.clone(), done()] {
+                let comms = Arc::new(Comms::default());
+                let frames = [pending.clone(), end, done()];
+                assert_eq!(turn(&comms, place, &frames).await, Ok(()));
+                assert_eq!(comms.texts(), [GROUP_ERROR], "{place:?}: {pending}");
+            }
+        }
+    }
 }
 
 #[tokio::test]

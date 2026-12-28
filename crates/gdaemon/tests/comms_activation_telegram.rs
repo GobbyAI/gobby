@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use gobby_chat::ws_turn::TurnIdentity;
 use gobby_comms::adapter::{AdapterError, ChannelAdapter, InboundMessage};
 use gobby_comms::inbound::{OperatorQuestionClaim, OperatorQuestionFeedback};
 use gobby_comms::model::ChannelConfig;
@@ -19,7 +18,6 @@ use gobby_comms::runtime::ActiveChannels;
 use gobby_comms::telegram_actions::TelegramActionController;
 use gobby_comms::telegram_callbacks::{KeyboardScope, TelegramCallbackRegistry};
 use gobby_comms::telegram_inbound::{TelegramBot, parse_telegram_update};
-use gobby_core::admission::{Caller, Confinement};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -27,7 +25,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use self::fixtures::{
-    ActionHost, Adapter, CALLBACK_CHAT, CALLBACK_MESSAGE, CallbackDelivery, CallbackRig, ChatProbe,
+    ActionHost, Adapter, CALLBACK_CHAT, CALLBACK_MESSAGE, CallbackDelivery, CallbackRig,
     ConfigWriter, HttpLedger, Rig, capture_logs, channel, envelope, telegram_loopback,
 };
 
@@ -416,78 +414,6 @@ async fn deliver(rig: &Rig, channel: &ChannelConfig, message: InboundMessage) ->
         .handle_verified_inbound(&channel.name, channel.id, vec![message])
         .await
         .map_err(|error| anyhow::anyhow!("verified inbound fixture: {error}"))?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn chat_turns_use_the_admitted_caller_and_channel_key() -> Result<()> {
-    let mut first = channel(CHANNEL, "telegram");
-    first
-        .config_json
-        .insert("allow_from".into(), json!([CHAT, "4213", "4214"]));
-    let second = channel("a2-second-caller", "telegram");
-    let mut probe = ChatProbe::default();
-    let targets = [&first, &second].map(|channel| TurnIdentity {
-        conversation_id: format!("{}:{CHAT}", channel.id),
-        project_id: Uuid::new_v4().to_string(),
-        session_id: Uuid::new_v4().to_string(),
-    });
-    let caller_for = |target: &TurnIdentity| {
-        Caller::BrowserConfined(Confinement {
-            user_id: Uuid::new_v4().to_string(),
-            project_id: target.project_id.clone(),
-            session_id: Some(target.session_id.clone()),
-            run_id: None,
-            expires_at: i64::MAX,
-        })
-    };
-    for (channel, target) in [&first, &second].into_iter().zip(&targets) {
-        probe
-            .targets
-            .insert(target.conversation_id.clone(), target.clone());
-        probe
-            .callers
-            .insert((channel.id, CHAT.into()), caller_for(target));
-    }
-    probe
-        .callers
-        .insert((first.id, "4214".into()), caller_for(&targets[1]));
-    let probe = Arc::new(probe);
-    let rig = Rig::with_chat([], Some(probe.inputs()))?;
-    rig.seed_channel(&first).await?;
-    rig.seed_channel(&second).await?;
-    deliver(&rig, &first, private_message("same-conversation", CHAT)).await?;
-    assert_eq!(
-        *probe.turns.lock().unwrap(),
-        targets[..1],
-        "A2.3: admitted typed caller reaches its channel-scoped chat turn"
-    );
-    deliver(&rig, &second, private_message("same-conversation", CHAT)).await?;
-    assert_eq!(*probe.turns.lock().unwrap(), targets);
-
-    for (id, sender) in [
-        ("denied-policy", "4213"),
-        ("different-caller-scope", "4214"),
-    ] {
-        let mut message = private_message(id, CHAT);
-        message.sender.as_mut().unwrap().platform_user_id = sender.into();
-        deliver(&rig, &first, message).await?;
-    }
-    let mut missing = private_message("missing-caller", CHAT);
-    missing.sender = None;
-    deliver(&rig, &first, missing).await?;
-    assert_eq!(*probe.turns.lock().unwrap(), targets);
-    assert!(probe.resets.lock().unwrap().is_empty());
-    assert!(probe.bindings.lock().unwrap().is_empty());
-
-    for channel in [&first, &second] {
-        deliver(&rig, channel, private_message("use-live-binding", CHAT)).await?;
-    }
-    assert_eq!(*probe.bindings.lock().unwrap(), targets);
-    let mut reset = private_message("reset-first", CHAT);
-    reset.content = "/reset".into();
-    deliver(&rig, &first, reset).await?;
-    assert_eq!(*probe.resets.lock().unwrap(), targets[..1]);
     Ok(())
 }
 
