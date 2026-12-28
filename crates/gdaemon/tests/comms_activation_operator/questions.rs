@@ -501,7 +501,7 @@ async fn registering() -> Result<Native> {
 }
 
 /// A message in the sender's own private chat.
-fn message_of(sender: i64, id: i64, text: &str) -> Value {
+pub(super) fn message_of(sender: i64, id: i64, text: &str) -> Value {
     json!({
         "update_id": id,
         "message": {

@@ -8,7 +8,9 @@ use gobby_core::family::websocket::{WsHandlerError, WsSender};
 
 use crate::ws_config::{ChatMode, ConfigTarget};
 use crate::ws_heartbeat::{ChatRuntime, caller_permits};
-use crate::ws_turn::{PROVIDERS, TurnEnd, TurnHost, TurnIdentity, TurnRequest, error};
+use crate::ws_turn::{
+    PROVIDERS, TurnDelivery, TurnEnd, TurnHost, TurnIdentity, TurnRequest, error,
+};
 
 const UNAVAILABLE: &str = "Chat target is unavailable";
 
@@ -58,7 +60,7 @@ impl ChatRuntime {
         }
         let id = turn.conversation_id.clone();
         let lock = self.configuration_lock(&ConfigTarget::Conversation(id.clone()));
-        let guard = lock.lock().await;
+        let guard = lock.clone().lock_owned().await;
         let target = match self.live_target(&id) {
             Some(target) => Some(target),
             None => match host.resolve(&id, None).await {
@@ -77,7 +79,7 @@ impl ChatRuntime {
         }) else {
             return refuse(UNAVAILABLE).await;
         };
-        if !self.pending_project_matches(&id, Some(&target.project_id)) {
+        if !self.pending_target_matches(&id, Some(&target)) {
             return refuse(UNAVAILABLE).await;
         }
         let request = TurnRequest {
@@ -92,13 +94,16 @@ impl ChatRuntime {
             live_config: self.live_configuration(&id),
             injected_context: None,
         };
-        let launched = self
-            .launch_turn(&host, id, request, Arc::clone(&sink), None)
+        let finished = self
+            .admit_preparation(
+                &host,
+                request,
+                TurnDelivery::new(sink, None),
+                caller,
+                None,
+                lock,
+            )
             .await;
-        let finished = match launched {
-            Ok(finished) => finished,
-            Err(message) => return refuse(&message).await,
-        };
         drop(guard);
         // Dropping `finished` with this future makes the turn's own task stop it.
         match finished.await {
@@ -143,18 +148,30 @@ impl ChatRuntime {
         let lock = self.configuration_lock(&ConfigTarget::Conversation(conversation_id.into()));
         let _guard = lock.lock().await;
         let live = self.live_target(conversation_id);
-        let session = match live.clone() {
+        let resolved = match live.clone() {
             Some(target) => Some(target),
             None => host
                 .resolve(conversation_id, None)
                 .await
                 .map_err(|_| UNAVAILABLE.to_owned())?,
-        }
-        .map(|target| target.session_id);
-        if !caller_permits(caller, Some(project_id), session.as_deref())
+        };
+        let session = resolved.as_ref().map(|target| target.session_id.as_str());
+        if !caller_permits(caller, Some(project_id), session)
             || live.as_ref().is_some_and(|target| {
                 !caller_permits(caller, Some(&target.project_id), Some(&target.session_id))
             })
+            || self
+                .pending_configuration(conversation_id)
+                .is_some_and(|pending| {
+                    pending.reset_plan_target.as_ref().is_some_and(|target| {
+                        Some(target) != resolved.as_ref()
+                            || !caller_permits(
+                                caller,
+                                Some(&target.project_id),
+                                Some(&target.session_id),
+                            )
+                    })
+                })
         {
             return Err(UNAVAILABLE.into());
         }
@@ -175,6 +192,7 @@ impl ChatRuntime {
             .entry(conversation_id.to_owned())
             .or_default();
         pending.mode = Some(mode.as_str().into());
+        pending.reset_plan_target = None;
         pending.agent_name = Some(agent_name.into());
         pending.project_id = Some(project_id.into());
         Ok(())
@@ -236,10 +254,18 @@ impl ChatRuntime {
         // A caller reset stops the runtime without SessionEnd, as Python's
         // reset_chat_session does (_streaming.py:442-448); SessionEnd belongs to clear, delete
         // and idle cleanup (session_lifecycle.py:134, :180, :241).
-        self.interrupt(target).await;
+        self.interrupt(target).await?;
         host.end(target, TurnEnd::Reset).await?;
         let mut state = self.state();
         state.conversations.remove(conversation_id);
+        if state.unsettled_modes.remove(conversation_id) {
+            let pending = state
+                .pending_configuration
+                .entry(conversation_id.to_owned())
+                .or_default();
+            pending.mode = Some(ChatMode::Plan.as_str().into());
+            pending.reset_plan_target = Some(target.clone());
+        }
         state.provider_modes.remove(conversation_id);
         state.tool_contexts.remove(conversation_id);
         state.revoke_turn_delivery(conversation_id);

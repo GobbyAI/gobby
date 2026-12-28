@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use gobby_sessions::hook_rows::HookMutationScope;
 
 use super::{
@@ -44,13 +46,16 @@ pub async fn current_turn(
 
 /// Database-backed implementation of the in-process turn reducer seam.
 pub struct DatabaseTurnReducer {
-    pool: Pool,
+    pool: Arc<Pool>,
     status_sink: StatusSink,
 }
 
 impl DatabaseTurnReducer {
-    pub fn new(pool: Pool, status_sink: StatusSink) -> Self {
-        Self { pool, status_sink }
+    pub fn new(pool: impl Into<Arc<Pool>>, status_sink: StatusSink) -> Self {
+        Self {
+            pool: pool.into(),
+            status_sink,
+        }
     }
 
     /// Read status, generation and protected waits under one scoped session snapshot.

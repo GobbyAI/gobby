@@ -218,6 +218,14 @@ impl ComposerAttempt for Attempt<'_> {
         Box::pin(async { Ok(self.host.script().composer.clone()) })
     }
 
+    fn wipe_initial<'a>(
+        &'a self,
+        prompt: &'a str,
+        observed: ComposerRead,
+    ) -> BoxFut<'a, Effect<bool>> {
+        self.drain(prompt, observed)
+    }
+
     fn drain<'a>(&'a self, _prompt: &'a str, observed: ComposerRead) -> BoxFut<'a, Effect<bool>> {
         Box::pin(async move {
             let mut script = self.host.script();
@@ -379,6 +387,7 @@ async fn turn_refusals_leave_composer_untouched() {
         },
         Script {
             status: "awaiting_approval",
+            composer: ComposerRead::Draft { cursor_only: false },
             ..Script::default()
         },
         Script {
@@ -399,7 +408,9 @@ async fn turn_refusals_leave_composer_untouched() {
             ..Script::default()
         },
         Script {
-            composer: ComposerRead::Draft { cursor_only: false },
+            composer: ComposerRead::Blocked(
+                gobby_terminals::composer_ledger::BlockReason::Untracked,
+            ),
             ..Script::default()
         },
     ] {
@@ -609,9 +620,21 @@ const NATIVE_EPOCH: &str = "continuation-test-epoch";
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum NativeMode {
     Confirm,
+    ReplaceComposer {
+        reason: Option<BlockReason>,
+        wipe: NativeWipe,
+    },
     SwallowFirstEnter,
     MatchingHookDuringPaste,
     ReplacePaneAfterReceipt,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NativeWipe {
+    Clears,
+    RefusePaneOnceAfter(usize),
+    KeepsDraft,
+    ApprovalAfterFirstRound,
 }
 
 struct NativeScript {
@@ -620,6 +643,8 @@ struct NativeScript {
     mode: NativeMode,
     writes: Mutex<Vec<Kind>>,
     frame: Mutex<Option<String>>,
+    wipe_started: Mutex<Option<std::time::Instant>>,
+    refuse_at: Mutex<Option<usize>>,
     armed: AtomicBool,
     receipts: PromptReceiptBook,
 }
@@ -662,11 +687,11 @@ impl Runtime for NativeScript {
     ) -> BoxFut<'a, Result<WriteDelivery, WriteFailure>> {
         Box::pin(async move {
             assert_eq!(terminal.id, NATIVE_ID);
-            let first_enter = {
+            let (first_enter, write_count) = {
                 let mut writes = self.writes.lock().unwrap();
                 let first = !writes.contains(&Kind::Key);
                 writes.push(step.kind);
-                first
+                (first, writes.len())
             };
             assert!(
                 self.ledger
@@ -678,9 +703,61 @@ impl Runtime for NativeScript {
             match step.kind {
                 Kind::Text => {
                     assert_eq!(step.payload, PROMPT);
+                    if let NativeMode::ReplaceComposer { reason, .. } = self.mode {
+                        assert!(self.frame.lock().unwrap().is_none());
+                        let started = self.wipe_started.lock().unwrap().take().unwrap();
+                        tracing::info!(
+                            ?reason,
+                            erase_keys = write_count - 1,
+                            elapsed_seconds = started.elapsed().as_secs_f64(),
+                            "erase and empty proof"
+                        );
+                    }
                     *self.frame.lock().unwrap() = Some(step.payload.clone());
                     if self.mode == NativeMode::MatchingHookDuringPaste {
                         self.publish_matching_turn(terminal).await;
+                    }
+                }
+                Kind::Key if step.payload != "enter" => {
+                    let NativeMode::ReplaceComposer { wipe, .. } = self.mode else {
+                        panic!("unexpected erase key {}", step.payload);
+                    };
+                    assert!(!self.armed.load(Ordering::SeqCst));
+                    if first_enter {
+                        *self.wipe_started.lock().unwrap() = Some(std::time::Instant::now());
+                    }
+                    if wipe == NativeWipe::ApprovalAfterFirstRound && write_count == 33 {
+                        write_attention(
+                            &self.pool,
+                            json!({ "turn_lifecycle": {
+                                "generation": 0,
+                                "outstanding_wait_tokens": [{"token": "fixture", "kind": "approval"}]
+                            }}),
+                        )
+                        .await
+                        .expect("publish approval wait during the wipe");
+                    }
+                    if matches!(
+                        wipe,
+                        NativeWipe::KeepsDraft | NativeWipe::ApprovalAfterFirstRound
+                    ) {
+                        return Ok(WriteDelivery::Delivered);
+                    }
+                    let mut frame = self.frame.lock().unwrap();
+                    if let Some(text) = frame.as_mut() {
+                        match step.payload.as_str() {
+                            "backspace" => {
+                                text.pop();
+                            }
+                            "ctrl_u" => {
+                                text.truncate(text.rfind('\n').map_or(0, |index| index + 1))
+                            }
+                            "insert" | "delete" | "ctrl_k" => {}
+                            other => panic!("unexpected erase key {other}"),
+                        }
+                        if text.is_empty() {
+                            *frame = None;
+                        }
                     }
                 }
                 Kind::Key => {
@@ -710,6 +787,12 @@ impl Runtime for NativeScript {
 impl ComposerProbe for NativeScript {
     fn read<'a>(&'a self, _: &'a Terminal) -> BoxFut<'a, ComposerState> {
         Box::pin(async {
+            // During an erase redraw the screen can temporarily lose its composer frame.
+            if matches!(self.mode, NativeMode::ReplaceComposer { .. })
+                && (1..16).contains(&self.writes.lock().unwrap().len())
+            {
+                return ComposerState::Unreadable;
+            }
             self.frame
                 .lock()
                 .unwrap()
@@ -725,7 +808,10 @@ impl VerifiedLocalPane for NativeScript {
     }
 
     fn still_current<'a>(&'a self, terminal: &'a Terminal) -> BoxFut<'a, bool> {
-        Box::pin(async { terminal.host_epoch.as_deref() == Some(NATIVE_EPOCH) })
+        Box::pin(async {
+            terminal.host_epoch.as_deref() == Some(NATIVE_EPOCH)
+                && *self.refuse_at.lock().unwrap() != Some(self.writes.lock().unwrap().len())
+        })
     }
 }
 
@@ -1113,6 +1199,14 @@ fn run_native_held_by(
 ) -> anyhow::Result<(TypedDelivery, Vec<Kind>)> {
     use gobby_terminals::write_api::{Route, TokenSlot};
 
+    let _timing_trace = matches!(mode, NativeMode::ReplaceComposer { .. }).then(|| {
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_test_writer()
+                .with_ansi(false)
+                .finish(),
+        )
+    });
     with_native(async |pool| {
         if holder != Some(SESSION) {
             let target = target();
@@ -1136,13 +1230,39 @@ fn run_native_held_by(
         }
         let mut ledger = ComposerLedger::default();
         ledger.record_spawn(&NATIVE_ID.to_string(), NATIVE_EPOCH);
+        let (frame, refuse_at) = if let NativeMode::ReplaceComposer { reason, wipe } = mode {
+            let draft = "unsent operator text\nsecond line";
+            ledger.observe_write(
+                &NATIVE_ID.to_string(),
+                Origin::Operator,
+                &Step {
+                    kind: Kind::Text,
+                    payload: draft.into(),
+                    submit: false,
+                },
+                true,
+                0.0,
+            );
+            if let Some(reason) = reason {
+                ledger.block(&NATIVE_ID.to_string(), reason);
+            }
+            let refuse_at = match wipe {
+                NativeWipe::RefusePaneOnceAfter(limit) => Some(limit),
+                _ => None,
+            };
+            (Some(draft.into()), refuse_at)
+        } else {
+            (None, None)
+        };
         let ledger = Arc::new(AsyncMutex::new(ledger));
         let script = Arc::new(NativeScript {
             pool: pool.clone(),
             ledger: ledger.clone(),
             mode,
             writes: Mutex::new(Vec::new()),
-            frame: Mutex::new(None),
+            frame: Mutex::new(frame),
+            wipe_started: Mutex::new(None),
+            refuse_at: Mutex::new(refuse_at),
             armed: AtomicBool::new(false),
             receipts: PromptReceiptBook::default(),
         });
@@ -1181,8 +1301,31 @@ fn run_native_held_by(
             pane: script.as_ref(),
             receipts: script.as_ref(),
         });
+        if let Some(limit) = refuse_at {
+            assert_eq!(
+                delivery.submit(&target(), PROMPT).await?,
+                TypedDelivery::NotSent
+            );
+            assert_eq!(*script.writes.lock().unwrap(), vec![Kind::Key; limit]);
+            let terminal = pool
+                .read_snapshot(async |tx| repository::get(tx, NATIVE_ID).await)
+                .await?;
+            assert_eq!(
+                terminal.expect("fixture terminal").unresolved_writes,
+                json!({})
+            );
+            *script.refuse_at.lock().unwrap() = None;
+            script.writes.lock().unwrap().clear();
+        }
         let outcome = delivery.submit(&target(), PROMPT).await?;
         let writes = script.writes.lock().unwrap().clone();
+        if let Some(started) = script.wipe_started.lock().unwrap().take() {
+            tracing::info!(
+                erase_keys = writes.len(),
+                elapsed_seconds = started.elapsed().as_secs_f64(),
+                "erase refused"
+            );
+        }
         Ok((outcome, writes))
     })
 }
@@ -1192,6 +1335,78 @@ fn native_continuation_with_live_action_hold_submits() -> anyhow::Result<()> {
     let (outcome, writes) = run_native_with_hold(NativeMode::Confirm, NativeHold::Live)?;
     assert_eq!(outcome, TypedDelivery::ConfirmedBeforeAgent);
     assert_eq!(writes, [Kind::Text, Kind::Key]);
+    Ok(())
+}
+
+#[test]
+fn native_first_continuation_replaces_draft_and_tracked_blocks() -> anyhow::Result<()> {
+    use gobby_terminals::composer_ledger::BlockReason;
+
+    for reason in [None, Some(BlockReason::Gap), Some(BlockReason::Interrupt)] {
+        let (outcome, writes) = run_native_with_hold(
+            NativeMode::ReplaceComposer {
+                reason,
+                wipe: NativeWipe::Clears,
+            },
+            NativeHold::Live,
+        )?;
+        assert_eq!(outcome, TypedDelivery::ConfirmedBeforeAgent, "{reason:?}");
+        let Some((last, before_last)) = writes.split_last() else {
+            panic!("expected a submission");
+        };
+        let Some((text, erase)) = before_last.split_last() else {
+            panic!("expected paste after erase");
+        };
+        assert_eq!((*text, *last), (Kind::Text, Kind::Key));
+        assert_eq!(
+            erase.len(),
+            33,
+            "stop after the first empty round: {reason:?}"
+        );
+        assert!(erase.iter().all(|kind| *kind == Kind::Key));
+    }
+    Ok(())
+}
+
+#[test]
+fn native_definite_wipe_refusal_allows_a_later_continuation() -> anyhow::Result<()> {
+    let (outcome, writes) = run_native_with_hold(
+        NativeMode::ReplaceComposer {
+            reason: None,
+            wipe: NativeWipe::RefusePaneOnceAfter(8),
+        },
+        NativeHold::Live,
+    )?;
+    assert_eq!(outcome, TypedDelivery::ConfirmedBeforeAgent);
+    assert!(writes.ends_with(&[Kind::Text, Kind::Key]));
+    Ok(())
+}
+
+#[test]
+fn native_wipe_stops_at_its_bound_without_pasting_into_a_draft() -> anyhow::Result<()> {
+    let (outcome, writes) = run_native_with_hold(
+        NativeMode::ReplaceComposer {
+            reason: None,
+            wipe: NativeWipe::KeepsDraft,
+        },
+        NativeHold::Live,
+    )?;
+    assert_eq!(outcome, TypedDelivery::NotSent);
+    assert_eq!(writes, vec![Kind::Key; 513]);
+    Ok(())
+}
+
+#[test]
+fn native_wipe_stops_when_approval_starts_between_rounds() -> anyhow::Result<()> {
+    let (outcome, writes) = run_native_with_hold(
+        NativeMode::ReplaceComposer {
+            reason: None,
+            wipe: NativeWipe::ApprovalAfterFirstRound,
+        },
+        NativeHold::Live,
+    )?;
+    assert_eq!(outcome, TypedDelivery::NotSent);
+    assert_eq!(writes, vec![Kind::Key; 33]);
     Ok(())
 }
 

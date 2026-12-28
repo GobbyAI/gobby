@@ -185,7 +185,7 @@ async fn prepare_from(
         crate::closure_evaluator::install(&mut parts.extensions, hooks.backend);
     }
     #[cfg(unix)]
-    let parts = crate::serve::install_mcp_runtime(parts).await;
+    let parts = crate::serve::install_mcp_runtime(parts, &activation).await;
     let ctx = FamilyContext::new(parts);
     #[cfg(unix)]
     bind_terminal_transcripts(&ctx);

@@ -136,8 +136,12 @@ pub struct PostCompactTerminal<'a, C> {
 }
 
 impl<C: WorkerChannel + Send + 'static> CompactionTerminal for PostCompactTerminal<'_, C> {
-    fn record_submit(&self, target: CompactionTarget) -> CompactionEffect<'_> {
-        self.terminal.record_submit(target)
+    fn record_submit(
+        &self,
+        target: CompactionTarget,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> CompactionEffect<'_> {
+        self.terminal.record_submit(target, at)
     }
 
     fn watch_codex_compact(&self, target: CompactionTarget) -> CompactionEffect<'_> {

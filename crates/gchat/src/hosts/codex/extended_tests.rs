@@ -382,13 +382,7 @@ fi"#,
             "{field}"
         );
         fs::write(fixture.root.join("fixture-send-drift"), []).unwrap();
-        tokio::time::timeout(LIMIT, async {
-            while !fixture.wire().contains("fixture-drift-read") {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("settings observer must see drift before the second prompt");
+        wait_for_wire_marker(&fixture, "fixture-drift-read").await;
         finished(fixture.turn()).await;
         let wire = fixture.wire();
         assert_eq!(
@@ -405,6 +399,16 @@ fi"#,
             "{field}"
         );
     }
+}
+
+async fn wait_for_wire_marker(fixture: &Fixture, marker: &str) {
+    tokio::time::timeout(LIMIT, async {
+        while !fixture.wire().lines().any(|line| line == marker) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("fixture did not confirm the expected wire marker");
 }
 
 #[tokio::test]
@@ -635,3 +639,6 @@ async fn child_receives_only_intentionally_selected_parent_variables() {
             .any(|line| line == "fixture-env GOBBY_AGENT_API_TOKEN")
     );
 }
+
+#[path = "preparation_tests.rs"]
+mod preparation_tests;

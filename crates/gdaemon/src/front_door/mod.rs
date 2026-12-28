@@ -15,6 +15,7 @@ pub mod health;
 pub mod hook_execution;
 pub mod hook_runtime;
 pub mod internal_call;
+mod nodehub;
 pub(crate) mod peer_identity;
 pub mod pre_proof;
 pub mod proxy;
@@ -279,6 +280,7 @@ impl FrontDoor {
         peer: SocketAddr,
         https: bool,
     ) -> Response<Body> {
+        nodehub::remember_checkout_header(&mut request);
         observe_peer(request.headers_mut(), peer, https);
         // The loopback compat endpoint is reachable only from gdaemon's own client, never
         // through either door, so it answers before claims, relays or the backend see it.
@@ -294,8 +296,9 @@ impl FrontDoor {
                 let path = decoded.as_str();
                 let post = request.method() == axum::http::Method::POST;
                 let internal = crate::nodes::internal_api::is_route(path);
-                // The node-admission route is the hub's alone: a node answers it as not found.
-                let hub_only = path == gobby_core::admission::NODE_ADMISSION_PATH;
+                // The node answers hub-only admission and checkout registration locally.
+                let hub_only = path == gobby_core::admission::NODE_ADMISSION_PATH
+                    || nodehub::is_checkout(request.method(), path);
                 let hook = post && path == "/api/hooks/execute";
                 let challenge = post && path == "/api/runtime/handshake/challenge";
                 if !decoded.round_trips() && (internal || hub_only || hook || challenge) {

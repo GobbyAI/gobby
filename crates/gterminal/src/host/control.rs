@@ -22,9 +22,14 @@ pub(super) use crate::protocol::CONTROL_PROTOCOL_VERSION as PROTOCOL_VERSION;
 /// `host_upgrade`: the host accepts `host_upgrade` and `ping` reports
 /// `generation` and `upgrade`.
 /// `proxy_attachment_counts`: accepts `AttachProxyTerminal` and reports owner counts.
+/// `spawn_clear_env_v1`: `spawn` accepts `clear_env` for an exact child environment.
 #[cfg(all(unix, feature = "vt-engine"))]
-pub const HOST_CAPABILITIES: &[&str] =
-    &["terminal_theme", "host_upgrade", "proxy_attachment_counts"];
+pub const HOST_CAPABILITIES: &[&str] = &[
+    "terminal_theme",
+    "host_upgrade",
+    "proxy_attachment_counts",
+    "spawn_clear_env_v1",
+];
 #[cfg(not(all(unix, feature = "vt-engine")))]
 pub const HOST_CAPABILITIES: &[&str] = &["terminal_theme", "proxy_attachment_counts"];
 const MAX_CONTROL_LINE: usize = 2 * 1024 * 1024;

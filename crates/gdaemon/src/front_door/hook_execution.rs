@@ -6,14 +6,11 @@
 //! door fails closed instead of treating it as an allow that skips the rule pass.
 
 use std::collections::HashSet;
-use std::io::{self, ErrorKind};
-use std::path::{Component, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use gobby_core::admission::AgentClaims;
 use gobby_core::family::{Extensions, FamilyContext};
-use gobby_core::files_home::RelPath;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::telemetry::Telemetry;
@@ -26,12 +23,9 @@ use gobby_ingress::adapters::agy::{
     strip_unbudgeted_force_continue,
 };
 use gobby_ingress::adapters::capabilities::is_tool_decision;
-use gobby_ingress::adapters::claude::{is_post_tool, spill_path};
-use gobby_ingress::adapters::droid;
-use gobby_ingress::adapters::grok::names_overflow;
+use gobby_ingress::adapters::claude::is_post_tool;
 use gobby_ingress::adapters::{AdapterKind, select};
 use gobby_ingress::encodes_denial;
-use gobby_ingress::envelope::Envelope;
 use gobby_ingress::handlers::agent::messages::PendingMessageReservations;
 use gobby_ingress::pipeline::ordering::HookManager;
 use gobby_ingress::pipeline::receipt::{
@@ -44,14 +38,12 @@ use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_terminals::WorkspaceRead;
 use gobby_workflows::engine::driver::AdmissionRelease;
 use gobby_workflows::engine::receipt_effects::StagedEffects;
-use gobby_workflows::event::{HookEvent, HookEventType, HookResponse, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Map, Value, json};
-use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use super::hook_runtime::policy::status_sink;
 use crate::lifecycle::stop::control::EndHold;
-use crate::nodes::hooks::claude_saved_results::{read_saved_result, saved_result_limit};
 use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 
 mod answer;
@@ -68,10 +60,11 @@ mod replay_evidence;
 mod run_session;
 mod session_claim;
 mod steps;
+mod transcript_reads;
 mod window_notice;
 
 use answer::{LaneHold, broadcast};
-use binding_reads::{bound_session, proven_session};
+use binding_reads::bound_session;
 pub use failures::project_error;
 use failures::{failed, failed_pass, registration_error, unavailable};
 use lanes::{ClearScan, LaneHandles, Lanes, SweepMode};
@@ -84,7 +77,8 @@ pub use ports::{
 use replay::Detached;
 use session_claim::{Attribution, HookCaller, ProvenClaim, attributed_session, claim};
 pub(super) use steps::row_binding;
-use steps::{CodexReads, GrokOverflow, TranscriptRead, Translator, forces_continue};
+use steps::{CodexReads, Translator, forces_continue};
+use transcript_reads::refused_read;
 
 /// The adapter execution binding over the daemon's handles.
 pub struct HookExecution {
@@ -100,8 +94,14 @@ struct DoorLanes {
     manager: HookManager,
 }
 
-fn build_lanes(handles: &LaneHandles, labels: Option<Arc<WorkspaceRead>>) -> Lanes {
-    Lanes::build(handles.clone(), None).announcing_labels(labels)
+fn build_lanes(
+    handles: &LaneHandles,
+    labels: Option<Arc<WorkspaceRead>>,
+    launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
+) -> Lanes {
+    Lanes::build(handles.clone(), None)
+        .announcing_labels(labels)
+        .with_launch_attention(launch_attention)
 }
 
 /// Registers the door's lanes during serve startup when native processor ownership is selected.
@@ -113,7 +113,7 @@ pub(crate) fn registered_processor(
         let handles = extensions
             .get::<LaneHandles>()
             .ok_or("missing processor ports")?;
-        let lanes = build_lanes(&handles, extensions.get());
+        let lanes = build_lanes(&handles, extensions.get(), extensions.get());
         extensions.insert(lanes);
     }
     let lanes = extensions.get::<Lanes>().ok_or("missing processor lanes")?;
@@ -173,7 +173,11 @@ impl HookExecution {
             None => {
                 let handles = self.context.extension::<LaneHandles>()?;
                 return Some(self.door.get_or_init(|| DoorLanes {
-                    lanes: Arc::new(build_lanes(&handles, self.context.extension())),
+                    lanes: Arc::new(build_lanes(
+                        &handles,
+                        self.context.extension(),
+                        self.context.extension(),
+                    )),
                     manager: HookManager::default(),
                 }));
             }
@@ -280,6 +284,7 @@ impl HookExecution {
         // Python lets a replayed hook's rules call (recorded difference).
         let matches_no_row = replayed || (caller.agent_run && !caller.verified_run);
         let mut seat = None;
+        let mut launch_run = None;
         let scan = ClearScan::default();
         let Attribution {
             session: platform_session_id,
@@ -293,6 +298,25 @@ impl HookExecution {
             let agent = verified_agent.as_ref();
             let header = platform_session_id.as_deref();
             let moved = run_session::admit(&pool, &rows, &caller, agent, header, &envelope).await?;
+            if scope == EpochScope::Local
+                && !replayed
+                && peer.is_some()
+                && moved.is_none()
+                && crate::hook_inbox_drain::provider_session_id(Some(&envelope.input_data))
+                    .is_some()
+            {
+                // Run admission has checked the named provider conversation against the
+                // verified capability. A header without that capability contributes nothing.
+                launch_run = agent.and_then(|claims| {
+                    Some(replay_evidence::AdmittedLaunchRun {
+                        run: claims.agent_run_id.as_ref()?.parse().ok()?,
+                        session: claims.session_id.parse().ok()?,
+                        machine: claims.machine_id.parse().ok()?,
+                        project: claims.project_id.parse().ok()?,
+                        source: envelope.source.clone(),
+                    })
+                });
+            }
             // Only Claude's compact start is held, under its conversation.
             if let Some(moved) = moved
                 && kind == AdapterKind::ClaudeCode
@@ -402,6 +426,16 @@ impl HookExecution {
             )
             .await;
         let (transcript, transcript_permit) = transcript.unzip();
+        let mut delivery_caller =
+            replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat, scan);
+        if scope == EpochScope::Local
+            && delivery_caller.peer.is_some()
+            && launch_run.is_none()
+            && let Some(claim) = proven.as_ref()
+        {
+            delivery_caller.cli_launch_run = claim.launch_run(&pool, &rows, hub).await;
+        }
+        delivery_caller.launch_run = launch_run;
         let adapter = Arc::new(Translator {
             kind,
             saved_result,
@@ -415,7 +449,7 @@ impl HookExecution {
             codex,
             hub,
             row: codex_row,
-            caller: replay_evidence::DeliveryCaller::new(peer, proven.as_ref(), seat, scan),
+            caller: delivery_caller,
             telemetry: Telemetry::global(),
         });
         let empty = AdapterOutcome {
@@ -514,6 +548,7 @@ impl HookExecution {
             session: session_id,
             verdict,
             skipped_begin,
+            launch_submission,
             row,
             exported,
         } = self.pass(&binding, &mut event, &mut *admission).await?;
@@ -587,6 +622,7 @@ impl HookExecution {
         } else {
             None
         };
+        let allowed = decision.decision == HookDecision::Allow;
         let rendered = match enriched {
             Some(rendered) => {
                 if let Some(mail) = &mail {
@@ -715,6 +751,22 @@ impl HookExecution {
                 interaction_authority,
             )
             .await;
+        if allowed
+            && !encodes_denial(&response)
+            && !skipped_begin
+            && hold.is_none()
+            && let Some(submission) = launch_submission
+            && let Some(host) = self
+                .door()
+                .and_then(|door| door.lanes.launch_attention.as_ref())
+        {
+            host.observe_launch_submit(
+                submission.session,
+                submission.project,
+                &event,
+                submission.run,
+            );
+        }
         // hook_manager.py:488-506, :759-760: a tool decision its own pass evaluated is a verdict.
         Ok(AdapterOutcome {
             response,
@@ -761,163 +813,13 @@ impl HookExecution {
             _ => None,
         }
     }
-
-    /// The saved result a local post-tool delivery's notice names, read on the blocking pool
-    /// under a transcript permit. The session is the payload's own, so the verified agent must
-    /// prove it first: a token minted on the hub, for the hub's row of that Claude session.
-    async fn saved_result(
-        &self,
-        rows: &HookRows<'_>,
-        hub: Uuid,
-        agent: Option<&AgentClaims>,
-        scope: EpochScope,
-        input: &Value,
-    ) -> io::Result<String> {
-        let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
-        let external_id = text("session_id");
-        let path = spill_path(text("tool_response"), external_id)
-            .filter(|_| scope == EpochScope::Local)
-            .ok_or_else(refused_read)?
-            .to_path_buf();
-        proven_session(rows, hub, agent, external_id, SessionSource::Claude)
-            .await
-            .ok_or_else(refused_read)?;
-        let root = self
-            .context
-            .extension::<ClaudeProjectsRoot>()
-            .and_then(|root| root.0.clone())
-            .ok_or_else(refused_read)?;
-        let permits = self
-            .context
-            .extension::<TranscriptHost>()
-            .map(|transcripts| Arc::clone(transcripts.permits()))
-            .ok_or_else(refused_read)?;
-        let limit = saved_result_limit(&self.context.config_epoch().active_values);
-        let permit = permits.acquire_owned().await.map_err(|_| refused_read())?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            read_saved_result(&root, &path, limit)
-        })
-        .await
-        .map_err(|_| refused_read())?
-    }
-
-    /// What a local post-tool delivery reads its Grok overflow file with, and the transcript
-    /// permit the read holds. The session is proven as for a saved result. `None` keeps the
-    /// truncated output.
-    async fn overflow(
-        &self,
-        rows: &HookRows<'_>,
-        hub: Uuid,
-        agent: Option<&AgentClaims>,
-        scope: EpochScope,
-        envelope: &Envelope,
-    ) -> Option<(GrokOverflow, OwnedSemaphorePermit)> {
-        let input = &envelope.input_data;
-        if scope != EpochScope::Local || !names_overflow(&envelope.hook_type, input) {
-            return None;
-        }
-        // Grok sends `sessionId`; the adapter prefers the canonical key, as here.
-        let session = input
-            .get("session_id")
-            .or_else(|| input.get("sessionId"))?
-            .as_str()?;
-        proven_session(rows, hub, agent, session, SessionSource::Grok).await?;
-        let root = self.context.extension::<GrokSessionsRoot>()?.0.clone()?;
-        let transcripts = self.context.extension::<TranscriptHost>()?;
-        let permits = Arc::clone(transcripts.permits());
-        let permit = permits.acquire_owned().await.ok()?;
-        let session = session.to_owned();
-        Some((GrokOverflow { root, session }, permit))
-    }
-
-    /// The transcript a local Droid or AGY delivery's adapter may read, and the permit the
-    /// read holds. Only the hub's row of the session the admitted header names, carrying this
-    /// delivery's CLI session id and source, names it, and only in the CLI's own layout below
-    /// its root, as plain names (droid.py:179-206, agy.py:88-96). The payload's own path is
-    /// never read. `None` reads nothing.
-    async fn transcript(
-        &self,
-        rows: &HookRows<'_>,
-        hub: Uuid,
-        scope: EpochScope,
-        header: Option<&str>,
-        kind: AdapterKind,
-        input: &Value,
-    ) -> Option<(TranscriptRead, OwnedSemaphorePermit)> {
-        if scope != EpochScope::Local || hub.is_nil() {
-            return None;
-        }
-        // Each tail is the one its gsessions reader asks for, so its offsets line up. AGY's
-        // root is read as AGY creates it, open to other accounts (operator ruling b8b65b04).
-        let (external_id, source, root, tail, readable) = match kind {
-            AdapterKind::Droid => {
-                let root = self.context.extension::<DroidSessionsRoot>()?.0.clone()?;
-                let id = droid::session_external_id(input.as_object()?)?;
-                (id, SessionSource::Droid, root, 262_144, false)
-            }
-            AdapterKind::Agy => {
-                let root = self.context.extension::<AgyBrainRoot>()?.0.clone()?;
-                let id = agy::session_external_id(input)?;
-                (id, SessionSource::Agy, root, 65_536, true)
-            }
-            _ => return None,
-        };
-        let transcripts = self.context.extension::<TranscriptHost>()?;
-        if !root.is_absolute() {
-            return None;
-        }
-        let row = bound_session(rows, header, hub, &external_id, source).await?;
-        let path = PathBuf::from(row.transcript_path?);
-        let parts: Vec<&str> = path
-            .strip_prefix(&root)
-            .ok()?
-            .components()
-            .map(|part| match part {
-                Component::Normal(name) => name.to_str(),
-                _ => None,
-            })
-            .collect::<Option<_>>()?;
-        let own = match kind {
-            // <project folder>/<session id>.jsonl
-            AdapterKind::Droid => {
-                matches!(parts.as_slice(), [_, file] if *file == format!("{external_id}.jsonl"))
-            }
-            // <session id>/.system_generated/logs/transcript_full.jsonl
-            _ => {
-                parts
-                    == [
-                        external_id.as_str(),
-                        ".system_generated",
-                        "logs",
-                        "transcript_full.jsonl",
-                    ]
-            }
-        };
-        if !own {
-            return None;
-        }
-        let relative = RelPath::new(&parts.join("/")).ok()?;
-        let permit = Arc::clone(transcripts.permits())
-            .acquire_owned()
-            .await
-            .ok()?;
-        Some((
-            TranscriptRead {
-                root,
-                relative,
-                tail,
-                readable,
-            },
-            permit,
-        ))
-    }
 }
 
 /// What one rule pass answered.
 #[derive(Default)]
 struct Passed {
     skipped_begin: bool,
+    launch_submission: Option<LaunchSubmission>,
     response: HookResponse,
     staged: StagedEffects,
     /// The session the rules ran for.
@@ -928,6 +830,13 @@ struct Passed {
     row: Option<SessionRow>,
     /// What the feed shows of a hook that ran to its end.
     exported: Option<HookResponse>,
+}
+
+/// The native handler's authenticated binding, observed only after the live reply succeeds.
+struct LaunchSubmission {
+    session: Uuid,
+    project: Uuid,
+    run: Uuid,
 }
 
 /// What every rule pass of one delivery runs with.
@@ -955,11 +864,6 @@ struct Held;
 
 impl AdmissionRelease for Held {
     fn release(&mut self) {}
-}
-
-/// The answer that leaves a saved result's notice as it arrived.
-fn refused_read() -> io::Error {
-    ErrorKind::PermissionDenied.into()
 }
 
 #[cfg(test)]

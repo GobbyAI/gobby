@@ -12,7 +12,7 @@ use crate::hook_handlers::{
     composer::{
         agent_ports::{AgentHostServices, AgentPromptEffects},
         compaction_ports::CompactTaskContext,
-        end_ports::{EndDecision, EndRun, EndServices},
+        end_ports::{EndDecision, EndDecisionError, EndRun, EndServices},
         observation_ports::UsageBroadcast,
         provider_recovery::WakeBinding,
         stop_ports::{ProviderResumeWake, StopTerminal},
@@ -169,7 +169,11 @@ impl CompactionSummaries for ReplayHost<'_> {
 }
 
 impl CompactionTerminal for ReplayHost<'_> {
-    fn record_submit(&self, _: CompactionTarget) -> CompactionEffect<'_> {
+    fn record_submit(
+        &self,
+        _: CompactionTarget,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> CompactionEffect<'_> {
         Box::pin(async { Ok(()) })
     }
     fn watch_codex_compact(&self, _: CompactionTarget) -> CompactionEffect<'_> {
@@ -305,8 +309,8 @@ impl EndServices for ReplayHost<'_> {
         _: WakeBinding<'a>,
         _: Uuid,
         _: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
-        Box::pin(async { Err(unavailable()) })
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
+        Box::pin(async { Err(EndDecisionError::Unavailable) })
     }
 }
 

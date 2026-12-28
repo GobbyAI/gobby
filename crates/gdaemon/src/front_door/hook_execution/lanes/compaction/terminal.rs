@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::seams::HandlerError;
 use tokio::time::Instant;
@@ -33,11 +34,11 @@ pub(super) struct BoundTerminal<'a> {
 }
 
 impl CompactionTerminal for BoundTerminal<'_> {
-    fn record_submit(&self, _: CompactionTarget) -> CompactionEffect<'_> {
-        Box::pin(async {
+    fn record_submit(&self, _: CompactionTarget, at: DateTime<Utc>) -> CompactionEffect<'_> {
+        Box::pin(async move {
             self.owners
                 .turns
-                .submitted(self.binding)
+                .submitted(self.binding, at)
                 .await
                 .map_err(|_| HandlerError::SeamUnavailable {
                     message: "The compaction submit could not be recorded".into(),

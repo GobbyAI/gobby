@@ -1,9 +1,11 @@
 //! Config-bound transport for the admitted AI routes.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use gobby_ai::EndpointHealthHttp;
@@ -24,9 +26,7 @@ use hyper_rustls::ConfigBuilderExt;
 use rand::Rng;
 use tokio_rustls::rustls::{ClientConfig, crypto::ring};
 
-use crate::ai_transport::{
-    AiHttpTransport, Destination, PeerScope, REFUSED_DESTINATION, SystemResolver,
-};
+use crate::ai_transport::{AiHttpTransport, Destination, REFUSED_DESTINATION, SystemResolver};
 
 use super::generation_host::SnapshotReceiver;
 
@@ -50,11 +50,22 @@ const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const MAX_COMMAND_TIME: Duration = Duration::from_secs(300);
 
+#[cfg(all(test, unix))]
+type TransportFixture = Arc<dyn Fn(Destination) -> AiHttpTransport + Send + Sync>;
+
+struct SnapshotWarnings {
+    snapshot: Weak<AiConfigSnapshot>,
+    endpoints: BTreeMap<String, Arc<AtomicBool>>,
+}
+
 pub(super) struct NativeHost {
     config: SnapshotReceiver,
     secrets: Arc<dyn SecretSource>,
     tls: ClientConfig,
     search_path: Option<OsString>,
+    plaintext_warnings: Mutex<Vec<SnapshotWarnings>>,
+    #[cfg(all(test, unix))]
+    test_transport: Option<TransportFixture>,
 }
 
 impl NativeHost {
@@ -71,16 +82,55 @@ impl NativeHost {
             secrets,
             tls,
             search_path: absolute_search_path(),
+            plaintext_warnings: Mutex::default(),
+            #[cfg(all(test, unix))]
+            test_transport: None,
         })
     }
 
     fn transport(&self, destination: Destination) -> AiHttpTransport {
+        #[cfg(all(test, unix))]
+        if let Some(transport) = &self.test_transport {
+            return transport(destination);
+        }
         AiHttpTransport::new(
             vec![destination],
             Arc::new(SystemResolver),
             self.tls.clone(),
             MAX_RESPONSE_BYTES,
         )
+    }
+
+    fn model_transport(
+        &self,
+        mut destination: Destination,
+        config: &Arc<AiConfigSnapshot>,
+        endpoint: impl FnOnce() -> String,
+    ) -> AiHttpTransport {
+        if destination.is_private_http() {
+            let snapshot = Arc::downgrade(config);
+            let mut warnings = self
+                .plaintext_warnings
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            warnings.retain(|entry| entry.snapshot.strong_count() != 0);
+            let index = match warnings
+                .iter()
+                .position(|entry| entry.snapshot.ptr_eq(&snapshot))
+            {
+                Some(index) => index,
+                None => {
+                    warnings.push(SnapshotWarnings {
+                        snapshot,
+                        endpoints: BTreeMap::new(),
+                    });
+                    warnings.len() - 1
+                }
+            };
+            let warned = Arc::clone(warnings[index].endpoints.entry(endpoint()).or_default());
+            destination.set_plaintext_warning(warned);
+        }
+        self.transport(destination)
     }
 
     async fn embedding(&self, request: HostRequest) -> Result<HostResponse, TransportError> {
@@ -109,7 +159,8 @@ impl NativeHost {
         {
             return Err(refused());
         }
-        let transport = self.transport(destination(base).ok_or_else(refused)?);
+        let destination = Destination::configured_model(base).ok_or_else(refused)?;
+        let transport = self.model_transport(destination, &config, || "ai.embeddings".to_owned());
         tokio::select! {
             biased;
             _ = active.changed() => Err(refused()),
@@ -207,8 +258,11 @@ impl AiHost for NativeHost {
                 return Err(refused);
             }
             let mut active = self.config.clone();
-            let destination = endpoint_destination(&mut active, config, endpoint).ok_or(refused)?;
-            let transport = self.transport(destination);
+            let (snapshot, destination) =
+                endpoint_destination(&mut active, config, endpoint).ok_or(refused)?;
+            let transport = self.model_transport(destination, &snapshot, || {
+                format!("ai.generation.endpoints.{endpoint}")
+            });
             tokio::select! {
                 biased;
                 _ = active.changed() => Err(GenerationTransportError::AuthorityRefused),
@@ -310,6 +364,7 @@ impl EndpointHealthHttp for NativeHost {
     fn send(
         &self,
         snapshot: Arc<AiConfigSnapshot>,
+        name: String,
         request: HostRequest,
     ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
         Box::pin(async move {
@@ -320,25 +375,22 @@ impl EndpointHealthHttp for NativeHost {
             }
             // The health owner holds the sampled snapshot and cancels this future on publication.
             // Match the probe's exact model-list URL to its configured endpoint before dialing.
-            for endpoint in snapshot.generation_endpoints().into_values() {
-                let uri: Uri = match endpoint.api_base.parse() {
-                    Ok(uri) => uri,
-                    Err(_) => continue,
-                };
-                let Some(authority) = uri.authority() else {
-                    continue;
-                };
-                let Some(scheme) = uri.scheme_str() else {
-                    continue;
-                };
-                if request.url != format!("{scheme}://{authority}/v1/models") {
-                    continue;
-                }
-                let transport =
-                    self.transport(destination(&endpoint.api_base).ok_or_else(refused)?);
-                return transport.send(request).await;
+            let endpoint = snapshot
+                .generation_endpoints()
+                .remove(&name)
+                .ok_or_else(refused)?;
+            let uri: Uri = endpoint.api_base.parse().map_err(|_| refused())?;
+            let authority = uri.authority().ok_or_else(refused)?;
+            let scheme = uri.scheme_str().ok_or_else(refused)?;
+            if request.url != format!("{scheme}://{authority}/v1/models") {
+                return Err(refused());
             }
-            Err(refused())
+            let destination =
+                Destination::configured_model(&endpoint.api_base).ok_or_else(refused)?;
+            let transport = self.model_transport(destination, &snapshot, || {
+                format!("ai.generation.endpoints.{name}")
+            });
+            transport.send(request).await
         })
     }
 }
@@ -362,28 +414,17 @@ fn endpoint_destination(
     active: &mut SnapshotReceiver,
     config: &AiConfigSnapshot,
     endpoint: &str,
-) -> Option<Destination> {
-    if active.has_changed().is_err()
-        || !active
-            .borrow_and_update()
-            .as_deref()
-            .is_some_and(|current| std::ptr::eq(current, config))
-    {
+) -> Option<(Arc<AiConfigSnapshot>, Destination)> {
+    if active.has_changed().is_err() {
         return None;
     }
-    destination(&config.generation_endpoints().remove(endpoint)?.api_base)
-}
-
-fn destination(base: &str) -> Option<Destination> {
-    let uri: Uri = base.parse().ok()?;
-    let peers = if is_loopback(uri.host()?) {
-        PeerScope::Loopback
-    } else if uri.scheme_str() == Some("https") {
-        PeerScope::Public
-    } else {
+    let snapshot = active.borrow_and_update().clone()?;
+    if !std::ptr::eq(snapshot.as_ref(), config) {
         return None;
-    };
-    Destination::new(base, peers)
+    }
+    let destination =
+        Destination::configured_model(&config.generation_endpoints().remove(endpoint)?.api_base)?;
+    Some((snapshot, destination))
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -409,197 +450,7 @@ fn refused() -> TransportError {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use std::sync::atomic::AtomicBool;
+mod endpoint_policy_tests;
 
-    use gobby_core::config::embedding_keys;
-    use serde_json::json;
-    use tokio::sync::watch;
-
-    use super::super::{DormantAiHost, publish_ai_config, tests::active_state};
-    use super::*;
-
-    #[tokio::test]
-    async fn native_embedding_host_runs_only_configured_local_readiness_commands() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let bin = tempfile::tempdir().unwrap();
-        for name in ["lms", "ollama"] {
-            let executable = bin.path().join(name);
-            std::fs::write(
-                &executable,
-                "#!/bin/sh\nset -eu\ntest -z \"${DATABASE_URL-}\"\nprintf '%s\\n' \"$*\" \"${OLLAMA_HOST-}\"\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let (publisher, config) = watch::channel(None);
-        let rejected = AtomicBool::new(false);
-        let publish = |revision, base, model| {
-            publish_ai_config(
-                Some(active_state(
-                    revision,
-                    json!({
-                        (embedding_keys::AI_API_BASE): base,
-                        (embedding_keys::AI_DIM): 2,
-                        (embedding_keys::AI_MODEL): model,
-                    }),
-                )),
-                "fixture",
-                &publisher,
-                &rejected,
-            );
-        };
-        let mut host = NativeHost::new(config, Arc::new(DormantAiHost)).unwrap();
-        host.search_path = Some(bin.path().as_os_str().to_owned());
-        let command_timeout = Duration::from_secs(5);
-        let model = "text-embedding-fixture@q8_0";
-        publish(
-            1,
-            "http://127.0.0.1:1234/v1",
-            "local:lm-studio/text-embedding-fixture@q8_0",
-        );
-        assert_eq!(host.which("lms").unwrap(), bin.path().join("lms"));
-        for (args, expected) in [
-            (&["lms", "server", "status"][..], "server status"),
-            (&["lms", "server", "start"][..], "server start"),
-            (&["lms", "ps"][..], "ps"),
-            (
-                &["lms", "load", model, "-y"][..],
-                "load text-embedding-fixture@q8_0 -y",
-            ),
-        ] {
-            let output = host.run(args, command_timeout).await.unwrap();
-            assert_eq!(output.code, Some(0));
-            assert_eq!(output.stdout.trim(), expected);
-        }
-        for args in [
-            &["lms", "load", "--help", "-y"][..],
-            &["lms", "load", "text-embedding-retired@q8_0", "-y"][..],
-            &["lms", "server", "stop"][..],
-            &["ollama", "pull", model][..],
-        ] {
-            assert!(host.run(args, command_timeout).await.is_err());
-        }
-
-        publish(2, "http://127.0.0.1:1234/v1", "embedding-without-a-load-id");
-        let fallback = "qwen/qwen3-embedding-0.6b@q8_0";
-        let loaded = host
-            .run(&["lms", "load", fallback, "-y"], command_timeout)
-            .await
-            .unwrap();
-        assert_eq!(loaded.code, Some(0));
-        assert_eq!(loaded.stdout.trim(), format!("load {fallback} -y"));
-        assert!(
-            host.run(&["lms", "load", model, "-y"], command_timeout)
-                .await
-                .is_err()
-        );
-
-        publish(
-            3,
-            "http://127.0.0.1:11434/v1",
-            "local:ollama/text-embedding-fixture@q8_0",
-        );
-        let pulled = host
-            .run(&["ollama", "pull", model], command_timeout)
-            .await
-            .unwrap();
-        assert_eq!(pulled.code, Some(0));
-        assert_eq!(
-            pulled.stdout.trim(),
-            "pull text-embedding-fixture@q8_0\nhttp://127.0.0.1:11434"
-        );
-        assert!(
-            host.run(&["ollama", "pull", "unconfigured"], command_timeout)
-                .await
-                .is_err()
-        );
-        assert!(
-            host.run(&["lms", "server", "start"], command_timeout)
-                .await
-                .is_err()
-        );
-
-        publish(4, "https://example.invalid:11434/v1", model);
-        assert!(
-            host.run(&["ollama", "pull", model], command_timeout)
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn native_host_runs_only_the_exact_antigravity_probes() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let owned = tempfile::tempdir().unwrap();
-        let root = owned.path().canonicalize().unwrap();
-        for directory in ["bin", "versions", "decoy"] {
-            std::fs::create_dir(root.join(directory)).unwrap();
-        }
-        let script = |path: &Path, body: &str| {
-            std::fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        };
-        let installed = root.join("versions/agy-1");
-        script(
-            &installed,
-            "test -z \"${DATABASE_URL-}\"\nprintf '%s|' \"$PWD\" \"${GOBBY_HOOKS_DISABLED-}\" \"$@\"",
-        );
-        let link = root.join("bin/agy");
-        symlink(&installed, &link).unwrap();
-        let decoy = root.join("decoy/agy");
-        script(&decoy, "printf decoy");
-
-        // No AI configuration is active: the probes do not depend on an embedding endpoint.
-        let (_publisher, config) = watch::channel(None);
-        let mut host = NativeHost::new(config, Arc::new(DormantAiHost)).unwrap();
-        host.search_path = Some(root.join("bin").into_os_string());
-        let [agy, link, decoy] = [&installed, &link, &decoy].map(|path| path.to_str().unwrap());
-        let limit = Duration::from_secs(5);
-        for (args, stdout) in [
-            (&[agy, "--version"][..], "/|1|--version|"),
-            (
-                &[agy, "-p", "/usage", "--output-format", "json"][..],
-                "/|1|-p|/usage|--output-format|json|",
-            ),
-        ] {
-            assert_eq!(
-                host.run(args, limit).await,
-                Ok(CommandOutput {
-                    code: Some(0),
-                    stdout: stdout.into(),
-                    stderr: String::new(),
-                })
-            );
-        }
-
-        for args in [
-            &["agy", "--version"][..],
-            &["agy", "-p", "/usage", "--output-format", "json"][..],
-            &[link, "--version"][..],
-            &[decoy, "--version"][..],
-            &[agy][..],
-            &[agy, "--version", "--verbose"][..],
-            &[agy, "-p", "hello", "--output-format", "json"][..],
-            &[agy, "-p", "/usage"][..],
-            &[agy, "-p", "/usage", "--output-format", "json", "--yolo"][..],
-        ] {
-            assert_eq!(host.run(args, limit).await, Err(command_refused()));
-        }
-
-        script(&installed, "exec /bin/sleep 30");
-        assert_eq!(
-            host.run(&[agy, "--version"], Duration::from_millis(200))
-                .await,
-            Err(CommandError::Timeout)
-        );
-        script(&installed, "exec /usr/bin/head -c 70000 /dev/zero");
-        let flooded = host.run(&[agy, "--version"], limit).await;
-        assert!(
-            flooded.is_err_and(|error| error != command_refused()),
-            "an admitted probe's output past the cap is dropped"
-        );
-    }
-}
+#[cfg(all(test, unix))]
+mod tests;

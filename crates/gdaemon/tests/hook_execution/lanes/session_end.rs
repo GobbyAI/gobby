@@ -11,10 +11,12 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, Lanes};
-use gobby_daemon::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
+use gobby_daemon::hook_handlers::composer::end_ports::{
+    EndDecision, EndDecisionError, EndRun, EndServices,
+};
 use gobby_daemon::hook_handlers::composer::provider_recovery::WakeBinding;
 use gobby_daemon::hook_handlers::session_end::{SessionEndStep, SessionEndTerminal};
-use gobby_ingress::adapter_execution::AdapterExecution;
+use gobby_ingress::adapter_execution::{AdapterExecution, AdapterExecutionError};
 use gobby_ingress::replay_decision::{ReplayRequest, decide_admitted_replay};
 use gobby_ingress::seams::HandlerError;
 use gobby_ingress::{Door, Replay, ReplayOutcome};
@@ -59,7 +61,7 @@ fn fenced_hub() -> Result<Hub> {
         acquire_timeout: Duration::from_secs(5),
     };
     let pool = Pool::build(hub.database.url(), settings)?;
-    hub.pool = Arc::new(pool.with_fence(WriteFence::new(DEPLOYMENT, 1)));
+    hub.replace_pool(pool.with_fence(WriteFence::new(DEPLOYMENT, 1)));
     connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
         "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
          VALUES ('{DEPLOYMENT}', 1, 'synthetic')"
@@ -163,7 +165,7 @@ impl EndServices for FailingAutoLink {
         owner: WakeBinding<'a>,
         run_id: uuid::Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
         self.0
             .end_services()
             .decision(owner, run_id, attested_turns)
@@ -186,19 +188,8 @@ impl EndServices for MovedProject {
     ) -> BoxFut<'a, Result<(), HandlerError>> {
         if step != SessionEndStep::MarkRecentlyHandled {
             self.later.lock().unwrap().push(format!("{step:?}"));
-            return self.lanes.end_services().apply(owner, step);
         }
-        Box::pin(async move {
-            self.lanes.end_services().apply(owner, step).await?;
-            let moved = async {
-                let client = self.pool.get().await?;
-                let project = uuid::Uuid::parse_str(super::super::NODE_PROJECT)?;
-                let update = "UPDATE sessions SET project_id = $2 WHERE id = $1";
-                anyhow::Ok(client.execute(update, &[&owner.session, &project]).await?)
-            };
-            assert_eq!(moved.await.expect("move the session's project"), 1);
-            Ok(())
-        })
+        self.lanes.end_services().apply(owner, step)
     }
 
     fn attested_turns<'a>(
@@ -231,10 +222,22 @@ impl EndServices for MovedProject {
         owner: WakeBinding<'a>,
         run_id: uuid::Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
-        self.lanes
-            .end_services()
-            .decision(owner, run_id, attested_turns)
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
+        Box::pin(async move {
+            let decision = self
+                .lanes
+                .end_services()
+                .decision(owner, run_id, attested_turns)
+                .await?;
+            let moved = async {
+                let client = self.pool.get().await?;
+                let project = uuid::Uuid::parse_str(super::super::NODE_PROJECT)?;
+                let update = "UPDATE sessions SET project_id = $2 WHERE id = $1";
+                anyhow::Ok(client.execute(update, &[&owner.session, &project]).await?)
+            };
+            assert_eq!(moved.await.expect("move the session's project"), 1);
+            Ok(decision)
+        })
     }
 }
 
@@ -956,7 +959,7 @@ fn native_session_end_completes_the_run_of_an_already_expired_session() -> Resul
     Ok(())
 }
 
-/// The status write finds the row outside the admitted scope, so nothing after it runs.
+/// The session moves after the run decision. The commit refuses before writes or follow-up effects.
 #[test]
 fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Result<()> {
     let hub = summary_hub()?;
@@ -973,7 +976,8 @@ fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Re
                  '{PROJECT}', '{SESSION}', '{{\"host_terminal_id\":\"end-seat\"}}',
                  'end-seat', 'end-epoch');
          INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json)
-         VALUES (gen_random_uuid(), '{SESSION}', 'end-fixture', '{{}}');
+         VALUES (gen_random_uuid(), '{SESSION}', 'end-fixture',
+                 '{{\"steps\":[{{\"name\":\"finish\"}}],\"exit_condition\":\"true\"}}');
          INSERT INTO tasks (id, project_id, title, seq_num, labels, validation_criteria)
          VALUES ('{TASK}', '{PROJECT}', 'Synthetic planning', 7,
                  '[\"interactive:planning-in-progress:{SESSION}\",\"retained\"]', 'fixture');"
@@ -1003,9 +1007,15 @@ fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Re
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime
-        .block_on(door.execute(managed_end(&hub).admitted()))
-        .map_err(|error| anyhow!("moved end was not acknowledged: {error:?}"))?;
+    match runtime.block_on(door.execute(managed_end(&hub).admitted())) {
+        Err(AdapterExecutionError::Unavailable { message }) => {
+            assert_eq!(
+                message,
+                "seam unavailable: the SessionEnd commit is unbound"
+            );
+        }
+        other => anyhow::bail!("expected the moved end to be refused at commit: {other:?}"),
+    }
     runtime.block_on(detached_work_ends(&hub.pool))?;
     let (project, after) = snapshot()?;
     assert_eq!(

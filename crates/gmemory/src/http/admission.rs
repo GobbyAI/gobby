@@ -8,6 +8,31 @@ use axum::{
 use gobby_core::admission::{self, Admission, Caller, Refusal};
 use serde_json::json;
 
+/// Only an unconfined operator may perform a maintenance or dream write.
+pub(crate) async fn admit_operator(request: Request, next: Next) -> Response {
+    let refusal = match request.extensions().get::<Admission>() {
+        Some(Admission::Rejected(refusal)) => Some(refusal.clone()),
+        None | Some(Admission::Unauthenticated) => {
+            Some(Refusal::new(StatusCode::UNAUTHORIZED, Some("missing_auth")))
+        }
+        Some(Admission::Admitted(
+            Caller::BreakGlass | Caller::ApiKey { .. } | Caller::Browser { .. },
+        )) => None,
+        Some(Admission::Admitted(Caller::BrowserConfined(_))) => Some(Refusal::new(
+            StatusCode::FORBIDDEN,
+            Some("browser_authority_refused"),
+        )),
+        Some(Admission::Admitted(_)) => Some(Refusal::new(
+            StatusCode::UNAUTHORIZED,
+            Some("route_not_permitted"),
+        )),
+    };
+    match refusal {
+        Some(refusal) => refusal.into_response(),
+        None => next.run(request).await,
+    }
+}
+
 /// Python's read permission on the reads its agent capability matrix lists (graph counts
 /// and rebuild status): an agent reads as an operator does, and every other class meets
 /// `admit_read`.

@@ -408,7 +408,7 @@ fn expanded_sidebar_draws_the_bands_and_records_the_hits() {
     assert!(!lines[1].contains('·'), "{:?}", lines[1]);
     // A blank row above the projects and agents bands.
     assert!(blank(lines[2]), "{:?}", lines[2]);
-    // Headings carry no controls: View › Sidebar holds each section's options.
+    // View › Sidebar holds the filters. The Agents heading shows its sort.
     assert_eq!(lines[3], " Projects");
     // `working` lists only alpha, folded, on one line with its counts.
     // The needs-you count takes the branch detail's room on this narrow row.
@@ -416,7 +416,7 @@ fn expanded_sidebar_draws_the_bands_and_records_the_hits() {
     assert!(!text.contains("beta (~)"), "{text}");
     assert!(!text.contains("feature"), "{text}");
     assert!(blank(lines[5]), "{:?}", lines[5]);
-    assert_eq!(lines[6], " Agents");
+    assert_eq!(lines[6], " Agents [Tab order]");
     assert_eq!(lines[7], " ⍾ default");
     assert_eq!(lines[8], "   codex/gpt-6-sol");
     assert!(blank(lines[9]), "{:?}", lines[9]);
@@ -539,7 +539,7 @@ fn wider_sidebar_shows_the_expanded_card() {
     let lines: Vec<&str> = text.lines().collect();
     // No agent runs in the worktree, so it draws no state glyph.
     assert_eq!(lines[5], "   └─   feature · #123         ");
-    assert_eq!(lines[7], " Agents                        ");
+    assert_eq!(lines[7], " Agents [Tab order]            ");
     assert_eq!(
         hits.worktrees,
         vec![("wt-1".to_string(), Rect::new(0, 5, 30, 1))]

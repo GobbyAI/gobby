@@ -5,8 +5,63 @@ use serde_json::Value;
 use crate::front_door::hook_runtime::pre_dispatch_failure::FailureKind;
 use crate::mcp::call_tool;
 use crate::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
+use crate::mcp::routing::{BackendTable, Dispatch};
 
-use super::Target;
+/// Whether the decision `policy` stamped on `context` still authorizes an effect. A context
+/// no stamping policy decided is admitted.
+pub(in crate::mcp) fn admits_effect(policy: &dyn PreDispatch, context: &CallContext) -> bool {
+    context
+        .policy_stamp
+        .get()
+        .is_none_or(|stamp| policy.admits_effect(stamp))
+}
+
+/// The backend a decided call is dispatched by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::mcp) enum Target {
+    /// In process, through the composed registry.
+    Native,
+    /// Through the compatibility endpoint.
+    Proxy,
+}
+
+/// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch,
+/// or the payload that answers instead. A Rewrite whose target is not Native fails closed.
+pub(in crate::mcp) async fn policy_pass(
+    table: &BackendTable,
+    policy: &dyn PreDispatch,
+    context: &CallContext,
+    call: CanonicalCall,
+) -> Result<CanonicalCall, Value> {
+    policy_route(table, policy, context, call, false)
+        .await
+        .map(|(call, _)| call)
+}
+
+/// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch
+/// and its backend, or the payload that answers instead. The deadline is one absolute
+/// instant, set once on the context before the pass, so the policy hands the same instant
+/// to its own transport. The decided names are routed through `table` once more and the
+/// policy is never asked again: a Native target is dispatched natively, with a Rewrite's
+/// arguments merged over the call's; any other target is dispatched with exactly the
+/// decided arguments through the Proxy backend when `proxy` is bound, and fails closed
+/// otherwise.
+pub(in crate::mcp) async fn policy_route(
+    table: &BackendTable,
+    policy: &dyn PreDispatch,
+    context: &CallContext,
+    call: CanonicalCall,
+    proxy: bool,
+) -> Result<(CanonicalCall, Target), Value> {
+    policy_route_where(
+        |server, tool| matches!(table.dispatch(server, tool), Dispatch::Native(_)),
+        policy,
+        context,
+        call,
+        proxy,
+    )
+    .await
+}
 
 pub(in crate::mcp) async fn policy_route_where(
     native: impl Fn(&str, &str) -> bool,
