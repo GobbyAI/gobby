@@ -1,4 +1,4 @@
-//! Dormant operator reads for the plan registry.
+//! Dormant operator commands for the plan registry.
 
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -23,6 +23,10 @@ const LIST: Click<'static> = Click {
 const SHOW: Click<'static> = Click {
     command: "plans show",
     usage: "Usage: gobby plans show [OPTIONS] PLAN_ID\n",
+};
+const ARCHIVE: Click<'static> = Click {
+    command: "plans archive",
+    usage: "Usage: gobby plans archive [OPTIONS] PLAN_ID\n",
 };
 const REVIEW_RUNS: Click<'static> = Click {
     command: "plans review-runs",
@@ -60,6 +64,14 @@ Options:
   --project TEXT
   --help          Show this message and exit.
 ";
+const ARCHIVE_HELP: &str = "
+  Archive a plan and remove its managed coverage manifest.
+
+Options:
+  --reason TEXT
+  --project TEXT
+  --help          Show this message and exit.
+";
 const REVIEW_RUNS_HELP: &str = "
   Show the plan expansion review-runs handoff surface.
 
@@ -83,12 +95,20 @@ const LIST_OPTIONS: &[ValueOption] = &[
     PROJECT,
 ];
 const SHOW_OPTIONS: &[ValueOption] = &[PROJECT];
+const ARCHIVE_OPTIONS: &[ValueOption] = &[
+    ValueOption {
+        long: "--reason",
+        short: None,
+    },
+    PROJECT,
+];
 const STATES: [&str; 2] = ["active", "archived"];
 const KINDS: [&str; 2] = ["implementation", "strategy"];
 
-enum Read {
+enum RegistryCommand {
     List,
     Show,
+    Archive,
 }
 
 pub(super) async fn run(
@@ -100,11 +120,18 @@ pub(super) async fn run(
         Ok(command) => command,
         Err(output) => return output,
     };
-    let (read, parsed) = match verb {
-        "list" => (Read::List, parse(&LIST, rest, LIST_HELP, LIST_OPTIONS, &[])),
+    let (command, parsed) = match verb {
+        "list" => (
+            RegistryCommand::List,
+            parse(&LIST, rest, LIST_HELP, LIST_OPTIONS, &[]),
+        ),
         "show" => (
-            Read::Show,
+            RegistryCommand::Show,
             parse(&SHOW, rest, SHOW_HELP, SHOW_OPTIONS, &["PLAN_ID"]),
+        ),
+        "archive" => (
+            RegistryCommand::Archive,
+            parse(&ARCHIVE, rest, ARCHIVE_HELP, ARCHIVE_OPTIONS, &["PLAN_ID"]),
         ),
         "review-runs" => {
             return match parse(
@@ -121,7 +148,7 @@ pub(super) async fn run(
                 Err(output) => output,
             };
         }
-        "archive" | "register" | "review-evidence" | "validate" => {
+        "register" | "review-evidence" | "validate" => {
             return GROUP.usage_error(&format!("Command '{verb}' is not available in gclient."));
         }
         _ => return GROUP.unknown_command(verb),
@@ -130,8 +157,8 @@ pub(super) async fn run(
         Ok(parsed) => parsed,
         Err(output) => return output,
     };
-    let mut request = match read {
-        Read::List => {
+    let mut request = match command {
+        RegistryCommand::List => {
             let mut request = json!({});
             for (option, key, choices) in
                 [("--state", "state", STATES), ("--kind", "plan_kind", KINDS)]
@@ -150,7 +177,14 @@ pub(super) async fn run(
             }
             request
         }
-        Read::Show => json!({"plan_id_or_ref": parsed.positions[0]}),
+        RegistryCommand::Show => json!({"plan_id_or_ref": parsed.positions[0]}),
+        RegistryCommand::Archive => {
+            let mut request = json!({"plan_id": parsed.positions[0]});
+            if let Some(reason) = parsed.value("--reason") {
+                request["reason"] = json!(reason);
+            }
+            request
+        }
     };
     if let Some(project) = parsed.value("--project").filter(|value| !value.is_empty()) {
         request["project"] = json!(project);
@@ -161,7 +195,8 @@ pub(super) async fn run(
             Err(error) => return OperatorOutput::from_error(error),
         }
     }
-    read.registry(client, &request)
+    command
+        .registry(client, &request)
         .await
         .unwrap_or_else(OperatorOutput::from_error)
 }
@@ -181,15 +216,16 @@ fn parse<'a>(
     Ok(parsed)
 }
 
-impl Read {
+impl RegistryCommand {
     async fn registry(
         self,
         client: &OperatorClient,
         request: &Value,
     ) -> Result<OperatorOutput, CommandError> {
-        let tool = match self {
-            Self::List => "list_plans",
-            Self::Show => "get_plan",
+        let (tool, fallback) = match self {
+            Self::List => ("list_plans", "plan registry read failed"),
+            Self::Show => ("get_plan", "plan registry read failed"),
+            Self::Archive => ("archive_plan", "plan registry request failed"),
         };
         let reply = client
             .request(
@@ -213,7 +249,7 @@ impl Read {
                 .as_str()
                 .or_else(|| body["message"].as_str())
                 .or_else(|| body["error"].as_str())
-                .unwrap_or("plan registry read failed");
+                .unwrap_or(fallback);
             return Err(CommandError {
                 code: 1,
                 message: format!("Error: {}", escape_terminal_text(message)),
@@ -222,6 +258,14 @@ impl Read {
         match self {
             Self::List => render_list(&result["plans"]),
             Self::Show => render_plan(&result["plan"]),
+            Self::Archive => {
+                let plan = &result["plan"];
+                Ok(stdout(format!(
+                    "Archived {}: {}\n",
+                    field(plan, "plan_id")?,
+                    field(plan, "plan_path")?,
+                )))
+            }
         }
     }
 }
