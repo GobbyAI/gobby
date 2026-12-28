@@ -144,11 +144,22 @@ fn discovery_recommendation_renders_scoped_model_inputs_and_filters_model_output
         })));
         let requests = host.0.lock().expect("generation requests");
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["messages"][0]["content"], "Task: inspect the project. Visible: shared");
-        assert_eq!(
-            requests[1]["messages"][0]["content"],
+        let expected_prompts = [
+            "Task: inspect the project. Visible: shared",
             "Task: inspect the project. Candidates: - shared/inspect: Inspect a project. Limit: 1",
-        );
+        ];
+        for (request, expected) in requests.iter().zip(expected_prompts) {
+            let mut prompts = request["messages"]
+                .as_array()
+                .expect("provider messages")
+                .iter()
+                .filter(|message| message["role"] == "user");
+            assert_eq!(
+                prompts.next().and_then(|message| message["content"].as_str()),
+                Some(expected),
+            );
+            assert!(prompts.next().is_none(), "one user message per request");
+        }
         assert!(fixture.log.relays().is_empty());
         Ok(())
     })
