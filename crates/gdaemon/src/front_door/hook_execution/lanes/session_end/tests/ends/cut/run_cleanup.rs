@@ -139,7 +139,7 @@ async fn block(attention: &AttentionStore, run: &str, session: &str) -> anyhow::
             session_id: Some(session),
             state: Some("blocked"),
             reason: Some("prompt"),
-            kind: Some("prompt"),
+            kind: Some("actionable"),
             fingerprint: Some("fixture-prompt"),
             ..AttentionTransition::default()
         })
