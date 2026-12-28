@@ -362,13 +362,12 @@ impl Processor {
             let id = row.try_get(0).map_err(DomainError::internal)?;
             let path: String = row.try_get(1).map_err(DomainError::internal)?;
             let source: String = row.try_get(2).map_err(DomainError::internal)?;
-            if self
+            if let Err(error) = self
                 .inner
-                .register_at(id, Path::new(&path), &source, ticket)
+                .register_at(id, Path::new(&path), &source, ticket, Some(pool))
                 .await
-                .is_err()
             {
-                tracing::warn!("processor transcript refused");
+                tracing::warn!(%error, "processor transcript refused");
             }
         }
         let _drained = self.inner.active.write().await;
@@ -693,7 +692,8 @@ impl Inner {
         source: &str,
     ) -> Result<Option<Arc<Registration>>, DomainError> {
         let ticket = self.state().ticket();
-        self.register_at(session_id, path, source, ticket).await
+        self.register_at(session_id, path, source, ticket, None)
+            .await
     }
 
     async fn register_at(
@@ -702,6 +702,7 @@ impl Inner {
         path: &Path,
         source: &str,
         ticket: u64,
+        baseline: Option<&Pool>,
     ) -> Result<Option<Arc<Registration>>, DomainError> {
         let _active = self.active.read().await;
         let fence = {
@@ -721,7 +722,8 @@ impl Inner {
                 .as_ref()
                 .map(|generation| generation.fence.clone())
         };
-        let register = self.open_registration(session_id, path, source, ticket, fence.as_ref());
+        let register =
+            self.open_registration(session_id, path, source, ticket, fence.as_ref(), baseline);
         if let Some(fence) = fence.as_ref() {
             self.work_fence(fence)?.scope(register).await
         } else {
@@ -736,8 +738,35 @@ impl Inner {
         source: &str,
         ticket: u64,
         fence: Option<&FenceCapture>,
+        baseline: Option<&Pool>,
     ) -> Result<Option<Arc<Registration>>, DomainError> {
-        let row = self.host.session(session_id).await?;
+        let row = if let Some(pool) = baseline {
+            // A row retired after capture must never open a transcript from the baseline.
+            let current = pool
+                .fenced_transaction(None, async |tx| {
+                    tx.query_opt(
+                        "SELECT machine_id, source, transcript_path FROM sessions
+                         WHERE id = $1 AND status = ANY($2)",
+                        &[&session_id, &LIVE_STATUSES.as_slice()],
+                    )
+                    .await
+                })
+                .await
+                .map_err(DomainError::internal)?;
+            let Some(current) = current else {
+                return Ok(None);
+            };
+            Some(ProcessorSession {
+                machine_id: current.try_get(0).map_err(DomainError::internal)?,
+                source: current.try_get(1).map_err(DomainError::internal)?,
+                transcript_path: current
+                    .try_get::<_, Option<String>>(2)
+                    .map_err(DomainError::internal)?
+                    .map(PathBuf::from),
+            })
+        } else {
+            self.host.session(session_id).await?
+        };
         let superseded = fence.is_some()
             && row.as_ref().is_some_and(|row| {
                 row.source != source || row.transcript_path.as_deref() != Some(path)
