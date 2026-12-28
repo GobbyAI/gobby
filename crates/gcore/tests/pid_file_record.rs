@@ -90,8 +90,8 @@ fn a_malformed_regular_pid_is_absent_for_maintenance() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let pid_file = dir.path().join("gobby.pid");
     fs::write(&pid_file, b"malformed")?;
-    let admission = require_maintenance_claim(&pid_file, None)?;
-    assert!(matches!(admission, MaintenanceAdmission::Acquired(_)));
+    let admission = require_maintenance_claim(&pid_file, None);
+    assert!(matches!(admission, Ok(MaintenanceAdmission::Acquired(_))));
     assert_eq!(fs::read(pid_file)?, b"malformed");
     Ok(())
 }
