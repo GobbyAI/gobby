@@ -18,6 +18,28 @@ use crate::{
     store::{MemoryStore, MemoryType, RECORD, Result, StoreError, decode},
 };
 
+#[derive(Clone, Copy)]
+pub(crate) struct RestoreScope {
+    pub(crate) project: Uuid,
+    pub(crate) allow_global: bool,
+}
+
+impl RestoreScope {
+    fn check(self, project: Option<Uuid>, global: bool) -> Result<()> {
+        if project != Some(self.project) {
+            return Err(StoreError::RestoreScope(
+                "Memory restore project is outside the verified scope",
+            ));
+        }
+        if global && !self.allow_global {
+            return Err(StoreError::RestoreScope(
+                "Memory restore requires an operator for global rows",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct NewMemory {
     pub content: String,
     pub project_id: String,
@@ -330,7 +352,7 @@ impl MemoryStore {
 
     /// Restore validated backup records, newest write winning, and return Python's count.
     pub(crate) async fn restore_records(&self, records: &[Value]) -> Result<usize> {
-        let (count, _) = self.restore_records_with_outcomes(records).await?;
+        let (count, _) = self.restore_records_with_outcomes(records, None).await?;
         Ok(count)
     }
 
@@ -339,10 +361,13 @@ impl MemoryStore {
     pub(crate) async fn restore_records_with_outcomes(
         &self,
         records: &[Value],
+        scope: Option<RestoreScope>,
     ) -> Result<(usize, Vec<(Uuid, Restored)>)> {
         let state = EmbeddingGenerationState::new(self.shared_pool());
         self.pool()
-            .transaction(None, async |tx| restore_in(tx, &state, records).await)
+            .transaction(None, async |tx| {
+                restore_in(tx, &state, records, scope).await
+            })
             .await
     }
 }
@@ -658,19 +683,44 @@ async fn restore_in(
     tx: &Transaction<'_>,
     state: &EmbeddingGenerationState,
     records: &[Value],
+    scope: Option<RestoreScope>,
 ) -> Result<(usize, Vec<(Uuid, Restored)>)> {
     let incoming = records
         .iter()
         .map(Incoming::new)
         .collect::<Result<Vec<_>>>()?;
-    // Python decides what to skip and count before it waits for any lock.
+    if let Some(scope) = scope {
+        let ids: Vec<Uuid> = incoming.iter().map(|memory| memory.id).collect();
+        for memory in &incoming {
+            scope.check(
+                memory
+                    .text("project_id")
+                    .and_then(|id| Uuid::parse_str(id).ok()),
+                memory.record["is_global"].as_bool().unwrap_or_default(),
+            )?;
+        }
+        lock_memories(tx, ids.iter().copied()).await?;
+        for row in tx
+            .query(
+                "SELECT project_id, COALESCE(is_global, FALSE) AS is_global
+             FROM memories WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+                &[&ids],
+            )
+            .await?
+        {
+            scope.check(row.try_get("project_id")?, row.try_get("is_global")?)?;
+        }
+    }
+    // The unscoped importer retains Python's pre-lock count and skip semantics.
     let mut counted = Vec::new();
     for memory in incoming {
         let row = tx
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $2::text::uuid) AS owned,
-                        EXISTS (SELECT 1 FROM memories
-                                WHERE id = $1 AND updated_at >= $3::text::timestamptz) AS kept",
+                        m.id IS NOT NULL AS present, m.project_id,
+                        COALESCE(m.is_global, FALSE) AS is_global,
+                        COALESCE(m.updated_at >= $3::text::timestamptz, FALSE) AS kept
+                 FROM (SELECT 1) AS input LEFT JOIN memories m ON m.id = $1",
                 &[
                     &memory.id,
                     &memory.text("project_id"),
@@ -678,6 +728,11 @@ async fn restore_in(
                 ],
             )
             .await?;
+        if let Some(scope) = scope
+            && row.try_get::<_, bool>("present")?
+        {
+            scope.check(row.try_get("project_id")?, row.try_get("is_global")?)?;
+        }
         if !row.try_get::<_, bool>("owned")? {
             return Err(StoreError::Rejected(format!(
                 "Memory {}: owner project does not exist",
@@ -693,7 +748,9 @@ async fn restore_in(
     }
 
     let ids: Vec<Uuid> = counted.iter().map(|memory| memory.id).collect();
-    lock_memories(tx, ids.iter().copied()).await?;
+    if scope.is_none() {
+        lock_memories(tx, ids.iter().copied()).await?;
+    }
     // Each row's tags and whether it is hidden, read under the lock before any write.
     let mut existing = HashMap::new();
     for row in tx
@@ -712,7 +769,7 @@ async fn restore_in(
     let mut winners = Vec::with_capacity(counted.len());
     for memory in &counted {
         let prior = existing.get(&memory.id);
-        if restore_one(tx, state, memory, prior.map(|(tags, _)| tags)).await? {
+        if restore_one(tx, state, memory, prior.map(|(tags, _)| tags), scope).await? {
             let outcome = match prior {
                 None => Restored::Created,
                 Some((_, true)) => Restored::Reactivated,
@@ -729,6 +786,7 @@ async fn restore_one(
     state: &EmbeddingGenerationState,
     memory: &Incoming<'_>,
     existing_tags: Option<&Vec<String>>,
+    scope: Option<RestoreScope>,
 ) -> Result<bool> {
     let content = py_strip(memory.text("content").unwrap_or_default());
     if content.is_empty() {
@@ -764,6 +822,7 @@ async fn restore_one(
                  last_dreamed_at = CASE WHEN m.deleted_at IS NOT NULL THEN NULL
                                         ELSE m.last_dreamed_at END
              WHERE excluded.updated_at > m.updated_at
+             AND ($14::uuid IS NULL OR (m.project_id = $14 AND ($15 OR NOT COALESCE(m.is_global, FALSE))))
              RETURNING 1",
             &[
                 &memory.id,
@@ -779,9 +838,21 @@ async fn restore_one(
                 &tags_json(&tags),
                 &memory.text("created_at"),
                 &memory.text("updated_at"),
+                &scope.map(|scope| scope.project),
+                &scope.is_none_or(|scope| scope.allow_global),
             ],
         )
         .await?;
+    // A writer outside the advisory-lock protocol can insert a missing ID before our upsert.
+    if let Some(scope) = scope
+        && written.is_none()
+    {
+        let row = tx.query_one(
+            "SELECT project_id, COALESCE(is_global, FALSE) AS is_global FROM memories WHERE id = $1",
+            &[&memory.id],
+        ).await?;
+        scope.check(row.try_get("project_id")?, row.try_get("is_global")?)?;
+    }
     if written.is_some() || current_tags != tags {
         append(tx, state, memory.id, false).await?;
     }

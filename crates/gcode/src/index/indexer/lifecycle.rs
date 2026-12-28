@@ -271,12 +271,12 @@ fn count_machine_rows(
         return 0;
     };
     let sql = if symbols {
-        "SELECT COUNT(*)::BIGINT AS count
-         FROM code_symbols cs
+        "SELECT COALESCE(SUM(cif.symbol_count), 0)::BIGINT AS count
+         FROM code_indexed_files cif
          JOIN code_indexed_file_states cifs
-           ON cifs.project_id = cs.project_id
-          AND cifs.file_path = cs.file_path
-          AND cifs.content_hash = cs.file_content_hash
+           ON cifs.project_id = cif.project_id
+          AND cifs.file_path = cif.file_path
+          AND cifs.content_hash = cif.content_hash
          WHERE cifs.machine_id = $1 AND cifs.project_id = $2"
     } else {
         "SELECT COUNT(*)::BIGINT AS count

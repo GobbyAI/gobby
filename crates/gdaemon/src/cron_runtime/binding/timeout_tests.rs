@@ -67,11 +67,12 @@ impl Fixture {
                 Ok(CronSettings {
                     scheduler: SchedulerConfig::default(),
                     running_timeout: Duration::from_secs(1_440),
+                    shell_pipe_drain_grace: Duration::ZERO,
                     check_interval_seconds: 60,
                     cleanup_after_days: 7,
                 })
             },
-            move |_, _, _| {
+            move |_, _, _, _| {
                 let gate = Arc::clone(&gate);
                 async move {
                     gate.notified().await;

@@ -94,6 +94,8 @@ impl RouteLatch {
 pub struct TerminalFamily {
     supervisor: Option<HostSupervisor>,
     route: Option<Arc<Route>>,
+    #[cfg(unix)]
+    composer: Option<Arc<crate::composer_ledger::saver::ComposerSaver>>,
 }
 
 impl TerminalFamily {
@@ -108,7 +110,18 @@ impl TerminalFamily {
                 SupervisorMode::Observer => None,
             },
             route: None,
+            #[cfg(unix)]
+            composer: None,
         }
+    }
+
+    #[cfg(unix)]
+    pub fn with_composer_saver(
+        mut self,
+        saver: Arc<crate::composer_ledger::saver::ComposerSaver>,
+    ) -> Self {
+        self.composer = Some(saver);
+        self
     }
 
     /// Publishes the loopback write route in Owner mode. Its native runtime
@@ -127,7 +140,13 @@ impl TerminalFamily {
         let (leases, mut lifecycle) = Registry::new(LIFECYCLE_CAPACITY);
         // Nothing consumes lifecycle events yet; draining them keeps publication from faulting.
         tokio::spawn(async move { while lifecycle.recv().await.is_some() {} });
-        let native: Arc<dyn Runtime> = Arc::new(NativeWrite::new(options.clone()));
+        let runtime = NativeWrite::new(options.clone());
+        #[cfg(unix)]
+        let runtime = match &self.composer {
+            Some(saver) => runtime.with_composer_saver(Arc::clone(saver)),
+            None => runtime,
+        };
+        let native: Arc<dyn Runtime> = Arc::new(runtime);
         let runtimes = Runtimes {
             native: Some(native),
         };

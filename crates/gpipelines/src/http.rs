@@ -436,7 +436,7 @@ fn dump_json(value: &Value) -> String {
     gobby_runtime::json::dumps(&Json::from(value))
 }
 
-fn iso(time: DateTime<Utc>) -> String {
+pub(crate) fn iso(time: DateTime<Utc>) -> String {
     let format = if time.timestamp_subsec_micros() == 0 {
         SecondsFormat::Secs
     } else {

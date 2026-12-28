@@ -358,10 +358,17 @@ impl TelegramAdapter {
 
         let mut decoded = Vec::with_capacity(updates.len());
         for update in updates {
-            decoded.push((
-                update.get("update_id").and_then(py_int),
-                self.decode_update(update, &http).await,
-            ));
+            match self.decode_update(update, &http).await.transpose() {
+                Ok(message) => {
+                    decoded.push((update.get("update_id").and_then(py_int), message));
+                }
+                Err(error) if decoded.is_empty() => return Err(error),
+                // What came before is handled now. This update and the rest are asked again.
+                Err(error) => {
+                    tracing::warn!(%error, "a Telegram update could not be decoded yet");
+                    break;
+                }
+            }
         }
         let (messages, unsaved) = {
             let mut state = self.state();
@@ -422,11 +429,10 @@ impl TelegramAdapter {
         let Ok(update) = serde_json::from_slice(payload) else {
             return Ok(Vec::new());
         };
-        Ok(self
-            .decode_update(&update, &connection)
+        self.decode_update(&update, &connection)
             .await
             .into_iter()
-            .collect())
+            .collect()
     }
 
     /// Stores a moved offset; a refused store fails the caller, as Python's raising
@@ -716,6 +722,42 @@ impl ChannelAdapter for TelegramAdapter {
         Box::pin(self.send(message))
     }
 
+    /// Called once without a retry: after a wait the typing state can be out of date.
+    fn send_typing<'a>(
+        &'a self,
+        conversation: &'a str,
+        thread: Option<&'a str>,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async move {
+            let mut payload = json!({"chat_id": conversation, "action": "typing"});
+            if let Some(thread) = thread {
+                payload["message_thread_id"] = json!(outbound_thread_id(thread)?);
+            }
+            confirmed(self.http()?.as_ref(), "sendChatAction", &payload).await
+        })
+    }
+
+    /// Called once without a retry, like the typing state.
+    fn set_reaction<'a>(
+        &'a self,
+        conversation: &'a str,
+        platform_message_id: &'a str,
+        reaction: Option<&'a str>,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async move {
+            let message_id: i64 = platform_message_id.parse().map_err(|_| {
+                AdapterError::Platform("Telegram reaction message ID must be an integer".to_owned())
+            })?;
+            let shown: Vec<_> = reaction
+                .map(|emoji| json!({"type": "emoji", "emoji": emoji}))
+                .into_iter()
+                .collect();
+            let payload =
+                json!({"chat_id": conversation, "message_id": message_id, "reaction": shown});
+            confirmed(self.http()?.as_ref(), "setMessageReaction", &payload).await
+        })
+    }
+
     fn edit_stored<'a>(&'a self, edit: StoredEdit<'a>) -> BoxFut<'a, Result<(), EditError>> {
         Box::pin(self.edit_stored_message(edit))
     }
@@ -897,6 +939,26 @@ fn without_description(error: TelegramHttpError) -> TelegramHttpError {
         },
         other => other,
     }
+}
+
+/// Makes one call whose answer says only whether it worked.
+async fn confirmed(
+    http: &TelegramHttp,
+    method: &'static str,
+    payload: &Value,
+) -> Result<(), AdapterError> {
+    let answer = http.call_once(method, Some(payload)).await;
+    let answer = answer.map_err(http_error)?;
+    if answer.get("ok").is_some_and(truthy) {
+        return Ok(());
+    }
+    let description = answer
+        .get("description")
+        .map_or_else(|| "unknown Telegram API error".to_owned(), py_str);
+    Err(AdapterError::Platform(format!(
+        "Telegram {method} failed: {}",
+        http.clean_description(&description)
+    )))
 }
 
 /// The adapter failure a call's failure stands for; no text carries the token or a URL.

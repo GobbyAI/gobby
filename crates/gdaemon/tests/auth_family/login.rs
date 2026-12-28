@@ -119,7 +119,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// `None` after a skip line when `DATABASE_URL` is unset.
+    /// Always `Some`: a missing hub panics.
     fn open(password_hash: &str) -> Option<Self> {
         let run = ready_database()?;
         let mut client =

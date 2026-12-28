@@ -492,3 +492,43 @@ fn sidecars_and_resume_are_shared_with_python() -> Result<()> {
     assert_eq!(fs::read(&path)?, before);
     Ok(())
 }
+
+/// An index saved right after a hidden system prompt remembers that the group before it is
+/// closed, so extending it finds the same groups as reading the whole transcript.
+#[test]
+fn index_extended_after_a_hidden_system_prompt_starts_a_new_group() -> Result<()> {
+    let folder = tempfile::TempDir::new()?;
+    let path = folder.path().join("claude.jsonl");
+    let cache = folder.path().join("cache");
+    let index = || {
+        available(get_or_build_index(
+            &path,
+            &cache,
+            CliFormat::Claude,
+            SESSION,
+        ))
+    };
+    let assistant = |id: &str| {
+        json!({"type": "assistant", "timestamp": "2026-01-02T03:04:05Z", "message": {
+            "id": id, "role": "assistant", "content": [{"type": "text", "text": id}]}})
+    };
+    let hidden = json!({"type": "user", "isMeta": true, "promptSource": "system",
+        "timestamp": "2026-01-02T03:04:05Z",
+        "message": {"role": "user", "content": "Hidden text"}});
+    fs::write(&path, format!("{}\n{hidden}\n", assistant("first")))?;
+    assert_eq!(index()?.total_groups, 1);
+
+    writeln!(
+        OpenOptions::new().append(true).open(&path)?,
+        "{}",
+        assistant("second")
+    )?;
+    let whole = available(build_index(&path, CliFormat::Claude, SESSION))?;
+    assert_eq!(whole.total_groups, 2, "whole transcript");
+    assert_eq!(
+        whole.parsed_message_count, 2,
+        "a hidden prompt is no message"
+    );
+    assert_eq!(index()?, whole, "extended from the saved index");
+    Ok(())
+}

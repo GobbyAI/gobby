@@ -144,6 +144,7 @@ pub(super) fn publish_append(
         "raw_record_count": index.raw_record_count, "parsed_message_count": index.parsed_message_count,
         "total_groups": index.total_groups, "next_parser_index": index.next_parser_index,
         "next_raw_line_no": index.next_raw_line_no, "safe_to_start_event": index.safe_to_start_event,
+        "last_group_closed": index.last_group_closed,
         "role_message_counts": index.role_message_counts, "session_stats": index.session_stats,
         "parser_state": index.parser_state, "post_pass_adjustments": index.post_pass_adjustments,
         "boundaries": boundaries, "parsed_boundaries": parsed, "tool_first_open": tools,

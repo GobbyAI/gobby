@@ -127,7 +127,7 @@ impl AcpLifecycleHost for Fixture {
         &'a self,
         operation: Operation,
         row: &'a AcpSession,
-    ) -> BoxFut<'a, Result<(), LifecycleError>> {
+    ) -> BoxFut<'a, Result<Option<Value>, LifecycleError>> {
         Box::pin(async move {
             if self.block == Some(Block::Capability) {
                 return Err(LifecycleError::CapabilityUnsupported);
@@ -141,13 +141,16 @@ impl AcpLifecycleHost for Fixture {
             if self.block == Some(Block::RpcFailure) {
                 return Err(LifecycleError::Internal);
             }
-            Ok(())
+            Ok(None)
         })
     }
 
-    fn expire<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<AcpSession>, LifecycleError>> {
+    fn expire<'a>(
+        &'a self,
+        session: &'a AcpSession,
+    ) -> BoxFut<'a, Result<Option<AcpSession>, LifecycleError>> {
         Box::pin(async move {
-            self.log(Call::Expire(id.into()));
+            self.log(Call::Expire(session.id.clone()));
             Ok(self.row.clone().map(|mut row| {
                 row.wire.insert("status".into(), json!("expired"));
                 row
@@ -155,9 +158,12 @@ impl AcpLifecycleHost for Fixture {
         })
     }
 
-    fn delete<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<DeleteOutcome, LifecycleError>> {
+    fn delete<'a>(
+        &'a self,
+        session: &'a AcpSession,
+    ) -> BoxFut<'a, Result<DeleteOutcome, LifecycleError>> {
         Box::pin(async move {
-            self.log(Call::Delete(id.into()));
+            self.log(Call::Delete(session.id.clone()));
             self.outcome.clone()
         })
     }

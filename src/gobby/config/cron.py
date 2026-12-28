@@ -36,6 +36,13 @@ class CronConfig(BaseModel):
         default=[30, 60, 300, 900, 3600],
         description="Exponential backoff delays in seconds for consecutive failures",
     )
+    shell_pipe_drain_grace_ms: int = Field(
+        default=50,
+        ge=0,
+        le=250,
+        strict=True,
+        description="Maximum milliseconds to wait for native shell output to close after stopping",
+    )
 
     @field_validator("check_interval_seconds")
     @classmethod

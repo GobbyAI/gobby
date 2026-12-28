@@ -53,7 +53,7 @@ pub(crate) struct ResumePoint {
     pub(crate) next_parser_index: usize,
     pub(crate) parser_state: Value,
     pub(crate) stats: MessageStats,
-    /// The last group, still open, when the index holds any.
+    /// The last group, when the index holds any: still open unless a hidden prompt ended it.
     pub(crate) render: Option<RenderState>,
 }
 
@@ -86,11 +86,13 @@ pub(crate) fn load_resume_point(
         next_parser_index: index.next_parser_index,
         parser_state: index.parser_state,
         stats: index.session_stats,
-        render: tail
-            .groups
-            .pop()
-            .zip(group_start)
-            .map(|(message, start)| RenderState::restore(message, index.tool_first_open, start)),
+        render: tail.groups.pop().zip(group_start).map(|(message, start)| {
+            let mut state = RenderState::restore(message, index.tool_first_open, start);
+            if index.last_group_closed {
+                state.close_current();
+            }
+            state
+        }),
     }))
 }
 

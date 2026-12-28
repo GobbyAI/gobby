@@ -33,7 +33,9 @@ class _WakeJob:
         try:
             with notice_dispatch() if notice else nullcontext():
                 if len(session_ids) == 1:
-                    return [await dispatcher.dispatch_live_wake(session_ids[0])]
+                    from gobby.events.wake_batch import dispatch_mailbox_wake
+
+                    return [await dispatch_mailbox_wake(dispatcher, session_ids[0])]
                 return await dispatcher.dispatch_live_wakes(list(session_ids))
         except Exception:
             logger.exception("Live mailbox wake job failed")

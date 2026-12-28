@@ -761,6 +761,35 @@ fn rust_leg(cases: &[AuthCase]) -> RustLeg {
     let run = run_status(&daemon, &credentials.run_id);
     let all: Vec<&AuthCase> = cases.iter().collect();
     let open = answers(&daemon, &all, &credentials, false, native);
+    if pending
+        .iter()
+        .chain(&open)
+        .any(|answer| answer.code.as_deref() == Some("claimant_unverified"))
+    {
+        let logs = home_of(&daemon).join("logs");
+        let known_classes = [
+            "incomplete_scan",
+            "no_owner",
+            "several_owners",
+            "start_unread",
+            "owner_changed",
+            "claimant_unread",
+        ];
+        for name in ["errors.log", "daemon_error.log"] {
+            let log = std::fs::read_to_string(logs.join(name)).unwrap_or_default();
+            let classes: Vec<_> = log
+                .lines()
+                .filter(|line| {
+                    line.contains("could not prove the socket peer")
+                        || line.contains("could not read the socket peer's CLI")
+                })
+                .filter_map(|line| known_classes.iter().find(|class| line.contains(**class)))
+                .rev()
+                .take(8)
+                .collect();
+            println!("service auth socket proof ({name}): {classes:?}");
+        }
+    }
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
     println!("service auth: the seeded agent run's status once open: {run}");

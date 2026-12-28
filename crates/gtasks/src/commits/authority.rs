@@ -22,8 +22,8 @@ use super::{AutoLinkRequest, AutoLinkResult, CommitError};
 use crate::detail::resolve_mcp_task_reference;
 use crate::diff::net_patch::{CommitPaths, collect_commit_paths};
 use crate::git::{
-    CheckoutScope, ProjectCheckoutScope, RepoPathRefusal, resolve_project_repo_path,
-    resolve_task_repo_path,
+    CheckoutScope, LivePathConflict, ProjectCheckoutScope, RepoPathRefusal,
+    resolve_project_repo_path, resolve_task_repo_path,
 };
 use crate::targets::CheckoutRefusal;
 
@@ -728,7 +728,7 @@ fn commit_paths_available(
     paths: &BTreeSet<String>,
     checkout_root: Option<&str>,
     commit_path_times: Option<&BTreeMap<String, f64>>,
-) -> Result<(), CommitError> {
+) -> Result<(), LivePathConflict> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -783,18 +783,21 @@ fn commit_paths_available(
                 Value::String(text) => text.clone(),
                 other => other.to_string(),
             };
-            return Err(refused(
-                COMMIT_PATHS,
-                format!(
-                    "Cannot link or close this commit; split changes by task. Paths {} are \
-                     live-attributed to {reference}; select {reference} with claim_task or \
-                     finish that task before editing them.",
-                    overlap.join(", ")
-                ),
-            ));
+            return Err(LivePathConflict {
+                task_id: other.clone(),
+                reference,
+                paths: overlap.join(", "),
+            });
         }
     }
     Ok(())
+}
+
+fn commit_path_refusal(message: &str) -> CommitError {
+    refused(
+        COMMIT_PATHS,
+        format!("Cannot link or close this commit; split changes by task. {message}"),
+    )
 }
 
 /// `assert_auto_link_commit_available`: check one discovered commit before it is linked.
@@ -853,10 +856,13 @@ async fn held_paths_available(
     };
     // `assert_task_commit_paths_available_async`: an edit begun after the commit is free.
     let Some(stamp) = commit.committed else {
-        return Err(refused(
-            COMMIT_PATHS,
-            format!("{conflict} Cannot prove overlapping paths' commit chronology."),
-        ));
+        let message = conflict
+            .message_in(tx, owner, &root)
+            .await
+            .unwrap_or_else(|_| conflict.to_string());
+        return Err(commit_path_refusal(&format!(
+            "{message} Cannot prove overlapping paths' commit chronology."
+        )));
     };
     // The one commit changes every collected path, against one parent or another.
     let times: BTreeMap<String, f64> = paths.iter().map(|path| (path.clone(), stamp)).collect();
@@ -865,17 +871,20 @@ async fn held_paths_available(
     else {
         return Ok(());
     };
-    if root.is_empty() {
-        return Err(conflict);
+    if !root.is_empty()
+        && let Ok(Some(filtered)) = edit_provenance::without_misattributed_starts(
+            tx, owner, task_id, &root, paths, &variables,
+        )
+        .await
+        && commit_paths_available(&filtered, task_id, paths, Some(&root), Some(&times)).is_ok()
+    {
+        return Ok(());
     }
-    let Ok(Some(filtered)) =
-        edit_provenance::without_misattributed_starts(tx, owner, task_id, &root, paths, &variables)
-            .await
-    else {
-        return Err(conflict);
-    };
-    commit_paths_available(&filtered, task_id, paths, Some(&root), Some(&times))
-        .map_err(|_| conflict)
+    let message = conflict
+        .message_in(tx, owner, &root)
+        .await
+        .unwrap_or_else(|_| conflict.to_string());
+    Err(commit_path_refusal(&message))
 }
 
 /// The claim owner's stored session variables.

@@ -1,4 +1,4 @@
-//! The dream planner's model call, its settings and the platform truth digest. No database.
+//! The dream planner's model call, admitted settings and platform truth digest.
 
 use std::{
     collections::VecDeque,
@@ -21,16 +21,25 @@ use gobby_core::{
         ConfigEpoch, ConfigEpochPublisher, ContextParts, DegradedServices, Extensions,
         FamilyContext, FramePublisher, PublishRefused, config_channel,
     },
+    postgres::connect_readwrite_without_grant,
+    postgres_pool::{Pool, PoolSettings},
     route_family::BoxFut,
+    schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_memory::dream::{
-    DreamPlanner, DreamPlannerRequest, DreamServiceConfig, ServiceDreamPlanner,
-    current_truth_digest,
+    Admission, DreamPlanner, DreamPlannerRequest, DreamRunRequest, DreamServiceConfig,
+    MemoryDreamService, ServiceDreamPlanner, current_truth_digest,
 };
 use gobby_runtime::{config::ActiveState, secrets::SecretError};
+use gobby_test_support::{
+    database::start_migrated_run_database,
+    hub_guard::{check_test_hub, database_url_for_tests},
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
+use uuid::Uuid;
 
 const FIRST: &str = "endpoint:fixture-first/first-model";
 const SECOND: &str = "endpoint:fixture-second/second-model";
@@ -101,6 +110,7 @@ impl AiHost for Model {
 
 struct Fixture {
     planner: ServiceDreamPlanner,
+    context: FamilyContext,
     model: Arc<Model>,
     settings: Arc<ConfigEpochPublisher>,
 }
@@ -143,6 +153,7 @@ impl Fixture {
         let host: Arc<dyn AiHost> = model.clone();
         let state = AiState::new(snapshot, Arc::new(NoSecrets), host);
         let mut extensions = Extensions::new();
+        extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
         extensions.insert_shared(Arc::new(TextGenerationService::new(state)));
         let (settings, config) = config_channel(epoch(1, dream));
         let context = FamilyContext::new(ContextParts {
@@ -159,7 +170,8 @@ impl Fixture {
             extensions,
         });
         Self {
-            planner: ServiceDreamPlanner::new(context),
+            planner: ServiceDreamPlanner::new(context.clone()),
+            context,
             model,
             settings,
         }
@@ -168,6 +180,14 @@ impl Fixture {
     fn models(&self) -> Vec<Value> {
         let bodies = self.model.bodies.lock().expect("model bodies");
         bodies.iter().map(|body| body["model"].clone()).collect()
+    }
+
+    fn request(&self) -> DreamPlannerRequest {
+        let mut request = request();
+        request.settings = DreamServiceConfig::from_epoch(&self.context.config_epoch())
+            .sweep
+            .planner;
+        request
     }
 }
 
@@ -191,6 +211,7 @@ fn request() -> DreamPlannerRequest {
             "properties": {"actions": {"type": "array"}},
         }),
         profile: "memory.dream",
+        settings: Default::default(),
         max_tokens: Some(321),
         deadline: Duration::from_secs(1),
     }
@@ -203,7 +224,7 @@ async fn planner_sends_the_prompt_and_token_limit_to_the_configured_candidate() 
         json!({"memory.dream.candidates": [SECOND]}),
         vec![plan.clone()],
     );
-    assert_eq!(fixture.planner.generate(request()).await, Ok(plan));
+    assert_eq!(fixture.planner.generate(fixture.request()).await, Ok(plan));
     let bodies = fixture.model.bodies.lock().expect("model bodies");
     let [body] = bodies.as_slice() else {
         panic!("one model call, got {}", bodies.len());
@@ -223,26 +244,29 @@ async fn planner_sends_the_prompt_and_token_limit_to_the_configured_candidate() 
 async fn planner_uses_the_configured_profile_and_defaults_to_the_mid_tier() {
     let plan = json!({"actions": []});
     let unset = Fixture::new(json!({}), vec![plan.clone()]);
-    assert_eq!(unset.planner.generate(request()).await, Ok(plan.clone()));
+    assert_eq!(
+        unset.planner.generate(unset.request()).await,
+        Ok(plan.clone())
+    );
     assert_eq!(unset.models(), ["first-model"]);
 
     let low = Fixture::new(
         json!({"memory.dream.profile": "feature_low"}),
         vec![plan.clone()],
     );
-    assert_eq!(low.planner.generate(request()).await, Ok(plan));
+    assert_eq!(low.planner.generate(low.request()).await, Ok(plan));
     assert_eq!(low.models(), ["second-model"]);
 }
 
 #[tokio::test]
-async fn planner_reads_candidates_from_the_live_settings() {
+async fn new_planner_requests_use_candidates_from_the_current_settings() {
     let plan = json!({"actions": []});
     let fixture = Fixture::new(
         json!({"memory.dream.candidates": [FIRST]}),
         vec![plan.clone(), plan.clone()],
     );
     assert_eq!(
-        fixture.planner.generate(request()).await,
+        fixture.planner.generate(fixture.request()).await,
         Ok(plan.clone()),
         "before the change"
     );
@@ -252,8 +276,140 @@ async fn planner_reads_candidates_from_the_live_settings() {
         .reload(|| async move { Ok::<_, Infallible>(changed) })
         .await;
     assert!(published, "the new candidates are published");
-    assert_eq!(fixture.planner.generate(request()).await, Ok(plan));
+    assert_eq!(fixture.planner.generate(fixture.request()).await, Ok(plan));
     assert_eq!(fixture.models(), ["first-model", "second-model"]);
+}
+
+#[tokio::test]
+async fn admitted_dream_keeps_its_planner_profile_and_candidates() {
+    let database = tokio::task::spawn_blocking(|| {
+        let url = database_url_for_tests().expect("set isolated test hub URL");
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+            .expect("use isolated test hub");
+        let identity = schema_identity();
+        let database = start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut connection = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut connection, "public")?.apply()?;
+                Ok(())
+            },
+        )
+        .expect("clone migrated database");
+        connect_readwrite_without_grant(database.url())
+            .expect("open private database")
+            .batch_execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ('dream-planner-epoch-fixture', 1, 'fixture');
+                 INSERT INTO projects (id, name)
+                 VALUES ('64571513-169e-4129-b3ca-921d81326528', 'dream planner epoch');
+                 INSERT INTO memories (id, project_id, content)
+                 VALUES (gen_random_uuid(), '64571513-169e-4129-b3ca-921d81326528', 'epoch candidate');
+                 INSERT INTO prompts (id, name, content, variables, scope)
+                 VALUES (gen_random_uuid(), 'fixture/planner-epoch', '{{ candidates }}', '{}', 'global');",
+            )
+            .expect("seed a project, candidate and planner prompt");
+        database
+    })
+    .await
+    .expect("prepare planner epoch database");
+    let pool = Arc::new(
+        Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 3,
+                application_name: "gobby-gdaemon-memory-planner-epoch-test".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("connect to the planner epoch database")
+        .with_fence(WriteFence::new("dream-planner-epoch-fixture", 1)),
+    );
+    let project = Uuid::from_u128(0x64571513_169e_4129_b3ca_921d81326528);
+    let cases = [
+        (
+            "memory.dream.profile",
+            json!("feature_mid"),
+            json!("feature_low"),
+        ),
+        (
+            "memory.dream.candidates",
+            json!([FIRST, {"candidate": SECOND, "reasoning_effort": "low"}]),
+            json!([SECOND]),
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (key, initial, changed) in cases {
+        let mut values = json!({
+            "memory.dream.enabled": true,
+            "memory.dream.prompt_path": "fixture/planner-epoch",
+            "memory.dream.related_evidence_enabled": false,
+            "memory.dream.reconcile_after_apply": false,
+        });
+        values[key] = initial;
+        let fixture = Fixture::new(values.clone(), vec![json!({"actions": []})]);
+        let service = MemoryDreamService::new(
+            Arc::clone(&pool),
+            ServiceDreamPlanner::new(fixture.context.clone()),
+            DreamServiceConfig::default(),
+        )
+        .with_context(fixture.context.clone());
+        let request = DreamRunRequest {
+            project_id: Some(project),
+            dry_run: true,
+            ..DreamRunRequest::default()
+        };
+        let Admission::Admitted(id) = service
+            .admit(&request)
+            .await
+            .expect("admit a preview with the original settings")
+        else {
+            panic!("the isolated preview must be newly admitted");
+        };
+        let run = service
+            .status(id)
+            .await
+            .unwrap()
+            .expect("read admitted run");
+        let candidates = values
+            .get("memory.dream.candidates")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        assert_eq!(
+            run.options["_admitted_planner"],
+            json!({"profile": "feature_mid", "candidates": candidates})
+        );
+        values[key] = changed;
+        let changed_epoch = epoch(2, values);
+        let Ok(published) = fixture
+            .settings
+            .reload(|| async move { Ok::<_, Infallible>(changed_epoch) })
+            .await;
+        assert!(published, "publish {key} after admission");
+        assert_eq!(fixture.context.config_epoch().revision, 2);
+        let Admission::Coalesced(active) = service
+            .admit(&request)
+            .await
+            .expect("repeat admission after a routing update")
+        else {
+            panic!("a routing update must preserve coalescing");
+        };
+        assert_eq!(active.run_id, id);
+        let run = service
+            .execute_run(id)
+            .await
+            .expect("execute admitted preview");
+        assert_eq!(run.status, "completed", "preview for {key}");
+        observed.push((key, fixture.models()));
+    }
+    assert_eq!(
+        observed,
+        ["memory.dream.profile", "memory.dream.candidates"]
+            .map(|key| (key, vec![Value::from("first-model")])),
+        "both model selections must use admission settings"
+    );
 }
 
 #[tokio::test]
@@ -263,15 +419,18 @@ async fn planner_tries_the_next_candidate_after_a_reply_outside_the_schema() {
         json!({"memory.dream.candidates": [FIRST, SECOND]}),
         vec![json!({"actions": "none"}), plan.clone()],
     );
-    assert_eq!(fixture.planner.generate(request()).await, Ok(plan));
+    assert_eq!(fixture.planner.generate(fixture.request()).await, Ok(plan));
     assert_eq!(fixture.models(), ["first-model", "second-model"]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn planner_stops_at_the_request_deadline() {
     let fixture = Fixture::new(json!({"memory.dream.candidates": [FIRST]}), Vec::new());
-    let outcome =
-        tokio::time::timeout(Duration::from_secs(2), fixture.planner.generate(request())).await;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.planner.generate(fixture.request()),
+    )
+    .await;
     let error = outcome
         .expect("the request deadline beats the test watchdog")
         .expect_err("the model never answers");
@@ -295,12 +454,12 @@ async fn planner_fails_cleanly_when_no_candidate_is_available() {
         json!({"memory.dream.candidates": ["endpoint:not-configured/none"]}),
         vec![json!({"actions": []})],
     );
-    let outcome = fixture.planner.generate(request()).await;
+    let outcome = fixture.planner.generate(fixture.request()).await;
     assert!(outcome.is_err(), "{outcome:?}");
     assert!(fixture.models().is_empty(), "no model is called");
 }
 
-/// Every setting the two config types carry, read back under its settings key.
+/// Sweep policy settings, read back under their settings keys.
 fn mapped(config: &DreamServiceConfig) -> Value {
     let sweep = &config.sweep;
     let limit = sweep.max_runtime.map(|limit| limit.as_secs());

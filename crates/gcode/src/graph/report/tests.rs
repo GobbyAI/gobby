@@ -957,16 +957,14 @@ impl Drop for LiveGraph {
 /// Engine-backed check of the hotspot, incoming-call and target queries against
 /// exact fixture rows. It reaches only the isolated store from
 /// `gobby_test_support::falkor_store::isolated_falkor` (which refuses the live
-/// store's address) and returns early when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+/// store's address) and fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
 /// The graph name is unique per run and the graph is deleted afterwards.
 #[test]
 fn live_hotspot_queries_return_exact_fixture_rows() -> anyhow::Result<()> {
     use super::queries as builders;
     use crate::visibility::graph_versions::{AdmittedGraphVersions, with_admitted_versions};
 
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(());
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let config = gobby_core::config::FalkorConfig {
         host: store.host,
         port: store.port,

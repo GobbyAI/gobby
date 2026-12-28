@@ -97,13 +97,13 @@ pub(super) struct Checkout<'a> {
 }
 
 impl<'a> Checkout<'a> {
-    pub async fn open(
-        pool: &'a Pool,
+    pub async fn admit(
+        pool: &Pool,
         root: &Path,
         id: Uuid,
         project: Uuid,
-        owner: Option<&'a Owner>,
-    ) -> Result<Self> {
+        owner: Option<&Owner>,
+    ) -> Result<()> {
         if let Some(owner) = owner {
             if project != owner.project
                 || !FenceCapture::current_for(pool)
@@ -140,6 +140,17 @@ impl<'a> Checkout<'a> {
                 return Err(Error::Denied);
             }
         }
+        Ok(())
+    }
+
+    pub async fn open(
+        pool: &'a Pool,
+        root: &Path,
+        id: Uuid,
+        project: Uuid,
+        owner: Option<&'a Owner>,
+    ) -> Result<Self> {
+        Self::admit(pool, root, id, project, owner).await?;
         // D63 precedes the transaction fence and locked checkout recheck.
         let repo = Repository::acquire(root, TIMEOUT).await?;
         let mut checkout = Self {
@@ -361,8 +372,9 @@ pub(super) async fn start(
     target: &str,
     strategy: &str,
     owner: Option<&Owner>,
+    resolver: Option<&dyn super::tools::MergeResolver>,
 ) -> Value {
-    let result = async {
+    let result: Result<Value> = async {
         let checkout = Checkout::open(pool, root, id, project, owner).await?;
         let repo = &checkout.repo;
         let intent = checkout.transaction(async |tx| {
@@ -398,13 +410,26 @@ pub(super) async fn start(
                 if let Some(op) = row.get::<_, Option<Value>>("git_operation") {
                     if op["phase"] == "active" && same {
                         checkout.check(tx, &op, "active").await?;
-                        let files = tx.query(
-                            "SELECT file_path FROM merge_conflicts WHERE resolution_id=$1 AND status<>'resolved' ORDER BY file_path",
+                        let rows = tx.query(
+                            "SELECT file_path,status FROM merge_conflicts WHERE resolution_id=$1 ORDER BY file_path",
                             &[&previous_id],
-                        ).await?.iter().map(|r| json!({"file":r.get::<_, String>(0)})).collect::<Vec<_>>();
-                        let reply = json!({"success":status=="resolved","resolution_id":previous_id.to_string(),
+                        ).await?;
+                        let mut files = Vec::new();
+                        let mut resolved_files = Vec::new();
+                        for row in rows {
+                            let path: String = row.get(0);
+                            if row.get::<_, String>(1) == "resolved" {
+                                resolved_files.push(path);
+                            } else {
+                                files.push(json!({"file":path}));
+                            }
+                        }
+                        let mut reply = json!({"success":status=="resolved" && op["files"].as_object().is_some_and(serde_json::Map::is_empty),"resolution_id":previous_id.to_string(),
                             "tier":row.get::<_, Option<String>>("tier_used"),"needs_human_review":!files.is_empty(),
-                            "conflicts":files,"resolved_files":[],"reused_resolution":true});
+                            "conflicts":files,"resolved_files":resolved_files,"reused_resolution":true});
+                        if files.is_empty() && !resolved_files.is_empty() {
+                            pending_apply(&mut reply);
+                        }
                         return Ok(Err(reply));
                     }
                     if op["phase"] != "complete" {
@@ -456,7 +481,7 @@ pub(super) async fn start(
             Ok(intent) => intent,
             Err(reply) => return Ok(reply),
         };
-        checkout.transaction(async |tx| {
+        let (mut reply, op) = checkout.transaction(async |tx| {
             checkout.lock(tx).await?;
             if checkout.operation(tx, resolution).await? != op {
                 return Err(Error::Refused);
@@ -509,11 +534,37 @@ pub(super) async fn start(
                 "UPDATE merge_resolutions SET status=$2,tier_used=$3,git_operation=$4,updated_at=now() WHERE id=$1",
                 &[&resolution,&state,&stored_tier,&op],
             ).await?;
-            Ok(json!({"success":success,"resolution_id":resolution.to_string(),"tier":tier,"needs_human_review":!success,
-                "conflicts":paths.iter().map(|file|json!({"file":file})).collect::<Vec<_>>(),"resolved_files":[]}))
-        }).await
+            Ok((json!({"success":success,"resolution_id":resolution.to_string(),"tier":tier,"needs_human_review":!success,
+                "conflicts":paths.iter().map(|file|json!({"file":file})).collect::<Vec<_>>(),"resolved_files":[]}),
+                (!success).then_some(op)))
+        }).await?;
+        if let (Some(op), Some(model)) = (op, resolver) {
+            match super::resolution::suggest_at_start(checkout, resolution, &op, strategy, model).await {
+                Ok(Some((tier, paths))) => {
+                    reply["tier"] = json!(tier);
+                    reply["needs_human_review"] = json!(false);
+                    reply["conflicts"] = json!([]);
+                    reply["resolved_files"] = json!(paths);
+                    pending_apply(&mut reply);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let mut recovery = error.reply("Could not store merge suggestions");
+                    recovery["resolution_id"] = json!(resolution);
+                    recovery["next_step"] = json!("merge_status");
+                    recovery["message"] = json!("The merge started. Inspect it with merge_status or end it with merge_abort.");
+                    return Ok(recovery);
+                }
+            }
+        }
+        Ok(reply)
     }.await;
     result.unwrap_or_else(|e| e.reply("Merge start unavailable"))
+}
+
+fn pending_apply(reply: &mut Value) {
+    reply["next_step"] = json!("merge_apply");
+    reply["message"] = json!("Resolutions are stored and pending application. Run merge_apply.");
 }
 
 pub(super) async fn for_resolution<'a>(

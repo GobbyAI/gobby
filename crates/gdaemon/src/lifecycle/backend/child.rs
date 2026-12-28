@@ -78,10 +78,20 @@ impl BackendChild {
     }
 
     /// [`Self::spawn`] for a lifetime that holds the lease at `fencing_epoch`.
+    #[cfg(test)]
     pub(super) async fn spawn_fenced(
         config: &BackendConfig,
         generations: Option<&GenerationSource>,
         fencing_epoch: Option<i64>,
+    ) -> Result<Self> {
+        Self::spawn_worker(config, generations, fencing_epoch, None).await
+    }
+
+    pub(super) async fn spawn_worker(
+        config: &BackendConfig,
+        generations: Option<&GenerationSource>,
+        fencing_epoch: Option<i64>,
+        viewer_epoch: Option<uuid::Uuid>,
     ) -> Result<Self> {
         // A Rust-mode spawn draws its generation once, here, and the attachment serves that
         // session. A source that yields no session is a spawn failure.
@@ -127,6 +137,7 @@ impl BackendChild {
             .env("GOBBY_HOME", &config.home)
             .env_remove("GOBBY_SINGLETON_LOCK_FD")
             .env_remove("GOBBY_PARENT_FD")
+            .env_remove("GOBBY_NATIVE_FOCUS_BINDING")
             .env("GOBBY_SUPERVISOR_FD", read_fd.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
@@ -135,6 +146,12 @@ impl BackendChild {
         command.process_group(0);
         if let Some(fd) = secret_fd {
             command.env("GOBBY_FRONT_DOOR_SECRET_FD", fd.to_string());
+        }
+        if let (Some(epoch), Some(attachment)) = (viewer_epoch, &worker) {
+            command.env(
+                "GOBBY_NATIVE_FOCUS_BINDING",
+                format!("{epoch}:{}", attachment.session.generation()),
+            );
         }
         // The worker's descriptors and their variables are set in this one step, so a child never
         // sees the marker without the descriptors it names.

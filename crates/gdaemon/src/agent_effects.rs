@@ -17,7 +17,7 @@ use gobby_agents::effects::{
     RemoveOutcome, WorkspaceMerge, WorkspaceMode, WorkspaceRemove,
 };
 use gobby_core::{
-    git_child::{GitExit, GitOutput, run_git_for_local_removal},
+    git_child::{GitExit, GitOutput, run_git_for_local_removal_with_input},
     postgres_pool::Pool,
     route_family::BoxFut,
 };
@@ -35,9 +35,33 @@ use uuid::Uuid;
 mod adoption;
 #[path = "agent_effects/expiry_safety.rs"]
 mod expiry_safety;
+#[cfg(unix)]
+mod retirement;
+
+#[cfg(all(test, unix))]
+pub(crate) fn retire_worktree_at_branch_step(
+    home: &Path,
+    request: &LocalWorkspaceRemove,
+    pool: Arc<Pool>,
+    after_admission: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<LocalRemoveOutcome> {
+    let _lock = RemovalLock::acquire(&request.path)?
+        .ok_or_else(|| anyhow::anyhow!("fixture checkout removal lock was busy"))?;
+    let guard = retirement::Guard::begin(home, request, pool)
+        .map_err(|outcome| anyhow::anyhow!("fixture admission: {outcome:?}"))?
+        .ok_or_else(|| anyhow::anyhow!("fixture requires a retirement receipt"))?;
+    after_admission()?;
+    Ok(match guard.finish_worktree() {
+        Ok(()) => LocalRemoveOutcome::Removed,
+        Err(outcome) => outcome,
+    })
+}
 
 #[path = "agent_effects/cargo_target.rs"]
 pub(crate) mod cargo_target;
+
+#[path = "agent_effects/checkout_read.rs"]
+mod checkout_read;
 
 /// Uses the same hub node registry as the listener and the same local per-tree lock as the node.
 pub struct AgentEffects {
@@ -211,11 +235,10 @@ impl MachineEffects for AgentEffects {
     }
     fn checkout_read(
         &self,
-        _machine: Uuid,
-        _request: CheckoutRead,
+        machine: Uuid,
+        request: CheckoutRead,
     ) -> BoxFut<'_, Result<CheckoutReadReply, EffectFailure>> {
-        // Checkpoint 3 binds checkout read rows.
-        Box::pin(async { Err(failure("effect_not_bound", Some(DeliveryStage::None))) })
+        Box::pin(checkout_read::send(self.nodes.as_deref(), machine, request))
     }
 }
 
@@ -268,7 +291,7 @@ async fn run_local_removal(
     pool: Arc<Pool>,
     build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf> + Send + 'static,
 ) -> LocalRemoveOutcome {
-    tokio::task::spawn_blocking(move || remove_local(&home, &request, &pool, build_root))
+    tokio::task::spawn_blocking(move || remove_local(&home, &request, pool, build_root))
         .await
         .unwrap_or_else(|_| {
             incomplete(
@@ -282,7 +305,7 @@ async fn run_local_removal(
 fn remove_local(
     home: &Path,
     request: &LocalWorkspaceRemove,
-    pool: &Pool,
+    pool: Arc<Pool>,
     build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf>,
 ) -> LocalRemoveOutcome {
     if request.surface == LocalRemovalSurface::MissingRegistry {
@@ -304,7 +327,7 @@ fn remove_local(
                 "worktree_cleanup_branch_unproven",
             );
         }
-        return cleanup_targets(home, request, pool, build_root);
+        return cleanup_targets(home, request, &pool, build_root);
     }
     if !RemovalLock::supported() {
         return refused(
@@ -354,45 +377,68 @@ fn remove_local(
         }
         Err(error) => return refused(error.to_string(), "worktree_removal_lock_failed"),
     };
-    let deadline = request
-        .surface
-        .requires_expiry_proof()
-        .then(|| Instant::now() + Duration::from_secs(60));
-    // Admit the hourly Git view before running any ordinary Git command.
-    if request.surface == LocalRemovalSurface::HourlyExpiry
-        && deadline.is_some_and(|deadline| expiry_safety::merge_proof(request, deadline).is_none())
+    #[cfg(unix)]
+    let guard = match retirement::Guard::begin(home, request, Arc::clone(&pool)) {
+        Ok(guard) => guard,
+        Err(outcome) => return outcome,
+    };
+    let expiry_surface = request.surface.requires_expiry_proof();
+    #[cfg(unix)]
+    let expiry = expiry_surface
+        || guard
+            .as_ref()
+            .is_some_and(retirement::Guard::expires_checkout);
+    #[cfg(not(unix))]
+    let expiry = expiry_surface;
+    let deadline = expiry.then(|| Instant::now() + Duration::from_secs(60));
+    #[cfg(unix)]
+    if request.surface == LocalRemovalSurface::Recovery
+        && expiry
+        && let Some(guard) = guard.as_ref()
+        && matches!(request.path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     {
-        return refused(
-            "Cannot prove that all checkout work is saved and merged",
-            "checkout_expiry_unproven",
-        );
-    }
-    let outcome = if request.surface == LocalRemovalSurface::Recovery {
-        let outcome = request.recovery.as_ref().and_then(|reservation| {
-            // This worker owns the host lock until Git and target cleanup both exit.
-            tokio::runtime::Handle::current()
-                .block_on(reservation.with_current_row(pool, || remove_worktree(request, None)))
-                .ok()
-                .flatten()
-        });
-        let Some(outcome) = outcome else {
-            return refused(
-                "Checkout recovery could not verify its reservation and authority",
-                "worktree_removal_incomplete",
-            );
+        return match guard.completed_expiry(request) {
+            Ok(()) => cleanup_targets(home, request, &pool, build_root),
+            Err(outcome) => outcome,
         };
-        outcome
-    } else if request.mode == WorkspaceMode::Clone {
-        remove_clone(request, deadline)
+    }
+    // Admit the expiry Git view before running any ordinary Git command.
+    if let Some(deadline) = deadline
+        && let Err(refusal) = expiry_safety::merge_proof(request, deadline)
+    {
+        return refusal.outcome();
+    }
+    let outcome = if request.mode == WorkspaceMode::Clone {
+        remove_clone(
+            request,
+            deadline,
+            #[cfg(unix)]
+            guard.as_ref(),
+        )
     } else {
-        remove_worktree(request, deadline)
+        remove_worktree(
+            request,
+            deadline,
+            #[cfg(unix)]
+            guard.as_ref(),
+        )
     };
     if request.surface == LocalRemovalSurface::HourlyExpiry
         || !matches!(outcome, LocalRemoveOutcome::Removed)
     {
         return outcome;
     }
-    cleanup_targets(home, request, pool, build_root)
+    #[cfg(unix)]
+    if let Some(guard) = &guard
+        && guard.before_target_cleanup().is_err()
+    {
+        return incomplete(
+            "Checkout was removed before target cleanup could be verified",
+            "worktree_removal_incomplete",
+            true,
+        );
+    }
+    cleanup_targets(home, request, &pool, build_root)
 }
 
 fn cleanup_targets(
@@ -424,7 +470,11 @@ fn cleanup_targets(
     LocalRemoveOutcome::Removed
 }
 
-fn remove_clone(request: &LocalWorkspaceRemove, deadline: Option<Instant>) -> LocalRemoveOutcome {
+fn remove_clone(
+    request: &LocalWorkspaceRemove,
+    deadline: Option<Instant>,
+    #[cfg(unix)] guard: Option<&retirement::Guard>,
+) -> LocalRemoveOutcome {
     if !request.path.exists() {
         return if deadline.is_some() {
             refused("Checkout path is absent", "checkout_expiry_unproven")
@@ -455,6 +505,12 @@ fn remove_clone(request: &LocalWorkspaceRemove, deadline: Option<Instant>) -> Lo
     {
         return outcome;
     }
+    #[cfg(unix)]
+    if let Some(guard) = guard
+        && let Err(outcome) = guard.before_tree_effect()
+    {
+        return outcome;
+    }
     match fs::remove_dir_all(&request.path) {
         Ok(()) => LocalRemoveOutcome::Removed,
         Err(error) => incomplete(error.to_string(), "clone_removal_incomplete", false),
@@ -465,12 +521,8 @@ fn expiry_removal_guard(
     request: &LocalWorkspaceRemove,
     deadline: Instant,
 ) -> Result<expiry_safety::MergeProof, LocalRemoveOutcome> {
-    let Some(proof) = expiry_safety::merge_proof(request, deadline) else {
-        return Err(refused(
-            "Cannot prove that all checkout work is saved and merged",
-            "checkout_expiry_unproven",
-        ));
-    };
+    let proof = expiry_safety::merge_proof(request, deadline)
+        .map_err(expiry_safety::MergeRefusal::outcome)?;
     if !expiry_safety::cwd_unoccupied(&request.path, deadline) {
         return Err(refused(
             "A live process is using the worktree",
@@ -482,8 +534,23 @@ fn expiry_removal_guard(
 
 fn remove_worktree(
     request: &LocalWorkspaceRemove,
-    deadline: Option<Instant>,
+    expiry_deadline: Option<Instant>,
+    #[cfg(unix)] guard: Option<&retirement::Guard>,
 ) -> LocalRemoveOutcome {
+    #[cfg(unix)]
+    let deadline =
+        expiry_deadline.or_else(|| guard.map(|_| Instant::now() + Duration::from_secs(60)));
+    #[cfg(not(unix))]
+    let deadline = expiry_deadline;
+    #[cfg(unix)]
+    let retains_branch = guard.is_some_and(retirement::Guard::retains_branch);
+    #[cfg(not(unix))]
+    let retains_branch = false;
+    #[cfg(unix)]
+    let recover_partial_tree = request.surface == LocalRemovalSurface::Recovery
+        && guard.is_some_and(|guard| !guard.retains_branch() && !guard.expires_checkout());
+    #[cfg(not(unix))]
+    let recover_partial_tree = false;
     let git = |root: &Path, args: &[&str]| worktree_git(root, args, deadline);
     let git_ok = |root: &Path, args: &[&str]| {
         git(root, args).is_some_and(|output| output.status == GitExit::Code(0))
@@ -528,13 +595,13 @@ fn remove_worktree(
         .split("\0\0")
         .find(|entry| entry.split('\0').any(|field| field == registration));
     let exists = request.path.exists();
-    if deadline.is_some() && !exists {
+    if expiry_deadline.is_some() && !exists {
         return refused(
             "Checkout path is absent. Use ordinary worktree deletion to resolve a partially removed checkout.",
             "checkout_expiry_unproven",
         );
     }
-    if deadline.is_some()
+    if expiry_deadline.is_some()
         && registered.is_some_and(|entry| {
             entry
                 .split('\0')
@@ -543,7 +610,7 @@ fn remove_worktree(
     {
         return refused("Worktree is locked", "worktree_locked");
     }
-    if deadline.is_some()
+    if expiry_deadline.is_some()
         && (request.merged_into.is_none() || request.force || request.force_delete_branch)
     {
         return refused("Landing branch unavailable", "merge_target_unresolvable");
@@ -599,7 +666,10 @@ fn remove_worktree(
     let branch_status =
         git(source, &["show-ref", "--verify", "--quiet", &branch_ref]).map(|output| output.status);
     if branch_status != Some(GitExit::Code(0)) {
-        return if exists || (deadline.is_some() && branch_status != Some(GitExit::Code(1))) {
+        return if retains_branch
+            || exists
+            || (deadline.is_some() && branch_status != Some(GitExit::Code(1)))
+        {
             refused("Recorded branch not found", "worktree_branch_mismatch")
         } else {
             LocalRemoveOutcome::Removed
@@ -708,15 +778,13 @@ fn remove_worktree(
             if detached_head.is_some() {
                 return dirty(request.mode);
             }
-            if request.surface == LocalRemovalSurface::Recovery
-                && (entry.starts_with(" D ") || entry.starts_with("D  "))
-            {
+            if recover_partial_tree && (entry.starts_with(" D ") || entry.starts_with("D  ")) {
                 force_tree = true;
                 continue;
             }
 
             #[cfg(unix)]
-            if request.surface == LocalRemovalSurface::Recovery
+            if recover_partial_tree
                 && let Some(path) = entry.strip_prefix("?? ")
                 && crate::tree_adoption::generated_status_path(
                     true,
@@ -733,6 +801,11 @@ fn remove_worktree(
     }
     #[cfg(unix)]
     for path in generated {
+        if let Some(guard) = guard
+            && let Err(outcome) = guard.before_tree_effect()
+        {
+            return outcome;
+        }
         if let Err(error) = clear_generated(&request.path, Path::new(&path)) {
             return incomplete(
                 error.to_string(),
@@ -741,7 +814,7 @@ fn remove_worktree(
             );
         }
     }
-    let expiry_branch = if let Some(deadline) = deadline {
+    let expiry_branch = if let Some(deadline) = expiry_deadline {
         match expiry_removal_guard(request, deadline) {
             Ok(expiry_safety::MergeProof(Some(proof))) => {
                 if !proof.branch_available(source, Some(&registration), deadline) {
@@ -764,6 +837,12 @@ fn remove_worktree(
         None
     };
     if exists {
+        #[cfg(unix)]
+        if let Some(guard) = guard
+            && let Err(outcome) = guard.before_tree_effect()
+        {
+            return outcome;
+        }
         let mut args = vec!["worktree", "remove"];
         if force_tree {
             args.push("--force");
@@ -778,10 +857,25 @@ fn remove_worktree(
         }
     }
     if let Some((proof, deadline)) = expiry_branch {
+        #[cfg(unix)]
+        if let Some(guard) = guard
+            && let Err(outcome) = guard.before_target_cleanup()
+        {
+            return outcome;
+        }
         if let Err(outcome) = proof.remove(source, deadline) {
             return outcome;
         }
-    } else if !git_ok(source, &["branch", "-D", "--", branch]) {
+        return LocalRemoveOutcome::Removed;
+    }
+    #[cfg(unix)]
+    if let Some(guard) = guard {
+        return match guard.finish_worktree() {
+            Ok(()) => LocalRemoveOutcome::Removed,
+            Err(outcome) => outcome,
+        };
+    }
+    if !git_ok(source, &["branch", "-D", "--", branch]) {
         return incomplete(
             "Git branch deletion failed",
             "worktree_removal_incomplete",
@@ -832,7 +926,8 @@ fn removal_git(
 ) -> Option<GitOutput> {
     let remaining = deadline.checked_duration_since(Instant::now())?;
     let args = args.iter().copied().map(Into::into).collect::<Vec<_>>();
-    run_git_for_local_removal(root, &args, stdin, remaining.min(Duration::from_secs(30))).ok()
+    run_git_for_local_removal_with_input(root, &args, stdin, remaining.min(Duration::from_secs(30)))
+        .ok()
 }
 
 /// Remove only the admitted relative entry, using no-follow directory descriptors for every

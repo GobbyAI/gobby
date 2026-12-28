@@ -282,7 +282,47 @@ async fn add_recovery_row(fixture: &Fixture) -> Result<(Uuid, PathBuf)> {
         )
         .await?;
     connection.execute("INSERT INTO worktrees(id, project_id, machine_id, branch_name, worktree_path, status, created_at) VALUES ($1,$2,$3,'recovery-landed',$4,'deleting',now()-interval '1 hour')", &[&id, &fixture.project, &fixture.machine, &path_text]).await?;
+    drop(connection);
+    #[cfg(unix)]
+    {
+        save_recovery_receipt(fixture, fixture.id, &fixture.checkout).await?;
+        save_recovery_receipt(fixture, id, &path).await?;
+    }
     Ok((id, path))
+}
+
+#[cfg(unix)]
+async fn save_recovery_receipt(fixture: &Fixture, id: Uuid, path: &Path) -> Result<()> {
+    use gobby_core::checkout_admission::{
+        Kind as CheckoutKind,
+        removal::{Receipt, ReceiptIntent, Reservation, Witness},
+    };
+
+    let row = fixture.pool.get().await?.query_one(
+        "SELECT xmin::text, branch_name, base_branch FROM worktrees WHERE id=$1 AND status='deleting'",
+        &[&id],
+    ).await?;
+    let kind = CheckoutKind::Worktree;
+    let witness = Witness::observe(kind, path, &fixture.source, row.get(1), row.get(2))?;
+    let receipt = Receipt {
+        reservation: Reservation {
+            machine: fixture.machine,
+            project: fixture.project,
+            row: id,
+            version: row.get(0),
+            kind,
+            path: path.to_owned(),
+            source: fixture.source.clone(),
+        },
+        epoch: fixture
+            .pool
+            .effective_capture()
+            .captured_epoch()
+            .context("fixture lease")?,
+        intent: ReceiptIntent::Delete,
+        witness,
+    };
+    Ok(receipt.save(fixture.context.home())?)
 }
 
 async fn other_worktree_status(fixture: &Fixture, id: Uuid) -> Result<Option<String>> {
@@ -440,6 +480,8 @@ async fn generated_cleanup_removes_only_checkout_entries() -> Result<()> {
             &[&fixture.id],
         )
         .await?;
+    #[cfg(unix)]
+    save_recovery_receipt(&fixture, fixture.id, &fixture.checkout).await?;
     let report = gobby_agents::recovery::recover_deleting(&fixture.context).await;
     assert_eq!(report.completed, 1);
     fixture.assert_deleted().await?;
@@ -964,8 +1006,8 @@ async fn check_host_lock(rebind: bool) -> Result<LocalRemoveOutcome> {
     );
     let mut competing = request.clone();
     competing.surface = gobby_agents::effects::LocalRemovalSurface::Mcp;
-    // The competing live request has no recovery reservation.
-    competing.recovery = None;
+    // The competing live request has no checkout admission.
+    competing.admission = None;
     let mut writer = fixture.pool.get().await?;
     let tx = writer.transaction().await?;
     let expected: String = if rebind {
@@ -1173,6 +1215,8 @@ async fn generated_project_json_recovery(
             &[&fixture.id],
         )
         .await?;
+    #[cfg(unix)]
+    save_recovery_receipt(fixture, fixture.id, &fixture.checkout).await?;
     Ok(())
 }
 

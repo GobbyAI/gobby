@@ -23,6 +23,9 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+#[path = "node_internal_route/checkout_read.rs"]
+mod checkout_read;
+
 fn path(machine: Uuid) -> String {
     format!("/api/internal/nodes/{machine}/commands")
 }

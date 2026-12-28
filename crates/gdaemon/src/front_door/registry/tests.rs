@@ -8,7 +8,7 @@ use gobby_core::route_family::{BoxFut, RouteFamily};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::{
     database::start_migrated_run_database,
-    hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
+    hub_guard::{check_test_hub, database_url_for_tests},
     ports::daemon_ports,
 };
 use std::{net::TcpListener, process::Command};
@@ -63,11 +63,7 @@ fn native_family_sees_worker_ops_before_bind() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
     let database = start_migrated_run_database(

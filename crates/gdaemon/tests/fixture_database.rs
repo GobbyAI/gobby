@@ -6,7 +6,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database, start_run_database};
 use gobby_test_support::hub_guard::{
-    DbUrlError, HARNESS_DATABASE_PREFIX, HubGuard, check_test_hub, database_url_for_tests,
+    HARNESS_DATABASE_PREFIX, HubGuard, check_test_hub, database_url_for_tests,
 };
 
 pub(crate) fn migrated_database(guard: &HubGuard) -> Result<RunDatabase> {
@@ -31,15 +31,9 @@ pub(crate) fn empty_database() -> Option<RunDatabase> {
     with_test_hub(|guard| Ok(start_run_database(guard)?))
 }
 
+/// Always `Some`: a missing or refused hub panics.
 fn with_test_hub(open: impl FnOnce(&HubGuard) -> Result<RunDatabase>) -> Option<RunDatabase> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     Some(open(&guard).expect("start an isolated run database"))
@@ -47,14 +41,7 @@ fn with_test_hub(open: impl FnOnce(&HubGuard) -> Result<RunDatabase>) -> Option<
 
 #[test]
 fn ready_databases_bootstrap_concurrently_without_the_catalog_lock() -> Result<()> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     // Check the warm path, so an empty hub can legitimately initialize its template once.
     migrated_database(&guard)?.teardown()?;

@@ -36,6 +36,7 @@ TARGET_UNCONFIRMED = "send_keys_target_unconfirmed"
 RETRYABLE_WAKE_SKIPS = frozenset(
     {
         "session_active",
+        "wake_dispatch_deadline",
         COMPOSER_OCCUPIED,
         COMPOSER_UNCONFIRMED,
         PANE_FOCUSED,

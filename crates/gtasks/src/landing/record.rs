@@ -318,7 +318,9 @@ struct Tree {
     id: Uuid,
     status: Option<String>,
     path: String,
-    base: Option<String>,
+    stored_base: Option<String>,
+    artifact_base: Option<String>,
+    artifact_matches: bool,
 }
 
 impl Tree {
@@ -327,8 +329,21 @@ impl Tree {
             id: row.try_get(0)?,
             status: row.try_get(1)?,
             path: row.try_get(2)?,
-            base: row.try_get(3)?,
+            stored_base: row.try_get(3)?,
+            artifact_base: row.try_get(4)?,
+            artifact_matches: row.try_get(5)?,
         })
+    }
+
+    fn base(&self) -> Option<&str> {
+        let stored = self.stored_base.as_deref();
+        let artifact = self.artifact_base.as_deref();
+        if !self.artifact_matches
+            || matches!((stored, artifact), (Some(left), Some(right)) if !left.eq_ignore_ascii_case(right))
+        {
+            return None;
+        }
+        stored.or(artifact).filter(|sha| full_sha(sha))
     }
 }
 
@@ -337,10 +352,11 @@ async fn worktree(landing: &Landing, lock: &DedicatedSession) -> Result<Option<T
     let row = lock
         .client()
         .query_opt(
-            "SELECT w.id, w.status, w.worktree_path, a.base_commit_sha
-             FROM worktrees w LEFT JOIN task_artifacts a
-                 ON a.task_id = w.task_id AND a.worktree_id = w.id
-                    AND a.worktree_path = w.worktree_path
+            "SELECT w.id, w.status, w.worktree_path, w.base_commit_sha, a.base_commit_sha,
+                 (a.worktree_id IS NULL AND a.base_commit_sha IS NULL)
+                     OR (a.worktree_id IS NOT DISTINCT FROM w.id
+                         AND a.worktree_path IS NOT DISTINCT FROM w.worktree_path)
+             FROM worktrees w LEFT JOIN task_artifacts a ON a.task_id = w.task_id
              WHERE w.task_id = $1 AND w.machine_id = $2 AND w.project_id = $3
                  AND w.status IS DISTINCT FROM 'deleting'
              ORDER BY CASE w.status WHEN 'active' THEN 0 WHEN 'stale' THEN 1 WHEN 'merged' THEN 2
@@ -361,13 +377,15 @@ async fn members(
 ) -> Result<Vec<Row>, Error> {
     lock.client()
         .query(
-            "SELECT w.id, w.status, w.worktree_path, a.base_commit_sha
-             FROM worktrees w JOIN task_artifacts a
-                 ON a.task_id = w.task_id AND a.worktree_id = w.id
-                    AND a.worktree_path = w.worktree_path
+            "SELECT w.id, w.status, w.worktree_path, w.base_commit_sha, a.base_commit_sha,
+                 (a.worktree_id IS NULL AND a.base_commit_sha IS NULL)
+                     OR (a.worktree_id IS NOT DISTINCT FROM w.id
+                         AND a.worktree_path IS NOT DISTINCT FROM w.worktree_path)
+             FROM worktrees w LEFT JOIN task_artifacts a ON a.task_id = w.task_id
              WHERE w.project_id = $1 AND w.machine_id = $2
                  AND w.id IS DISTINCT FROM $3 AND w.status IN ('active', 'stale')
-                 AND a.base_commit_sha IS NOT NULL
+                 AND (w.base_commit_sha IS NOT NULL OR (a.base_commit_sha IS NOT NULL
+                     AND a.worktree_id = w.id AND a.worktree_path = w.worktree_path))
              ORDER BY w.created_at, w.id LIMIT $4",
             &[&landing.project, &landing.caller.machine, &own_id, &limit],
         )
@@ -383,7 +401,7 @@ async fn mark(
     deadline: Instant,
 ) -> bool {
     let (Some(base), Some(tip), Some(target)) = (
-        tree.base.as_deref().filter(|sha| full_sha(sha)),
+        tree.base(),
         answer["landed_tip"].as_str().filter(|sha| full_sha(sha)),
         answer["branch"].as_str(),
     ) else {
@@ -421,17 +439,19 @@ async fn mark(
             // The branch is Git's: the registry's label can be stale.
             tx.execute(
                 "WITH candidate AS (
-                     SELECT id FROM worktrees
-                     WHERE id = $1 AND machine_id = $2 AND project_id = $4
-                         AND worktree_path = $5 AND status IN ('active', 'stale')
-                         AND EXISTS (SELECT 1 FROM task_artifacts a
-                             WHERE a.task_id = worktrees.task_id AND a.worktree_id = worktrees.id
-                                 AND a.worktree_path = worktrees.worktree_path
-                                 AND a.base_commit_sha = $6)
-                     FOR UPDATE SKIP LOCKED
+                     SELECT w.id FROM worktrees w LEFT JOIN task_artifacts a ON a.task_id = w.task_id
+                     WHERE w.id = $1 AND w.machine_id = $2 AND w.project_id = $4
+                         AND w.worktree_path = $5 AND w.status IN ('active', 'stale')
+                         AND lower(COALESCE(w.base_commit_sha, a.base_commit_sha)) = lower($6)
+                         AND ((a.worktree_id IS NULL AND a.base_commit_sha IS NULL)
+                             OR (a.worktree_id = w.id AND a.worktree_path = w.worktree_path
+                                 AND (a.base_commit_sha IS NULL OR lower(a.base_commit_sha) = lower($6))))
+                     FOR UPDATE OF w SKIP LOCKED
                  ) UPDATE worktrees
                  SET status = 'merged', merged_at = now(), cleanup_after = now(),
                      updated_at = now(), branch_name = COALESCE($3, branch_name),
+                     base_commit_sha = CASE WHEN $3 IS NULL OR branch_name IS NOT DISTINCT FROM $3
+                         THEN base_commit_sha END,
                      cleanup_target_branch = $7
                  WHERE id IN (SELECT id FROM candidate)",
                 &[

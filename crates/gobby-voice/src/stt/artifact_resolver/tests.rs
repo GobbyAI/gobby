@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures_util::{Stream, stream};
 use tempfile::TempDir;
 
-use super::{DownloadLimits, HeldFolder, load_pair, resolve_artifact};
+use super::{DownloadLimits, HeldFolder, resolve_artifact, resolve_whisper_pair};
 use crate::stt::artifact::{PinnedArtifact, hold_artifact_cache};
 
 const MODEL: PinnedArtifact = PinnedArtifact {
@@ -146,17 +146,22 @@ async fn failed_fetch_bad_digest_and_excess_bytes_leave_no_entry() -> io::Result
     .expect_err("download exceeds its byte budget");
     assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
     assert_eq!(fs::read_dir(&directory)?.count(), 0);
+    Ok(())
+}
 
-    let limits = DownloadLimits {
-        timeout: std::time::Duration::from_millis(50),
-        ..DownloadLimits::default()
-    };
+#[tokio::test(start_paused = true)]
+async fn stalled_body_cleans_up_at_the_fetch_deadline() -> io::Result<()> {
+    let (root, cache) = cache_fixture()?;
+    let directory = root.path().join("cache");
+    let limits = DownloadLimits::default();
+    let started = tokio::time::Instant::now();
     let error = resolve_artifact(cache, &MODEL, limits, async || {
         Ok(stream::pending::<io::Result<Bytes>>())
     })
     .await
     .expect_err("download exceeds its time budget");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(started.elapsed(), limits.timeout);
     assert_eq!(fs::read_dir(directory)?.count(), 0);
     Ok(())
 }
@@ -179,22 +184,19 @@ async fn concurrent_publication_does_not_replace_the_existing_entry() -> io::Res
 
 #[tokio::test]
 async fn loader_consumes_verified_model_and_vad_files() -> io::Result<()> {
-    let (root, cache) = cache_fixture()?;
-    fs::write(root.path().join("cache").join(MODEL.filename), b"abc")?;
-    let model = resolve_artifact(
-        Arc::clone(&cache),
-        &MODEL,
+    let (root, _cache) = cache_fixture()?;
+    let cache = root.path().join("cache");
+    fs::write(cache.join(MODEL.filename), b"abc")?;
+    let (model, vad) = resolve_whisper_pair(
+        move || hold_artifact_cache(&cache),
+        MODEL,
+        VAD,
         DownloadLimits::default(),
-        async || Ok(chunks(b"unexpected")),
-    );
-    let vad = resolve_artifact(cache, &VAD, DownloadLimits::default(), async || {
-        Ok(chunks(b"hello"))
-    });
-    let (model, vad) = load_pair(model, vad, |model, vad| {
-        Ok((read_all(model)?, read_all(vad)?))
-    })
+        async { Ok(chunks(b"unexpected")) },
+        async { Ok(chunks(b"hello")) },
+    )
     .await?;
-    assert_eq!(model, b"abc");
-    assert_eq!(vad, b"hello");
+    assert_eq!(read_all(model)?, b"abc");
+    assert_eq!(read_all(vad)?, b"hello");
     Ok(())
 }

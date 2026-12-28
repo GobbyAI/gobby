@@ -57,7 +57,9 @@ async def _wake_one(
             "error_message": "Wake dispatcher is unavailable",
         }
     try:
-        result = await dispatcher.dispatch_live_wake(session_id)
+        from gobby.events.wake_batch import dispatch_mailbox_wake
+
+        result = await dispatch_mailbox_wake(dispatcher, session_id)
     except asyncio.CancelledError:
         raise
     except Exception as exc:

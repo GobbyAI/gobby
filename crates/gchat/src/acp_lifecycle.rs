@@ -10,6 +10,10 @@ use serde_json::{Map, Value, json};
 
 use crate::session_create::admit;
 
+mod native;
+pub use native::{AcpLifecyclePolicy, NativeAcpLifecycle};
+mod storage;
+
 pub const CLOSE_PATH: &str = "/api/sessions/{session_id}/acp/close";
 pub const DELETE_PATH: &str = "/api/sessions/{session_id}/acp/delete";
 
@@ -87,6 +91,17 @@ impl LifecycleError {
 }
 
 pub trait AcpLifecycleHost: Send + Sync {
+    fn perform<'a>(
+        &'a self,
+        id: &'a str,
+        operation: Operation,
+    ) -> BoxFut<'a, Result<Value, LifecycleError>>
+    where
+        Self: Sized,
+    {
+        Box::pin(apply(self, id, operation))
+    }
+
     fn lookup<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<AcpSession>, LifecycleError>>;
     fn is_acp_provider(&self, source: &str) -> bool;
     fn check_provider(&self, source: &str) -> Result<(), LifecycleError>;
@@ -98,16 +113,23 @@ pub trait AcpLifecycleHost: Send + Sync {
     fn check_sandbox_policy(&self, session: &AcpSession) -> Result<(), LifecycleError>;
     /// The operation owner rechecks workspace generation during client startup and verifies
     /// the client's advertised capability before sending the RPC for the saved external ID.
+    /// The optional ACP projection comes from the provider used for this operation.
     fn invoke<'a>(
         &'a self,
         operation: Operation,
         session: &'a AcpSession,
-    ) -> BoxFut<'a, Result<(), LifecycleError>>;
+    ) -> BoxFut<'a, Result<Option<Value>, LifecycleError>>;
     /// Use the canonical expiry transition, including its existing event publication.
-    fn expire<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<AcpSession>, LifecycleError>>;
+    fn expire<'a>(
+        &'a self,
+        session: &'a AcpSession,
+    ) -> BoxFut<'a, Result<Option<AcpSession>, LifecycleError>>;
     /// Delete or expire a referenced session in one transaction. `Expired` contains the
     /// wire row read after expiry in that transaction.
-    fn delete<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<DeleteOutcome, LifecycleError>>;
+    fn delete<'a>(
+        &'a self,
+        session: &'a AcpSession,
+    ) -> BoxFut<'a, Result<DeleteOutcome, LifecycleError>>;
 }
 
 /// The front door supplies the matched operation and decoded durable session ID.
@@ -136,7 +158,7 @@ impl<H: AcpLifecycleHost> AcpLifecycleRoute<H> {
                 json!({"detail": "Session manager not available"}),
             );
         };
-        match apply(host, id, operation).await {
+        match host.perform(id, operation).await {
             Ok(body) => json_response(StatusCode::OK, body),
             Err(error) => error.into_response(operation),
         }
@@ -160,18 +182,23 @@ async fn apply(
     }
 
     check_identity(host, &session).await?;
-    host.invoke(operation, &session).await?;
-
-    match operation {
-        Operation::Close => Ok(json!({"session": expire(host, session).await?})),
-        Operation::Delete => match host.delete(&session.id).await? {
-            DeleteOutcome::Deleted => {
-                Ok(json!({"session": session.wire, "disposition": "deleted"}))
-            }
-            DeleteOutcome::Expired(wire) => Ok(json!({"session": wire, "disposition": "expired"})),
-            DeleteOutcome::Missing => Err(LifecycleError::SessionNotFound(id.into())),
+    let acp = host.invoke(operation, &session).await?;
+    let (mut wire, disposition) = match operation {
+        Operation::Close => (expire(host, session).await?, None),
+        Operation::Delete => match host.delete(&session).await? {
+            DeleteOutcome::Deleted => (session.wire, Some("deleted")),
+            DeleteOutcome::Expired(wire) => (wire, Some("expired")),
+            DeleteOutcome::Missing => return Err(LifecycleError::SessionNotFound(id.into())),
         },
+    };
+    if let Some(acp) = acp {
+        wire.insert("acp".into(), acp);
     }
+    let mut body = json!({"session": wire});
+    if let Some(disposition) = disposition {
+        body["disposition"] = disposition.into();
+    }
+    Ok(body)
 }
 
 async fn check_identity(
@@ -215,7 +242,7 @@ async fn expire(
     host: &impl AcpLifecycleHost,
     session: AcpSession,
 ) -> Result<Map<String, Value>, LifecycleError> {
-    let updated = host.expire(&session.id).await?;
+    let updated = host.expire(&session).await?;
     Ok(updated.map_or(session.wire, |row| row.wire))
 }
 

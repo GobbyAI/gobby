@@ -19,6 +19,9 @@ use super::{ExistingMarker, Metadata, MetadataRefusal, classify_entries};
 pub(super) type Dir = File;
 
 const SIDECAR: &CStr = c".project.json.lock";
+/// macOS can answer `ENOENT` to a caller whose create meets another caller's create of the same
+/// missing file. The second attempt then finds the file; the third is a margin.
+const SIDECAR_ATTEMPTS: u8 = 3;
 const GOBBY: &CStr = c".gobby";
 const METADATA: &CStr = c"project.json";
 const RECOVERY: &CStr = c".project-update-recovery";
@@ -110,9 +113,16 @@ pub(super) fn is_current_gobby(checkout: &File, held: &Dir) -> Result<bool, Meta
 /// effective uid with one link. Its mode is then set to 0600, as Python's `os.fchmod` does.
 pub(super) fn open_sidecar(dir: &Dir) -> Result<File, MetadataRefusal> {
     let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let sidecar = openat(dir.as_fd(), SIDECAR, flags, 0o600)
-        .map(File::from)
-        .map_err(|_| MetadataRefusal::LockInvalid)?;
+    let mut attempt = 1;
+    let sidecar = loop {
+        match openat(dir.as_fd(), SIDECAR, flags, 0o600) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && attempt < SIDECAR_ATTEMPTS => {
+                attempt += 1;
+            }
+            opened => break opened.map(File::from),
+        }
+    }
+    .map_err(|_| MetadataRefusal::LockInvalid)?;
     let meta = sidecar
         .metadata()
         .map_err(|_| MetadataRefusal::LockInvalid)?;

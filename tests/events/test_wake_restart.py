@@ -12,8 +12,8 @@ from uuid import uuid4
 import pytest
 
 from gobby.events.live_wake import TerminalActivity
-from gobby.events.wake import CONTINUE_WAKE_MESSAGE, WakeDispatcher
-from gobby.events.wake_batch import notice_dispatch
+from gobby.events.wake import CONTINUE_WAKE_MESSAGE, NativeWakeTarget, WakeDispatcher
+from gobby.events.wake_batch import notice_dispatch, wake_dispatch_timeout_seconds
 from gobby.events.wake_recovery import WakeReplayCoordinator
 from gobby.runner_init import orchestration
 from gobby.sessions.mailbox import MailboxSendResult, MailboxService
@@ -55,6 +55,8 @@ class Peer:
         self.received = asyncio.Event()
         self.release = asyncio.Event()
         self.operations: list[str] = []
+        self.paused_at: float | None = None
+        self.paused_delay_seconds = 0.0
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while line := await reader.readline():
@@ -68,6 +70,14 @@ class Peer:
                 return
             phase = "single" if request["method"] == "write" else kinds[0]
             if phase == self.pause:
+                self.paused_at = asyncio.get_running_loop().time()
+                self.paused_delay_seconds = (
+                    max(
+                        sum(op.get("delay_ms", 0) for op in target.get("operations", [target]))
+                        for target in targets
+                    )
+                    / 1000
+                )
                 self.received.set()
                 await self.release.wait()
             reply: dict[str, Any] = {"id": request["id"], "ok": True, "written": True}
@@ -258,6 +268,18 @@ async def cut_off_hold(restart: Restart, monkeypatch: pytest.MonkeyPatch) -> Non
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         assert peer.operations == ["text", "text"]
+        held_locks = []
+        for seat, terminal in restart.seats.items():
+            lock = restart.dispatcher._live_wake_locks.get(seat)
+            assert lock is not None and lock.locked()
+            assert restart.coordinator.logical_action_lock(terminal).locked()
+            held_locks.append(lock)
+        async with asyncio.timeout(3):
+            await client.close()
+            for lock in held_locks:
+                async with lock:
+                    pass
+        assert restart.latched() == set(restart.seats)
         restart.assert_unlocked()
 
 
@@ -304,13 +326,85 @@ async def test_restart_bounds_unanswered_host_write(
     peer = Peer(phase)
     async with peer.connect() as client:
         restart.start(client, monkeypatch)
+        aborted = asyncio.Event()
+        abort_generation = client._abort_generation
+
+        def observe_abort(generation: int) -> None:
+            abort_generation(generation)
+            aborted.set()
+
+        native_owner: asyncio.Task[Any] | None = None
+        native_send = restart.dispatcher._native_batch_sender
+        assert native_send is not None
+
+        async def observe_native(targets: list[NativeWakeTarget]) -> list[dict[str, Any]]:
+            nonlocal native_owner
+            if native_owner is None:
+                native_owner = asyncio.current_task()
+            return await native_send(targets)
+
+        replay_outcomes: list[dict[str, Any]] = []
+        observe_task = WakeReplayCoordinator._observe_task
+
+        def observe_replay(
+            recovery: WakeReplayCoordinator,
+            session_id: str,
+            task: asyncio.Task[dict[str, Any] | None],
+        ) -> None:
+            observe_task(recovery, session_id, task)
+            if not task.cancelled() and task.exception() is None:
+                result = task.result()
+                if result is not None:
+                    replay_outcomes.append(result)
+
+        monkeypatch.setattr(client, "_abort_generation", observe_abort)
+        monkeypatch.setattr(restart.dispatcher, "_native_batch_sender", observe_native)
+        monkeypatch.setattr(WakeReplayCoordinator, "_observe_task", observe_replay)
         back = restart.notice("back")
         seat = next(iter(restart.seats))
-        first = restart.replay() if phase == "single" else restart.dispatch(back)
-        initial = asyncio.create_task(first)
+
+        async def initial_wake() -> list[dict[str, Any]]:
+            if phase == "single":
+                await restart.replay()
+                outcomes = replay_outcomes.copy()
+            else:
+                outcomes = await restart.dispatch(back)
+            assert client._pending and not aborted.is_set()
+            assert restart.latched() == set(restart.seats)
+            return outcomes
+
+        initial = asyncio.create_task(initial_wake())
         tasks: list[asyncio.Task[Any]] = [initial]
+        settlement: asyncio.Task[None] | None = None
         try:
             await asyncio.wait_for(peer.received.wait(), 5)
+            assert peer.paused_at is not None
+            # The host gives the written frame its own delay plus the ACK timeout.
+            settle_by = (
+                peer.paused_at + peer.paused_delay_seconds + client.write_ack_timeout_seconds + 1
+            )
+            first_native_owner = native_owner
+            if phase != "single":
+                assert first_native_owner is not None and not first_native_owner.done()
+            held_locks = [
+                lock
+                for candidate in restart.seats
+                if (lock := restart.dispatcher._live_wake_locks.get(candidate)) is not None
+                and lock.locked()
+            ]
+            assert held_locks
+
+            async def await_settlement() -> None:
+                async with asyncio.timeout_at(settle_by):
+                    await aborted.wait()
+                    if first_native_owner is not None:
+                        await asyncio.shield(first_native_owner)
+                    for lock in held_locks:
+                        async with lock:
+                            pass
+                    assert asyncio.get_running_loop().time() <= settle_by
+
+            settlement = asyncio.create_task(await_settlement())
             if phase == "single":
                 tasks.append(asyncio.create_task(restart.dispatch(back)))
             else:
@@ -333,7 +427,8 @@ async def test_restart_bounds_unanswered_host_write(
                 f"operation_lock={client._operation_lock.locked()} latches={len(restart.latched())} "
                 f"operations={peer.operations} calls={suspended_calls()}"
             )
-            results = await asyncio.gather(*tasks)
+            await asyncio.gather(*tasks)
+            await settlement
             assert client.closed and not client._pending
             assert not client._operation_lock.locked()
             assert (
@@ -345,16 +440,17 @@ async def test_restart_bounds_unanswered_host_write(
                 }[phase]
             )
             assert direct.result().success
-            assert any(
-                outcome.get("indeterminate") or outcome.get("error_code")
-                for result in results
-                if isinstance(result, list)
-                for outcome in result
-            )
+            outcomes = initial.result()
+            assert sorted(outcome["session_id"] for outcome in outcomes) == sorted(restart.seats)
+            assert all(outcome.get("indeterminate") is True for outcome in outcomes)
             assert restart.latched()
             restart.assert_unlocked()
         finally:
             peer.release.set()
+            if settlement is not None:
+                if not settlement.done():
+                    settlement.cancel()
+                tasks.append(settlement)
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
@@ -671,16 +767,28 @@ async def test_cancelled_text_fences_a_concurrent_wake_before_lock_release(
         second: asyncio.Task[MailboxSendResult] | None = None
         try:
             await asyncio.wait_for(peer.received.wait(), 5)
-            second = asyncio.create_task(restart.direct(seat, wake=True))
-            await asyncio.sleep(0)
-            assert not second.done()
+            settle_by = asyncio.get_running_loop().time() + client.write_ack_timeout_seconds + 1
+            session_lock = restart.dispatcher._live_wake_locks[seat]
+            composer_lock = restart.coordinator.logical_action_lock(terminal)
             with monkeypatch.context() as patch:
                 patch.setattr(writer, "wait_closed", asyncio.Event().wait)
                 first.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(first, 2)
+                assert session_lock.locked()
+                assert composer_lock.locked()
+                timeout = wake_dispatch_timeout_seconds(restart.dispatcher)
+                with pytest.raises(TimeoutError):
+                    async with asyncio.timeout(timeout), session_lock:
+                        pytest.fail("the session lock released before the host ACK timeout")
+                assert composer_lock.locked()
+                assert recorded == []
+                second = asyncio.create_task(restart.direct(seat, wake=True))
+                await asyncio.sleep(0)
+                assert not second.done()
+                async with asyncio.timeout_at(settle_by):
+                    result = await second
             assert recorded == [(True, True, 0)]
-            result = await asyncio.wait_for(second, 3)
             assert result.success
             assert not any(outcome["delivered"] for outcome in result.wake_results)
             assert peer.operations == ["paste"]

@@ -59,7 +59,7 @@ pub(crate) mod hub {
     use gobby_core::deployment::{deployment_token, hub_application_prefix};
     use gobby_core::postgres_pool::{Pool, PoolSettings};
     use gobby_core::write_fence::WriteFence;
-    use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
+    use gobby_test_support::hub_guard::database_url_for_tests;
     use tokio::time::{Instant, sleep, timeout};
     use tokio_postgres::{Client, NoTls};
     use uuid::Uuid;
@@ -283,25 +283,10 @@ pub(crate) mod hub {
         }
     }
 
-    /// The test hub's URL, or None after a skip line when `DATABASE_URL` is unset.
-    #[allow(clippy::print_stderr)]
-    fn test_url() -> Option<String> {
-        match database_url_with_env(&|name| std::env::var(name).ok()) {
-            Ok(url) => Some(url),
-            Err(DbUrlError::Unset) => {
-                eprintln!("skipped: DATABASE_URL is not set");
-                None
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
-
     /// Runs `case` on the hub under the fixture key, in a scratch schema dropped afterwards.
     #[allow(clippy::print_stderr)]
     pub(crate) async fn hub_case(case: impl AsyncFnOnce(&Hub) -> Result<()>) -> Result<()> {
-        let Some(url) = test_url() else {
-            return Ok(());
-        };
+        let url = database_url_for_tests()?;
         ensure!(
             std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
             "gate hub cases require GOBBY_TEST_PROTECT=1"

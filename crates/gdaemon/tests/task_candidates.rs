@@ -36,6 +36,8 @@ use uuid::Uuid;
 #[cfg(unix)]
 #[path = "task_candidates/close_gateway.rs"]
 mod close_gateway;
+#[path = "task_candidates/landing_messages.rs"]
+mod landing_messages;
 
 const TASKS: &str = "gobby-tasks";
 const PROJECT: &str = "10000000-0000-4000-8000-000000027002";

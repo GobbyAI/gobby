@@ -265,7 +265,7 @@ fn model_override(model: &str, overrides: Overrides<'_>) -> Option<i32> {
 }
 
 /// The override, raised to one million for a model named with a long-context marker.
-fn marked_override(model: &str, overrides: Overrides<'_>) -> Option<i32> {
+pub fn marked_override(model: &str, overrides: Overrides<'_>) -> Option<i32> {
     let window = model_override(model, overrides)?;
     Some(match long_context_marker(model) {
         Some(_) => window.max(1_000_000),

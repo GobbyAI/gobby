@@ -25,7 +25,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::project_metadata;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{
-    HoldInput, Interactions, LaneHandles, Lanes,
+    HoldAdmission, HoldInput, Interactions, LaneHandles, Lanes,
 };
 use gobby_daemon::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use gobby_daemon::hook_handlers::composer::provider_recovery::RecoveryJobs;
@@ -56,6 +56,7 @@ fn handles(
     let broker = BroadcastBroker::default();
     Ok(LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
         user_home: hub.home.clone(),
@@ -440,6 +441,7 @@ impl Interactions for Scripted {
         hook: Hook,
         call_id: &'a str,
         arguments: &'a Map<String, Value>,
+        _: HoldAdmission<'a>,
     ) -> BoxFut<'a, Result<Option<Value>>> {
         self.record(json!([
             "terminal",

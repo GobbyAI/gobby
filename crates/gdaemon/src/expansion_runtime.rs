@@ -1,0 +1,551 @@
+//! Dormant expansion runtime API.
+
+mod store;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use gobby_agents::{completion_wait::CompletionWaiter, messaging::Mailbox};
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
+use gobby_core::project_metadata::MetadataRefusal;
+use gobby_plans::expansion_runs::{self, ExpansionRun, ExpansionStatus};
+use gobby_plans::guarded_files::FileError;
+use gobby_tasks::write::WriteError;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::expansion_compile::{
+    AdmittedCheckoutUnavailable, CheckoutBusy, CompileError, ExpansionCompiler, RecoveredPrepare,
+};
+use crate::pipeline_host::ExecutionCompletions;
+
+pub(crate) const STALE_MINUTES: i32 = 30;
+const MODEL_CONTEXT: &str = "model-backed expansion requires guarded repository context";
+const CHECKOUT_BUSY: &str = "prepared checkout registration is busy; retry expansion";
+
+/// Arguments to start an expansion for a task.
+pub struct StartExpansion {
+    pub parent_task_id: Uuid,
+    pub plan_file: Option<String>,
+    pub auto_apply: bool,
+    pub subscribe_caller: bool,
+    pub force_new: bool,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Refusals at the expansion runtime boundary.
+#[derive(Debug, thiserror::Error)]
+pub enum ExpansionRuntimeError {
+    #[error("Expansion task not found")]
+    TaskNotFound,
+    #[error("Expansion run not found")]
+    RunNotFound,
+    #[error("Expansion lease is unavailable")]
+    LeaseUnavailable,
+    #[error("Expansion state is temporarily unavailable")]
+    Unavailable,
+    #[error("Expansion state may have committed; check the durable run before retrying")]
+    OutcomeUnknown,
+    #[error("Expansion recovery is pending: {0}")]
+    RecoveryPending(&'static str),
+    #[error("{0}")]
+    PlanRefused(&'static str),
+}
+
+impl From<TransactionError> for ExpansionRuntimeError {
+    fn from(error: TransactionError) -> Self {
+        match error {
+            TransactionError::Stale(_) | TransactionError::Unfenced => Self::LeaseUnavailable,
+            TransactionError::IndeterminateCommit(_)
+            | TransactionError::IndeterminateCommitTimeout => Self::OutcomeUnknown,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// Daemon-owned expansion execution and its completion delivery.
+#[derive(Clone)]
+pub struct ExpansionRuntime {
+    pool: Arc<Pool>,
+    compiler: Arc<ExpansionCompiler>,
+    waiter: Arc<CompletionWaiter>,
+    completions: Arc<ExecutionCompletions>,
+    workers: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
+}
+
+impl ExpansionRuntime {
+    pub fn new(
+        pool: Arc<Pool>,
+        compiler: ExpansionCompiler,
+        waiter: Arc<CompletionWaiter>,
+        mailbox: Arc<Mailbox>,
+    ) -> Self {
+        let completions =
+            ExecutionCompletions::new(Arc::clone(&pool), Arc::clone(&waiter), mailbox);
+        Self {
+            pool,
+            compiler: Arc::new(compiler),
+            waiter,
+            completions: Arc::new(completions),
+            workers: Arc::default(),
+        }
+    }
+
+    pub async fn start(
+        &self,
+        session_id: Uuid,
+        request: StartExpansion,
+    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+        let fence = self.fence()?;
+        fence
+            .clone()
+            .scope(self.start_admitted(session_id, request, fence))
+            .await
+    }
+
+    pub async fn resume(
+        &self,
+        session_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+        let fence = self.fence()?;
+        fence
+            .clone()
+            .scope(self.resume_admitted(session_id, run_id, fence))
+            .await
+    }
+
+    pub async fn cancel(
+        &self,
+        session_id: Uuid,
+        run_id: Uuid,
+    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+        let fence = self.fence()?;
+        fence.scope(self.cancel_admitted(session_id, run_id)).await
+    }
+
+    fn fence(&self) -> Result<FenceCapture, ExpansionRuntimeError> {
+        let fence =
+            FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
+        fence.with_current_binding(&self.pool, || ())?;
+        Ok(fence)
+    }
+
+    async fn start_admitted(
+        &self,
+        caller: Uuid,
+        request: StartExpansion,
+        fence: FenceCapture,
+    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+        let parent = request.parent_task_id;
+        let project = self
+            .pool
+            .transaction(None, async |tx| {
+                store::task_project(tx, caller, parent, false).await
+            })
+            .await?
+            .ok_or(ExpansionRuntimeError::TaskNotFound)?;
+        let admitted = match request.plan_file.as_deref().filter(|path| !path.is_empty()) {
+            Some(path) => Some(
+                self.compiler
+                    .preflight_plan(project, caller, path)
+                    .await
+                    .map_err(|error| {
+                        ExpansionRuntimeError::PlanRefused(
+                            plan_file_reason(&error)
+                                .unwrap_or("Plan file is unavailable in the registered checkout"),
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+
+        // Apply and prepared recovery can lock the run and parent. The stale sweep is
+        // a separate transaction so admission never holds both locks.
+        let stale =
+            expansion_runs::cleanup_stale_runs(&self.pool, STALE_MINUTES, Some(parent)).await?;
+        for run in stale {
+            self.settle(&run).await;
+        }
+
+        let (run, reused, subscribers) = self
+            .pool
+            .fenced_transaction(None, async |tx| {
+                store::task_project(tx, caller, parent, true)
+                    .await?
+                    .filter(|locked_project| *locked_project == project)
+                    .ok_or(ExpansionRuntimeError::TaskNotFound)?;
+                let existing = if request.force_new {
+                    None
+                } else {
+                    store::active_run(tx, project, parent).await?
+                };
+                let reused = existing.is_some();
+                let run = match existing {
+                    Some(run) => run,
+                    None => store::create(tx, project, caller, &request, admitted.as_ref()).await?,
+                };
+                let subscribers = if request.subscribe_caller && run.completion().is_none() {
+                    store::subscribe(tx, &run, caller).await?
+                } else {
+                    Vec::new()
+                };
+                Ok::<_, ExpansionRuntimeError>((run, reused, subscribers))
+            })
+            .await?;
+
+        if reused {
+            return self.refresh_subscription(run.id, &subscribers).await;
+        }
+        self.schedule(run.id, caller, fence);
+        Ok(run)
+    }
+
+    async fn refresh_subscription(
+        &self,
+        id: Uuid,
+        subscribers: &[Uuid],
+    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+        let run = store::read(&self.pool, id)
+            .await?
+            .ok_or(ExpansionRuntimeError::RunNotFound)?;
+        if run.completion().is_some() && !subscribers.is_empty() {
+            self.pool.fenced_transaction(None, async |tx| {
+                tx.execute(
+                    "DELETE FROM completion_subscribers WHERE completion_id = $1 AND session_id = ANY($2::uuid[])",
+                    &[&id, &subscribers],
+                ).await?;
+                Ok::<_, TransactionError>(())
+            }).await?;
+        }
+        Ok(run)
+    }
+
+    async fn resume_admitted(
+        &self,
+        caller: Uuid,
+        id: Uuid,
+        fence: FenceCapture,
+    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+        let run = self
+            .pool
+            .fenced_transaction(None, async |tx| {
+                let run = store::admitted_run(tx, caller, id, true)
+                    .await?
+                    .ok_or(ExpansionRuntimeError::RunNotFound)?;
+                if run.completion().is_none() {
+                    store::subscribe(tx, &run, caller).await?;
+                }
+                Ok::<_, ExpansionRuntimeError>(run)
+            })
+            .await?;
+        let prepared = store::has_prepare(&run);
+        let active = self
+            .workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(&id);
+        if prepared && !active {
+            match self.compiler.recover_prepared(id, fence.clone()).await {
+                Ok(Some(recovered)) => {
+                    if recovery_settled(&recovered) {
+                        self.settle(&recovered.run).await;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(failure) = error.downcast_ref::<TransactionError>()
+                        && matches!(
+                            failure,
+                            TransactionError::Stale(_) | TransactionError::Unfenced
+                        )
+                    {
+                        return Err(ExpansionRuntimeError::LeaseUnavailable);
+                    }
+                    let reason = recovery_reason(&error);
+                    tracing::warn!(run_id = %id, reason, "Expansion preparation is pending");
+                    return Err(ExpansionRuntimeError::RecoveryPending(reason));
+                }
+            }
+        }
+        if run.completion().is_some() && !prepared {
+            return Ok(run);
+        }
+        let run = store::read(&self.pool, id)
+            .await?
+            .ok_or(ExpansionRuntimeError::RunNotFound)?;
+        if run.completion().is_none() {
+            self.schedule(id, caller, fence);
+        }
+        Ok(run)
+    }
+
+    async fn cancel_admitted(
+        &self,
+        caller: Uuid,
+        id: Uuid,
+    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+        let result = self
+            .pool
+            .fenced_transaction(None, async |tx| {
+                let run = store::admitted_run(tx, caller, id, true)
+                    .await?
+                    .ok_or(ExpansionRuntimeError::RunNotFound)?;
+                if run.status.is_terminal() {
+                    return Ok((run, false));
+                }
+                let notify = run.completion().is_none();
+                let cancelled = tx
+                    .query_opt_as(
+                        "UPDATE expansion_runs SET status = 'cancelled', error = 'Expansion cancelled',
+                         completed_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING *",
+                        &[&id],
+                    )
+                    .await?
+                    .ok_or(ExpansionRuntimeError::RunNotFound)?;
+                Ok::<_, ExpansionRuntimeError>((cancelled, notify))
+            })
+            .await;
+        let (run, notify) = match result {
+            Err(ExpansionRuntimeError::OutcomeUnknown) => {
+                let run = self
+                    .pool
+                    .transaction(None, async |tx| {
+                        store::admitted_run(tx, caller, id, false).await
+                    })
+                    .await?
+                    .ok_or(ExpansionRuntimeError::RunNotFound)?;
+                if !run.status.is_terminal() {
+                    return Err(ExpansionRuntimeError::OutcomeUnknown);
+                }
+                (run, false)
+            }
+            other => other?,
+        };
+        if run.status == ExpansionStatus::Cancelled
+            && let Some(signal) = self
+                .workers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&id)
+        {
+            signal.send_replace(true);
+        }
+        if notify {
+            self.settle(&run).await;
+        }
+        Ok(run)
+    }
+
+    fn schedule(&self, id: Uuid, caller: Uuid, fence: FenceCapture) {
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let std::collections::hash_map::Entry::Vacant(entry) = workers.entry(id) else {
+            return;
+        };
+        let (signal, cancelled) = watch::channel(false);
+        entry.insert(signal);
+        let runtime = self.clone();
+        tokio::spawn(fence.clone().scope(async move {
+            let _worker = Worker {
+                runtime: &runtime,
+                id,
+            };
+            runtime.execute(id, caller, fence, cancelled).await;
+        }));
+    }
+
+    async fn execute(
+        &self,
+        id: Uuid,
+        caller: Uuid,
+        fence: FenceCapture,
+        cancelled: watch::Receiver<bool>,
+    ) {
+        let run = self.pool.fenced_transaction(None, async |tx| {
+            let run = tx.query_opt_as(
+                "UPDATE expansion_runs SET status = 'running', started_at = COALESCE(started_at, NOW()),
+                    updated_at = NOW() WHERE id = $1 AND status = 'pending' RETURNING *",
+                &[&id],
+            ).await?;
+            match run {
+                Some(run) => Ok(Some(run)),
+                None => expansion_runs::get(tx, id).await,
+            }
+        }).await;
+        let Ok(Some(run)) = run else {
+            tracing::warn!(run_id = %id, "Expansion worker admission did not commit");
+            return;
+        };
+        if run.completion().is_some() {
+            return;
+        }
+        let compiled = match run.status {
+            ExpansionStatus::Running => {
+                match self.compiler.compile(id, fence.clone(), cancelled).await {
+                    Ok(compiled) => compiled,
+                    Err(error)
+                        if error
+                            .downcast_ref::<TransactionError>()
+                            .is_some_and(commit_unknown) =>
+                    {
+                        let Ok(Some(run)) = store::read(&self.pool, id).await else {
+                            return;
+                        };
+                        run
+                    }
+                    Err(error) => {
+                        self.fail_unprepared(id, &fence, compile_reason(&error), false)
+                            .await;
+                        return;
+                    }
+                }
+            }
+            ExpansionStatus::Compiled => run,
+            _ => return,
+        };
+        if compiled.status != ExpansionStatus::Compiled {
+            // The cancellation or stale writer owns delivery.
+            return;
+        }
+        if compiled.completion().is_some() {
+            self.settle(&compiled).await;
+            return;
+        }
+        match gobby_tasks::expansion::apply_run(&self.pool, id, Some(caller)).await {
+            Ok(applied) => self.settle(&applied).await,
+            Err(WriteError::Transaction(error)) if commit_unknown(&error) => {
+                if let Ok(Some(run)) = store::read(&self.pool, id).await
+                    && run.status == ExpansionStatus::Completed
+                {
+                    self.settle(&run).await;
+                }
+            }
+            Err(_) => {
+                self.fail_unprepared(id, &fence, "Expansion apply failed", true)
+                    .await
+            }
+        }
+    }
+
+    async fn fail_unprepared(
+        &self,
+        id: Uuid,
+        fence: &FenceCapture,
+        reason: &'static str,
+        apply: bool,
+    ) {
+        if !fence.is_current() || fence.refused() {
+            return;
+        }
+        let result = self
+            .pool
+            .fenced_transaction(None, async |tx| {
+                tx.query_opt_as(
+                    "UPDATE expansion_runs SET status = 'failed', error = $2,
+                    completed_at = NOW(), updated_at = NOW()
+                 WHERE id = $1 AND (status = 'running' OR ($3 AND status = 'compiled'))
+                   AND NOT COALESCE(checkpoints_json ? 'compile_prepare', false) RETURNING *",
+                    &[&id, &reason, &apply],
+                )
+                .await
+            })
+            .await;
+        if let Ok(Some(run)) = result {
+            self.settle(&run).await;
+        }
+    }
+
+    async fn settle(&self, run: &ExpansionRun) {
+        let Some(result) = run.completion() else {
+            return;
+        };
+        let Some(fence) = FenceCapture::current_for(&self.pool) else {
+            return;
+        };
+        if fence
+            .with_current_binding(&self.pool, || self.waiter.notify(run.id, &result))
+            .is_ok()
+            && let Some(result) = result.as_object()
+        {
+            self.completions.deliver(run.id, result, "").await;
+        }
+    }
+}
+
+struct Worker<'a> {
+    runtime: &'a ExpansionRuntime,
+    id: Uuid,
+}
+
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        self.runtime
+            .workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.id);
+    }
+}
+
+fn commit_unknown(error: &TransactionError) -> bool {
+    matches!(
+        error,
+        TransactionError::IndeterminateCommit(_) | TransactionError::IndeterminateCommitTimeout
+    )
+}
+
+fn compile_reason(error: &CompileError) -> &'static str {
+    if error.is::<CheckoutBusy>() {
+        CHECKOUT_BUSY
+    } else if error.to_string() == MODEL_CONTEXT {
+        MODEL_CONTEXT
+    } else if error.is::<AdmittedCheckoutUnavailable>() {
+        "Admitted plan checkout is unavailable or changed"
+    } else {
+        plan_file_reason(error).unwrap_or("Expansion compilation failed")
+    }
+}
+
+fn plan_file_reason(error: &CompileError) -> Option<&'static str> {
+    match error.downcast_ref::<FileError>()? {
+        FileError::Symlink => Some("Plan file path contains a symlink"),
+        FileError::Outside => Some("Plan file is outside the project plan folder"),
+        FileError::Missing(_) => Some("Plan file not found"),
+        FileError::Limit => Some("Plan file exceeds the configured byte limit"),
+        FileError::Metadata(MetadataRefusal::PendingRecovery) => {
+            Some("Project metadata recovery is pending")
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn recovery_reason(error: &CompileError) -> &'static str {
+    if error.is::<CheckoutBusy>() {
+        return CHECKOUT_BUSY;
+    }
+    match error.to_string().as_str() {
+        "prepared checkout is no longer registered" => "prepared checkout is no longer registered",
+        "prepared checkout registry root is invalid" => {
+            "prepared checkout registry root is invalid"
+        }
+        "prepared checkout root is unavailable" => "prepared checkout root is unavailable",
+        "prepared checkout root changed" => "prepared checkout root changed",
+        "prepared checkout could not be safely opened" => {
+            "prepared checkout could not be safely opened"
+        }
+        "invalid compile preparation or missing prepared checkout binding" => {
+            "invalid compile preparation or missing prepared checkout binding"
+        }
+        _ => "prepared expansion could not be recovered",
+    }
+}
+
+pub(crate) fn recovery_settled(recovered: &RecoveredPrepare) -> bool {
+    !recovered.previous_status.is_terminal()
+        && recovered.previous_status != ExpansionStatus::Compiled
+        && recovered.run.completion().is_some()
+}

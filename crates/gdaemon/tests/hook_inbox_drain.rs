@@ -4,7 +4,7 @@
 //! `:806-842`. The hub's machine is the drain's own Gobby home `machine_id`, read at each pass,
 //! never a caller's value or an envelope's. Hook envelopes reach a recorded
 //! [`ReplayDispatch`] and delivery receipts a recorded [`ReceiptAck`], so every row can count
-//! the calls that did not happen. The rows seed Python-shaped rows (D19) and skip when no test
+//! the calls that did not happen. The rows seed Python-shaped rows (D19) and fail when no test
 //! database URL is set.
 //!
 //! Native differences pinned here: a consumed receipt is not counted in `replayed` (Python
@@ -1625,7 +1625,7 @@ fn held_drain_lock_changes_nothing_and_reports_what_remains() {
     assert_eq!(pass.fields, fields(0, 1, 1, 1));
 }
 
-/// A failed session read proves nothing: the envelope stays, unmarked and undispatched.
+/// An unavailable hub fails the drain pass and leaves the envelope unmarked and undispatched.
 #[cfg(unix)]
 #[test]
 fn storage_failure_retains_without_dispatch_or_marker() {
@@ -1643,17 +1643,27 @@ fn storage_failure_retains_without_dispatch_or_marker() {
         )
         .expect("a lazy pool"),
     );
-    let pass = pass(
-        &runtime,
+    let dispatch = Arc::new(Dispatches::default());
+    let drain = HubInboxDrain::new(
         unreachable,
-        &inbox,
-        Dispatches::default(),
+        inbox.home(),
+        inbox.path(),
+        dispatch.clone(),
         no_acks(),
     );
-    assert!(pass.dispatched.is_empty());
+    let error = runtime
+        .block_on(drain.drain_once(HORIZON_MS))
+        .expect_err("the pass reports the unavailable hub");
+    assert_eq!(
+        error,
+        gobby_core::family::lifecycle::HookError::Ordinary {
+            message: "hub hook drain: the Gobby PostgreSQL hub is unavailable".into()
+        }
+    );
+    assert!(dispatch.calls.lock().unwrap().is_empty());
     assert!(path.exists());
     assert_eq!(marker(&runtime, &inbox, &id), None);
-    assert_eq!(pass.fields.replayed, 0);
+    assert!(inbox.quarantined().is_empty());
 }
 
 /// Ruling 682211bb: what each acknowledgment outcome does with the receipt file. A refusal is

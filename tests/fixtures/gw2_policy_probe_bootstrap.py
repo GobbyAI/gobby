@@ -153,16 +153,17 @@ async def _replace_target(server_name: str, project_id: Any) -> None:
 
 
 def _record_backend(home: Path) -> None:
-    """Record the MCP requests the backend receives and the internal tools it runs."""
+    """Record incoming MCP and Memory requests and the internal tools the backend runs."""
     from fastapi import FastAPI
 
     from gobby.mcp_proxy.tools.internal import InternalToolRegistry
+    from gobby.runner_init import orchestration
 
     original_app = FastAPI.__call__
 
     @functools.wraps(original_app)
     async def recorded_app(self: Any, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] == "http" and scope["path"].startswith("/api/mcp/"):
+        if scope["type"] == "http" and scope["path"].startswith(("/api/mcp/", "/api/memories/")):
             _append(
                 home,
                 {"event": "request", "method": scope["method"], "path": scope["path"]},
@@ -184,6 +185,15 @@ def _record_backend(home: Path) -> None:
         return await original_internal(self, name, *args, **kwargs)
 
     patch.object(InternalToolRegistry, "call", recorded_internal).start()
+
+    original_recovery = orchestration.reconcile_orphaned_memory_dream_runs
+
+    @functools.wraps(original_recovery)
+    def recorded_recovery(*args: Any, **kwargs: Any) -> list[str]:
+        _append(home, {"event": "memory_recovery"}, BACKEND_LOG)
+        return original_recovery(*args, **kwargs)
+
+    patch.object(orchestration, "reconcile_orphaned_memory_dream_runs", recorded_recovery).start()
 
 
 def install(home: Path) -> None:

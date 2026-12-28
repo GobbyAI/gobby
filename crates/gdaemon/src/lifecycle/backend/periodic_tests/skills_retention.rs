@@ -9,7 +9,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::start_migrated_run_database;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::json;
 use tokio::sync::watch;
 use tokio_postgres::{Client, NoTls};
@@ -22,11 +22,7 @@ const STEP: &str = "skill-retention-purge";
 
 #[tokio::test]
 async fn native_skills_retention_uses_captured_cutoffs_and_purges_one_batch() -> Result<()> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let run = tokio::task::spawn_blocking(move || -> Result<_> {
         let identity = schema_identity();

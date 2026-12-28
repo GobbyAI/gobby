@@ -2,7 +2,7 @@
 //!
 //! The host mirrors `CompletionEventRegistry.wait`
 //! (`src/gobby/events/completion_registry.py:225-254`). Tests with a scripted reader run on a
-//! paused clock; tests over rows use an isolated migrated database and skip when
+//! paused clock; tests over rows use an isolated migrated database and fail when
 //! `DATABASE_URL` is unset.
 
 use std::future::Future;

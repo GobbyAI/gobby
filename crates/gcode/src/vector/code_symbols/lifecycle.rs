@@ -317,9 +317,13 @@ impl CodeSymbolVectorLifecycle {
         Ok(())
     }
 
-    fn upsert_points(&self, points: Vec<UpsertRequest>) -> Result<usize, VectorLifecycleError> {
+    fn upsert_points(&self, mut points: Vec<UpsertRequest>) -> Result<usize, VectorLifecycleError> {
         if points.is_empty() {
             return Ok(0);
+        }
+        let write_id = uuid::Uuid::new_v4().to_string();
+        for point in &mut points {
+            point.payload.insert("write_id".into(), json!(write_id));
         }
         let requested = points.len();
         let (_result, state) =

@@ -874,6 +874,7 @@ fn landing_checks_the_recorded_worktree_base_and_artifact_identity() -> Result<(
             ),
             ("no-base", None, None, "active"),
             ("malformed-base", Some("creation-base"), None, "active"),
+            ("abbreviated-base", Some(&base[..12]), None, "active"),
             (
                 "missing-object",
                 Some("1111111111111111111111111111111111111111"),
