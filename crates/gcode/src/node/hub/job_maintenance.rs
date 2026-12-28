@@ -67,11 +67,8 @@ pub fn finish_reconcile(
     reason: &str,
     error: Option<String>,
 ) -> anyhow::Result<ReconcileOutcome> {
-    if let Some(error) = error {
-        log::warn!(
-            "Failed to clear projections for stale code-index project {project_id} ({reason}): \
-             {error}"
-        );
+    if error.is_some() {
+        tracing::warn!("Failed to clear projections for stale code-index project");
         let project = db::id_param(project_id)?;
         let last_error = format!("reconcile:{reason}");
         conn.execute(
@@ -218,7 +215,7 @@ pub fn adopt_unknown_graph_projects(
     }
     if skipped > 0 {
         // The names are graph data: counted, never echoed.
-        log::warn!("Skipped {skipped} graph project id(s) that are not canonical UUIDs");
+        tracing::warn!("Skipped {skipped} graph project id(s) that are not canonical UUIDs");
     }
     if candidates.is_empty() {
         return Ok(Vec::new());

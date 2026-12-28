@@ -47,50 +47,16 @@ fn refused() -> RunResult {
 }
 
 #[test]
-fn a_batch_warning_is_one_capped_line() {
-    let root = Path::new("/fixture/root");
-    for broken in ["\n", "\r\n", "\r"] {
-        let error = TriggerError::Failed(format!("first line{broken}WARN forged line"));
-        assert_eq!(
-            batch_warning(root, &error),
-            "Code index edit batch at /fixture/root: index failed: first line",
-            "an error's later lines never reach the log"
-        );
-
-        let named = PathBuf::from(format!("/fixture/ro{broken}WARN forged root"));
-        let warning = batch_warning(&named, &TriggerError::Failed("the cause".to_owned()));
-        assert!(
-            !warning.contains(['\n', '\r']),
-            "a root's name never starts a second line: {warning:?}"
-        );
-        assert!(
-            warning.ends_with("index failed: the cause"),
-            "the cause survives an unusual root: {warning:?}"
-        );
-    }
-
-    let long = batch_warning(root, &TriggerError::Failed("é".repeat(10_000)));
-    assert!(
-        long.len() < 1_200,
-        "a long error is cut: {} bytes",
-        long.len()
+fn a_batch_warning_uses_only_the_failure_class() {
+    let detail = "postgresql://fixture_user:fixture_pw@127.0.0.1:1/fixture_db\nWARN forged line";
+    assert_eq!(
+        batch_warning(&TriggerError::Failed(detail.to_owned())),
+        "Code index edit batch failed: indexing failed"
     );
-    assert!(long.ends_with(" [truncated]"), "a cut error says so");
-}
-
-/// Cut first, a connection string loses the `@` that marks its password, and the half left
-/// would be logged.
-#[test]
-fn a_cut_error_shows_no_part_of_a_credential() {
-    let root = Path::new("/fixture/root");
-    for pad in 900..1_050 {
-        let error = TriggerError::Failed(format!(
-            "{} postgresql://fixture_user:fixture_pw@127.0.0.1:1/fixture_db",
-            "x".repeat(pad)
-        ));
-        let warning = batch_warning(root, &error);
-        assert!(!warning.contains("fixture_u"), "pad {pad}: {warning}");
-    }
+    assert_eq!(
+        batch_warning(&TriggerError::Checkout(detail.to_owned())),
+        "Code index edit batch failed: checkout unavailable"
+    );
 }
 
 #[test]
