@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -101,7 +103,13 @@ struct ChatFixture {
 impl ChatFixture {
     fn new(pool: &Arc<Pool>) -> Result<Self> {
         let home = tempfile::tempdir()?;
-        let files = tempfile::tempdir_in(home.path().canonicalize()?)?;
+        let parent = home.path().canonicalize()?;
+        #[cfg(unix)]
+        let files = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)?;
+        #[cfg(not(unix))]
+        let files = tempfile::tempdir_in(parent)?;
         FilesHome::hold(files.path()).context("fixture files home must be admissible")?;
         fs::write(home.path().join("machine_id"), MACHINE.to_string())?;
         fs::write(
