@@ -22,6 +22,9 @@ use uuid::Uuid;
 use crate::fixture_database::ready_database;
 use crate::obs_periodic::lease_writer;
 
+#[path = "obs_feedback/native_reviewer.rs"]
+mod native_reviewer;
+
 const PROJECT: &str = "0b5f0000-0000-4000-8000-000000000d00";
 const SESSION: &str = "0b5f0000-0000-4000-8000-000000000d01";
 const OTHER_SESSION: &str = "0b5f0000-0000-4000-8000-000000000d02";
@@ -967,6 +970,7 @@ async fn obs_feedback_successor_interrupts_abandoned_run_and_retries_once() -> R
         result = &mut stale => panic!("old run finished before reviewer entry: {result:?}"),
     }
     let frozen = fixture.rows(RUN).await?;
+    let old_lease = fixture.pool.capture_fence();
     fixture
         .client
         .execute(
@@ -982,8 +986,19 @@ async fn obs_feedback_successor_interrupts_abandoned_run_and_retries_once() -> R
         .await?;
     assert_eq!(blocked["status"], "no_rows");
     assert_eq!(reviewer.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(successor.interrupt_running_reviews().await?, 1);
-    assert_eq!(successor.interrupt_running_reviews().await?, 0);
+    let stale_mark = old_lease
+        .scope(gobby_daemon::feedback_reviewer::mark_orphans(&retired))
+        .await;
+    assert!(stale_mark.is_err());
+    assert_eq!(fixture.rows(RUN).await?, frozen);
+    assert_eq!(
+        gobby_daemon::feedback_reviewer::mark_orphans(&successor).await?,
+        1
+    );
+    assert_eq!(
+        gobby_daemon::feedback_reviewer::mark_orphans(&successor).await?,
+        0
+    );
     let recovered = fixture.rows(RUN).await?;
     assert_eq!(recovered["run"]["status"], "interrupted");
     assert_eq!(recovered["feedback"], frozen["feedback"]);
