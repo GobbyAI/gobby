@@ -40,6 +40,7 @@ pub mod start;
 pub mod status;
 pub mod stop;
 mod tokens;
+mod ui;
 mod variables;
 mod verbs;
 

@@ -158,15 +158,21 @@ fn classified_receipt(
     project_id: &str,
     call: &CanonicalCall,
 ) -> Option<(Arc<Receipt>, ToolScopeEvaluation)> {
+    let (receipt, scope) = classified_invocation(authority, call)?;
+    (receipt.session_id.as_deref() == Some(session_id)
+        && receipt.project_id.as_deref() == Some(project_id)
+        && receipt.dispatch_project_id.as_deref() == Some(project_id))
+    .then_some((receipt, scope))
+}
+
+fn classified_invocation(
+    authority: &DispatchAuthority,
+    call: &CanonicalCall,
+) -> Option<(Arc<Receipt>, ToolScopeEvaluation)> {
     let lease = authority.receipt::<Lease>()?;
     let (classified_call, scope) = lease.1.as_ref()?;
     let receipt = lease.0.upgrade()?;
-    (classified_call == call
-        && receipt.session_id.as_deref() == Some(session_id)
-        && receipt.project_id.as_deref() == Some(project_id)
-        && receipt.dispatch_project_id.as_deref() == Some(project_id)
-        && !receipt.ended.load(Ordering::Acquire))
-    .then_some((receipt, *scope))
+    (classified_call == call && !receipt.ended.load(Ordering::Acquire)).then_some((receipt, *scope))
 }
 
 pub(crate) fn memory_write_policy(
@@ -174,6 +180,25 @@ pub(crate) fn memory_write_policy(
     call: &CanonicalCall,
 ) -> Result<MemoryWritePolicy, PolicyError> {
     let caller = context.caller.as_ref().ok_or(PolicyError::Refused)?;
+    let authority = context
+        .dispatch_authority
+        .as_ref()
+        .ok_or(PolicyError::Refused)?;
+    if matches!(caller, ToolCaller::ApiKey { .. }) {
+        let (receipt, scope) =
+            classified_invocation(authority, call).ok_or(PolicyError::Refused)?;
+        if &receipt.caller != caller
+            || !matches!(
+                &receipt.outbound,
+                Outbound::Credential(VerifiedCredential::ApiKey(_))
+            )
+            || receipt.session_id != context.session_id
+            || receipt.dispatch_project_id != context.project_id
+        {
+            return Err(PolicyError::Refused);
+        }
+        return classified_memory_policy(scope, call);
+    }
     let (session_id, project_id) = match caller {
         ToolCaller::Session {
             session_id,
@@ -205,15 +230,18 @@ pub(crate) fn memory_write_policy(
     {
         return Err(PolicyError::Refused);
     }
-    let authority = context
-        .dispatch_authority
-        .as_ref()
-        .ok_or(PolicyError::Refused)?;
     let (receipt, scope) =
         classified_receipt(authority, session_id, project_id, call).ok_or(PolicyError::Refused)?;
     if &receipt.caller != caller {
         return Err(PolicyError::Refused);
     }
+    classified_memory_policy(scope, call)
+}
+
+fn classified_memory_policy(
+    scope: ToolScopeEvaluation,
+    call: &CanonicalCall,
+) -> Result<MemoryWritePolicy, PolicyError> {
     match scope {
         ToolScopeEvaluation::NoMatch => Ok(MemoryWritePolicy::Compiled),
         ToolScopeEvaluation::Decision(ToolScope::Restrict) => Ok(MemoryWritePolicy::Restrict),
@@ -334,6 +362,39 @@ pub(super) async fn bind_native_dispatch(
             Ok(None)
         };
     };
+    if requires_scope
+        && let Admission::Admitted(Caller::ApiKey { machine_id, .. }) = admission::of(inbound)
+    {
+        if context.effect_authority.as_ref() != Some(scope.authority()) {
+            return Err(PolicyError::Refused);
+        }
+        let tool_scope = match (policy, scope.session_id(), scope.project_id()) {
+            (None, None, _) => ToolScopeEvaluation::NoMatch,
+            (Some(policy), Some(session_id), Some(project_id))
+                if scope.dispatch_project_id() == Some(project_id)
+                    && context.session_id == session_id
+                    && context.project_id.as_deref() == Some(project_id) =>
+            {
+                let caller = VerifiedScopeCaller {
+                    session_id,
+                    project_id,
+                    machine_id,
+                    run_id: None,
+                };
+                let deadline = *context.policy_not_after.get().ok_or(PolicyError::Refused)?;
+                evaluate_write_scope(policy, context, &caller, call, deadline).await?
+            }
+            _ => return Err(PolicyError::Refused),
+        };
+        if !admits(tool_scope, call) {
+            return Err(PolicyError::Refused);
+        }
+        bound.authority = DispatchAuthority::new(Lease(
+            Arc::downgrade(&bound.receipt),
+            Some((call.clone(), tool_scope)),
+        ));
+        return Ok(Some(bound));
+    }
     if let (Some(policy), Some(deadline), Admission::Admitted(Caller::Agent(claims))) = (
         policy,
         context.policy_not_after.get(),
@@ -351,15 +412,7 @@ pub(super) async fn bind_native_dispatch(
             machine_id: &claims.machine_id,
             run_id: claims.agent_run_id.as_deref(),
         };
-        let tool_scope = tokio::time::timeout_at(
-            *deadline,
-            policy.evaluate_tool_scope(context, &caller, call),
-        )
-        .await
-        .map_err(|_| PolicyError::Unavailable)??;
-        if tokio::time::Instant::now() >= *deadline {
-            return Err(PolicyError::Unavailable);
-        }
+        let tool_scope = evaluate_write_scope(policy, context, &caller, call, *deadline).await?;
         if admits(tool_scope, call) {
             bound.authority = DispatchAuthority::new(Lease(
                 Arc::downgrade(&bound.receipt),
@@ -373,6 +426,23 @@ pub(super) async fn bind_native_dispatch(
     } else {
         Ok(Some(bound))
     }
+}
+
+async fn evaluate_write_scope(
+    policy: &dyn PreDispatch,
+    context: &CallContext,
+    caller: &VerifiedScopeCaller<'_>,
+    call: &CanonicalCall,
+    deadline: tokio::time::Instant,
+) -> Result<ToolScopeEvaluation, PolicyError> {
+    let tool_scope =
+        tokio::time::timeout_at(deadline, policy.evaluate_tool_scope(context, caller, call))
+            .await
+            .map_err(|_| PolicyError::Unavailable)??;
+    if tokio::time::Instant::now() >= deadline {
+        return Err(PolicyError::Unavailable);
+    }
+    Ok(tool_scope)
 }
 
 /// Whether the evaluation `tool_scope` of `call` admits it, and so is stamped on its lease.

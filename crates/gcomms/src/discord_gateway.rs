@@ -48,7 +48,8 @@ const WRITE_BUDGET: Duration = Duration::from_secs(5);
 const AUTH_BUDGET: Duration = Duration::from_secs(30);
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WRITE_BYTES: usize = 1024 * 1024;
-const FAILURE_BUDGET: u32 = 8;
+// The eighth failure reaches MAX_RETRY_WAIT even without jitter.
+const MAX_BACKOFF_FAILURES: u32 = 8;
 const IDENTIFY_INTENTS: u32 = (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15);
 
 type GatewaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -257,19 +258,14 @@ pub(super) async fn run(
             End::Backoff => false,
             End::Closed => return Ok(()),
         };
-        failures += 1;
-        if failures >= FAILURE_BUDGET {
-            return Err(AdapterError::Transient(
-                "Discord gateway reconnect budget exhausted".into(),
-            ));
-        }
+        failures = (failures + 1).min(MAX_BACKOFF_FAILURES);
         let jitter = jitter_fraction()?;
-        let delay = if invalid_session {
-            Duration::from_secs_f64(1.0 + 4.0 * jitter)
-        } else {
-            let base = f64::from(1 << (failures - 1));
-            Duration::from_secs_f64((base * (1.0 + jitter * 0.5)).min(MAX_RETRY_WAIT.as_secs_f64()))
-        };
+        let base = f64::from(1 << (failures - 1));
+        let mut delay = base * (1.0 + jitter * 0.5);
+        if invalid_session {
+            delay = delay.max(1.0 + 4.0 * jitter);
+        }
+        let delay = Duration::from_secs_f64(delay.min(MAX_RETRY_WAIT.as_secs_f64()));
         sleep(delay).await;
     }
 }

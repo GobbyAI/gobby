@@ -5705,6 +5705,7 @@ Differences from Python's `embed_all_tools`:
 #### Debt not to port
 
 <!-- gport:kept debt:V1B -->
+- `gobby ui sign-in-link` stays dormant until the daemon listener identity proof used by #27368 guards its credentialed mint request. A loopback address alone does not establish listener identity.
 <!-- gport:end debt:V1B -->
 
 ### V2: Verbs 3: tasks and plans
@@ -11833,9 +11834,9 @@ Native related-memory lookup requires the resolved dispatch project to match the
   - The installed AGY hook file already carries the new `PreToolUse` limit. With the old 120 seconds in place the switch stays off.
   - No Python worker serves `pending_interactions`, and #27227 has inserted the conversation lookup and built the chat hosts through the two wrappers.
 - **`hooks.hold_answer_margin_seconds`** (default 30, above 0, at most 300): the store holds a tool for 300 seconds, ghook waits one margin longer, and the installed AGY limit is two margins longer, rounded up. ghook accepts at most 600 seconds. The AGY limit becomes active only with a new `gobby install`; the limits of the other CLIs are unchanged.
-- **Difference from Python, live frame:** Python sends the held tool's frame to every bound client. Native sends it only to clients that may act for the session and its project, so a confined client of another project does not see the tool's details. An unknown connection or session gets nothing.
+- **Live frame (#27545):** as in Python, the held tool's frame goes to every client whose conversation is unset or is the session, whatever its project. A confined browser starts bound to the session of its credential. One confined to a project alone is unbound and gets every frame. A client gets nothing in the short time between its welcome and its connect hook, because native does not know its caller yet; Python has no such gap.
 - **Difference from Python, answers:** Python resolves any interaction id from any live conversation. Native resolves only a pending tool of the answering conversation's own session and project. Before a successful start the answer is "not pending"; a failed write is an error.
-- **Reconnect:** the replay carries the open tool and question of the conversation's own session and project, each interaction once, with the chat runtime's live item winning. A failed store read is logged without its payload, and the live items are still sent. Confined clients get no replay.
+- **Reconnect:** the replay carries the open tool and question of the conversation's own session and project, each interaction once, with the chat runtime's live item winning. A failed store read is logged without its payload, and the live items are still sent. Confined clients get no replay, as in Python.
 - **Shutdown:** the stop does not wait for an open hold. After the doors and the runtime owner have ended, the door denies open holds within the audit's own shutdown limit. If the stop's budget or the runtime ends first, the connection breaks and ghook denies the tool itself. Later work on the store is refused.
 
 ### #26001 Node launches read project metadata under its guard
@@ -11960,3 +11961,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 - The native `acknowledged-stale-sweep` (#27256, dormant) keeps the runs it has ended but not yet handed off in memory only. It offers a refused hand-off again at its next sweep, but a daemon that stops in between loses it. Before the step is switched on, name the owner that delivers those ended runs after a restart; `recovery.agent_run_reconciliation` has the limits above.
 - The first pass of a daemon reaps the runners without an active run. It discovers them before it reads the active runs, so a run that starts in between keeps its runner; Python reads the runs first. A failed read or a lost lease reaps nothing. The reap holds the deployment fence until it has ended, so all orphans share one wait, 3 seconds after SIGTERM and 1 second after SIGKILL; Python waits that long for each run in turn.
 - A runner is signalled only when its settings or violation path lies under this home's `run/sandbox/<run id>` or `runtime/managed-executions/<run id>`, the daemon's user owns it, and its start time is still the one read at discovery. Python compares text and checks neither the owner nor the start time at discovery.
+
+### Native operator Memory MCP writes (#27541 slice 1)
+
+- The API-key write path is dormant. Before the web client loses its Python route, native Memory writes must serve ordinary logged-in browsers. Before removing the Python MCP path, native Memory writes must serve every agent call Python permits under the applicable policy, and native `surface_memories` must serve every caller class Python serves.

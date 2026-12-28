@@ -46,6 +46,9 @@ mod memory_coordination;
 #[path = "startup_no_worker/memory_reads.rs"]
 mod memory_reads;
 
+#[path = "startup_no_worker/operator_memory.rs"]
+mod operator_memory;
+
 use super::common::fixture_isolation::{
     ALLOWLIST, FixtureRoot, MACHINE_ID, assert_fixture_isolation, fixture_command,
 };
@@ -1138,7 +1141,6 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         let signing_key = [0x7a; 32];
         if native {
             write_capability_signing_key(root.path(), &signing_key)?;
-            persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
         }
         let mut lock_client = client(run.url())?;
         let mut lock = lock_client.transaction()?;
@@ -1209,20 +1211,18 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                     differences.push(format!("POST {path} wrote before readiness"));
                 }
             }
+            // The locked Dream row does not gate record routes. Withhold the active
+            // epoch until the not-ready probes finish, then let the daemon publish it.
+            persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
         }
         // Startup progress can answer before the records route is admitted. Keep the Dream
         // row locked throughout the probe so a 422 proves the records route opens independently.
-        let started = Instant::now();
-        let (status, body) = loop {
-            let (status, body) = records()?;
-            if !native
-                || status != 503
-                || body["code"] != "memory_unavailable"
-                || started.elapsed() >= BOOT_WAIT
-            {
-                break (status, body);
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        let (status, body) = if native {
+            wait_for_http_answer(&mut served, records, |(status, body)| {
+                *status != 503 || body["code"] != "memory_unavailable"
+            })?
+        } else {
+            records()?
         };
         if native {
             if status != 422 {
@@ -2117,6 +2117,22 @@ fn pythons_poll_fails_fast_on_the_live_typed_refusal() -> Result<()> {
 /// 503, standby included, is retried. Gives the 200 body, or every distinct answer seen.
 fn wait_for_row(boot: &mut Boot, port: u16, within: Duration) -> Result<Value, String> {
     wait_for_row_matching(boot, port, within, |_| true)
+}
+
+/// Returns the last HTTP reply when a fixture exits or never reaches the expected state.
+fn wait_for_http_answer(
+    boot: &mut Boot,
+    mut probe: impl FnMut() -> Result<(u16, Value)>,
+    matches: impl Fn(&(u16, Value)) -> bool,
+) -> Result<(u16, Value)> {
+    let deadline = Instant::now() + BOOT_WAIT;
+    loop {
+        let reply = probe()?;
+        if matches(&reply) || boot.exited().is_some() || Instant::now() >= deadline {
+            return Ok(reply);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn wait_for_row_matching(

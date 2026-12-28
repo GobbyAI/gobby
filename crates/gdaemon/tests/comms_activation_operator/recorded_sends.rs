@@ -27,6 +27,7 @@ async fn rig(loopback: &TelegramLoopback) -> Result<Rig> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
