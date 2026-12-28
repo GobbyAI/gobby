@@ -1,11 +1,8 @@
 //! Observations command parity through the public operator entry point.
 
-#[path = "support/cli_golden.rs"]
-mod cli_golden;
-
-use self::cli_golden::CliGolden;
 use crate::config_verb::{assert_exit, text, OperatorProgram};
 use crate::mock_daemon::MockDaemon;
+use crate::sessions_verbs::cli_golden::CliGolden;
 use serde_json::json;
 use std::process::Output;
 
