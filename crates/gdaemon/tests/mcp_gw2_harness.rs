@@ -22,6 +22,9 @@ use crate::common::gw2_harness::{
     seed_echo_server, seed_session, seed_session_from,
 };
 
+#[path = "mcp_gw2_harness_sessions.rs"]
+mod sessions;
+
 /// The caller's own session, on the seed's machine and project.
 const OWN_SESSION: &str = "4a000000-0000-4000-8000-0000000000a1";
 /// A pipeline-source session, for which Python's direct dispatch builds the after event.

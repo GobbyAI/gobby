@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::Context as _;
-use postgres::Client;
+use postgres::{Client, GenericClient};
 
 use crate::config::Context;
 use crate::index::api;
@@ -128,13 +128,15 @@ pub(crate) fn apply_primary(
     let project_id = ctx.project_id.as_str();
     let machine_id = ctx.machine_id.as_str();
     let root = ctx.project_root.as_path();
-    api::upsert_project_seed(
-        conn,
-        machine_id,
-        project_id,
-        root,
-        api::IndexWriteMode::Primary,
-    )?;
+    ctx.write_index(conn, |tx| {
+        api::upsert_project_seed(
+            tx,
+            machine_id,
+            project_id,
+            root,
+            api::IndexWriteMode::Primary,
+        )
+    })?;
     let Some(batch) = batch else {
         return apply_facts_only(conn, ctx, files);
     };
@@ -185,14 +187,16 @@ pub(crate) fn apply_primary(
             )
             .collect();
         for orphan in get_orphan_files(conn, machine_id, project_id, &present)? {
-            api::file_state::delete_file_state(
-                conn,
-                machine_id,
-                project_id,
-                &orphan,
-                root,
-                api::IndexWriteMode::Primary,
-            )?;
+            ctx.write_index(conn, |tx| {
+                api::file_state::delete_file_state(
+                    tx,
+                    machine_id,
+                    project_id,
+                    &orphan,
+                    root,
+                    api::IndexWriteMode::Primary,
+                )
+            })?;
         }
     }
 
@@ -265,26 +269,30 @@ pub(crate) fn apply_primary(
     }
     let mut adopted = Vec::new();
     for file in adopt {
-        if !api::file_state::adopt_file_state(
-            conn,
-            machine_id,
-            project_id,
-            &file.path,
-            &file.content_hash,
-            root,
-            api::IndexWriteMode::Primary,
-        )? {
-            anyhow::bail!(
-                "{} lost its adoptable facts under the project lock",
-                file.path
-            );
-        }
-        record_blob(conn, machine_id, project_id, file, &stored)?;
+        ctx.write_index(conn, |tx| {
+            if !api::file_state::adopt_file_state(
+                tx,
+                machine_id,
+                project_id,
+                &file.path,
+                &file.content_hash,
+                root,
+                api::IndexWriteMode::Primary,
+            )? {
+                anyhow::bail!(
+                    "{} lost its adoptable facts under the project lock",
+                    file.path
+                );
+            }
+            record_blob(tx, machine_id, project_id, file, &stored)
+        })?;
         adopted.push(file.path.clone());
         outcome.skipped_files += 1;
     }
     for file in keep {
-        record_blob(conn, machine_id, project_id, file, &stored)?;
+        ctx.write_index(conn, |tx| {
+            record_blob(tx, machine_id, project_id, file, &stored)
+        })?;
         outcome.skipped_files += 1;
     }
 
@@ -296,10 +304,17 @@ pub(crate) fn apply_primary(
     // pass honors the deadline: the per-file apply above is shared with the hub and
     // reconciles orphans over the whole present set, so it always runs to the end.
     if scope.reconciles_project() {
-        resolve_project_local_import_calls(conn, project_id, machine_id, deadline)?;
+        resolve_project_local_import_calls(
+            conn,
+            ctx.index_lease.as_ref(),
+            project_id,
+            machine_id,
+            deadline,
+        )?;
     } else {
         resolve_local_import_calls(
             conn,
+            ctx.index_lease.as_ref(),
             project_id,
             machine_id,
             &outcome.indexed_file_paths,
@@ -308,12 +323,19 @@ pub(crate) fn apply_primary(
     }
     let mut trigger_paths = outcome.indexed_file_paths.clone();
     trigger_paths.extend(adopted.iter().cloned());
-    let owners = resolve_local_import_inheritance(conn, project_id, machine_id, &trigger_paths)?;
+    let owners = resolve_local_import_inheritance(
+        conn,
+        ctx.index_lease.as_ref(),
+        project_id,
+        machine_id,
+        &trigger_paths,
+    )?;
     outcome.record_promotion_owners(owners);
     outcome.durations.indexing_ms = started.elapsed().as_millis() as u64;
 
     let head_blobs = HeadBlobs::default();
     let target = IndexTarget {
+        lease: ctx.index_lease.as_ref(),
         project_id,
         root_path: root,
         mode: api::IndexWriteMode::Primary,
@@ -519,8 +541,8 @@ fn apply_file(
             git_blob,
             facts,
         } => {
-            let mut tx = conn
-                .transaction()
+            let mut tx = ctx
+                .index_transaction(conn)
                 .context("start indexed file transaction")?;
             let mut sink = PostgresCodeFactSink::new(
                 &mut tx,
@@ -556,8 +578,8 @@ fn apply_file(
             git_blob,
             chunks,
         } => {
-            let mut tx = conn
-                .transaction()
+            let mut tx = ctx
+                .index_transaction(conn)
                 .context("start content-only file transaction")?;
             let mut sink = PostgresCodeFactSink::new(
                 &mut tx,
@@ -589,27 +611,31 @@ fn apply_file(
         }
         FileFacts::Skipped => outcome.skipped_files += 1,
         FileFacts::Removed => {
-            api::file_state::delete_file_state(
-                conn,
-                machine_id,
-                project_id,
-                rel,
-                root,
-                api::IndexWriteMode::Primary,
-            )?;
+            ctx.write_index(conn, |tx| {
+                api::file_state::delete_file_state(
+                    tx,
+                    machine_id,
+                    project_id,
+                    rel,
+                    root,
+                    api::IndexWriteMode::Primary,
+                )
+            })?;
             outcome.skipped_files += 1;
         }
         // The file is present: its state stays and nothing is counted.
         FileFacts::Unhashed => {}
         FileFacts::Absent => {
-            api::file_state::delete_file_state(
-                conn,
-                machine_id,
-                project_id,
-                rel,
-                root,
-                api::IndexWriteMode::Primary,
-            )?;
+            ctx.write_index(conn, |tx| {
+                api::file_state::delete_file_state(
+                    tx,
+                    machine_id,
+                    project_id,
+                    rel,
+                    root,
+                    api::IndexWriteMode::Primary,
+                )
+            })?;
         }
     }
     Ok(())
@@ -618,7 +644,7 @@ fn apply_file(
 /// Records a file's Git blob when the stored selector differs. An unchanged selector is not
 /// written.
 fn record_blob(
-    conn: &mut Client,
+    conn: &mut impl GenericClient,
     machine_id: &str,
     project_id: &str,
     file: &FileHash,

@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gobby_core::acp::{
-    AcpCallbacks, AcpClient, AcpEvent, CallbackError, PreToolDecision, SandboxLaunch,
-    SandboxOptions,
+    AcpCallbacks, AcpClient, AcpEvent, CallbackError, ClientError, PreToolCallback,
+    PreToolDecision, PromptInput, SandboxLaunch, SandboxOptions,
 };
 use serde_json::{Value, json};
 
 use crate::fixtures::{
-    Fixture, IDENTITY_KEYS, allow, deny, document, prompt, python, replay, repo, response,
+    Fixture, IDENTITY_KEYS, PROMPT, allow, deny, document, prompt, python, replay, repo, response,
     with_requests,
 };
 
@@ -292,6 +292,231 @@ threading.Event().wait()
         client.session_id().is_none(),
         "retry left the session active"
     );
+}
+
+#[tokio::test]
+async fn acp_checked_stop_resumes_after_cancellation_and_is_idempotent() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let mut client = AcpClient::start(fixture.options(), AcpCallbacks::default())
+        .await
+        .expect("start the local ACP fixture");
+    assert!(client.session_id().is_some());
+
+    let pending = {
+        let mut stop = std::pin::pin!(client.stop_checked());
+        poll_fn(|cx| Poll::Ready(stop.as_mut().poll(cx).is_pending())).await
+    };
+    assert!(pending, "the first caller must drop an in-flight stop");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), client.stop_checked())
+        .await
+        .expect("checked stop settles")
+        .expect("provider tree was reaped");
+    assert!(client.session_id().is_none());
+    client.stop_checked().await.expect("already stopped");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_stop_keeps_the_session_when_the_watchdog_cannot_confirm() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let options = crate::protocol::scripted_options(
+        &fixture,
+        r#"
+import json
+import os
+import select
+import sys
+
+with open("checked-stop-starts", "a") as starts:
+    starts.write(f"{os.getpid()}\n")
+for result in ({"protocolVersion": 1}, {"sessionId": str(os.getppid())}):
+    request = json.loads(sys.stdin.readline())
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+select.select([sys.stdin], [], [], 20)
+"#,
+    );
+    let mut client = AcpClient::start(options, AcpCallbacks::default())
+        .await
+        .expect("start the local ACP fixture");
+    let session = client.session_id().expect("active fixture session").clone();
+    let watchdog = session.0.parse::<i32>().expect("fixture watchdog PID");
+    assert!(watchdog > 1);
+    // SAFETY: the synthetic provider reported the PID of this test's dedicated watchdog.
+    assert_eq!(unsafe { libc::kill(watchdog, libc::SIGKILL) }, 0);
+
+    for _ in 0..2 {
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(20), client.stop_checked())
+                .await
+                .expect("checked stop returns without proof");
+        assert!(result.is_err(), "a killed watchdog provided no receipt");
+        assert_eq!(client.session_id(), Some(&session));
+    }
+    let starts = fs::read_to_string(fixture.cwd.join("checked-stop-starts")).unwrap();
+    assert_eq!(starts.lines().count(), 1, "retry launched another provider");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_start_retains_only_an_unconfirmed_handshake_client() {
+    for lose_watchdog in [false, true] {
+        let fixture = Fixture::new("grok_handshake_prompt");
+        if lose_watchdog {
+            fs::write(fixture.cwd.join("lose-watchdog"), "").unwrap();
+        }
+        let options = crate::protocol::scripted_options(
+            &fixture,
+            r#"
+import json
+import os
+import select
+import signal
+import sys
+
+with open("checked-start-launches", "a") as starts:
+    starts.write(f"{os.getpid()}\n")
+request = json.loads(sys.stdin.readline())
+if os.path.exists("lose-watchdog"):
+    watchdog = os.getppid()
+    assert watchdog > 1
+    os.kill(watchdog, signal.SIGKILL)
+print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                  "error": {"code": -32603, "message": "fixture rejects initialize"}}), flush=True)
+select.select([sys.stdin], [], [], 5)
+"#,
+        );
+        let Err(failure) =
+            AcpClient::start_with_checked_cleanup(options, AcpCallbacks::default()).await
+        else {
+            panic!("the provider refuses the handshake");
+        };
+        assert!(matches!(
+            failure.error,
+            ClientError::Protocol { code: -32603, .. }
+        ));
+        if lose_watchdog {
+            let mut retained = failure
+                .unconfirmed
+                .expect("unconfirmed client must be retained");
+            for _ in 0..2 {
+                let stopped = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    retained.stop_checked(),
+                )
+                .await
+                .expect("checked stop returns without proof");
+                assert!(stopped.is_err());
+            }
+        } else {
+            assert!(failure.unconfirmed.is_none());
+        }
+        let starts = fs::read_to_string(fixture.cwd.join("checked-start-launches")).unwrap();
+        assert_eq!(starts.lines().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+fn initialize_notification_options(fixture: &Fixture) -> gobby_core::acp::AcpLaunchOptions {
+    let mut options = crate::protocol::scripted_options(
+        fixture,
+        r#"
+import json
+import os
+import signal
+import sys
+import time
+
+request = json.loads(sys.stdin.readline())
+if os.path.exists("lose-watchdog"):
+    watchdog = os.getppid()
+    assert watchdog > 1
+    os.kill(watchdog, signal.SIGKILL)
+count = 0
+while count < 2 or not os.path.exists("finish-initialize"):
+    print('{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"session_info_update"}}}', flush=True)
+    count += 1
+    if count == 1:
+        open("initialize-notified", "w").close()
+    time.sleep(0.1)
+print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": 1}}), flush=True)
+for _ in sys.stdin:
+    pass
+"#,
+    );
+    options.request_timeout = std::time::Duration::from_millis(750);
+    options.auto_session = false;
+    options
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_start_deadline_ends_initialize_notification_flood() {
+    assert!(!checked_start_notification_flood(false).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_start_deadline_retains_peer_without_exit_confirmation() {
+    assert!(checked_start_notification_flood(true).await);
+}
+
+#[cfg(unix)]
+async fn checked_start_notification_flood(lose_watchdog: bool) -> bool {
+    use std::time::Duration;
+
+    let fixture = Fixture::new("grok_handshake_prompt");
+    if lose_watchdog {
+        fs::write(fixture.cwd.join("lose-watchdog"), "").unwrap();
+    }
+    let mut start = Box::pin(AcpClient::start_with_checked_cleanup(
+        initialize_notification_options(&fixture),
+        AcpCallbacks::default(),
+    ));
+    let notified = fixture.cwd.join("initialize-notified");
+    let wait_for_notification = async {
+        while !notified.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut start => panic!("checked start returned before the first initialize notification"),
+        result = tokio::time::timeout(Duration::from_secs(12), wait_for_notification) => {
+            result.expect("fixture must send its first initialize notification");
+        }
+    }
+    let result = tokio::time::timeout(Duration::from_secs(16), &mut start).await;
+    fs::write(fixture.cwd.join("finish-initialize"), "").unwrap();
+    if result.is_err()
+        && let Ok(Ok(mut client)) = tokio::time::timeout(Duration::from_secs(3), start).await
+    {
+        let _ = client.stop_checked().await;
+    }
+    let Err(failure) = result.expect("initialize notifications must not extend the deadline")
+    else {
+        panic!("the continuously notifying peer never answered initialize");
+    };
+    assert!(notified.is_file());
+    assert!(matches!(failure.error, ClientError::Timeout(_)));
+    failure.unconfirmed.is_some()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_checked_start_accepts_initialize_reply_after_notifications() {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    fs::write(fixture.cwd.join("finish-initialize"), "").unwrap();
+    let mut client = AcpClient::start_with_checked_cleanup(
+        initialize_notification_options(&fixture),
+        AcpCallbacks::default(),
+    )
+    .await
+    .map_err(|failure| failure.error)
+    .unwrap();
+    assert!(client.stop_checked().await.is_ok());
 }
 
 #[tokio::test]
@@ -1000,15 +1225,437 @@ async fn permission_prefers_allow_once_and_cancels_without_authorization_or_opti
         } else {
             cancelled.clone()
         };
-        let second = if allowed {
-            json!({"outcome":"selected","optionId":"always"})
-        } else {
-            cancelled.clone()
-        };
         assert_eq!(response(&capture, 301)["result"]["outcome"], first);
-        assert_eq!(response(&capture, 302)["result"]["outcome"], second);
+        assert_eq!(response(&capture, 302)["result"]["outcome"], cancelled);
         assert_eq!(response(&capture, 303)["result"]["outcome"], cancelled);
     }
+}
+
+async fn scoped_permission_dialogue(params: Vec<Value>, callback: PreToolCallback) -> Vec<Value> {
+    let fixture = Fixture::new("grok_handshake_prompt");
+    let requests: Vec<_> = (401..)
+        .zip(params)
+        .map(|(id, params)| (id, "session/request_permission", params))
+        .collect();
+    with_requests(&fixture, &requests);
+    let mut client = AcpClient::start(fixture.options(), AcpCallbacks::default())
+        .await
+        .expect("start local ACP fixture");
+    let mut turn = client
+        .send_with_scoped_permissions(PromptInput::Text(PROMPT.into()), callback)
+        .await
+        .expect("start scoped prompt");
+    while let Some(event) = turn.next().await {
+        event.expect("read scoped prompt event");
+    }
+    drop(turn);
+    client.stop().await;
+    let capture = fixture.capture();
+    requests
+        .into_iter()
+        .map(|(id, _, _)| response(&capture, id)["result"]["outcome"].clone())
+        .collect()
+}
+
+fn scoped_permission_request() -> Value {
+    json!({
+        "sessionId": "session-1",
+        "toolCall": {
+            "toolCallId": "write-1",
+            "name": "write_file",
+            "title": "Write fixture",
+            "rawInput": {"path": "fixture.txt"},
+        },
+        "options": [
+            {"kind":"allow_always","optionId":"always"},
+            {"kind":"allow_once","optionId":"once"},
+        ],
+    })
+}
+
+#[tokio::test]
+async fn scoped_permission_passes_original_call_and_both_session_ids() {
+    let params = scoped_permission_request();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let callback: PreToolCallback = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |request| {
+            calls.lock().unwrap().push(request);
+            Box::pin(async {
+                Ok(Some(PreToolDecision::Allow {
+                    private_payload: None,
+                }))
+            })
+        })
+    };
+    let outcomes = scoped_permission_dialogue(vec![params.clone()], callback).await;
+    assert_eq!(outcomes, [json!({"outcome":"selected","optionId":"once"})]);
+    let calls = calls.lock().unwrap();
+    let [request] = calls.as_slice() else {
+        panic!("expected one pre-tool callback, got {}", calls.len());
+    };
+    let permission = request
+        .permission
+        .as_ref()
+        .expect("original permission envelope");
+    assert_eq!(permission.tool_call, params["toolCall"]);
+    assert_eq!(permission.provider_session_id, "session-1");
+    assert_eq!(permission.prompt_session_id, "session-1");
+    assert_eq!(request.tool_name, "write_file");
+    assert_eq!(request.tool_use_id.as_deref(), Some("write-1"));
+    assert_eq!(request.tool_input, json!({"path":"fixture.txt"}));
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_invalid_requests_before_calling_the_gate() {
+    let params = scoped_permission_request();
+    let mut missing_session = params.clone();
+    missing_session.as_object_mut().unwrap().remove("sessionId");
+    let mut stale_session = params.clone();
+    stale_session["sessionId"] = json!("other-prompt");
+    let mut missing_call = params.clone();
+    missing_call.as_object_mut().unwrap().remove("toolCall");
+    let mut missing_call_id = params.clone();
+    missing_call_id["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("toolCallId");
+    let mut blank_call_id = params.clone();
+    blank_call_id["toolCall"]["toolCallId"] = json!(" ");
+    let mut guessed_name = params.clone();
+    guessed_name["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("name");
+    let mut invalid_input = params.clone();
+    invalid_input["toolCall"]["rawInput"] = json!("not structured");
+    let mut missing_input = params.clone();
+    missing_input["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rawInput");
+    let mut always_only = params.clone();
+    always_only["options"] = json!([{"kind":"allow_always","optionId":"always"}]);
+    let mut blank_option = params;
+    blank_option["options"] = json!([{"kind":"allow_once","optionId":" "}]);
+    let requests = vec![
+        missing_session,
+        stale_session,
+        missing_call,
+        missing_call_id,
+        blank_call_id,
+        guessed_name,
+        invalid_input,
+        missing_input,
+        always_only,
+        blank_option,
+    ];
+    let request_count = requests.len();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback: PreToolCallback = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                Ok(Some(PreToolDecision::Allow {
+                    private_payload: None,
+                }))
+            })
+        })
+    };
+    let outcomes = scoped_permission_dialogue(requests, callback).await;
+    assert_eq!(
+        outcomes,
+        vec![json!({"outcome":"cancelled"}); request_count]
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn scoped_permission_routes_recorded_nameless_execute_as_shell() {
+    let params = recorded_execute_permission();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let callback: PreToolCallback = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |request| {
+            calls.lock().unwrap().push(request);
+            Box::pin(async {
+                Ok(Some(PreToolDecision::Allow {
+                    private_payload: None,
+                }))
+            })
+        })
+    };
+    let outcomes = scoped_permission_dialogue(vec![params.clone()], callback).await;
+    assert_eq!(outcomes, [json!({"outcome":"selected","optionId":"allow"})]);
+    let calls = calls.lock().unwrap();
+    let [request] = calls.as_slice() else {
+        panic!("expected one shell gate call, got {}", calls.len());
+    };
+    assert_eq!(request.tool_name, "Bash");
+    assert_eq!(request.tool_use_id.as_deref(), Some("call-1"));
+    assert_eq!(request.tool_input, params["toolCall"]["rawInput"]);
+    assert_eq!(
+        request
+            .permission
+            .as_ref()
+            .expect("original envelope")
+            .tool_call,
+        params["toolCall"]
+    );
+}
+
+fn recorded_execute_permission() -> Value {
+    let dialogue = document(repo().join("tests/contracts/agent_wire/grok_request_permission.json"));
+    dialogue["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|line| line["json"]["method"] == "session/request_permission")
+        .expect("recorded Grok permission frame")["json"]["params"]
+        .clone()
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_recorded_nameless_execute_when_gate_refuses() {
+    let outcomes = scoped_permission_dialogue(vec![recorded_execute_permission()], deny()).await;
+    assert_eq!(outcomes, [json!({"outcome":"cancelled"})]);
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_invalid_and_contradictory_execute_frames() {
+    let params = recorded_execute_permission();
+    let mut missing_kind = params.clone();
+    missing_kind["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("kind");
+    let mut unknown_kind = params.clone();
+    unknown_kind["toolCall"]["kind"] = json!("other");
+    let mut title_only = unknown_kind.clone();
+    title_only["toolCall"]["title"] = json!("Bash");
+    let mut edit_kind = params.clone();
+    edit_kind["toolCall"]["kind"] = json!("edit");
+    let mut missing_input = params.clone();
+    missing_input["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("rawInput");
+    let mut non_object_input = params.clone();
+    non_object_input["toolCall"]["rawInput"] = json!("pytest");
+    let mut missing_command = params.clone();
+    missing_command["toolCall"]["rawInput"] = json!({});
+    let mut blank_command = params.clone();
+    blank_command["toolCall"]["rawInput"]["command"] = json!(" ");
+    let mut non_string_command = params.clone();
+    non_string_command["toolCall"]["rawInput"]["command"] = json!(["pytest"]);
+    let mut blank_name = params.clone();
+    blank_name["toolCall"]["name"] = json!(" ");
+    let mut non_string_name = params.clone();
+    non_string_name["toolCall"]["name"] = json!(false);
+    let mut non_shell_execute = params.clone();
+    non_shell_execute["toolCall"]["name"] = json!("write_file");
+    let mut command_as_read = params;
+    command_as_read["toolCall"]["kind"] = json!("read");
+    command_as_read["toolCall"]["name"] = json!("Read");
+    let requests = vec![
+        missing_kind,
+        unknown_kind,
+        title_only,
+        edit_kind,
+        missing_input,
+        non_object_input,
+        missing_command,
+        blank_command,
+        non_string_command,
+        blank_name,
+        non_string_name,
+        non_shell_execute,
+        command_as_read,
+    ];
+    let request_count = requests.len();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback: PreToolCallback = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                Ok(Some(PreToolDecision::Allow {
+                    private_payload: None,
+                }))
+            })
+        })
+    };
+    let outcomes = scoped_permission_dialogue(requests, callback).await;
+    assert_eq!(
+        outcomes,
+        vec![json!({"outcome":"cancelled"}); request_count]
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_read_only_names_with_mutating_kinds() {
+    let requests = ["edit", "delete", "move"]
+        .into_iter()
+        .map(|kind| {
+            let mut params = scoped_permission_request();
+            params["toolCall"]["name"] = json!("read_file");
+            params["toolCall"]["kind"] = json!(kind);
+            params
+        })
+        .collect();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback: PreToolCallback = {
+        let calls = Arc::clone(&calls);
+        let allow = allow();
+        Arc::new(move |request| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            allow(request)
+        })
+    };
+    let outcomes = scoped_permission_dialogue(requests, callback).await;
+    assert_eq!(outcomes, vec![json!({"outcome":"cancelled"}); 3]);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn scoped_permission_accepts_named_shell_execute() {
+    let mut params = recorded_execute_permission();
+    params["toolCall"]["name"] = json!("run_shell_command");
+    assert_eq!(
+        scoped_permission_dialogue(vec![params], allow()).await,
+        [json!({"outcome":"selected","optionId":"allow"})]
+    );
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_on_callback_error_or_no_decision() {
+    let error: PreToolCallback =
+        Arc::new(|_| Box::pin(async { Err(CallbackError("fixture callback failed".into())) }));
+    let no_decision: PreToolCallback = Arc::new(|_| Box::pin(async { Ok(None) }));
+    for callback in [error, no_decision] {
+        assert_eq!(
+            scoped_permission_dialogue(vec![scoped_permission_request()], callback).await,
+            [json!({"outcome":"cancelled"})]
+        );
+    }
+}
+
+fn permission_interrupt_dialogue(fixture: &Fixture, finish_before_reply: bool, cancel: bool) {
+    let mut script = fixture.expected.clone();
+    let lines = script["lines"].as_array_mut().unwrap();
+    let prompt = lines
+        .iter()
+        .position(|line| line["json"]["method"] == "session/prompt")
+        .unwrap();
+    lines.insert(prompt + 1, json!({
+        "dir":"stdout",
+        "json":{"jsonrpc":"2.0","id":401,"method":"session/request_permission","params":scoped_permission_request()}
+    }));
+    let outcome = json!({"dir":"stdin","json":{"jsonrpc":"2.0","id":401,"result":null}});
+    if finish_before_reply {
+        lines.push(outcome);
+    } else {
+        lines.insert(prompt + 2, outcome);
+    }
+    if cancel {
+        lines.insert(prompt + 2, json!({
+            "dir":"stdin",
+            "json":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-1"}}
+        }));
+    }
+    fixture.write_script(&script);
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_on_callback_timeout_or_provider_finish() {
+    use std::time::Duration;
+
+    for finish_before_reply in [false, true] {
+        let fixture = Fixture::new("grok_handshake_prompt");
+        permission_interrupt_dialogue(&fixture, finish_before_reply, false);
+        let mut options = fixture.options();
+        options.prompt_timeout = Some(Duration::from_secs(if finish_before_reply {
+            20
+        } else {
+            1
+        }));
+        let mut client = AcpClient::start(options, AcpCallbacks::default())
+            .await
+            .unwrap();
+        let callback: PreToolCallback = Arc::new(|_| Box::pin(std::future::pending()));
+        let mut turn = client
+            .send_with_scoped_permissions(PromptInput::Text(PROMPT.into()), callback)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = turn.next().await {
+                event.unwrap();
+            }
+        })
+        .await
+        .expect("settle permission and consume prompt result");
+        drop(turn);
+        client.stop().await;
+        assert_eq!(
+            response(&fixture.capture(), 401)["result"]["outcome"],
+            json!({"outcome":"cancelled"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_permission_cancels_instead_of_accepting_a_late_decision() {
+    use tokio::sync::Notify;
+
+    let fixture = Fixture::new("grok_handshake_prompt");
+    permission_interrupt_dialogue(&fixture, false, true);
+    let mut client = AcpClient::start(fixture.options(), AcpCallbacks::default())
+        .await
+        .unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let callback: PreToolCallback = {
+        let started = Arc::clone(&started);
+        let release = Arc::clone(&release);
+        Arc::new(move |_| {
+            let release = Arc::clone(&release);
+            started.notify_one();
+            Box::pin(async move {
+                release.notified().await;
+                Ok(Some(PreToolDecision::Allow {
+                    private_payload: None,
+                }))
+            })
+        })
+    };
+    let mut turn = client
+        .send_with_scoped_permissions(PromptInput::Text(PROMPT.into()), callback)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            async {
+                while let Some(event) = turn.next().await {
+                    event.unwrap();
+                }
+            },
+            async {
+                started.notified().await;
+                client.cancel().await.unwrap();
+                release.notify_one();
+            }
+        );
+    })
+    .await
+    .expect("settle permission after cancellation");
+    drop(turn);
+    client.stop().await;
+    assert_eq!(
+        response(&fixture.capture(), 401)["result"]["outcome"],
+        json!({"outcome":"cancelled"})
+    );
 }
 
 #[tokio::test]

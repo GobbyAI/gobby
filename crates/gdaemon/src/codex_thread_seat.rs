@@ -65,6 +65,22 @@ pub struct ThreadSeatRequest<'a> {
     pub recorded: Option<Seat>,
 }
 
+/// The last session a pane was bound to. Moving that session away or deleting it keeps this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastBound {
+    Nobody,
+    ThisThread,
+    Another,
+}
+
+/// The binding record of one pane. Both times are Unix seconds, like a TUI's start time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneBinding {
+    pub last: LastBound,
+    pub created: f64,
+    pub changed: f64,
+}
+
 /// The facts a decision reads, each from the kernel or the hub.
 pub trait ThreadSeatFacts: Sync {
     /// Whether the process with this pid and birth still runs.
@@ -79,6 +95,13 @@ pub trait ThreadSeatFacts: Sync {
         thread_id: &'a str,
         seat: Seat,
     ) -> BoxFut<'a, Result<SeatOwner, DispatchError>>;
+
+    /// What the pane that shows this TUI was last bound to, or `None` when no pane shows it.
+    fn pane_binding<'a>(
+        &'a self,
+        thread_id: &'a str,
+        seat: Seat,
+    ) -> BoxFut<'a, Result<Option<PaneBinding>, DispatchError>>;
 
     /// Whether the clear proof names this TUI as the thread's seat.
     fn proves_clear<'a>(
@@ -193,6 +216,46 @@ fn same_seat(left: Seat, right: Seat) -> bool {
     left.pid == right.pid && create_time_matches(left.create_time, right.create_time)
 }
 
+/// Each TUI on the shared host `host_pid` with its command line, or `None` when a process that
+/// cannot be read, or whose user is unknown, may be one.
+fn host_tuis(processes: &[CodexProcess], host_pid: u32) -> Option<Vec<(Seat, &[String])>> {
+    let own = processes
+        .iter()
+        .filter(|process| process.own_user != Some(false))
+        .map(|process| {
+            process.own_user?;
+            Some((process.seat, process.argv.as_deref()?, process.codex_parent))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let remotes = host_remotes(&own, host_pid)?;
+    let tuis = own.into_iter().filter(|(_, argv, codex_parent)| {
+        !codex_parent
+            && !argv
+                .iter()
+                .any(|argument| argument == APP_SERVER || argument == "--no-daemon")
+            && option_values(argv, "--remote") == remotes
+    });
+    Some(tuis.map(|(seat, argv, _)| (seat, argv)).collect())
+}
+
+/// Every TUI on the shared host `host_pid`, or `None` when they cannot all be told.
+pub(crate) fn host_windows(processes: &[CodexProcess], host_pid: u32) -> Option<Vec<Seat>> {
+    let tuis = host_tuis(processes, host_pid)?;
+    Some(tuis.into_iter().map(|(seat, _)| seat).collect())
+}
+
+/// Whether the record of a TUI's pane allows that the TUI still shows the thread its command
+/// line names. It does not once the pane was bound to another session after the TUI started, nor
+/// when the record is younger than the TUI and was never bound: it cannot say what came before.
+/// Equal times are unclear and count against it.
+fn fits_command_line(tui: Seat, binding: PaneBinding) -> bool {
+    match binding.last {
+        LastBound::ThisThread => true,
+        LastBound::Another => binding.changed < tui.create_time,
+        LastBound::Nobody => binding.created < tui.create_time,
+    }
+}
+
 /// Decides the seat of one hook's thread.
 pub async fn resolve(
     request: ThreadSeatRequest<'_>,
@@ -205,31 +268,12 @@ pub async fn resolve(
     let Some(processes) = facts.processes().await else {
         return Ok(ThreadSeat::Unproven);
     };
-    // A process that cannot be read, or whose user is unknown, may be a second TUI.
-    let Some(own) = processes
-        .iter()
-        .filter(|process| process.own_user != Some(false))
-        .map(|process| {
-            process.own_user?;
-            Some((process.seat, process.argv.as_deref()?, process.codex_parent))
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
+    let Some(tuis) = host_tuis(&processes, request.host_pid) else {
         return Ok(ThreadSeat::Unproven);
     };
-    let Some(remotes) = host_remotes(&own, request.host_pid) else {
-        return Ok(ThreadSeat::Unproven);
-    };
-    let tuis = own.iter().filter(|(_, argv, codex_parent)| {
-        !codex_parent
-            && !argv
-                .iter()
-                .any(|argument| argument == APP_SERVER || argument == "--no-daemon")
-            && option_values(argv, "--remote") == remotes
-    });
 
     let mut named = Vec::new();
-    for (seat, argv, _) in tuis.clone() {
+    for (seat, argv) in &tuis {
         match resumes(argv, request.thread_id) {
             Some(true) => named.push(*seat),
             Some(false) => {}
@@ -242,14 +286,26 @@ pub async fn resolve(
         }
         ([_], Some(_)) if request.hook == SeatHook::Prompt => return Ok(ThreadSeat::Mismatch),
         ([seat], _) => {
-            // A failed read counts as an owner.
+            // A failed read counts as an owner, and as a pane bound elsewhere.
             let owner = facts
                 .other_owner(request.thread_id, *seat)
                 .await
-                .inspect_err(|reason| {
-                    tracing::warn!(%reason, "The owners of a Codex TUI cannot be read");
+                .inspect_err(|_| {
+                    tracing::warn!("The owners of a Codex TUI cannot be read");
                 });
-            return Ok(if matches!(owner, Ok(SeatOwner::None)) {
+            if !matches!(owner, Ok(SeatOwner::None)) {
+                return Ok(ThreadSeat::Unproven);
+            }
+            let binding = facts
+                .pane_binding(request.thread_id, *seat)
+                .await
+                .inspect_err(|reason| {
+                    tracing::warn!(%reason, "The pane record of a Codex TUI cannot be read");
+                });
+            let fits = binding.is_ok_and(|binding| {
+                binding.is_none_or(|binding| fits_command_line(*seat, binding))
+            });
+            return Ok(if fits {
                 ThreadSeat::Proven(*seat)
             } else {
                 ThreadSeat::Unproven
@@ -261,8 +317,8 @@ pub async fn resolve(
     }
 
     let mut cleared = None;
-    for (seat, ..) in tuis {
-        if facts.proves_clear(request.thread_id, *seat).await? && cleared.replace(*seat).is_some() {
+    for (seat, _) in tuis {
+        if facts.proves_clear(request.thread_id, seat).await? && cleared.replace(seat).is_some() {
             return Ok(ThreadSeat::Unproven);
         }
     }

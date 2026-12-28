@@ -1,5 +1,7 @@
 """Tests for the git hooks installer module."""
 
+import hashlib
+import json
 import os
 import shlex
 import shutil
@@ -29,6 +31,19 @@ from gobby.cli.installers.git_hooks import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+def test_native_status_hook_fingerprints_match_installer() -> None:
+    fixture = (
+        Path(__file__).resolve().parents[3]
+        / "crates/gdaemon/src/oneshot/status_read/git_hook_fingerprints.json"
+    )
+    native = json.loads(fixture.read_text(encoding="utf-8"))
+    expected = [
+        (name, hashlib.sha256(_wrap_gobby_section(body).strip().encode()).hexdigest())
+        for name, body in HOOK_TEMPLATES.items()
+    ]
+    assert list(native.items()) == expected
 
 
 class TestHasGobbyHook:

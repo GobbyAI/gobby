@@ -30,13 +30,20 @@ use files::{ATTACHMENT_SHA256_KEY, AttachmentRoot, StoredInboundAttachment};
 
 pub type InboundCall<'a, T> = BoxFut<'a, Result<T, SinkError>>;
 
-pub(crate) use drain::OPERATOR_QUESTION_KEY;
 pub use drain::{
     AppliedQuestion, OperatorQuestionClaim, OperatorQuestionFeedback, OperatorSessions,
-    QuestionRoute,
+    OperatorTarget, QuestionRoute,
 };
+pub(crate) use drain::{OFFLINE_NOTICE_KEY, OPERATOR_QUESTION_KEY};
+pub use pipeline::is_agent_control;
 pub use telegram::TelegramInboundHandlers;
 pub use voice::{TranscribeError, Transcriber};
+
+/// The sender's identity belongs to another machine. No retry can change that, so the message is
+/// refused and consumed; every other error keeps it for the next poll.
+#[derive(Debug, thiserror::Error)]
+#[error("the sender's identity belongs to another machine")]
+pub struct ForeignIdentity;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboundIdentity {
@@ -73,6 +80,7 @@ pub trait InboundComms: Send + Sync {
         link_session: bool,
     ) -> InboundCall<'_, Uuid>;
     fn session(&self, id: Uuid) -> InboundCall<'_, Option<ActionSession>>;
+    /// Fails with [`ForeignIdentity`] only when another machine owns the identity.
     fn register_session<'a>(&'a self, external_id: &'a str) -> InboundCall<'a, Uuid>;
     fn attached_session<'a>(
         &'a self,
@@ -123,7 +131,20 @@ pub trait InboundComms: Send + Sync {
         &'a self,
         channel: &'a ChannelConfig,
         conversation_id: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>>;
+    ) -> InboundCall<'a, OperatorTarget>;
+    /// Claims the one offline notice of the operator conversation `conversation_id`, and
+    /// reports whether this call claimed it. Only the caller that claimed it sends the notice.
+    ///
+    /// The claim must be a single conditional write. It merges the key `offline_notice` into
+    /// the `metadata_json` of the row `message_id` only while that row is still pending and no
+    /// other pending row of the same conversation carries the key. It leaves every other key
+    /// as it is, `operator_pending` above all. Of two drains at once, only one gets `true`.
+    fn claim_offline_notice<'a>(
+        &'a self,
+        channel_id: Uuid,
+        conversation_id: &'a str,
+        message_id: Uuid,
+    ) -> InboundCall<'a, bool>;
     fn recover_operator_messages(&self, channel_id: Uuid) -> InboundCall<'_, Vec<CommsMessage>>;
     fn get_message(&self, message_id: Uuid) -> InboundCall<'_, Option<CommsMessage>>;
     fn handle_operator_action<'a>(

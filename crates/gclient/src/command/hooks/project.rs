@@ -2,6 +2,7 @@
 //! prints them. The current project is the cwd's `.gobby/project.json`, read and written
 //! through the shared `gobby_core::project_metadata` contract.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -75,7 +76,7 @@ pub(super) async fn status(
     arguments: &[&str],
     cwd: &Path,
     client: &OperatorClient,
-    env: &dyn Fn(&str) -> Option<String>,
+    env: &dyn Fn(&str) -> Option<OsString>,
 ) -> OperatorOutput {
     let parsed = match parse(arguments, false, true) {
         Ok(parsed) => parsed,
@@ -98,7 +99,7 @@ pub(super) async fn status(
         .as_ref()
         .and_then(|project| project.get("hooks_disabled").cloned())
         .unwrap_or(Value::Bool(false));
-    let env_disabled = env("GOBBY_HOOKS_DISABLED").as_deref() == Some("1");
+    let env_disabled = env("GOBBY_HOOKS_DISABLED").as_deref() == Some(OsStr::new("1"));
     let commands = project.as_ref().and_then(verification_commands);
     let stages = project.as_ref().and_then(hook_stages);
     let rtk = rtk_status(client).await;
@@ -216,19 +217,11 @@ pub(super) async fn status(
 
 /// `GOBBY_HOOKS_DIR`, else `<gobby home>/hooks`. Gobby home follows Python's
 /// `get_gobby_home`: a non-blank `GOBBY_HOME` with `~` expanded, else `~/.gobby`.
-fn hooks_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+fn hooks_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     if let Some(dir) = env("GOBBY_HOOKS_DIR") {
         return Some(PathBuf::from(dir));
     }
-    let home = match env("GOBBY_HOME").filter(|home| !home.trim().is_empty()) {
-        Some(home) => match home.strip_prefix('~') {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-                std::env::home_dir()?.join(rest.trim_start_matches('/'))
-            }
-            _ => PathBuf::from(home),
-        },
-        None => std::env::home_dir()?.join(".gobby"),
-    };
+    let home = gobby_core::python_gobby_home(env("GOBBY_HOME").as_deref()).ok()?;
     Some(home.join("hooks"))
 }
 

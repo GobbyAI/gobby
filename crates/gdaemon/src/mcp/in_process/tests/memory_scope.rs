@@ -69,7 +69,7 @@ struct Scoped {
 }
 
 impl Scoped {
-    /// The seeded hub, or `None` when `DATABASE_URL` is unset.
+    /// The seeded hub. Always `Some`: a missing hub panics.
     async fn open() -> Option<Self> {
         let hub = Hub::open().await?;
         let pool = Arc::new(hub_pool(hub.url()));

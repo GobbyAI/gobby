@@ -178,6 +178,9 @@ Two staging databases sit on the hub's own server (container `gobby-postgres`), 
      event_triggers=off'`. Leave out `--no-owner` and `--no-acl`, so every owner, grant and `PUBLIC`
      revocation (`baseline.sql:5988-6004`) is restored, and run it as a role that may set every owner, such as the server's superuser.
      The dry run names that role.
+   - Before an owner-preserving restore of schema 516 or later onto a new PostgreSQL server,
+     create `gobby_code_fence_reader` with `NOLOGIN NOSUPERUSER NOINHERIT NOCREATEROLE
+     NOCREATEDB NOREPLICATION NOBYPASSRLS` and no role memberships in either direction.
 5. **Replace the five tables' data in `R` with `D2`'s, in one transaction.**
    - Render the selected data to a file first, and nothing else yet: `docker exec
      gobby-postgres pg_restore --data-only -t tasks -t task_dependencies -t task_comments -t

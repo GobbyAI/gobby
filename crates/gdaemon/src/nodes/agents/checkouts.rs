@@ -82,16 +82,53 @@ pub(crate) fn checkout_at(home: &Path, cwd: &Path) -> Option<(PathBuf, String)> 
     let root = cwd
         .ancestors()
         .find(|dir| dir.join(PROJECT_MARKER).is_file())?;
-    if ["worktrees", "clones"]
-        .iter()
-        .any(|kind| fs::canonicalize(home.join(kind)).is_ok_and(|dir| root.starts_with(dir)))
-    {
+    if managed_workspace(home, root) {
         return None;
     }
     let bytes = fs::read(root.join(PROJECT_MARKER)).ok()?;
-    let id = serde_json::from_slice::<Value>(&bytes).ok()?["id"]
+    Some((root.to_owned(), marker_project(&bytes)?))
+}
+
+fn managed_workspace(home: &Path, root: &Path) -> bool {
+    ["worktrees", "clones"]
+        .iter()
+        .any(|kind| fs::canonicalize(home.join(kind)).is_ok_and(|dir| root.starts_with(dir)))
+}
+
+fn marker_project(bytes: &[u8]) -> Option<String> {
+    let id = serde_json::from_slice::<Value>(bytes).ok()?["id"]
         .as_str()
         .filter(|id| !id.is_empty())?
         .to_owned();
-    Some((root.to_owned(), id))
+    Some(id)
+}
+
+/// Hold and verify the exact admitted checkout, without walking to a parent marker.
+#[cfg(unix)]
+pub(crate) fn hold_registered_root(
+    home: &Path,
+    root: &Path,
+    project: uuid::Uuid,
+) -> Option<std::os::fd::OwnedFd> {
+    use gobby_core::checkout_paths::Target;
+    use std::io::Read as _;
+
+    if !root.is_absolute() || managed_workspace(home, root) {
+        return None;
+    }
+    let held = Target::hold_root(root).ok()?;
+    const MAX_MARKER_BYTES: u64 = 1024 * 1024;
+    let file = Target::below(&held, Path::new(PROJECT_MARKER))
+        .ok()?
+        .open_file()
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MARKER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_MARKER_BYTES {
+        return None;
+    }
+    let marked = marker_project(&bytes)?.parse::<uuid::Uuid>().ok()?;
+    (marked == project).then_some(held)
 }

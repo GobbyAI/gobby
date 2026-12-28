@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 mod recovery;
 
-pub(crate) use recovery::{InterruptedCapture, collect_receipts, remove_receipts};
+pub(crate) use recovery::{InterruptedCapture, remove_outputs};
 
 #[cfg(unix)]
 const HALF_OUTPUT: usize = 524_288;
@@ -34,14 +34,14 @@ pub struct CapturedOutput {
     pub output: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CaptureFacts {
     pub(crate) run_id: Uuid,
     pub reference: String,
     pub identity: Identity,
     pub bytes_seen: u64,
     pub truncated: bool,
-    pub input_error: Option<io::Error>,
+    pub input_error: Option<Arc<io::Error>>,
     #[cfg(unix)]
     pub(crate) decoded_chars: u64,
 }
@@ -105,7 +105,7 @@ impl OutputFiles {
                 identity: published.identity,
                 bytes_seen: reader.bytes_seen,
                 truncated,
-                input_error: reader.input_error,
+                input_error: reader.input_error.map(Arc::new),
                 decoded_chars,
             },
             output: reader.inline.finish(),

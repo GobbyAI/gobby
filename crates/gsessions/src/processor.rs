@@ -269,18 +269,17 @@ impl Processor {
         state.poll = Some(tokio::spawn(poll(self.inner.clone())));
     }
 
-    /// Ends the poll loop, then waits for running flushes and completions.
+    /// Closes admission, drains active passes and joins the poll loop.
     pub async fn stop(&self) {
-        let poll = {
-            let mut state = self.inner.state();
-            state.stopped = true;
-            state.poll.take()
-        };
+        self.inner.state().stopped = true;
+        // Close admission first. A poll already inside a pass must finish publishing
+        // before cancellation can interrupt its idle sleep or the next pass.
+        let _drained = self.inner.active.write().await;
+        let poll = self.inner.state().poll.take();
         if let Some(poll) = poll {
             poll.abort();
             let _ = poll.await;
         }
-        drop(self.inner.active.write().await);
         for registration in self.inner.registrations() {
             registration.progress().completion = None;
         }

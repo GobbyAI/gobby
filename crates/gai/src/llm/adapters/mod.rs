@@ -11,7 +11,7 @@ pub(super) mod codex;
 pub(super) mod codex_images;
 mod droid;
 pub(super) mod env;
-mod grok;
+pub(super) mod grok;
 
 const ONE_SHOT_DIRECTIVE: &str = "Non-interactive one-shot request: answer directly from the information \
     in this prompt. Do not use tools, run commands, read or write files, or \
@@ -29,29 +29,21 @@ pub(super) struct Invocation {
 pub(super) enum Output {
     Stdout,
     LastMessage(PathBuf),
-    NonemptyStdout,
+    AgyResult,
     ClaudeResult,
 }
 
 impl Output {
     pub fn finish(self, stdout: &[u8]) -> Result<TextResult, GenerationError> {
-        let (text, nonempty) = match self {
-            Self::LastMessage(path) => (
-                std::fs::read_to_string(path).map_err(|error| {
-                    GenerationError::Failed(format!("Could not read generation result: {error}"))
-                })?,
-                false,
-            ),
-            Self::Stdout => (String::from_utf8_lossy(stdout).into_owned(), false),
-            Self::NonemptyStdout => (String::from_utf8_lossy(stdout).into_owned(), true),
+        let text = match self {
+            Self::LastMessage(path) => std::fs::read_to_string(path).map_err(|error| {
+                GenerationError::Failed(format!("Could not read generation result: {error}"))
+            })?,
+            Self::Stdout => String::from_utf8_lossy(stdout).into_owned(),
+            Self::AgyResult => agy::finish(stdout)?,
             Self::ClaudeResult => return claude::finish(stdout),
         };
         let text = text.trim().to_owned();
-        if nonempty && text.is_empty() {
-            return Err(GenerationError::Failed(
-                "Antigravity CLI returned empty stdout".into(),
-            ));
-        }
         Ok(TextResult { text, usage: None })
     }
 }
@@ -79,7 +71,7 @@ pub(super) fn prepare(
             image_paths,
         )),
         "droid" => Ok(droid::prepare(request, model, effort)),
-        "grok" => Ok(grok::prepare(request, model, effort)),
+        "grok" => Ok(grok::prepare(cwd, model, effort)),
         "agy" => agy::prepare(request, model, effort, timeout_seconds),
         "claude" => claude::prepare(request, model, effort),
         _ => Err(GenerationError::Failed(
@@ -88,7 +80,7 @@ pub(super) fn prepare(
     }
 }
 
-fn compose_prompt(request: &TextGenerationRequest, directive: bool) -> String {
+pub(super) fn compose_prompt(request: &TextGenerationRequest, directive: bool) -> String {
     let system = request
         .system_prompt
         .as_deref()

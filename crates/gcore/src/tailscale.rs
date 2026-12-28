@@ -1,4 +1,4 @@
-//! This node's Tailscale MagicDNS name, read for the `/mcp` admitted hosts.
+//! This node's Tailscale MagicDNS name and managed exposure routes.
 //!
 //! A port of `node_dns_name` in src/gobby/ui_exposure.py (218-220) with the
 //! `_read_node_info` checks (464 onward) and the `_run_json` command read
@@ -20,6 +20,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
+
+pub mod serve;
 
 /// Starts one job that reads a child pipe; production runs it on a new thread.
 type SpawnReader<'a> = &'a dyn Fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
@@ -95,6 +97,21 @@ fn run_json(
     timeout: Duration,
     spawn_reader: SpawnReader<'_>,
 ) -> Result<Map<String, Value>, String> {
+    let stdout = run_command(command, arguments, timeout, spawn_reader)?;
+    let text = std::str::from_utf8(&stdout)
+        .map_err(|_| "tailscale returned malformed JSON".to_string())?;
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(payload)) => Ok(payload),
+        _ => Err("tailscale returned malformed JSON".to_string()),
+    }
+}
+
+fn run_command(
+    command: &Path,
+    arguments: &[&str],
+    timeout: Duration,
+    spawn_reader: SpawnReader<'_>,
+) -> Result<Vec<u8>, String> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| "tailscale command timeout is out of range".to_string())?;
@@ -138,12 +155,7 @@ fn run_json(
             .unwrap_or_else(|| "unknown error".to_string());
         return Err(format!("tailscale command failed: {detail}"));
     }
-    let text = std::str::from_utf8(&stdout)
-        .map_err(|_| "tailscale returned malformed JSON".to_string())?;
-    match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(payload)) => Ok(payload),
-        _ => Err("tailscale returned malformed JSON".to_string()),
-    }
+    Ok(stdout)
 }
 
 /// Reads one child pipe to its end on a job `spawn_reader` starts.

@@ -1,10 +1,13 @@
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, Transaction};
+use tokio::sync::watch;
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, Row};
 use uuid::Uuid;
 
 use crate::jobs::{Page, PageRequest, storage_error};
 use crate::model::{ChildType, CronRun, CronRunChild};
+use crate::output_files::{OutputFiles, remove_outputs};
 use crate::write::write;
 
 const COUNT_RUNNING: &str = "SELECT COUNT(*) FROM cron_runs
@@ -23,6 +26,49 @@ pub(crate) struct StoredOutput {
     pub bytes_seen: Option<i64>,
     pub truncated: Option<bool>,
     pub reference: Option<String>,
+}
+
+/// The runs one write deletes at most, so that it fits its time limit however long the history is.
+const HISTORY_PAGE: i64 = 500;
+
+/// Deletes the runs that `condition` names with `$1`, page by page, the oldest first. No page is
+/// started once `stop` is set; false means that it ended the deletion.
+pub(crate) async fn delete_history(
+    db: &Pool,
+    files: Option<&OutputFiles>,
+    condition: &str,
+    parameter: &(dyn ToSql + Sync),
+    stop: Option<&watch::Sender<bool>>,
+) -> Result<bool, DomainError> {
+    let page = format!(
+        "SELECT id FROM cron_runs WHERE {condition}
+          ORDER BY created_at, id LIMIT $2 FOR UPDATE"
+    );
+    while !stop.is_some_and(|stop| *stop.borrow()) {
+        let deleted = write(db, async |tx| {
+            let ids = tx
+                .query(&page, &[parameter, &HISTORY_PAGE])
+                .await
+                .map_err(storage_error)?
+                .into_iter()
+                .map(|row| row.try_get(0).map_err(storage_error))
+                .collect::<Result<Vec<Uuid>, _>>()?;
+            if !ids.is_empty() {
+                tx.execute("DELETE FROM cron_runs WHERE id = ANY($1::uuid[])", &[&ids])
+                    .await
+                    .map_err(storage_error)?;
+            }
+            Ok(ids)
+        })
+        .await?;
+        if deleted.is_empty() {
+            return Ok(true);
+        }
+        if let Some(files) = files {
+            remove_outputs(files, deleted).await;
+        }
+    }
+    Ok(false)
 }
 
 pub struct Runs;

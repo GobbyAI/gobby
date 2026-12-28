@@ -1,12 +1,16 @@
 //! Family ownership declarations for the worker lifecycle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::recovery_step::RecoverySlot;
+use gobby_cron::jobs::CODE_INDEX_PRUNE_HANDLER;
+use gobby_sessions::processor::Processor;
 
 use super::recovery::RECOVERY_ORDER;
 use super::service_inventory::{
@@ -53,6 +57,27 @@ const PENDING_INTERACTION: &[OwnerKey] = &[
 
 /// Production claims are contributed by the cuts that transfer ownership.
 pub const OWNER_TABLE: &[OwnerRow] = &[
+    // The family's backend is the activation gate. Reserve the whole cohort
+    // even on a degraded start so the worker cannot take over part of it.
+    OwnerRow {
+        keys: &[
+            OwnerKey::Recovery(RecoverySlot::CronScheduler),
+            OwnerKey::PeriodicStep("check-due-jobs"),
+            OwnerKey::PeriodicStep("run-history-cleanup"),
+        ],
+        family: "cron",
+        cut: crate::cron_runtime::scheduler_cut,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::Start(StartEntry::MessageProcessor)],
+        family: "hooks",
+        cut: |ctx| {
+            matches!(
+                ctx.extension::<ProcessorOwner>().as_deref(),
+                Some(ProcessorOwner::Native(_))
+            )
+        },
+    },
     OwnerRow {
         keys: &[
             OwnerKey::PeriodicStep(crate::periodic::natives::dream_retention::PURGE),
@@ -67,12 +92,38 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "memory",
         cut: dream_reconcile_cut,
     },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(
+            RecoverySlot::CompletionSubscriberRecovery,
+        )],
+        family: "agents",
+        cut: crate::completion_delivery::native::cut_active,
+    },
+    OwnerRow {
+        keys: &[
+            OwnerKey::Recovery(RecoverySlot::AgentRunReconciliation),
+            OwnerKey::Recovery(RecoverySlot::RestartSessionReconciliation),
+        ],
+        family: "agents",
+        cut: crate::wake_host::restart_reconciliation_cut,
+    },
     // The web-chat start (#27031). Dormant: CP-WAVE3-CUT activates it, after #26936(b) registers
     // the native step; an active cut without that registration fails the slot (D-27031-2).
     OwnerRow {
         keys: PENDING_INTERACTION,
         family: "chat",
         cut: pending_interaction_cut,
+    },
+    OwnerRow {
+        keys: &[
+            OwnerKey::Start(StartEntry::CodeIndexBm25),
+            OwnerKey::Start(StartEntry::CodeIndexTasks),
+        ],
+        family: gobby_codeindex::jobs::native::FAMILY,
+        cut: |ctx| {
+            ctx.extension::<crate::serve::bm25_startup::StartupRepair>()
+                .is_some()
+        },
     },
     OwnerRow {
         keys: &[
@@ -97,6 +148,11 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "hooks",
         cut: hook_inbox_cut,
     },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::WakeReplayOpen)],
+        family: crate::wake_host::replay::FAMILY,
+        cut: crate::wake_host::replay::owner_cut,
+    },
     // The Native AI family's activation runs its own endpoint health owner.
     OwnerRow {
         keys: &[OwnerKey::Start(StartEntry::GenerationEndpointHealth)],
@@ -105,13 +161,19 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
     },
 ];
 
+/// Absence is the worker baseline. Only a successfully started generation owns the cut.
+pub(crate) enum ProcessorOwner {
+    Native(Arc<Processor>),
+    Unavailable(&'static str),
+}
+
 /// CP-WAVE3-CUT has not flipped at this head.
 fn dream_reconcile_cut(_ctx: &FamilyContext) -> bool {
     false
 }
 
 /// CP-WAVE3-CUT has not flipped at this head.
-fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {
+pub(crate) fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {
     false
 }
 
@@ -143,10 +205,11 @@ struct ResolvedOwner {
     cohort: &'static [OwnerKey],
 }
 
-/// The immutable ownership decision for one daemon process.
+/// The process's route owners and the current lease's prune handoff.
 #[derive(Default)]
 pub struct OwnerSnapshot {
     owners: HashMap<OwnerKey, ResolvedOwner>,
+    code_index_prune_handoff: AtomicBool,
 }
 
 impl OwnerSnapshot {
@@ -193,6 +256,18 @@ impl OwnerSnapshot {
                 }
             }
         }
+        match ctx.extension::<ProcessorOwner>().as_deref() {
+            Some(ProcessorOwner::Unavailable(reason)) => return Err(OwnerTableError(reason)),
+            Some(ProcessorOwner::Native(processor))
+                if !processor.is_running()
+                    || !snapshot.native_owns(OwnerKey::Start(StartEntry::MessageProcessor)) =>
+            {
+                return Err(OwnerTableError(
+                    "native message processor ownership unavailable",
+                ));
+            }
+            _ => {}
+        }
         Ok(snapshot)
     }
 
@@ -208,6 +283,24 @@ impl OwnerSnapshot {
 
     pub(crate) fn native_cohort(&self, key: OwnerKey) -> &'static [OwnerKey] {
         self.owners.get(&key).map_or(&[], |owner| owner.cohort)
+    }
+
+    /// The no-worker authority replaces the evidence of a worker omission only. Periodic
+    /// members must have a native binding and recovery members must have actually succeeded.
+    pub(crate) fn no_worker_cohort_proven(
+        &self,
+        step: &'static str,
+        succeeded: &BTreeSet<RecoverySlot>,
+        periodic_ready: &impl Fn(&str) -> bool,
+    ) -> bool {
+        self.native_cohort(OwnerKey::PeriodicStep(step))
+            .iter()
+            .all(|&key| match key {
+                OwnerKey::PeriodicStep(member) => periodic_ready(member),
+                OwnerKey::Recovery(slot) => succeeded.contains(&slot),
+                // Startup and handler ownership needs separate evidence.
+                _ => false,
+            })
     }
 
     pub(super) fn startup_proven(
@@ -258,8 +351,7 @@ impl OwnerSnapshot {
         mapped
     }
 
-    #[cfg(unix)]
-    pub(super) fn native_cron_handlers(&self) -> Vec<&'static str> {
+    pub(crate) fn native_cron_handlers(&self) -> Vec<&'static str> {
         let mut handlers: Vec<_> = self
             .owners
             .iter()
@@ -268,8 +360,16 @@ impl OwnerSnapshot {
                 _ => None,
             })
             .collect();
+        if self.code_index_prune_handoff.load(Ordering::Acquire) {
+            handlers.push(CODE_INDEX_PRUNE_HANDLER);
+        }
         handlers.sort_unstable();
         handlers
+    }
+
+    pub(super) fn set_code_index_prune_handoff(&self, retired: bool) {
+        self.code_index_prune_handoff
+            .store(retired, Ordering::Release);
     }
 
     pub(super) fn cron_requires_worker_proof(&self) -> bool {
@@ -283,6 +383,13 @@ impl OwnerSnapshot {
     }
 
     pub(super) fn cron_handlers_proven(&self, generation: u64, proof: Option<&OwnerProof>) -> bool {
+        if self.code_index_prune_handoff.load(Ordering::Acquire)
+            && !proof.is_some_and(|proof| {
+                proof.proves(generation, OwnerKey::CronHandler(CODE_INDEX_PRUNE_HANDLER))
+            })
+        {
+            return false;
+        }
         // Cron reconciliation precedes schedule admission. Require the handler cohort's
         // startup omissions here, while periodic admission checks the schedule separately.
         self.owners

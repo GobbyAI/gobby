@@ -14,7 +14,7 @@ use super::skills::{SkillsCancelCommand, SkillsLocalCommand};
 use super::workspace_bind::WorkspaceBindCommand;
 use super::{
     CancelCommand, CommandFrame, ErrReply, MergeCommand, OkReply, RemoveCommand, ReplyFrame,
-    SpawnCommand, StatusCommand, WriteCommand,
+    SpawnCommand, StatusCommand, StopExactCommand, WriteCommand,
 };
 
 impl<'de> Deserialize<'de> for CommandFrame {
@@ -46,6 +46,7 @@ fn command_frame(value: &Value) -> Result<CommandFrame, serde_json::Error> {
     Ok(match name {
         "agent.spawn" => CommandFrame::Spawn(Box::new(SpawnCommand::deserialize(value)?)),
         "agent.cancel" => CommandFrame::Cancel(CancelCommand::deserialize(value)?),
+        "agent.stop_exact" => CommandFrame::StopExact(StopExactCommand::deserialize(value)?),
         "terminal.write" => CommandFrame::Write(WriteCommand::deserialize(value)?),
         "workspace.merge" => CommandFrame::Merge(MergeCommand::deserialize(value)?),
         "workspace.remove" => CommandFrame::Remove(RemoveCommand::deserialize(value)?),

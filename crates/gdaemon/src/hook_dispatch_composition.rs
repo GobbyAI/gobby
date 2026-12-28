@@ -14,7 +14,7 @@ use gobby_ingress::{
     handlers::agent::grok_pending::owner::GrokPendingOwner,
     pipeline::{
         DispatchError,
-        compaction::CompactionReader,
+        compaction::{CompactionReader, HookRoute},
         health::HealthMonitor,
         ordering::{
             AdmittedDelivery, DispatchPorts, HookCallerScope, HookManager, ResponseObservers,
@@ -100,6 +100,7 @@ pub struct DormantHookOwners<'a> {
 
 /// The preparation owners the door's lanes attach to one delivery's dispatch.
 pub struct LaneHookOwners<'a> {
+    pub route: HookRoute,
     /// The shared transcript processor; `Some` only for a local delivery.
     pub processor: Option<&'a Processor>,
     pub activity_pulse: &'a gobby_sessions::activity_pulse::ActivityPulse,
@@ -131,6 +132,7 @@ impl HookDispatchComposition<'_> {
     ) -> BoxFut<'a, Result<HookResponse, DispatchError>> {
         let attached = Attached {
             owners: LaneHookOwners {
+                route: HookRoute::Terminal,
                 processor: Some(owners.processor),
                 activity_pulse: owners.activity_pulse,
                 transcript_folders: owners.transcript_folders,
@@ -236,6 +238,9 @@ impl HookDispatchComposition<'_> {
             let test_discovery = attached
                 .as_ref()
                 .and_then(|attached| attached.test_discovery);
+            let route = attached
+                .as_ref()
+                .map_or(HookRoute::Terminal, |attached| attached.owners.route);
             if let Some(attached) = attached {
                 owner = owner
                     .with_activity_pulse(attached.owners.activity_pulse)
@@ -299,6 +304,7 @@ impl HookDispatchComposition<'_> {
                 deadline,
             };
             let ports = DispatchPorts {
+                route,
                 project_reads: &project_reads,
                 hub_machine: &hub_machine,
                 health: self.health,

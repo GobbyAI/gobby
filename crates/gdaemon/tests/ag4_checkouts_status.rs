@@ -288,7 +288,7 @@ fn status_snapshot(snapshot: &Value) -> Value {
             );
         }
     }
-    rows
+    crate::ag4_checkouts_sync::python_recorded_checkout_rows(rows)
 }
 
 fn recorded_rows(snapshot: &Value) -> Value {

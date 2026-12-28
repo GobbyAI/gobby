@@ -12,7 +12,8 @@ use gobby_core::admission::{self, Admission, Caller, query_pairs};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::admission::{BRANCH_PREFIX, BRANCHES, COMMITS_SUFFIX, DIFF, STATUS};
+use super::admission::{BRANCH_PREFIX, BRANCHES, CHECKOUT, COMMITS_SUFFIX, DIFF, STATUS};
+use super::branch_checkout;
 use super::resolve::Checkouts;
 use crate::{
     RemoteGitStatus, StatusDispatcher, StatusPort, StatusScope, StatusTarget, WorkspaceCounts,
@@ -44,8 +45,9 @@ pub(crate) async fn serve(
     dispatcher: &StatusDispatcher,
     nodes: &impl NodeStatus,
     parts: Parts,
+    request_body: Body,
 ) -> Response<Body> {
-    let (status, body) = dispatch(checkouts, dispatcher, nodes, &parts).await;
+    let (status, body) = dispatch(checkouts, dispatcher, nodes, &parts, request_body).await;
     let mut response = Response::new(Body::from(body.to_string()));
     *response.status_mut() = status;
     response.headers_mut().insert(
@@ -60,13 +62,8 @@ async fn dispatch(
     dispatcher: &StatusDispatcher,
     nodes: &impl NodeStatus,
     parts: &Parts,
+    body: Body,
 ) -> Answer {
-    if parts.method == Method::POST {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"detail": "Branch checkout unavailable", "error_code": "git_execution_unavailable"}),
-        );
-    }
     let Admission::Admitted(caller) = admission::of(parts) else {
         return unavailable();
     };
@@ -100,6 +97,24 @@ async fn dispatch(
         nodes,
         unresolved_project: project.is_some() && project_id.is_none(),
     };
+    if parts.method == Method::POST && path == CHECKOUT {
+        let branch = match branch_checkout::read_branch(body).await {
+            Ok(branch) => branch,
+            Err(error) => return error,
+        };
+        let project = match port.local_project(project_id).await {
+            Ok(Some(project)) => project,
+            Ok(None) => return branch_checkout::missing_repository(),
+            Err(error) => return error,
+        };
+        return match port.checkout(local, Some(project)).await {
+            Ok(Some(root)) => {
+                branch_checkout::switch(&checkouts.pool, local, project, &root, &branch).await
+            }
+            Ok(None) => branch_checkout::missing_repository(),
+            Err(error) => error,
+        };
+    }
     if path == STATUS {
         return dispatcher.get_status(&port, machine_id, project_id).await;
     }
@@ -173,10 +188,15 @@ impl<N> RequestPort<'_, N> {
     }
 
     async fn local_checkout(&self, project: Option<Uuid>) -> Result<Option<PathBuf>, Answer> {
+        self.checkout(self.local, self.local_project(project).await?)
+            .await
+    }
+
+    async fn local_project(&self, project: Option<Uuid>) -> Result<Option<Uuid>, Answer> {
         if self.unresolved_project {
             return Ok(None);
         }
-        let project = match project {
+        Ok(match project {
             Some(id) => Some(id),
             None => self
                 .checkouts
@@ -186,8 +206,7 @@ impl<N> RequestPort<'_, N> {
                 .map(|id| Uuid::parse_str(&id))
                 .transpose()
                 .map_err(|_| unavailable())?,
-        };
-        self.checkout(self.local, project).await
+        })
     }
 
     async fn checkout(

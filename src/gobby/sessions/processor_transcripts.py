@@ -21,9 +21,11 @@ from gobby.sessions.transcript_interrupt import lifecycle_interrupt_from_lines
 from gobby.sessions.transcript_normalization import normalize_transcript_records
 from gobby.sessions.transcript_renderer import RenderState, render_incremental
 from gobby.sessions.transcripts.base import (
+    ParsedGroupEnd,
     ParsedMessage,
     ParsedToolEvent,
     TranscriptParser,
+    TranscriptRecord,
     apply_adjustment,
     raw_lines_from_texts,
 )
@@ -51,11 +53,11 @@ def _parse_incremental_records(
     lines: list[str],
     *,
     start_index: int,
-) -> list[ParsedMessage | ParsedToolEvent]:
+) -> list[TranscriptRecord]:
     if not _parser_supports_incremental_state(parser):
         return parser.parse_lines(lines, start_index=start_index)
 
-    records: list[ParsedMessage | ParsedToolEvent] = []
+    records: list[TranscriptRecord] = []
     for event in parser.iter_parse_events(raw_lines_from_texts(lines), start_index):
         records.extend(event.records)
     for adjustment in parser.finalize():
@@ -92,14 +94,15 @@ class ProcessorTranscriptMixin:
             )
             await self._render_and_broadcast_messages(
                 session_id,
-                messages,
+                [r for r in records if isinstance(r, ParsedMessage | ParsedGroupEnd)],
                 record_observations=True,
             )
             stats = cast(
                 MessageStats,
                 await self._run_db(self._accumulate_stats, session_id, records),
             )
-            if self.session_manager:
+            # A hidden prompt alone is no activity.
+            if self.session_manager and not all(isinstance(r, ParsedGroupEnd) for r in records):
                 assistant_text = latest_assistant_text(records)
                 await self._run_db(self.session_manager.touch, session_id)
                 await self._run_db(
@@ -349,7 +352,14 @@ class ProcessorTranscriptMixin:
             latest_parsed_index = parsed_messages[-1].index if parsed_messages else last_index
             parsed_messages = self._filter_session_title_messages(parsed_messages)
             stats_records: list[StatsRecord] = [
-                *parsed_messages,
+                *(
+                    record
+                    for record in parsed_records
+                    if isinstance(record, ParsedGroupEnd)
+                    or (
+                        isinstance(record, ParsedMessage) and record.content_type != "session_title"
+                    )
+                ),
                 *(
                     record
                     for record in parsed_records
@@ -487,7 +497,7 @@ class ProcessorTranscriptMixin:
     async def _render_and_broadcast_messages(
         self: ProcessorHost,
         session_id: str,
-        messages: list[ParsedMessage],
+        messages: Sequence[ParsedMessage | ParsedGroupEnd],
         *,
         record_observations: bool = False,
     ) -> None:
@@ -497,7 +507,7 @@ class ProcessorTranscriptMixin:
         # protected nothing the first does not -- and both ran on the event loop
         # (#20859).
         render_state = self._render_states.get(session_id) or RenderState()
-        source = messages[0].source if messages else None
+        source = next((m.source for m in messages if isinstance(m, ParsedMessage)), None)
         observation_tracker = (
             ObservationTracker(self._observation_store) if record_observations else None
         )
@@ -529,7 +539,8 @@ class ProcessorTranscriptMixin:
                 if completion is not None:
                     completion.flushed = True
         if any(
-            message.role == "user"
+            isinstance(message, ParsedMessage)
+            and message.role == "user"
             and message.content_type not in ("tool_result", "mcp_tool_result")
             for message in messages
         ):

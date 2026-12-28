@@ -21,7 +21,9 @@ use super::context_delivery::ADDITIONAL_CONTEXT_LIMIT;
 use super::degradation::{
     AdapterDegradation, ContextEffect, ContextError, ContextPiece, page_context,
 };
-use super::{ADAPTER_EMPTY_BLOCK_REASON_SENTINEL, normalize_adapter_response_reason};
+use super::{
+    ADAPTER_EMPTY_BLOCK_REASON_SENTINEL, ToolNormalizationError, normalize_adapter_response_reason,
+};
 use crate::envelope::AdapterDelivery;
 
 mod spill;
@@ -256,7 +258,11 @@ impl<'a> GrokAdapter<'a> {
         let mut event = acp::translate_event(&provider, canonical, delivery, checkout, |data| {
             grok_data(data, spill);
         })
-        .map_err(|error| io::Error::other(format!("Grok tool normalization failed: {error:?}")))?;
+        .map_err(|error| ToolNormalizationError {
+            provider: "Grok",
+            error,
+        })
+        .map_err(io::Error::other)?;
         event
             .metadata
             .insert("_native_hook_type".into(), Value::from(hook_type));

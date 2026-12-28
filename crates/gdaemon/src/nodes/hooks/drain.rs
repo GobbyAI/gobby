@@ -16,7 +16,7 @@ use crate::{
     },
     state::NodeServices,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
@@ -53,8 +53,8 @@ pub async fn drain_once(node: &NodeServices, ledger: &Ledger) -> Result<()> {
         if let Err(error) = drain_file(node, ledger, &path, lock.clone()).await {
             tracing::warn!(
                 target: "gobby.hooks",
-                "node hook drain retaining {}: {error:#}",
-                path.display()
+                class = %receipts::receipt_failure_class(&error),
+                "node hook drain retaining envelope"
             );
         }
     }
@@ -297,7 +297,7 @@ async fn replay(
             return Ok(None);
         }
         if !response.status().is_success() {
-            bail!("replay hub returned {}", response.status());
+            return Err(receipts::HookHubStatus(response.status()).into());
         }
         #[derive(Deserialize)]
         struct Decision {

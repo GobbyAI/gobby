@@ -8,6 +8,7 @@ use rustix::{
 };
 
 use super::AgentState;
+use crate::node_commands::{DroidMode, PromptTransport, SpawnPayload};
 
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -25,6 +26,22 @@ fn artifact_directory(home: &Path, namespace: &str, name: &str) -> rustix::io::R
 fn run_assets(directory: &OwnedFd, run_id: &str) -> rustix::io::Result<OwnedFd> {
     let run = openat(directory, run_id, DIRECTORY, Mode::empty())?;
     openat(run, "assets", DIRECTORY, Mode::empty())
+}
+
+/// Whether this launch hands Droid the node-owned settings file.
+pub(super) fn uses_droid_settings(payload: &SpawnPayload) -> bool {
+    payload.provider == "droid"
+        && payload.droid_mode == DroidMode::Exec
+        && payload.prompt_transport == Some(PromptTransport::PrivateV1)
+}
+
+/// The refusal for a Droid launch whose settings delivery is not verified yet.
+pub(super) fn droid_refusal(payload: &SpawnPayload) -> Option<&'static str> {
+    match (payload.provider.as_str(), payload.droid_mode) {
+        ("droid", DroidMode::Interactive) => Some("droid_interactive_settings_unverified"),
+        _ if uses_droid_settings(payload) => Some("droid_exec_stdin_unverified"),
+        _ => None,
+    }
 }
 
 pub(super) fn write_droid_settings(

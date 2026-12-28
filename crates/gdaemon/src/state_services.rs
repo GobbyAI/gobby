@@ -2,13 +2,15 @@
 
 #[cfg(all(test, unix))]
 mod after_admission_tests;
+mod teardown;
 pub(crate) mod terminal_effects;
 mod terminal_ws;
 
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
+use crate::hook_inbox_drain::{HookRecoveryPool, HookRecoveryPoolBinding};
 use crate::lifecycle::backend::BackendSupervisor;
-use crate::lifecycle::stop::budget::{T4_SERVICES, by_end};
+use crate::lifecycle::stop::budget::T4_SERVICES;
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
 use crate::startup::sequence::AfterAdmissionStep;
@@ -17,7 +19,7 @@ use anyhow::{Context, Result};
 use gobby_core::bootstrap::HubDatabaseBootstrap;
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::{
-    ActivationEntry, StopMode, activate_families, deactivate_families,
+    ActivationEntry, StopMode, activate_families, deactivate_families_with,
 };
 use gobby_core::postgres_pool::Pool;
 use gobby_core::write_fence::WriteFence;
@@ -25,15 +27,23 @@ use gobby_terminals::family::{RouteLatch, SupervisorMode};
 use gobby_terminals::host::HostOptions;
 use gobby_terminals::write_api::{Route, TokenSlot};
 use gobby_terminals::ws::{HostAttach, TerminalHandle};
-use std::{future::Future, path::Path, sync::Arc};
+use std::{future::Future, path::Path, sync::Arc, time::Duration};
+use teardown::TeardownWait;
 use terminal_ws::{bind_terminal_ws, serves_terminal_ws};
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
+
+#[cfg(unix)]
+mod composer;
 
 pub(crate) struct ActiveServices {
     retention_stop: watch::Sender<bool>,
     retention: Option<JoinHandle<()>>,
+    bm25_repair: Option<JoinHandle<()>>,
     terminals: Option<gobby_terminals::family::TerminalFamily>,
+    #[cfg(unix)]
+    composer: Option<composer::ComposerOwner>,
     terminal_ws: Option<Arc<TerminalHandle>>,
+    recovery_pool: Option<HookRecoveryPoolBinding>,
     /// The families this lease activated, deactivated at stop.
     activated: Vec<ActivationEntry<FrontDoorState>>,
 }
@@ -64,12 +74,18 @@ impl ActiveServices {
         let mut services = Self {
             retention_stop,
             retention: None,
+            bm25_repair: None,
             terminals: None,
+            #[cfg(unix)]
+            composer: None,
             terminal_ws: None,
+            recovery_pool: None,
             activated: Vec::new(),
         };
         let terminal_ws = serves_terminal_ws(families, mode);
         let mut host = None;
+        let mut recovery_pool = None;
+        let mut terminal_turn_authority = None;
         if let Some(url) = &bootstrap.database_url {
             let machine = gobby_core::machine::read_machine_id_from_home(home)?;
             let share = crate::native_pools::lease_pool_share(families.ctx.budget());
@@ -81,8 +97,7 @@ impl ActiveServices {
             )?;
             if let (Some(writes), Some(authority)) =
                 (pools.terminal_writes, pools.terminal_authority)
-            {
-                services.terminals = start_terminal_host(
+                && let Some(started) = start_terminal_host(
                     terminals,
                     &pools.active,
                     home,
@@ -91,16 +106,28 @@ impl ActiveServices {
                     token,
                     &families.ctx,
                 )
-                .await?;
+                .await?
+            {
+                services.terminals = Some(started.family);
+                #[cfg(unix)]
+                {
+                    services.composer = Some(started.composer);
+                }
             }
             if terminal_ws {
                 host = HostOptions::from_pool(&pools.active, home, machine.clone())
                     .await?
                     .map(HostAttach::new);
             }
+            let active = Arc::new(pools.active);
+            let machine_id = uuid::Uuid::parse_str(&machine)?;
+            if terminal_ws && fence.is_some() {
+                terminal_turn_authority = Some((Arc::clone(&active), machine_id));
+            }
+            recovery_pool = Some(Arc::clone(&active));
             services.retention = Some(tokio::spawn(crate::retention::run(
-                pools.active,
-                uuid::Uuid::parse_str(&machine)?,
+                active,
+                machine_id,
                 retention_shutdown,
             )));
         }
@@ -127,9 +154,19 @@ impl ActiveServices {
         }
         services.activated = families.activation.clone();
         if terminal_ws {
-            services.terminal_ws = bind_terminal_ws(families, host);
+            services.terminal_ws = bind_terminal_ws(families, host, terminal_turn_authority);
         }
+        services.bm25_repair = crate::serve::bm25_startup::start(
+            &families.ctx,
+            bootstrap.database_url.as_deref(),
+            fence.as_ref(),
+        );
         run_after_admission(&families.ctx, fence).await;
+        if let (Some(slot), Some(pool)) =
+            (families.ctx.extension::<HookRecoveryPool>(), recovery_pool)
+        {
+            services.recovery_pool = Some(slot.bind(pool));
+        }
         Ok(services)
     }
 
@@ -138,30 +175,39 @@ impl ActiveServices {
     /// family that could not deactivate. `end`, a committed stop's T4, cuts each step still
     /// running: a cut drain is an error, and any other cut step is logged and aborted.
     pub(crate) async fn stop(self, drain: bool, end: Option<Instant>) -> Result<()> {
-        self.stop_around(drain, end, std::future::ready(end)).await
+        let wait = TeardownWait::fixed(end);
+        self.stop_around(drain, wait.clone(), std::future::ready(wait))
+            .await
     }
 
     /// [`Self::stop`] with `sockets` run once the families have deactivated and before the
     /// terminal host stops. It resolves to the end that cuts the steps after it.
     async fn stop_around(
-        self,
+        mut self,
         drain: bool,
-        end: Option<Instant>,
-        sockets: impl Future<Output = Option<Instant>>,
+        wait: TeardownWait,
+        sockets: impl Future<Output = TeardownWait>,
     ) -> Result<()> {
+        drop(self.recovery_pool.take());
         let mode = if drain {
             StopMode::Drain
         } else {
             StopMode::Stop
         };
-        let deadline = Instant::now() + FAMILY_STOP_BUDGET;
-        let deadline = end.map_or(deadline, |end| deadline.min(end));
+        let family_wait = wait.capped(Instant::now() + FAMILY_STOP_BUDGET);
+        if let Some(mut task) = self.bm25_repair {
+            task.abort();
+            if family_wait.run(&mut task).await.is_none() {
+                left("the code-index BM25 repair")?;
+            }
+        }
         if let Some(lease) = self.terminal_ws.as_ref().and_then(|handle| handle.retire())
-            && by_end(Some(deadline), lease.settle()).await.is_none()
+            && family_wait.run(lease.settle()).await.is_none()
         {
             left("the terminal WebSocket lease")?;
         }
-        let failures = deactivate_families(&self.activated, mode, deadline).await;
+        let failures =
+            deactivate_families_with(&self.activated, mode, |work| family_wait.run(work)).await;
         for failure in &failures {
             tracing::warn!(
                 target: "gobby.daemon",
@@ -170,14 +216,22 @@ impl ActiveServices {
                 failure.message
             );
         }
-        let end = sockets.await;
+        let wait = sockets.await;
+        #[cfg(unix)]
+        if let Some(composer) = self.composer.take()
+            && wait.run(composer.stop()).await.is_none()
+        {
+            left("the terminal composer save lane")?;
+        }
         let terminals = match self.terminals {
-            Some(family) if drain => by_end(end, family.drain())
+            Some(family) if drain => wait
+                .run(family.drain())
                 .await
                 .context("the drain exceeded its teardown allocation")
                 .and_then(|drained| Ok(drained?))
                 .context("explicit terminal drain failed"),
-            Some(family) => by_end(end, family.stop())
+            Some(family) => wait
+                .run(family.stop())
                 .await
                 .map_or_else(|| left("the terminal host"), Ok),
             None => Ok(()),
@@ -185,7 +239,7 @@ impl ActiveServices {
         // A failed drain still stops and joins retention before it is reported.
         self.retention_stop.send_replace(true);
         let retention = match self.retention {
-            Some(mut task) => match by_end(end, &mut task).await {
+            Some(mut task) => match wait.run(&mut task).await {
                 Some(joined) => joined.context("token-event retention task failed"),
                 None => {
                     task.abort();
@@ -211,31 +265,44 @@ impl ActiveServices {
 /// ends with the lifetime: its sockets shut down once the families have deactivated. Under a
 /// committed stop that step is cut [`T4_SERVICES`] before the stop's end, so the terminal host
 /// and retention keep their whole allocation after it.
+/// For an uncommitted exit, all stages share the deadline set when the process began ending.
+/// A later commit can shorten the relevant deadline during any wait.
 pub(crate) async fn end_services(
     services: Option<ActiveServices>,
     supervisor: &BackendSupervisor,
     drain: bool,
     native_ws: Option<&NativeWs>,
+    uncommitted_end: Option<Instant>,
 ) -> Result<()> {
     if let Some(native_ws) = native_ws {
         native_ws.begin_shutdown();
     }
-    let end = supervisor.teardown_end(T4_SERVICES);
+    let stop = supervisor.stop_control();
+    let services_wait = || {
+        TeardownWait::ending(
+            &stop,
+            supervisor.teardown_end(T4_SERVICES),
+            uncommitted_end,
+            Duration::ZERO,
+        )
+    };
+    let wait = services_wait();
     let sockets = async {
         let Some(native_ws) = native_ws else {
-            return end;
+            return wait.clone();
         };
-        let cut = supervisor.stop_control().socket_cut();
-        if by_end(cut, native_ws.shutdown()).await.is_none() {
+        let socket_wait =
+            TeardownWait::ending(&stop, stop.socket_cut(), uncommitted_end, T4_SERVICES);
+        if socket_wait.run(native_ws.shutdown()).await.is_none() {
             tracing::warn!(
                 target: "gobby.daemon",
                 "the WebSocket shutdown exceeded its teardown allocation"
             );
         }
-        supervisor.teardown_end(T4_SERVICES)
+        services_wait()
     };
     match services {
-        Some(services) => services.stop_around(drain, end, sockets).await,
+        Some(services) => services.stop_around(drain, wait.clone(), sockets).await,
         None => {
             sockets.await;
             Ok(())
@@ -251,6 +318,12 @@ fn left(step: &str) -> Result<()> {
 
 /// Starts the terminal host this daemon owns, on its write and authority pools. A host
 /// whose start fails is kept (its supervisor retries) and marks the context degraded.
+struct StartedTerminalHost {
+    family: gobby_terminals::family::TerminalFamily,
+    #[cfg(unix)]
+    composer: composer::ComposerOwner,
+}
+
 async fn start_terminal_host(
     terminals: &RouteLatch,
     active: &Pool,
@@ -259,7 +332,7 @@ async fn start_terminal_host(
     (writes, authority): (Pool, Pool),
     token: TokenSlot,
     ctx: &FamilyContext,
-) -> Result<Option<gobby_terminals::family::TerminalFamily>> {
+) -> Result<Option<StartedTerminalHost>> {
     let Some(options) =
         gobby_terminals::host::HostOptions::from_pool(active, home, machine.to_owned()).await?
     else {
@@ -275,8 +348,12 @@ async fn start_terminal_host(
         Arc::new(gobby_terminals::host::PostgresEpochAuthority::new(
             authority,
         )),
-    )
-    .with_write_route(
+    );
+    #[cfg(unix)]
+    let composer = composer::ComposerOwner::start(ctx, home, &options).await?;
+    #[cfg(unix)]
+    let family = family.with_composer_saver(Arc::clone(&composer.saver));
+    let family = family.with_write_route(
         &options,
         Arc::new(writes),
         token,
@@ -287,7 +364,11 @@ async fn start_terminal_host(
         let line = report_terminal_host_failure(ctx, &error.to_string());
         tracing::warn!(target: "gobby.daemon", "{line}");
     }
-    Ok(Some(family))
+    Ok(Some(StartedTerminalHost {
+        family,
+        #[cfg(unix)]
+        composer,
+    }))
 }
 
 /// Runs the no-worker form's [`AfterAdmissionStep`] under the lifetime's admitted fence. A
@@ -314,6 +395,8 @@ pub(crate) fn report_terminal_host_failure(ctx: &FamilyContext, error: &str) -> 
 
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
+    mod exit_budget;
+
     use super::*;
     use gobby_core::bootstrap::RouteBackend;
     use gobby_terminals::host::{EpochAuthority, EpochBinding, HostFailure, HostOptions};
@@ -525,8 +608,12 @@ pub(crate) mod tests {
         ActiveServices {
             retention_stop: watch::channel(false).0,
             retention,
+            bm25_repair: None,
             terminals,
+            #[cfg(unix)]
+            composer: None,
             terminal_ws: None,
+            recovery_pool: None,
             activated: Vec::new(),
         }
     }
@@ -630,7 +717,11 @@ pub(crate) mod tests {
             assert!(!running.is_finished(), "retention ended before the sockets");
             None
         };
-        services.stop_around(true, None, sockets).await?;
+        services
+            .stop_around(true, TeardownWait::fixed(None), async {
+                TeardownWait::fixed(sockets.await)
+            })
+            .await?;
         tokio::time::timeout(Duration::from_secs(2), host.wait()).await??;
         Ok(())
     }
@@ -739,9 +830,7 @@ import sys
 import recovery_worker as worker
 
 async def write_intent_then_exit(spawn):
-    marker = worker.HOME / f"recovery-exit-{spawn}"
-    while not marker.exists():
-        await asyncio.sleep(worker.POLL_SECONDS)
+    await worker._park("shutdown-worker-ready", f"recovery-exit-{spawn}")
     writer = await asyncio.create_subprocess_exec(
         "uv", "run", "--offline", "--no-sync", "python", "-c", sys.argv[1]
     )
@@ -853,13 +942,9 @@ worker.main()
                     .context("waiting for the marked worker to finish with its shutdown intent")?
             };
             let release = async {
-                tokio::time::timeout(Duration::from_secs(60), async {
-                    while worker.current().is_none() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .context("waiting for the marked shutdown worker to attach")?;
+                tokio::time::timeout(Duration::from_secs(60), worker.wait_for_attachment())
+                    .await
+                    .context("waiting for the marked shutdown worker to attach")??;
                 std::fs::write(home.path().join("recovery-exit-1"), "")?;
                 Ok(())
             };

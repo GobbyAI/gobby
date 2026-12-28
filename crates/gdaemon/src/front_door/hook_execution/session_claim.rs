@@ -34,7 +34,7 @@ use gobby_workflows::event::SessionSource;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::lanes::{ClearRollout, StartLane, ThreadHook};
+use super::lanes::{ClearRollout, ClearScan, StartLane, ThreadHook};
 use super::unavailable;
 use crate::codex_thread_credential::SessionCredentialStore;
 use crate::codex_thread_hosts::{ThreadHost, ThreadHosts};
@@ -181,6 +181,7 @@ struct WorkerHook<'a> {
     hook_type: String,
     external_id: String,
     peer: &'a VerifiedSocketPeer,
+    scan: &'a ClearScan,
 }
 
 /// Decides a shared worker's hook for its thread (session_claimant.py:411-516). The host is the
@@ -286,6 +287,7 @@ async fn worker_seat(
         kind,
         host_pid,
         clear,
+        scan: hook.scan,
     };
     Some(lane?.thread_seat(rows, hook).await)
 }
@@ -298,6 +300,7 @@ pub(super) async fn claim(
     rows: &HookRows<'_>,
     lane: Option<&StartLane>,
     caller: &HookCaller<'_>,
+    scan: &ClearScan,
     envelope: &mut Envelope,
 ) -> Result<(Option<ProvenClaim>, Option<ThreadSeat>), AdapterExecutionError> {
     // A node's process ids mean nothing on the hub.
@@ -328,6 +331,7 @@ pub(super) async fn claim(
             hook_type,
             external_id,
             peer,
+            scan,
         };
         return claim_for_worker(pool, rows, lane, hook, &mut envelope.input_data).await;
     }

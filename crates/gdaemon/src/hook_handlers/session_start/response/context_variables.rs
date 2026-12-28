@@ -23,8 +23,8 @@ pub async fn seed_user_profile(
 ) -> Result<(), HandlerError> {
     let content = match reader.read().await {
         Ok(content) => content,
-        Err(error) => {
-            tracing::warn!(session = %row.id, ?error, "could not read SessionStart profile");
+        Err(_) => {
+            tracing::warn!(session = %row.id, "could not read SessionStart profile");
             String::new()
         }
     };

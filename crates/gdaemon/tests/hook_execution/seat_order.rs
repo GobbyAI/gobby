@@ -65,7 +65,7 @@ impl TurnComposer for BlockedComposer {
         })
     }
 
-    fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, Result<()>> {
+    fn submitted<'a>(&'a self, _: WakeBinding<'a>, _: DateTime<Utc>) -> BoxFut<'a, Result<()>> {
         done()
     }
 
@@ -77,7 +77,7 @@ impl TurnComposer for BlockedComposer {
         done()
     }
 
-    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, Result<()>> {
+    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>, _: DateTime<Utc>) -> BoxFut<'a, Result<()>> {
         done()
     }
 

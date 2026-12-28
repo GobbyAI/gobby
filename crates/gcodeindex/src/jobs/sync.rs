@@ -624,6 +624,7 @@ impl SyncWorker {
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
+                    ctx.bind_worker();
                     while ctx.checkpoint().is_ok() {
                         let next = queue
                             .lock()

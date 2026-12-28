@@ -207,7 +207,7 @@ async fn attempts(
         match outcome {
             Ok(()) => return Ok(()),
             Err(FencedError::Lost(error)) => {
-                return Err(GateError::LeaseLost(format!("{error:#}")));
+                return Err(GateError::LeaseLost(crate::lease::failure_class(&error)));
             }
             Err(FencedError::Inner(AttemptError::LockNotAvailable(error))) => {
                 last_lock_error = Some(error);
@@ -246,7 +246,7 @@ enum AttemptError {
 
 impl From<tokio_postgres::Error> for AttemptError {
     fn from(error: tokio_postgres::Error) -> Self {
-        Self::Failed(error.to_string())
+        Self::Failed(gobby_core::postgres::driver_error_class(&error))
     }
 }
 
@@ -268,7 +268,7 @@ impl Scope {
             .await
         {
             return Err(if error.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) {
-                AttemptError::LockNotAvailable(error.to_string())
+                AttemptError::LockNotAvailable(gobby_core::postgres::driver_error_class(&error))
             } else {
                 error.into()
             });
@@ -389,7 +389,9 @@ async fn diagnose(lease: &mut ActiveDaemonLease, scope: &Scope) -> Result<String
         Ok((pids, holders)) => Ok(format!(
             "fence_key={key}, predecessor_pids={pids:?}, fence_holders={holders:?}"
         )),
-        Err(FencedError::Lost(error)) => Err(GateError::LeaseLost(format!("{error:#}"))),
+        Err(FencedError::Lost(error)) => {
+            Err(GateError::LeaseLost(crate::lease::failure_class(&error)))
+        }
         Err(FencedError::Inner(
             AttemptError::Failed(error) | AttemptError::LockNotAvailable(error),
         )) => Ok(format!("fence_key={key}, diagnostic_error={error}")),

@@ -170,6 +170,9 @@ impl RootState {
 #[derive(Debug, Default)]
 pub struct EditTrigger {
     roots: Mutex<BTreeMap<PathBuf, RootState>>,
+    pub(super) slot: super::JobSlot,
+    pub(super) changed: tokio::sync::Notify,
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl EditTrigger {
@@ -207,6 +210,7 @@ impl EditTrigger {
             state.clear_backoff();
         }
         state.pending.insert(file);
+        self.changed.notify_one();
     }
 
     /// Whether a tick at `now` would start a batch.
@@ -218,17 +222,24 @@ impl EditTrigger {
     /// flight, no suspension and its retry time passed. With `enabled` false it drops every
     /// pending file and starts nothing.
     pub fn tick_at(&self, now: Instant, enabled: bool, start: impl FnMut(Batch)) {
+        self.ready_batches(now, enabled, usize::MAX)
+            .into_iter()
+            .for_each(start);
+    }
+
+    fn ready_batches(&self, now: Instant, enabled: bool, limit: usize) -> Vec<Batch> {
         let mut roots = self.roots();
         if !enabled {
             roots.retain(|_, state| state.running);
             for state in roots.values_mut() {
                 state.pending.clear();
             }
-            return;
+            return Vec::new();
         }
-        let batches: Vec<Batch> = roots
+        roots
             .iter_mut()
             .filter(|(_, state)| state.ready(now))
+            .take(limit)
             .map(|(root, state)| {
                 state.running = true;
                 state.retry_at = None;
@@ -237,10 +248,7 @@ impl EditTrigger {
                     files: std::mem::take(&mut state.pending).into_iter().collect(),
                 }
             })
-            .collect();
-        // `start` may finish a batch at once, which takes the lock.
-        drop(roots);
-        batches.into_iter().for_each(start);
+            .collect()
     }
 
     /// Applies a started batch's outcome at `now` and clears the root's in-flight flag.
@@ -278,21 +286,67 @@ impl EditTrigger {
     {
         let mut threads = Vec::new();
         self.tick_at(Instant::now(), enabled, |batch| {
-            let in_flight = InFlight {
-                trigger: Arc::clone(self),
-                batch: Some(batch),
-            };
             let run = Arc::clone(&run);
-            let spawned = std::thread::Builder::new()
-                .name(RUN_THREAD.to_owned())
-                .spawn(move || in_flight.run(&*run));
-            match spawned {
-                Ok(thread) => threads.push(thread),
-                // The closure is dropped with its batch, which finishes it as failed.
-                Err(error) => log::warn!("Code index edit thread could not start: {error}"),
+            if let Some(thread) = self.spawn(batch, move |batch| run(batch)) {
+                threads.push(thread);
             }
         });
         threads
+    }
+
+    fn spawn(
+        self: &Arc<Self>,
+        batch: Batch,
+        run: impl Fn(&Batch) -> RunResult + Send + 'static,
+    ) -> Option<JoinHandle<()>> {
+        let in_flight = InFlight {
+            trigger: Arc::clone(self),
+            batch: Some(batch),
+        };
+        let trigger = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name(RUN_THREAD.to_owned())
+            .spawn(move || {
+                in_flight.run(&run);
+                trigger.changed.notify_one();
+            });
+        // A refused spawn drops the batch and requeues its files.
+        spawned
+            .map_err(|error| log::warn!("Code index edit thread could not start: {error}"))
+            .ok()
+    }
+
+    /// Each native start has its own settings and lease admission. Keep the
+    /// handles in the shared trigger even if the driver drops its future.
+    pub(super) fn start_one(
+        self: &Arc<Self>,
+        enabled: bool,
+        run: impl Fn(&Batch) -> RunResult + Send + 'static,
+    ) -> bool {
+        let Some(batch) = self.ready_batches(Instant::now(), enabled, 1).pop() else {
+            return false;
+        };
+        let Some(thread) = self.spawn(batch, run) else {
+            return false;
+        };
+        self.workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(thread);
+        true
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut index = 0;
+        while index < workers.len() {
+            if workers[index].is_finished() {
+                let _ = workers.swap_remove(index).join();
+            } else {
+                index += 1;
+            }
+        }
+        !workers.is_empty()
     }
 }
 

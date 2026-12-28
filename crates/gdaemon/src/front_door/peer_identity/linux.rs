@@ -57,7 +57,7 @@ pub(super) fn socket_owners(tuple: AcceptedTuple) -> Option<Vec<u32>> {
 
 /// This daemon's effective user, which decides whose unread processes the scan may pass
 /// over (the shared-host claimant compares real users through `own_uid`).
-fn own_euid() -> u32 {
+pub(super) fn own_euid() -> u32 {
     // SAFETY: geteuid takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -81,7 +81,7 @@ fn failed_read(error: &std::io::Error) -> Holding {
 }
 
 /// The process's effective user: the second field of the `Uid:` line.
-fn effective_uid(pid: u32) -> Option<u32> {
+pub(super) fn effective_uid(pid: u32) -> Option<u32> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     status
         .lines()

@@ -253,8 +253,8 @@ impl DeferredMaterialization for HubDeferredMaterialization {
             let session_id = match self.bound_session(event).await {
                 Ok(Some(session)) => session.id,
                 Ok(None) => return false,
-                Err(error) => {
-                    tracing::warn!(%error, "Deferred help activation read failed");
+                Err(_) => {
+                    tracing::warn!("Deferred help activation read failed");
                     return false;
                 }
             };
@@ -267,8 +267,8 @@ impl DeferredMaterialization for HubDeferredMaterialization {
                     .await
                 })
                 .await;
-            read.unwrap_or_else(|error: SessionVariableError| {
-                tracing::warn!(%error, "Deferred help activation read failed");
+            read.unwrap_or_else(|_: SessionVariableError| {
+                tracing::warn!("Deferred help activation read failed");
                 false
             })
         })
@@ -290,12 +290,12 @@ impl DeferredMaterialization for HubDeferredMaterialization {
         ))
     }
 
-    fn report_activation_error(&self, error: &HandlerError) {
-        tracing::error!(%error, "Deferred session activation failed");
+    fn report_activation_error(&self, _error: &HandlerError) {
+        tracing::error!("Deferred session activation failed");
     }
 
-    fn report_flush_error(&self, error: &PendingContextError) {
-        tracing::error!(%error, "Grok materialization flush failed");
+    fn report_flush_error(&self, _error: &PendingContextError) {
+        tracing::error!("Grok materialization flush failed");
     }
 }
 
@@ -403,8 +403,8 @@ impl HubDeferredMaterialization {
                 .await
             {
                 Ok(()) => agent_instructions::take_staged_effects(&mut startup),
-                Err(HandlerError::Handler { message }) => {
-                    tracing::warn!(error = %message, "Agent instructions refused during activation");
+                Err(HandlerError::Handler { .. }) => {
+                    tracing::warn!("Agent instructions refused during activation");
                     Ok(None)
                 }
                 Err(error) => Err(error),
@@ -419,8 +419,8 @@ impl HubDeferredMaterialization {
             }
         }
         carry_startup_effects(event, &staged)?;
-        if let Err(error) = webhooks.dispatch(&start, &startup).await {
-            tracing::warn!(%error, "Startup webhook dispatch failed");
+        if webhooks.dispatch(&start, &startup).await.is_err() {
+            tracing::warn!("Startup webhook dispatch failed");
         }
         event.metadata.insert(
             "_startup_context".to_owned(),

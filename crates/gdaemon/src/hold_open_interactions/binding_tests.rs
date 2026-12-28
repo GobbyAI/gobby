@@ -18,7 +18,7 @@ use super::{
     ConnectionFrames, ConversationLookup, PendingContext, PendingInteractionStore,
     PendingToolFrames, pending_tool_frame,
 };
-use crate::front_door::hook_execution::lanes::Interactions;
+use crate::front_door::hook_execution::lanes::{HoldAdmission, Interactions};
 use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 
 fn lookup() -> Arc<dyn ConversationLookup> {
@@ -71,7 +71,7 @@ fn hold_tool(interactions: &Arc<NativeInteractions>) -> tokio::task::JoinHandle<
 }
 
 /// The session's pending row, once the held delivery has stored it.
-async fn pending_id(db: &Fixture) -> Result<Uuid> {
+pub(super) async fn pending_id(db: &Fixture) -> Result<Uuid> {
     for _ in 0..200 {
         let row = db
             .admin
@@ -89,7 +89,10 @@ async fn pending_id(db: &Fixture) -> Result<Uuid> {
 }
 
 /// `(kind, provider, tool_name, payload_json, timeout_seconds)` of one row.
-async fn stored(db: &Fixture, id: Uuid) -> Result<(String, String, Option<String>, Value, i32)> {
+pub(super) async fn stored(
+    db: &Fixture,
+    id: Uuid,
+) -> Result<(String, String, Option<String>, Value, i32)> {
     let row = db
         .admin
         .query_one(
@@ -238,9 +241,14 @@ async fn serial_db_pending_count_is_the_stores() -> Result<()> {
 async fn serial_db_terminal_question_is_never_asked() -> Result<()> {
     let db = Fixture::new().await?;
     let interactions = interactions(&db, &Connections::new(false));
+    let admission = HoldAdmission {
+        authority: None,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        write_timeout: Duration::from_secs(5),
+    };
     for hook in [Hook::Permission, Hook::AfterTool] {
         let answer = interactions
-            .terminal_question(SESSION, hook, "call-1", &Map::new())
+            .terminal_question(SESSION, hook, "call-1", &Map::new(), admission)
             .await?;
         assert_eq!(answer, None);
     }

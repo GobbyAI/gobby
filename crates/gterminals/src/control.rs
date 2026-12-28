@@ -1,18 +1,20 @@
 //! Control-socket client: newline-delimited JSON requests and replies, plus
 //! the host event stream that shares the connection after `subscribe_events`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-
-use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::time::{Duration, Instant, sleep_until};
 
 #[path = "control/composer.rs"]
 mod composer;
 pub use composer::ComposerInput;
+#[path = "control/spawn.rs"]
+mod spawn;
+pub use spawn::{SpawnPrepared, SpawnRequest};
+#[path = "control/write.rs"]
+mod write;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_CONTROL_LINE: usize = 2 * 1024 * 1024;
@@ -56,6 +58,10 @@ pub enum ControlError {
     /// The transport accepted zero bytes of the request.
     #[error("control request was not sent: {0}")]
     NotSent(std::io::Error),
+    #[error("host write admission deadline exceeded")]
+    AdmissionTimeout,
+    #[error("host write acknowledgement deadline exceeded")]
+    AckTimeout,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -123,38 +129,6 @@ pub struct Snapshot {
     pub total_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SpawnRequest {
-    pub terminal_id: String,
-    pub spawn_key: String,
-    pub argv: Vec<String>,
-    pub cwd: String,
-    pub env: BTreeMap<String, String>,
-    /// Spawn with exactly `env` on a host that advertises `spawn_clear_env_v1`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub clear_env: bool,
-    pub cols: u16,
-    pub rows: u16,
-    pub commit_deadline_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reservation_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reserve_key: Option<String>,
-}
-
-/// The host's `spawn_prepared` reply: the child exists but is gated until
-/// `spawn_commit`, or killed by `spawn_abort`.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SpawnPrepared {
-    pub host_terminal_id: String,
-    pub terminal_id: String,
-    pub spawn_key: String,
-    pub pgid: i64,
-    pub start_time: f64,
-    pub reservation_id: Option<String>,
-    pub reserve_generation: Option<u64>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteKind {
     Text,
@@ -195,6 +169,12 @@ pub struct WriteRequest {
     pub kind: WriteKind,
     pub data: Vec<u8>,
     pub submit: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WriteLimits {
+    pub admission: Instant,
+    pub acknowledgement: Duration,
 }
 
 /// The `subscribe_events` acknowledgement.
@@ -587,62 +567,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         })
     }
 
-    pub async fn spawn(&mut self, request: &SpawnRequest) -> Result<SpawnPrepared, ControlError> {
-        if request.clear_env
-            && self.host_epoch.is_some()
-            && !self
-                .capabilities
-                .iter()
-                .any(|capability| capability == "spawn_clear_env_v1")
-        {
-            return Err(ControlError::UnsupportedCleanSpawnEnvironment);
-        }
-        let fields = serde_json::to_value(request)
-            .map_err(|err| ControlError::Malformed(err.to_string()))?;
-        let reply = self.mutating("spawn", fields).await?;
-        Ok(SpawnPrepared {
-            host_terminal_id: reply_str(&reply, "host_terminal_id")?,
-            terminal_id: reply_str(&reply, "terminal_id")?,
-            spawn_key: reply_str(&reply, "spawn_key")?,
-            pgid: reply
-                .get("pgid")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| ControlError::Malformed("pgid".into()))?,
-            start_time: reply
-                .get("start_time")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| ControlError::Malformed("start_time".into()))?,
-            reservation_id: reply
-                .get("reservation_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            reserve_generation: reply.get("reserve_generation").and_then(Value::as_u64),
-        })
-    }
-
-    pub async fn spawn_commit(
-        &mut self,
-        terminal_id: &str,
-        spawn_key: &str,
-        commit_deadline_ms: Option<u64>,
-    ) -> Result<(), ControlError> {
-        let mut fields = json!({"terminal_id": terminal_id, "spawn_key": spawn_key});
-        if let Some(deadline) = commit_deadline_ms {
-            fields["commit_deadline_ms"] = json!(deadline);
-        }
-        self.request("spawn_commit", fields).await.map(drop)
-    }
-
-    /// gterm has no abort verb: a prepared child is aborted by killing its
-    /// host terminal, exactly as the Python runtime does.
-    pub async fn spawn_abort(
-        &mut self,
-        prepared: &SpawnPrepared,
-        grace_ms: u64,
-    ) -> Result<(), ControlError> {
-        self.kill(&prepared.host_terminal_id, grace_ms).await
-    }
-
     pub async fn kill(
         &mut self,
         host_terminal_id: &str,
@@ -673,10 +597,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         host_terminal_id: &str,
         grace_ms: u64,
     ) -> Result<bool, ControlError> {
+        self.kill_reporting_with_signal(host_terminal_id, grace_ms, KillSignal::Term)
+            .await
+    }
+
+    pub async fn kill_reporting_with_signal(
+        &mut self,
+        host_terminal_id: &str,
+        grace_ms: u64,
+        signal: KillSignal,
+    ) -> Result<bool, ControlError> {
         let fields = json!({
             "host_terminal_id": host_terminal_id,
             "grace_ms": grace_ms,
-            "signal": KillSignal::Term.as_str(),
+            "signal": signal.as_str(),
         });
         self.mutating("kill", fields)
             .await?
@@ -697,51 +631,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         )
         .await
         .map(drop)
-    }
-
-    pub async fn write(&mut self, request: &WriteRequest) -> Result<Value, ControlError> {
-        let mut fields = json!({
-            "host_terminal_id": request.host_terminal_id,
-            "kind": request.kind.as_str(),
-            "encoding": "utf8-b64",
-            "data": BASE64.encode(&request.data),
-        });
-        if let Some(submit) = request.submit {
-            fields["submit"] = json!(submit);
-        }
-        self.mutating("write", fields).await
-    }
-
-    /// Writes every target's operations in one host request; the reply's
-    /// `results` carries one entry per target.
-    pub async fn write_batch(
-        &mut self,
-        targets: &[WriteBatchTarget],
-    ) -> Result<Value, ControlError> {
-        let targets: Vec<Value> = targets
-            .iter()
-            .map(|target| {
-                let operations: Vec<Value> = target
-                    .operations
-                    .iter()
-                    .map(|operation| {
-                        json!({
-                            "kind": operation.kind.as_str(),
-                            "encoding": "utf8-b64",
-                            "data": BASE64.encode(&operation.data),
-                            "delay_ms": operation.delay_ms,
-                        })
-                    })
-                    .collect();
-                json!({
-                    "recipient_id": target.recipient_id,
-                    "host_terminal_id": target.host_terminal_id,
-                    "operations": operations,
-                })
-            })
-            .collect();
-        self.mutating("write_batch", json!({"targets": targets}))
-            .await
     }
 
     pub async fn reserve_observer(
@@ -825,10 +714,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         }
     }
 
-    async fn mutating(&mut self, method: &str, mut fields: Value) -> Result<Value, ControlError> {
+    async fn mutating(&mut self, method: &str, fields: Value) -> Result<Value, ControlError> {
+        self.mutate_with_limits(method, fields, None).await
+    }
+
+    async fn mutate_with_limits(
+        &mut self,
+        method: &str,
+        mut fields: Value,
+        limits: Option<WriteLimits>,
+    ) -> Result<Value, ControlError> {
+        if self.host_epoch.is_none() {
+            return Err(ControlError::NotAuthenticated);
+        }
         let seq = self.next_seq;
         fields["operation_seq"] = json!(seq);
-        let result = self.request(method, fields).await;
+        let result = self.roundtrip_with_limits(method, fields, limits).await;
         let consumed = match &result {
             Ok(_) => true,
             Err(ControlError::Host { error, .. }) => {
@@ -849,7 +750,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         self.roundtrip(method, fields).await
     }
 
-    async fn roundtrip(&mut self, method: &str, mut fields: Value) -> Result<Value, ControlError> {
+    async fn roundtrip(&mut self, method: &str, fields: Value) -> Result<Value, ControlError> {
+        self.roundtrip_with_limits(method, fields, None).await
+    }
+
+    async fn roundtrip_with_limits(
+        &mut self,
+        method: &str,
+        mut fields: Value,
+        limits: Option<WriteLimits>,
+    ) -> Result<Value, ControlError> {
         let id = self.next_id.to_string();
         self.next_id += 1;
         let object = fields
@@ -863,15 +773,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         if line.len() > MAX_CONTROL_LINE {
             return Err(ControlError::RequestTooLarge);
         }
-        // write_all_buf advances the slice after each successful write, even if a later write fails.
-        let mut remaining = line.as_slice();
-        if let Err(error) = self.stream.write_all_buf(&mut remaining).await {
-            return Err(if remaining.len() == line.len() {
-                ControlError::NotSent(error)
-            } else {
-                ControlError::Io(error)
-            });
+        let first_write = self.stream.write(&line);
+        let accepted = match limits {
+            Some(limits) => tokio::select! {
+                biased;
+                () = sleep_until(limits.admission) => return Err(ControlError::AdmissionTimeout),
+                result = first_write => result,
+            },
+            None => first_write.await,
         }
+        .map_err(ControlError::NotSent)?;
+        if accepted == 0 {
+            return Err(ControlError::NotSent(std::io::ErrorKind::WriteZero.into()));
+        }
+
+        let finish = self.finish_roundtrip(&id, &line[accepted..], limits.is_some());
+        match limits {
+            Some(limits) => tokio::select! {
+                biased;
+                () = sleep_until(Instant::now() + limits.acknowledgement) => Err(ControlError::AckTimeout),
+                result = finish => result,
+            },
+            None => finish.await,
+        }
+    }
+
+    async fn finish_roundtrip(
+        &mut self,
+        id: &str,
+        remaining: &[u8],
+        bounded_write: bool,
+    ) -> Result<Value, ControlError> {
+        self.stream.write_all(remaining).await?;
         self.stream.flush().await?;
         loop {
             let reply = self.read_line().await?;
@@ -880,16 +813,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
                 continue;
             }
             match reply.get("id") {
-                Some(Value::String(actual)) if *actual == id => {}
+                Some(Value::String(actual)) if actual == id => {}
                 Some(actual) => {
                     return Err(ControlError::UnexpectedResponseId {
-                        expected: id,
-                        actual: actual.to_string(),
+                        expected: id.into(),
+                        actual: if bounded_write {
+                            "unexpected".into()
+                        } else {
+                            actual.to_string()
+                        },
                     });
                 }
                 // gterm sends id-less errors only for unparseable lines.
                 None => {
-                    raise_for_reply(&reply)?;
+                    if !bounded_write {
+                        raise_for_reply(&reply)?;
+                    }
                     return Err(ControlError::Malformed("reply without id".into()));
                 }
             }

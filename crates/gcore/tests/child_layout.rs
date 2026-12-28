@@ -15,7 +15,7 @@ fn source(relative: &str) -> Option<String> {
 }
 
 /// The production line budgets of `plan.md` (S13-CHILDTREE), each below the 1,000-line ceiling.
-const BUDGETS: [(&str, usize); 10] = [
+const BUDGETS: [(&str, usize); 12] = [
     ("gcore/src/child.rs", 300),
     ("gcore/src/child/env.rs", 300),
     ("gcore/src/child/watchdog.rs", 350),
@@ -23,8 +23,10 @@ const BUDGETS: [(&str, usize); 10] = [
     ("gcore/src/child/windows.rs", 850),
     ("gcore/src/child/windows_spawn.rs", 550),
     ("gcore/src/child/run.rs", 450),
+    ("gcore/src/child/run/blocking.rs", 150),
     ("gcore/src/child/cleanup.rs", 300),
     ("gcore/src/child/staged.rs", 200),
+    ("gcore/src/child/staged/feed.rs", 50),
     ("gcore/src/child/staged/tap.rs", 100),
 ];
 

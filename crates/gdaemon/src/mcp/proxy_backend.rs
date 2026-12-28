@@ -226,8 +226,6 @@ fn read_reply(sent: &ProxyCall<'_>, body: Value, held: CallReply) -> Result<Prox
         tracing::warn!(
             server = %call.server,
             tool = %call.tool,
-            replied_server = ?body.get("server_name"),
-            replied_tool = ?body.get("tool_name"),
             "dispatch identity mismatch: the endpoint dispatched another call than the decided one"
         );
         return Ok(Proxied::Answered(json!({

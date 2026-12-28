@@ -127,8 +127,8 @@ impl SessionCookieVerifier {
         match self.user_for_hash(&token_hash(token)).await {
             Ok(Some(user_id)) => Admission::Admitted(Caller::Browser { user_id }),
             Ok(None) => session_invalid(),
-            Err(error) => {
-                tracing::warn!(error = %error, "session cookie lookup failed");
+            Err(_) => {
+                tracing::warn!("session cookie lookup failed");
                 lookup_unavailable()
             }
         }

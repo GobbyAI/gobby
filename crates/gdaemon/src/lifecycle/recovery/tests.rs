@@ -3243,6 +3243,38 @@ async fn once_per_process_step_runs_again_after_the_lease_is_released() {
 }
 
 #[tokio::test]
+async fn subscriber_recovery_runs_again_after_standby_and_terminal_restart() {
+    for (exit, once_calls) in [
+        (SupervisorExit::Standby, 2),
+        (SupervisorExit::RestartTerminals, 1),
+    ] {
+        let lifetimes = Lifetimes::new(&[(PRE_SPAWN, ONCE, DONE)]);
+        lifetimes.clean_attempt().await;
+        lifetimes.end_lifetime(exit);
+
+        // Existing and Composed terminal rows both use the same startup recovery op. A reply
+        // of two represents acknowledgement of both rows by the replacement worker.
+        let (replacement, result) = lifetimes.attempt([(COMPLETION, count(2))]).await;
+        assert_eq!(
+            result.ok(),
+            Some(OrderReport { failed: vec![] }),
+            "{exit:?}"
+        );
+        let sent = ops(&replacement);
+        assert_eq!(
+            sent.iter().filter(|op| *op == COMPLETION).count(),
+            1,
+            "{exit:?}"
+        );
+        assert!(matches!(
+            (sent.iter().position(|op| op == CLASSIFY), sent.iter().position(|op| op == COMPLETION)),
+            (Some(barrier), Some(completion)) if barrier < completion
+        ));
+        assert_eq!(lifetimes.calls(PRE_SPAWN), once_calls, "{exit:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_spawn_after_the_lease_is_released_drains_with_the_phase_end() {
     // A lifetime that ended before any child spawned.
     let lifetimes = Lifetimes::new(&[]);

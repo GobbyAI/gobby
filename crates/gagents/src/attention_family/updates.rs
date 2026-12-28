@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use axum::body::{Body, to_bytes};
@@ -6,12 +6,16 @@ use axum::http::request::Parts;
 use axum::http::{Method, Response, StatusCode};
 use gobby_core::admission::{self, Admission, Caller, Refusal};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::route_family::{Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::json_response;
-use crate::attention::{AttentionEpisodeResult, AttentionState, AttentionStore, AttentionSubject};
+use crate::attention::{
+    AttentionEpisodeResult, AttentionState, AttentionStore, AttentionSubject, metadata_text,
+    metadata_ttl,
+};
 use crate::host::{
     AttentionAnswer, AttentionHost, AttentionKey, ResponseTargetError, ResponseWrite,
 };
@@ -74,22 +78,31 @@ impl UpdateRoute {
     }
 }
 
-#[derive(Default)]
+/// One answer at a time for each entry.
 pub(super) struct AttentionUpdates {
-    pub(super) host: Option<Arc<dyn AttentionHost>>,
-    entries: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    entries: Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>,
 }
 
 impl AttentionUpdates {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
     pub(super) async fn serve(
         &self,
         store: Option<&Arc<AttentionStore>>,
+        host: Option<&Arc<dyn AttentionHost>>,
         route: UpdateRoute,
         raw_entry: &str,
         parts: &Parts,
         body: Body,
     ) -> Reply {
-        match self.update(store, route, raw_entry, parts, body).await {
+        match self
+            .update(store, host, route, raw_entry, parts, body)
+            .await
+        {
             Ok(reply) => reply,
             Err(refusal) => refusal.into_response(),
         }
@@ -98,6 +111,7 @@ impl AttentionUpdates {
     async fn update(
         &self,
         store: Option<&Arc<AttentionStore>>,
+        host: Option<&Arc<dyn AttentionHost>>,
         route: UpdateRoute,
         raw_entry: &str,
         parts: &Parts,
@@ -146,7 +160,7 @@ impl AttentionUpdates {
                 let guard = self.lock_entry(&entry).await;
                 let store = Arc::clone(store);
                 let caller = caller.clone();
-                let host = self.host.clone();
+                let host = host.cloned();
                 let probe = ResponseProbe {
                     entry,
                     subject,
@@ -154,11 +168,12 @@ impl AttentionUpdates {
                     fingerprint: fingerprint.to_owned(),
                     answer,
                 };
-                // Accepted work keeps the entry guard if the HTTP requester disconnects.
-                tokio::spawn(async move {
+                // Accepted work keeps the entry guard if the HTTP requester disconnects, and the
+                // lease it was admitted under.
+                tokio::spawn(FenceCapture::carry(async move {
                     let _guard = guard;
                     respond(&store, host.as_deref(), &caller, probe).await
-                })
+                }))
                 .await
                 .map_err(|_| unavailable())?
             }
@@ -235,11 +250,11 @@ impl<'a> Update<'a> {
             UpdateRoute::Metadata if body.len() == 2 => Ok(Self::Metadata {
                 text: body
                     .get("text")
-                    .filter(|text| text.is_string())
+                    .filter(|text| metadata_text(text).is_ok())
                     .ok_or_else(|| invalid("text"))?,
                 ttl_ms: body
                     .get("ttl_ms")
-                    .filter(|ttl| ttl.is_u64())
+                    .filter(|ttl| metadata_ttl(ttl).is_ok())
                     .ok_or_else(|| invalid("ttl_ms"))?,
             }),
             UpdateRoute::Seen if body.len() == 1 => {
@@ -376,7 +391,12 @@ async fn respond(
 
     let action_key = format!("attention-respond:{attention_id}");
     let outcome = terminal.write(&action_key, &fingerprint, &answer).await;
-    if remote && !matches!(&outcome, ResponseWrite::Refused { .. }) {
+    if remote
+        && matches!(
+            &outcome,
+            ResponseWrite::Delivered | ResponseWrite::Indeterminate
+        )
+    {
         let cleared = store.clear_response_episode(subject, &current).await;
         if !matches!(cleared, Ok(AttentionEpisodeResult::Applied)) {
             return Err(injection_indeterminate());
@@ -387,6 +407,7 @@ async fn respond(
     }
     match outcome {
         ResponseWrite::Delivered => Ok(success("accepted", &entry)),
+        ResponseWrite::Unavailable => Err(unavailable()),
         ResponseWrite::Indeterminate => Err(injection_indeterminate()),
         ResponseWrite::Refused {
             node_code: Some(code),

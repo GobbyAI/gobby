@@ -145,7 +145,7 @@ impl BackendSupervisor {
                 _ = shutdown_signal(shutdown) => break Some(StartInterrupt::Signal),
                 beaten = pulse.next() => {
                     if let Err(error) = beaten {
-                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                        tracing::warn!(target: "gobby.lifecycle", class = %crate::lease::failure_class(&error), "backend lease lost");
                         break Some(StartInterrupt::LeaseLost);
                     }
                 }
@@ -229,22 +229,14 @@ impl BackendSupervisor {
         let order = if let WorkerHandshake::Ready(_) = handshake {
             self.initialize_worker(&mut channel, session, progress)
                 .await?;
-            run_worker_start(
-                &mut channel,
-                session,
-                if self.recovery_driver().is_some() {
-                    self.service_order
-                } else {
-                    self.service_list()
-                },
-                self.lifespan_list(),
-                self.recovery_driver(),
-                &**progress,
-                // The marker found before this spawn is cleared once its listener is bound.
-                &|| at_spawn.clear_at_bind(),
-            )
+            if let Some(focus) = &self.terminal_focus {
+                focus.restore(&mut channel, session).await?;
+            }
+            // The marker found before this spawn is cleared once its listener is bound.
+            self.start_services(&mut channel, session, progress, &|| {
+                at_spawn.clear_at_bind()
+            })
             .await?
-            .order
         } else {
             None
         };
@@ -252,6 +244,32 @@ impl BackendSupervisor {
             return Err(WorkerStartError::from_fence("worker_start", fence));
         }
         Ok(order)
+    }
+
+    pub(crate) async fn start_services<C: WorkerChannel>(
+        &self,
+        channel: &mut C,
+        session: &mut WorkerSession,
+        progress: &StartupProgress,
+        on_bound: &(dyn Fn() + Sync),
+    ) -> Result<Option<OrderReport>, WorkerStartError> {
+        let driver = self.recovery_driver();
+        let list = if driver.is_some() {
+            self.service_order
+        } else {
+            self.service_list()
+        };
+        Ok(run_worker_start(
+            channel,
+            session,
+            list,
+            self.lifespan_list(),
+            driver,
+            progress,
+            on_bound,
+        )
+        .await?
+        .order)
     }
 
     pub(super) async fn supervise_handshake(
@@ -317,6 +335,10 @@ impl BackendSupervisor {
                             let deadline = Instant::now() + NOTICE;
                             match back_notices {
                                 BackNotices::Worker => {
+                                    let ops = match driver.serve_pool() {
+                                        Some(pool) => ops.under_lease(&pool),
+                                        None => ops,
+                                    };
                                     WorkerNotices::new(ops).send(Notice::Back, deadline).await
                                 }
                                 BackNotices::Mailbox { pool, machine_id } => {
@@ -420,7 +442,7 @@ impl BackendSupervisor {
                 () = async { drop(started.wait_for(|started| !*started).await) } => return Ok(None),
                 beaten = pulse.next() => {
                     if let Err(error) = beaten {
-                        tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                        tracing::warn!(target: "gobby.lifecycle", class = %crate::lease::failure_class(&error), "backend lease lost");
                         return Err(());
                     }
                 }

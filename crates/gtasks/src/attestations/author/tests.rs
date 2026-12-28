@@ -15,7 +15,7 @@ use crate::commits::test_support::{FOREIGN_PROJECT, PROJECT, ROOT, with_database
 pub(in crate::attestations) const AUTHOR_SESSION: &str = "40000000-0000-4000-8000-000000000011";
 pub(in crate::attestations) const OTHER_SESSION: &str = "40000000-0000-4000-8000-000000000012";
 const UNREGISTERED_SESSION: &str = "40000000-0000-4000-8000-0000000000ee";
-const MACHINE: &str = "30000000-0000-4000-8000-000000000011";
+pub(in crate::attestations) const MACHINE: &str = "30000000-0000-4000-8000-000000000011";
 const REGISTERED: &str = "attestation author must be a registered session in this project";
 const NO_DEFINITION: &str = "attestation author requires an enabled installed definition";
 const AUTHORSHIP: &str = "synthetic-closure rule: this session already recorded review on \
@@ -42,6 +42,7 @@ pub(in crate::attestations) struct FixturePolicy {
     pub(in crate::attestations) erring: bool,
     /// The task scope every evidence grant declares; null declares none.
     pub(in crate::attestations) scope: Value,
+    pub(in crate::attestations) claim_recipient: Option<&'static str>,
     pub(in crate::attestations) requests: Mutex<Vec<(Value, Vec<Value>)>>,
     pub(in crate::attestations) judged: Mutex<Vec<Value>>,
 }
@@ -53,6 +54,16 @@ impl FixturePolicy {
 }
 
 impl AdmissionPolicy for FixturePolicy {
+    fn claim_handoff(
+        &self,
+        _definition: &Value,
+        _rules: &[Value],
+        _task: &Value,
+        _evidence: &Evidence<'_>,
+    ) -> Result<Option<String>, PolicyError> {
+        Ok(self.claim_recipient.map(str::to_owned))
+    }
+
     fn definition_capabilities(&self, definition: &Value) -> Option<Vec<String>> {
         self.judged
             .lock()

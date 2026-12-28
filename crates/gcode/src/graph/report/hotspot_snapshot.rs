@@ -280,8 +280,10 @@ fn refresh_snapshot(client: &mut GraphClient, ctx: &Context) -> anyhow::Result<(
         return Ok(());
     }
     let nonce = snapshot_nonce();
+    ctx.admit_index_effect()?;
     reserve_snapshot(client, &ctx.project_id, &namespaces, &nonce)?;
     let hotspots = load_stored_hotspot_inputs(client, &namespaces, DEFAULT_TOP_LIMIT)?;
+    ctx.admit_index_effect()?;
     commit_snapshot(client, &ctx.project_id, &digest, &nonce, &hotspots)
 }
 

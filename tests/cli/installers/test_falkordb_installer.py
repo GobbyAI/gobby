@@ -104,10 +104,13 @@ class TestDockerComposeFalkorDB:
         assert "gobby_neo4j_logs" not in volumes
 
     def test_falkordb_service_has_profile_ports_auth_and_browser(self, repo_root: Path) -> None:
+        from gobby.cli.hub_backup._verify import FALKORDB_VERIFY_IMAGE
+
         data = _read_compose_services(repo_root)
         falkordb = data["services"]["falkordb"]
 
-        assert falkordb["image"] == "falkordb/falkordb:latest"
+        assert falkordb["image"].startswith("falkordb/falkordb:6.4.0-redis@sha256:")
+        assert falkordb["image"] == FALKORDB_VERIFY_IMAGE
         assert "falkordb" in falkordb["profiles"]
         assert "all" in falkordb["profiles"]
         assert (

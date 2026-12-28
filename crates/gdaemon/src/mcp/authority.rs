@@ -295,6 +295,14 @@ impl EffectAuthority {
         }
     }
 
+    /// The machine bound to the verified session or agent credential.
+    pub(super) fn verified_machine(&self) -> Option<String> {
+        match &self.0 {
+            Kind::Agent { machine_id, .. } => Some(machine_id.clone()),
+            _ => None,
+        }
+    }
+
     /// The verified caller a Native handler running under this authority is given.
     pub fn tool_caller(&self) -> ToolCaller {
         match &self.0 {

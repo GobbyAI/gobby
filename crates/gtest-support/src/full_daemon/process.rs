@@ -163,20 +163,42 @@ pub const NAME_COLUMN: &str = "comm";
 const WATCHDOG_SCRIPT: &str = r#"trap '' INT TERM HUP
 read -r line
 if [ "$line" = stop ]; then exit 0; fi
+export LC_ALL=C
+valid_id() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$1" -gt 1 ] && [ "$1" -ne "$$" ]
+}
+signal_group() {
+  if ! valid_id "$2"; then
+    printf 'watchdog: invalid group %s\n' "$2" >&2
+    return
+  fi
+  # A signal option already delimits the negative PGID for both dash and BSD sh.
+  if ! error=$(kill "-$1" "-$2" 2>&1); then
+    case "$error" in
+      *'No such process') ;;
+      *) printf 'watchdog: SIG%s to group %s failed: %s\n' "$1" "$2" "$error" >&2 ;;
+    esac
+  fi
+}
+if ! valid_id "$1"; then
+  printf 'watchdog: invalid daemon group %s\n' "$1" >&2
+  exit 1
+fi
 namecol=$3
 workers() { ps -A -o pid= -o ppid= -o pgid= 2>/dev/null | awk -v d="$1" '$2 == d && $1 == $3 { print $1 }'; }
 host_name() { ps -o "$namecol"= -p "$1" 2>/dev/null | tr -d ' \t'; }
 host=$(cat "$2" 2>/dev/null)
-case "$host" in ''|*[!0-9]*) host= ;; esac
+if ! valid_id "$host"; then host=; fi
 found=$(workers "$1")
-kill -TERM -- -"$1" 2>/dev/null
-for w in $found; do kill -TERM -- -"$w" 2>/dev/null; done
+signal_group TERM "$1"
+for w in $found; do signal_group TERM "$w"; done
 if [ -n "$host" ]; then
   case "$(host_name "$host")" in gterm|gterm-*) kill -TERM "$host" 2>/dev/null ;; esac
 fi
 sleep 2
-kill -KILL -- -"$1" 2>/dev/null
-for w in $found; do kill -KILL -- -"$w" 2>/dev/null; done
+signal_group KILL "$1"
+for w in $found; do signal_group KILL "$w"; done
 if [ -n "$host" ]; then
   case "$(host_name "$host")" in gterm|gterm-*) kill -KILL "$host" 2>/dev/null ;; esac
 fi
@@ -197,9 +219,24 @@ pub struct GroupWatch {
 impl GroupWatch {
     /// Starts the watchdog for the process group led by `group` (gdaemon, which was spawned with
     /// `process_group(0)`), and for the gterm host whose pid `host_pid_file` names.
-    pub fn start(group: u32, host_pid_file: &std::path::Path) -> Result<Self, FullDaemonError> {
+    pub fn start(
+        group: u32,
+        host_pid_file: &std::path::Path,
+        log_path: &std::path::Path,
+    ) -> Result<Self, FullDaemonError> {
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
+        if group <= 1 {
+            return Err(FullDaemonError::Io(format!(
+                "invalid daemon group: {group}"
+            )));
+        }
+        // The watchdog can outlive the test process. It must not retain nextest's output pipe.
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .map_err(|error| FullDaemonError::Io(format!("open watchdog log: {error}")))?;
         let child = Command::new("/bin/sh")
             .arg("-c")
             .arg(WATCHDOG_SCRIPT)
@@ -209,7 +246,7 @@ impl GroupWatch {
             .arg(NAME_COLUMN)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(log))
             .process_group(0)
             .spawn()
             .map_err(|error| {
@@ -246,7 +283,11 @@ pub struct GroupWatch;
 #[cfg(windows)]
 impl GroupWatch {
     /// Refuses on Windows: the kill-safe teardown needs a process group, which plain std lacks.
-    pub fn start(_group: u32, _host_pid_file: &std::path::Path) -> Result<Self, FullDaemonError> {
+    pub fn start(
+        _group: u32,
+        _host_pid_file: &std::path::Path,
+        _log_path: &std::path::Path,
+    ) -> Result<Self, FullDaemonError> {
         Err(FullDaemonError::Unsupported(
             "the kill-safe teardown watchdog needs a process group, which plain std lacks on Windows".into(),
         ))
@@ -334,6 +375,80 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn watchdog_refuses_reserved_groups() {
+        let dir = tempfile::tempdir().expect("watchdog fixture directory");
+        let host = dir.path().join("host.pid");
+        let log = dir.path().join("watchdog.stderr");
+        assert!(GroupWatch::start(0, &host, &log).is_err());
+        assert!(GroupWatch::start(1, &host, &log).is_err());
+    }
+
+    #[test]
+    fn watchdog_clean_stop_leaves_the_group_alive() {
+        let dir = tempfile::tempdir().expect("watchdog fixture directory");
+        let mut sleeper = Sleeper::start();
+        let mut watch = GroupWatch::start(
+            sleeper.pid(),
+            &dir.path().join("host.pid"),
+            &dir.path().join("watchdog.stderr"),
+        )
+        .expect("start the watchdog");
+        watch.stop();
+        assert!(sleeper.running(), "stop must not signal the owned group");
+    }
+
+    #[test]
+    fn watchdog_sends_term_and_escalates_to_kill() {
+        // test-quality: allow SLEEP_IN_TEST -- polls briefly for the owned leaders to exit
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::ExitStatusExt;
+
+        use nix::libc;
+
+        let dir = tempfile::tempdir().expect("watchdog fixture directory");
+        let host = dir.path().join("host.pid");
+        let log = dir.path().join("watchdog.stderr");
+        let mut normal = Sleeper::start();
+        let mut stubborn = Sleeper(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; echo ready; exec sleep 600"])
+                .process_group(0)
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn a TERM-ignoring group"),
+        );
+        let mut ready = String::new();
+        BufReader::new(stubborn.0.stdout.take().expect("readiness pipe"))
+            .read_line(&mut ready)
+            .expect("read readiness");
+        assert_eq!(ready.trim(), "ready");
+
+        let mut watchers = [normal.pid(), stubborn.pid()].map(|group| {
+            let mut watch = GroupWatch::start(group, &host, &log).expect("start watchdog");
+            let mut child = watch.child.take().expect("watchdog child");
+            drop(child.stdin.take());
+            child
+        });
+        for watcher in &mut watchers {
+            assert!(watcher.wait().expect("reap watchdog").success());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        for (sleeper, expected) in [(&mut normal, libc::SIGTERM), (&mut stubborn, libc::SIGKILL)] {
+            loop {
+                if let Some(status) = sleeper.0.try_wait().expect("inspect group leader") {
+                    assert_eq!(status.signal(), Some(expected));
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "watchdog missed its owned group"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 

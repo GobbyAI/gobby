@@ -6,10 +6,12 @@ use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::attachment_send::operator::OperatorIdentity;
 use crate::inbound::files::StoredInboundAttachment;
 use crate::inbound::{InboundIdentity, OperatorQuestionClaim, insert_with_attachments};
 use crate::inbound_access::allowed_senders;
 use crate::model::{ChannelConfig, CommsIdentity, CommsMessage, Direction, without_sink_metadata};
+use crate::telegram_actions::StoredAttachment;
 
 /// The filters and page of a message list, as Python's `list_messages` takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +76,8 @@ pub async fn channel_id_by_name(pool: &Pool, name: &str) -> Result<Option<Uuid>,
     Ok(row.map(|row| row.try_get("id")).transpose()?)
 }
 
-const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
+/// The columns [`channel`] reads.
+pub const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
 
 /// Bind the first Telegram sender without replacing another writer's channel settings.
 pub async fn bind_first_sender(
@@ -133,7 +136,20 @@ pub async fn list_channels(
     rows.iter().map(channel).collect()
 }
 
-fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
+/// The channel `id` as `tx` sees it. With `hold`, nobody changes the row until `tx` ends.
+pub(crate) async fn channel_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    hold: bool,
+) -> Result<Option<ChannelConfig>, StoreError> {
+    let lock = if hold { " FOR SHARE" } else { "" };
+    let statement = format!("SELECT {CHANNEL_COLUMNS} FROM comms_channels WHERE id = $1{lock}");
+    let row = tx.query_opt(&statement, &[&id]).await?;
+    row.as_ref().map(channel).transpose()
+}
+
+/// The channel of a row with [`CHANNEL_COLUMNS`].
+pub fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
     let config: Value = row.try_get("config_json")?;
     Ok(ChannelConfig {
         id: row.try_get("id")?,
@@ -163,6 +179,32 @@ pub async fn identity_id_by_external(
         )
         .await?;
     Ok(row.map(|row| row.try_get("id")).transpose()?)
+}
+
+/// The linked identity and metadata used to find the enrolled operator's DM.
+pub async fn operator_identity(
+    pool: &Pool,
+    channel_id: Uuid,
+    external_user_id: &str,
+) -> Result<Option<OperatorIdentity>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(
+            "SELECT id, metadata_json FROM comms_identities \
+             WHERE channel_id = $1 AND external_user_id = $2",
+            &[&channel_id, &external_user_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let Value::Object(metadata) = row.try_get("metadata_json")? else {
+        return Ok(None);
+    };
+    Ok(Some(OperatorIdentity {
+        id: row.try_get("id")?,
+        metadata,
+    }))
 }
 
 /// The identities on `channel_id`, or every identity, in no stated order: Python's
@@ -362,7 +404,7 @@ pub async fn list_messages(
     rows.iter().map(message).collect()
 }
 
-fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
+pub(crate) fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
     let direction = match row.try_get::<_, &str>("direction")? {
         "inbound" => Direction::Inbound,
         "outbound" => Direction::Outbound,
@@ -386,7 +428,7 @@ fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
 }
 
 /// The `comms_messages` columns [`message`] reads, as Python's `SELECT *` returns them.
-const MESSAGE_COLUMNS: &str = "id, channel_id, identity_id, direction, content, content_type, \
+pub(crate) const MESSAGE_COLUMNS: &str = "id, channel_id, identity_id, direction, content, content_type, \
      platform_message_id, platform_thread_id, session_id, status, error, metadata_json, created_at";
 
 /// The stored message with this id (Python's `get_message`,
@@ -435,6 +477,53 @@ pub async fn recover_operator_messages(
     .await
 }
 
+/// The waiting rows of the channel whose mailbox delivery committed before they were settled.
+/// Their wakes may still be owed, and [`recover_operator_messages`] settles them.
+pub async fn unsettled_operator_deliveries(
+    pool: &Pool,
+    channel_id: Uuid,
+) -> Result<Vec<Uuid>, StoreError> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT msg.id FROM comms_messages AS msg
+             JOIN inter_session_messages AS mailbox ON mailbox.id = msg.id
+             WHERE msg.channel_id = $1 AND mailbox.message_type = 'telegram_message'
+               AND msg.metadata_json @> '{\"operator_pending\":true}'::jsonb
+             ORDER BY msg.created_at, msg.id",
+            &[&channel_id],
+        )
+        .await?;
+    rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
+}
+
+/// The stored files of a message on this machine, oldest first.
+pub async fn message_attachments(
+    pool: &Pool,
+    machine_id: Uuid,
+    message_id: Uuid,
+) -> Result<Vec<StoredAttachment>, StoreError> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT filename, content_type, local_path FROM comms_attachments
+             WHERE message_id = $1 AND machine_id = $2 ORDER BY created_at",
+            &[&message_id, &machine_id],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(StoredAttachment {
+                filename: row.try_get(0)?,
+                content_type: row.try_get(1)?,
+                local_path: row.try_get(2)?,
+            })
+        })
+        .collect()
+}
+
 /// Completes an operator row against its effective session.
 pub async fn complete_operator_message(
     pool: &Pool,
@@ -473,6 +562,49 @@ pub async fn claim_operator_question(
             )
             .await?;
         Ok(written == 1)
+    })
+    .await
+}
+
+/// Marks the waiting row `message_id` with the offline notice of its conversation. `false`
+/// when the row no longer waits, or a waiting row of the conversation already has the mark.
+///
+/// The channel row serializes the claims: two of them may name different rows, which the
+/// update's own row locks would not order.
+pub async fn claim_offline_notice(
+    pool: &Pool,
+    channel_id: Uuid,
+    conversation_id: &str,
+    message_id: Uuid,
+) -> Result<bool, StoreError> {
+    pool.transaction(None, async |tx| {
+        tx.execute(
+            "SELECT 1 FROM comms_channels WHERE id = $1 FOR NO KEY UPDATE",
+            &[&channel_id],
+        )
+        .await?;
+        // The conversation of a row is `telegram_actions::conversation_key`.
+        let marked = tx
+            .execute(
+                "UPDATE comms_messages AS msg
+                 SET metadata_json = msg.metadata_json || '{\"offline_notice\":true}'::jsonb
+                 WHERE msg.id = $1 AND msg.channel_id = $2 AND msg.direction = 'inbound'
+                   AND msg.metadata_json @> '{\"operator_pending\":true}'::jsonb
+                   AND NOT msg.metadata_json ? 'offline_notice'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM comms_messages AS other
+                     WHERE other.channel_id = $2 AND other.direction = 'inbound'
+                       AND other.metadata_json @> '{\"operator_pending\":true}'::jsonb
+                       AND other.metadata_json ? 'offline_notice'
+                       AND COALESCE(
+                         NULLIF(other.metadata_json->>'conversation_id', ''),
+                         'dm:' || (other.metadata_json->>'chat_id')
+                       ) = $3
+                   )",
+                &[&message_id, &channel_id, &conversation_id],
+            )
+            .await?;
+        Ok(marked == 1)
     })
     .await
 }

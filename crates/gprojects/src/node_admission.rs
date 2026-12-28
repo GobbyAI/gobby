@@ -86,6 +86,13 @@ pub fn operation(id: &str) -> Option<&'static NodeOperation> {
     NODE_ADMISSION_OPERATIONS.iter().find(|op| op.id == id)
 }
 
+/// The admitted node operations that may receive a registered checkout root.
+pub fn checkout_read(path: &str) -> Option<&'static NodeOperation> {
+    NODE_ADMISSION_OPERATIONS
+        .iter()
+        .find(|op| op.path == path && matches!(op.id, "files.tree" | "files.read" | "files.image"))
+}
+
 /// How long the checker waits for the hub's answer before it refuses.
 pub const HUB_TIMEOUT: Duration = Duration::from_secs(10);
 

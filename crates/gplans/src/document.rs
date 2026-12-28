@@ -12,6 +12,9 @@ pub use manifest::{
     PlanManifestInvariantError, PlanManifestInvariantErrorKind, collect_draft_manifest,
     validate_manifest_invariants,
 };
+pub(crate) use manifest::{
+    is_expansion_category, is_implementation_domain, is_normalized_task_type,
+};
 
 use std::{collections::HashSet, path::Path, sync::LazyLock};
 

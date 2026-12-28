@@ -2,7 +2,11 @@
 
 use super::terminal_effects;
 use crate::family_start::ProcessFamilies;
+use crate::lifecycle::worker_channel::WorkerLink;
+use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
+use gobby_agents::terminal_turn_observer::{ObservedTerminalSession, observer_channel};
+use gobby_agents::turn::DatabaseTurnReducer;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::Pool;
 use gobby_terminals::control::Snapshot;
@@ -18,6 +22,9 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
+// Ownership switches only when the terminal observer activation is landed.
+const TERMINAL_TURN_OBSERVER_ACTIVE: bool = false;
+
 /// Whether this daemon serves the terminal WebSocket family beside Python's host owner.
 pub(super) fn serves_terminal_ws(families: &ProcessFamilies, mode: SupervisorMode) -> bool {
     mode != SupervisorMode::Owner
@@ -30,29 +37,75 @@ pub(super) fn serves_terminal_ws(families: &ProcessFamilies, mode: SupervisorMod
 pub(super) fn bind_terminal_ws(
     families: &ProcessFamilies,
     host: Option<HostAttach>,
+    turn_authority: Option<(Arc<Pool>, Uuid)>,
 ) -> Option<Arc<TerminalHandle>> {
     let handle = families.ctx.extension::<TerminalHandle>()?;
     let pool = families.ctx.serve_pool()?;
     let ops = families.ctx.extension::<WorkerOps>();
-    handle.bind(TerminalLease::new(Arc::new(TerminalWsEffects {
-        pool,
-        host,
-        ops,
-    })));
+    let effects = Arc::new(TerminalWsEffects { pool, host, ops });
+    let lease = if TERMINAL_TURN_OBSERVER_ACTIVE && let Some((pool, machine)) = turn_authority {
+        let lookup_pool = Arc::clone(&pool);
+        let (observer, consume) = observer_channel(
+            Arc::new(move |terminal| {
+                let pool = Arc::clone(&lookup_pool);
+                Box::pin(async move { observe_bound_session(&pool, machine, terminal).await })
+            }),
+            Arc::new(DatabaseTurnReducer::new(
+                pool,
+                gobby_sessions::status_sink(&families.ctx),
+            )),
+        );
+        TerminalLease::with_turn_observer(effects, Arc::new(observer), tokio::spawn(consume))
+    } else {
+        TerminalLease::new(effects)
+    };
+    handle.bind(lease);
     Some(handle)
+}
+
+async fn observe_bound_session(
+    pool: &Pool,
+    machine: Uuid,
+    terminal_id: Uuid,
+) -> Option<ObservedTerminalSession> {
+    pool.read_snapshot(async |tx| -> anyhow::Result<_> {
+        let Some(terminal) = repository::get(tx, terminal_id).await? else {
+            return Ok(None);
+        };
+        if terminal.machine_id != machine || terminal.state != repository::State::Live {
+            return Ok(None);
+        }
+        let Some(session_id) = terminal.session_id else {
+            return Ok(None);
+        };
+        let Some(session) = gobby_sessions::store::session_row(tx, session_id).await? else {
+            return Ok(None);
+        };
+        if session.machine_id != machine || session.project_id != terminal.project_id {
+            return Ok(None);
+        }
+        Ok(Some(ObservedTerminalSession {
+            session_id,
+            source: session.source,
+            active: session.status.as_deref() == Some("active"),
+        }))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// `ATTACH_HISTORY_LINES` in Python's `config/terminals.py`.
 pub(super) const ATTACH_HISTORY_LINES: usize = 500;
 
-pub(super) struct TerminalWsEffects {
+pub(super) struct TerminalWsEffects<C = WorkerLink> {
     pub(super) pool: Arc<Pool>,
     /// Absent when the terminal host is disabled.
     pub(super) host: Option<HostAttach>,
-    pub(super) ops: Option<Arc<WorkerOps>>,
+    pub(super) ops: Option<Arc<WorkerOps<C>>>,
 }
 
-impl TerminalEffects for TerminalWsEffects {
+impl<C: WorkerChannel + Send + 'static> TerminalEffects for TerminalWsEffects<C> {
     fn operator_write<'a>(
         &'a self,
         terminal: &'a Terminal,
@@ -62,14 +115,20 @@ impl TerminalEffects for TerminalWsEffects {
         Result<gobby_terminals::turn_observer::OperatorWriteOutcome, EffectUnavailable>,
     > {
         Box::pin(async move {
-            Ok(terminal_effects::operator(self.ops.as_deref(), terminal, request).await)
+            let ops = self.leased_ops();
+            Ok(terminal_effects::operator(ops.as_ref(), terminal, request).await)
         })
     }
 
+    fn authority_lost(&self) -> bool {
+        self.pool.authority_lost()
+    }
+
+    // The reads below take a read-only snapshot, so they still answer after a lost lease.
     fn terminal(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {
         Box::pin(async move {
             self.pool
-                .transaction(None, async |tx| repository::get(tx, id).await)
+                .read_snapshot(async |tx| repository::get(tx, id).await)
                 .await
                 .map_err(|_| EffectUnavailable)
         })
@@ -81,7 +140,7 @@ impl TerminalEffects for TerminalWsEffects {
     ) -> BoxFuture<'_, Result<Option<Uuid>, EffectUnavailable>> {
         Box::pin(async move {
             self.pool
-                .transaction(None, async |tx| {
+                .read_snapshot(async |tx| {
                     let row = tx
                         .query_opt(
                             "SELECT owner_user_id FROM machines WHERE id = $1",
@@ -140,7 +199,7 @@ impl TerminalEffects for TerminalWsEffects {
                 "command": request.command,
                 "terminal_theme": request.terminal_theme,
             });
-            let answer = self.invoke("spawn_web_terminal", params).await;
+            let answer = self.effect("spawn_web_terminal", params).await;
             let outcome = answer.and_then(|answer| {
                 serde_json::from_value::<Spawned>(answer).map_err(|_| UNREADABLE.to_owned())
             });
@@ -164,7 +223,7 @@ impl TerminalEffects for TerminalWsEffects {
     fn kill<'a>(&'a self, terminal: &'a Terminal) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
             let params = json!({"terminal_id": terminal.id});
-            let answer = self.invoke("terminate_terminal", params).await?;
+            let answer = self.effect("terminate_terminal", params).await?;
             let killed: Killed =
                 serde_json::from_value(answer).map_err(|_| UNREADABLE.to_owned())?;
             killed.error.map_or(Ok(killed.killed), Err)
@@ -177,7 +236,7 @@ impl TerminalEffects for TerminalWsEffects {
     ) -> BoxFuture<'_, Result<gobby_terminals::inventory::InventoryPage, EffectUnavailable>> {
         Box::pin(async move {
             self.pool
-                .transaction(None, async |tx| repository::inventory(tx, query).await)
+                .read_snapshot(async |tx| repository::inventory(tx, query).await)
                 .await
                 .map_err(|_| EffectUnavailable)
         })
@@ -233,14 +292,14 @@ impl TerminalEffects for TerminalWsEffects {
                 "rows": rows,
                 "cols": cols,
             });
-            match self.invoke("resize_terminal", params).await {
+            match self.effect("resize_terminal", params).await {
                 Ok(reply) if reply["applied"] == true => Ok(()),
-                Ok(reply) => {
-                    tracing::warn!(terminal_id = %terminal.id, refusal = ?reply["refusal"], "terminal resize refused");
+                Ok(_) => {
+                    tracing::warn!(terminal_id = %terminal.id, "terminal resize refused");
                     Err(EffectUnavailable)
                 }
-                Err(error) => {
-                    tracing::warn!(terminal_id = %terminal.id, %error, "terminal resize worker failed");
+                Err(_) => {
+                    tracing::warn!(terminal_id = %terminal.id, "terminal resize worker failed");
                     Err(EffectUnavailable)
                 }
             }

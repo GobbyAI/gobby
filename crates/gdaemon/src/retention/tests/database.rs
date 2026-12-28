@@ -1,6 +1,6 @@
 use super::*;
 use gobby_core::postgres_pool::PoolSettings;
-use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
+use gobby_test_support::hub_guard::{DbUrlError, database_url_for_tests, database_url_with_env};
 use tokio_postgres::{Client, NoTls};
 
 const CUTOFF: &str = "2026-04-11T12:00:00Z";
@@ -8,23 +8,14 @@ const SESSION: &str = "11111111-1111-4111-8111-111111111111";
 const TEST_HUB: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test";
 const LIVE_HUB: &str = "postgresql://gobby:gobby@localhost:60891/gobby";
 
-/// The one environment read of this file: `DATABASE_URL` through the shared guard entry.
+/// `DATABASE_URL` from `env` through the shared guard entry.
 fn database_url_from(env: &dyn Fn(&str) -> Option<String>) -> Result<String, DbUrlError> {
     database_url_with_env(env)
 }
 
-/// The test hub from the process environment, or `None` after printing a skip line.
-/// The skip line is test output for the person running the suite, not a daemon record.
-#[allow(clippy::print_stderr)]
+/// The test hub from the process environment. Always `Some`: a missing or refused hub panics.
 fn test_database_url() -> Option<String> {
-    match database_url_from(&|name| std::env::var(name).ok()) {
-        Ok(url) => Some(url),
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            None
-        }
-        Err(error) => panic!("{error}"),
-    }
+    Some(database_url_for_tests().unwrap_or_else(|error| panic!("{error}")))
 }
 
 #[test]

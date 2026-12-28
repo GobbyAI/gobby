@@ -24,10 +24,19 @@ use crate::ws_heartbeat::ChatRuntime;
 use crate::ws_reconnect::ReconnectPlan;
 use crate::ws_turn::TurnChunk;
 
+#[cfg(unix)]
+mod acp;
 mod interactions;
 mod lifecycle;
+mod preparation;
 #[path = "tests/provider_mode.rs"]
 mod provider_mode;
+mod recipients;
+#[path = "tests/relaunch.rs"]
+mod relaunch;
+pub(super) mod storage;
+#[cfg(unix)]
+pub(super) mod watchdog_fixture;
 
 const SESSION: &str = "22222222-0000-4000-8000-000000000001";
 const PROJECT: &str = "33333333-0000-4000-8000-000000000001";
@@ -81,6 +90,7 @@ impl WsSender for Output {
 
 #[derive(Default)]
 struct Fake {
+    system_prompt_override: Mutex<Option<String>>,
     normal_mode: AtomicBool,
     provider_mode_context: AtomicBool,
     mode_gate_results: Mutex<Vec<provider_mode::ObservedGate>>,
@@ -89,7 +99,9 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     rules: Mutex<Option<Value>>,
     row: Mutex<Option<TurnIdentity>>,
+    extra_row: Mutex<Option<TurnIdentity>>,
     root: Mutex<Option<PathBuf>>,
+    launch_resume_id: Mutex<Option<String>>,
     missing: AtomicBool,
     ended: AtomicBool,
     read_failed: AtomicBool,
@@ -103,14 +115,33 @@ struct Fake {
     switch_failed: AtomicBool,
     report_failed: AtomicBool,
     stream_failed: AtomicBool,
+    completion: Mutex<Option<TurnCompletion>>,
     hold_stop: AtomicBool,
     hold_interrupt: AtomicBool,
     hold_persist: AtomicBool,
     hold_start: AtomicBool,
+    hold_next_read: AtomicBool,
+    record_preparation_modes: AtomicBool,
+    refuse_mode_sync: AtomicBool,
+    refuse_mode_persist: AtomicBool,
+    hold_mode_persist: AtomicBool,
+    mode_persisting: Notify,
+    resume_mode_persist: Notify,
+    refuse_next_start: AtomicBool,
+    persisted_mode: Mutex<Option<ChatMode>>,
+    mode_writes: Mutex<Vec<(Caller, String, ChatMode)>>,
+    launch_modes: Mutex<Vec<ChatMode>>,
+    prompt_modes: Mutex<Vec<(String, ChatMode)>>,
+    hold_switch: AtomicBool,
     wrong_provider: AtomicBool,
     stopped_provider: Mutex<Option<&'static str>>,
     starting: Notify,
+    reading: Notify,
+    resume_read: Notify,
     resume_start: Notify,
+    switching: Notify,
+    resume_switch: Notify,
+    preparation_ended: Notify,
     plan_mode: AtomicBool,
     hold_plan_timeout: AtomicBool,
     reporting_plan_timeout: Notify,
@@ -129,7 +160,9 @@ struct Fake {
 
 impl Fake {
     fn mode(&self) -> ChatMode {
-        if self.normal_mode.load(Ordering::SeqCst) {
+        if let Some(mode) = *self.persisted_mode.lock().unwrap() {
+            mode
+        } else if self.normal_mode.load(Ordering::SeqCst) {
             ChatMode::Normal
         } else if self.plan_mode.load(Ordering::SeqCst) {
             ChatMode::Plan
@@ -167,11 +200,11 @@ impl HostPorts for Fake {
                 },
                 daemon_port: 1,
                 websocket_port: 2,
-                provider_resume_id: None,
+                provider_resume_id: self.launch_resume_id.lock().unwrap().clone(),
                 session_ref: None,
                 source_session_id: None,
                 history: LaunchHistory::None,
-                system_prompt_override: None,
+                system_prompt_override: self.system_prompt_override.lock().unwrap().clone(),
                 agy_hook_proof: None,
             })
         })
@@ -184,16 +217,33 @@ impl HostPorts for Fake {
     ) -> BoxFut<'a, Result<Option<StoredChat>, String>> {
         Box::pin(async move {
             self.record("read");
+            if self.hold_next_read.swap(false, Ordering::SeqCst) {
+                self.reading.notify_one();
+                self.resume_read.notified().await;
+            }
             if self.read_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
             }
-            if self.missing.load(Ordering::SeqCst)
-                || conversation != ID
-                || hint.is_some_and(|id| id != SESSION)
-            {
+            if self.missing.load(Ordering::SeqCst) {
                 return Ok(None);
             }
-            let target = self.row.lock().unwrap().clone().unwrap_or_else(target);
+            let target = if conversation == ID {
+                let row = self.row.lock().unwrap().clone().unwrap_or_else(target);
+                if hint.is_some_and(|id| id != SESSION && id != row.session_id) {
+                    return Ok(None);
+                }
+                row
+            } else {
+                let Some(row) = self.extra_row.lock().unwrap().clone() else {
+                    return Ok(None);
+                };
+                if conversation != row.conversation_id
+                    || hint.is_some_and(|id| id != row.session_id)
+                {
+                    return Ok(None);
+                }
+                row
+            };
             Ok(Some(StoredChat {
                 target,
                 config: LiveConfig {
@@ -205,19 +255,28 @@ impl HostPorts for Fake {
                 project_root: self.root.lock().unwrap().clone(),
                 approved_tools: vec!["stored".into()],
                 ended: self.ended.load(Ordering::SeqCst),
+                cleared_external_id: None,
             }))
         })
     }
 
-    fn activate<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+    fn activate<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<bool, String>> {
         Box::pin(async move {
             self.record("activate");
             if self.activation_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
             }
             self.ended.store(false, Ordering::SeqCst);
-            Ok(())
+            Ok(true)
         })
+    }
+
+    fn clear<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
     }
 
     fn persist_approval<'a>(
@@ -277,6 +336,14 @@ impl HostPorts for Fake {
 
 struct Provider(&'static str, Arc<Fake>);
 
+struct PreparationEnded<'a>(&'a Notify);
+
+impl Drop for PreparationEnded<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 impl ProviderHost for Provider {
     fn mode_context(
         &self,
@@ -298,13 +365,31 @@ impl ProviderHost for Provider {
     fn start<'a>(
         &'a self,
         request: &'a TurnRequest,
-        _launch: ProviderLaunch,
+        launch: ProviderLaunch,
     ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
             self.1.record(&format!("start {}", self.0));
+            let track_mode = self.1.record_preparation_modes.load(Ordering::SeqCst);
+            if track_mode {
+                self.1
+                    .launch_modes
+                    .lock()
+                    .unwrap()
+                    .push(launch.permission_mode);
+            }
+            if let Some(effort) = launch.reasoning_effort.as_deref() {
+                self.1.record(&format!("effort {effort}"));
+            }
+            if let Some(resume_id) = launch.provider_resume_id.as_deref() {
+                self.1.record(&format!("resume {resume_id}"));
+            }
             if self.1.hold_start.load(Ordering::SeqCst) {
+                let _ended = PreparationEnded(&self.1.preparation_ended);
                 self.1.starting.notify_one();
                 self.1.resume_start.notified().await;
+            }
+            if self.1.refuse_next_start.swap(false, Ordering::SeqCst) {
+                return Err("fixture launch refused".into());
             }
             Ok(TurnSession {
                 config: LiveConfig {
@@ -313,7 +398,11 @@ impl ProviderHost for Provider {
                     } else {
                         self.0.into()
                     }),
-                    mode: self.1.mode(),
+                    mode: if track_mode {
+                        launch.permission_mode
+                    } else {
+                        self.1.mode()
+                    },
                     ..LiveConfig::default()
                 },
                 message_id: request
@@ -337,7 +426,17 @@ impl ProviderHost for Provider {
     ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             self.1.record(&format!("stream {}", request.request_id));
-            assert!(callbacks.hooks(&request.request_id).is_ok());
+            let hooks = callbacks
+                .hooks(&request.request_id)
+                .expect("active turn hooks");
+            if self.1.record_preparation_modes.load(Ordering::SeqCst) {
+                let (mode, _) = hooks.mode().expect("live turn mode");
+                self.1
+                    .prompt_modes
+                    .lock()
+                    .unwrap()
+                    .push((request.request_id.clone(), mode));
+            }
             let track_prompt = self.1.plan_mode.load(Ordering::SeqCst)
                 || self.1.provider_mode_context.load(Ordering::SeqCst);
             self.1
@@ -387,8 +486,15 @@ impl ProviderHost for Provider {
             if request.request_id == interactions::FLAGGED_APPROVAL {
                 interactions::drive_flagged_approval(output, &callbacks).await?;
             }
+            if request.request_id == interactions::REPLACED_INPUT_APPROVAL {
+                interactions::drive_replaced_input(output, &callbacks, &self.1).await?;
+            }
             if request.request_id == lifecycle::ORPHAN_CANCEL {
                 lifecycle::emit_orphan_before_stop(output).await?;
+            }
+            if request.request_id == storage::PANIC_AFTER_OUTPUT {
+                lifecycle::emit_orphan_before_stop(output).await?;
+                std::panic::resume_unwind(Box::new(storage::PANIC_PAYLOAD));
             }
             self.1.finish.notified().await;
             if self.1.stream_failed.load(Ordering::SeqCst) {
@@ -400,13 +506,19 @@ impl ProviderHost for Provider {
                     .await
                     .map_err(|_| TurnStreamError::Internal)?;
             }
-            Ok(TurnCompletion {
-                sdk_session_id: "fixture-sdk".into(),
-                tool_calls_count: 0,
-                usage: None,
-                context_window: None,
-                duration_ms: None,
-            })
+            Ok(self
+                .1
+                .completion
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(TurnCompletion {
+                    sdk_session_id: "fixture-sdk".into(),
+                    tool_calls_count: 0,
+                    usage: None,
+                    context_window: None,
+                    duration_ms: None,
+                }))
         })
     }
 
@@ -431,6 +543,11 @@ impl ProviderHost for Provider {
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             self.1.record(&format!("switch {model}"));
+            if self.1.hold_switch.load(Ordering::SeqCst) {
+                let _ended = PreparationEnded(&self.1.preparation_ended);
+                self.1.switching.notify_one();
+                self.1.resume_switch.notified().await;
+            }
             if self.1.switch_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
             }
@@ -464,6 +581,10 @@ struct Rig {
     runtime: ChatRuntime,
     connection: WsConnection,
     output: Arc<Output>,
+}
+
+pub(crate) fn preparation_test_host() -> Arc<dyn TurnHost> {
+    Rig::new().hosts
 }
 
 impl Rig {
@@ -522,6 +643,24 @@ impl Rig {
 
     fn frames(&self) -> Vec<Value> {
         std::mem::take(&mut *self.output.0.lock().unwrap())
+    }
+
+    async fn bind_peer(&self) -> Arc<Output> {
+        let output = Arc::new(Output::default());
+        let connection = WsConnection {
+            id: WsConnectionId::new(2),
+            caller: Caller::BreakGlass,
+            sender: output.clone(),
+        };
+        self.runtime
+            .handle(&connection, "heartbeat", json!({"conversation_id": ID}))
+            .await
+            .unwrap();
+        assert_eq!(
+            self.runtime.connection_conversation(connection.id),
+            Some((ID.into(), PROJECT.into()))
+        );
+        output
     }
 
     async fn receive_frames(
@@ -920,19 +1059,21 @@ async fn failed_activation_never_sends_a_prompt() {
     rig.fake.activation_failed.store(true, Ordering::SeqCst);
     rig.send("chat_message", TURN).await;
     tokio::time::timeout(WAIT, async {
-        while !rig
-            .output
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|frame| frame["type"] == "error")
-        {
+        while !rig.output.0.lock().unwrap().iter().any(|frame| {
+            frame["type"] == "chat_error"
+                && frame["code"] == "INTERNAL_ERROR"
+                && frame["error"] == "An error occurred. Check daemon logs for details."
+        }) {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("activation must refuse the turn");
-    assert!(rig.fake.calls().ends_with(&["activate".into()]));
+    let calls = rig.fake.calls();
+    assert!(calls.ends_with(&["activate".into(), "stop".into()]));
+    let stops = calls.iter().filter(|call| call.as_str() == "stop").count();
+    assert_eq!(stops, 1);
+    assert!(!calls.iter().any(|call| call.starts_with("stream ")));
+    assert!(rig.hosts.session(&target()).is_none());
     assert!(!format!("{:?}", rig.frames()).contains(SECRET));
 }

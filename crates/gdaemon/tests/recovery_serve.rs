@@ -2,8 +2,7 @@
 //! the order is parked, and a whole start drains with the bind instant.
 //!
 //! The full-daemon harness uses `examples/rust_runner_serve_fixture` with the backend script set to
-//! `tests/fixtures/recovery_worker.py`. Tests print the skip line and return when `DATABASE_URL`
-//! is unset.
+//! `tests/fixtures/recovery_worker.py`. Tests fail when `DATABASE_URL` is unset.
 
 use std::fs;
 use std::io;
@@ -11,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_skip};
+use gobby_test_support::full_daemon::{FullDaemon, SeedContext, required_test_hub_url};
 use gobby_test_support::http_sender::{agent, get_status};
 use serde_json::{Value, json};
 
@@ -44,8 +43,9 @@ def native_row(data):
 update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", native_row)
 "#;
 
+/// Always `Some`: a missing hub panics.
 fn test_hub() -> Option<String> {
-    test_hub_url_or_skip(&|name| std::env::var(name).ok())
+    Some(required_test_hub_url())
 }
 
 fn now_ms() -> i64 {

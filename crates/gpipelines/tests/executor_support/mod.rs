@@ -1,14 +1,14 @@
 //! Shared fixture and fakes for the `executor_*` integration tests.
 //!
-//! DB-backed tests run against an isolated migrated database on the test hub and skip with a
-//! message when `DATABASE_URL` is unset. Every collaborator is an in-memory fake; no test
-//! spawns a process or reads the real environment.
+//! DB-backed tests run against an isolated migrated database on the test hub. Every collaborator
+//! is an in-memory fake; no test spawns a process or reads the real environment.
 
 #![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,11 +27,12 @@ use gobby_pipelines::executor::{
 use gobby_pipelines::model;
 use gobby_pipelines::render::StepRenderer;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::templates::Templates;
 use postgres::Client;
 use serde_json::{Map, Value};
 use tokio::runtime::{Builder, Runtime};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 pub const PROJECT: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0001);
@@ -124,14 +125,7 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Option<Self> {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => {
-                eprintln!("skipped: DATABASE_URL is not set");
-                return None;
-            }
-            Err(_) => panic!("invalid test database settings"),
-        };
+        let url = database_url_for_tests().expect("valid test database settings");
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("test hub guard accepted the database settings");
         let identity = schema_identity();
@@ -179,6 +173,17 @@ impl Fixture {
         })
     }
 
+    /// The same fixture on several threads, for a run that blocks one of them.
+    pub fn parallel() -> Option<Self> {
+        let mut fixture = Self::new()?;
+        fixture.runtime = Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .unwrap();
+        Some(fixture)
+    }
+
     pub fn store(&self) -> ExecutionStore {
         self.store_for(Some(PROJECT))
     }
@@ -201,12 +206,32 @@ impl Fixture {
             .expect("run fixture SQL");
     }
 
+    pub fn query_one(
+        &self,
+        query: &str,
+        params: &[&(dyn postgres::types::ToSql + Sync)],
+    ) -> postgres::Row {
+        self.client
+            .lock()
+            .unwrap()
+            .query_one(query, params)
+            .expect("query fixture row")
+    }
+
     pub fn pool(&self) -> Arc<Pool> {
         Arc::clone(&self.pool)
     }
 
     pub fn run<F: Future>(&self, future: F) -> F::Output {
         self.runtime.block_on(future)
+    }
+
+    /// Starts `future` as its own task. It advances while the runtime is driven.
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future<Output: Send> + Send + 'static,
+    {
+        self.runtime.spawn(future)
     }
 
     /// An executor with a strict template engine, an empty environment and a fixed day.
@@ -701,6 +726,8 @@ pub struct Sessions {
     pub found: Option<SessionRecord>,
     /// The live session `find_active_by_external_id` returns.
     pub active: Option<SessionRecord>,
+    /// While set, that session is not registered yet.
+    pub hidden: AtomicBool,
     pub fail_find_active: bool,
     pub active_lookups: Mutex<Vec<(String, String)>>,
     pub fail_register: bool,
@@ -773,7 +800,7 @@ impl PipelineSessions for Sessions {
         let result = if self.fail_find_active {
             Err("synthetic lookup failure".to_owned())
         } else {
-            Ok(self.active)
+            Ok(self.active.filter(|_| !self.hidden.load(Ordering::SeqCst)))
         };
         Box::pin(async move { result })
     }

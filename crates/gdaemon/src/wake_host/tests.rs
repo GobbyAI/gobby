@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::{NativeAttentionHost, NativeWebChatWake, TerminalHandles};
 
-const USER: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0001);
+pub(super) const USER: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0001);
 pub(super) const LOCAL: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0002);
 pub(super) const NODE: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0003);
 pub(super) const PROJECT: Uuid = Uuid::from_u128(0x2703_0000_0000_4000_8000_0000_0000_0004);

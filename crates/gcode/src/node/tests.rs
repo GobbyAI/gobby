@@ -74,6 +74,7 @@ fn local_context(database_url: &str, root: &Path, project_id: &str, machine_id: 
         embedding: None,
         code_vectors: CodeVectorSettings::default(),
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,

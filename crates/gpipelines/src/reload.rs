@@ -1,7 +1,9 @@
 //! Reload of landed workflow files from registered checkouts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 #[cfg(unix)]
 use std::{fs, io::ErrorKind};
 
@@ -11,9 +13,8 @@ use gobby_templates::landed_import::{
     retire_landed_agents, retire_landed_rules, retire_landed_variables, upsert_landed_agent,
     upsert_landed_rule_file, upsert_landed_variable,
 };
-use gobby_workflows::condition::{self, regex_specs::cap_patterns};
-use gobby_workflows::definitions::RuleDefinitionBody;
-use gobby_workflows::engine::compiled::condition_functions;
+use gobby_workflows::condition::regex_specs::cap_patterns;
+use gobby_workflows::rule_validation::{ValidationContext, validate_rule};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -281,17 +282,13 @@ async fn apply_scan(
 
 /// Python's `validate_rule` refuses a rule whose conditions call a function outside its event's
 /// vocabulary; the engine's admission check refuses the same rule here.
-fn admit_rule(body: &Value) -> bool {
-    let Ok(rule) = RuleDefinitionBody::parse(body) else {
-        return false;
-    };
-    let functions = condition_functions(rule.event);
-    std::iter::once(rule.when.as_deref())
-        .chain(
-            rule.effects
-                .iter()
-                .flat_map(|effect| [effect.when.as_deref(), effect.recovery_when.as_deref()]),
-        )
-        .flatten()
-        .all(|source| condition::validate(source, &functions).is_ok())
+fn admit_rule<'a>(
+    name: &'a str,
+    body: &'a Value,
+) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+    Box::pin(async move {
+        validate_rule(body, name, &ValidationContext::default())
+            .await
+            .valid()
+    })
 }

@@ -1,38 +1,45 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use chrono::Utc;
 use gobby_core::family::websocket::{WsHandlerError, WsSender};
+use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 
 use super::{SessionUsage, ToolCallEvent, ToolResultEvent, TurnEvent, blocks::AssistantBlocks};
 use crate::hosts::state::Callbacks;
 use crate::turn_hooks::TurnHooks;
+use crate::turn_storage::TurnStorage;
 use crate::ws_turn::{TurnChunk, TurnCompletion, TurnRequest, TurnSession, send};
 
 /// The ordered output of one provider turn.
 pub struct TurnOutput<'a> {
-    sender: &'a dyn WsSender,
+    caller_sink: Option<&'a dyn WsSender>,
     request: &'a TurnRequest,
     session: &'a TurnSession,
     hooks: &'a TurnHooks,
     blocks: AssistantBlocks,
     segments: Vec<AssistantBlocks>,
+    storage: Option<Arc<TurnStorage>>,
+    pending_write: Option<BoxFut<'static, ()>>,
     callbacks: Option<Callbacks>,
     calls: HashSet<String>,
     early_results: Vec<ToolResultEvent>,
     after_result: bool,
     sent_text: bool,
+    streaming: bool,
+    disconnected: bool,
 }
 
 impl<'a> TurnOutput<'a> {
     pub(crate) fn new(
-        sender: &'a dyn WsSender,
+        caller_sink: Option<&'a dyn WsSender>,
         request: &'a TurnRequest,
         session: &'a TurnSession,
         hooks: &'a TurnHooks,
     ) -> Self {
         Self {
-            sender,
+            caller_sink,
             request,
             session,
             hooks,
@@ -41,9 +48,42 @@ impl<'a> TurnOutput<'a> {
             early_results: Vec::new(),
             after_result: false,
             sent_text: false,
+            streaming: true,
+            disconnected: false,
             segments: Vec::new(),
+            storage: None,
+            pending_write: None,
             callbacks: None,
         }
+    }
+
+    pub(crate) fn set_storage(&mut self, storage: Option<Arc<TurnStorage>>) {
+        self.storage = storage;
+    }
+
+    pub(crate) async fn settle_write(&mut self) {
+        if let Some(write) = &mut self.pending_write {
+            // The turn owns this future even when cancellation drops provider polling.
+            write.await;
+            self.pending_write = None;
+        }
+    }
+
+    pub(crate) async fn save_segment(&mut self) {
+        self.settle_write().await;
+        let segment = std::mem::take(&mut self.blocks);
+        if let Some(storage) = &self.storage
+            && !segment.blocks().is_empty()
+        {
+            let storage = storage.clone();
+            let text = segment.visible_text().to_owned();
+            let blocks = segment.blocks().to_vec();
+            self.pending_write = Some(Box::pin(async move {
+                storage.assistant(text, blocks).await;
+            }));
+        }
+        self.segments.push(segment);
+        self.settle_write().await;
     }
 
     pub fn hooks(&self) -> TurnHooks {
@@ -105,7 +145,10 @@ impl<'a> TurnOutput<'a> {
                 }) {
                     tracing::debug!("Ignoring unavailable chat provider mode change");
                 }
-                Ok(())
+                let available = self
+                    .hooks
+                    .with_notifications(|state, notifications| notifications.has_recipients(state));
+                self.check_delivery(available)
             }
             TurnEvent::SessionUsage(usage) => self.usage(usage).await,
             TurnEvent::AvailableCommands(commands) => {
@@ -131,7 +174,7 @@ impl<'a> TurnOutput<'a> {
 
     pub async fn chunk(&mut self, mut chunk: TurnChunk) -> Result<(), WsHandlerError> {
         if self.hooks.notifications().split_if_approved() {
-            self.segments.push(std::mem::take(&mut self.blocks));
+            self.save_segment().await;
             self.sent_text = false;
             self.after_result = false;
         }
@@ -150,7 +193,7 @@ impl<'a> TurnOutput<'a> {
         .await
     }
 
-    async fn usage(&self, usage: SessionUsage) -> Result<(), WsHandlerError> {
+    async fn usage(&mut self, usage: SessionUsage) -> Result<(), WsHandlerError> {
         let mut fields = json!({
             "session_id": self.request.target.session_id,
             "project_id": self.request.target.project_id,
@@ -251,7 +294,7 @@ impl<'a> TurnOutput<'a> {
         .await
     }
 
-    pub(crate) async fn done(&mut self, completion: TurnCompletion) -> Result<(), WsHandlerError> {
+    pub(crate) async fn flush_final_segment(&mut self) -> Result<(), WsHandlerError> {
         for result in std::mem::take(&mut self.early_results) {
             let call = ToolCallEvent {
                 tool_call_id: result.tool_call_id.clone(),
@@ -271,24 +314,32 @@ impl<'a> TurnOutput<'a> {
             })).await?;
             self.emit_result(&result).await?;
         }
+        self.save_segment().await;
+        Ok(())
+    }
+
+    pub(crate) fn end_stream(&mut self) -> bool {
+        self.streaming = false;
+        self.disconnected
+    }
+
+    pub(crate) async fn done(
+        &mut self,
+        completion: &TurnCompletion,
+        sdk_id: Option<&str>,
+    ) -> Result<(), WsHandlerError> {
         let mut fields =
             json!({"content": "", "done": true, "tool_calls_count": completion.tool_calls_count});
         if !self.session.session_ref.is_empty() {
             fields["session_ref"] = json!(self.session.session_ref);
         }
-        let sdk_id = &completion.sdk_session_id;
-        if !sdk_id.is_empty()
-            && sdk_id.len() <= 256
-            && !sdk_id
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control())
-        {
+        if let Some(sdk_id) = sdk_id {
             fields["sdk_session_id"] = json!(sdk_id);
         }
         if let Some(window) = completion.context_window {
             fields["context_window"] = json!(window);
         }
-        if let Some(usage) = completion.usage
+        if let Some(usage) = &completion.usage
             && (usage.total_input_tokens.is_some() || usage.input_tokens.is_some())
         {
             fields["usage"] = json!(usage);
@@ -296,8 +347,23 @@ impl<'a> TurnOutput<'a> {
         self.emit("chat_stream", fields).await
     }
 
-    async fn emit(&self, kind: &str, fields: Value) -> Result<(), WsHandlerError> {
-        let frame = self.hooks.notifications().frame(kind, fields);
-        send(self.sender, frame).await
+    async fn emit(&mut self, kind: &str, fields: Value) -> Result<(), WsHandlerError> {
+        if let Some(sink) = self.caller_sink {
+            let frame = self.hooks.notifications().frame(kind, fields);
+            return send(sink, frame).await;
+        }
+        let available = self.hooks.with_notifications(|state, notifications| {
+            notifications.notify(state, || notifications.frame(kind, fields))
+        });
+        self.check_delivery(available)
+    }
+
+    fn check_delivery(&mut self, available: bool) -> Result<(), WsHandlerError> {
+        if self.streaming && !available {
+            self.disconnected = true;
+            Err(WsHandlerError)
+        } else {
+            Ok(())
+        }
     }
 }

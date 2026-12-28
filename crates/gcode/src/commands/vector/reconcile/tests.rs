@@ -39,6 +39,7 @@ fn apply_refuses_receipt_outside_private_location() {
         code_vectors: CodeVectorSettings::default(),
         machine_id: Uuid::new_v4().to_string(),
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,

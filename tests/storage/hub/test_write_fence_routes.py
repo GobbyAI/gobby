@@ -68,6 +68,7 @@ ROUTES: dict[tuple[str, str], str] = {
     ("storage/maintenance_epoch.py", "_connect"): (
         f"{OUT_OF_WORKER}: hub restore, reached only from the postgres backup CLI"
     ),
+    ("cli/hub_backup/_stores.py", "_code_collection_owners"): OUT_OF_WORKER,
     ("cli/hub_backup/_stores.py", "collect_postgres_identity"): OUT_OF_WORKER,
     ("cli/hub_backup/_stores.py", "collect_row_count_probes"): OUT_OF_WORKER,
     ("cli/hub_backup/_stores.py", "collect_schema_object_counts"): OUT_OF_WORKER,

@@ -1,7 +1,7 @@
 //! Codex app-server JSON-RPC client (`src/gobby/adapters/codex_impl/`).
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -15,22 +15,28 @@ use tokio::task::JoinHandle;
 
 use super::claude::terminate;
 use super::content::{py_str, truthy};
-use super::diagnostics::{credential_values, diagnostic_excerpt, redact, redact_stderr};
-use super::launch::{AGENT_TOKEN, env_get, remove_key, resolve_executable, set_key};
+use super::diagnostics::{diagnostic_excerpt, redact, redact_stderr};
+use super::launch::SandboxCleanup;
 use super::transport::{StderrDrain, Writer};
-use super::{CallbackFuture, ChildEnvironment, ClientError, SessionId};
+use super::{CallbackFuture, ChildEnvironment, ClientError, SandboxLaunch, SessionId};
 use attach::Outbound;
 use notifications::NotificationContext;
+use process_launch::LaunchCommand;
 use rpc::{Shared, lock};
 
 mod attach;
 #[cfg(test)]
 mod deadlines;
 mod notifications;
+#[cfg(all(test, unix))]
+mod prepared_launch_tests;
+mod process_launch;
 mod rpc;
 mod run;
+mod sandbox_authority;
 
 pub use run::CodexRun;
+pub use sandbox_authority::CodexSandboxAuthority;
 
 /// `SubprocessStderrDrain.wait_finished` and `compact_stderr` (`subprocess_stderr.py:17,119`).
 const STDERR_GRACE: Duration = Duration::from_millis(100);
@@ -47,6 +53,8 @@ pub struct CodexLaunchOptions {
     pub parent_env: ChildEnvironment,
     pub env_overrides: ChildEnvironment,
     pub experimental_api: bool,
+    /// A prepared command and cleanup for a spawned child. Incompatible with attachment.
+    pub prepared_launch: Option<SandboxLaunch>,
     /// A running Codex daemon's `--listen unix://` socket. Set, the client attaches to it
     /// over WebSocket and spawns no child.
     pub daemon_socket: Option<PathBuf>,
@@ -56,6 +64,7 @@ pub type CodexRequestCallback = Arc<dyn Fn(Value) -> CallbackFuture<Value> + Sen
 pub type CodexApprovalCallback = Arc<dyn Fn(String, Value) -> CallbackFuture<Value> + Send + Sync>;
 pub type CodexNotificationCallback =
     Arc<dyn Fn(CodexNotification) -> CallbackFuture<()> + Send + Sync>;
+pub type CodexNotificationObserver = Arc<dyn Fn(&Value) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodexSubscription(u64);
@@ -73,6 +82,8 @@ pub struct CodexThreadOptions {
     pub terminal_context: Option<Value>,
     pub model: Option<String>,
     pub approval_policy: Option<String>,
+    /// Setting the reviewer opts into checked start and requires explicit thread authority.
+    pub approvals_reviewer: Option<String>,
     pub sandbox: Option<String>,
     pub ephemeral: bool,
     pub dynamic_tools: Option<Vec<Value>>,
@@ -96,6 +107,8 @@ pub struct CodexThread {
     pub created_at: i64,
     pub path: Option<String>,
     pub ephemeral: bool,
+    /// Effective sandbox policy when the thread was started or resumed with authority checks.
+    pub sandbox_authority: Option<CodexSandboxAuthority>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,9 +148,17 @@ impl CodexClient {
     /// complete the `initialize` handshake (`client_lifecycle.py:21-106`). Dropping the
     /// future kills a spawned child.
     pub async fn connect(
-        options: CodexLaunchOptions,
+        mut options: CodexLaunchOptions,
         callbacks: CodexCallbacks,
     ) -> Result<Self, ClientError> {
+        if options.daemon_socket.is_some()
+            && let Some(prepared) = options.prepared_launch.take()
+        {
+            let _cleanup = SandboxCleanup(Some(prepared.cleanup));
+            return Err(ClientError::Refused(
+                "A prepared Codex launch cannot attach to an existing daemon".into(),
+            ));
+        }
         match options.daemon_socket.clone() {
             Some(socket) => attach::connect(&socket, options, callbacks).await,
             None => Self::spawn(options, callbacks).await,
@@ -148,35 +169,13 @@ impl CodexClient {
         options: CodexLaunchOptions,
         callbacks: CodexCallbacks,
     ) -> Result<Self, ClientError> {
-        let mut env = options.parent_env.clone();
-        for (key, value) in &options.env_overrides {
-            set_key(&mut env, key.clone(), value.clone());
-        }
-        // Collected before the token goes, so that its value is redacted too.
-        let credentials = credential_values(&env);
-        remove_key(&mut env, AGENT_TOKEN);
-        // Installed Codex hooks must not register nested daemon sessions.
-        set_key(&mut env, "GOBBY_HOOKS_DISABLED".into(), "1".into());
-
-        let program = Some(options.command.as_os_str())
-            .filter(|program| !program.is_empty())
-            .unwrap_or(OsStr::new("codex"));
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let program = resolve_executable(program, &cwd, env_get(&env, "PATH"));
-        let mut command = tokio::process::Command::new(program);
-        command.args(&options.global_args).arg("app-server");
-        for (flag, values) in [
-            ("-c", &options.config_overrides),
-            ("--enable", &options.enabled_features),
-            ("--disable", &options.disabled_features),
-        ] {
-            for value in values {
-                command.arg(flag).arg(value);
-            }
-        }
+        let LaunchCommand {
+            mut command,
+            credentials,
+            cleanup,
+            experimental_api,
+        } = options.into_launch_command()?;
         let spawned = command
-            .env_clear()
-            .envs(&env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -187,6 +186,8 @@ impl CodexClient {
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             return Err(start_failure("stdio was not piped", &[], &credentials));
         };
         let writer = Outbound::Lines(Writer::new(stdin));
@@ -195,12 +196,17 @@ impl CodexClient {
         let process = Process {
             child,
             stderr: StderrDrain::start(stderr),
+            cleanup_runtime: cleanup
+                .0
+                .as_ref()
+                .map(|_| tokio::runtime::Handle::current()),
+            cleanup,
         };
         Self::start(
             shared,
             move |deliveries| tokio::spawn(rpc::read(reader, stdout, deliveries)),
             Some(process),
-            options.experimental_api,
+            experimental_api,
             |error, stderr| start_failure(error, stderr, &credentials),
         )
         .await
@@ -234,13 +240,13 @@ impl CodexClient {
                 .running
                 .get_mut()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let Some(running) = running.as_ref() else {
+            let Some(running) = running.as_mut() else {
                 return Err(error);
             };
             let mut stderr = Vec::new();
-            if let Some(process) = &running.process {
-                process.stderr.wait_finished(STDERR_GRACE).await;
-                stderr = process.stderr.snapshot();
+            if let Some(Process { stderr: drain, .. }) = &mut running.process {
+                drain.wait_finished(STDERR_GRACE).await;
+                stderr = drain.snapshot();
             }
             let error = failure(&error.to_string(), &stderr);
             client.stop().await?;
@@ -293,6 +299,20 @@ impl CodexClient {
         self.shared.unsubscribe(subscription.0);
     }
 
+    /// Observe raw parameters for one exact method on the reader, before asynchronous delivery.
+    /// A new registration for the same method replaces the previous one. The observer must
+    /// return promptly: blocking or waiting for a provider response stops the reader.
+    pub fn register_notification_observer(
+        &self,
+        method: &str,
+        observer: CodexNotificationObserver,
+    ) {
+        let previous = lock(&self.shared.handlers)
+            .observers
+            .insert(method.to_owned(), observer);
+        drop(previous);
+    }
+
     /// Answer server requests that have no exact handler.
     pub fn register_approval_handler(&self, handler: CodexApprovalCallback) {
         lock(&self.shared.handlers).approval = Some(handler);
@@ -312,23 +332,24 @@ impl CodexClient {
         &self,
         options: CodexThreadOptions,
     ) -> Result<CodexThread, ClientError> {
+        let authority = options
+            .approvals_reviewer
+            .as_ref()
+            .map(|_| ThreadAuthority::requested(&options))
+            .transpose()?;
         let cwd = options
             .cwd
             .as_ref()
             .map(|cwd| cwd.to_string_lossy().into_owned())
             .filter(|cwd| !cwd.is_empty());
-        let sandbox = options.sandbox.map(|sandbox| match sandbox.as_str() {
-            "readOnly" => "read-only".into(),
-            "workspaceWrite" => "workspace-write".into(),
-            "dangerFullAccess" => "danger-full-access".into(),
-            _ => sandbox,
-        });
+        let sandbox = options.sandbox.as_deref().map(sandbox_mode);
         let mut params = Map::new();
         for (key, value) in [
             ("cwd", cwd.clone()),
             ("model", options.model),
             ("approvalPolicy", options.approval_policy),
-            ("sandbox", sandbox),
+            ("approvalsReviewer", options.approvals_reviewer),
+            ("sandbox", sandbox.map(str::to_owned)),
         ] {
             if let Some(value) = value.filter(|value| !value.is_empty()) {
                 params.insert(key.into(), value.into());
@@ -348,15 +369,24 @@ impl CodexClient {
             Some(Value::Object(context)) if !context.is_empty() => Some(context),
             _ => None,
         };
-        let start = Start {
+        let start = authority.is_none().then(|| Start {
             shared: &self.shared,
             id: lock(&self.shared.context).expect_thread(cwd.clone(), terminal_context.clone()),
-        };
+        });
         let result = self.shared.request("thread/start", params.into()).await?;
+        let sandbox_authority = authority
+            .map(|authority| authority.verify(&result, None))
+            .transpose()?;
         let data = &result["thread"];
-        let thread = thread(data, "");
+        let thread = CodexThread {
+            sandbox_authority,
+            ..thread(data, "")
+        };
         let mut context = lock(&self.shared.context);
-        if !context.retired(start.id, &thread.id.0) {
+        if start
+            .as_ref()
+            .is_none_or(|start| !context.retired(start.id, &thread.id.0))
+        {
             remember_cwd(
                 &mut context,
                 &thread.id,
@@ -382,6 +412,35 @@ impl CodexClient {
         let reported = [&result["cwd"], &data["cwd"]];
         remember_cwd(&mut lock(&self.shared.context), &thread.id, &reported, None);
         Ok(thread)
+    }
+
+    /// Resume only after the server confirms the requested thread and authority.
+    pub async fn resume_thread_with_options(
+        &self,
+        id: &SessionId,
+        options: CodexThreadOptions,
+    ) -> Result<CodexThread, ClientError> {
+        let authority = ThreadAuthority::requested(&options)?;
+        if id.0.is_empty() {
+            return Err(authority_refusal("thread.id"));
+        }
+        let mut params = json!({
+            "threadId": id.0,
+            "cwd": authority.cwd,
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "sandbox": authority.mode,
+        });
+        if let Some(model) = options.model.filter(|model| !model.is_empty()) {
+            params["model"] = model.into();
+        }
+        let result = self.shared.request("thread/resume", params).await?;
+        let sandbox_authority = Some(authority.verify(&result, Some(id))?);
+        remember_cwd(&mut lock(&self.shared.context), id, &[&result["cwd"]], None);
+        Ok(CodexThread {
+            sandbox_authority,
+            ..thread(&result["thread"], "")
+        })
     }
 
     pub async fn list_threads(
@@ -513,6 +572,12 @@ impl CodexClient {
         self.shared.request("account/status", json!({})).await
     }
 
+    /// Wait for dispatched app-server requests to finish writing their replies.
+    pub async fn flush_request_replies(&self) {
+        let mut pending = self.shared.pending_answers.subscribe();
+        let _ = pending.wait_for(|count| *count == 0).await;
+    }
+
     /// Stop the connection and reap the child (`client_lifecycle.py:109-165`). The
     /// teardown runs on its own task, so it finishes even if this call is cancelled,
     /// and every caller waits for the same one. It cancels running callbacks and
@@ -542,6 +607,8 @@ struct Running {
 struct Process {
     child: Child,
     stderr: StderrDrain,
+    cleanup_runtime: Option<tokio::runtime::Handle>,
+    cleanup: SandboxCleanup,
 }
 
 /// Fail pending requests, stop the reader, callbacks and handlers, then terminate and
@@ -561,7 +628,12 @@ async fn teardown(shared: Arc<Shared>, running: Running) {
         tasks.shutdown().await;
     }
     match process {
-        Some(Process { mut child, stderr }) => {
+        Some(Process {
+            mut child,
+            stderr,
+            cleanup,
+            ..
+        }) => {
             if matches!(child.try_wait(), Ok(None)) {
                 terminate(&mut child);
             }
@@ -575,6 +647,7 @@ async fn teardown(shared: Arc<Shared>, running: Running) {
                 let _ = child.wait().await;
             }
             stderr.stop_and_join().await;
+            drop(cleanup);
         }
         None => {
             let _ = wait_for(CodexClock::ForcedClose, delivery).await;
@@ -589,6 +662,14 @@ impl Drop for CodexClient {
         self.shared.disconnect();
         // A teardown that has started finishes by itself.
         if let Some(running) = lock(&self.running).take() {
+            if let Some(runtime) = running
+                .process
+                .as_ref()
+                .and_then(|process| process.cleanup_runtime.clone())
+            {
+                runtime.spawn(teardown(self.shared.clone(), running));
+                return;
+            }
             running.reader.abort();
             running.delivery.abort();
             if let Some(process) = &running.process {
@@ -640,6 +721,80 @@ fn start_failure(error: &str, stderr: &[u8], credentials: &[String]) -> ClientEr
     ClientError::Launch(format!("Failed to start Codex app-server: {detail}"))
 }
 
+fn sandbox_mode(mode: &str) -> &str {
+    match mode {
+        "readOnly" => "read-only",
+        "workspaceWrite" => "workspace-write",
+        "dangerFullAccess" => "danger-full-access",
+        _ => mode,
+    }
+}
+
+fn authority_refusal(field: &str) -> ClientError {
+    ClientError::Refused(format!(
+        "Codex thread authority could not be verified for {field}"
+    ))
+}
+
+struct ThreadAuthority {
+    cwd: String,
+    mode: &'static str,
+    policy_type: &'static str,
+}
+
+impl ThreadAuthority {
+    fn requested(options: &CodexThreadOptions) -> Result<Self, ClientError> {
+        let cwd = options
+            .cwd
+            .as_deref()
+            .filter(|cwd| cwd.is_absolute())
+            .and_then(|cwd| cwd.to_str())
+            .ok_or_else(|| authority_refusal("cwd"))?;
+        if options.approval_policy.as_deref() != Some("on-request") {
+            return Err(authority_refusal("approvalPolicy"));
+        }
+        if options.approvals_reviewer.as_deref() != Some("user") {
+            return Err(authority_refusal("approvalsReviewer"));
+        }
+        let (mode, policy_type) = match options.sandbox.as_deref().map(sandbox_mode) {
+            Some("read-only") => ("read-only", "readOnly"),
+            Some("workspace-write") => ("workspace-write", "workspaceWrite"),
+            Some("danger-full-access") => ("danger-full-access", "dangerFullAccess"),
+            _ => return Err(authority_refusal("sandbox")),
+        };
+        Ok(Self {
+            cwd: cwd.into(),
+            mode,
+            policy_type,
+        })
+    }
+
+    fn verify(
+        &self,
+        reply: &Value,
+        expected_id: Option<&SessionId>,
+    ) -> Result<CodexSandboxAuthority, ClientError> {
+        let id = reply["thread"]["id"].as_str().filter(|id| !id.is_empty());
+        if id.is_none() || expected_id.is_some_and(|expected| id != Some(expected.0.as_str())) {
+            return Err(authority_refusal("thread.id"));
+        }
+        for (field, expected) in [
+            ("cwd", self.cwd.as_str()),
+            ("approvalPolicy", "on-request"),
+            ("approvalsReviewer", "user"),
+        ] {
+            if reply[field].as_str() != Some(expected) {
+                return Err(authority_refusal(field));
+            }
+        }
+        let sandbox = &reply["sandbox"];
+        if sandbox["type"].as_str() != Some(self.policy_type) {
+            return Err(authority_refusal("sandbox.type"));
+        }
+        CodexSandboxAuthority::parse(sandbox).map_err(authority_refusal)
+    }
+}
+
 fn string(value: &Value, default: &str) -> String {
     value.as_str().unwrap_or(default).to_owned()
 }
@@ -652,6 +807,7 @@ fn thread(data: &Value, default_id: &str) -> CodexThread {
         created_at: data["createdAt"].as_i64().unwrap_or(0),
         path: data["path"].as_str().map(str::to_owned),
         ephemeral: truthy(&data["ephemeral"]),
+        sandbox_authority: None,
     }
 }
 
@@ -712,3 +868,6 @@ async fn wait_for<T>(
 mod attach_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod authority_tests;

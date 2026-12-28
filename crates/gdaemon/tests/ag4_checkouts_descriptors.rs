@@ -18,8 +18,11 @@ const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contra
 /// The recorded tools with no native handler yet; `create_worktree` is handled
 /// (`ag4_checkouts_create`).
 const UNHANDLED: &[&str] = &[
+    #[cfg(not(unix))]
     "merge_worktree",
+    #[cfg(not(unix))]
     "push_branch",
+    #[cfg(not(unix))]
     "create_clone",
     "merge_clone",
 ];
@@ -46,6 +49,25 @@ fn contract(path: &str) -> Value {
 fn sha256(definition: &Value) -> String {
     let text = dumps(&Json::from(definition), RAW_CANONICAL).expect("canonical definition");
     format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn merge_and_push_dispatch_to_native_caller_admission() {
+    let registry =
+        ToolRegistry::new(families(FamilyContext::unconfigured())).expect("descriptors register");
+    for tool in ["merge_worktree", "push_branch"] {
+        let answer = registry
+            .call(
+                "gobby-worktrees",
+                tool,
+                ToolContext::default(),
+                json!({"worktree_id": ID}),
+            )
+            .await
+            .expect("the native handler answers an unowned caller");
+        assert_eq!(answer["error_code"], "machine_not_owned", "{tool}");
+    }
 }
 
 #[tokio::test]

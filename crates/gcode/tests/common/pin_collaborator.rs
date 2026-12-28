@@ -16,6 +16,7 @@ pub const TOKEN: &str = "pin-projection-test-token";
 pub struct Collaborator {
     pub url: String,
     pub requests: Arc<Mutex<Vec<String>>>,
+    pub pause_put: Arc<AtomicBool>,
     address: SocketAddr,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -26,9 +27,11 @@ impl Collaborator {
         let address = listener.local_addr().expect("service address");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let pause_put = Arc::new(AtomicBool::new(false));
         let worker = {
             let requests = Arc::clone(&requests);
             let stop = Arc::clone(&stop);
+            let pause_put = Arc::clone(&pause_put);
             thread::spawn(move || {
                 while let Ok((mut stream, _)) = listener.accept() {
                     if stop.load(Ordering::SeqCst) {
@@ -79,7 +82,16 @@ impl Collaborator {
                     } else {
                         panic!("unexpected collaborator request: {line}");
                     };
+                    let paused =
+                        line.starts_with("PUT /collections/") && pause_put.load(Ordering::Acquire);
                     requests.lock().expect("request log").push(request);
+                    if paused {
+                        while pause_put.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        // The test killed the client before the response.
+                        continue;
+                    }
                     let body = response.to_string();
                     write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).expect("response");
                 }
@@ -89,6 +101,7 @@ impl Collaborator {
             url: format!("http://{address}"),
             address,
             requests,
+            pause_put,
             stop,
             worker: Some(worker),
         }

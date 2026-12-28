@@ -162,6 +162,7 @@ impl CommandCase {
             read_paths: vec![],
             write_paths: vec![],
             deny_paths: vec![],
+            run_socket_root: None,
         };
         Ok(Self {
             _root: root,
@@ -204,7 +205,7 @@ macro_rules! command_case {
         fn $test() -> Result<()> {
             let case = CommandCase::new($name)?;
             let environment = case.environment()?;
-            let actual = build_command(
+            let mut actual = build_command(
                 &case.payload,
                 &case.cwd,
                 &case.home,
@@ -212,6 +213,9 @@ macro_rules! command_case {
                 &environment.env,
             )?;
             let expected = serde_json::from_value::<Vec<String>>(case.expected["command"].clone())?;
+            if case.payload.provider == "claude" {
+                check_claude_settings(&mut actual, &expected, &case.home, &environment.env)?;
+            }
             assert_eq!(
                 actual, expected,
                 "{} command differs from the frozen oracle",
@@ -284,13 +288,17 @@ fn unmarked_python_remote_launch_matches_the_legacy_argv_for_each_mode() -> Resu
                     .context("frozen AGY prompt flag")?;
                 *flag = "--prompt-interactive".to_owned();
             }
-            let actual = build_command(
+            let environment = case.environment()?;
+            let mut actual = build_command(
                 &case.payload,
                 &case.cwd,
                 &case.home,
                 &case.sandbox,
-                &case.environment()?.env,
+                &environment.env,
             )?;
+            if provider == "claude" {
+                check_claude_settings(&mut actual, &expected, &case.home, &environment.env)?;
+            }
             if actual != expected {
                 mismatches.push((provider, mode, name, expected, actual));
             }
@@ -695,6 +703,28 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
 }
 
 #[cfg(unix)]
+fn check_claude_settings(
+    actual: &mut [String],
+    expected: &[String],
+    home: &Path,
+    launch: &BTreeMap<String, String>,
+) -> Result<()> {
+    let at = expected
+        .iter()
+        .position(|arg| arg == "--settings")
+        .context("oracle settings argument")?
+        + 1;
+    let expected_settings = expected.get(at).context("oracle settings payload")?;
+    let mut settings: Value = serde_json::from_str(expected_settings)?;
+    settings["disableAllHooks"] = json!(false);
+    settings["env"] = expected_claude_settings_env(home, launch)?;
+    let actual_settings = actual.get_mut(at).context("native settings payload")?;
+    assert_eq!(serde_json::from_str::<Value>(actual_settings)?, settings);
+    actual_settings.clone_from(expected_settings);
+    Ok(())
+}
+
+#[cfg(unix)]
 fn expected_claude_settings_env(home: &Path, launch: &BTreeMap<String, String>) -> Result<Value> {
     Ok(json!({
         "GOBBY_IS_SPAWNED_AGENT": launch.get("GOBBY_IS_SPAWNED_AGENT").context("spawn identity")?,
@@ -1030,6 +1060,9 @@ struct LaunchFixture {
 }
 
 #[cfg(unix)]
+const CODE_INDEX_FIXTURE_MACHINE: &str = "8c1c9d1d-8ad8-417b-bfa8-db226fcbc1df";
+
+#[cfg(unix)]
 impl LaunchFixture {
     fn set_private_prompt(&mut self) {
         self.payload.prompt = PRIVATE_PROMPT_LINES.join("\n");
@@ -1117,6 +1150,21 @@ impl LaunchFixture {
             platform: srt_host_platform().into(),
         };
         let home = tree.path("gobby_home");
+        // These tests start after isolated workspace preparation registered the managed server.
+        let workspace_path = tree.path("workspace");
+        let entry = json!({"command": home.join("bin/gmcp"), "args": []});
+        fs::write(
+            workspace_path.join(".mcp.json"),
+            serde_json::to_vec(&json!({"mcpServers": {"gobby": entry}}))?,
+        )?;
+        if payload.provider == "claude" {
+            fs::write(
+                context.home.join(".claude.json"),
+                serde_json::to_vec(&json!({
+                    "projects": {workspace_path.to_string_lossy(): {"mcpServers": {"gobby": entry}}}
+                }))?,
+            )?;
+        }
         let host = fake_gterm::FakeGterm::start(&home).await?;
         let agents = Arc::new(NodeAgents::open(&home)?);
         {
@@ -1152,6 +1200,104 @@ impl LaunchFixture {
         .await
         .map_err(|failure| anyhow::anyhow!("{failure:?}"))
     }
+
+    fn code_index_probe_paths(&mut self) -> Result<(PathBuf, PathBuf)> {
+        self.payload.code_index_preflight = Some("best_effort".into());
+        let home = &self.agents.home;
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin)?;
+        let envelope = home.join("fixture-grant");
+        fs::write(&envelope, "opaque fixture envelope")?;
+        self.context.cache_env.insert(
+            "GOBBY_MANAGED_EXECUTION_BOOTSTRAP".into(),
+            envelope.display().to_string(),
+        );
+        self.context
+            .cache_env
+            .insert("GOBBY_MACHINE_ID".into(), CODE_INDEX_FIXTURE_MACHINE.into());
+        Ok((bin.join("gcode"), envelope))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_launch_requires_the_managed_mcp_entry() -> Result<()> {
+    let mut outcomes = Vec::new();
+    for entry in [
+        None,
+        Some(json!({"command": "/fixture/unmanaged", "args": []})),
+    ] {
+        let mut fixture = LaunchFixture::new().await?;
+        fixture.payload.workspace.mode = gobby_daemon::node_commands::SpawnMode::Worktree;
+        let path = fixture.tree.path("workspace").join(".mcp.json");
+        if let Some(entry) = entry {
+            fs::write(
+                path,
+                serde_json::to_vec(&json!({"mcpServers": {"gobby": entry}}))?,
+            )?;
+        } else if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+        let refused = fixture.launch().await.is_err();
+        let spawned = fixture
+            .host
+            .requests()
+            .iter()
+            .any(|request| request["method"] == "spawn");
+        outcomes.push((refused, spawned));
+    }
+    assert_eq!(outcomes, [(true, false), (true, false)]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_launch_preparation_continues_with_a_sanitized_index_warning() -> Result<()> {
+    let mut fixture = LaunchFixture::new().await?;
+    let (gcode, _) = fixture.code_index_probe_paths()?;
+    let home = &fixture.agents.home;
+    fixture.payload.workspace.mode = gobby_daemon::node_commands::SpawnMode::Worktree;
+    let probe = home.join("probe-ran");
+    let raw_output = "private fixture probe output";
+    executable(
+        &gcode,
+        &format!(
+            ": > '{}'\nprintf '%s\\n' '{raw_output}' >&2\nexit 1",
+            probe.display(),
+        ),
+    )?;
+    let prompt = home
+        .join("node/prompts")
+        .join(format!("{}.md", fixture.payload.run_id));
+    let warning_seen = home.join("warning-seen");
+    let node = monitor_node(
+        &fixture.tree,
+        &format!(
+            "/usr/bin/grep -Fq 'Code-index preflight failed' '{prompt}' && \
+             ! /usr/bin/grep -Fq '{raw_output}' '{prompt}' && : > '{}'\nexit 0\n",
+            warning_seen.display(),
+            prompt = prompt.display(),
+        ),
+    )?;
+    fixture.context.installation = srt_installation(&fixture.tree, node);
+
+    fixture.launch().await?;
+
+    assert!(probe.try_exists()?, "launch skipped the scoped probe");
+    assert!(
+        warning_seen.try_exists()?,
+        "launch lacked a sanitized warning"
+    );
+    assert_eq!(
+        fixture
+            .host
+            .requests()
+            .iter()
+            .filter(|r| r["method"] == "spawn")
+            .count(),
+        1
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2048,8 +2194,8 @@ async fn launch_aborts_prepared_child_on_commit_failure() -> Result<()> {
 #[tokio::test]
 async fn launch_trust_failure_only_warns() -> Result<()> {
     let fixture = LaunchFixture::new().await?;
-    // A directory at the store path forces a real I/O failure without chmod/root assumptions.
-    fs::create_dir_all(fixture.context.home.join(".claude.json"))?;
+    // Block the trust write while leaving the registered project readable by launch preflight.
+    fs::write(fixture.context.home.join(".claude.json.lock"), [])?;
     fixture.launch().await?;
     assert!(
         fixture

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::admission::AdmissionPolicy;
-use crate::attestations::{AttestationRefusal, record_attestation};
+use crate::attestations::{AttestationRefusal, record_attestation, record_attestation_with_probe};
 use crate::close::envelope::{
     CloseEnvelope, ForeignClosePaths, archive_closed_plans, finalize,
     prepare_close_envelope_with_ownership,
@@ -15,6 +15,7 @@ use crate::close::envelope::{
 use crate::close::repair::{RepairRefusal, RepairRequest, repair_closed_candidate};
 use crate::close::{CloseRefusal, validate_reason};
 use crate::closure::ClosureEvaluator;
+use crate::write::claim_transfer::CheckoutProbe;
 
 use super::{
     Arguments, TASKS_DESCRIPTION, TASKS_SERVER, evidence, pool_failure, raised, recorded, scope,
@@ -33,6 +34,7 @@ pub struct CloseCandidateServices {
 pub(super) struct Attestations {
     pub pool: Arc<Pool>,
     pub policy: Arc<dyn AdmissionPolicy>,
+    pub checkout: Option<(Uuid, Arc<dyn CheckoutProbe>)>,
 }
 
 impl ToolFamily for Attestations {
@@ -40,7 +42,7 @@ impl ToolFamily for Attestations {
         ToolServer::new(
             TASKS_SERVER,
             TASKS_DESCRIPTION,
-            attestations(&self.pool, &self.policy),
+            attestations(&self.pool, &self.policy, self.checkout.clone()),
         )
     }
 }
@@ -355,7 +357,11 @@ fn storage_failure() -> ToolError {
     raised("Task storage is temporarily unavailable.")
 }
 
-fn attestations(pool: &Arc<Pool>, policy: &Arc<dyn AdmissionPolicy>) -> Vec<ToolDefinition> {
+fn attestations(
+    pool: &Arc<Pool>,
+    policy: &Arc<dyn AdmissionPolicy>,
+    checkout: Option<(Uuid, Arc<dyn CheckoutProbe>)>,
+) -> Vec<ToolDefinition> {
     let policy = Arc::clone(policy);
     vec![
         tool::<RecordAttestation, _, _>(
@@ -363,7 +369,15 @@ fn attestations(pool: &Arc<Pool>, policy: &Arc<dyn AdmissionPolicy>) -> Vec<Tool
             "record_attestation",
             ATTESTATION_DESCRIPTION,
             ATTESTATION_BRIEF,
-            move |pool, context, arguments| attest(pool, Arc::clone(&policy), context, arguments),
+            move |pool, context, arguments| {
+                attest(
+                    pool,
+                    Arc::clone(&policy),
+                    context,
+                    arguments,
+                    checkout.clone(),
+                )
+            },
         )
         .input_schema_title("AttestationSubmission"),
     ]
@@ -374,6 +388,7 @@ async fn attest(
     policy: Arc<dyn AdmissionPolicy>,
     context: ToolContext,
     arguments: Arguments<RecordAttestation>,
+    checkout: Option<(Uuid, Arc<dyn CheckoutProbe>)>,
 ) -> Result<Value, ToolError> {
     let mut submission = arguments.0;
     let task = submission.remove("task_id").unwrap_or_default();
@@ -387,7 +402,21 @@ async fn attest(
     let Some((caller, _)) = verified_session(&context) else {
         return Ok(json!({"error": "task evidence requires an authenticated project session"}));
     };
-    match record_attestation(&pool, policy.as_ref(), caller, &task_id, submission).await {
+    let recorded = match checkout.as_ref() {
+        Some((machine, probe)) => {
+            record_attestation_with_probe(
+                &pool,
+                policy.as_ref(),
+                caller,
+                &task_id,
+                submission,
+                Some((*machine, probe.as_ref())),
+            )
+            .await
+        }
+        None => record_attestation(&pool, policy.as_ref(), caller, &task_id, submission).await,
+    };
+    match recorded {
         Ok(result) => Ok(result),
         Err(AttestationRefusal::Refused(message)) => Ok(json!({"error": message})),
         Err(AttestationRefusal::Database) => Err(storage_failure()),

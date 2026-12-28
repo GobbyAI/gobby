@@ -385,6 +385,38 @@ fn the_scheduler_stores_one_summary_under_its_captured_fence() -> Result<()> {
     )
 }
 
+#[test]
+fn a_late_summary_cannot_replace_the_summary_stored_during_its_model_call() -> Result<()> {
+    const WINNER: &str = "## Current State\n\nThe transcript pass stored the winning fixture summary.\n\n## Next Steps\n\nContinue from the winning summary.\n";
+    run(
+        async |fixture| {
+            let (warnings, _logs) = Warnings::capture();
+            let capture = fixture.pool.capture_fence();
+            capture
+                .scope(async { SummaryScheduler::schedule(&Fixture::summaries(), target()) })
+                .await?;
+            fixture.model_started().await?;
+            fixture.pool.get().await?.execute(
+                "UPDATE sessions SET summary_markdown = $2, summary_generated_at = now() WHERE id = $1",
+                &[&SESSION, &WINNER],
+            ).await?;
+            fixture.release.add_permits(1);
+            timeout(BOUND, warnings.logged.notified()).await?;
+            assert_eq!(fixture.stored().await?.as_deref(), Some(WINNER));
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                warnings.taken(),
+                [(
+                    NOT_STORED.to_owned(),
+                    vec![format!("session={SESSION}"), "outcome=Refused".to_owned()]
+                )]
+            );
+            Ok(())
+        },
+        0,
+    )
+}
+
 /// Row 3: the scheduler answers while the model is still blocked; the hook never waits for the
 /// summary.
 #[test]

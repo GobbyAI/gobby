@@ -118,7 +118,7 @@ pub fn environment_match(pid: u32, name: &str, expected: &str) -> EnvironmentMat
 
 /// The environment variables whose values are pane identity, not secrets, and so may leave
 /// the process table.
-const IDENTITY_VARIABLES: [&str; 1] = ["GOBBY_PANE_REF"];
+const IDENTITY_VARIABLES: [&str; 2] = ["GOBBY_PANE_REF", "GOBBY_TERMINAL_ID"];
 
 /// One identity variable of another process.
 #[derive(Debug, Clone, PartialEq, Eq)]

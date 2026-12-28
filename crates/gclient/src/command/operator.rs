@@ -7,13 +7,14 @@ use std::time::Duration;
 use gobby_core::json::{indent::dumps2, Json};
 use gobby_core::project::{find_project_root, read_project_id};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
-use reqwest::{Client, Method, Response, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
 
 use super::CommandError;
 
+pub mod probe;
 #[path = "projects.rs"]
 pub mod projects;
 #[path = "tasks.rs"]
@@ -115,6 +116,14 @@ pub(crate) enum Fetched {
     Refused(OperatorReply),
 }
 
+fn unanswered(error: &reqwest::Error) -> CommandError {
+    CommandError::connection(if error.is_timeout() {
+        "daemon request timed out"
+    } else {
+        "daemon request failed"
+    })
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct OperatorOutput {
     pub exit: i32,
@@ -172,6 +181,42 @@ impl OperatorClient {
             .await
     }
 
+    pub(super) async fn checked_shutdown(
+        &self,
+        identity: HeaderValue,
+        force: bool,
+        terminals: bool,
+    ) -> Result<OperatorReply, CommandError> {
+        let query = [
+            ("force", if force { "true" } else { "false" }),
+            ("terminals", if terminals { "true" } else { "false" }),
+        ];
+        let response = self
+            .request_builder(
+                Method::POST,
+                &["api", "admin", "shutdown", "checked"],
+                &query,
+                None,
+                None,
+                DEADLINE,
+            )?
+            .header("x-gobby-stop-identity", identity)
+            .send()
+            .await
+            .map_err(|error| unanswered(&error))?;
+        let status = response.status();
+        let bytes = if status.is_server_error() {
+            Vec::new()
+        } else {
+            Self::read_body(response, MAX_ERROR_BODY).await?
+        };
+        Ok(OperatorReply {
+            status,
+            body: serde_json::from_slice(&bytes).ok(),
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        })
+    }
+
     /// Set the total timeout for one request, including its response body.
     pub(crate) async fn request_with_deadline(
         &self,
@@ -213,6 +258,34 @@ impl OperatorClient {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<Response, CommandError> {
+        self.exchange(method, path, query, project, body, deadline)
+            .await?
+            .map_err(|error| unanswered(&error))
+    }
+
+    /// The outer error is a request that cannot be made, the inner one a transport failure.
+    async fn exchange(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<reqwest::Result<Response>, CommandError> {
+        let request = self.request_builder(method, path, query, project, body, deadline)?;
+        Ok(request.send().await)
+    }
+
+    fn request_builder(
+        &self,
+        method: Method,
+        path: &[&str],
+        query: &[(&str, &str)],
+        project: Option<&str>,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<RequestBuilder, CommandError> {
         // URL parsing can normalize dot segments and discard tabs and newlines.
         if path
             .iter()
@@ -240,31 +313,42 @@ impl OperatorClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        request.send().await.map_err(|error| {
-            CommandError::connection(if error.is_timeout() {
-                "daemon request timed out"
-            } else {
-                "daemon request failed"
-            })
-        })
+        Ok(request)
     }
 
-    async fn read_reply(mut response: Response) -> Result<OperatorReply, CommandError> {
-        let status = response.status();
+    /// The body, or nothing when it is longer than `success_limit` for a success and
+    /// [`MAX_ERROR_BODY`] for another status.
+    async fn read_body(
+        mut response: Response,
+        success_limit: usize,
+    ) -> Result<Vec<u8>, CommandError> {
+        let limit = if response.status().is_success() {
+            success_limit
+        } else {
+            MAX_ERROR_BODY
+        };
         let mut bytes = Vec::new();
-        if !is_gateway_failure(status) {
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| CommandError::connection("could not read daemon response"))?
-            {
-                if !status.is_success() && bytes.len() + chunk.len() > MAX_ERROR_BODY {
-                    bytes.clear();
-                    break;
-                }
-                bytes.extend_from_slice(&chunk);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| CommandError::connection("could not read daemon response"))?
+        {
+            if bytes.len() + chunk.len() > limit {
+                bytes.clear();
+                break;
             }
+            bytes.extend_from_slice(&chunk);
         }
+        Ok(bytes)
+    }
+
+    async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
+        let status = response.status();
+        let bytes = if is_gateway_failure(status) {
+            Vec::new()
+        } else {
+            Self::read_body(response, usize::MAX).await?
+        };
         let body = serde_json::from_slice(&bytes).ok();
         let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok(OperatorReply { status, body, text })

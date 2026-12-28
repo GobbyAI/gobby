@@ -117,7 +117,6 @@ impl AssistantBlocks {
             .find(|call| call.get("id").and_then(Value::as_str) == Some(id))
     }
 
-    #[cfg(test)]
     pub(crate) fn blocks(&self) -> &[Value] {
         &self.blocks
     }

@@ -113,6 +113,8 @@ impl FramePublisher for NoPublisher {
 }
 
 fn family(pool: Option<Arc<Pool>>, values: Value) -> FamilyContext {
+    let mut extensions = Extensions::new();
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let (config_publisher, config) = config_channel(ConfigEpoch {
         revision: 0,
         active_values: Arc::new(values.as_object().expect("fixture settings").clone()),
@@ -128,7 +130,7 @@ fn family(pool: Option<Arc<Pool>>, values: Value) -> FamilyContext {
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,
-        extensions: Extensions::new(),
+        extensions,
     })
 }
 

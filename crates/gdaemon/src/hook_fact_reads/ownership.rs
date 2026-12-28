@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use gobby_core::{postgres_pool, session_variables::decode_default_value};
+use gobby_core::{
+    postgres_pool, session_variables::decode_default_value, shell_credit::COMPLETED_AT,
+};
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::{fingerprint, git_blob_sha1};
 use gobby_workflows::engine::observers::Read;
@@ -716,6 +718,10 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
                 let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
                 for row in rows {
                     let entry: Value = row.try_get(0).ok()?;
+                    // A completed call only waits for the credit of its files.
+                    if entry.get(COMPLETED_AT).is_some() {
+                        continue;
+                    }
                     if entry["pending_receipt"] == true || entry["output_path"].is_string() {
                         return Some(true);
                     }

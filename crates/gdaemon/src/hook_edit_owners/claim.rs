@@ -78,7 +78,7 @@ fn spent(failure: &Failure<'_>, owned: bool) -> bool {
 /// budget ran out, else the query's own error.
 pub(super) fn claim_error(bounded: BoundedError, owned: bool) -> anyhow::Error {
     if spent(&failure(bounded.origin, &bounded.error), owned) {
-        tracing::warn!(origin = ?bounded.origin, error = %bounded.error, "the claim budget ran out inside a try");
+        tracing::warn!(origin = ?bounded.origin, "the claim budget ran out inside a try");
         ClaimSpent.into()
     } else {
         bounded.error.into()

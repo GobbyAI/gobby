@@ -9,6 +9,7 @@ links to the guide that owns that topic.
 |-------|-------------|
 | [system-requirements.md](system-requirements.md) | Supported operating systems, runtime prerequisites, and backing services |
 | [configuration.md](configuration.md) | Daemon, project, and environment configuration reference |
+| [configuration-keys.md](configuration-keys.md) | Generated reference for runtime keys, patterns, and validation |
 | [ai-configuration.md](ai-configuration.md) | AI capability routing, mixed backends, `--no-ai`, and local model budget |
 | [llm-features.md](llm-features.md) | Provider and model candidate routing for text-generation features |
 | [shared-stack.md](shared-stack.md) | Shared PostgreSQL/Qdrant/FalkorDB setup over Tailscale, client bootstrap, and M0 boundaries |

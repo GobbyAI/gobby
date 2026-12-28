@@ -1,3 +1,10 @@
-//! codex is unavailable until its provider host is installed.
-pub(super) struct Host;
-impl super::ProviderHost for Host {}
+//! The default chat registry has no configured Codex host.
+
+use super::ProviderHost;
+
+pub(super) struct Unavailable;
+impl ProviderHost for Unavailable {}
+
+mod implementation;
+
+pub use implementation::Host;

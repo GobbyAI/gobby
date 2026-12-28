@@ -20,8 +20,10 @@ use super::owned::StdioSpec;
 use super::staged::run_shared;
 use super::{EnvPolicy, ProviderEnvironment, compose_env};
 
+mod blocking;
 mod error;
 
+pub use blocking::{run_blocking, run_blocking_cancellable};
 pub use error::{ChildError, SpawnFailure};
 
 /// The default reap budget of [`StopLadder::immediate_force`].
@@ -290,7 +292,37 @@ pub enum RunOutcome {
 /// Run `spec` to its end, its deadline or its cancellation. A cancel already set, or a deadline
 /// already past, launches nothing.
 pub async fn run(spec: RunSpec<'_>, deadline: Instant, cancel: CancelSignal) -> RunOutcome {
-    run_shared(spec, None, deadline, cancel).await
+    run_shared(spec, None, deadline, cancel, None).await
+}
+
+/// Require the full stdin write to succeed before reporting a zero exit as success.
+/// An unread payload that fits in the pipe buffer is indistinguishable from a read one.
+pub async fn run_with_checked_stdin(
+    spec: RunSpec<'_>,
+    deadline: Instant,
+    cancel: CancelSignal,
+) -> Result<RunOutcome, std::io::ErrorKind> {
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let outcome = run_shared(spec, None, deadline, cancel.clone(), Some(sent)).await;
+    let RunOutcome::Exited {
+        code: 0,
+        capture,
+        cleanup,
+    } = outcome
+    else {
+        return Ok(outcome);
+    };
+    tokio::select! {
+        biased;
+        result = received => {
+            result.unwrap_or(Err(std::io::ErrorKind::Other))?;
+            Ok(RunOutcome::Exited { code: 0, capture, cleanup })
+        }
+        () = cancel.cancelled() => Ok(RunOutcome::Cancelled { capture, cleanup }),
+        () = tokio::time::sleep_until(deadline.into()) => {
+            Ok(RunOutcome::TimedOut { capture, cleanup })
+        }
+    }
 }
 
 /// Resolves once the leader has exited and, unless the run returns at exit, both output
@@ -348,24 +380,4 @@ fn exit_code(status: &ExitStatus) -> Option<Result<i32, i32>> {
     {
         None
     }
-}
-
-/// Run `spec` on a dedicated OS thread with its own current-thread runtime and wait for the
-/// outcome. It never calls `block_on` on the calling thread, so it returns even when called
-/// from a runtime worker (blocking that worker meanwhile).
-pub fn run_blocking(spec: RunSpec<'_>, deadline: Instant) -> RunOutcome {
-    std::thread::scope(|scope| {
-        let runner = scope.spawn(move || {
-            match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime.block_on(run(spec, deadline, CancelSignal::new())),
-                Err(_) => RunOutcome::SpawnFailed(ChildError::LaunchFailed),
-            }
-        });
-        runner
-            .join()
-            .unwrap_or(RunOutcome::SpawnFailed(ChildError::LaunchFailed))
-    })
 }

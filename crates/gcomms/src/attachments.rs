@@ -52,6 +52,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::inbound::OperatorTarget;
 use crate::model::ChannelConfig;
 use crate::store::StoreError;
 use crate::telegram_actions::LIVE_SESSION_STATUSES;
@@ -379,20 +380,26 @@ impl fmt::Debug for ConversationBindings {
 }
 
 impl ConversationBindings {
-    /// Chooses the live terminal session for the resolved operator conversation.
+    /// Chooses the live terminal session for the resolved operator conversation. Any other
+    /// answer leaves the operator's messages waiting. The stored channel decides, not the
+    /// caller's copy.
     pub async fn reconcile_operator(
         &self,
         channel: &ChannelConfig,
         conversation_id: Option<&str>,
         sessions: &dyn crate::inbound::OperatorSessions,
-    ) -> Result<Option<Uuid>, BindingError> {
+    ) -> Result<OperatorTarget, BindingError> {
         let Some(conversation_id) = conversation_id else {
-            return Ok(None);
+            return Ok(OperatorTarget::Nobody);
         };
         let mut gate = self.gate().await;
+        let Some(channel) = self.comms.channel(channel.id).await? else {
+            return Ok(OperatorTarget::Nobody);
+        };
+        let channel = &channel;
         let mut holder = self.raw_holder(channel.id, conversation_id);
-        if self.is_live_terminal(holder).await? {
-            return Ok(holder);
+        if let Some(live) = self.live_terminal(channel, holder).await? {
+            return Ok(OperatorTarget::Live(live));
         }
         let Some(project) = channel
             .config_json
@@ -400,17 +407,41 @@ impl ConversationBindings {
             .and_then(Value::as_str)
             .and_then(|id| Uuid::parse_str(id).ok())
         else {
-            return Ok(None);
+            return Ok(OperatorTarget::Nobody);
         };
         let candidates = sessions
             .live_project_sessions(project, crate::telegram_fallback::LIVE_SESSION_LIMIT)
             .await?;
         holder = self.raw_holder(channel.id, conversation_id);
-        if self.is_live_terminal(holder).await? {
-            return Ok(holder);
+        if let Some(live) = self.live_terminal(channel, holder).await? {
+            return Ok(OperatorTarget::Live(live));
         }
-        if let Some(holder) = holder {
-            self.clear_held(channel.id, conversation_id, holder, &mut gate)
+        if let Some(ended) = holder {
+            let key = BindingKey::new(channel.id, conversation_id);
+            if self.state().managed.contains(&key) {
+                match crate::telegram_fallback::lineage(sessions, ended).await? {
+                    // A resume brings the session back only to a channel that still owns it.
+                    Some(lineage)
+                        if lineage.resumable
+                            && self
+                                .comms
+                                .session(ended)
+                                .await?
+                                .is_some_and(|session| owns_channel(channel, &session)) =>
+                    {
+                        return Ok(OperatorTarget::Offline);
+                    }
+                    Some(_) => {}
+                    // Live again since the check above, though perhaps not as a terminal the
+                    // channel owns.
+                    None => {
+                        if let Some(live) = self.live_terminal(channel, holder).await? {
+                            return Ok(OperatorTarget::Live(live));
+                        }
+                    }
+                }
+            }
+            self.clear_held(channel.id, conversation_id, ended, &mut gate)
                 .await?;
         }
         for candidate in candidates {
@@ -425,24 +456,32 @@ impl ConversationBindings {
                 Err(error) => Err(error),
             };
             match result {
-                Ok(()) => return Ok(Some(candidate.id)),
+                Ok(()) => return Ok(OperatorTarget::Live(candidate.id)),
                 Err(BindingError::Refused(_)) => continue,
                 Err(error) => return Err(error),
             }
         }
-        Ok(None)
+        Ok(OperatorTarget::Nobody)
     }
 
-    async fn is_live_terminal(&self, holder: Option<Uuid>) -> Result<bool, StoreError> {
+    /// `holder`, if it is a live terminal session that `channel` still owns: a resume can move
+    /// a session to another project, and the channel can move too.
+    async fn live_terminal(
+        &self,
+        channel: &ChannelConfig,
+        holder: Option<Uuid>,
+    ) -> Result<Option<Uuid>, StoreError> {
         let Some(holder) = holder else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(self.comms.session(holder).await?.is_some_and(|session| {
+        let live = self.comms.session(holder).await?.is_some_and(|session| {
             is_live(&session)
                 && !UNATTACHABLE_SOURCES.contains(&session.source.as_str())
                 && session.source != "system"
                 && session.session_type.as_deref() != Some(WEB_CHAT_SESSION_TYPE)
-        }))
+                && owns_channel(channel, &session)
+        });
+        Ok(live.then_some(holder))
     }
 
     pub fn new(comms: Arc<dyn BindingComms>) -> Self {

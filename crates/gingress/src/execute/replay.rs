@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::{AdmissionHandle, Door, LOG, Lease, RESPONSE_CAPABILITY, Taken, claim_detached};
 use crate::adapter_execution::{AdapterExecutionError, AdapterOutcome, AdmittedDelivery};
+use crate::adapters::capabilities::logged_event_type;
 use crate::envelope::Envelope;
 use crate::hook_responses as answer;
 
@@ -51,6 +52,14 @@ pub enum ReplayOutcome {
 /// Why a replayed hook that asks for an approval is denied: no one is there to answer it.
 pub const REPLAYED_HOLD_REASON: &str =
     "Approval was not asked: this hook was replayed from the inbox.";
+
+/// Logs a replay cut at its time limit.
+fn log_cut(stage: &str, source: &str, hook_type: &str, waited: Duration, elapsed: Duration) {
+    let event_type = logged_event_type(source, hook_type);
+    let waited_ms = waited.as_millis();
+    let elapsed_ms = elapsed.as_millis();
+    tracing::warn!(target: LOG, stage, event_type, waited_ms, elapsed_ms, "replayed hook cut at its time limit");
+}
 
 impl Door {
     /// Runs one inbox envelope through the claim, admission and settlement of a live hook.
@@ -103,17 +112,21 @@ impl Door {
         pending.fence = FenceCapture::current().map(|capture| capture.with_own_flag());
         let renewal = pending.lease.as_ref().map(Lease::renewal);
         let session = session.map(|id| id.to_string());
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let deadline = started + timeout;
         let slot = match &session {
             None => None,
             Some(session) => match self.admission.acquire(session, timeout, deadline).await {
                 Some(slot) => Some(slot),
                 None => {
+                    let waited = started.elapsed();
+                    log_cut("session_admission", &source, &hook_type, waited, waited);
                     pending.release().await;
                     return ReplayOutcome::AdapterTimeout;
                 }
             },
         };
+        let waited = started.elapsed();
         if !pending.owned().await {
             pending.disarm();
             return ReplayOutcome::Duplicate;
@@ -152,6 +165,7 @@ impl Door {
             result = fenced => (Instant::now() < deadline).then_some(result),
         };
         let Some(result) = result else {
+            log_cut("execution", &source, &hook_type, waited, started.elapsed());
             pending.release().await;
             return ReplayOutcome::AdapterTimeout;
         };

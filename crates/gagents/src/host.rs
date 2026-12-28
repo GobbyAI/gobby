@@ -1,5 +1,7 @@
 //! Host effects for agent attention and wake delivery.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::DomainError;
 use gobby_core::route_family::BoxFut;
@@ -128,7 +130,12 @@ pub enum ResponseTargetError {
 
 pub enum ResponseWrite {
     Delivered,
-    Refused { node_code: Option<String> },
+    Refused {
+        node_code: Option<String>,
+    },
+    /// The daemon could not admit the write, for example after it lost its lease. Nothing was
+    /// typed.
+    Unavailable,
     Indeterminate,
 }
 
@@ -148,6 +155,9 @@ pub trait ResponseTerminal: Send + Sync {
     /// Refresh a retired local episode from the guarded terminal.
     fn redetect(&self) -> BoxFut<'_, ()>;
 }
+
+/// The daemon's attention host, as serve publishes it in the family context.
+pub struct SharedAttentionHost(pub Arc<dyn AttentionHost>);
 
 pub trait AttentionHost: Send + Sync {
     /// Resolve only this entry's session or run terminal. Check ownership against the

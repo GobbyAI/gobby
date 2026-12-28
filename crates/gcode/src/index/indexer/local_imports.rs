@@ -45,6 +45,7 @@ pub struct LocalImportRepair {
 /// itself, so no project-wide file scan is performed.
 pub(super) fn resolve_local_import_calls(
     conn: &mut Client,
+    lease: Option<&db::IndexLease>,
     project_id: &str,
     machine_id: &str,
     file_paths: &[String],
@@ -57,7 +58,7 @@ pub(super) fn resolve_local_import_calls(
         db::read_local_import_calls(conn, project_id, file_paths)
     })?;
     Ok(
-        resolve_pending_local_import_calls(conn, project_id, machine_id, pending, deadline)?
+        resolve_pending_local_import_calls(conn, lease, project_id, machine_id, pending, deadline)?
             .resolved,
     )
 }
@@ -67,6 +68,7 @@ pub(super) fn resolve_local_import_calls(
 /// rows are not stranded on files a later run skips as current.
 pub(crate) fn resolve_project_local_import_calls(
     conn: &mut Client,
+    lease: Option<&db::IndexLease>,
     project_id: &str,
     machine_id: &str,
     deadline: Option<Instant>,
@@ -74,7 +76,7 @@ pub(crate) fn resolve_project_local_import_calls(
     let pending = IndexTimings::sql("local_import_calls.pending", || {
         db::read_project_local_import_calls(conn, project_id)
     })?;
-    resolve_pending_local_import_calls(conn, project_id, machine_id, pending, deadline)
+    resolve_pending_local_import_calls(conn, lease, project_id, machine_id, pending, deadline)
 }
 
 /// Resolve and promote `pending` in chunks of `LOCAL_IMPORT_RESOLVE_CHUNK`, each
@@ -83,6 +85,7 @@ pub(crate) fn resolve_project_local_import_calls(
 /// for the next whole-project index.
 fn resolve_pending_local_import_calls(
     conn: &mut Client,
+    lease: Option<&db::IndexLease>,
     project_id: &str,
     machine_id: &str,
     pending: Vec<CallRelation>,
@@ -91,6 +94,7 @@ fn resolve_pending_local_import_calls(
     let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
     resolve_pending_in_chunks(
         conn,
+        lease,
         project_id,
         machine_id,
         pending,
@@ -114,6 +118,7 @@ const LOCAL_IMPORT_RESOLVE_CHUNK: usize = 500;
 /// and answers carry across chunks.
 pub(super) fn resolve_pending_in_chunks(
     conn: &mut Client,
+    lease: Option<&db::IndexLease>,
     project_id: &str,
     machine_id: &str,
     pending: Vec<CallRelation>,
@@ -129,7 +134,7 @@ pub(super) fn resolve_pending_in_chunks(
         }
         let mut tx = {
             let mut timings = IndexTimings::counted("local_import_calls.begin");
-            let tx = conn.transaction()?;
+            let tx = db::transaction(conn, lease)?;
             timings.statement_completed();
             tx
         };
@@ -175,6 +180,9 @@ pub(super) fn resolve_pending_in_chunks(
                 db::dirty_graph_sync_for_file(&mut tx, project_id, file_path, content_hash)?;
                 timings.statement_completed();
             }
+        }
+        if let Some(lease) = lease {
+            lease.check()?;
         }
         IndexTimings::sql("local_import_calls.commit", || tx.commit())?;
         repair.pending += chunk.len();
@@ -294,6 +302,7 @@ fn unresolved_call(original: &CallRelation) -> CallRelation {
 /// Returns distinct owning file paths whose rows changed.
 pub(super) fn resolve_local_import_inheritance(
     conn: &mut Client,
+    lease: Option<&db::IndexLease>,
     project_id: &str,
     machine_id: &str,
     trigger_paths: &[String],
@@ -310,16 +319,20 @@ pub(super) fn resolve_local_import_inheritance(
             .filter(|row| inheritance_names_trigger(row, trigger_paths)),
     );
     dedup_inheritance(&mut pending);
-    Ok(resolve_pending_local_import_inheritance(conn, project_id, machine_id, pending)?.owners)
+    Ok(
+        resolve_pending_local_import_inheritance(conn, lease, project_id, machine_id, pending)?
+            .owners,
+    )
 }
 
 pub(crate) fn resolve_project_local_import_inheritance(
     conn: &mut Client,
+    lease: Option<&db::IndexLease>,
     project_id: &str,
     machine_id: &str,
 ) -> anyhow::Result<LocalImportRepair> {
     let pending = db::read_project_local_import_inheritance(conn, project_id, machine_id)?;
-    resolve_pending_local_import_inheritance(conn, project_id, machine_id, pending)
+    resolve_pending_local_import_inheritance(conn, lease, project_id, machine_id, pending)
 }
 
 fn inheritance_names_trigger(row: &InheritanceRelation, trigger_paths: &[String]) -> bool {
@@ -354,6 +367,7 @@ const INHERITANCE_PROMOTION_BATCH: usize = 32;
 
 fn resolve_pending_local_import_inheritance(
     conn: &mut Client,
+    lease: Option<&db::IndexLease>,
     project_id: &str,
     machine_id: &str,
     pending: Vec<InheritanceRelation>,
@@ -403,7 +417,7 @@ fn resolve_pending_local_import_inheritance(
     }
     let resolved_count = to_promote.len();
     for chunk in to_promote.chunks(INHERITANCE_PROMOTION_BATCH) {
-        let mut tx = conn.transaction()?;
+        let mut tx = db::transaction(conn, lease)?;
         api::lock_version_owners(
             &mut tx,
             project_id,
@@ -423,6 +437,9 @@ fn resolve_pending_local_import_inheritance(
                 )?;
                 changed.push(original.file_path.clone());
             }
+        }
+        if let Some(lease) = lease {
+            lease.check()?;
         }
         tx.commit()?;
         owners.extend(changed);

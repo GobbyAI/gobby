@@ -28,8 +28,45 @@ mod order;
 
 pub use order::reclassify_fenced_runs;
 
-#[cfg(all(test, unix))]
 pub(crate) use order::has_no_work;
+
+/// The completed slots of one no-worker recovery round, bound to its generation and lease.
+/// Before admitting work, compare the generation and epoch with the current held lease and
+/// check for a committed stop. A skipped slot never satisfies an admission prerequisite.
+#[derive(Debug)]
+pub struct NoWorkerRecoveryOutcome {
+    generation: u64,
+    lease_epoch: Option<i64>,
+    succeeded: Vec<RecoverySlot>,
+    failed: Vec<RecoverySlot>,
+    retryable: bool,
+}
+
+impl NoWorkerRecoveryOutcome {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The epoch of the held write fence, or `None` for an unfenced node. `None` cannot admit
+    /// fenced work.
+    pub fn lease_epoch(&self) -> Option<i64> {
+        self.lease_epoch
+    }
+
+    /// Skipped slots are absent.
+    pub fn succeeded(&self) -> &[RecoverySlot] {
+        &self.succeeded
+    }
+
+    pub fn failed(&self) -> &[RecoverySlot] {
+        &self.failed
+    }
+
+    /// A native hook barrier slot ran and failed. This is an intermediate round.
+    pub fn retryable(&self) -> bool {
+        self.retryable
+    }
+}
 
 /// Runs the recovery order for each spawn of one supervisor process.
 pub struct RecoveryDriver {
@@ -180,6 +217,10 @@ impl RecoveryDriver {
         self.owners.get().map(Arc::as_ref)
     }
 
+    pub(crate) fn serve_pool(&self) -> Option<Arc<gobby_core::postgres_pool::Pool>> {
+        self.ctx.serve_pool()
+    }
+
     fn registration_for(&self, slot: RecoverySlot) -> Option<&Registration> {
         let family = match self.owner_for(slot) {
             OwnerSelection::Legacy => None,
@@ -189,6 +230,19 @@ impl RecoveryDriver {
         self.native
             .iter()
             .find(|entry| entry.slot == slot && family.is_none_or(|family| entry.family == family))
+    }
+
+    pub(crate) fn missing_periodic_slots(&self) -> Vec<RecoverySlot> {
+        crate::periodic::owners::missing_recovery_slots(self.order, self.mode, |slot| {
+            self.registration_for(slot).is_some()
+                || (slot == RecoverySlot::CronScheduler
+                    && matches!(self.owner_for(slot), OwnerSelection::Native(_))
+                    && self
+                        .cron_lease
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some())
+        })
     }
 
     pub fn with_admission(mut self, writer: AdmissionWriter) -> Self {
@@ -303,6 +357,13 @@ impl RecoveryDriver {
     /// The stored round.
     pub fn round(&self) -> Round {
         *self.round.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Observes the current recovery generation, which lease retirement resets before admission.
+    pub fn progress_watch(
+        &self,
+    ) -> tokio::sync::watch::Receiver<gobby_core::recovery_step::Reached> {
+        self.progress.subscribe()
     }
 
     /// The slots the stored round's spawn has succeeded so far; empty when the published

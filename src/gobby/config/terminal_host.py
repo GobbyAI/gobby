@@ -5,6 +5,9 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 _MIB = 1024 * 1024
+DEFAULT_WAKE_DISPATCH_TIMEOUT_MS = 4_000
+MIN_WAKE_DISPATCH_TIMEOUT_MS = 100
+MAX_WAKE_DISPATCH_TIMEOUT_MS = 4_500
 
 
 class TerminalHostConfig(BaseModel):
@@ -26,6 +29,12 @@ class TerminalHostConfig(BaseModel):
         default=5.0,
         gt=0,
         description="Seconds between control ping health checks.",
+    )
+    composer_ledger_save_interval_seconds: float = Field(
+        default=1.0,
+        ge=0.1,
+        le=30,
+        description="Seconds between native composer ledger save attempts.",
     )
     restart_max_attempts: int = Field(
         default=5,
@@ -56,10 +65,19 @@ class TerminalHostConfig(BaseModel):
         default=6.0,
         gt=0,
         le=30,
-        allow_inf_nan=False,
         description=(
             "Control write admission and acknowledgement budgets in seconds. "
             "The acknowledgement budget also includes the batch's longest scheduled delay."
+        ),
+    )
+    wake_dispatch_timeout_ms: int = Field(
+        default=DEFAULT_WAKE_DISPATCH_TIMEOUT_MS,
+        ge=MIN_WAKE_DISPATCH_TIMEOUT_MS,
+        le=MAX_WAKE_DISPATCH_TIMEOUT_MS,
+        strict=True,
+        description=(
+            "Maximum milliseconds the mailbox waits for wake dispatch, including preparation. "
+            "A write already in flight keeps ownership until acknowledgement settles."
         ),
     )
     max_attachments_per_terminal: int = Field(

@@ -3,7 +3,6 @@ use std::io;
 use std::io::Read;
 use std::num::NonZeroUsize;
 
-use gobby_core::domain_error::DomainError;
 #[cfg(unix)]
 use gobby_core::files_home::{Cancel, Durability};
 use gobby_core::files_home::{DirectoryScan, FilesHomeError, Identity, RelPath, Unlinked};
@@ -230,39 +229,29 @@ fn receipt_path(run_id: Uuid) -> Result<RelPath, FilesHomeError> {
     RelPath::new(&format!("cron/{run_id}/output.identity"))
 }
 
-pub(crate) async fn collect_receipts(
-    files: &OutputFiles,
-    ids: Vec<Uuid>,
-) -> Result<Vec<OutputReceipt>, DomainError> {
-    let files = files.clone();
-    tokio::task::spawn_blocking(move || {
-        ids.into_iter().filter_map(|run_id| {
-        match files.read_receipt(run_id) {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                tracing::warn!(%run_id, %error, "could not read cron output publication receipt");
-                None
-            }
-        }
-    }).collect()
-    })
-    .await
-    .map_err(DomainError::internal)
-}
-
-pub(crate) async fn remove_receipts(files: &OutputFiles, receipts: Vec<OutputReceipt>) {
-    if receipts.is_empty() {
+/// Removes the output of runs whose rows are gone. The rows cannot come back, so a failure is
+/// logged and never returned.
+pub(crate) async fn remove_outputs(files: &OutputFiles, ids: Vec<Uuid>) {
+    if ids.is_empty() {
         return;
     }
     let files = files.clone();
     let removed = tokio::task::spawn_blocking(move || {
-        for receipt in receipts {
-            let run_id = receipt.run_id;
+        for run_id in ids {
+            let receipt = match files.read_receipt(run_id) {
+                Ok(Some(receipt)) => receipt,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(%run_id, %error, "could not read cron output publication receipt");
+                    continue;
+                }
+            };
             if let Err(error) = files.remove_receipt(receipt) {
                 tracing::warn!(%run_id, %error, "could not remove committed cron output; retry via orphan cleanup");
             }
         }
-    }).await;
+    })
+    .await;
     if let Err(error) = removed {
         tracing::warn!(%error, "cron output cleanup worker failed; retry via orphan cleanup");
     }

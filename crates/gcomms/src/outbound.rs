@@ -3,7 +3,7 @@
 //! the channel's rate limit, and the message row before and after delivery.
 
 use gobby_core::family::ConfigEpoch;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -151,27 +151,51 @@ pub async fn insert_outbound(
     file: Option<&OutboundFile>,
 ) -> Result<(), StoreError> {
     pool.transaction(None, async move |tx| {
-        insert_message_in(tx, message).await?;
-        if let Some(file) = file {
-            let size_bytes = i32::try_from(file.size_bytes).map_err(|_| StoreError::Insert)?;
-            tx.execute(
-                "INSERT INTO comms_attachments \
-                 (id, machine_id, message_id, filename, content_type, size_bytes) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-                &[
-                    &file.id,
-                    &file.machine_id,
-                    &message.id,
-                    &file.filename,
-                    &file.content_type,
-                    &size_bytes,
-                ],
-            )
-            .await?;
-        }
-        Ok(())
+        insert_outbound_in(tx, message, file).await
     })
     .await
+}
+
+/// Insert the pending send and its optional attachment metadata in the caller's transaction.
+pub async fn insert_outbound_in(
+    tx: &Transaction<'_>,
+    message: &CommsMessage,
+    file: Option<&OutboundFile>,
+) -> Result<(), StoreError> {
+    insert_message_in(tx, message).await?;
+    if let Some(file) = file {
+        let size_bytes = i32::try_from(file.size_bytes).map_err(|_| StoreError::Insert)?;
+        tx.execute(
+            "INSERT INTO comms_attachments \
+             (id, machine_id, message_id, filename, content_type, size_bytes) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[
+                &file.id,
+                &file.machine_id,
+                &message.id,
+                &file.filename,
+                &file.content_type,
+                &size_bytes,
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Check that the stored, enabled channel still belongs to the bound adapter's ID.
+pub async fn stored_channel_matches(
+    tx: &Transaction<'_>,
+    channel: &ChannelConfig,
+) -> Result<bool, StoreError> {
+    let row = tx
+        .query_opt(
+            "SELECT id FROM comms_channels WHERE name = $1 AND enabled",
+            &[&channel.name],
+        )
+        .await?;
+    let id = row.map(|row| row.try_get::<_, Uuid>(0)).transpose()?;
+    Ok(id == Some(channel.id))
 }
 
 /// Stores how a pending message ended. False when no pending row has that id. The row's own

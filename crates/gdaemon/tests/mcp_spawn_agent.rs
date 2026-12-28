@@ -7,13 +7,13 @@ use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
-use gobby_daemon::agent_spawn::{SpawnHost, SpawnIo, TerminalHealth};
+use gobby_daemon::agent_spawn::{LaunchPlan, SpawnHost, SpawnIo, TerminalHealth};
 use gobby_daemon::hub_launch::HubLaunchReply;
 use gobby_daemon::hub_launch::composition::{
-    AdmittedLaunch, LaunchOutcome, LaunchReceipt, LaunchRoute,
+    AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
 };
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
-use gobby_daemon::node_commands::{PromptTransport, Sandbox};
+use gobby_daemon::node_commands::{PromptTransport, Sandbox, SpawnPayload};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,8 +24,13 @@ use uuid::Uuid;
 
 use crate::fixture_database::migrated_database;
 
+#[cfg(unix)]
+#[path = "mcp_spawn_checkout_admission.rs"]
+mod checkout_admission;
 #[path = "mcp_spawn_lifecycle.rs"]
 mod lifecycle;
+#[path = "mcp_spawn_task_state.rs"]
+mod task_state;
 
 use lifecycle::{Pause, TestSpawnBinding};
 
@@ -44,7 +49,7 @@ const LOCAL: &str =
     include_str!("../../../tests/contracts/agents_launch/cases/local_spawn_tool.json");
 
 #[derive(Default)]
-struct FakeIo {
+pub(crate) struct FakeIo {
     hub: AtomicUsize,
     node: AtomicUsize,
     hub_refuses: bool,
@@ -82,6 +87,36 @@ struct FakeIo {
     node_prompt_contract_missing: bool,
     compensation_finished: tokio::sync::Notify,
     credentials: Option<Arc<gobby_runtime::managed::ManagedCredentials>>,
+    last_launch: Mutex<Option<LaunchIdentity>>,
+    preflight_modes: Mutex<Vec<Option<String>>>,
+}
+
+#[cfg(unix)]
+impl FakeIo {
+    pub(crate) fn for_http(hub_refuses: bool) -> Self {
+        Self {
+            hub_refuses,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn for_http_remote_in_doubt() -> (Self, &'static str) {
+        (
+            Self {
+                lose_node_reply: true,
+                ..Self::default()
+            },
+            NODE,
+        )
+    }
+
+    pub(crate) fn dispatches(&self) -> usize {
+        self.hub.load(Ordering::SeqCst) + self.node.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn last_launch(&self) -> Option<LaunchIdentity> {
+        self.last_launch.lock().expect("launch log").clone()
+    }
 }
 
 struct PreparedHubPrompt {
@@ -91,6 +126,24 @@ struct PreparedHubPrompt {
 }
 
 impl SpawnIo for FakeIo {
+    fn prepare_hub<'a>(
+        &'a self,
+        payload: &'a SpawnPayload,
+        cwd: &'a str,
+    ) -> BoxFut<'a, Option<LaunchPlan>> {
+        Box::pin(async move {
+            self.preflight_modes
+                .lock()
+                .unwrap()
+                .push(payload.code_index_preflight.clone());
+            Some(LaunchPlan::new(
+                Vec::new(),
+                Default::default(),
+                cwd.to_owned(),
+            ))
+        })
+    }
+
     fn node_connected(&self, machine: Uuid) -> bool {
         machine.to_string() == NODE && !self.node_offline
     }
@@ -114,6 +167,7 @@ impl SpawnIo for FakeIo {
     ) -> BoxFut<'a, LaunchReceipt> {
         Box::pin(async move {
             let identity = launch.identity;
+            *self.last_launch.lock().expect("launch log") = Some(identity.clone());
             *self.launch_budget.lock().unwrap() =
                 Some(deadline.saturating_duration_since(Instant::now()));
             if let Some(pause) = &self.launch_pause {
@@ -640,6 +694,53 @@ fn native_spawn_refuses_unproved_node_prompt_transport_before_reservation() -> R
             Ok(())
         },
     )
+}
+
+#[test]
+fn native_spawn_selects_code_index_preflight_for_non_docs_isolation() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        for (mode, task_id, category) in [
+            ("worktree", Some(TASK), None),
+            ("clone", Some(TASK), Some("code")),
+            ("worktree", None, None),
+            ("worktree", Some(TASK), Some("docs")),
+            ("clone", Some(TASK), Some("docs")),
+            ("none", None, None),
+        ] {
+            let mut args = spawn_arguments();
+            args["checkout_mode"] = json!(mode);
+            args["claim"] = json!(false);
+            if let Some(task_id) = task_id {
+                pool.get()
+                    .await?
+                    .execute(
+                        "UPDATE tasks SET category = $2 WHERE id = $1::text::uuid",
+                        &[&task_id, &category],
+                    )
+                    .await?;
+                args["task_id"] = json!(task_id);
+            }
+            let answer = call(registry, PARENT, args).await?;
+            assert_eq!(
+                answer["success"], true,
+                "{mode}, task category: {category:?}"
+            );
+            wait_for_status(pool, read_id(&answer, "run_id"), "running").await?;
+        }
+        let observed = io.preflight_modes.lock().unwrap();
+        assert_eq!(
+            observed.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [
+                Some("best_effort"),
+                Some("best_effort"),
+                Some("best_effort"),
+                None,
+                None,
+                None
+            ]
+        );
+        Ok(())
+    })
 }
 
 #[test]

@@ -145,6 +145,7 @@ fn operator() -> OperatorConversation {
 
 fn queued_wake(reason: &str) -> MailboxReceipt {
     MailboxReceipt {
+        recipient: SESSION_ID,
         wake_results: vec![json!({
             "session_id": SESSION_ID.to_string(),
             "delivered": false,
@@ -196,7 +197,10 @@ impl FakeComms {
                 will_respond: false,
                 source: Some(source_message()),
                 attachments: Vec::new(),
-                receipt: MailboxReceipt::default(),
+                receipt: MailboxReceipt {
+                    recipient: SESSION_ID,
+                    wake_results: Vec::new(),
+                },
                 mailbox_failure: false,
                 resolve_calls: Vec::new(),
                 respond_checks: Vec::new(),

@@ -3,10 +3,13 @@
 //! Admission runs in arrival order and commits each command's state effects. Every reply that
 //! names a run then waits for that run's earlier turns. A spawn starts its preparation only once
 //! its acceptance is delivered; an undelivered acceptance cancels the run.
+#[cfg(unix)]
+mod stop_exact;
+
 use super::{NodeAgents, launch::LaunchContext};
 #[cfg(unix)]
 use super::{
-    Preparing,
+    Preparing, code_index,
     lanes::Turn,
     launch::{LaunchFailure, cancelled_failure, now_ms, record_failure, spawn_plan, start_planned},
     repair::RepairEnv,
@@ -20,12 +23,12 @@ use super::{
 use crate::node_commands::workspace_bind::WorkspaceBindCommand;
 use crate::node_commands::{
     CONTRACT_VERSION, CancelCommand, CancelPayload, SpawnCommand, SpawnPayload, Stage,
-    WriteCommand, WritePayload,
+    StopExactCommand, WriteCommand, WritePayload,
 };
 #[cfg(unix)]
-use crate::node_commands::{CancelSignal, ExitReason, WriteKind};
+use crate::node_commands::{CancelSignal, ExitReason, StopExactPayload, WriteKind};
 #[cfg(unix)]
-use crate::pane_detection::pane_fingerprint;
+use crate::pane_detection::{PROMPT_PANE_BYTES, PROMPT_PANE_LINES, pane_fingerprint};
 #[cfg(unix)]
 use gobby_runtime::probe::codex::KEY_VARIABLE as CODEX_ENDPOINT_API_KEY_ENV;
 #[cfg(unix)]
@@ -53,16 +56,10 @@ pub(crate) const PREPARE_TIMEOUT: Duration = Duration::from_secs(300);
 const CANCEL_GRACE_MS: u64 = 1_000;
 /// Seed bound for the `uv` environment seed.
 #[cfg(unix)]
-const SEED_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const SEED_TIMEOUT: Duration = Duration::from_secs(180);
 /// Providers a spawn may name. Each maps to a command in `provider_command`.
 #[cfg(unix)]
 const PROVIDERS: [&str; 5] = ["claude", "codex", "grok", "droid", "agy"];
-/// The pane window a guarded attention answer is fingerprinted over, as Python's respond
-/// captures it: 15 lines within the host's default byte bound.
-#[cfg(unix)]
-const PROMPT_PANE_LINES: usize = 15;
-#[cfg(unix)]
-const PROMPT_PANE_BYTES: usize = 262_144;
 
 /// One admitted command. A reply decided at admission still waits for its run's earlier turns
 /// when it names a run; a cancel or write waits for them before it acts.
@@ -74,6 +71,14 @@ pub enum Admitted {
         request_id: String,
         run_id: String,
         signal: KillSignal,
+        turn: Turn,
+    },
+    #[cfg(unix)]
+    StopExact {
+        agents: Arc<NodeAgents>,
+        request_id: String,
+        payload: StopExactPayload,
+        superseded: bool,
         turn: Turn,
     },
     #[cfg(unix)]
@@ -108,6 +113,18 @@ impl Admitted {
                 turn.wait().await;
                 let reply = cancel_turn(&agents, &request_id, &run_id, signal).await;
                 Dispatched::held(reply, turn)
+            }
+            #[cfg(unix)]
+            Self::StopExact {
+                agents,
+                request_id,
+                payload,
+                superseded,
+                turn,
+            } => {
+                turn.wait().await;
+                let result = stop_exact::run(&agents, payload, superseded).await;
+                Dispatched::held(reply_ok(&request_id, json!(result)), turn)
             }
             #[cfg(unix)]
             Self::Write {
@@ -297,6 +314,13 @@ pub async fn admit(
         },
         "agent.cancel" => match serde_json::from_value::<CancelCommand>(frame) {
             Ok(command) => cancel(agents, request_id, command.payload).await,
+            Err(error) => answered(invalid_payload(&request_id, &error)),
+        },
+        "agent.stop_exact" => match serde_json::from_value::<StopExactCommand>(frame) {
+            #[cfg(unix)]
+            Ok(command) => stop_exact::admit(agents, request_id, command.payload).await,
+            #[cfg(not(unix))]
+            Ok(_) => answered(unsupported_platform(&request_id)),
             Err(error) => answered(invalid_payload(&request_id, &error)),
         },
         "terminal.write" => match serde_json::from_value::<WriteCommand>(frame) {
@@ -521,6 +545,29 @@ async fn prelaunch(
     if *cancelled.borrow() {
         return Err(cancelled_failure());
     }
+    let prompt = tokio::select! {
+        biased;
+        () = &mut deadline => return Err(timeout_failure()),
+        () = cancel_recorded(&mut cancelled) => return Err(cancelled_failure()),
+        prompt = async {
+            let warning = code_index::warning(&agents.home, context, payload, &cwd).await?;
+            match code_index::hub_prompt(agents, payload, &warning).await {
+                Ok(prompt) => Some(prompt),
+                Err(_) => {
+                    tracing::warn!(run_id = %payload.run_id, "Code-index warning relay failed");
+                    Some(crate::nodes::code_index_warning::warning_prompt(
+                        &payload.prompt,
+                        &warning.message,
+                    ))
+                }
+            }
+        } => prompt,
+    };
+    let prepared = prompt.map(|prompt| SpawnPayload {
+        prompt,
+        ..payload.clone()
+    });
+    let payload = prepared.as_ref().unwrap_or(payload);
     let mut plan = spawn_plan(agents, context, &payload.run_id, payload, &cwd);
     let (argv, env) = tokio::select! {
         biased;
@@ -626,7 +673,19 @@ async fn cancel(agents: &Arc<NodeAgents>, request_id: String, payload: CancelPay
         let mut state = agents.state.lock().await;
         // Taken under the state lock, so the run's turns follow the order its admissions commit.
         let turn = agents.lanes.enter(&run_id);
-        let known = state.runs.contains_key(&run_id);
+        let current = state.runs.get(&run_id);
+        if let (Some(requested), Some(current)) = (payload.terminal_id.as_deref(), current)
+            && requested != current.terminal_id
+        {
+            let reply = reply_err(
+                &request_id,
+                "terminal_mismatch",
+                "the run has a different recorded terminal",
+                Stage::None,
+            );
+            return Admitted::Answered(Dispatched::held(reply, turn));
+        }
+        let known = current.is_some();
         let mut next = state.clone();
         next.cancelled.insert(run_id.clone(), now_ms());
         if let Err(error) = next.commit(&agents.home, &agents.changed) {

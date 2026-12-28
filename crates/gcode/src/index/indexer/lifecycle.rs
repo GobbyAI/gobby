@@ -95,8 +95,9 @@ pub(super) fn refresh_project_stats(
 
     // A failed checkout fence here means the checkout moved under a running
     // index; the run must fail instead of reporting stale stats as success.
+    let mut tx = crate::db::transaction(conn, target.lease)?;
     api::upsert_project_stats(
-        conn,
+        &mut tx,
         machine_id,
         &IndexedProject {
             id: target.project_id.to_string(),
@@ -117,7 +118,9 @@ pub(super) fn refresh_project_stats(
             target.project_id,
             target.root_path.display()
         )
-    })
+    })?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub(super) fn get_stale_files(
@@ -268,12 +271,12 @@ fn count_machine_rows(
         return 0;
     };
     let sql = if symbols {
-        "SELECT COUNT(*)::BIGINT AS count
-         FROM code_symbols cs
+        "SELECT COALESCE(SUM(cif.symbol_count), 0)::BIGINT AS count
+         FROM code_indexed_files cif
          JOIN code_indexed_file_states cifs
-           ON cifs.project_id = cs.project_id
-          AND cifs.file_path = cs.file_path
-          AND cifs.content_hash = cs.file_content_hash
+           ON cifs.project_id = cif.project_id
+          AND cifs.file_path = cif.file_path
+          AND cifs.content_hash = cif.content_hash
          WHERE cifs.machine_id = $1 AND cifs.project_id = $2"
     } else {
         "SELECT COUNT(*)::BIGINT AS count

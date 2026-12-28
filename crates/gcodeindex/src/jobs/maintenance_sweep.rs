@@ -32,14 +32,13 @@ pub use gobby_code::node::hub::job_maintenance::PurgeCounts;
 use gobby_code::node::hub::job_sync::SyncHub;
 use gobby_core::child::{
     Capture, ChildSpec, EnvPolicy, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
-    run_blocking,
 };
 use gobby_core::installed_set::{native_bin_dir, native_bin_name};
 use serde_json::Value;
 
 use super::JobCtx;
 use super::child::{
-    STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact, typed_error,
+    STDERR_CAP, STDOUT_CAP, classify, final_error_block, redact, run_child, typed_error,
 };
 use super::maintenance::{MaintenanceError, MaintenanceLaunch};
 use super::maintenance_log::{LoggedFailure, MaintenanceEvent, MaintenanceLog};
@@ -198,7 +197,7 @@ impl GcodeCliSweepCommands {
             stderr: Capture::Tail(STDERR_CAP),
             leader_exit: LeaderExit::AwaitEof,
         };
-        let (code, capture) = match run_blocking(spec, deadline(timeout)) {
+        let (code, capture) = match run_child(&self.binary, spec, timeout) {
             RunOutcome::Exited { code, capture, .. } => (code, capture),
             RunOutcome::Signaled {
                 signal, capture, ..
@@ -388,7 +387,7 @@ impl HubSweepStore {
 impl SweepStore for HubSweepStore {
     fn orphans(&self) -> Result<Vec<String>, StoreError> {
         self.hub
-            .with(|conn, _machine| job_maintenance::orphaned_projects(conn))
+            .read(|conn, _machine| job_maintenance::orphaned_projects(conn))
             .map_err(store_error)
     }
 
@@ -403,7 +402,7 @@ impl SweepStore for HubSweepStore {
         active_local_ids: &[String],
     ) -> Result<Vec<String>, StoreError> {
         self.hub
-            .with(|conn, _machine| job_maintenance::graph_listing_targets(conn, active_local_ids))
+            .read(|conn, _machine| job_maintenance::graph_listing_targets(conn, active_local_ids))
             .map_err(store_error)
     }
 

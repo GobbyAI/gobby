@@ -1,5 +1,7 @@
 //! Dormant MCP tools for pipeline definitions.
 
+pub mod executions;
+
 use std::sync::Arc;
 
 use gobby_core::domain_error::DomainError;
@@ -120,7 +122,11 @@ impl ToolFamily for PipelineDefinitionTools {
                 true,
             ),
         ];
-        ToolServer::new("gobby-workflows", "Workflow definition tools", tools)
+        ToolServer::new(
+            "gobby-workflows",
+            gobby_templates::mcp::WORKFLOWS_SERVER_DESCRIPTION,
+            tools,
+        )
     }
 }
 

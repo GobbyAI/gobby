@@ -25,7 +25,7 @@ async function loadModule() {
 }
 
 describe("useChat streaming and event handling", () => {
-  it("handles chat_stream messages", async () => {
+  it("routes chat_stream messages and logs only their type", async () => {
     await loadModule();
     const { result } = renderHook(() => useChat());
 
@@ -49,6 +49,11 @@ describe("useChat streaming and event handling", () => {
         request_id: requestId,
         content: "Hello ",
         done: false,
+        prompt: "fixture-private-prompt",
+        cwd: "/fixture/private/path",
+        tool_input: { text: "fixture-private-tool-input" },
+        credentials: "fixture-private-credential",
+        injected_context: "fixture-private-injected-context",
       });
     });
 
@@ -58,6 +63,146 @@ describe("useChat streaming and event handling", () => {
     );
     expect(assistantMsgs).toHaveLength(1);
     expect(assistantMsgs[0].content).toContain("Hello");
+    const debugCalls: unknown[][] = context.consoleSpy.debug.mock.calls;
+    const streamLogs = debugCalls.filter(
+      ([label, type]) =>
+        label === "WebSocket message:" && type === "chat_stream",
+    );
+    expect(streamLogs.map((args) => args.length)).toEqual([2]);
+  });
+
+  it.each([
+    "Blocked by the approval policy",
+    "Prompt blocked by workflow",
+    "Failed to start chat session. Please try again.",
+  ])("ends only the matching request with the chat error %s", async (error) => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    const trace = vi.spyOn(console, "trace").mockImplementation(() => {});
+    const consoleSpies = [...Object.values(context.consoleSpy), info, trace];
+    await loadModule();
+    const { result } = renderHook(() => useChat());
+    const ws = mockWs.instances[0];
+    act(() => ws.simulateOpen());
+    act(() => result.current.sendMessage("Hello"));
+    const { request_id }: { request_id: string } = JSON.parse(
+      ws.send.mock.calls[ws.send.mock.calls.length - 1][0],
+    );
+    const message_id = "chat-error-fixture-message";
+    const errorDetail = "fixture-private-provider-error";
+    const frame = {
+      type: "chat_error",
+      message_id,
+      code: "INTERNAL_ERROR",
+      error,
+      error_detail: errorDetail,
+    };
+
+    act(() =>
+      ws.simulateMessage({
+        type: "chat_stream",
+        request_id,
+        message_id,
+        content: "Partial reply",
+        done: false,
+      }),
+    );
+    const runningMessages = result.current.messages;
+    act(() => ws.simulateMessage({ ...frame, request_id: "previous-request" }));
+    expect(result.current.isStreaming).toBe(true);
+    expect(result.current.messages).toBe(runningMessages);
+
+    act(() => ws.simulateMessage({ ...frame, request_id }));
+    expect(result.current.isStreaming).toBe(false);
+    const systemMessages = result.current.messages.filter(
+      ({ role }) => role === "system",
+    );
+    expect(systemMessages.map(({ content }) => content)).toEqual([
+      `Error: ${error}`,
+    ]);
+    expect(
+      result.current.messages.find(({ id }) => id === message_id)?.content,
+    ).toBe("Partial reply");
+    expect(
+      consoleSpies.some((spy) =>
+        spy.mock.calls.some((args: unknown[]) =>
+          JSON.stringify(args).includes(errorDetail),
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it("continues the same reply after the chat history notice", async () => {
+    await loadModule();
+    const { result } = renderHook(() => useChat());
+    const ws = mockWs.instances[0];
+    act(() => ws.simulateOpen());
+    act(() => result.current.sendMessage("Hello"));
+    const { request_id }: { request_id: string } = JSON.parse(
+      ws.send.mock.calls[ws.send.mock.calls.length - 1][0],
+    );
+    const stream = {
+      type: "chat_stream",
+      request_id,
+      message_id: "history-notice-reply",
+    };
+
+    act(() =>
+      ws.simulateMessage({ ...stream, content: "First ", done: false }),
+    );
+    const notice =
+      "Your message could not be saved to chat history. The turn will continue.";
+    act(() =>
+      ws.simulateMessage({
+        type: "error",
+        request_id,
+        code: "CHAT_HISTORY_UNAVAILABLE",
+        message: notice,
+      }),
+    );
+    expect(
+      result.current.messages.find(({ role }) => role === "system")?.content,
+    ).toBe(notice);
+    expect(result.current.isStreaming).toBe(true);
+
+    act(() => ws.simulateMessage({ ...stream, content: "second", done: true }));
+    const assistant = result.current.messages.filter(
+      ({ role }) => role === "assistant",
+    );
+    expect(assistant).toHaveLength(1);
+    expect(assistant[0]).toMatchObject({
+      id: stream.message_id,
+      content: "First second",
+    });
+    expect(result.current.isStreaming).toBe(false);
+  });
+
+  it("shows a request validation error as a system notice", async () => {
+    await loadModule();
+    const { result } = renderHook(() => useChat());
+    const ws = mockWs.instances[0];
+    act(() => ws.simulateOpen());
+    act(() => result.current.sendMessage("Hello"));
+    const { request_id }: { request_id: string } = JSON.parse(
+      ws.send.mock.calls[ws.send.mock.calls.length - 1][0],
+    );
+
+    act(() =>
+      ws.simulateMessage({
+        type: "error",
+        request_id,
+        code: "ERROR",
+        message: "Invalid chat content or attachments",
+      }),
+    );
+    const notices = result.current.messages.filter(
+      ({ role }) => role === "system",
+    );
+    expect(notices.map(({ content }) => content)).toEqual([
+      "Invalid chat content or attachments",
+    ]);
+    expect(
+      result.current.messages.some(({ role }) => role === "assistant"),
+    ).toBe(false);
   });
 
   it("ignores stream frames from a stale socket after reconnect", async () => {

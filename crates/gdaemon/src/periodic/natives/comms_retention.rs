@@ -172,12 +172,13 @@ mod tests {
     fn registrations() -> Vec<&'static NativeEntry> {
         NATIVE_STEPS
             .iter()
-            .filter(|entry| entry.group == GROUP)
+            .filter(|entry| entry.group == GROUP && entry.family == Some("communications"))
             .collect()
     }
 
-    /// Both COMMS-1 steps bind together on a hub, for the communications family, at the cut
-    /// the loop list names; the row's AG-3 and COMMS-2 steps stay with the worker.
+    /// Both COMMS-1 steps bind together on a hub at the communications family's CP-WAVE3-CUT.
+    /// The dormant delivered-mailbox-retention step belongs to the agents family's own
+    /// CP-WAVE2-CUT. The COMMS-2 steps stay with the worker.
     #[test]
     fn registers_the_comms_cohort_once_for_its_cut() {
         let entries: Vec<_> = registrations()

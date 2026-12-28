@@ -16,6 +16,9 @@ use tokio_postgres::{Client, NoTls};
 
 use crate::fixture_database::ready_database;
 
+#[path = "obs_periodic/binding.rs"]
+mod binding;
+
 fn writer(url: &str) -> Pool {
     Pool::build(
         url,
@@ -42,22 +45,26 @@ pub(crate) async fn lease_writer(client: &Client, url: &str) -> Pool {
 
 #[tokio::test]
 async fn obs_writes_refuse_stale_epoch() {
-    refused_writes(Loss::Stale).await;
+    let (before, after) = refused_writes(Loss::Stale).await;
+    assert_eq!(after, before, "a stale epoch changes no stored row");
 }
 
 #[tokio::test]
 async fn obs_writes_refuse_old_capture_after_rebind() {
-    refused_writes(Loss::Rebound).await;
+    let (before, after) = refused_writes(Loss::Rebound).await;
+    assert_eq!(after, before, "a replaced capture changes no stored row");
 }
 
 #[tokio::test]
 async fn obs_writes_refuse_revoked_lease() {
-    refused_writes(Loss::Revoked).await;
+    let (before, after) = refused_writes(Loss::Revoked).await;
+    assert_eq!(after, before, "a revoked lease changes no stored row");
 }
 
 #[tokio::test]
 async fn obs_writes_refuse_another_pools_capture() {
-    refused_writes(Loss::Foreign).await;
+    let (before, after) = refused_writes(Loss::Foreign).await;
+    assert_eq!(after, before, "a foreign capture changes no stored row");
 }
 
 enum Loss {
@@ -68,7 +75,7 @@ enum Loss {
     Foreign,
 }
 
-async fn refused_writes(loss: Loss) {
+async fn refused_writes(loss: Loss) -> (Vec<String>, Vec<String>) {
     let database = ready_database().expect("isolated OBS fence fixture");
     let pool = writer(database.url());
     let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
@@ -164,7 +171,6 @@ async fn refused_writes(loss: Loss) {
         );
     }
     assert_eq!(refused_effects, [1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0]);
-    assert_eq!(after, before, "a refused write changes no stored row");
     assert!(
         matches!(
             owned,
@@ -184,6 +190,7 @@ async fn refused_writes(loss: Loss) {
         "{owned:?}"
     );
     assert_eq!(owned_effects, [0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1, 2, 2]);
+    (before, after)
 }
 
 #[derive(Debug)]
@@ -271,15 +278,17 @@ async fn write_effects(client: &Client) -> Vec<i64> {
 
 #[tokio::test]
 async fn obs_snapshot_takeover_between_save_and_trim() {
-    snapshot_takeover(true).await;
+    let (saved, expired) = snapshot_takeover(true).await;
+    assert_eq!((saved, expired), (1, 1), "takeover preserves both rows");
 }
 
 #[tokio::test]
 async fn obs_snapshot_takeover_without_a_caller_capture() {
-    snapshot_takeover(false).await;
+    let (saved, expired) = snapshot_takeover(false).await;
+    assert_eq!((saved, expired), (1, 1), "takeover preserves both rows");
 }
 
-async fn snapshot_takeover(caller_capture: bool) {
+async fn snapshot_takeover(caller_capture: bool) -> (i64, i64) {
     let database = ready_database().expect("isolated OBS snapshot fixture");
     let pool = writer(database.url());
     let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
@@ -401,9 +410,9 @@ async fn snapshot_takeover(caller_capture: bool) {
         ),
         "{outcome:?}"
     );
-    assert_eq!((saved, expired), (1, 1));
     assert!(current.save.is_ok());
     assert_eq!(current.trim.expect("new owner can trim"), 1);
+    (saved, expired)
 }
 
 #[test]
@@ -416,7 +425,7 @@ fn obs_periodic_iterations_preserve_effects() {
         .enable_all()
         .build()
         .expect("isolated test runtime");
-    runtime.block_on(async {
+    let snapshots_after_trim_error = runtime.block_on(async {
         let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
             .await
             .expect("connect to migrated OBS fixture");
@@ -426,15 +435,17 @@ fn obs_periodic_iterations_preserve_effects() {
         tool_archive(&pool, &client, clock).await;
         span_cleanup(&pool, &client, clock).await;
         observation_cleanup(&pool, &client, clock).await;
-        snapshot_iteration(&pool, &client, clock).await;
+        let snapshots_after_trim_error = snapshot_iteration(&pool, &client, clock).await;
         drop(pool);
         drop(client);
         connection
             .await
             .expect("connection task")
             .expect("connection");
+        snapshots_after_trim_error
     });
     database.teardown().expect("drop OBS run database");
+    assert_eq!(snapshots_after_trim_error, 1, "save survives a trim error");
     resource_iteration();
     cadence_and_defaults();
 }
@@ -706,7 +717,7 @@ async fn observation_cleanup(pool: &Pool, client: &Client, clock: DateTime<Utc>)
     );
 }
 
-async fn snapshot_iteration(pool: &Pool, client: &Client, clock: DateTime<Utc>) {
+async fn snapshot_iteration(pool: &Pool, client: &Client, clock: DateTime<Utc>) -> i64 {
     execute(client, r#"
         INSERT INTO metric_snapshots (timestamp, metrics_json)
         SELECT '2026-07-31T11:00:00Z'::timestamptz + n * INTERVAL '1 second', '{}'::jsonb
@@ -784,14 +795,11 @@ async fn snapshot_iteration(pool: &Pool, client: &Client, clock: DateTime<Utc>) 
         failed_trim.trim,
         Err(IterationError::Database(TransactionError::Server(_)))
     ));
-    assert_eq!(
-        count(
-            client,
-            "SELECT count(*) FROM metric_snapshots WHERE metrics_json ? 'saved_before_trim_error'"
-        )
-        .await,
-        1
-    );
+    count(
+        client,
+        "SELECT count(*) FROM metric_snapshots WHERE metrics_json ? 'saved_before_trim_error'",
+    )
+    .await
 }
 
 #[cfg(unix)]

@@ -114,7 +114,7 @@ impl DroidPlanFixture {
             &self.payload,
             &self.workspace,
         )
-        .map(|(argv, _)| argv)
+        .map(|(argv, _, _)| argv)
     }
 
     fn provider_args<'a>(&self, argv: &'a [String]) -> Result<&'a [String]> {

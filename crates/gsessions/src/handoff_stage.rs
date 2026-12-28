@@ -241,7 +241,11 @@ async fn compact_web_chat(
             })
             .await;
         if let Err(error) = &recorded {
-            tracing::warn!(%session_id, %attempt_id, %error, "compact delivery was not recorded");
+            let error_class = match error {
+                HandoffError::Refused(_) => "refused",
+                HandoffError::Storage(error) => error.log_class(),
+            };
+            tracing::warn!(%session_id, %attempt_id, error_class, "compact delivery was not recorded");
         }
         result["handoff_delivered"] = Value::Bool(recorded.is_ok());
     }
@@ -406,7 +410,7 @@ async fn stage_terminal(
 
 /// The provider of the session's active agent run when its CLI reads nothing from its
 /// terminal.
-async fn headless_provider(
+pub async fn headless_provider(
     pool: &Pool,
     session_id: Uuid,
 ) -> Result<Option<String>, TransactionError> {
@@ -426,7 +430,7 @@ async fn headless_provider(
         let mode: Option<String> = run.get(1);
         let headless = match provider.as_str() {
             "droid" => true,
-            "grok" => mode.as_deref() != Some("terminal"),
+            "agy" | "grok" => mode.as_deref() != Some("terminal"),
             _ => false,
         };
         headless.then_some(provider)

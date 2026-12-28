@@ -81,6 +81,13 @@ pub trait AfterToolPorts: Sync {
         job_tree: Option<&str>,
     ) -> impl Future<Output = Result<(), HandlerError>> + Send;
 
+    /// Keeps the time of the call's completion with the files it still has to be credited with.
+    fn mark_credit_owed(
+        &self,
+        event: &HookEvent,
+        session_id: &str,
+    ) -> impl Future<Output = Result<(), HandlerError>> + Send;
+
     /// `_release_worktree_edit_calls`.
     fn release_worktree_edit_calls(
         &self,
@@ -194,7 +201,12 @@ async fn settle(
 
     let bash = tool_name == "Bash";
     if bash && !event.data.contains_key("canonical_tool_kind") {
-        ports.normalize_tool_fields(event).await?;
+        // The completion reads none of the normalized fields, so the finished call is completed
+        // before the failure is returned.
+        if let Err(error) = ports.normalize_tool_fields(event).await {
+            ports.complete_task_bindings(event, session_id).await?;
+            return Err(error);
+        }
     }
     let canonical_edit = event
         .data
@@ -205,20 +217,28 @@ async fn settle(
     let edit = ports.is_edit_tool(&tool_name.to_lowercase()) || canonical_edit;
     let pending = flag(&event.data, "_verification_pending");
 
-    let (job_tree, shell_recorded) = if bash {
-        let tree = ports.receipt_job_tree(event, session_id).await?;
-        let recorded = ports
-            .record_worktree_shell_writes(event, session_id, tree.as_deref())
-            .await
-            .is_ok();
+    let mut outcome = Ok(());
+    let mut tree_failed = false;
+    let mut job_tree = None;
+    if bash {
+        outcome = match ports.receipt_job_tree(event, session_id).await {
+            Ok(tree) => {
+                job_tree = tree;
+                ports
+                    .record_worktree_shell_writes(event, session_id, job_tree.as_deref())
+                    .await
+            }
+            // The call's writes stay unsettled: its receipt is kept.
+            Err(error) => {
+                tree_failed = true;
+                Err(error)
+            }
+        };
         // edit_attribution.py:268-269: the session id alone, never the error, command or paths.
-        if !recorded {
+        if outcome.is_err() {
             tracing::warn!(session_id, "Failed to attribute worktree shell writes");
         }
-        (tree, recorded)
-    } else {
-        (None, false)
-    };
+    }
     if !failed && !pending && edit {
         logged(
             "record file mutation",
@@ -227,30 +247,60 @@ async fn settle(
                 .await,
         );
     }
-    if shell_recorded {
-        // edit_attribution.py:176-177: the session id alone, never the error, command or paths.
-        if ports
+    if bash && outcome.is_ok() {
+        outcome = ports
             .adopt_shell_writes(event, session_id, job_tree.as_deref())
-            .await
-            .is_err()
-        {
+            .await;
+        // edit_attribution.py:176-177: the session id alone, never the error, command or paths.
+        if outcome.is_err() {
             tracing::warn!(session_id, "Failed to adopt shell writes to claimed tasks");
         }
-    } else if !bash && edit {
-        ports.release_worktree_edit_calls(event, session_id).await?;
+    }
+    // A failed release fails the hook after the completion: the call is closed, and a replay
+    // releases the checkout entry that stays.
+    let released = if !bash && edit {
+        ports.release_worktree_edit_calls(event, session_id).await
+    } else {
+        Ok(())
+    };
+    if released.is_err() {
+        let execution_id = execution_id(event);
+        tracing::warn!(
+            session_id,
+            execution_id,
+            "Edit call closes with its checkout entry unreleased"
+        );
     }
 
+    // Only a replay can still record the job tree or the deferral of a background call, or credit
+    // the files of a finished one, so each failure fails the hook, after the completion.
+    let receipt = if bash {
+        background_receipt(&Value::Object(event.data.clone()))
+    } else {
+        None
+    };
+    if receipt.is_none() && !pending {
+        if outcome.is_err() {
+            logged(
+                "keep the owed file credit",
+                ports.mark_credit_owed(event, session_id).await,
+            );
+        }
+    } else if !tree_failed {
+        outcome = Ok(());
+    }
     if bash && let Some(execution_id) = execution_id(event) {
-        match background_receipt(&Value::Object(event.data.clone())) {
+        match receipt {
             Some(receipt) => {
-                ports
+                let deferred = ports
                     .defer_git_operation_call(
                         session_id,
                         &execution_id,
                         &receipt,
                         job_tree.as_deref(),
                     )
-                    .await?;
+                    .await;
+                outcome = outcome.and(deferred);
             }
             None if !pending => logged(
                 "finish git operation",
@@ -261,7 +311,8 @@ async fn settle(
             None => {}
         }
     }
-    ports.complete_task_bindings(event, session_id).await
+    ports.complete_task_bindings(event, session_id).await?;
+    outcome.and(released)
 }
 
 /// `tool_execution_id` (`events.py:193`): the wrapped verification id, else the request id.
@@ -285,8 +336,8 @@ fn flag(fields: &Map<String, Value>, key: &str) -> bool {
 
 /// Python wraps these steps in `try`/`except` at the call site: log and continue.
 fn logged(step: &str, result: Result<(), HandlerError>) {
-    if let Err(error) = result {
-        tracing::warn!(%error, "AfterTool {step} failed");
+    if result.is_err() {
+        tracing::warn!("AfterTool {step} failed");
     }
 }
 

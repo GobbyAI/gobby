@@ -18,6 +18,8 @@ pub(super) use gobby_core::agy_tools::TOOL_NAMES;
 
 pub(super) const PROVIDER: &str = "agy";
 
+pub(super) const NATIVE_PATH_TOOLS: &[&str] = &["read_file", "write_file", "edit_file"];
+
 /// `AGY_APPROVAL_DENIED_REASON`.
 const APPROVAL_DENIED_REASON: &str =
     "This tool requires user approval, which Antigravity cannot collect; the call is denied.";
@@ -40,6 +42,30 @@ const PAYLOAD_ALIASES: &[(&str, &str)] = &[
 /// The AGY hook contract for a hook name or alias (`get_agy_contract`).
 pub(super) fn hook(hook_type: &str) -> Option<&'static HookCapability> {
     provider_capabilities(PROVIDER)?.get_hook(hook_type)
+}
+
+fn normalize_file_args(raw_name: &str, args: &mut Map<String, Value>) {
+    if let Some(path @ Value::String(_)) = args.get("Path").cloned() {
+        match args.get("file_path") {
+            None => {
+                args.insert("file_path".into(), path);
+            }
+            Some(existing) if existing != &path => {
+                // Keep both targets visible to the shared mutation path checks.
+                if let Some(Value::Array(paths)) = args.get_mut("file_paths") {
+                    paths.push(path);
+                } else {
+                    args.insert("file_paths".into(), Value::Array(vec![path]));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    if raw_name == "write_file"
+        && let Some(content) = args.get("Content").cloned()
+    {
+        args.entry("content").or_insert(content);
+    }
 }
 
 /// `normalize_agy_tool_call`. The flag says the returned `tool_input` is the call's own
@@ -70,6 +96,11 @@ fn tool_call(raw_name: &str, input: Option<&Value>) -> (Vec<(&'static str, Value
             };
             shared = false;
         }
+    }
+    if NATIVE_PATH_TOOLS.contains(&raw_name)
+        && let Some(args) = tool_input.as_object_mut()
+    {
+        normalize_file_args(raw_name, args);
     }
     let mut fields = vec![("tool_name", name), ("tool_input", tool_input)];
     if input.is_object() {

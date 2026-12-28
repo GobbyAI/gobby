@@ -195,6 +195,7 @@ pub fn read_partition_signature(
 
 pub struct ReplaceTxn<'a> {
     tx: Transaction<'a>,
+    lease: Option<&'a super::IndexLease>,
     machine_id: Uuid,
     project_id: Uuid,
     prior: Vec<StoredCommunity>,
@@ -211,9 +212,35 @@ pub fn begin_community_refresh<'a>(
     machine_id: &str,
     project_id: &str,
 ) -> anyhow::Result<ReplaceTxn<'a>> {
+    let tx = super::transaction(conn, None)?;
+    lock_refresh_state(tx, machine_id, project_id, None)
+}
+
+pub(crate) fn begin_bounded_community_refresh<'a>(
+    conn: &'a mut Client,
+    machine_id: &str,
+    project_id: &str,
+    lease: Option<&'a super::IndexLease>,
+) -> anyhow::Result<ReplaceTxn<'a>> {
+    let tx = if lease.is_some() {
+        super::transaction(conn, lease)?
+    } else {
+        // The preliminary read holds no fence, but a blocked worker must still stop promptly.
+        let mut tx = super::read_committed_transaction(conn)?;
+        super::bound_index_lock_wait(&mut tx)?;
+        tx
+    };
+    lock_refresh_state(tx, machine_id, project_id, lease)
+}
+
+fn lock_refresh_state<'a>(
+    mut tx: Transaction<'a>,
+    machine_id: &str,
+    project_id: &str,
+    lease: Option<&'a super::IndexLease>,
+) -> anyhow::Result<ReplaceTxn<'a>> {
     let machine_id = id_param(machine_id)?;
     let project_id = id_param(project_id)?;
-    let mut tx = conn.transaction()?;
     let state = tx
         .query_opt(
             "SELECT community_id_watermark, partition_signature, community_input_digest
@@ -228,6 +255,7 @@ pub fn begin_community_refresh<'a>(
     let input_digest = state.get(2);
     Ok(ReplaceTxn {
         tx,
+        lease,
         machine_id,
         project_id,
         prior: Vec::new(),
@@ -239,6 +267,13 @@ pub fn begin_community_refresh<'a>(
 }
 
 impl ReplaceTxn<'_> {
+    fn check_lease(&self) -> anyhow::Result<()> {
+        if let Some(lease) = self.lease {
+            lease.check()?;
+        }
+        Ok(())
+    }
+
     pub fn load_prior(&mut self) -> anyhow::Result<()> {
         self.prior = read_rows(&mut self.tx, &self.machine_id, &self.project_id, true)?;
         Ok(())
@@ -262,6 +297,7 @@ impl ReplaceTxn<'_> {
              WHERE machine_id = $1 AND project_id = $2",
             &[&self.machine_id, &self.project_id, &input_digest],
         )?;
+        self.check_lease()?;
         self.tx.commit()?;
         Ok(())
     }
@@ -361,6 +397,7 @@ impl ReplaceTxn<'_> {
                 &input_digest,
             ],
         )?;
+        self.check_lease()?;
         self.tx.commit()?;
         Ok(())
     }

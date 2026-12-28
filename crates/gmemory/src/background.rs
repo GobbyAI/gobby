@@ -1,4 +1,4 @@
-//! Dormant Memory background fixture entry points.
+//! Memory background passes shared by the native scheduler and parity tests.
 
 use std::time::Duration;
 
@@ -10,15 +10,14 @@ use gobby_core::{
 use crate::{graph::GraphQueue, projection_repair::SLOT};
 
 // Match src/gobby/runner_maintenance_recurring.py::memory_reconcile_loop.
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RECONCILE_RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// Runs one fixture pass through the Memory recovery and lease admission gate.
+/// Runs one graph queue pass through the Memory recovery and lease admission gate.
 ///
 /// The pass runs only when the current spawn's recovery has published the projection repair as
 /// succeeded and the lease is active. A context without recovery progress never admits a pass.
-#[doc(hidden)]
-pub async fn run_graph_queue_fixture(
+pub async fn run_graph_queue(
     context: &FamilyContext,
     queue: &GraphQueue,
 ) -> Result<usize, &'static str> {
@@ -28,9 +27,8 @@ pub async fn run_graph_queue_fixture(
     queue.run_once().await
 }
 
-/// Runs one reconcile fixture pass and returns its next delay if admitted.
-#[doc(hidden)]
-pub async fn run_reconcile_fixture(
+/// Runs one reconcile pass and returns its next delay if admitted.
+pub async fn run_reconcile(
     context: &FamilyContext,
     interval: Option<Duration>,
 ) -> Option<Duration> {
@@ -54,6 +52,11 @@ pub async fn run_reconcile_fixture(
         interval
     })
 }
+
+#[doc(hidden)]
+pub use run_graph_queue as run_graph_queue_fixture;
+#[doc(hidden)]
+pub use run_reconcile as run_reconcile_fixture;
 
 fn admits_background_pass(context: &FamilyContext) -> bool {
     context.lease_state() == Some(LeaseState::Active)

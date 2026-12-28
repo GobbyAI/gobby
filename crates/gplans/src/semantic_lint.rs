@@ -11,7 +11,7 @@ mod coverage;
 mod delete_lines;
 mod growth;
 mod inventory;
-mod ordering;
+pub(crate) mod ordering;
 mod production_size;
 
 pub use compose::lint_plan_document;

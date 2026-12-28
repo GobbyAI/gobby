@@ -16,6 +16,29 @@ use crate::startup::{START_FORM, StartForm};
 
 const HUB_STEP: &str = "PostgreSQL hub initialized";
 
+#[test]
+fn health_snapshot_returns_pending_while_startup_records_are_locked() {
+    let progress = StartupProgress::new();
+    progress.finish();
+    progress.mark_recovery_ready();
+    progress.set_install_dir("/fixture/install");
+    let records = progress.records();
+
+    let snapshot = std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let progress = &progress;
+        scope.spawn(move || send.send(progress.health_snapshot()).unwrap());
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        drop(records);
+        result.expect("health must return while the startup writer holds the records")
+    });
+
+    assert!(!snapshot.done);
+    assert!(!snapshot.recovery_ready);
+    assert!(snapshot.install_dir.is_none());
+    assert!(progress.health_snapshot().recovery_ready);
+}
+
 /// Text no public body may carry: a path, a user id, a credential, a key and a URL with userinfo
 /// and query.
 const SENTINELS: [&str; 5] = [

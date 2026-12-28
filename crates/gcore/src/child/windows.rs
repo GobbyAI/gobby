@@ -17,8 +17,6 @@ use std::os::windows::io::{
     AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle,
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
@@ -37,7 +35,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
     PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
-    SetNamedPipeHandleState,
+    PeekNamedPipe, SetNamedPipeHandleState,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION,
@@ -49,8 +47,8 @@ use crate::windows_security::OwnerOnlySecurity;
 use super::ProviderEnvironment;
 use super::run::{ChildError, SpawnFailure, StopLadder};
 use super::watchdog::{
-    FailClass, LaunchReply, StdioMode, StopRequest, WATCHDOG_REFUSED, decode_request, read_frame,
-    write_reply,
+    FailClass, FrameError, LaunchReply, STOP_PIPE_BUFFER_BYTES, StdioMode, StopRequest,
+    WATCHDOG_REFUSED, decode_request, read_frame, stop_frame_ready, write_reply,
 };
 pub(super) use super::windows_spawn::OneShot;
 use super::windows_spawn::{Program, attach_to_job, null_device};
@@ -89,8 +87,8 @@ fn create_pipe(name: &str) -> io::Result<OwnedHandle> {
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            4096,
-            4096,
+            STOP_PIPE_BUFFER_BYTES,
+            STOP_PIPE_BUFFER_BYTES,
             0,
             &attributes,
         )
@@ -266,6 +264,28 @@ fn valid_endpoint(endpoint: &OsStr) -> Option<&str> {
     })
 }
 
+fn stop_request_ready(channel: &File) -> Result<bool, FrameError> {
+    let mut header = [0_u8; 8];
+    let mut read = 0_u32;
+    let mut available = 0_u32;
+    // SAFETY: the live pipe handle and the header buffer and count pointers stay valid
+    // throughout the call. This is the sole reader and there is no pending synchronous read.
+    let peeked = unsafe {
+        PeekNamedPipe(
+            channel.as_raw_handle(),
+            header.as_mut_ptr().cast(),
+            header.len() as u32,
+            &mut read,
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    };
+    if peeked == 0 {
+        return Err(FrameError::Io);
+    }
+    stop_frame_ready(&header[..read as usize], available)
+}
+
 /// The watchdog process. `endpoint` is the owner's pipe name. Returns the process exit status:
 /// the provider's own status once it started, however it ended; 0 when the owner went away
 /// before the launch; 1 when the launch failed; or [`WATCHDOG_REFUSED`] for a refused
@@ -347,38 +367,33 @@ pub fn watchdog_main(endpoint: &OsStr) -> i32 {
     write_reply(&mut channel, &LaunchReply::Spawned { pid: tree.pid() });
     detach_stdio();
 
-    // One frame may follow the launch, a stop request; the reader ends after it or at the end
-    // of the channel, so the reply below never waits on a pending read of the same pipe.
-    let closed = Arc::new(AtomicBool::new(false));
-    let asked: Arc<Mutex<Option<StopLadder>>> = Arc::new(Mutex::new(None));
-    match channel.try_clone() {
-        Ok(mut reader) => {
-            let (closed, asked) = (closed.clone(), asked.clone());
-            std::thread::spawn(move || {
-                if let Ok(Some(frame)) = read_frame(&mut reader)
-                    && let Ok(stop) = serde_json::from_slice::<StopRequest>(&frame)
-                    && let Ok(mut asked) = asked.lock()
-                {
-                    *asked = Some(stop.ladder.into());
-                }
-                closed.store(true, Ordering::SeqCst);
-            });
+    // Read the single stop frame only when complete. A blocking read on the same pipe
+    // would prevent an unasked receipt when the provider exits by itself.
+    let asked = loop {
+        if tree.root_exited_within(POLL_INTERVAL_MS) || !alive(&owner) {
+            break None;
         }
-        Err(_) => closed.store(true, Ordering::SeqCst),
-    }
-    while !tree.root_exited_within(POLL_INTERVAL_MS)
-        && !closed.load(Ordering::SeqCst)
-        && alive(&owner)
-    {}
-    let asked = asked.lock().ok().and_then(|mut asked| asked.take());
+        match stop_request_ready(&channel) {
+            Ok(false) => {}
+            Ok(true) => {
+                break read_frame(&mut channel)
+                    .ok()
+                    .flatten()
+                    .and_then(|frame| serde_json::from_slice::<StopRequest>(&frame).ok())
+                    .map(|stop| stop.ladder.into());
+            }
+            Err(_) => break None,
+        }
+    };
     let confirmed = tree.stop(asked.unwrap_or_else(|| request.ladder.into()));
-    if asked.is_some() {
-        write_reply(&mut channel, &LaunchReply::Stopped { confirmed });
+    if asked.is_some() && !confirmed {
+        write_reply(&mut channel, &LaunchReply::Stopped { confirmed: false });
     }
     let status = tree.reap();
     if !confirmed {
         tree.finish();
     }
+    write_reply(&mut channel, &LaunchReply::Stopped { confirmed: true });
     // The provider's own exit code, so the owner's wait reports it; 1 when it is unknown.
     status.and_then(|status| status.code()).unwrap_or(1)
 }

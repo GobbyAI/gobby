@@ -80,14 +80,12 @@ struct Output(Arc<Log>);
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                self.0.push(Entry::Frame(
-                    serde_json::from_str(&text).expect("JSON reply"),
-                ));
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            self.0.push(Entry::Frame(
+                serde_json::from_str(&text).expect("JSON reply"),
+            ));
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -416,12 +414,11 @@ async fn blank_failed_or_stopped_turn_speaks_nothing() {
     dispatch(&fixture.runtime, &owner, turn("fail", "fail")).await;
     fixture
         .log
-        .wait_for(|frame| frame["type"] == "error" && frame["request_id"] == "fail")
+        .wait_for(|frame| {
+            matches!(frame["type"].as_str(), Some("error" | "chat_error"))
+                && frame["request_id"] == "fail"
+        })
         .await;
-    assert!(fixture.log.entries().iter().any(|entry| {
-        matches!(entry, Entry::Frame(frame) if frame["request_id"] == "fail"
-            && frame["type"] == "error" && frame["message"] == "Chat provider unavailable")
-    }));
     start_blocked(&fixture, &owner, "stopped").await;
     dispatch(
         &fixture.runtime,
@@ -436,6 +433,11 @@ async fn blank_failed_or_stopped_turn_speaks_nothing() {
             .iter()
             .any(|entry| matches!(entry, Entry::Reply(..)))
     );
+    assert!(fixture.log.entries().iter().any(|entry| {
+        matches!(entry, Entry::Frame(frame) if frame["request_id"] == "fail"
+            && frame["type"] == "chat_error"
+            && frame["error"] == "An error occurred. Check daemon logs for details.")
+    }));
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{SERVER_COLUMNS, decode_server, write};
+use super::{SERVER_COLUMNS, decode_server, lifecycle, write};
 
 /// Outcomes of copying explicitly selected server definitions between projects.
 #[derive(Default)]
@@ -24,7 +24,25 @@ pub struct ProjectImport {
     pub imported: Vec<String>,
     pub skipped: Vec<String>,
     pub failed: Vec<(String, String)>,
+    pub(crate) effects: Vec<(Uuid, lifecycle::LifecycleEffect)>,
 }
+
+#[derive(Debug)]
+pub(crate) enum ProjectSelectionError {
+    Empty,
+    NoMatch,
+}
+
+impl std::fmt::Display for ProjectSelectionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Empty => "no MCP servers found in source project",
+            Self::NoMatch => "none of the requested MCP servers were found in source project",
+        })
+    }
+}
+
+impl std::error::Error for ProjectSelectionError {}
 
 /// Copy config from an admitted source project to an admitted destination.
 pub async fn import_from_project(
@@ -42,10 +60,9 @@ pub async fn import_from_project(
         )
         .await
         .context("read MCP servers from the admitted source project")?;
-    ensure!(
-        !source_rows.is_empty(),
-        "no MCP servers found in source project"
-    );
+    if source_rows.is_empty() {
+        return Err(ProjectSelectionError::Empty.into());
+    }
     let names: HashSet<_> = names.iter().map(|name| name.to_lowercase()).collect();
     let mut destination_names: HashSet<String> = transaction
         .query(
@@ -90,16 +107,19 @@ pub async fn import_from_project(
             continue;
         }
         if write::create(transaction, &server).await? {
+            let effect = lifecycle::effect(None, Some(&server));
+            if effect != lifecycle::LifecycleEffect::None {
+                report.effects.push((server.id, effect));
+            }
             destination_names.insert(name);
             report.imported.push(server.name);
         } else {
             report.skipped.push(server.name);
         }
     }
-    ensure!(
-        !(report.imported.is_empty() && report.skipped.is_empty() && report.failed.is_empty()),
-        "none of the requested MCP servers were found in source project"
-    );
+    if report.imported.is_empty() && report.skipped.is_empty() && report.failed.is_empty() {
+        return Err(ProjectSelectionError::NoMatch.into());
+    }
     Ok(report)
 }
 

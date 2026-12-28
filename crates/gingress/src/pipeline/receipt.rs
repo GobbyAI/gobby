@@ -7,6 +7,13 @@ use uuid::Uuid;
 
 use super::DispatchError;
 
+/// A live AGY delivery either begins a user turn or requests one continuation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AgyTurnBudget {
+    Start,
+    Continue,
+}
+
 /// Caller-admitted session and delivery facts, never raw provider authority.
 #[derive(Clone, Copy)]
 pub struct ReceiptRequest<'a> {
@@ -14,7 +21,7 @@ pub struct ReceiptRequest<'a> {
     pub session_id: &'a str,
     /// The delivery ID: the envelope key, or `live-<id>` for a live delivery.
     pub envelope_id: &'a str,
-    pub execution_num: Option<i64>,
+    pub agy_turn_budget: Option<AgyTurnBudget>,
     pub staged_effects: &'a StagedEffects,
     pub skip_empty_receipt: bool,
 }
@@ -86,7 +93,7 @@ pub fn prepare_delivery_receipt<'a>(
             Err(DispatchError::SeamUnavailable) => None,
             Err(_) => {
                 tracing::warn!(
-                    envelope_id = request.envelope_id,
+                    envelope_id = crate::log_identifier(request.envelope_id),
                     "Failed to prepare hook delivery receipt"
                 );
                 None

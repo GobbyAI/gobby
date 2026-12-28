@@ -153,9 +153,9 @@ impl From<SendError> for Failure {
 }
 
 /// What the ended session's record and lineage decide.
-struct Lineage {
+pub(crate) struct Lineage {
     /// An operator-owned terminal session that can resume: its managed holders are kept.
-    resumable: bool,
+    pub(crate) resumable: bool,
     /// The last live native-clear successor, tried before every candidate.
     successor: Option<Uuid>,
 }
@@ -217,8 +217,12 @@ async fn reconcile(
 
 /// Reads the ended session, then, only while it looks resumable, its clear-attempt marker and
 /// its children. `None` while the session is live again: a queued end can arrive after the
-/// provider resumed.
-async fn lineage(comms: &dyn FallbackComms, session_id: Uuid) -> Result<Option<Lineage>, Failure> {
+/// provider resumed. The one resumability decision, shared with
+/// [`ConversationBindings::reconcile_operator`].
+pub(crate) async fn lineage(
+    comms: &dyn FallbackComms,
+    session_id: Uuid,
+) -> Result<Option<Lineage>, StoreError> {
     let session = comms.session(session_id).await?;
     if session.as_ref().is_some_and(is_live) {
         return Ok(None);

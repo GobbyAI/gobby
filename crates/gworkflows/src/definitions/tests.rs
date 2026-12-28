@@ -129,3 +129,38 @@ fn parses_explicit_tool_scope_restriction() {
     assert_eq!(rule.effects[0].effect_type.as_str(), "set_tool_scope");
     assert_eq!(rule.effects[0].to_value()["scope"], effect["scope"]);
 }
+
+#[test]
+fn accepts_an_opt_in_transactional_attestation_handoff() {
+    let rule = json!({
+        "event": "task_attestation",
+        "claim_handoff": {
+            "kind": "fixture-inspected",
+            "result": "fixture-accepted",
+            "recipient_agent": "fixture-next-stage"
+        }
+    });
+
+    let body = RuleDefinitionBody::parse(&rule)
+        .expect("an installed attestation rule can declare a transactional claim handoff");
+    assert_eq!(body.event.as_str(), "task_attestation");
+}
+
+#[test]
+fn rejects_claim_handoff_on_a_non_transactional_after_tool_rule() {
+    let rule = json!({
+        "event": "after_tool",
+        "effects": [{
+            "type": "mcp_call",
+            "server": "fixture-server",
+            "tool": "fixture-operation"
+        }],
+        "claim_handoff": {
+            "kind": "fixture-inspected",
+            "result": "fixture-accepted",
+            "recipient_agent": "fixture-next-stage"
+        }
+    });
+
+    assert!(RuleDefinitionBody::parse(&rule).is_err());
+}

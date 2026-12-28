@@ -139,7 +139,12 @@ async def test_node_plan_mode_writes(node: FakeNode, tmp_path: Path) -> None:
 
     def allowed(*paths: str, current: bool = False) -> bool:
         return plan_write_paths_allowed(
-            {"file_paths": list(paths)}, "claude", ".gobby/plans/x.md", current, project_path=cwd
+            {"file_paths": list(paths)},
+            "claude",
+            ".gobby/plans/x.md",
+            current,
+            project_path=cwd,
+            plan_files={"claude": ["~/.claude/*.md"]},
         )
 
     with delivery_scope(NODE_MACHINE, asyncio.get_running_loop(), cwd):
@@ -217,7 +222,12 @@ async def test_node_plan_scratch_rejects_inactive_provider_root_symlink(
 
     def allowed(*paths: str) -> bool:
         return plan_write_paths_allowed(
-            {"file_paths": list(paths)}, "claude", ".gobby/plans/x.md", False, project_path=cwd
+            {"file_paths": list(paths)},
+            "claude",
+            ".gobby/plans/x.md",
+            False,
+            project_path=cwd,
+            plan_files={"claude": ["~/.claude/*.md"]},
         )
 
     with delivery_scope(NODE_MACHINE, asyncio.get_running_loop(), cwd):

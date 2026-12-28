@@ -72,7 +72,7 @@ class TestDockerComposeFalkorDB:
 
         data = yaml.safe_load(_COMPOSE_SRC.read_text())
         image = data["services"]["falkordb"]["image"]
-        assert image == "falkordb/falkordb:latest"
+        assert image.startswith("falkordb/falkordb:6.4.0-redis@sha256:")
 
 
 class TestInstallFalkorDB:

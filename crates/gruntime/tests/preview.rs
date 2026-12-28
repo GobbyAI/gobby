@@ -4,7 +4,6 @@
 //! an invalid body's 422 has a fixed text, as the prompt and secret routes answer, and that
 //! a refused configuration's 400 names each field without pydantic's full text.
 
-use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -15,11 +14,13 @@ use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, Launche
 use gobby_core::grant::deployment_token;
 use gobby_runtime::RuntimeFamily;
 use serde_json::{Value, json};
-use tracing::field::{Field, Visit};
-use tracing::span::{self, Attributes, Id};
-use tracing::{Event, Level, Metadata, Subscriber};
+use tracing::Level;
 
 use super::common::{api_key_admission, call, claims, database_case, family, json_body};
+
+#[path = "common/logging.rs"]
+mod logging;
+use logging::Recorder;
 
 pub(super) const PREVIEW: &str = "/api/config/validation-detection/preview";
 
@@ -470,50 +471,6 @@ async fn deeply_nested_config_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// One recorded event: its target, its level and its message, followed by any other field.
-type Record = (String, Level, String);
-
-/// Keeps every event under a `gobby` target, the only ones the daemon records.
-struct Recorder(Arc<Mutex<Vec<Record>>>);
-
-impl Subscriber for Recorder {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.is_event() && metadata.target().starts_with("gobby.")
-    }
-
-    fn event(&self, event: &Event<'_>) {
-        let mut text = Text(String::new());
-        event.record(&mut text);
-        let metadata = event.metadata();
-        self.0.lock().expect("no holder panics").push((
-            metadata.target().to_owned(),
-            *metadata.level(),
-            text.0,
-        ));
-    }
-
-    // No span is enabled, so none of these does anything.
-    fn new_span(&self, _: &Attributes<'_>) -> Id {
-        Id::from_u64(1)
-    }
-    fn record(&self, _: &Id, _: &span::Record<'_>) {}
-    fn record_follows_from(&self, _: &Id, _: &Id) {}
-    fn enter(&self, _: &Id) {}
-    fn exit(&self, _: &Id) {}
-}
-
-struct Text(String);
-
-impl Visit for Text {
-    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        if field.name() == "message" {
-            self.0.push_str(&format!("{value:?}"));
-        } else {
-            self.0.push_str(&format!(" {field}={value:?}"));
-        }
-    }
-}
-
 /// Each failing request logs one event, which names the cause and no value of the request.
 #[tokio::test]
 async fn server_errors_are_logged() -> Result<()> {
@@ -544,7 +501,7 @@ async fn server_errors_are_logged() -> Result<()> {
             StatusCode::INTERNAL_SERVER_ERROR,
             Level::ERROR,
             "failed to preview validation detection: \
-             the Gobby PostgreSQL hub at 127.0.0.1:1/gobby_test is unavailable",
+             the Gobby PostgreSQL hub is unavailable",
         ),
         (
             Method::GET,
@@ -553,7 +510,7 @@ async fn server_errors_are_logged() -> Result<()> {
             StatusCode::INTERNAL_SERVER_ERROR,
             Level::ERROR,
             "config active state read failed: \
-             the Gobby PostgreSQL hub at 127.0.0.1:1/gobby_test is unavailable",
+             the Gobby PostgreSQL hub is unavailable",
         ),
         (
             Method::PUT,
@@ -580,8 +537,15 @@ async fn server_errors_are_logged() -> Result<()> {
             .body(Body::from(body))?;
         let (answered, refused) = answer(&family, request).await;
         assert_eq!(answered, status, "{path} {body}: {refused}");
+        let emitted = std::mem::take(&mut *records.lock().expect("no holder panics"));
+        assert!(
+            emitted
+                .iter()
+                .all(|(_, _, message)| !message.contains("127.0.0.1:1/gobby_test")),
+            "{path} logged the hub endpoint"
+        );
         assert_eq!(
-            std::mem::take(&mut *records.lock().expect("no holder panics")),
+            emitted,
             [("gobby.runtime".to_owned(), level, message.to_owned())],
             "{path} {body}"
         );

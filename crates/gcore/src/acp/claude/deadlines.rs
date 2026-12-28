@@ -7,13 +7,21 @@ use std::time::Duration;
 
 use tokio::time::{Instant, advance, timeout};
 
-use super::super::transport::ShutdownStep;
+use super::super::transport::{ShutdownStep, next_shutdown_step};
 use super::reader::await_control_response;
-use super::{ClientError, stop_claude};
+use super::{CLOSE_STEPS, ClaudeCallbacks, ClaudeClient, ClaudeLaunchOptions, ClientError};
 
 const LAST_TICK: Duration = Duration::from_millis(1);
 const CONTROL_DEADLINE: Duration = Duration::from_secs(60);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+fn send(_: impl Send) {}
+
+/// Does not compile when a caller could not move these futures between threads.
+const _: fn(ClaudeLaunchOptions, ClaudeCallbacks, &ClaudeClient) = |options, callbacks, client| {
+    send(ClaudeClient::connect(options, callbacks));
+    send(client.disconnect());
+};
 
 async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     poll_fn(|context| Poll::Ready(future.as_mut().poll(context))).await
@@ -86,21 +94,24 @@ async fn claude_close_waits_five_seconds_for_each_shutdown_phase() {
     let began = Instant::now();
     let actions = RefCell::new(Vec::new());
     let elapsed_waits = RefCell::new(Vec::new());
-    let mut shutdown = pin!(stop_claude(async |step| {
-        match step {
-            CloseStdin | Terminate | Kill => actions.borrow_mut().push((began.elapsed(), step)),
-            Wait(Some(limit)) => {
-                timeout(limit, pending::<()>())
-                    .await
-                    .expect_err("the simulated child stays alive through the wait");
-                elapsed_waits.borrow_mut().push(began.elapsed());
+    let mut shutdown = pin!(async {
+        let mut steps = CLOSE_STEPS.into_iter();
+        let mut exited = false;
+        while let Some(step) = next_shutdown_step(&mut steps, exited) {
+            match step {
+                CloseStdin | Terminate | Kill => actions.borrow_mut().push((began.elapsed(), step)),
+                Wait(Some(limit)) => {
+                    timeout(limit, pending::<()>())
+                        .await
+                        .expect_err("the simulated child stays alive through the wait");
+                    elapsed_waits.borrow_mut().push(began.elapsed());
+                }
+                // An eventual native reap after the three SDK wait windows is outside
+                // the timed ladder. Finish the fake reap as soon as it is asked for.
+                Wait(None) => exited = true,
             }
-            // An eventual native reap after the three SDK wait windows is outside
-            // the timed ladder. Finish the fake reap as soon as it is asked for.
-            Wait(None) => return true,
         }
-        false
-    }));
+    });
     assert!(poll_once(shutdown.as_mut()).await.is_pending());
     assert_eq!(*actions.borrow(), [(Duration::ZERO, CloseStdin)]);
     advance(CLOSE_GRACE - LAST_TICK).await;

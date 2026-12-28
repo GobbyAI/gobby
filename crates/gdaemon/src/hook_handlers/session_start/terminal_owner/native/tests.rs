@@ -10,6 +10,9 @@ use serde_json::json;
 use super::*;
 use crate::hook_handlers::session_start::admission::StartRowKind;
 
+#[cfg(unix)]
+mod reported_pane;
+
 const SESSION: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);
 const PROJECT: Uuid = Uuid::from_u128(3);
@@ -339,7 +342,9 @@ fn reuse_expires_holder_without_birth_and_transfers_binding() -> anyhow::Result<
                         expired.try_get::<_, Option<&str>>(1)?,
                         Some("context_reuse")
                     );
-                    assert!(!held_by_other(tx, old.id, &caller).await?);
+                    assert!(
+                        !held_by_other(tx, old.id, caller.project_id, caller.machine_id).await?
+                    );
                     Ok(session_binding::bind_session(
                         tx,
                         TERMINAL,
@@ -718,6 +723,7 @@ fn a_committed_rebind_announces_the_cleared_pane_once() -> anyhow::Result<()> {
 #[derive(Default)]
 pub(crate) struct RecordingTurns {
     clear_submits: std::sync::Mutex<Vec<ClearSubmit>>,
+    raised_at: std::sync::Mutex<Vec<DateTime<Utc>>>,
 }
 
 /// A recorded binding: session, machine, project, source, external id.
@@ -743,7 +749,11 @@ mod recording_turns {
     }
 
     impl TurnComposer for RecordingTurns {
-        fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+        fn submitted<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: DateTime<Utc>,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
             done()
         }
 
@@ -755,7 +765,12 @@ mod recording_turns {
             done()
         }
 
-        fn clear_submit<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+        fn clear_submit<'a>(
+            &'a self,
+            binding: WakeBinding<'a>,
+            at: DateTime<Utc>,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
+            self.raised_at.lock().unwrap().push(at);
             self.clear_submits.lock().unwrap().push((
                 binding.session,
                 binding.scope.machine_id,
@@ -849,10 +864,16 @@ fn clear_submit_reaches_the_turn_composer_once_after_the_recheck() -> anyhow::Re
         false,
         Arc::clone(&turns),
         async |store, row, _| {
+            let store = store.raised_at(DateTime::UNIX_EPOCH);
             store.record_bound_submit(&row).await.expect("clear submit");
             Ok(())
         },
     )?;
+    assert_eq!(
+        *turns.raised_at.lock().unwrap(),
+        [DateTime::<Utc>::UNIX_EPOCH],
+        "the record carries the time of the hook, not of its delivery"
+    );
     assert_eq!(
         turns.clear_submits(),
         [(

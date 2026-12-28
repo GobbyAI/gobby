@@ -1,5 +1,5 @@
 use crate::commands::vector::reconcile as vector_reconcile;
-use crate::config::Context;
+use crate::config::{Context, ProjectIndexScope};
 use crate::graph::code_graph::{BatchGate, SnapshotHold};
 use crate::graph::report::hotspot_snapshot;
 use crate::index::api::{
@@ -28,8 +28,8 @@ pub(crate) enum IndexRunStatus {
 }
 
 pub(crate) enum RunIndexLockedOutput {
-    IndexOnly(IndexOutcome),
-    Projections(IndexSyncProjectionsOutput),
+    IndexOnly(Box<IndexOutcome>),
+    Projections(Box<IndexSyncProjectionsOutput>),
 }
 
 /// Lock policy for an index run: `skip_if_locked` yields at once, `lock_wait_seconds`
@@ -435,6 +435,7 @@ pub(crate) fn run_index_locked_with_hold(
     request: IndexRequest,
     mut hold: Option<SnapshotHold>,
 ) -> anyhow::Result<RunIndexLockedOutput> {
+    ctx.admit_index_effect()?;
     if let Some(hold) = &mut hold {
         hold.ensure(None)?;
     }
@@ -448,10 +449,25 @@ pub(crate) fn run_index_locked_with_hold(
         )
     });
     let mut index_progress = StderrIndexProgress::new(ctx.quiet);
+    let overlay_stale_paths = if matches!(ctx.index_scope, ProjectIndexScope::Overlay { .. })
+        && request.explicit_files.is_empty()
+        && request.path_filter.is_none()
+        && !request.full
+        && crate::project::read_isolation_marker(&request.project_root)
+            .is_some_and(|marker| marker.pin.is_some())
+    {
+        let mut conn = crate::db::connect_readonly(&ctx.database_url)?;
+        crate::freshness::stale_served_paths(&mut conn, ctx, None)?
+    } else {
+        Vec::new()
+    };
     let mut outcome = api::index_files(
         request,
         ctx,
-        api::IndexOptions::with_progress(&mut index_progress),
+        api::IndexOptions {
+            overlay_stale_paths: &overlay_stale_paths,
+            ..api::IndexOptions::with_progress(&mut index_progress)
+        },
     )?;
     // The index pass committed its selector deletes on its own connection, and this run still
     // holds the lock that keeps every selector of those paths where the pass left it.
@@ -479,7 +495,8 @@ pub(crate) fn run_index_locked_with_hold(
                 ctx,
                 repair_scope.as_deref(),
             ));
-        return Ok(RunIndexLockedOutput::IndexOnly(outcome));
+        ctx.admit_index_effect()?;
+        return Ok(RunIndexLockedOutput::IndexOnly(Box::new(outcome)));
     }
 
     if let Some(hold) = &mut hold {
@@ -507,10 +524,9 @@ pub(crate) fn run_index_locked_with_hold(
     outcome
         .degraded
         .extend(hotspot_snapshot::refresh_after_index(ctx));
-    Ok(RunIndexLockedOutput::Projections(sync_projections_payload(
-        &outcome,
-        projections,
-    )))
+    ctx.admit_index_effect()?;
+    let payload = sync_projections_payload(&outcome, projections);
+    Ok(RunIndexLockedOutput::Projections(Box::new(payload)))
 }
 
 struct StderrProgress {

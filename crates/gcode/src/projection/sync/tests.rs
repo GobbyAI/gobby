@@ -175,6 +175,7 @@ fn test_context() -> Context {
         code_vectors: crate::config::CodeVectorSettings::default(),
         machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,
@@ -1050,6 +1051,86 @@ pub(crate) mod serial_db {
             }
         }
         lines
+    }
+
+    pub(crate) fn lost_delete_service(points: Value) -> (String, std::thread::JoinHandle<bool>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let service = std::thread::spawn(move || {
+            use crate::vector::code_symbols::tests::{accept_with_timeout, read_http_request};
+
+            while let Ok(mut stream) =
+                accept_with_timeout(&listener, std::time::Duration::from_secs(5))
+            {
+                let request = read_http_request(&mut stream);
+                let line = request.lines().next().unwrap();
+                if line.contains("/points/delete") {
+                    return true;
+                }
+                let response = if line.starts_with("GET ") {
+                    json!({"result": {"config": {"params": {"vectors": {"size": 3, "distance": "Cosine"}}}}})
+                } else {
+                    json!({"result": {"count": 1, "points": points, "next_page_offset": null}})
+                };
+                respond(&mut stream, response);
+            }
+            false
+        });
+        (url, service)
+    }
+
+    pub(crate) fn seed_projected_vectors(
+        conn: &mut postgres::Client,
+        machine: uuid::Uuid,
+        project: uuid::Uuid,
+    ) {
+        let source = uuid::Uuid::new_v4();
+        conn.execute(
+            "INSERT INTO code_indexed_projects (id) VALUES ($1)",
+            &[&source],
+        )
+        .expect("pinned source project");
+        for (owner, path) in [(project, "src/a.rs"), (source, "src/pinned.rs")] {
+            conn.execute(
+                "INSERT INTO code_indexed_files
+                    (id, project_id, file_path, language, content_hash, indexed_at,
+                     graph_sync_attempted_at, vectors_synced)
+                 VALUES (gen_random_uuid(), $1, $2, 'rust', 'h', now(), now(), TRUE)",
+                &[&owner, &path],
+            )
+            .expect("synced file");
+        }
+        conn.execute(
+            "INSERT INTO code_indexed_file_states (machine_id, project_id, file_path, content_hash)
+             VALUES ($1, $2, 'src/a.rs', 'h')",
+            &[&machine, &project],
+        )
+        .expect("file state");
+        conn.execute(
+            "INSERT INTO code_overlay_pins
+                (machine_id, overlay_project_id, file_path, source_project_id, content_hash,
+                 vector_projected, vector_attempted_at)
+             VALUES ($1, $2, 'src/pinned.rs', $3, 'h', TRUE, now())",
+            &[&machine, &project, &source],
+        )
+        .expect("projected pin");
+    }
+
+    pub(crate) fn projected_vectors(
+        conn: &mut postgres::Client,
+        project: uuid::Uuid,
+    ) -> (bool, bool, bool) {
+        let row = conn
+            .query_one(
+                "SELECT f.vectors_synced, p.vector_projected, p.vector_attempted_at IS NULL
+                 FROM code_indexed_files f
+                 JOIN code_overlay_pins p ON p.overlay_project_id = f.project_id
+                 WHERE f.project_id = $1",
+                &[&project],
+            )
+            .expect("the file and its pin must remain");
+        (row.get(0), row.get(1), row.get(2))
     }
 
     pub(crate) fn respond(stream: &mut TcpStream, body: Value) {

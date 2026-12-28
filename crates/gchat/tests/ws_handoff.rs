@@ -289,15 +289,13 @@ impl TurnHost for ControlledTurn {
 
 impl WsSender for ControlledTurn {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let frame: Value = serde_json::from_str(&text).expect("JSON reply");
-                if frame["type"] == "chat_stream" && frame["done"] == true {
-                    self.done.notify_one();
-                }
+        if let WsFrame::Text(text) = frame {
+            let frame: Value = serde_json::from_str(&text).expect("JSON reply");
+            if frame["type"] == "chat_stream" && frame["done"] == true {
+                self.done.notify_one();
             }
-            Ok(())
-        })
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {

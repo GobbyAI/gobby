@@ -8,6 +8,8 @@ use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
@@ -16,7 +18,7 @@ use crate::output_files::OutputFiles;
 use crate::schedule::{ScheduleType, compute_next_run, valid_cron_expression};
 use crate::write::write;
 
-use self::deletion::{delete_locked_jobs, delete_selected_jobs};
+use self::deletion::{Selection, delete_jobs};
 
 const MIN_INTERVAL_SECONDS: i64 = 60;
 const DEFAULT_LIMIT: u32 = 50;
@@ -29,6 +31,9 @@ pub(crate) const REMOVED_NAMES: &[&str] = &[
     "synthesis-reports",
 ];
 pub(crate) const RETIRED_PREFIX: &str = "gobby:codewiki-nightly:";
+const RETIRED_PRUNE_PREFIX: &str = "gobby:retired:code-index-prune:";
+const RETIRED_PREFIXES: &[&str] = &[RETIRED_PREFIX, RETIRED_PRUNE_PREFIX];
+pub const CODE_INDEX_PRUNE_HANDLER: &str = "code-index:prune";
 
 #[derive(Debug)]
 pub struct NewJob {
@@ -137,7 +142,10 @@ impl Jobs {
                 "SELECT * FROM cron_jobs WHERE ($1::uuid IS NULL OR project_id = $1)
                AND ($2::boolean IS NULL OR enabled = $2)
                AND ($3::boolean IS NULL OR is_system = $3)
-               AND (NOT $4::boolean OR (NOT name = ANY($5::text[]) AND NOT starts_with(name, $6)))
+               AND (NOT $4::boolean OR (NOT name = ANY($5::text[]) AND NOT EXISTS (
+                   SELECT 1 FROM unnest($6::text[]) AS prefixes(prefix)
+                   WHERE starts_with(cron_jobs.name, prefixes.prefix)
+               )))
                AND ($7::timestamptz IS NULL OR (created_at, id) < ($7, $8::uuid))
              ORDER BY created_at DESC, id DESC LIMIT $9",
                 &[
@@ -146,7 +154,7 @@ impl Jobs {
                     &query.is_system,
                     &query.exclude_retired,
                     &REMOVED_NAMES,
-                    &RETIRED_PREFIX,
+                    &RETIRED_PREFIXES,
                     &page.created_at,
                     &page.id,
                     &page.fetch_count(),
@@ -253,17 +261,9 @@ impl Jobs {
         id: Uuid,
         files: Option<&OutputFiles>,
     ) -> Result<bool, DomainError> {
-        delete_locked_jobs(db, files, async |tx| {
-            let Some(job) = lock_job(tx, Some(project_id), id).await? else {
-                return Ok(Vec::new());
-            };
-            if job.is_system {
-                return Err(forbidden("System-managed cron jobs cannot be deleted"));
-            }
-            Ok(vec![id])
-        })
-        .await
-        .map(|deleted| deleted != 0)
+        delete_jobs(db, Selection::Job { project_id, id }, files, None)
+            .await
+            .map(|deleted| deleted != 0)
     }
 
     pub async fn park(db: &Pool, id: Uuid, now: DateTime<Utc>) -> Result<CronJob, DomainError> {
@@ -346,14 +346,35 @@ impl Jobs {
     pub async fn delete_removed_automation_jobs(
         db: &Pool,
         files: Option<&OutputFiles>,
+        stop: Option<&watch::Sender<bool>>,
     ) -> Result<u64, DomainError> {
-        delete_selected_jobs(
+        delete_jobs(
             db,
-            "SELECT id FROM cron_jobs WHERE is_system = TRUE AND name = ANY($1::text[])
+            Selection::Query(
+                "SELECT id FROM cron_jobs WHERE is_system = TRUE AND name = ANY($1::text[])
                     AND name <> 'synthesis-reports' FOR UPDATE",
-            &[&REMOVED_NAMES],
+                &[&REMOVED_NAMES],
+            ),
             files,
+            stop,
         )
+        .await
+    }
+
+    /// Retire the legacy hourly schedule while keeping its run history addressable by job ID.
+    pub async fn retire_code_index_prune(db: &Pool) -> Result<(), DomainError> {
+        write(db, async |tx| {
+            tx.execute(
+                "UPDATE cron_jobs
+                 SET name = $1 || id::text, enabled = FALSE, next_run_at = NULL, updated_at = now()
+                 WHERE is_system AND name = 'gobby:code-index-prune'
+                   AND action_type = 'handler' AND action_config->>'handler' = $2",
+                &[&RETIRED_PRUNE_PREFIX, &CODE_INDEX_PRUNE_HANDLER],
+            )
+            .await
+            .map_err(storage_error)?;
+            Ok(())
+        })
         .await
     }
 
@@ -383,11 +404,14 @@ impl Jobs {
         ids: &[Uuid],
         files: Option<&OutputFiles>,
     ) -> Result<u64, DomainError> {
-        delete_selected_jobs(
+        delete_jobs(
             db,
-            "SELECT id FROM cron_jobs WHERE project_id = $1 AND id = ANY($2::uuid[]) FOR UPDATE",
-            &[&project_id, &ids],
+            Selection::Query(
+                "SELECT id FROM cron_jobs WHERE project_id = $1 AND id = ANY($2::uuid[]) FOR UPDATE",
+                &[&project_id, &ids],
+            ),
             files,
+            None,
         )
         .await
     }
@@ -401,12 +425,16 @@ impl Jobs {
         if prefix.is_empty() {
             return Err(validation("Cron job prefix must not be empty"));
         }
-        delete_selected_jobs(
+        delete_jobs(
             db,
-            "SELECT id FROM cron_jobs WHERE project_id = $1 AND is_system = TRUE AND starts_with(name, $2) FOR UPDATE",
-            &[&project_id, &prefix],
+            Selection::Query(
+                "SELECT id FROM cron_jobs WHERE project_id = $1 AND is_system = TRUE AND starts_with(name, $2) FOR UPDATE",
+                &[&project_id, &prefix],
+            ),
             files,
-        ).await
+            None,
+        )
+        .await
     }
 }
 
@@ -673,7 +701,10 @@ fn affects_schedule(field: &str) -> bool {
 }
 
 pub(crate) fn retired(name: &str) -> bool {
-    REMOVED_NAMES.contains(&name) || name.starts_with(RETIRED_PREFIX)
+    REMOVED_NAMES.contains(&name)
+        || RETIRED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 fn require_system(job: &CronJob) -> Result<(), DomainError> {
@@ -801,9 +832,18 @@ pub(crate) fn storage_error(error: impl Into<TransactionError>) -> DomainError {
         TransactionError::Pool(_) => {
             return DomainError::new(Class::Unavailable, "Cron storage is unavailable");
         }
+        TransactionError::DeadlinePassed => return crate::write::timed_out(),
+        TransactionError::IndeterminateCommit(_) | TransactionError::IndeterminateCommitTimeout => {
+            return crate::write::commit_unknown();
+        }
         TransactionError::Server(error) => error,
         other => return DomainError::internal(other),
     };
+    if error.code().is_some_and(|code| {
+        *code == SqlState::LOCK_NOT_AVAILABLE || *code == SqlState::QUERY_CANCELED
+    }) {
+        return crate::write::timed_out();
+    }
     match error.as_db_error().and_then(|error| error.constraint()) {
         Some("cron_jobs_name_key") => {
             DomainError::new(Class::Conflict, "Cron job name already exists")

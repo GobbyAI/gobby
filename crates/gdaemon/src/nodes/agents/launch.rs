@@ -14,9 +14,11 @@ use super::sandbox::runtime::SrtInstallation;
 use super::{
     NodeAgents,
     agy_gate::ensure_agy_support,
+    code_index,
     executable::find_on_path,
     provider_command::build_command,
     provider_env::{EnvInputs, build_env, insert_identity, merge_spawn_path},
+    repair::require_mcp,
     sandbox::{
         PolicyInputs, explicit_provider_controls, operator_bootstrap_path,
         runtime::{SandboxLaunch, preflight, prepare_launch_assets},
@@ -26,7 +28,7 @@ use super::{
     workspace,
 };
 #[cfg(unix)]
-use crate::node_commands::{DroidMode, ExitReason, PromptTransport, ReportExit, SpawnPayload};
+use crate::node_commands::{ExitReason, ReportExit, SpawnMode, SpawnPayload};
 #[cfg(unix)]
 use gobby_terminals::control::{ControlError, EventCursor, HostEventKind, SpawnRequest};
 use std::{
@@ -128,6 +130,16 @@ async fn launch_steps(
     payload: &SpawnPayload,
     cwd: &Path,
 ) -> Result<(), LaunchFailure> {
+    let prepared = code_index::warning(&agents.home, context, payload, cwd)
+        .await
+        .map(|warning| SpawnPayload {
+            prompt: crate::nodes::code_index_warning::warning_prompt(
+                &payload.prompt,
+                &warning.message,
+            ),
+            ..payload.clone()
+        });
+    let payload = prepared.as_ref().unwrap_or(payload);
     let plan = spawn_plan(agents, context, run_id, payload, cwd);
     let (argv, env) = plan.await.map_err(|error| {
         LaunchFailure::new(ExitReason::PrepareFailed, format!("prepare task: {error}"))
@@ -164,6 +176,8 @@ pub(super) fn spawn_plan(
             &owned_payload,
             &owned_cwd,
         )
+        // Only a launch on the hub's own machine records the socket root.
+        .map(|(argv, env, _)| (argv, env))
     })
 }
 
@@ -218,6 +232,10 @@ async fn abort_cancelled(agents: &NodeAgents, host_terminal_id: &str) -> LaunchF
     )
 }
 
+/// A prepared launch: the argv, the env, and the run's granted Unix socket root.
+#[cfg(unix)]
+type Prepared = (Vec<String>, BTreeMap<String, String>, Option<String>);
+
 /// The blocking half of a launch: the agy gate, trust, the prompt file, the chokepoint, and the
 /// provider's argv and env.
 #[cfg(unix)]
@@ -227,13 +245,20 @@ pub(crate) fn prepare(
     run_id: &str,
     payload: &SpawnPayload,
     cwd: &Path,
-) -> Result<(Vec<String>, BTreeMap<String, String>), LaunchFailure> {
-    let droid_refusal = match (payload.provider.as_str(), payload.droid_mode) {
-        ("droid", DroidMode::Interactive) => Some("droid_interactive_settings_unverified"),
-        _ if uses_droid_settings(payload) => Some("droid_exec_stdin_unverified"),
-        _ => None,
-    };
-    if let Some(refusal) = droid_refusal {
+) -> Result<Prepared, LaunchFailure> {
+    if matches!(
+        payload.workspace.mode,
+        SpawnMode::Worktree | SpawnMode::Clone
+    ) {
+        require_mcp(
+            cwd,
+            &payload.provider,
+            gobby_home,
+            &context.home.join(".claude.json"),
+        )
+        .map_err(prepare_error)?;
+    }
+    if let Some(refusal) = artifacts::droid_refusal(payload) {
         return Err(LaunchFailure::new(ExitReason::PrepareFailed, refusal));
     }
     if payload.provider == "agy" {
@@ -244,20 +269,13 @@ pub(crate) fn prepare(
 }
 
 #[cfg(unix)]
-fn uses_droid_settings(payload: &SpawnPayload) -> bool {
-    payload.provider == "droid"
-        && payload.droid_mode == DroidMode::Exec
-        && payload.prompt_transport == Some(PromptTransport::PrivateV1)
-}
-
-#[cfg(unix)]
 fn prepare_plan(
     gobby_home: &Path,
     context: &LaunchContext,
     run_id: &str,
     payload: &SpawnPayload,
     cwd: &Path,
-) -> Result<(Vec<String>, BTreeMap<String, String>), LaunchFailure> {
+) -> Result<Prepared, LaunchFailure> {
     let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
     if let Err(error) = seed_trust(&payload.provider, &context.home, cwd) {
         // A trust store that cannot be written only warns; the launch goes on.
@@ -298,7 +316,7 @@ fn prepare_plan(
     )?;
     let mut command = build_command(payload, cwd, gobby_home, &sandbox, &provider_env.env)
         .map_err(prepare_error)?;
-    if uses_droid_settings(payload) {
+    if artifacts::uses_droid_settings(payload) {
         let unavailable =
             || LaunchFailure::new(ExitReason::PrepareFailed, "droid_settings_file_unavailable");
         let assets = sandbox.settings.parent().ok_or_else(unavailable)?;
@@ -348,7 +366,7 @@ fn prepare_plan(
         prefix.extend(argv);
         argv = prefix;
     }
-    Ok((argv, provider_env.env))
+    Ok((argv, provider_env.env, sandbox.run_socket_root))
 }
 
 #[cfg(unix)]

@@ -127,7 +127,7 @@ impl AcpLifecycleHost for Fixture {
         &'a self,
         operation: Operation,
         row: &'a AcpSession,
-    ) -> BoxFut<'a, Result<(), LifecycleError>> {
+    ) -> BoxFut<'a, Result<Option<Value>, LifecycleError>> {
         Box::pin(async move {
             if self.block == Some(Block::Capability) {
                 return Err(LifecycleError::CapabilityUnsupported);
@@ -141,13 +141,16 @@ impl AcpLifecycleHost for Fixture {
             if self.block == Some(Block::RpcFailure) {
                 return Err(LifecycleError::Internal);
             }
-            Ok(())
+            Ok(None)
         })
     }
 
-    fn expire<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Option<AcpSession>, LifecycleError>> {
+    fn expire<'a>(
+        &'a self,
+        session: &'a AcpSession,
+    ) -> BoxFut<'a, Result<Option<AcpSession>, LifecycleError>> {
         Box::pin(async move {
-            self.log(Call::Expire(id.into()));
+            self.log(Call::Expire(session.id.clone()));
             Ok(self.row.clone().map(|mut row| {
                 row.wire.insert("status".into(), json!("expired"));
                 row
@@ -155,9 +158,12 @@ impl AcpLifecycleHost for Fixture {
         })
     }
 
-    fn delete<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<DeleteOutcome, LifecycleError>> {
+    fn delete<'a>(
+        &'a self,
+        session: &'a AcpSession,
+    ) -> BoxFut<'a, Result<DeleteOutcome, LifecycleError>> {
         Box::pin(async move {
-            self.log(Call::Delete(id.into()));
+            self.log(Call::Delete(session.id.clone()));
             self.outcome.clone()
         })
     }
@@ -285,12 +291,13 @@ async fn delete_returns_the_saved_snapshot_with_the_delete_disposition() {
 }
 
 #[tokio::test]
-async fn only_a_referencing_foreign_key_falls_back_to_expiry() {
+async fn delete_uses_the_atomic_outcome_from_the_host() {
+    let expired = json!({"id":ID,"external_id":EXTERNAL,"status":"expired"});
     for (outcome, expected_status, expected_response) in [
         (
-            Ok(DeleteOutcome::Referenced),
+            Ok(DeleteOutcome::Expired(expired.as_object().unwrap().clone())),
             StatusCode::OK,
-            json!({"session":{"id":ID,"external_id":EXTERNAL,"status":"expired"},"disposition":"expired"}),
+            json!({"session":expired,"disposition":"expired"}),
         ),
         (
             Ok(DeleteOutcome::Missing),
@@ -312,9 +319,6 @@ async fn only_a_referencing_foreign_key_falls_back_to_expiry() {
         assert_eq!((status, body), (expected_status, expected_response));
         let mut expected = checked_calls(Operation::Delete);
         expected.push(Call::Delete(ID.into()));
-        if status == StatusCode::OK {
-            expected.push(Call::Expire(ID.into()));
-        }
         assert_eq!(*host.calls.lock().unwrap(), expected);
     }
 }

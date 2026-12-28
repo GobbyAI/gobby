@@ -126,6 +126,13 @@ impl Default for StartupProgress {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct HealthSnapshot {
+    pub done: bool,
+    pub recovery_ready: bool,
+    pub install_dir: Option<String>,
+}
+
 impl StartupProgress {
     /// A state whose elapsed time counts from now on the monotonic clock.
     pub fn new() -> Self {
@@ -178,6 +185,18 @@ impl StartupProgress {
     /// The install directory the first phase reported, if any.
     pub fn install_dir(&self) -> Option<String> {
         self.records().install_dir.clone()
+    }
+
+    /// Read the public health facts without waiting for a startup writer.
+    pub(crate) fn health_snapshot(&self) -> HealthSnapshot {
+        let Ok(records) = self.records.try_lock() else {
+            return HealthSnapshot::default();
+        };
+        HealthSnapshot {
+            done: records.done,
+            recovery_ready: records.recovery_ready,
+            install_dir: records.install_dir.clone(),
+        }
     }
 
     /// Records the hub step as completed.

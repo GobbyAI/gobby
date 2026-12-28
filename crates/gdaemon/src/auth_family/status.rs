@@ -211,15 +211,34 @@ pub(crate) fn global_handler_answer(
 /// (`src/gobby/servers/exception_handlers.py:107-132`). Says whether it was an outage.
 pub(super) fn log_uncaught(method: &str, path: &str, error: &anyhow::Error) -> bool {
     let outage = pool_unavailable(error);
+    let error_class = error
+        .chain()
+        .find_map(|cause| {
+            if let Some(error) = cause.downcast_ref::<TransactionError>() {
+                Some(error.log_class())
+            } else if cause.is::<PoolError>() {
+                Some("pool")
+            } else if cause.is::<tokio_postgres::Error>() {
+                Some("database")
+            } else {
+                None
+            }
+        })
+        .unwrap_or("internal");
     if outage {
         tracing::warn!(
             method,
             path,
-            error = %error,
+            error_class,
             "Hub temporarily unavailable for HTTP request"
         );
     } else {
-        tracing::error!(method, path, error = ?error, "Unhandled exception in HTTP server");
+        tracing::error!(
+            method,
+            path,
+            error_class,
+            "Unhandled exception in HTTP server"
+        );
     }
     outage
 }

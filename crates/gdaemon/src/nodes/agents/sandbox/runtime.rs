@@ -6,6 +6,8 @@
 //! for callers that use the sandbox environment and the ambient allowlist.
 
 #[cfg(unix)]
+pub(crate) use super::verify::restage::restage_srt_installation;
+#[cfg(unix)]
 pub use super::verify::{verify_srt_content, verify_srt_installation};
 #[cfg(unix)]
 use super::{
@@ -89,6 +91,8 @@ pub struct SandboxLaunch {
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
     pub deny_paths: Vec<PathBuf>,
+    /// The run tmp this launch was granted as a Unix socket root, `None` without the grant.
+    pub run_socket_root: Option<String>,
 }
 
 #[cfg(unix)]
@@ -348,6 +352,7 @@ pub(in crate::nodes::agents) fn prepare_launch_assets(
             .chain(&resolved.deny_write_paths)
             .map(PathBuf::from)
             .collect(),
+        run_socket_root: caches::native_cargo_grants(inputs, &layout).0,
     })
 }
 

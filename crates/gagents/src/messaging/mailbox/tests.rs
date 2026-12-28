@@ -1085,6 +1085,113 @@ async fn daemon_back_rolls_back_if_stop_begins_while_it_waits() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn daemon_back_yields_to_hold_parked_after_its_foreign_keys() -> Result<()> {
+    use std::time::Duration;
+
+    let fixture = Fixture::open().await?;
+    let back = Message {
+        message_type: "daemon_notice".into(),
+        content: "synthetic back".into(),
+        ..fixture.message().await?
+    };
+    let hold = Message {
+        id: Uuid::new_v4(),
+        content: "synthetic hold".into(),
+        sent_at: back.sent_at + TimeDelta::seconds(1),
+        metadata: None,
+        ..back.clone()
+    };
+    // This fixture trigger runs after the RI triggers and before the coordination trigger.
+    fixture
+        .client
+        .batch_execute(
+            "CREATE FUNCTION fixture_park_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(27318); RETURN NEW; END; $$;
+         CREATE TRIGGER a_fixture_park_hold AFTER INSERT ON inter_session_messages
+           FOR EACH ROW WHEN (NEW.content = 'synthetic hold') EXECUTE FUNCTION fixture_park_hold();
+         SELECT pg_advisory_lock(27318);",
+        )
+        .await?;
+    let pool = Arc::new(fixture.pool);
+    let sender = pool.get().await?;
+    let wake = RecordingWake::new(pool.clone(), vec![back.id], false);
+    let mailbox = Mailbox::new(pool.clone(), wake.clone());
+    let observer = &fixture.client;
+    let blocked = |count| async move {
+        let mut polls = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            polls.tick().await;
+            let waiting: i64 = observer
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if waiting >= count {
+                return anyhow::Ok(());
+            }
+        }
+    };
+    let send_hold = async {
+        sender
+            .execute(
+                "INSERT INTO inter_session_messages
+             (id, from_session, to_session, content, priority, sent_at, message_type)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[
+                    &hold.id,
+                    &hold.from_session,
+                    &hold.to_session,
+                    &hold.content,
+                    &hold.priority,
+                    &hold.sent_at,
+                    &hold.message_type,
+                ],
+            )
+            .await
+    };
+    let send_back = async {
+        blocked(1).await?;
+        anyhow::Ok(
+            mailbox
+                .persist_and_dispatch_inner(
+                    std::slice::from_ref(&back),
+                    None,
+                    Some(BackFence {
+                        sender: back.from_session,
+                        generation_started_at: back.sent_at,
+                        hold_content: &hold.content,
+                        is_stopping: &|| false,
+                    }),
+                )
+                .await,
+        )
+    };
+    let release = async {
+        blocked(2).await?;
+        fixture
+            .client
+            .query_one("SELECT pg_advisory_unlock(27318)", &[])
+            .await?;
+        anyhow::Ok(())
+    };
+    let (held, backed, released) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(send_hold, send_back, release)
+    })
+    .await?;
+    released?;
+    let held = held.map_err(|error| error.code().map(|code| code.code().to_owned()));
+    assert_eq!(held, Ok(1));
+    assert!(backed??.is_none(), "HOLD must supersede the pending BACK");
+    assert_eq!(mailbox.get(hold.id).await?, Some(hold));
+    assert!(mailbox.get(back.id).await?.is_none());
+    assert!(wake.seen.lock().unwrap().is_empty());
+    Ok(())
+}
+
 async fn observe_daemon_back_after_fence(hold_wins: bool) -> Result<Option<Message>> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;

@@ -110,8 +110,8 @@ fn hit_test_covers_split_live_layout() {
     assert_eq!(at(view, bar.right() - 1, bar.y), Hit::TabBarEmpty);
 
     // Sidebar: divider column, headings, rows, then bare cells. A heading is
-    // its section's resize handle while the section can trade rows with the
-    // one below, and bare sidebar otherwise; the gap row under it is bare.
+    // its section's resize handle around any controls, and bare sidebar
+    // when there is no handle. The gap row under it is bare.
     let sidebar = view.sidebar_rect;
     let divider_x = view.sidebar_divider_x.expect("sidebar divider");
     assert_eq!(at(view, divider_x, sidebar.y), Hit::SidebarDivider);
@@ -131,7 +131,15 @@ fn hit_test_covers_split_live_layout() {
             None => Hit::SidebarEmpty,
         };
         for x in rect.x..rect.right() {
-            assert_eq!(at(view, x, rect.y), band, "{section:?} band");
+            let expected = if view
+                .agent_sort_hit_area
+                .is_some_and(|sort| sort.contains(Position::new(x, rect.y)))
+            {
+                Hit::AgentSort
+            } else {
+                band.clone()
+            };
+            assert_eq!(at(view, x, rect.y), expected, "{section:?} band");
         }
         if band != Hit::SidebarEmpty {
             let gap = rect.bottom() - 1;

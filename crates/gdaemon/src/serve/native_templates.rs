@@ -12,7 +12,16 @@ use gobby_templates::sync::startup::{
 use gobby_workflows::condition::regex_specs::cap_patterns;
 
 use crate::mcp::registry::templates::reconcile_startup;
-use crate::startup::sequence::{AfterAdmissionStep, NativeContentSteps};
+use crate::startup::sequence::{AfterAdmissionStep, ContentStep, NativeContentSteps};
+
+use super::native_reload::WorkflowReload;
+
+pub(super) fn worker_landed_importer(importer: WorkflowReload) -> ContentStep {
+    Box::new(move || {
+        let importer = importer.clone();
+        Box::pin(async move { importer.import_startup().await })
+    })
+}
 
 pub(super) fn worker_template_publisher(pool: &Arc<Pool>) -> NativeContentSteps {
     let pool = Arc::clone(pool);
@@ -39,6 +48,8 @@ pub(super) fn no_worker_template_publisher(
     pool: &Arc<Pool>,
     home: &Path,
     published: Option<fn() -> anyhow::Result<()>>,
+    landed: Option<WorkflowReload>,
+    imported: Option<fn() -> anyhow::Result<()>>,
 ) -> AfterAdmissionStep {
     let pool = Arc::clone(pool);
     let home = home.to_path_buf();
@@ -47,6 +58,7 @@ pub(super) fn no_worker_template_publisher(
         let capture = pool.capture_fence();
         let pool = Arc::clone(&pool);
         let home = home.clone();
+        let landed = landed.clone();
         Box::pin(async move {
             log_issues(
                 sync_no_worker_startup_content_with_extractor(
@@ -58,9 +70,18 @@ pub(super) fn no_worker_template_publisher(
                 .await,
             );
             let secrets = SecretStore::new(Arc::clone(&pool), home);
-            capture.scope(reconcile_startup(&pool, &secrets)).await;
+            capture
+                .clone()
+                .scope(reconcile_startup(&pool, &secrets))
+                .await;
             if let Some(published) = published {
                 published()?;
+            }
+            if let Some(landed) = landed {
+                capture.scope(landed.import_startup()).await?;
+                if let Some(imported) = imported {
+                    imported()?;
+                }
             }
             Ok(())
         })

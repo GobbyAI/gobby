@@ -425,21 +425,21 @@ fn started_absent_row_marks_exited_whatever_its_attempt_age() {
 }
 
 #[test]
-fn typed_stop_or_typed_not_found_proves_the_fence() {
-    let stopped = reply(json!({"stopped": true}));
+fn exact_stop_with_an_epoch_proves_the_fence() {
+    let stopped = reply(json!({"status": "stopped", "observed_host_epoch": "fixture-epoch"}));
 
     assert!(fence_proves_stop(Ok(&stopped)));
-    assert!(fence_proves_stop(Err(&failure("not_found", None))));
-    assert!(fence_proves_stop(Err(&failure(
-        "not_found",
-        Some(DeliveryStage::Partial)
-    ))));
 }
 
 #[test]
 fn other_fence_outcomes_prove_nothing() {
     for result in [
+        json!({"stopped": true}),
         json!({"stopped": false}),
+        json!({"status": "stopped", "observed_host_epoch": null}),
+        json!({"status": "stopped", "observed_host_epoch": ""}),
+        json!({"status": "absent", "observed_host_epoch": "fixture-epoch"}),
+        json!({"status": "unproven", "observed_host_epoch": "fixture-epoch"}),
         json!({"accepted": true}),
         json!({}),
     ] {
@@ -448,6 +448,8 @@ fn other_fence_outcomes_prove_nothing() {
     for (code, stage) in [
         ("node_routing_unavailable", Some(DeliveryStage::None)),
         ("node_reply_lost", None),
+        ("not_found", None),
+        ("not_found", Some(DeliveryStage::Partial)),
         ("run_not_found", None),
         ("NOT_FOUND", None),
         ("not_found ", None),

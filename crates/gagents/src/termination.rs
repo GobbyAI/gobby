@@ -67,7 +67,7 @@ pub enum EndedRunOutcome {
     AlreadyTerminal {
         status: RunStatus,
     },
-    /// Another owner has recorded its decision, so it settles and delivers the run.
+    /// Another owner recorded a termination decision or a remote stop hold.
     OwnedByTerminator,
     /// The session is not the run's current session, so neither row nor waiter is touched.
     SessionNotBound,
@@ -128,7 +128,7 @@ pub async fn terminate_ended_session_attempt(
 ) -> Result<EndedRunOutcome, RunReadError> {
     let outcome = pool
         .fenced_transaction(None, async |tx| {
-            settle(tx, sessions, request, Some(attempt)).await
+            settle_ended_session_attempt_in(tx, sessions, request, attempt).await
         })
         .await?;
     if let EndedRunOutcome::Terminated { status } = outcome {
@@ -137,8 +137,8 @@ pub async fn terminate_ended_session_attempt(
     Ok(outcome)
 }
 
-/// Hand a settled run's completion off once, after commit.
-async fn hand_off(delivery: &dyn CompletionDelivery, run_id: Uuid, status: RunStatus) {
+/// Deliver completion for a run whose termination transaction has committed.
+pub async fn hand_off(delivery: &dyn CompletionDelivery, run_id: Uuid, status: RunStatus) {
     let status = stored_text(status);
     // The run is already settled, so a refusal while the daemon stops changes nothing here.
     let _ = delivery
@@ -159,8 +159,18 @@ async fn hand_off(delivery: &dyn CompletionDelivery, run_id: Uuid, status: RunSt
         .await;
 }
 
-/// Settle the run under its row lock. With `attempt`, a pending or running run at another
-/// attempt answers [`EndedRunOutcome::AttemptChanged`] and is not written.
+/// Settle the admitted attempt inside the caller's fenced transaction.
+pub async fn settle_ended_session_attempt_in(
+    tx: &Transaction<'_>,
+    sessions: StatusSink,
+    request: &EndedSessionRun<'_>,
+    attempt: RunAttempt,
+) -> Result<EndedRunOutcome, RunReadError> {
+    settle(tx, sessions, request, Some(attempt)).await
+}
+
+/// Settle the run under its row lock. A different pending or running attempt
+/// returns [`EndedRunOutcome::AttemptChanged`] before any writes.
 async fn settle(
     tx: &Transaction<'_>,
     sessions: StatusSink,
@@ -208,7 +218,7 @@ async fn settle(
     if attempt.is_some_and(|attempt| attempt != read) {
         return Ok(EndedRunOutcome::AttemptChanged);
     }
-    if row.get(1) {
+    if row.get(1) || crate::remote_stop::run_workspace_held_in(tx, request.run_id).await? {
         return Ok(EndedRunOutcome::OwnedByTerminator);
     }
     let (status, error) = match request.action {
@@ -738,7 +748,7 @@ pub async fn settle_remote_prompt_delivery_failure(
     pool.fenced_transaction(None, async |tx| {
         let Some(row) = tx
             .query_opt(
-                "SELECT status, terminal_id, child_session_id FROM agent_runs
+                "SELECT status, terminal_id, child_session_id, id, machine_id FROM agent_runs
                  WHERE id = $1 AND machine_id = $2 FOR UPDATE",
                 &[&failure.run_id, &failure.machine_id],
             )
@@ -771,6 +781,17 @@ pub async fn settle_remote_prompt_delivery_failure(
         {
             return Ok(RemotePromptFailureOutcome::Ineligible);
         }
+        let terminal = terminal.as_ref().filter(|terminal| {
+            terminal.machine_id == failure.machine_id
+                && terminal.agent_run_id == Some(failure.run_id)
+                && matches!(terminal.state, State::Pending | State::Live)
+        });
+        if terminal_id.is_some() && terminal.is_none() {
+            return Ok(RemotePromptFailureOutcome::Ineligible);
+        }
+        if let Some(terminal) = terminal {
+            crate::remote_stop::hold_prompt_failure_in(tx, failure.run_id, terminal).await?;
+        }
         let ending = RunEnding {
             run_id: failure.run_id,
             terminal_id,
@@ -784,10 +805,8 @@ pub async fn settle_remote_prompt_delivery_failure(
             composed: None,
         };
         store_ending(tx, sessions, &ending).await?;
-        let terminal = terminal
-            .as_ref()
-            .filter(|terminal| matches!(terminal.state, State::Pending | State::Live))
-            .map(TerminalIncarnation::from);
+        crate::remote_stop::record_prompt_failure_in(tx, row.get(3), row.get(4)).await?;
+        let terminal = terminal.map(TerminalIncarnation::from);
         Ok(RemotePromptFailureOutcome::Settled { terminal })
     })
     .await

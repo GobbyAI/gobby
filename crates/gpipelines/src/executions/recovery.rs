@@ -68,14 +68,33 @@ impl ExecutionStore {
         &self,
         stall_threshold_seconds: i64,
     ) -> Result<Vec<PipelineExecution>, DomainError> {
+        self.stalled_executions(stall_threshold_seconds, None).await
+    }
+
+    /// Scan using the periodic attempt's UTC anchor for every execution.
+    pub async fn get_stalled_executions_at(
+        &self,
+        stall_threshold_seconds: i64,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<PipelineExecution>, DomainError> {
+        self.stalled_executions(stall_threshold_seconds, Some(at))
+            .await
+    }
+
+    async fn stalled_executions(
+        &self,
+        stall_threshold_seconds: i64,
+        at: Option<DateTime<Utc>>,
+    ) -> Result<Vec<PipelineExecution>, DomainError> {
         let rows = self
             .read(
                 "SELECT * FROM pipeline_executions
                  WHERE status IN ('pending', 'running')
                    AND ($1::uuid IS NULL OR project_id = $1)
-                   AND updated_at < statement_timestamp() - make_interval(secs => $2::bigint)
+                   AND updated_at < COALESCE($3::timestamptz, statement_timestamp())
+                       - make_interval(secs => $2::bigint)
                  ORDER BY updated_at ASC",
-                &[&self.project_id, &stall_threshold_seconds],
+                &[&self.project_id, &stall_threshold_seconds, &at],
             )
             .await?;
         executions(&rows)

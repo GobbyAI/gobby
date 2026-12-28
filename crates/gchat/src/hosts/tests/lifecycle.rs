@@ -21,6 +21,69 @@ fn seed_context(rig: &Rig) {
 }
 
 #[test]
+fn wrapper_neutralizes_unfinished_spaced_and_self_closing_tags() {
+    let cases = [
+        ("</gobby-context", "&lt;/gobby-context"),
+        ("<gobby-context x=1", "&lt;gobby-context x=1"),
+        ("< / gobby-context >", "&lt; / gobby-context >"),
+        ("<Gobby-context/>", "&lt;Gobby-context/>"),
+        ("雪<gobby-context>é", "雪&lt;gobby-context>é"),
+        ("<gobby-context-extra> a < b", "<gobby-context-extra> a < b"),
+    ];
+    let actual = cases.map(|(body, _)| crate::hosts::wrap_injected_context(None, Some(body)));
+    let expected =
+        cases.map(|(_, body)| Some(format!("<gobby-context>\n{body}\n</gobby-context>")));
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn provider_prompt_wraps_plan_context_on_its_own() {
+    let rig = Rig::new();
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    rig.start().await;
+    let plan = crate::hosts::interactions::managed_mode_context(ChatMode::Plan, false, None)
+        .expect("Plan mode provides instructions");
+    let prompts = rig.fake.prompts.lock().unwrap().clone();
+    rig.send("stop_chat", TURN).await;
+    assert_eq!(
+        prompts,
+        [format!("<gobby-context>\n{plan}\n</gobby-context>")]
+    );
+}
+
+#[tokio::test]
+async fn provider_prompt_places_plan_feedback_before_carried_context() {
+    let rig = Rig::new();
+    rig.fake.plan_mode.store(true, Ordering::SeqCst);
+    rig.start().await;
+    rig.fake.finish.notify_one();
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("first turn finishes");
+    seed_context(&rig);
+    let feedback = "Revise the previous plan";
+    let host = rig.hosts.session(&target()).expect("live host");
+    host.state().plan.request_changes(Some(feedback));
+    rig.start().await;
+    rig.fake.finish.notify_one();
+    frames.clear();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("next turn finishes");
+
+    let plan =
+        crate::hosts::interactions::managed_mode_context(ChatMode::Plan, false, Some(feedback))
+            .expect("Plan mode provides instructions");
+    assert_eq!(
+        rig.fake.prompts.lock().unwrap().last(),
+        Some(&format!(
+            "<gobby-context>\n{plan}\n\n{SECRET}\n</gobby-context>"
+        ))
+    );
+}
+
+#[test]
 fn runtime_shutdown_releases_waiters_without_spawning_an_interrupt() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -113,7 +176,10 @@ async fn disconnect_and_configuration_cancel_interrupt_once_and_revoke_hooks() {
             rig.runtime.disconnect_turns(rig.connection.id).await;
         } else {
             let live = rig.runtime.conversation(ID).unwrap();
-            rig.runtime.cancel_configured_turn(ID, &live).await;
+            rig.runtime
+                .cancel_configured_turn(ID, &live)
+                .await
+                .expect("cancel configured turn");
         }
         tokio::time::timeout(WAIT, rig.fake.interrupted.notified())
             .await
@@ -316,8 +382,20 @@ async fn failed_stop_blocks_reuse_until_the_provider_is_gone() {
             .unwrap();
         let before = rig.fake.calls().len();
         rig.send("chat_message", "blocked").await;
+        rig.receive_frames(&mut Vec::new(), |frame| {
+            frame["request_id"] == "blocked" && frame["type"] == "chat_error"
+        })
+        .await
+        .expect("the unconfirmed stop must refuse the blocked request");
         let calls = rig.fake.calls();
-        assert!(calls[before..].iter().any(|call| call == "stop"));
+        assert_eq!(
+            calls[before..]
+                .iter()
+                .filter(|call| *call == "stop")
+                .count(),
+            1,
+            "the blocked request must retry the provider stop once after {path}"
+        );
         assert!(
             !calls[before..]
                 .iter()
@@ -397,6 +475,8 @@ async fn reset_refuses_pending_interactions_and_reloads_stored_keys() {
     tokio::time::timeout(WAIT, rig.fake.started.notified())
         .await
         .unwrap();
+    assert!(rig.pending().await.is_none());
+    assert!(callbacks.hooks(TURN).is_err());
     assert_eq!(rig.hosts.tool_policy(&target()).approved_tools, ["stored"]);
 }
 
@@ -413,9 +493,15 @@ impl crate::ws_config::ConfigHost for Fake {
         &'a self,
         _: &'a Caller,
         _: Option<&'a str>,
-        _: WorktreeSelector<'a>,
+        selector: WorktreeSelector<'a>,
     ) -> BoxFut<'a, Result<ConfigWorktree, ConfigError>> {
-        panic!("unexpected worktree lookup")
+        assert!(matches!(selector, WorktreeSelector::Id("fixture-worktree")));
+        Box::pin(async {
+            Ok(ConfigWorktree {
+                path: "fixture-worktree".into(),
+                branch: Some("fixture-branch".into()),
+            })
+        })
     }
 
     fn validate_agent<'a>(
@@ -423,23 +509,52 @@ impl crate::ws_config::ConfigHost for Fake {
         _: &'a Caller,
         _: Option<&'a str>,
         _: Option<&'a str>,
-        _: &'a str,
+        name: &'a str,
     ) -> BoxFut<'a, Result<(), ConfigError>> {
-        panic!("unexpected agent lookup")
+        assert_eq!(name, "fixture-agent");
+        Box::pin(async { Ok(()) })
     }
 
     fn apply<'a>(
         &'a self,
-        _: &'a Caller,
+        caller: &'a Caller,
         effect: ConfigEffect<'a>,
     ) -> BoxFut<'a, Result<(), ConfigError>> {
         Box::pin(async move {
             match effect {
                 ConfigEffect::CancelTurn { .. } => self.record("cancel"),
                 ConfigEffect::PersistIdle { .. } => self.record("store"),
-                ConfigEffect::SyncLiveMode { .. } => self.record("sync mode"),
+                ConfigEffect::SyncLiveMode { .. } => {
+                    self.record("sync mode");
+                    if self.refuse_mode_sync.load(Ordering::SeqCst) {
+                        return Err(ConfigError {
+                            code: "ERROR",
+                            message: "fixture mode sync refused".into(),
+                        });
+                    }
+                }
                 ConfigEffect::ReleasePlanAsRequestChanges { .. } => self.record("release plan"),
-                ConfigEffect::PersistModeVariables { .. } => self.record("persist mode"),
+                ConfigEffect::PersistModeVariables { session_id, mode } => {
+                    self.record("persist mode");
+                    if self.record_preparation_modes.load(Ordering::SeqCst) {
+                        if self.hold_mode_persist.swap(false, Ordering::SeqCst) {
+                            self.mode_persisting.notify_one();
+                            self.resume_mode_persist.notified().await;
+                        }
+                        if self.refuse_mode_persist.load(Ordering::SeqCst) {
+                            return Err(ConfigError {
+                                code: "ERROR",
+                                message: "fixture mode persist refused".into(),
+                            });
+                        }
+                        *self.persisted_mode.lock().unwrap() = Some(mode);
+                        self.mode_writes.lock().unwrap().push((
+                            caller.clone(),
+                            session_id.into(),
+                            mode,
+                        ));
+                    }
+                }
                 ConfigEffect::StopConversation { .. } => {
                     self.record("stop conversation");
                     let hosts = self.switch_hosts.lock().unwrap().upgrade();

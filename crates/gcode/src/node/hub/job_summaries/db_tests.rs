@@ -1,6 +1,7 @@
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_test_support::database::{RunDatabase, start_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+use postgres::Client;
 
 use super::*;
 

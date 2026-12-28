@@ -430,9 +430,20 @@ fn nonce_conversion_is_one_shot_and_preserves_mismatches() -> anyhow::Result<()>
     let claim = convert_or_acquire_service_claim(&path, Some(&reserved.nonce_path))?;
     assert_eq!(claim.generation.to_string(), "2");
     assert!(!reserved.nonce_path.exists());
+    let converted = record(&path)?;
+    let acknowledgment = &converted["ack"];
     assert_eq!(
-        record(&path)?["ack"],
-        json!({"status":"converted","pid":std::process::id()})
+        acknowledgment.as_object().map(serde_json::Map::len),
+        Some(3)
+    );
+    assert_eq!(acknowledgment["status"].as_str(), Some("converted"));
+    assert_eq!(
+        acknowledgment["pid"].as_u64(),
+        Some(u64::from(std::process::id()))
+    );
+    assert!(
+        acknowledgment["nonce"].as_str() == Some(reserved.nonce.as_str()),
+        "the conversion acknowledgment must bind the issued nonce"
     );
     drop(claim);
     assert!(

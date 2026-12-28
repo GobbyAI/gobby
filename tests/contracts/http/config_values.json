@@ -292,6 +292,7 @@
         "communications": {
           "attachment_max_bytes": 65536,
           "auto_create_sessions": true,
+          "chat_stop_timeout_seconds": 30,
           "enabled": false,
           "operator_alert_channel": "",
           "webhook_base_url": "",
@@ -330,6 +331,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {
@@ -646,8 +648,15 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_window_code_lifetime_seconds": 10.0,
+          "codex_window_failed_proofs": 3,
+          "codex_window_panes_at_once": 4,
+          "codex_window_screen_lines": 400,
+          "codex_window_search_seconds": 2.0,
           "compact_ghost_wait_seconds": 5.0,
+          "composer_submit_wait_seconds": 120.0,
           "grok_pending_message_selection": 16,
+          "hold_answer_margin_seconds": 30.0,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
           "inline_mcp_wait_seconds": 10.0,
@@ -656,7 +665,9 @@
           "pre_dispatch_error_deadline_ms": 5000,
           "pre_dispatch_error_queue_capacity": 256,
           "pre_dispatch_error_writers": 4,
-          "provider_timeout": 120
+          "provider_timeout": 120,
+          "terminal_probe_max_threads": 4,
+          "terminal_probe_timeout_ms": 100
         },
         "import_mcp_server": {
           "candidates": [
@@ -701,6 +712,8 @@
         },
         "mcp_client_proxy": {
           "connect_timeout": 30.0,
+          "description_output_bytes": 1024,
+          "description_prompt_bytes": 8192,
           "enabled": true,
           "min_similarity": 0.3,
           "proxy_timeout": 30,
@@ -851,6 +864,9 @@
         "provider_capabilities": {
           "refresh_enabled": false
         },
+        "python_worker": {
+          "queue_capacity": 4
+        },
         "recommend_tools": {
           "candidates": [
             {
@@ -974,6 +990,7 @@
         "terminal_host": {
           "binary_path": null,
           "commit_deadline_ms": 30000,
+          "composer_ledger_save_interval_seconds": 1.0,
           "enabled": true,
           "frame_attach_ack_timeout_seconds": 5.0,
           "health_interval_seconds": 5.0,
@@ -985,7 +1002,9 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@mask@"
+          "socket_dir": "@mask@",
+          "wake_dispatch_timeout_ms": 4000,
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,
@@ -1481,6 +1500,7 @@
         "communications": {
           "attachment_max_bytes": 65536,
           "auto_create_sessions": true,
+          "chat_stop_timeout_seconds": 30,
           "enabled": false,
           "operator_alert_channel": "",
           "webhook_base_url": "",
@@ -1519,6 +1539,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {
@@ -1835,8 +1856,15 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_window_code_lifetime_seconds": 10.0,
+          "codex_window_failed_proofs": 3,
+          "codex_window_panes_at_once": 4,
+          "codex_window_screen_lines": 400,
+          "codex_window_search_seconds": 2.0,
           "compact_ghost_wait_seconds": 5.0,
+          "composer_submit_wait_seconds": 120.0,
           "grok_pending_message_selection": 16,
+          "hold_answer_margin_seconds": 30.0,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
           "inline_mcp_wait_seconds": 10.0,
@@ -1845,7 +1873,9 @@
           "pre_dispatch_error_deadline_ms": 5000,
           "pre_dispatch_error_queue_capacity": 256,
           "pre_dispatch_error_writers": 4,
-          "provider_timeout": 120
+          "provider_timeout": 120,
+          "terminal_probe_max_threads": 4,
+          "terminal_probe_timeout_ms": 100
         },
         "import_mcp_server": {
           "candidates": [
@@ -1890,6 +1920,8 @@
         },
         "mcp_client_proxy": {
           "connect_timeout": 30.0,
+          "description_output_bytes": 1024,
+          "description_prompt_bytes": 8192,
           "enabled": true,
           "min_similarity": 0.3,
           "proxy_timeout": 30,
@@ -2040,6 +2072,9 @@
         "provider_capabilities": {
           "refresh_enabled": false
         },
+        "python_worker": {
+          "queue_capacity": 4
+        },
         "recommend_tools": {
           "candidates": [
             {
@@ -2163,6 +2198,7 @@
         "terminal_host": {
           "binary_path": null,
           "commit_deadline_ms": 30000,
+          "composer_ledger_save_interval_seconds": 1.0,
           "enabled": true,
           "frame_attach_ack_timeout_seconds": 5.0,
           "health_interval_seconds": 5.0,
@@ -2174,7 +2210,9 @@
           "restart_backoff_ceiling_seconds": 30.0,
           "restart_max_attempts": 5,
           "shutdown_grace_seconds": 10.0,
-          "socket_dir": "@mask@"
+          "socket_dir": "@mask@",
+          "wake_dispatch_timeout_ms": 4000,
+          "write_ack_timeout_seconds": 6.0
         },
         "terminals": {
           "attach_history_lines": 500,

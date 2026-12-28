@@ -33,6 +33,10 @@ use crate::sync::BUNDLED_TAG;
 
 const STEP_WORKFLOW: &str = "AgentStepWorkflowBody";
 
+/// The description used by contributors to the shared workflow tool server.
+pub const WORKFLOWS_SERVER_DESCRIPTION: &str =
+    "Workflow management - list, activate, status, transition, end";
+
 /// The tools over `pool`. `extract` reads the regexes a definition's strings carry, for the
 /// writes' length cap. `home` is the Gobby home, which a template is exported to.
 pub fn family(pool: Arc<Pool>, extract: RegexExtractor, home: PathBuf) -> Box<dyn ToolFamily> {
@@ -221,7 +225,7 @@ impl ToolFamily for AgentTools {
     fn server(&self) -> ToolServer {
         ToolServer::new(
             "gobby-workflows",
-            "Workflow management - list, activate, status, transition, end",
+            WORKFLOWS_SERVER_DESCRIPTION,
             vec![
                 self.tool(
                     "list_agent_definitions",

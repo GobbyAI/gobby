@@ -1727,6 +1727,7 @@ mod serial_db {
             code_vectors: crate::config::CodeVectorSettings::default(),
             machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing: gobby_core::config::IndexingConfig::default(),
             daemon_url: None,
             grant_ai: None,
@@ -2195,7 +2196,7 @@ mod serial_db {
 
 /// Live checks against the isolated graph store only (`gobby_test_support::falkor_store`); they
 /// take a real snapshot hold, which changes the store's save schedule, so they run in the
-/// `falkor-store` nextest group rather than `serial-db`. Skipped when
+/// `falkor-store` nextest group rather than `serial-db`. They fail when
 /// `GOBBY_TEST_FALKOR_PASSWORD` is unset.
 mod falkor_store {
     use super::serial_db::{
@@ -2234,7 +2235,7 @@ mod falkor_store {
     /// The production delete and sweep closures of `prune_content_versions_holding` run against
     /// the isolated graph store: the expired version's graph copy is deleted under a real
     /// snapshot hold, the orphan its deletion leaves is swept, and the live version keeps its
-    /// symbol and callee. Skips when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
+    /// symbol and callee. Fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset.
     #[test]
     #[cfg_attr(
         not(gcode_postgres_tests),
@@ -2242,11 +2243,8 @@ mod falkor_store {
     )]
     #[serial_test::serial(serial_db)]
     fn production_sweep_closure_runs_end_to_end_on_the_isolated_store() {
-        let Some(store) =
-            gobby_test_support::falkor_store::isolated_falkor().expect("isolated graph store")
-        else {
-            return;
-        };
+        let store =
+            gobby_test_support::falkor_store::isolated_falkor().expect("isolated graph store");
         let graph = crate::config::FalkorConfig {
             host: store.host,
             port: store.port,

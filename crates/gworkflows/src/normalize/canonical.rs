@@ -59,6 +59,14 @@ pub enum ShellError {
     Parse(ShellParseError),
 }
 
+impl std::fmt::Display for ShellError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for ShellError {}
+
 impl From<CheckoutReadError> for ShellError {
     fn from(error: CheckoutReadError) -> Self {
         Self::Read(error)

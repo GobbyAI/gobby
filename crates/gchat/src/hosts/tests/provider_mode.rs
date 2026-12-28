@@ -1,4 +1,5 @@
 use super::*;
+use crate::turn_hooks::ToolRefusal;
 use crate::turn_output::TurnEvent;
 
 const CEILING: &str = "provider-mode-ceiling";
@@ -12,6 +13,134 @@ const STALE_SET: &str = "stale-provider-set";
 const STALE_CLEAR: &str = "stale-provider-clear";
 const CURRENT_NORMAL: &str = "current-normal";
 const CURRENT_PLAN: &str = "current-plan";
+
+#[tokio::test]
+async fn permission_state_tracks_plan_entry_and_invalidates_old_approval() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    let callbacks = rig.start().await;
+    let host = rig.hosts.session(&target()).expect("live host");
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Normal, false))
+    );
+
+    host.state()
+        .plan
+        .request_changes(Some("undelivered feedback"));
+    callbacks.enter_plan(TURN).expect("tighten to Plan");
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, false))
+    );
+    assert_eq!(
+        host.state().plan.feedback.as_deref(),
+        Some("undelivered feedback")
+    );
+
+    host.state().plan.approve(ChatMode::Normal);
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, true))
+    );
+    callbacks.enter_plan(TURN).expect("start another plan");
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, false))
+    );
+    assert_eq!(host.state().plan.take_approved_mode(ChatMode::Normal), None);
+    finish_probe(&rig).await;
+}
+
+#[tokio::test]
+async fn refused_plan_entry_clears_approval_after_mode_settles() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    let callbacks = rig.start().await;
+    callbacks.enter_plan(TURN).expect("tighten to Plan");
+    let host = rig.hosts.session(&target()).expect("live host");
+    host.state().plan.approve(ChatMode::Normal);
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, true))
+    );
+
+    rig.runtime.state().unsettled_modes.insert(ID.into());
+    assert!(matches!(
+        callbacks.enter_plan(TURN),
+        Err(ToolRefusal::Stopped)
+    ));
+    rig.runtime.state().unsettled_modes.remove(ID);
+
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, false))
+    );
+    finish_probe(&rig).await;
+}
+
+#[tokio::test]
+async fn plan_callbacks_refuse_stale_token_wrong_request_and_unsettled_mode() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    let stale = rig.start().await;
+    finish_probe(&rig).await;
+    let current = rig.start().await;
+
+    for (callbacks, request) in [(&stale, TURN), (&current, "wrong-request")] {
+        assert!(matches!(
+            callbacks.permission_state(request),
+            Err(ToolRefusal::Stopped)
+        ));
+        assert!(matches!(
+            callbacks.enter_plan(request),
+            Err(ToolRefusal::Stopped)
+        ));
+    }
+    rig.runtime.state().unsettled_modes.insert(ID.into());
+    assert!(matches!(
+        current.permission_state(TURN),
+        Err(ToolRefusal::Stopped)
+    ));
+    assert!(matches!(
+        current.enter_plan(TURN),
+        Err(ToolRefusal::Stopped)
+    ));
+    rig.runtime.state().unsettled_modes.remove(ID);
+    assert_eq!(
+        current.permission_state(TURN).ok(),
+        Some((ChatMode::Normal, false))
+    );
+    finish_probe(&rig).await;
+}
+
+#[tokio::test]
+async fn entering_plan_preserves_stored_mode_across_provider_restart() {
+    let rig = Rig::new();
+    rig.fake.normal_mode.store(true, Ordering::SeqCst);
+    let callbacks = rig.start().await;
+    let calls_before = rig.fake.calls();
+    callbacks.enter_plan(TURN).expect("tighten to Plan");
+    assert_eq!(rig.fake.calls(), calls_before);
+    assert_eq!(rig.fake.mode(), ChatMode::Normal);
+    assert_eq!(
+        rig.runtime.state().conversations[ID].1.mode,
+        ChatMode::Normal
+    );
+    assert_eq!(
+        callbacks.permission_state(TURN).ok(),
+        Some((ChatMode::Plan, false))
+    );
+    finish_probe(&rig).await;
+
+    rig.hosts.end(&target(), TurnEnd::Reset).await.unwrap();
+    let restarted = rig.start().await;
+    assert_eq!(
+        restarted.permission_state(TURN).ok(),
+        Some((ChatMode::Normal, false))
+    );
+    finish_probe(&rig).await;
+}
 
 async fn stale_mode_observations(reason: TurnEnd) -> Vec<(bool, ObservedGate)> {
     let mut observations = Vec::new();
@@ -230,9 +359,11 @@ pub(super) async fn drive(
 async fn finish_probe(rig: &Rig) -> Vec<Value> {
     rig.fake.finish.notify_one();
     let mut frames = Vec::new();
-    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
-        .await
-        .expect("mode probe finishes");
+    rig.receive_frames(&mut frames, |frame| {
+        frame["done"] == true && frame["interrupted"] != true
+    })
+    .await
+    .expect("mode probe finishes");
     frames
 }
 
@@ -249,6 +380,38 @@ fn provider_changes(frames: &[Value]) -> Vec<(&str, &str)> {
             )
         })
         .collect()
+}
+
+#[test]
+fn provider_mode_change_reaches_both_live_sockets_before_done() {
+    // A synchronous lock inversion would also stall a Tokio timer on the same thread.
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let frames = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let rig = Rig::new();
+                rig.fake.normal_mode.store(true, Ordering::SeqCst);
+                rig.send("chat_message", "bind-mode-peer").await;
+                finish_probe(&rig).await;
+                let peer = rig.bind_peer().await;
+
+                rig.send("chat_message", TIGHTEN).await;
+                let owner_frames = finish_probe(&rig).await;
+                let peer_frames = std::mem::take(&mut *peer.0.lock().unwrap());
+                (owner_frames, peer_frames)
+            });
+        send.send(frames).unwrap();
+    });
+    let (owner_frames, peer_frames) = receive
+        .recv_timeout(WAIT * 3)
+        .expect("mode delivery and stream completion must finish without a lock inversion");
+    worker.join().unwrap();
+    assert_eq!(provider_changes(&owner_frames), [("plan", "plan")]);
+    assert_eq!(provider_changes(&peer_frames), [("plan", "plan")]);
+    assert_eq!(peer_frames.last().unwrap()["done"], true);
 }
 
 #[tokio::test]

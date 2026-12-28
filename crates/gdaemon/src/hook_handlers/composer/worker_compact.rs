@@ -19,8 +19,29 @@ use crate::hook_handlers::{
 use crate::lifecycle::{worker_handshake::WorkerChannel, worker_ops::WorkerOps};
 
 pub struct CompactContinuation<'a, C> {
+    pub pool: &'a Pool,
     pub worker: &'a WorkerOps<C>,
     pub deadline: Instant,
+}
+
+#[cfg(test)]
+pub(crate) async fn schedule_for_worker_test<C: WorkerChannel + Send + 'static>(
+    pool: &Pool,
+    worker: &WorkerOps<C>,
+) -> Result<(), HandlerError> {
+    CompactContinuation {
+        pool,
+        worker,
+        deadline: Instant::now() + Duration::from_secs(5),
+    }
+    .schedule(
+        Uuid::from_u128(1),
+        Uuid::from_u128(2),
+        Uuid::from_u128(3),
+        "fixture-provider",
+        "fixture-session",
+    )
+    .await
 }
 
 impl<C: WorkerChannel + Send + 'static> CompactContinuation<'_, C> {
@@ -38,7 +59,10 @@ impl<C: WorkerChannel + Send + 'static> CompactContinuation<'_, C> {
         };
         let result = self
             .worker
-            .invoke(
+            .under_lease(self.pool)
+            .current()
+            .ok_or_else(unavailable)?
+            .invoke_bounded_with_place(
                 "consume_and_schedule_handoff_compact_continuation",
                 json!({
                     "session_id": session,
@@ -112,8 +136,12 @@ pub struct PostCompactTerminal<'a, C> {
 }
 
 impl<C: WorkerChannel + Send + 'static> CompactionTerminal for PostCompactTerminal<'_, C> {
-    fn record_submit(&self, target: CompactionTarget) -> CompactionEffect<'_> {
-        self.terminal.record_submit(target)
+    fn record_submit(
+        &self,
+        target: CompactionTarget,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> CompactionEffect<'_> {
+        self.terminal.record_submit(target, at)
     }
 
     fn watch_codex_compact(&self, target: CompactionTarget) -> CompactionEffect<'_> {

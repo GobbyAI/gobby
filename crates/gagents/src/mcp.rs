@@ -78,6 +78,11 @@ pub(crate) async fn dispatch(
         return crate::checkout_create::mcp(context, Some(project), caller, session, arguments)
             .await;
     }
+    #[cfg(unix)]
+    if (server, tool) == ("gobby-clones", "create_clone") {
+        return crate::checkout_clone::mcp(context, Some(project), caller, session, arguments)
+            .await;
+    }
     if let Some(result) =
         crate::checkout_cleanup::mcp(context, project, caller, server, tool, arguments).await
     {

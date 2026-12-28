@@ -16,10 +16,9 @@ pub(super) fn prepare(
     if let Some(effort) = effort {
         args.extend(["--reasoning-effort".into(), effort.into()]);
     }
-    args.push(compose_prompt(request, false).into());
     Invocation {
         args,
-        stdin: None,
+        stdin: Some(compose_prompt(request, false).into_bytes()),
         stage: None,
         output: Output::Stdout,
     }

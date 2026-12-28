@@ -35,7 +35,7 @@ use gobby_core::{
 use gobby_runtime::{embedding_switch::EmbeddingSwitchJournal, secrets::SecretStore};
 use gobby_test_support::{
     database::{RunDatabase, start_run_database},
-    hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
+    hub_guard::{check_test_hub, database_url_for_tests},
 };
 
 const RUN: &str = "1024-cafe4080";
@@ -55,11 +55,7 @@ struct TestDb {
 
 impl TestDb {
     fn new() -> Option<Self> {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => return None,
-            Err(error) => panic!("{error}"),
-        };
+        let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("isolated test hub");
         let run = start_run_database(&guard).expect("isolated switch build database");

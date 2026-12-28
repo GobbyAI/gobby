@@ -28,16 +28,14 @@ struct Output(Mutex<Vec<Value>>, Notify);
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                self.0
-                    .lock()
-                    .expect("frames")
-                    .push(serde_json::from_str(&text).expect("JSON frame"));
-                self.1.notify_one();
-            }
-            Ok(())
-        })
+        if let WsFrame::Text(text) = frame {
+            self.0
+                .lock()
+                .expect("frames")
+                .push(serde_json::from_str(&text).expect("JSON frame"));
+            self.1.notify_one();
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {

@@ -5,7 +5,7 @@
 //! runs in the reverse of start order. Hooks run for Native and Compare entries; a Proxy
 //! entry runs nothing.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use tokio::time::Instant;
 
@@ -296,13 +296,29 @@ pub async fn deactivate_families<S: 'static>(
     mode: StopMode,
     deadline: Instant,
 ) -> Vec<StopFailure> {
+    deactivate_families_with(entries, mode, |work| async move {
+        tokio::time::timeout_at(deadline, work).await.ok()
+    })
+    .await
+}
+
+/// Run the same reverse-order pass with the caller's wait policy. A wait that cuts a hook
+/// returns `None`, so the failure still identifies that individual family.
+pub async fn deactivate_families_with<S: 'static, Wait>(
+    entries: &[ActivationEntry<S>],
+    mode: StopMode,
+    mut wait: impl FnMut(BoxFut<'static, Result<(), StopFailure>>) -> Wait,
+) -> Vec<StopFailure>
+where
+    Wait: Future<Output = Option<Result<(), StopFailure>>>,
+{
     let mut failures = Vec::new();
     for entry in start_order(entries).into_iter().rev() {
         let family = entry.family;
-        match tokio::time::timeout_at(deadline, family.deactivate(mode)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(failure)) => failures.push(failure),
-            Err(_elapsed) => failures.push(StopFailure {
+        match wait(family.deactivate(mode)).await {
+            Some(Ok(())) => {}
+            Some(Err(failure)) => failures.push(failure),
+            None => failures.push(StopFailure {
                 family: family.name(),
                 message: STOP_DEADLINE_EXCEEDED.to_owned(),
             }),

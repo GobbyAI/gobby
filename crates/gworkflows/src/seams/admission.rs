@@ -32,6 +32,14 @@ fn validated(definition: &Value) -> Option<AgentDefinitionBody> {
 /// `select_closure_rules`: the enabled rows `body` selects whose event is a closure event, in
 /// the rows' effective order. Stored tags decode as the registry reads them.
 fn selected_closure_rules<'a>(body: &AgentDefinitionBody, rules: &'a [Value]) -> Vec<&'a Value> {
+    selected_rules(body, rules, &CLOSURE_EVENTS)
+}
+
+fn selected_rules<'a>(
+    body: &AgentDefinitionBody,
+    rules: &'a [Value],
+    events: &[&str],
+) -> Vec<&'a Value> {
     let enabled: Vec<(&Value, Vec<String>)> = rules
         .iter()
         .filter(|rule| rule["enabled"] == Value::Bool(true))
@@ -56,7 +64,7 @@ fn selected_closure_rules<'a>(body: &AgentDefinitionBody, rules: &'a [Value]) ->
         .filter(|rule| {
             rule["definition"]["event"]
                 .as_str()
-                .is_some_and(|event| CLOSURE_EVENTS.contains(&event))
+                .is_some_and(|event| events.contains(&event))
                 && rule["name"]
                     .as_str()
                     .is_some_and(|name| selected.contains(name))
@@ -65,6 +73,45 @@ fn selected_closure_rules<'a>(body: &AgentDefinitionBody, rules: &'a [Value]) ->
 }
 
 impl AdmissionPolicy for DefinitionAdmission {
+    fn claim_handoff(
+        &self,
+        definition: &Value,
+        rules: &[Value],
+        task: &Value,
+        evidence: &Evidence<'_>,
+    ) -> Result<Option<String>, PolicyError> {
+        let Some(body) = validated(definition) else {
+            return Err(PolicyError(
+                "invalid installed author definition".to_owned(),
+            ));
+        };
+        let mut recipient = None;
+        for row in selected_rules(&body, rules, &["task_attestation"]) {
+            let rule = RuleDefinitionBody::parse(&row["definition"])
+                .map_err(|error| PolicyError(format!("{}: {error}", row["name"])))?;
+            let Some(handoff) = rule.claim_handoff else {
+                continue;
+            };
+            if handoff.kind != evidence.kind || handoff.result != evidence.result {
+                continue;
+            }
+            let applies = TaskScope::new(task)
+                .and_then(|mut scope| scope.evaluate(rule.when.as_deref()))
+                .ok_or_else(|| {
+                    PolicyError(format!("{}: invalid claim handoff condition", row["name"]))
+                })?;
+            if !applies {
+                continue;
+            }
+            if recipient.replace(handoff.recipient_agent).is_some() {
+                return Err(PolicyError(
+                    "multiple claim handoff rules match the attestation".into(),
+                ));
+            }
+        }
+        Ok(recipient)
+    }
+
     fn definition_capabilities(&self, definition: &Value) -> Option<Vec<String>> {
         let body = validated(definition)?;
         let capabilities = body.normalized()["capabilities"].as_array()?;
@@ -285,20 +332,22 @@ impl TaskScope {
     /// Whether the shape applies to the task. An expression that cannot be evaluated skips
     /// the shape, as Python's record time does.
     fn applies(&mut self, expression: Option<&str>) -> bool {
+        self.evaluate(expression).unwrap_or(false)
+    }
+
+    fn evaluate(&mut self, expression: Option<&str>) -> Option<bool> {
         let Some(source) = expression else {
-            return true;
+            return Some(true);
         };
-        let Ok(condition) = Condition::prepare(source, &FunctionSet::exact(shape_function)) else {
-            return false;
-        };
+        let condition = Condition::prepare(source, &FunctionSet::exact(shape_function)).ok()?;
         // The scope has no asynchronous helpers, so one poll settles the evaluation.
         let mut evaluation = std::pin::pin!(condition.evaluate(self));
         match evaluation
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
         {
-            Poll::Ready(Ok(value)) => truthy(&value),
-            Poll::Ready(Err(_)) | Poll::Pending => false,
+            Poll::Ready(Ok(value)) => Some(truthy(&value)),
+            Poll::Ready(Err(_)) | Poll::Pending => None,
         }
     }
 }

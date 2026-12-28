@@ -70,7 +70,7 @@ pub async fn proxy(request: Request<Body>, ui_port: u16) -> Response<Body> {
     let path = request_path::of(&request).into_owned();
     match exchange(request, &path, ui_port).await {
         Ok(Some(answer)) => relayed(answer)
-            .unwrap_or_else(|error| global_handler_answer(method.as_str(), &path, &error)),
+            .unwrap_or_else(|error| global_handler_answer(method.as_str(), "dev UI proxy", &error)),
         Ok(None) => {
             tracing::debug!("dev UI proxy: the client left before its body was complete");
             status_only(StatusCode::from_u16(499).expect("499 is a status code"))

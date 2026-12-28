@@ -1,17 +1,21 @@
 use std::net::SocketAddr;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::extract::Query;
+use axum::extract::{Query, State};
 use axum::http::{Method, Request, Response, StatusCode, request::Parts};
 use axum::response::IntoResponse;
+use axum::routing::any;
 use axum::{Json, Router};
-use gobby_core::admission::{self, Admission, Caller};
+use gobby_core::admission::{self, Admission, BrowserScope, Caller, ObjectScope};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::mcp::ToolCaller;
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
+use gobby_pipelines::http::executions::{self, PipelineExecutions};
+use gobby_pipelines::http::{self as definitions, PipelineDefinitions};
 use serde_json::{Value, json};
 
 use crate::serve::native_reload::{ReloadRequest, WorkflowReload};
@@ -19,14 +23,18 @@ use crate::serve::native_reload::{ReloadRequest, WorkflowReload};
 use super::FrontDoorState;
 
 const PATH: &str = "/api/admin/workflows/reload";
-const CLAIMS: [RouteClaim; 1] = [RouteClaim {
+const RELOAD: RouteClaim = RouteClaim {
     method: Some(Method::POST),
     path: PathMatch::Exact(PATH),
     gate: Gate::AfterRefusal,
     credential: Credential::AfterAuthenticate,
     peer: PeerRule::Any,
     kind: Kind::Any,
-}];
+};
+static CLAIMS: LazyLock<[RouteClaim; 7]> = LazyLock::new(|| {
+    let [list, search, detail, run, approve, reject] = executions::execution_claims();
+    [RELOAD, list, search, detail, run, approve, reject]
+});
 
 pub(super) struct WorkflowReloadFamily;
 
@@ -36,11 +44,13 @@ impl RouteFamily<FrontDoorState> for WorkflowReloadFamily {
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
-        &[]
+        &[definitions::DEFINITIONS]
     }
 
     fn router(&self) -> Router<FrontDoorState> {
         Router::new()
+            .route(definitions::DEFINITIONS, any(serve_definition))
+            .route(definitions::UNDER_DEFINITIONS, any(serve_definition))
     }
 
     fn default_backend(&self) -> RouteBackend {
@@ -48,11 +58,17 @@ impl RouteFamily<FrontDoorState> for WorkflowReloadFamily {
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        parts.method == Method::POST && parts.uri.path() == PATH
+        is_reload(&parts.method, parts.uri.path())
+            || definitions::claims(&parts.method, parts.uri.path())
+            || executions::claims(&parts.method, parts.uri.path())
+    }
+
+    fn browser_scope(&self) -> Option<&dyn BrowserScope> {
+        Some(self)
     }
 
     fn route_claims(&self) -> &'static [RouteClaim] {
-        &CLAIMS
+        CLAIMS.as_slice()
     }
 
     fn serve_claim<'a>(
@@ -61,7 +77,44 @@ impl RouteFamily<FrontDoorState> for WorkflowReloadFamily {
         _peer: SocketAddr,
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
-        Box::pin(async move { Err(reload(state, request.into_parts().0).await) })
+        Box::pin(async move {
+            let method = request.method();
+            let path = request.uri().path();
+            if is_reload(method, path) {
+                Err(reload(state, request.into_parts().0).await)
+            } else if definitions::claims(method, path) {
+                Err(serve_definition(State(state.clone()), request).await)
+            } else if executions::claims(method, path)
+                && let Some(service) = state.context.extension::<PipelineExecutions>()
+            {
+                Err(service.answer(request).await)
+            } else {
+                Ok(request)
+            }
+        })
+    }
+}
+
+impl BrowserScope for WorkflowReloadFamily {
+    fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
+        definitions::object_scope(method, path).or_else(|| executions::object_scope(method, path))
+    }
+}
+
+fn is_reload(method: &Method, path: &str) -> bool {
+    method == Method::POST && path == PATH
+}
+
+async fn serve_definition(
+    State(state): State<FrontDoorState>,
+    request: Request<Body>,
+) -> Response<Body> {
+    match state.context.extension::<PipelineDefinitions>() {
+        Some(service) => service.answer(request).await,
+        None => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Pipeline definitions not available",
+        ),
     }
 }
 

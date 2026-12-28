@@ -13,7 +13,8 @@ use gobby_terminals::write::verified_submit::{
     VerifiedSubmitRequest, VerifiedWrite, VerifiedWriteGuard,
 };
 use gobby_terminals::write::{
-    BoxFuture, Coordinator, Delivery, Kind, Refusal, Runtime, Runtimes, Step, WriteFailure,
+    BoxFuture, Coordinator, Delivery, Kind, Origin, Refusal, Runtime, Runtimes, Step, WriteFailure,
+    WriteRequest,
 };
 use gobby_terminals::write_api::{ActionHold, Route, TokenLease, TokenSlot};
 use serde_json::json;
@@ -22,6 +23,76 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::common::{Hub, terminal};
+
+mod cancellation;
+
+#[tokio::test]
+async fn guarded_refusal_retires_only_its_own_latch() -> anyhow::Result<()> {
+    const OWN: &str = "guarded:refused";
+    const FOREIGN: &str = "recovery:unresolved";
+
+    struct RefusingGuard<'a>(&'a Hub);
+
+    impl VerifiedWriteGuard for RefusingGuard<'_> {
+        fn allows<'a>(&'a self, _: &'a Terminal, _: VerifiedWrite) -> BoxFuture<'a, bool> {
+            Box::pin(std::future::ready(true))
+        }
+
+        fn dispatch_guarded<'a>(
+            &'a self,
+            _: &'a dyn Runtime,
+            terminal: &'a Terminal,
+            _: &'a Step,
+        ) -> BoxFuture<'a, Option<Result<Delivery, WriteFailure>>> {
+            Box::pin(async move {
+                let row = self
+                    .0
+                    .get(terminal.id)
+                    .await
+                    .expect("read admitted latches");
+                assert!(row.unresolved_writes.get(OWN).is_some());
+                assert!(row.unresolved_writes.get(FOREIGN).is_some());
+                None
+            })
+        }
+    }
+
+    let (hub, coordinator, script) = fixture(
+        ComposerState::Empty,
+        ComposerState::Empty,
+        Delivery::Delivered,
+    )
+    .await?;
+    let id = script.terminal_id;
+    coordinator
+        .retain_unresolved(id, FOREIGN, Origin::Automatic)
+        .await?;
+    let before = hub.get(id).await?.unresolved_writes;
+    assert!(before.get(FOREIGN).is_some());
+    let lease = coordinator.lock_verified_submit(id).await;
+    let result = lease
+        .write_guarded(
+            WriteRequest {
+                terminal_id: id,
+                action_key: OWN.into(),
+                origin: Origin::Daemon,
+                step: Step {
+                    kind: Kind::Text,
+                    payload: "refused".into(),
+                    submit: false,
+                },
+                lease: None,
+                idempotency_key: None,
+                fence: None,
+            },
+            &RefusingGuard(&hub),
+        )
+        .await;
+    assert!(matches!(result, Err(Refusal::RetiredToken)), "{result:?}");
+    assert_eq!(hub.get(id).await?.unresolved_writes, before);
+    assert!(script.events.lock().expect("script events").is_empty());
+    Ok(())
+}
 
 #[derive(Debug)]
 enum Event {
@@ -159,6 +230,72 @@ fn request(terminal_id: Uuid, text: &str) -> VerifiedSubmitRequest {
         idempotency_key: "attempt".into(),
         text: text.into(),
     }
+}
+
+#[tokio::test]
+async fn held_delivery_after_lease_loss_keeps_the_admitted_latch() -> anyhow::Result<()> {
+    use std::ops::ControlFlow;
+
+    use gobby_terminals::repository;
+    use gobby_terminals::write::{Origin, PromptIdentity, Stage, WriteRequest};
+
+    let prompt = PromptIdentity {
+        attention_id: "fixture-attention".into(),
+        fingerprint: "fixture-fingerprint".into(),
+    };
+    for prompt in [None, Some(&prompt)] {
+        let (hub, coordinator, script, pool) = fixture_with_pool(
+            ComposerState::Empty,
+            ComposerState::Empty,
+            Delivery::Delivered,
+        )
+        .await?;
+        let (_, authority) = hub.recovery_pool(1).await?;
+        pool.rebind_fence(authority.clone());
+        let terminal_id = script.terminal_id;
+        let held = coordinator.lock_verified_submit(terminal_id).await;
+        let request = WriteRequest {
+            terminal_id,
+            action_key: ACTION.into(),
+            origin: Origin::Attention,
+            step: Step {
+                kind: Kind::Text,
+                payload: TEXT.into(),
+                submit: false,
+            },
+            lease: None,
+            idempotency_key: Some("attempt".into()),
+            fence: None,
+        };
+        let ControlFlow::Continue(admitted) =
+            held.admit(request, &|row| row.id == terminal_id).await?
+        else {
+            panic!("the fixture should admit a fresh write");
+        };
+        let before = hub.get(terminal_id).await?;
+        assert!(before.unresolved_writes.get(ACTION).is_some());
+
+        authority.mark_lost();
+        let result = held.deliver(admitted, prompt).await;
+
+        assert!(
+            matches!(&result, Err(Refusal::Write(failure)) if failure.stage == Stage::None && failure.code == "authority_lost"),
+            "{prompt:?}: {result:?}"
+        );
+        assert!(script.events.lock().unwrap().is_empty(), "{prompt:?}");
+        let read_pool = hub.coordinator_pool()?;
+        let after = read_pool
+            .transaction(None, async |tx| {
+                Ok::<_, anyhow::Error>(repository::get(tx, terminal_id).await?)
+            })
+            .await?
+            .expect("stored terminal");
+        assert_eq!(
+            after.unresolved_writes, before.unresolved_writes,
+            "{prompt:?}"
+        );
+    }
+    Ok(())
 }
 
 async fn run_submit(

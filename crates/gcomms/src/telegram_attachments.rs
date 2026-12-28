@@ -20,7 +20,7 @@ use crate::adapter::{
     AdapterError, FetchedAttachment, InboundAttachment, OutboundAttachment, OutboundMessage,
 };
 use crate::telegram_adapter::{
-    http_error, outbound_thread_id, platform_error, py_str, rate_limited, truthy,
+    TelegramAdapter, http_error, outbound_thread_id, platform_error, py_str, truthy,
 };
 use crate::telegram_formatting::labeled_chunks;
 use crate::telegram_http::{TelegramHttp, TelegramHttpError, with_retries};
@@ -38,6 +38,7 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 /// labeled chunk; any further chunks follow as messages. The media message's id. Each retry
 /// builds its part from the same slice; nothing is reopened.
 pub(crate) async fn send_attachment(
+    adapter: &TelegramAdapter,
     http: &TelegramHttp,
     message: &OutboundMessage,
     attachment: &OutboundAttachment,
@@ -95,6 +96,7 @@ pub(crate) async fn send_attachment(
         }
         Ok(form.part(field, part))
     };
+    let rate_limited = |wait| adapter.rate_limited(wait);
     let answer = with_retries(message.id.as_deref(), &rate_limited, || {
         let built = form();
         async move { http.call_form_once(method, built?).await }
@@ -145,6 +147,7 @@ pub(crate) async fn send_attachment(
 
 /// Downloads an inbound file into `into`, refusing one larger than `max_bytes`.
 pub(crate) async fn fetch_attachment(
+    adapter: &TelegramAdapter,
     http: &TelegramHttp,
     attachment: &InboundAttachment,
     into: &Path,
@@ -163,6 +166,7 @@ pub(crate) async fn fetch_attachment(
         "Telegram attachment content_type is missing",
     )?;
 
+    let rate_limited = |wait| adapter.rate_limited(wait);
     let answer = http
         .post_json("getFile", &json!({"file_id": file_id}), None, &rate_limited)
         .await
@@ -199,7 +203,7 @@ pub(crate) async fn fetch_attachment(
         content_type,
         file_path,
     );
-    let size_bytes = download(http, &url, into, max_bytes).await?;
+    let size_bytes = download(adapter, http, &url, into, max_bytes).await?;
     Ok(FetchedAttachment {
         filename,
         content_type,
@@ -285,14 +289,17 @@ fn form_filename(filename: &str) -> String {
 /// before anything is written, the bytes are counted as they arrive and the file appears at
 /// `into` only once complete.
 async fn download(
+    adapter: &TelegramAdapter,
     http: &TelegramHttp,
     url: &Url,
     into: &Path,
     max_bytes: u64,
 ) -> Result<u64, AdapterError> {
-    let mut response = with_retries(None, &rate_limited, || http.download_once(url))
-        .await
-        .map_err(http_error)?;
+    let mut response = with_retries(None, &|wait| adapter.rate_limited(wait), || {
+        http.download_once(url)
+    })
+    .await
+    .map_err(http_error)?;
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes)

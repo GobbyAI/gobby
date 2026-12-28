@@ -22,6 +22,7 @@ use super::request::{SpawnArgs, refusal, routed_refusal};
 pub(super) struct Attempt {
     pub identity: LaunchIdentity,
     pub claimed_task: Option<Uuid>,
+    pub docs_task: bool,
     pub actor: Uuid,
     pub seat: Seat,
     pub placement: Option<PlacementAttempt>,
@@ -71,7 +72,12 @@ pub(super) struct Task {
     seq: Option<i32>,
     claimant: Option<Uuid>,
     actionable: bool,
+    docs: bool,
 }
+
+/// Python's `is_task_actionable`, evaluated on a persisted, locked task row.
+pub(super) const TASK_ACTIONABLE: &str =
+    "closed_at IS NULL AND escalated_at IS NULL AND is_escalated IS NOT TRUE";
 
 pub(super) async fn lock_task(
     tx: &Transaction<'_>,
@@ -82,19 +88,19 @@ pub(super) async fn lock_task(
         return Ok(None);
     };
     let id = Uuid::parse_str(&id)?;
-    let row = tx
-        .query_opt(
-            "SELECT id, seq_num, claimed_by_session_id, state_bucket IN ('ready', 'in_progress')
-         FROM tasks WHERE project_id = $1 AND id = $2 FOR UPDATE",
-            &[&project, &id],
-        )
-        .await?;
+    let query = format!(
+        "SELECT id, seq_num, claimed_by_session_id, ({TASK_ACTIONABLE}),
+                COALESCE(category = 'docs', false)
+         FROM tasks WHERE project_id = $1 AND id = $2 FOR UPDATE"
+    );
+    let row = tx.query_opt(&query, &[&project, &id]).await?;
     row.map(|row| {
         Ok(Task {
             id: row.try_get(0)?,
             seq: row.try_get(1)?,
             claimant: row.try_get(2)?,
             actionable: row.try_get(3)?,
+            docs: row.try_get(4)?,
         })
     })
     .transpose()
@@ -308,6 +314,7 @@ pub(super) async fn prepare(
         workflow_name: workflow,
         git_branch: selection.checkout.branch.as_deref(),
         workspace_path: Some(cwd),
+        owns_workspace: selection.machine == host.machine,
         is_local: false,
         sandbox_enabled: true,
         sandbox_policy_hash: None,
@@ -400,6 +407,7 @@ pub(super) async fn prepare(
             terminal_id: Some(terminal),
         },
         claimed_task,
+        docs_task: task.is_some_and(|task| task.docs),
         actor,
         seat,
         placement,

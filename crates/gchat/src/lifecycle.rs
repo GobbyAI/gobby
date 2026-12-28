@@ -2,6 +2,7 @@
 
 use std::{future::Future, pin::Pin, time::Instant};
 
+use gobby_sessions::approval_policy::AdmittedWrite;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -63,6 +64,10 @@ pub enum LifecycleDecision {
 pub struct LifecyclePass {
     pub decision: LifecycleDecision,
     pub prompt_delivery: Option<PromptDelivery>,
+    /// The write a blocking rule's plan write check or workspace check let through for this
+    /// call. Only the rule engine sets it: no payload, tool input, variable or reply field
+    /// reaches it.
+    pub plan_write: Option<AdmittedWrite>,
 }
 
 /// Owned by one prompt attempt. Dropping it discards the reservation on a context reset.
@@ -264,6 +269,7 @@ fn decode_pass(
         prompt_delivery: prompt.map(|prompt| {
             PromptDelivery::new(session_id, prompt.staged, prompt.pending_message_ids)
         }),
+        plan_write: None,
     })
 }
 
@@ -271,5 +277,6 @@ fn without_prompt(decision: LifecycleDecision) -> LifecyclePass {
     LifecyclePass {
         decision,
         prompt_delivery: None,
+        plan_write: None,
     }
 }

@@ -49,7 +49,6 @@ use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
-use crate::hook_edit_owners::IndexNotification;
 use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget, pre_compact_with_proof};
 use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::end_ports::EndServices;
@@ -81,10 +80,15 @@ mod session_end;
 mod session_start;
 mod session_start_response;
 mod stop;
+#[cfg(test)]
+mod test_speech;
 mod tool;
 mod tool_attribution;
 mod turns;
 mod webhooks;
+
+#[cfg(test)]
+pub(crate) mod replay_observation;
 mod worker_handoff;
 mod worktree;
 
@@ -102,7 +106,9 @@ pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) use session_end::complete_dead_run;
-pub(super) use session_start::{ClearRollout, StartLane, ThreadHook};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use session_start::LiveWindows;
+pub(super) use session_start::{ClearRollout, ClearScan, StartLane, ThreadHook};
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 #[cfg(test)]
@@ -115,6 +121,8 @@ pub use worktree::WorktreeLane;
 pub struct LaneHandles {
     /// The published native transcript attachment reader when communications owns it.
     pub comms_mirror_read: Option<Arc<dyn gobby_core::comms_mirror_read::CommsMirrorRead>>,
+    /// Speaks final replies to attached listeners when Voice is native.
+    pub attached_speech: Option<Arc<gobby_voice::attached::AttachedSpeech>>,
     /// The serve pool.
     pub pool: Arc<Pool>,
     /// The Gobby home.
@@ -158,13 +166,22 @@ pub struct LaneHandles {
 /// The turn reducer and composer ledger half of each turn transition. Every write takes the
 /// admitted binding; a reducer error is logged and swallowed by the owner.
 pub trait TurnComposer: Send + Sync {
-    fn submitted<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
+    /// `at` is the hook's own time, for a record that must wait for a worker.
+    fn submitted<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        at: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>>;
     fn queued_submitted<'a>(
         &'a self,
         binding: WakeBinding<'a>,
         consumed_at: DateTime<Utc>,
     ) -> BoxFut<'a, anyhow::Result<()>>;
-    fn clear_submit<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
+    fn clear_submit<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        at: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>>;
     fn open_wait<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
     fn close_wait<'a>(
         &'a self,
@@ -261,6 +278,14 @@ pub trait HookBroadcast: Send + Sync {
     ) -> BoxFut<'a, ()>;
 }
 
+/// What admits a terminal question's row, and the bounds of that write.
+#[derive(Clone, Copy)]
+pub struct HoldAdmission<'a> {
+    pub authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+    pub deadline: tokio::time::Instant,
+    pub write_timeout: std::time::Duration,
+}
+
 /// The pending interactions a held answer resolves through.
 pub trait Interactions: Send + Sync {
     fn pending_count(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<usize>>;
@@ -279,6 +304,7 @@ pub trait Interactions: Send + Sync {
         hook: Hook,
         call_id: &'a str,
         arguments: &'a Map<String, Value>,
+        admission: HoldAdmission<'a>,
     ) -> BoxFut<'a, anyhow::Result<Option<Value>>>;
 }
 
@@ -376,7 +402,6 @@ pub trait ToolAttribution: SkillMetadataSource + Sync {
 pub struct AttributionBundle<'a> {
     pub services: &'a dyn ToolAttribution,
     pub receipts: ShellReceiptOwner<LaneShellLedger>,
-    pub notify_index: Option<IndexNotification<'a>>,
     pub skills: &'a dyn SkillMetadataSource,
 }
 
@@ -483,6 +508,7 @@ pub struct Lanes {
     remaining_preparation: Arc<dyn PreparationOwner + Send + Sync>,
     observation: ObservationLane,
     end_services: Arc<dyn EndServices + Send + Sync>,
+    end_admissions: crate::hook_session_end::durable::Admissions,
     compaction: Arc<dyn CompactionPart>,
     stop_runtime: Option<Arc<StopRuntime>>,
     receipt_inbox: Option<PathBuf>,
@@ -559,6 +585,7 @@ impl Lanes {
             end_services: swap
                 .and_then(LaneOverrides::end_services)
                 .unwrap_or_else(|| session_end::end_services(&handles)),
+            end_admissions: Default::default(),
             compaction: swap.and_then(LaneOverrides::compaction).unwrap_or_else(|| {
                 compaction::part(&handles, Arc::clone(&turns), Arc::clone(&worker_handoff))
             }),

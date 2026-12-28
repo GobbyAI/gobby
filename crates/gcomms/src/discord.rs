@@ -17,7 +17,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
     InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, PlatformIdentity,
-    SecretLookup,
+    RateLimitReporter, RateLimitSink, SecretLookup,
 };
 use crate::discord_gateway;
 use crate::message_chunks::chunk_message;
@@ -42,6 +42,7 @@ pub struct DiscordAdapter {
     loopback: Option<SocketAddr>,
     loopback_gateway: Option<SocketAddr>,
     connection: Mutex<Option<Arc<Connection>>>,
+    rate_limit: RateLimitReporter,
 }
 
 impl std::fmt::Debug for DiscordAdapter {
@@ -101,6 +102,7 @@ impl DiscordAdapter {
             let connection = self.connected()?;
             discord_gateway::run(
                 &connection.http,
+                &self.rate_limit,
                 &connection.bot_token,
                 self.loopback_gateway,
                 channel,
@@ -151,6 +153,10 @@ impl DiscordAdapter {
 }
 
 impl ChannelAdapter for DiscordAdapter {
+    fn bind_rate_limit(&self, sink: RateLimitSink) {
+        self.rate_limit.bind(sink);
+    }
+
     fn supports_webhooks(&self) -> bool {
         true
     }
@@ -202,14 +208,14 @@ impl ChannelAdapter for DiscordAdapter {
             if message.content_type == "embed" {
                 let payload = embed_payload(message)?;
                 return connection
-                    .post(&route, |request| request.json(&payload))
+                    .post(&self.rate_limit, &route, |request| request.json(&payload))
                     .await;
             }
             let mut last = None;
             for chunk in chunk_message(&message.content, TEXT_LIMIT) {
                 let payload = json!({"content": chunk, "allowed_mentions": disabled_mentions()});
                 last = connection
-                    .post(&route, |request| request.json(&payload))
+                    .post(&self.rate_limit, &route, |request| request.json(&payload))
                     .await?;
             }
             Ok(last)
@@ -246,7 +252,7 @@ impl ChannelAdapter for DiscordAdapter {
             }
             let payload = payload.to_string();
             connection
-                .post(&route, |request| {
+                .post(&self.rate_limit, &route, |request| {
                     let part = Part::stream(bytes.clone())
                         .file_name(filename.clone())
                         .mime_str(mime)
@@ -276,6 +282,7 @@ impl ChannelAdapter for DiscordAdapter {
 impl Connection {
     async fn post(
         &self,
+        rate_limit: &RateLimitReporter,
         route: &str,
         shape: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<Option<String>, AdapterError> {
@@ -288,7 +295,10 @@ impl Connection {
         if let Some(deadline) = deadline.filter(|deadline| *deadline > Instant::now()) {
             sleep_until(deadline).await;
         }
-        let answer = self.http.send(Method::POST, route, &|_| {}, shape).await?;
+        let answer = self
+            .http
+            .send(Method::POST, route, &|wait| rate_limit.report(wait), shape)
+            .await?;
         self.update_wait(route, &answer.headers);
         let mut reply = answer.json(PLATFORM)?;
         let id = reply

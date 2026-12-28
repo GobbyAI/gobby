@@ -23,7 +23,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::websocket::WsFamilyPorts;
 use gobby_core::route_family::{Credential, ForwardScreen, Gate, PathMatch, RouteClaim};
 use gobby_terminals::family::{RouteLatch, RouteModeError, WsRoutes};
-use gobby_terminals::ws::TerminalWs;
+use gobby_terminals::ws::{TerminalHandle, TerminalWs};
 use serde_json::json;
 use tower_service::Service;
 
@@ -147,9 +147,15 @@ fn specificity(path: PathMatch) -> u8 {
 pub struct RouteTable {
     entries: Vec<Entry>,
     websocket: Arc<WsRegistry>,
+    terminal: Option<Arc<TerminalHandle>>,
 }
 
 impl RouteTable {
+    /// The lease slot whose stamp Python's terminal events take, while Python owns the host.
+    pub(super) fn terminal(&self) -> Option<Arc<TerminalHandle>> {
+        self.terminal.clone()
+    }
+
     /// WebSocket ports for the selected family entries.
     pub fn websocket(&self) -> &Arc<WsRegistry> {
         &self.websocket
@@ -178,7 +184,19 @@ impl RouteTable {
                 .filter(|entry| entry.backend == RouteBackend::Native)
                 .map(|entry| (entry.family.name(), entry.family.websocket(state))),
         ));
-        Self { entries, websocket }
+        // No lease is bound here once gdaemon owns the host itself.
+        let terminal = (terminal_host_route(routes) == RouteBackend::Proxy
+            && entries.iter().any(|entry| {
+                entry.backend == RouteBackend::Native
+                    && entry.family.name() == gobby_terminals::FAMILY_NAME
+            }))
+        .then(|| state.context.extension::<TerminalHandle>())
+        .flatten();
+        Self {
+            entries,
+            websocket,
+            terminal,
+        }
     }
 
     /// Answer live Native hook requests during a committed admission gap, before auth.
@@ -215,7 +233,8 @@ impl RouteTable {
         }
         // The class B step runs before any forward, so under the native owner a failing
         // candidate is refused even where no entry, or a Proxy entry, would proxy it.
-        // Under the Python owner the step declines every candidate, which is forwarded.
+        // Under the Python owner the step declines a candidate it does not refuse itself,
+        // and a declined one is forwarded.
         let mut request = match browser_testing::step(state, request).await {
             Step::Proceed(request) => request,
             Step::Decline(request) => return unclaimed(state, request, false).await,

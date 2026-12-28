@@ -254,10 +254,8 @@ impl Owner {
         }
         // A staged watcher already holds the receipt. Replaying its boundary
         // could notify a newer waiter on the same terminal.
-        if attempt_id.is_none()
-            && let Err(error) = self.boundary.notify(target, proof).await
-        {
-            tracing::warn!(session_id = %target.session_id, %error, "compact boundary notification failed");
+        if attempt_id.is_none() && self.boundary.notify(target, proof).await.is_err() {
+            tracing::warn!(session_id = %target.session_id, "compact boundary notification failed");
         }
         let attempt_id = attempt_id.or(confirmed_attempt.as_deref());
         let marker = match attempt_id {

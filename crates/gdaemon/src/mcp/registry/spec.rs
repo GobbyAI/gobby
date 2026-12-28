@@ -1,5 +1,4 @@
-//! Builds the launch or dial description of a stored server row. Dormant: nothing live calls
-//! it yet.
+//! Builds the launch or dial description of a stored server row.
 //!
 //! Secret references in args, env values and header values resolve from the secret store, the
 //! row's project first and then global. The URL is never substituted. `runtime_launch` comes
@@ -13,8 +12,9 @@ use std::fmt;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::project::GLOBAL_PROJECT_ID;
+use gobby_runtime::secret_write;
 use gobby_runtime::secrets::SecretStore;
 use regex::{Captures, Regex};
 use serde_json::Value;
@@ -106,6 +106,88 @@ pub async fn build_spec(
     secrets: &SecretStore,
     row: &ServerRow,
 ) -> Result<ServerSpec, SpecError> {
+    Ok(build_spec_with_redactions(pool, secrets, row).await?.spec)
+}
+
+/// The transport spec and the values that must stay out of gateway responses.
+pub(crate) struct ResolvedSpec {
+    pub(crate) spec: ServerSpec,
+    pub(crate) redactions: Vec<String>,
+}
+
+pub(crate) async fn build_spec_with_redactions(
+    pool: &Pool,
+    secrets: &SecretStore,
+    row: &ServerRow,
+) -> Result<ResolvedSpec, SpecError> {
+    build_spec_with_bearer(pool, secrets, row, None).await
+}
+
+pub(crate) async fn build_spec_with_bearer(
+    pool: &Pool,
+    secrets: &SecretStore,
+    row: &ServerRow,
+    bearer: Option<String>,
+) -> Result<ResolvedSpec, SpecError> {
+    resolve_spec(
+        row,
+        bearer,
+        |name: String| async move {
+            secrets
+                .secret_scoped(&name, Some(row.project_id))
+                .await
+                .map(|value| (name, value))
+                .map_err(|_| ())
+        },
+        |template| async move {
+            template_runtime_launch(pool, row.project_id, template)
+                .await
+                .map_err(|_| ())
+        },
+    )
+    .await
+}
+
+/// Resolve the same connection inputs as `tx` sees them, with no upstream I/O.
+pub(crate) async fn build_spec_in(
+    tx: &Transaction<'_>,
+    secrets: &SecretStore,
+    row: &ServerRow,
+    bearer: Option<String>,
+) -> Result<ResolvedSpec, SpecError> {
+    resolve_spec(
+        row,
+        bearer,
+        |name: String| async move {
+            secret_write::get_scoped(tx, secrets, &name, Some(row.project_id))
+                .await
+                .map(|value| (name, value))
+                .map_err(|_| ())
+        },
+        |template| async move {
+            let stored = tx
+                .query_opt(
+                    TEMPLATE_RUNTIME_LAUNCH,
+                    &[&template, &row.project_id, &GLOBAL_PROJECT_ID],
+                )
+                .await
+                .map_err(|_| ())?;
+            launch_value(stored).map_err(|_| ())
+        },
+    )
+    .await
+}
+
+async fn resolve_spec<S, L>(
+    row: &ServerRow,
+    bearer: Option<String>,
+    secret: impl Fn(String) -> S,
+    template_launch: impl FnOnce(Uuid) -> L,
+) -> Result<ResolvedSpec, SpecError>
+where
+    S: Future<Output = Result<(String, Option<String>), ()>> + Send,
+    L: Future<Output = Result<Option<Value>, ()>> + Send,
+{
     let server = || row.name.clone();
     if !row.enabled {
         return Err(SpecError::Disabled { server: server() });
@@ -121,7 +203,7 @@ pub async fn build_spec(
             });
         }
     };
-    if row.requires_oauth && transport != Transport::Stdio {
+    if row.requires_oauth && transport != Transport::Stdio && bearer.is_none() {
         return Err(SpecError::AuthorizationRequired { server: server() });
     }
 
@@ -163,11 +245,11 @@ pub async fn build_spec(
     let mut values = BTreeMap::new();
     let mut missing = Vec::new();
     for name in names {
-        match secrets.secret_scoped(&name, Some(row.project_id)).await {
-            Ok(Some(value)) => {
+        match secret(name).await {
+            Ok((name, Some(value))) => {
                 values.insert(name, value);
             }
-            Ok(None) => missing.push(name),
+            Ok((name, None)) => missing.push(name),
             Err(_) => return Err(storage("secret store")),
         }
     }
@@ -186,11 +268,11 @@ pub async fn build_spec(
 
     let runtime_launch = match row.template_id {
         None => None,
-        Some(template) => template_runtime_launch(pool, row.project_id, template)
+        Some(template) => template_launch(template)
             .await
             .map_err(|_| storage("template"))?,
     };
-    Ok(ServerSpec {
+    let mut spec = ServerSpec {
         id: row.id.to_string(),
         transport,
         command: row.command.clone().filter(|command| !command.is_empty()),
@@ -207,7 +289,20 @@ pub async fn build_spec(
             .map(|(name, value)| (name.clone(), resolve(value)))
             .collect(),
         connect_timeout_ms: connect_timeout_ms(row.connect_timeout),
-    })
+    };
+    let mut redactions: Vec<_> = values
+        .into_values()
+        .filter(|value| !value.is_empty())
+        .collect();
+    if let Some(bearer) = bearer {
+        spec.headers
+            .retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
+        spec.headers
+            .insert("authorization".to_owned(), format!("Bearer {bearer}"));
+        redactions.push(bearer);
+    }
+    redactions.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+    Ok(ResolvedSpec { spec, redactions })
 }
 
 /// A stored JSON column as Python's `_loads_server_json_field` reads it: a string is parsed,
@@ -270,6 +365,10 @@ fn connect_timeout_ms(stored: Option<f64>) -> u64 {
 
 /// The `runtime_launch` declaration of the row's template, read by parameters only. An absent
 /// or disabled template has none.
+const TEMPLATE_RUNTIME_LAUNCH: &str =
+    "SELECT definition -> 'runtime_launch' FROM mcp_server_templates
+    WHERE id = $1 AND project_id IN ($2, $3::text::uuid) AND enabled";
+
 async fn template_runtime_launch(
     pool: &Pool,
     project: Uuid,
@@ -279,11 +378,14 @@ async fn template_runtime_launch(
         .get()
         .await?
         .query_opt(
-            "SELECT definition -> 'runtime_launch' FROM mcp_server_templates
-             WHERE id = $1 AND project_id IN ($2, $3::text::uuid) AND enabled",
+            TEMPLATE_RUNTIME_LAUNCH,
             &[&template, &project, &GLOBAL_PROJECT_ID],
         )
         .await?;
+    launch_value(row)
+}
+
+fn launch_value(row: Option<tokio_postgres::Row>) -> anyhow::Result<Option<Value>> {
     Ok(match row {
         Some(row) => row
             .try_get::<_, Option<Value>>(0)?

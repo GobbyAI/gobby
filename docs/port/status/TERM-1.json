@@ -1,0 +1,105 @@
+{
+  "chunk": "TERM-1",
+  "rows": [
+    {
+      "row": "HTTP GET /api/terminals",
+      "status": "done",
+      "evidence": "red 6404832139a08ffbfbd0b0757425280db1acb23e green ac72fecd4681837c6c57442183f282d79d2ba8a0 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --test suite -E 'test(terminal_inventory_replays_http_rows_and_cursor) | test(terminal_inventory_http_rejects_a_bad_cursor_at_the_native_route)'"
+    },
+    {
+      "row": "HTTP GET /api/terminals/{terminal_id}",
+      "status": "done",
+      "evidence": "red 6404832139a08ffbfbd0b0757425280db1acb23e green ac72fecd4681837c6c57442183f282d79d2ba8a0 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --test suite -E 'test(terminal_inventory_replays_http_rows_and_cursor)'"
+    },
+    {
+      "row": "MCP gobby-sessions:capture_output",
+      "status": "done",
+      "evidence": "red f2610d521c4644a3ff664769835c3080761e7cdb green 4f3490522fb4d472775dddbeb10ca8cc6c7bb7c1 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --lib -E 'test(/terminal_tools::tests::capture_output_/)'"
+    },
+    {
+      "row": "MCP gobby-sessions:send_keys",
+      "status": "done",
+      "evidence": "red f2610d521c4644a3ff664769835c3080761e7cdb green 4f3490522fb4d472775dddbeb10ca8cc6c7bb7c1 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --lib -E 'test(/terminal_tools::tests::send_keys_/)'"
+    },
+    {
+      "row": "MCP gobby-sessions:send_wake",
+      "status": "done",
+      "evidence": "red f2610d521c4644a3ff664769835c3080761e7cdb green 4f3490522fb4d472775dddbeb10ca8cc6c7bb7c1 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --lib -E 'test(/terminal_tools::tests::send_wake_/)'"
+    },
+    {
+      "row": "MCP gobby-sessions:terminate_terminal",
+      "status": "done",
+      "evidence": "red f2610d521c4644a3ff664769835c3080761e7cdb green 4f3490522fb4d472775dddbeb10ca8cc6c7bb7c1 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --lib -E 'test(/terminal_tools::tests::terminate_terminal_/)'"
+    },
+    {
+      "row": "WS message terminal_attach",
+      "status": "done",
+      "evidence": "red 6ed460d5f40422864a3580142712631c91a975f3 green ae8279367064aa4b157374caabd5c81e4e7aad8a test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --test suite -E 'test(terminal_claims_scope_and_attach_are_fenced) | test(terminal_attach_refuses_when_the_native_ports_are_unconfigured)'"
+    },
+    {
+      "row": "WS message terminal_create",
+      "status": "done",
+      "evidence": "red 6ed460d5f40422864a3580142712631c91a975f3 green ae8279367064aa4b157374caabd5c81e4e7aad8a test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --test suite -E 'test(terminal_create_passes_explicit_or_global_project_to_the_effect)'"
+    },
+    {
+      "row": "WS message terminal_detach",
+      "status": "done",
+      "evidence": "red 6ed460d5f40422864a3580142712631c91a975f3 green ae8279367064aa4b157374caabd5c81e4e7aad8a test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --test suite -E 'test(terminal_relay_settles_on_every_exit)'"
+    },
+    {
+      "row": "WS message terminal_focus",
+      "status": "done",
+      "evidence": "red f1cc08e49912b75744c7808da462b1dd3df295d1 green 2b1f81846c35e4e1d6df9ce3e6623d522be4b206 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --test suite -E 'test(native_viewer_focus_holds_a_python_wake_until_blur)'"
+    },
+    {
+      "row": "WS message terminal_input",
+      "status": "done",
+      "evidence": "red 138f37d96acf21dbc2e6d500cfb2ce21a1483f1d green 52543963c8624eaa22cd739481a3ecb155606211 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon -p gobby-terminals --test suite -E 'test(terminal_input_refuses_missing_attachment_before_the_worker) | test(terminal_operator_write_fences_uncertainty)'"
+    },
+    {
+      "row": "WS message terminal_kill",
+      "status": "done",
+      "evidence": "red 6ed460d5f40422864a3580142712631c91a975f3 green ae8279367064aa4b157374caabd5c81e4e7aad8a test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --test suite -E 'test(terminal_kill_checks_machine_owner_before_the_effect)'"
+    },
+    {
+      "row": "WS message terminal_list",
+      "status": "done",
+      "evidence": "red 6404832139a08ffbfbd0b0757425280db1acb23e green ac72fecd4681837c6c57442183f282d79d2ba8a0 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --test suite -E 'test(/terminal_inventory_websocket_/)'"
+    },
+    {
+      "row": "WS message terminal_paste",
+      "status": "done",
+      "evidence": "red 138f37d96acf21dbc2e6d500cfb2ce21a1483f1d green 52543963c8624eaa22cd739481a3ecb155606211 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon -p gobby-terminals --test suite -E 'test(terminal_paste_refuses_missing_attachment_before_the_worker) | test(terminal_operator_write_fences_uncertainty)'"
+    },
+    {
+      "row": "WS message terminal_release_control",
+      "status": "done",
+      "evidence": "red 6ed460d5f40422864a3580142712631c91a975f3 green ae8279367064aa4b157374caabd5c81e4e7aad8a test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --test suite -E 'test(terminal_listener_tables_share_control_with_proxy_host)'"
+    },
+    {
+      "row": "WS message terminal_resize",
+      "status": "done",
+      "evidence": "red 6404832139a08ffbfbd0b0757425280db1acb23e green ac72fecd4681837c6c57442183f282d79d2ba8a0 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-terminals --test suite -E 'test(terminal_resize_retries_identical_geometry_after_host_refusal)'"
+    },
+    {
+      "row": "WS message terminal_set_scroll_offset",
+      "status": "done",
+      "evidence": "red 6404832139a08ffbfbd0b0757425280db1acb23e green ac72fecd4681837c6c57442183f282d79d2ba8a0 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-terminals --test suite -E 'test(terminal_scroll_clamps_and_theme_follows_the_holder)'"
+    },
+    {
+      "row": "WS message terminal_set_theme",
+      "status": "done",
+      "evidence": "red 6404832139a08ffbfbd0b0757425280db1acb23e green ac72fecd4681837c6c57442183f282d79d2ba8a0 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-terminals --test suite -E 'test(terminal_scroll_clamps_and_theme_follows_the_holder)'"
+    },
+    {
+      "row": "WS message terminal_set_viewport",
+      "status": "done",
+      "evidence": "red 6404832139a08ffbfbd0b0757425280db1acb23e green ac72fecd4681837c6c57442183f282d79d2ba8a0 test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-terminals --test suite -E 'test(terminal_viewport_does_not_resize_without_sizing_ownership)'"
+    },
+    {
+      "row": "WS message terminal_take_control",
+      "status": "done",
+      "evidence": "red 6ed460d5f40422864a3580142712631c91a975f3 green ae8279367064aa4b157374caabd5c81e4e7aad8a test DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test GOBBY_TEST_PROTECT=1 cargo nextest run --locked -p gobby-daemon --test suite -E 'test(terminal_listener_tables_share_control_with_proxy_host)'"
+    }
+  ]
+}

@@ -17,6 +17,9 @@ mod checkout_paths_below;
 #[path = "child_layout.rs"]
 mod child_layout;
 
+#[path = "dependency_contracts.rs"]
+mod dependency_contracts;
+
 #[path = "domain_error.rs"]
 mod domain_error;
 
@@ -41,6 +44,9 @@ mod json_dumps;
 
 #[path = "mcp_contract.rs"]
 mod mcp_contract;
+
+#[path = "pid_file_record.rs"]
+mod pid_file_record;
 
 #[cfg(feature = "postgres-pool")]
 #[path = "project_fence.rs"]
@@ -67,6 +73,9 @@ mod route_claims;
 #[cfg(feature = "postgres-pool")]
 #[path = "session_variables.rs"]
 mod session_variables;
+
+#[path = "tailscale_serve.rs"]
+mod tailscale_serve;
 
 #[path = "terminal_output.rs"]
 mod terminal_output;

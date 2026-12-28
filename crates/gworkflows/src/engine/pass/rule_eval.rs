@@ -5,7 +5,7 @@
 use serde_json::Value as Json;
 
 use super::{PassError, Run};
-use crate::condition::value::truthy;
+use crate::condition::value::{Value, truthy};
 use crate::condition::{ConditionError, Deterministic};
 use crate::engine::compiled::CompiledCondition;
 use crate::normalize::rule_tool_input_error;
@@ -41,7 +41,17 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
                 return Ok(fail_closed);
             }
         };
-        match self.evaluate(condition).await {
+        let value = self.evaluate(condition).await;
+        self.judged(value, fail_closed)
+    }
+
+    /// What a condition's evaluation decides.
+    pub(super) fn judged(
+        &mut self,
+        value: Result<Value, ConditionError>,
+        fail_closed: bool,
+    ) -> Result<bool, PassError> {
+        match value {
             Ok(value) => Ok(truthy(&value)),
             Err(ConditionError::Deadline | ConditionError::Cancelled) => {
                 Err(PassError::DeadlineExceeded)
@@ -103,12 +113,14 @@ impl<B: NodeCheckoutBackend + Send> Run<'_, '_, '_, '_, '_, B> {
     }
 
     /// Log a failed render by rule and kind, and fall back to the source text.
-    fn template_failed(&self, kind: &str, source: &str) -> String {
+    fn template_failed(&mut self, kind: &str, source: &str) -> String {
+        self.plan.spoil();
         tracing::warn!(target: TARGET, rule = %self.rule_name, kind, "rule template failed");
         source.to_owned()
     }
 
-    fn condition_failed(&self, error: &ConditionError) {
+    fn condition_failed(&mut self, error: &ConditionError) {
+        self.plan.spoil();
         if let ConditionError::Deterministic(Deterministic { cause, .. }) = error {
             tracing::warn!(
                 target: TARGET,
