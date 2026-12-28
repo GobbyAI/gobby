@@ -50,6 +50,29 @@ impl ReconnectHost for NoSnapshot {
     }
 }
 
+/// The chat runtime's own reconnect host with these interactions live.
+struct Live(Vec<Value>);
+
+impl ReconnectHost for Live {
+    fn pending<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Option<ReconnectSnapshot>> {
+        Box::pin(async {
+            Some(ReconnectSnapshot {
+                target: target.clone(),
+                plan: None,
+                interactions: self.0.clone(),
+            })
+        })
+    }
+}
+
+fn target(project: &str, session: Uuid) -> TurnIdentity {
+    TurnIdentity {
+        conversation_id: CONVERSATION.to_owned(),
+        project_id: project.to_owned(),
+        session_id: session.to_string(),
+    }
+}
+
 /// Keeps every text frame a client is sent.
 #[derive(Default)]
 struct Received(Mutex<Vec<Value>>);
@@ -261,4 +284,59 @@ async fn serial_db_reconnect_replays_a_stored_tool_to_unconfined_clients() -> Re
     assert_eq!(frame["arguments"], json!({"command": "ls"}));
     assert!(confined.is_empty(), "a confined client gets no replay");
     Ok(())
+}
+
+/// A stored question is replayed beside the tool, each interaction once with the live item
+/// winning, and only for the session and project that hold them.
+#[tokio::test]
+async fn serial_db_reconnect_merges_the_stored_rows_of_its_own_session() -> Result<()> {
+    let db = Fixture::new().await?;
+    let (slot, store) = started(&db).await?;
+    let tool = create_tool(&store).await?;
+    let questions = json!([{"question": "Which branch?"}]);
+    let question = store
+        .create(NewInteraction {
+            session_id: SESSION,
+            kind: "ask_user",
+            provider: "agy",
+            tool_name: None,
+            payload: &json!({"questions": questions}),
+            timeout_seconds: 300,
+        })
+        .await?
+        .detach();
+    let live = json!({"interaction_id": tool.to_string(), "kind": "tool", "tool_name": "Live"});
+    let host = StoredReconnect::new(Arc::new(Live(vec![live.clone()])), Arc::clone(&slot));
+    let snapshot = host
+        .pending(&target(PROJECT, SESSION))
+        .await
+        .context("the session has pending items")?;
+    let [first, second] = snapshot.interactions.as_slice() else {
+        anyhow::bail!("two interactions, got {:?}", snapshot.interactions);
+    };
+    assert_eq!(*first, live);
+    assert_eq!(second["interaction_id"], question.to_string());
+    assert_eq!(second["kind"], "ask_user");
+    assert_eq!(second["questions"], questions);
+
+    let stored_only = StoredReconnect::new(Arc::new(NoSnapshot), slot);
+    for foreign in [
+        target(PROJECT, OTHER_SESSION),
+        target(OTHER_PROJECT, SESSION),
+    ] {
+        assert!(stored_only.pending(&foreign).await.is_none(), "{foreign:?}");
+    }
+    Ok(())
+}
+
+/// Before serve fills the slot, a client still gets what the chat runtime itself holds.
+#[tokio::test]
+async fn reconnect_without_a_start_keeps_the_live_items() {
+    let live = json!({"interaction_id": "live", "kind": "tool"});
+    let host = StoredReconnect::new(Arc::new(Live(vec![live.clone()])), StartSlot::default());
+    let snapshot = host.pending(&target(PROJECT, SESSION)).await;
+    assert_eq!(
+        snapshot.map(|snapshot| snapshot.interactions),
+        Some(vec![live])
+    );
 }

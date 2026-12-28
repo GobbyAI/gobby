@@ -362,6 +362,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.codex_window_search_seconds` | `number` | `2.0` | > `0`, ≤ `10` | live | public | Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it. |
 | `hooks.compact_ghost_wait_seconds` | `number` | `5.0` | > `0`, ≤ `10` | live | public | Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it. |
 | `hooks.grok_pending_message_selection` | `integer` | `16` | > `0` | live | public | Maximum pending inter-session messages considered for one Native Grok briefing. |
+| `hooks.hold_answer_margin_seconds` | `number` | `30.0` | > `0`, ≤ `300` | live | public | Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install. |
 | `hooks.inline_mcp_credential_ttl_seconds` | `integer` | `30` | ≥ `1`, ≤ `60` | live | public | Lifetime in seconds of a per-call credential for inline MCP compatibility. |
 | `hooks.inline_mcp_shared_timeout_seconds` | `number` | `30.0` | > `0`, ≤ `120` | live | public | Timeout in seconds for a shared inline MCP execution. |
 | `hooks.inline_mcp_wait_seconds` | `number` | `10.0` | > `0`, ≤ `30` | live | public | Maximum hook wait for an inline MCP call, capped by the effect's limit. |

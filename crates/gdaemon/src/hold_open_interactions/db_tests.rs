@@ -17,6 +17,9 @@ use super::{Held, NewInteraction, PendingContext, PendingInteractionStore};
 pub(super) const SESSION: Uuid = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
 pub(super) const OTHER_SESSION: Uuid = Uuid::from_u128(0x3333_3333_3333_4333_8333_3333_3333_3333);
 
+/// The project of [`SESSION`] and [`OTHER_SESSION`].
+pub(super) const PROJECT: Uuid = Uuid::from_u128(0x1000_0000_0000_4000_8000_0000_0000_0001);
+
 /// baseline.sql `pending_interactions` with both of its indexes.
 const TABLE: &str = "CREATE TABLE pending_interactions ( \
     id uuid NOT NULL PRIMARY KEY, session_id uuid NOT NULL, kind text NOT NULL, \
@@ -69,6 +72,10 @@ impl Fixture {
         admin
             .batch_execute(&format!(
                 "CREATE SCHEMA {schema}; SET search_path TO {schema}; {TABLE} \
+                 CREATE TABLE sessions (id uuid PRIMARY KEY, project_id uuid NOT NULL); \
+                 INSERT INTO sessions VALUES ('{SESSION}', '{PROJECT}'), \
+                 ('{OTHER_SESSION}', '{PROJECT}'); \
+                 GRANT SELECT ON sessions TO gobby_daemon_runtime; \
                  GRANT USAGE ON SCHEMA {schema} TO gobby_daemon_runtime; \
                  GRANT SELECT, INSERT, UPDATE, DELETE ON pending_interactions \
                  TO gobby_daemon_runtime;"
@@ -631,7 +638,7 @@ async fn serial_db_rebroadcast_answers_pending_rows_per_kind() -> Result<()> {
 
     let rows: Vec<Value> = db
         .store
-        .rebroadcast(SESSION)
+        .rebroadcast(SESSION, PROJECT)
         .await?
         .into_iter()
         .map(Value::Object)

@@ -17,6 +17,11 @@ fn only_an_agy_web_chat_tool_waits_for_an_answer() {
             Some(Duration::from_secs(seconds))
         );
     }
+    // A fractional margin gives a fractional wait.
+    assert_eq!(
+        web_chat_wait("agy", tool, true, Some("300.5")),
+        Some(Duration::from_millis(300_500))
+    );
     for (source, hook, child, value) in [
         ("agy", tool, false, Some("330")),
         ("agy", None, true, Some("330")),

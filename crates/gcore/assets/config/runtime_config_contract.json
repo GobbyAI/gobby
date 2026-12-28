@@ -3639,6 +3639,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 30.0,
+      "description": "Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install.",
+      "key": "hooks.hold_answer_margin_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 30,
       "description": "Lifetime in seconds of a per-call credential for inline MCP compatibility.",
       "key": "hooks.inline_mcp_credential_ttl_seconds",

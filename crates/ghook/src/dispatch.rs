@@ -41,6 +41,14 @@ fn continue_turn_end_on_stall(
     (turn_end && report.is_stall()).then(|| continue_action(cfg.source, hook_type))
 }
 
+/// Whether the daemon launched this CLI as a web-chat child.
+pub(crate) fn web_chat_child() -> bool {
+    !matches!(
+        std::env::var("GOBBY_WEB_CHAT_CHILD").as_deref(),
+        Ok("0") | Err(std::env::VarError::NotPresent)
+    )
+}
+
 pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
     let (Some(cli), Some(hook_type)) = (args.cli.as_deref(), args.hook_type.as_deref()) else {
         emit_empty_json();
@@ -57,10 +65,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
         spawn_marker.as_deref(),
         Ok("0") | Err(std::env::VarError::NotPresent)
     );
-    let web_chat_child = !matches!(
-        std::env::var("GOBBY_WEB_CHAT_CHILD").as_deref(),
-        Ok("0") | Err(std::env::VarError::NotPresent)
-    );
+    let web_chat_child = web_chat_child();
     let tool_fails_closed = spawned_agent || web_chat_child;
     let decision = DecisionHook::for_hook(cfg.source, hook_type);
     let chat_tool = web_chat_child && matches!(decision, Some(DecisionHook::Tool));
