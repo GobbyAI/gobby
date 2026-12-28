@@ -181,11 +181,8 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
         match reconcile_vector(store, &row).await {
             Ok(true) => vectors_repaired += 1,
             Ok(false) => {}
-            Err(error) => {
-                log::warn!(
-                    "Memory vector scope repair failed for {}: {error}",
-                    row["id"].as_str().unwrap_or("?")
-                );
+            Err(_) => {
+                tracing::warn!("Memory vector scope repair failed");
                 failures += 1;
             }
         }
@@ -198,13 +195,13 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
         None => Ok((0, 0)),
     };
     let (memories, entities) = *graph.as_ref().unwrap_or(&(0, 0));
-    if let Err(error) = &graph {
+    if graph.is_err() {
         // Python logs the graph failure and reports it; here it also keeps admission closed.
-        log::warn!("Memory graph scope repair failed: {error}");
+        tracing::warn!("Memory graph scope repair failed");
         failures += 1;
     }
     let pending = pending_vectors(store).await?.len();
-    log::info!(
+    tracing::info!(
         "Memory projection scope repair: {vectors_repaired} vectors repaired, {pending} pending, \
          {memories} graph memories and {entities} graph entities repaired, {failures} failures"
     );

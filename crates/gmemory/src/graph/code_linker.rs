@@ -28,7 +28,7 @@ pub(super) fn find_links(
             Ok(matches) => links.extend(matches.into_iter().filter_map(|(symbol, score)| {
                 (score.is_finite() && score >= min_score).then(|| json!([entity, symbol, score]))
             })),
-            Err(_) => log::debug!("Code symbol collection unavailable during graph extraction"),
+            Err(_) => tracing::debug!("Code symbol collection unavailable during graph extraction"),
         }
     }
     links

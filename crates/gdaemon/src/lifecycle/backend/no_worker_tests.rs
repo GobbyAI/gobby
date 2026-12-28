@@ -126,7 +126,7 @@ fn trace_refusal(rig: &Rig, epoch: i64) -> String {
 #[tokio::test(start_paused = true)]
 async fn native_attachment_warns_when_the_fence_epoch_does_not_match() {
     let rig = Rig::new(RunnerMode::Rust, vec![group(NATIVE_GROUP, vec![])]);
-    rig.start();
+    rig.start().await;
     let log = trace_refusal(&rig, EPOCH - 1);
     advance_and_settle(2 * BOUND).await;
     assert_eq!(rig.probe.runs(), 0);

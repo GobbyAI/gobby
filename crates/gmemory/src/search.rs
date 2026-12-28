@@ -86,7 +86,7 @@ pub(crate) async fn search_with_metadata(
         .await
         .is_err()
     {
-        log::warn!("Memory surfaced statistics transaction failed");
+        tracing::warn!("Memory surfaced statistics transaction failed");
     }
     Ok(rows)
 }
@@ -137,7 +137,7 @@ async fn search_candidates_with_settings(
             Some(graph) => match graph.resolve(store.family_context()).await {
                 Ok(graph) => Some(graph),
                 Err(_) => {
-                    log::warn!("Memory graph search credential unavailable");
+                    tracing::warn!("Memory graph search credential unavailable");
                     None
                 }
             },
@@ -260,7 +260,7 @@ async fn hybrid(
             transport::semantic(services.vector, services.embedding, width, filter.clone());
         let (keyword, graph, semantic) = tokio::join!(keyword, graph, semantic);
         let keyword = keyword.unwrap_or_else(|_| {
-            log::warn!("Memory hybrid keyword search failed");
+            tracing::warn!("Memory hybrid keyword search failed");
             Vec::new()
         });
         let semantic_ok = semantic.is_some();

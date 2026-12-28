@@ -51,7 +51,7 @@ pub(crate) async fn review_task_memories(
     match review(store, context, task, summary, session).await {
         Ok(reply) => reply,
         Err(class) => {
-            log::warn!("review_task_memories failed: {class}");
+            tracing::warn!(error_class = class, "review_task_memories failed");
             error("Internal server error")
         }
     }
@@ -215,10 +215,9 @@ async fn review(
     {
         Ok(hits) => hits,
         Err(fault) => {
-            log::warn!(
-                "review_task_memories search failed for task {}: {}",
-                task.task_ref,
-                class(&fault)
+            tracing::warn!(
+                error_class = class(&fault),
+                "review_task_memories search failed"
             );
             return Ok(refuse(
                 "memory_search_failed",

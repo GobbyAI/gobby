@@ -140,7 +140,7 @@ impl Maintenance {
                 Ok(count) => report["falkordb"]["entity_vectors_reembedded"] = json!(count),
                 Err(error @ StoreError::Transaction(_)) => return Err(error),
                 Err(_) => {
-                    log::warn!("Graph entity vector repair failed");
+                    tracing::warn!("Graph entity vector repair failed");
                     report["falkordb"]["error"] = json!("Entity vector re-embedding failed");
                 }
             }
@@ -174,7 +174,7 @@ impl Maintenance {
                     }
                     Ok(false) => {}
                     Err(_) => {
-                        log::warn!("Memory projection-intent repair failed");
+                        tracing::warn!("Memory projection-intent repair failed");
                         errors += 1;
                     }
                 }
@@ -215,7 +215,7 @@ impl Maintenance {
             // A failed delete may still have removed points, so mark in both cases.
             mark_recreated(pool, &removed).await?;
             if result.is_err() {
-                log::warn!("Memory vector orphan cleanup failed");
+                tracing::warn!("Memory vector orphan cleanup failed");
                 break;
             }
             deleted += count;
@@ -243,11 +243,11 @@ impl Maintenance {
                     "vector upsert failed: vector store operation failed"
                 }
                 Err(VectorRepairError::Load(_)) => {
-                    log::warn!("Memory vector refill failed");
+                    tracing::warn!("Memory vector refill failed");
                     "memory load failed: database operation failed"
                 }
                 Err(VectorRepairError::Store(_)) => {
-                    log::warn!("Memory vector refill failed");
+                    tracing::warn!("Memory vector refill failed");
                     "Memory vector backfill failed"
                 }
             };
@@ -302,7 +302,7 @@ impl Maintenance {
                 match rebuild_links(&self.store, row).await {
                     Ok(count) => created += count,
                     Err(_) => {
-                        log::warn!("Memory cross-reference rebuild failed");
+                        tracing::warn!("Memory cross-reference rebuild failed");
                         failed += 1;
                     }
                 }
@@ -399,7 +399,7 @@ impl Maintenance {
                 | gobby_core::postgres_pool::TransactionError::Unfenced),
             ) => return Err(StoreError::from(error).into()),
             Err(_) => {
-                log::warn!("Memory cross-reference clear failed");
+                tracing::warn!("Memory cross-reference clear failed");
                 report["crossrefs_cleared"] = json!(0);
                 report["crossrefs_error"] = json!("Cross-reference clear failed");
             }
@@ -424,13 +424,13 @@ impl Maintenance {
                     }
                     Ok(None) => Some(json!({"embeddings": embeddings, "crossrefs": links})),
                     Err(_) => {
-                        log::warn!("Invalidated graph rebuild failed");
+                        tracing::warn!("Invalidated graph rebuild failed");
                         None
                     }
                 },
                 Ok(_) => None,
                 Err(_) => {
-                    log::warn!("Background memory rebuild failed");
+                    tracing::warn!("Background memory rebuild failed");
                     None
                 }
             };
@@ -448,14 +448,14 @@ fn row_ids(rows: &[Value]) -> BTreeSet<String> {
         .collect()
 }
 
-fn vector_error(report: &mut Value, public: &str) {
-    log::warn!("{public}");
+fn vector_error(report: &mut Value, public: &'static str) {
+    tracing::warn!("{public}");
     report["error"] = json!(public);
     report["errors"] = json!(1);
 }
 
 fn vector_error_into_clear(report: &mut Value) {
-    log::warn!("Memory vector clear failed");
+    tracing::warn!("Memory vector clear failed");
     report["vectors_cleared"] = json!(false);
     report["vectors_error"] = json!("Vector clear failed");
 }
@@ -502,7 +502,7 @@ impl GraphQueue {
     /// Run one graph queue pass. A clear or rebuild takes priority over the next item.
     pub async fn run_once(&self) -> std::result::Result<usize, &'static str> {
         self.0.run_queue().await.map_err(|_| {
-            log::warn!("Graph queue pass failed");
+            tracing::warn!("Graph queue pass failed");
             "Graph queue pass failed"
         })
     }
@@ -525,7 +525,7 @@ pub(super) async fn fixture_tool(
                     report
                 }
                 Err(_) => {
-                    log::warn!("Memory cross-reference rebuild failed");
+                    tracing::warn!("Memory cross-reference rebuild failed");
                     json!({"success": false, "error": "Cross-reference rebuild failed"})
                 }
             })

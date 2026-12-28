@@ -235,15 +235,16 @@ async fn visualize(
     // decides visibility. Python serves the unfiltered graph here; Rust refuses instead.
     match backing {
         Ok(backing) => {
-            if let Err(error) =
-                filter_active(store, project_id.as_deref(), &mut graph, &backing).await
+            if filter_active(store, project_id.as_deref(), &mut graph, &backing)
+                .await
+                .is_err()
             {
-                log::warn!("Active backing lookup failed for memory graph: {error}");
+                tracing::warn!("Active backing lookup failed for memory graph");
                 return Err(ReadError::Backing);
             }
         }
-        Err(failure) => {
-            log::warn!("Graph backing lookup failed for memory graph: {failure:?}");
+        Err(_) => {
+            tracing::warn!("Graph backing lookup failed for memory graph");
             return Err(ReadError::Backing);
         }
     }
@@ -429,7 +430,7 @@ pub(crate) async fn search_in(
         return json!({"success": true, "results": []});
     };
     let Ok(config) = config.resolve(store.family_context()).await else {
-        log::warn!("Knowledge graph search credential unavailable");
+        tracing::warn!("Knowledge graph search credential unavailable");
         return json!({"success": true, "results": []});
     };
     let vector = settings
@@ -484,12 +485,12 @@ pub(crate) async fn search_in(
     match result {
         Ok(results) => json!({"success": true, "results": results}),
         // An unreachable graph store keeps its existing empty answer.
-        Err(error @ ReadError::Unreachable(_)) => {
-            log::warn!("Knowledge graph search failed: {error:?}");
+        Err(ReadError::Unreachable(cause)) => {
+            tracing::warn!(error_class = ?cause, "Knowledge graph search failed");
             json!({"success": true, "results": []})
         }
-        Err(error) => {
-            log::warn!("Knowledge graph search failed: {error:?}");
+        Err(_) => {
+            tracing::warn!("Knowledge graph search failed");
             json!({"success": false, "error": "Knowledge graph search failed"})
         }
     }

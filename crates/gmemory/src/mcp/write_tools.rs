@@ -113,7 +113,10 @@ pub(crate) async fn invoke(
         Ok(body) => body,
         Err(Failure::Message(message)) => json!({"success":false,"error":message}),
         Err(Failure::Store(error)) => {
-            log::error!("Memory MCP write failed: {error}");
+            tracing::error!(
+                error_class = super::surface::class(&error),
+                "Memory MCP write failed"
+            );
             json!({"success":false,"error":"Internal server error"})
         }
     }
@@ -681,7 +684,10 @@ async fn probe(
     let rows = match search_candidates(store, &search).await {
         Ok(rows) => rows,
         Err(error) => {
-            log::debug!("Similarity search failed during memory creation ({project}): {error}");
+            tracing::debug!(
+                error_class = super::surface::class(&error),
+                "Similarity search failed during memory creation"
+            );
             return Probe::default();
         }
     };

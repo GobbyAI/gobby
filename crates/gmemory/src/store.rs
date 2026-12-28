@@ -565,7 +565,7 @@ impl MemoryStore {
                     ) {
                         return Err(error.into());
                     }
-                    log::warn!("Memory surfaced statistics update failed");
+                    tracing::warn!("Memory surfaced statistics update failed");
                 }
             }
         }

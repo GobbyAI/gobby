@@ -314,7 +314,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         }
         // Store errors can name the database endpoint, so the log keeps only the class.
         dream_vectors(context, config.evidence_channel_timeout).unwrap_or_else(|_| {
-            log::warn!(target: "gobby.memory", "Memory dream vector store unavailable");
+            tracing::warn!(target: "gobby.memory", "Memory dream vector store unavailable");
             None
         })
     }
@@ -398,7 +398,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         let planner = &config.sweep.planner;
         if let Err(error) = validate_feature_routing(&planner.profile, &planner.candidates) {
             let error = DreamServiceError::InvalidPlannerRouting(error);
-            log::warn!(target: "gobby.memory", "{error}");
+            tracing::warn!(target: "gobby.memory", "Memory dream planner routing is invalid");
             return Err(error);
         }
         let mut options = json!(request);
@@ -443,7 +443,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
             match GraphQueue::reconcile_applied(context).await {
                 Ok(report) => result["reconcile"] = report,
                 Err(_) => {
-                    log::warn!(target: "gobby.memory", "Memory dream revert reconcile failed");
+                    tracing::warn!(target: "gobby.memory", "Memory dream revert reconcile failed");
                     result["reconcile_error"] = json!("Memory reconciliation failed");
                 }
             }
@@ -595,7 +595,7 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
                 if let Err(error) = service.execute_run(id).await {
                     let error = DreamSweepError::Store(error);
                     if fail_scope(&service.store, id, &error).await.is_err() {
-                        log::warn!(target: "gobby.memory", "Could not persist memory dream run failure for {id}");
+                        tracing::warn!(target: "gobby.memory", "Could not persist memory dream run failure for {id}");
                     }
                 }
             }));

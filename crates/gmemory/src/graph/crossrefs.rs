@@ -84,7 +84,7 @@ pub(crate) async fn related_in(
     match related_result(store, project_id, reference, limit, min_similarity).await {
         Ok(result) => result,
         Err(error) => {
-            log::warn!("Related memory read failed: {error}");
+            tracing::warn!("Related memory read failed");
             let public = match error {
                 StoreError::TimestampOutOfRange(message) => message,
                 _ => "Related memory lookup failed",

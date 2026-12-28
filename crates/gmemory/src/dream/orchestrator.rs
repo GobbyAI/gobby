@@ -568,7 +568,7 @@ impl<'a, P: DreamPlanner> DreamSweep<'a, P> {
                             Err(super::DreamApplyError::InactiveRun(_)) => {
                                 return Err(DreamSweepError::InactiveRun);
                             }
-                            _ => log::debug!(
+                            _ => tracing::debug!(
                                 "Dream cursor did not advance for memory {}",
                                 action.memory_id
                             ),
@@ -691,7 +691,7 @@ impl Selection {
         if let Page::Snapshot(snapshot) = page {
             let hydrated: BTreeSet<Uuid> = rows.iter().map(|row| row.get(0)).collect();
             for id in snapshot.iter().filter(|id| !hydrated.contains(id)) {
-                log::info!("Skipping missing dream snapshot candidate {id}");
+                tracing::info!(target: "gobby.memory", "Skipping missing dream snapshot candidate {id}");
             }
         }
         rows.into_iter()

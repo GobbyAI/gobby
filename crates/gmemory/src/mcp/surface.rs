@@ -71,8 +71,10 @@ pub(crate) async fn surface_memories(
         Ok(Some(reply)) => reply,
         Ok(None) => empty(trigger),
         Err(class) => {
-            log::warn!(
-                "surface_memories failed for trigger {trigger}, returning no memories: {class}"
+            tracing::warn!(
+                trigger,
+                error_class = class,
+                "surface_memories failed, returning no memories"
             );
             empty(trigger)
         }
@@ -83,16 +85,11 @@ pub(crate) async fn surface_memories(
         .map(|(stage, took)| format!("{stage}={}ms", took.as_millis()))
         .collect::<Vec<_>>()
         .join(" ");
-    let level = if total >= SLOW_RECALL {
-        log::Level::Info
+    if total >= SLOW_RECALL {
+        tracing::info!(target: "gobby.memory", trigger, total_ms = total.as_millis(), stages = %rendered, "memory recall");
     } else {
-        log::Level::Debug
-    };
-    log::log!(
-        level,
-        "memory recall trigger={trigger} total={}ms stages: {rendered}",
-        total.as_millis()
-    );
+        tracing::debug!(target: "gobby.memory", trigger, total_ms = total.as_millis(), stages = %rendered, "memory recall");
+    }
     reply
 }
 
