@@ -226,7 +226,6 @@ mod tests {
 
     #[test]
     fn production_selects_all_reviewed_task_reads() {
-        assert!(FAMILIES.iter().all(|family| family.name() != "tasks"));
         let profile: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../tests/contracts/fixtures/b0_read/activation.json"
         ))
@@ -348,32 +347,31 @@ mod tests {
         assert!(!memory_native || hooks_native);
     }
 
-    /// Closure gating and Tasks HTTP defaults are independent of the Hooks backend.
+    /// The writes stage still proxies explicit HTTP close and assignment-dependent claim.
     #[test]
-    fn task_closure_gating_does_not_follow_the_hooks_backend() {
-        // Serve selects no tasks family yet, so compose it the way the tasks route tests do:
-        // the static families plus the tasks crate's family, under default routes.
-        let mut families = FAMILIES.to_vec();
-        families.push(&gobby_tasks::family::TASKS);
-        let tasks: Vec<_> = activation_plan(&families, &BTreeMap::new())
+    fn task_writes_stage_claims_delete_and_leaves_close_and_claim_to_proxy() {
+        use axum::http::{Method, Request};
+
+        let tasks = activation_plan(FAMILIES, &BTreeMap::new())
             .into_iter()
-            .filter(|entry| {
-                entry
-                    .family
-                    .prefixes()
-                    .iter()
-                    .any(|prefix| prefix.starts_with("/api/tasks"))
-            })
-            .map(|entry| (entry.family.name(), entry.backend))
-            .collect();
-        assert!(!tasks.is_empty(), "the tasks family is registered");
-        assert!(
-            tasks
-                .iter()
-                .all(|(_, backend)| *backend == RouteBackend::Proxy),
-            "tasks families {tasks:?} leave Proxy by default before #27103 (D41) binds native \
-             closure evaluation"
-        );
+            .find(|entry| entry.family.name() == "tasks")
+            .expect("production Tasks family");
+        assert_eq!(tasks.backend, RouteBackend::Native);
+        for (method, path, owned) in [
+            (Method::GET, "/api/tasks/1", true),
+            (Method::DELETE, "/api/tasks/1", true),
+            (Method::POST, "/api/tasks/1/close", false),
+            (Method::POST, "/api/tasks/1/claim", false),
+        ] {
+            assert_eq!(tasks.family.preflight_owned(&method, path), owned);
+            let (parts, ()) = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert_eq!(tasks.family.claims(&parts), owned, "{path}");
+        }
         assert!(
             !PRODUCTION_NATIVE_TOOLS
                 .iter()

@@ -44,6 +44,10 @@ mod codex_window;
 mod tasks_mcp_activation;
 
 #[cfg(unix)]
+#[path = "full_daemon/tasks_activation.rs"]
+mod tasks_activation;
+
+#[cfg(unix)]
 #[path = "full_daemon/lease_loss.rs"]
 mod lease_loss;
 
