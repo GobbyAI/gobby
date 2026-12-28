@@ -162,7 +162,7 @@ impl Effects for OwnerEffects {
             && after.state == State::Orphaned
             && let Some(run) = after.agent_run_id
         {
-            park_run_in(tx, self.machine, run, &self.sessions).await?;
+            park_run_in(tx, self.machine, run, after.id, &self.sessions).await?;
         }
         Ok(())
     }

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -40,11 +41,17 @@ struct Host {
     broadcast: Mutex<Option<(Arc<TerminalLease>, Published)>>,
     /// Clears old viewer latches from the hook, as the daemon does.
     sweep: Mutex<Option<Arc<Pool>>>,
+    /// Recorded processes that are not proven dead.
+    processes: Mutex<BTreeMap<Uuid, ProcessStatus>>,
 }
 
 impl Effects for Host {
-    async fn process_status(&self, _terminal: &Terminal) -> anyhow::Result<ProcessStatus> {
-        Ok(ProcessStatus::Dead)
+    async fn process_status(&self, terminal: &Terminal) -> anyhow::Result<ProcessStatus> {
+        let processes = self.processes.lock().expect("processes");
+        Ok(processes
+            .get(&terminal.id)
+            .copied()
+            .unwrap_or(ProcessStatus::Dead))
     }
 
     async fn kill(&self, _host_epoch: &str, host_terminal_id: &str) -> anyhow::Result<bool> {
@@ -411,6 +418,8 @@ async fn host_death_orphans_live_rows_and_reaps_their_processes() -> anyhow::Res
     let mut elsewhere = terminal();
     elsewhere.state = State::Live;
     elsewhere.host_epoch = Some(EPOCH.into());
+    elsewhere.locator = Some(json!({"host_terminal_id": "slot-elsewhere"}));
+    elsewhere.locator_key = Some(format!("native:{EPOCH}:slot-elsewhere"));
     case.hub.insert(&elsewhere).await?;
     case.recover(
         vec![listed(&live, "committed"), listed(&pending, "prepared")],
@@ -431,6 +440,50 @@ async fn host_death_orphans_live_rows_and_reaps_their_processes() -> anyhow::Res
     let mut expected = vec![live.id, pending.id];
     expected.sort();
     assert_eq!(reaped, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn orphans_of_a_dead_host_exit_once_their_processes_are_gone() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let mut rows = Vec::new();
+    for epoch in ["epoch-DEAD", "epoch-DEAD", "epoch-DEAD", "epoch-UNPROVEN"] {
+        rows.push(
+            case.row(State::Orphaned, Some(epoch), TimeDelta::zero())
+                .await?,
+        );
+    }
+    let [gone, running, unknown, unproven] = &rows[..] else {
+        unreachable!("four rows")
+    };
+    let effects = case.settler.effects();
+    effects.processes.lock().expect("processes").extend([
+        (running.id, ProcessStatus::Alive),
+        (unknown.id, ProcessStatus::Unknown),
+    ]);
+    let mut epochs = case.epochs();
+    epochs.exited_epochs.insert("epoch-DEAD".into());
+
+    case.settler.settle_orphans(&epochs).await?;
+
+    assert_eq!(case.state(gone).await?, State::Exited);
+    for row in [running, unknown, unproven] {
+        assert_eq!(case.state(row).await?, State::Orphaned);
+    }
+
+    effects
+        .processes
+        .lock()
+        .expect("processes")
+        .remove(&running.id);
+    case.settler.settle_orphans(&epochs).await?;
+
+    assert_eq!(case.state(running).await?, State::Exited);
+    assert_eq!(case.state(unknown).await?, State::Orphaned);
+    assert_eq!(
+        *effects.announced.lock().expect("announcements"),
+        vec![(gone.id, State::Exited), (running.id, State::Exited)]
+    );
     Ok(())
 }
 

@@ -139,6 +139,7 @@ impl HostFixture {
                                 _ => {
                                     assert_eq!(request["control_token"], "fixture-token");
                                     json!({"ok": true, "protocol_version": protocol,
+                                        "frame_protocol_version": 7,
                                         "host_epoch": "epoch-E", "version": "fixture",
                                         "capabilities": ["terminal_theme"]})
                                 }
@@ -252,6 +253,12 @@ async fn same_epoch_adopts_singleflight() {
     assert_eq!(first.pid, host.process.id());
     assert_eq!(first.epoch, "epoch-E");
     assert!(first.adopted);
+    let record = supervisor.record();
+    assert_eq!(record.last.as_ref(), Some(&first));
+    assert_eq!(record.frame_protocol_version, Some(7));
+    assert_eq!(record.capabilities, ["terminal_theme"]);
+    assert_eq!(record.spawned, 0);
+    assert_eq!(record.backoff, Duration::ZERO);
     assert_eq!(host.connections.load(Ordering::SeqCst), 1);
     assert_eq!(
         std::fs::read(host.dir.path().join("gterm-control.token")).unwrap(),

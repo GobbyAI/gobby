@@ -183,6 +183,11 @@ impl<E: HostEffects> Settler<E> {
         Ok(())
     }
 
+    /// Settles orphaned rows of recorded dead hosts as exited once their processes are gone.
+    pub async fn settle_orphans(&self, _epochs: &EpochSnapshot) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn apply(&self, cursor: &mut Cursor, event: &HostEvent) -> anyhow::Result<()> {
         if event.epoch != cursor.epoch || event.seq <= cursor.seq {
             return Ok(());

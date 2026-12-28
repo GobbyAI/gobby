@@ -260,7 +260,6 @@ async fn park(
     Ok(Reconciled::Parked)
 }
 
-#[derive(PartialEq, Eq)]
 /// Parks an active run whose terminal host died, in the caller's transaction, so that it
 /// resumes like one a daemon stop cancelled. Its terminal stays the caller's to settle.
 /// Returns `false`, changing nothing, for a run that is missing, ended or on another machine.
@@ -268,6 +267,7 @@ pub async fn park_run_in(
     tx: &Transaction<'_>,
     machine: Uuid,
     run: Uuid,
+    _terminal: Uuid,
     sessions: &StatusSink,
 ) -> Result<bool, RunReadError> {
     let Some(row) = tx
@@ -288,6 +288,16 @@ pub async fn park_run_in(
     Ok(true)
 }
 
+/// Retires the database access of a run [`park_run_in`] parked, once that has committed.
+pub async fn revoke_parked_run(
+    _pool: &Pool,
+    _machine: Uuid,
+    _run: Uuid,
+) -> Result<(), RunReadError> {
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
 enum Lease {
     Free,
     Foreign,
