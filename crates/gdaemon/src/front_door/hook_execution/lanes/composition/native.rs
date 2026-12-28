@@ -386,6 +386,8 @@ impl DoorHandlers<'_> {
             // Refresh under the launch lock before the handler can backfill this pin.
             let row = proven_row(self.rows, Some(&bound.id.to_string()), handles.hub)
                 .await
+                .ok()
+                .flatten()
                 .ok_or_else(launch_start_owner_conflict)?;
             if self.managed_launch_peer(&row, event).is_none()
                 || different_live_terminal_owner(&row, peer)
@@ -500,7 +502,7 @@ impl DoorHandlers<'_> {
             && let Some(session) = result.metadata.get("session_id").and_then(Value::as_str)
             && let Some(project) = result.metadata.get("project_id").and_then(Value::as_str)
             && let Ok(project) = Uuid::parse_str(project)
-            && let Some(row) = proven_row(self.rows, Some(session), handles.hub).await
+            && let Ok(Some(row)) = proven_row(self.rows, Some(session), handles.hub).await
             && row.project_id == project
             && caller.matches_launch_start(&row, self.bound.map(|bound| bound.id))
             && let Some(run) = self.admitted_launch_run(&row, event)
