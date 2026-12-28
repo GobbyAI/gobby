@@ -234,8 +234,9 @@ impl ExpiryFixture {
         .await?;
         conn.execute(
             "INSERT INTO worktrees (id, project_id, machine_id, worktree_path, branch_name,
-                                    base_branch, status, cleanup_after)
-             VALUES ($1, $2::text::uuid, $3::text::uuid, $4, 'launch-retry', 'main', $5, '2020-01-01')",
+                                    base_branch, status, cleanup_after, cleanup_target_branch)
+             VALUES ($1, $2::text::uuid, $3::text::uuid, $4, 'launch-retry', 'main', $5,
+                     '2020-01-01', 'main')",
             &[&id, &PROJECT, &MACHINE, &path, &status],
         )
         .await?;
