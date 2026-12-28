@@ -12,7 +12,7 @@ use gobby_agents::effects::{
     LocalWorkspaceRemove, MachineEffects, MergeOutcome, RemoveOutcome, WorkspaceMerge,
     WorkspaceMode, WorkspaceRemove,
 };
-use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::route_family::BoxFut;
@@ -24,9 +24,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::provider_capabilities::tests::migrated_database;
-use super::{
-    CohortPolicy, FamilyContext, NativeContext, NativeEntry, NativeStop, Pool, registered,
-};
+use super::{CohortPolicy, NativeContext, NativeEntry, NativeStop, Pool, registered};
 use crate::agent_effects::AgentEffects;
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::{

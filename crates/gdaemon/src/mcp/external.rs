@@ -16,7 +16,7 @@ use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_core::tool_results::envelope::ResultForm;
 use gobby_runtime::secrets::SecretStore;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
@@ -35,9 +35,7 @@ use super::oauth::{stored_bearer, stored_bearer_in};
 use super::preflight::Served;
 use super::proxy_backend::{RestAnswer, RestForm, legacy_tool_result};
 use super::registry::lifecycle::lock_matching_connection;
-use super::registry::spec::{
-    ResolvedSpec, SpecError, build_spec_in, build_spec_with_bearer, parse_transport,
-};
+use super::registry::spec::{ResolvedSpec, SpecError, build_spec_in, build_spec_with_bearer};
 use super::registry::write::{CachedTool, ToolChanges, replace_tools};
 use super::registry::{self, ServerRow};
 use super::rest_shapes;

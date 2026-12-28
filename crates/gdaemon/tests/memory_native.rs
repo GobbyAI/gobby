@@ -1059,7 +1059,7 @@ impl MemoryDependencies {
     }
 
     pub(super) fn start() -> Result<Self> {
-        let graph = isolated_falkor()?.context("configure the isolated FalkorDB test service")?;
+        let graph = isolated_falkor()?;
         let graph_config = FalkorConfig {
             host: graph.host,
             port: graph.port,

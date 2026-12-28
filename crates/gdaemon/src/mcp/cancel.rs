@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use super::authority::{AuthorizedScope, DaemonOwnedAuthority, DispatchedPair, EffectAuthority};
+use super::authority::{AuthorizedScope, DispatchedPair, EffectAuthority};
 use super::compat_client::CompatError;
 use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall};

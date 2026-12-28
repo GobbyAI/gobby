@@ -6,7 +6,10 @@ use gobby_workflows::engine::receipt_effects::StagedEffects;
 use serde_json::Value;
 
 /// Joins the mail's effects to the pass's own, with each represented Grok context id once.
-pub(super) fn merge_rendered_mail_effects(staged: &StagedEffects, mail: &StagedEffects) -> StagedEffects {
+pub(super) fn merge_rendered_mail_effects(
+    staged: &StagedEffects,
+    mail: &StagedEffects,
+) -> StagedEffects {
     let mut merged = staged.merge(mail);
     if let Some(mail_ids) = mail.grok_context_ids.as_ref().and_then(Value::as_array) {
         // Both the represented turn context and the rendered mail share this receipt.

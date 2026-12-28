@@ -184,7 +184,7 @@ struct ReadGraph {
 
 impl ReadGraph {
     fn seed(project: Uuid, foreign: Uuid) -> Result<Self> {
-        let store = isolated_falkor()?.context("memory graph reads require the isolated graph")?;
+        let store = isolated_falkor()?;
         let config = FalkorConfig {
             host: store.host,
             port: store.port,
