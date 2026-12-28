@@ -467,6 +467,7 @@ impl CronLease {
         {
             if self
                 .authority
+                .clone()
                 .scope(self.dispatch_pipeline(control, run_id, &claim, &settings, stop))
                 .await
                 .is_err()
