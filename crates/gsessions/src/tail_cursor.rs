@@ -25,6 +25,13 @@ const CLAUDE_USER_REJECTED: &str = "user-rejected";
 const CLAUDE_LOCAL_COMMAND_PREFIXES: [&str; 2] = ["<command-name>", "<local-command-"];
 const GROK_EVENTS_FILENAME: &str = "events.jsonl";
 
+#[path = "tail_cursor/watchdog.rs"]
+mod watchdog;
+pub use watchdog::{
+    ProviderErrorKind, WatchdogEvent, WatchdogProviderError, WatchdogSnapshot, WatchdogTurn,
+    read_watchdog,
+};
+
 #[cfg(test)]
 #[path = "tail_cursor/watchdog_tests.rs"]
 mod watchdog_tests;
@@ -410,7 +417,11 @@ fn contains(line: &[u8], text: &[u8]) -> bool {
 }
 
 fn object_record(line: &[u8]) -> Option<Value> {
-    serde_json::from_slice(line).ok().filter(Value::is_object)
+    decode_record(line).ok().filter(Value::is_object)
+}
+
+fn decode_record(line: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(line)
 }
 
 /// A stored ISO time in UTC. A time without an offset is UTC.
