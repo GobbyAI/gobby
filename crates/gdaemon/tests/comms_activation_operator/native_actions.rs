@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use gobby_agents::messaging::{Message, WakeDispatcher, WakeOutcome};
+use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_comms::model::ChannelConfig;
-use gobby_comms::responder::ResponderBackend;
 use gobby_comms::store;
 use gobby_comms::telegram_adapter::TelegramAdapter;
 use gobby_comms::telegram_fallback::NO_ELIGIBLE_RUNNING_NOTICE;
@@ -94,7 +94,7 @@ impl Native {
     /// With `chat_backend` behind its comms sessions.
     pub(super) async fn with_chat(
         mut config: Map<String, Value>,
-        chat_backend: Option<Arc<dyn ResponderBackend>>,
+        chat_backend: Option<Arc<ChatRuntime>>,
     ) -> Result<Self> {
         let loopback = TelegramLoopback::new().await?;
         config.extend(loopback.config());
@@ -337,7 +337,7 @@ impl Native {
 }
 
 /// Polls `done` until it holds, for work a listener does in the background.
-async fn eventually(what: &str, done: impl AsyncFn() -> Result<bool>) -> Result<()> {
+pub(super) async fn eventually(what: &str, done: impl AsyncFn() -> Result<bool>) -> Result<()> {
     tokio::time::timeout(WAIT, async {
         while !done().await? {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

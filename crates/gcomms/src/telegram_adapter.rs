@@ -733,21 +733,28 @@ impl ChannelAdapter for TelegramAdapter {
             if let Some(thread) = thread {
                 payload["message_thread_id"] = json!(outbound_thread_id(thread)?);
             }
-            let http = self.http()?;
-            let answer = http
-                .call_once("sendChatAction", Some(&payload))
-                .await
-                .map_err(http_error)?;
-            if answer.get("ok").is_some_and(truthy) {
-                return Ok(());
-            }
-            let description = answer
-                .get("description")
-                .map_or_else(|| "unknown Telegram API error".to_owned(), py_str);
-            Err(AdapterError::Platform(format!(
-                "Telegram sendChatAction failed: {}",
-                http.clean_description(&description)
-            )))
+            confirmed(self.http()?.as_ref(), "sendChatAction", &payload).await
+        })
+    }
+
+    /// Called once without a retry, like the typing state.
+    fn set_reaction<'a>(
+        &'a self,
+        conversation: &'a str,
+        platform_message_id: &'a str,
+        reaction: Option<&'a str>,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async move {
+            let message_id: i64 = platform_message_id.parse().map_err(|_| {
+                AdapterError::Platform("Telegram reaction message ID must be an integer".to_owned())
+            })?;
+            let shown: Vec<_> = reaction
+                .map(|emoji| json!({"type": "emoji", "emoji": emoji}))
+                .into_iter()
+                .collect();
+            let payload =
+                json!({"chat_id": conversation, "message_id": message_id, "reaction": shown});
+            confirmed(self.http()?.as_ref(), "setMessageReaction", &payload).await
         })
     }
 
@@ -932,6 +939,26 @@ fn without_description(error: TelegramHttpError) -> TelegramHttpError {
         },
         other => other,
     }
+}
+
+/// Makes one call whose answer says only whether it worked.
+async fn confirmed(
+    http: &TelegramHttp,
+    method: &'static str,
+    payload: &Value,
+) -> Result<(), AdapterError> {
+    let answer = http.call_once(method, Some(payload)).await;
+    let answer = answer.map_err(http_error)?;
+    if answer.get("ok").is_some_and(truthy) {
+        return Ok(());
+    }
+    let description = answer
+        .get("description")
+        .map_or_else(|| "unknown Telegram API error".to_owned(), py_str);
+    Err(AdapterError::Platform(format!(
+        "Telegram {method} failed: {}",
+        http.clean_description(&description)
+    )))
 }
 
 /// The adapter failure a call's failure stands for; no text carries the token or a URL.
