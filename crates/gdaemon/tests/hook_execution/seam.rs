@@ -474,6 +474,7 @@ fn only_the_door_and_its_lanes_name_the_built_lanes() -> Result<()> {
         ("/lanes/composition.rs", 0),
         ("/lanes/composition/chain.rs", 0),
         ("/lanes/composition/native.rs", 0),
+        ("/lanes/composition/native/session_end/durable.rs", 0),
         ("/lanes/prompt/effects.rs", 0),
         ("/lanes/rule_driver.rs", 0),
         ("/lanes/tool_attribution/delivery.rs", 0),

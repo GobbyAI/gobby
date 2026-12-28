@@ -188,19 +188,8 @@ impl EndServices for MovedProject {
     ) -> BoxFut<'a, Result<(), HandlerError>> {
         if step != SessionEndStep::MarkRecentlyHandled {
             self.later.lock().unwrap().push(format!("{step:?}"));
-            return self.lanes.end_services().apply(owner, step);
         }
-        Box::pin(async move {
-            self.lanes.end_services().apply(owner, step).await?;
-            let moved = async {
-                let client = self.pool.get().await?;
-                let project = uuid::Uuid::parse_str(super::super::NODE_PROJECT)?;
-                let update = "UPDATE sessions SET project_id = $2 WHERE id = $1";
-                anyhow::Ok(client.execute(update, &[&owner.session, &project]).await?)
-            };
-            assert_eq!(moved.await.expect("move the session's project"), 1);
-            Ok(())
-        })
+        self.lanes.end_services().apply(owner, step)
     }
 
     fn attested_turns<'a>(
@@ -234,9 +223,21 @@ impl EndServices for MovedProject {
         run_id: uuid::Uuid,
         attested_turns: Option<u32>,
     ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
-        self.lanes
-            .end_services()
-            .decision(owner, run_id, attested_turns)
+        Box::pin(async move {
+            let decision = self
+                .lanes
+                .end_services()
+                .decision(owner, run_id, attested_turns)
+                .await?;
+            let moved = async {
+                let client = self.pool.get().await?;
+                let project = uuid::Uuid::parse_str(super::super::NODE_PROJECT)?;
+                let update = "UPDATE sessions SET project_id = $2 WHERE id = $1";
+                anyhow::Ok(client.execute(update, &[&owner.session, &project]).await?)
+            };
+            assert_eq!(moved.await.expect("move the session's project"), 1);
+            Ok(decision)
+        })
     }
 }
 
@@ -958,7 +959,7 @@ fn native_session_end_completes_the_run_of_an_already_expired_session() -> Resul
     Ok(())
 }
 
-/// The status write finds the row outside the admitted scope, so nothing after it runs.
+/// The session moves after the run decision. The commit skips all writes and follow-up effects.
 #[test]
 fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Result<()> {
     let hub = summary_hub()?;
@@ -975,7 +976,7 @@ fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Re
                  '{PROJECT}', '{SESSION}', '{{\"host_terminal_id\":\"end-seat\"}}',
                  'end-seat', 'end-epoch');
          INSERT INTO agent_step_instances (id, session_id, agent_name, snapshot_json)
-         VALUES (gen_random_uuid(), '{SESSION}', 'end-fixture', '{{}}');
+         VALUES (gen_random_uuid(), '{SESSION}', 'end-fixture', '{{\"steps\":[]}}');
          INSERT INTO tasks (id, project_id, title, seq_num, labels, validation_criteria)
          VALUES ('{TASK}', '{PROJECT}', 'Synthetic planning', 7,
                  '[\"interactive:planning-in-progress:{SESSION}\",\"retained\"]', 'fixture');"

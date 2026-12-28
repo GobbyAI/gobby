@@ -1,20 +1,17 @@
 //! B2 rows for an admitted run's completion: the end flushes the transcript before the run is
-//! decided, and unregisters the session from the processor however the decision goes. The
-//! unregister asserts alone would pass on the unbound services, so each row also reads the flush.
+//! decided, and unregisters the session from the processor after settlement. The unregister
+//! assertions alone would pass on the unbound services, so each row also checks the flush.
 //! The door admits the run from its event, so each row ends the session through the door.
 
-use gobby_ingress::adapter_execution::AdapterExecution;
+use gobby_ingress::adapter_execution::{AdapterExecution, AdapterExecutionError};
 use uuid::Uuid;
 
 use super::super::live_message;
 use super::sweep::{Deliveries, hook_delivery};
 use super::*;
 
-/// Registers the session, appends one answer that no pass has read, and ends the managed run's
-/// session through the door. Returns the processor and the runs the door handed off.
-async fn end_with_unpolled_answer(
-    fixture: &Fixture,
-) -> anyhow::Result<(Arc<Processor>, Vec<Uuid>)> {
+/// Registers the session and appends one answer that no pass has read.
+async fn unpolled_answer(fixture: &Fixture) -> anyhow::Result<(Arc<Processor>, LaneHandles)> {
     fixture
         .sql(&format!(
             "UPDATE agent_runs SET provider = 'claude' WHERE id = '{RUN}'"
@@ -28,13 +25,7 @@ async fn end_with_unpolled_answer(
         last_answer(fixture).await?.is_null(),
         "a pass already read the answer"
     );
-    let deliveries = Arc::new(Deliveries::default());
-    let (door, delivery) =
-        hook_delivery(fixture, handles, Some(Arc::clone(&processor)), &deliveries)?;
-    door.execute(delivery)
-        .await
-        .map_err(|error| anyhow::anyhow!("the managed end was refused: {error:?}"))?;
-    Ok((processor, deliveries.runs()))
+    Ok((processor, handles))
 }
 
 async fn last_answer(fixture: &Fixture) -> anyhow::Result<Value> {
@@ -61,23 +52,26 @@ async fn run_row(fixture: &Fixture) -> anyhow::Result<Value> {
 fn an_ended_run_completes_with_its_last_unpolled_answer() -> anyhow::Result<()> {
     run(async |fixture| {
         fixture.seed_run().await?;
-        let (processor, handed_off) = end_with_unpolled_answer(&fixture).await?;
+        let (processor, handles) = unpolled_answer(&fixture).await?;
+        let deliveries = Arc::new(Deliveries::default());
+        let (door, delivery) =
+            hook_delivery(&fixture, handles, Some(Arc::clone(&processor)), &deliveries)?;
+        door.execute(delivery).await?;
         let row = run_row(&fixture).await?;
         assert_eq!(row["status"], "success");
         assert_eq!(
             row["result"], "After registration",
             "the flush stored the last answer before the run was decided"
         );
-        assert_eq!(handed_off, [uuid(RUN)]);
+        assert_eq!(deliveries.runs(), [uuid(RUN)]);
         assert_eq!(processor.state(uuid(SESSION)), None);
         Ok(())
     })
 }
 
-/// A corrupt step snapshot leaves the run open. The flush still stored the answer, and the
-/// processor still forgets the session.
+/// A corrupt snapshot defers settlement. A fresh End settles after the snapshot is repaired.
 #[test]
-fn an_undecided_run_stays_open_and_its_session_is_unregistered() -> anyhow::Result<()> {
+fn an_undecided_run_stays_open_until_the_end_can_be_retried() -> anyhow::Result<()> {
     run(async |fixture| {
         fixture.seed_run().await?;
         fixture
@@ -88,14 +82,45 @@ fn an_undecided_run_stays_open_and_its_session_is_unregistered() -> anyhow::Resu
                      '{{\"steps\": 7}}'::jsonb)"
             ))
             .await?;
-        let (processor, handed_off) = end_with_unpolled_answer(&fixture).await?;
+        let (processor, handles) = unpolled_answer(&fixture).await?;
+        let deliveries = Arc::new(Deliveries::default());
+        let (door, delivery) = hook_delivery(
+            &fixture,
+            handles.clone(),
+            Some(Arc::clone(&processor)),
+            &deliveries,
+        )?;
+        match door.execute(delivery).await {
+            Err(AdapterExecutionError::Unavailable { message }) => assert_eq!(
+                message,
+                "seam unavailable: the session-end lane could not decide how the run ended"
+            ),
+            other => anyhow::bail!("expected the undecided end to be refused, got {other:?}"),
+        }
         assert_eq!(run_row(&fixture).await?["status"], "running");
-        assert_eq!(handed_off, Vec::<Uuid>::new());
+        assert!(deliveries.runs().is_empty());
         assert_eq!(
             last_answer(&fixture).await?,
             "After registration",
             "the flush ran first"
         );
+        assert!(processor.state(uuid(SESSION)).is_some());
+
+        fixture
+            .sql(&format!(
+                r#"UPDATE agent_step_instances
+                   SET snapshot_json = '{{"steps": [{{"name": "polish"}}], "exit_condition": "vars.finished"}}'::jsonb
+                   WHERE session_id = '{SESSION}'"#
+            ))
+            .await?;
+        fixture.seed_variables(json!({"finished": true})).await?;
+        let (door, retry) =
+            hook_delivery(&fixture, handles, Some(Arc::clone(&processor)), &deliveries)?;
+        door.execute(retry).await?;
+        let row = run_row(&fixture).await?;
+        assert_eq!(row["status"], "success");
+        assert_eq!(row["result"], "After registration");
+        assert_eq!(deliveries.runs(), [uuid(RUN)]);
         assert_eq!(processor.state(uuid(SESSION)), None);
         Ok(())
     })
