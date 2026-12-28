@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use super::super::{family_with_owner, target_gate::NativeTargetGate};
 use super::{TERMINAL, WORKER_REPLY_BUDGET, with_bound_terminal};
 use crate::lifecycle::worker_ops::WorkerOps;
-use crate::lifecycle::worker_ops::tests::{Answer, rig};
+use crate::lifecycle::worker_ops::tests::{Answer, Rig, rig};
 
 const EPOCH: &str = "fixture-host-epoch";
 const SLOT: &str = "fixture-host-terminal";
@@ -127,7 +127,7 @@ fn owner_registry(
     pool: Arc<Pool>,
     home: &Path,
     answers: impl IntoIterator<Item = Answer>,
-) -> Result<(ToolRegistry, impl Fn() -> usize)> {
+) -> Result<(ToolRegistry, Rig)> {
     let script = rig(answers);
     let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
     let gate = NativeTargetGate::new(Arc::clone(&pool), Default::default());
@@ -135,7 +135,7 @@ fn owner_registry(
     let transcripts: HubTranscriptsSource = Arc::new(|| None);
     let family = family_with_owner(pool, ops, transcripts, WORKER_REPLY_BUDGET, Some(gate));
     let registry = ToolRegistry::new(vec![family])?;
-    Ok((registry, move || script.worker.frames().len()))
+    Ok((registry, script))
 }
 
 fn dead_group() -> Result<u32> {
@@ -190,10 +190,17 @@ fn owner_capture_uses_the_isolated_host_for_tail_and_full_output() -> Result<()>
         let pgid = dead_group()?;
         record_group(&pool, pgid).await?;
         let host = Host::start(home.path(), pgid)?;
-        let (registry, worker_calls) = owner_registry(
+        let worker_capture = json!({
+            "text": "worker fallback output", "truncated": false,
+            "dropped_bytes": null, "total_bytes": null,
+        });
+        let (registry, script) = owner_registry(
             pool,
             home.path(),
-            [Answer::Reply(json!(null)), Answer::Reply(json!(null))],
+            [
+                Answer::Reply(worker_capture.clone()),
+                Answer::Reply(worker_capture),
+            ],
         )?;
         for lines in [6, 10_000] {
             let capture = registry
@@ -210,7 +217,7 @@ fn owner_capture_uses_the_isolated_host_for_tail_and_full_output() -> Result<()>
                     "truncated": true, "dropped_bytes": 5, "total_bytes": 25})
             );
         }
-        assert_eq!(worker_calls(), 0);
+        assert!(script.worker.frames().is_empty());
         assert_eq!(
             *host.effects.lock().expect("host effect record"),
             [json!({"snapshot": 6}), json!({"snapshot": 10_000})]
@@ -227,19 +234,19 @@ fn owner_terminate_settles_only_after_the_host_confirms_absence() -> Result<()> 
         record_group(&pool, pgid).await?;
         let host = Host::start(home.path(), pgid)?;
         context.session_id = None;
-        let (registry, worker_calls) = owner_registry(
+        let (registry, script) = owner_registry(
             Arc::clone(&pool),
             home.path(),
             [Answer::Reply(json!({"killed": true, "error": null}))],
         )?;
         let result = terminate(&registry, context.clone()).await?;
-        assert_eq!(result["state"], "exited");
+        assert_eq!(result["state"], "exited", "{result}");
         assert_eq!(terminal_state(&pool).await?, "exited");
         assert_eq!(
             terminate(&registry, context).await?["error_code"],
             "not_live"
         );
-        assert_eq!(worker_calls(), 0);
+        assert!(script.worker.frames().is_empty());
         assert_eq!(
             *host.effects.lock().expect("host effect record"),
             [json!({"kill": SLOT})]
@@ -254,15 +261,15 @@ fn owner_terminate_leaves_the_row_live_without_a_host_answer() -> Result<()> {
         let home = tempfile::tempdir_in("/tmp")?;
         record_group(&pool, dead_group()?).await?;
         context.session_id = None;
-        let (registry, worker_calls) = owner_registry(
+        let (registry, script) = owner_registry(
             Arc::clone(&pool),
             home.path(),
             [Answer::Reply(json!({"killed": true, "error": null}))],
         )?;
         let result = terminate(&registry, context).await?;
-        assert_eq!(result["error_code"], "terminal_failed");
+        assert_eq!(result["error_code"], "terminal_failed", "{result}");
         assert_eq!(terminal_state(&pool).await?, "live");
-        assert_eq!(worker_calls(), 0);
+        assert!(script.worker.frames().is_empty());
         Ok(())
     })
 }
