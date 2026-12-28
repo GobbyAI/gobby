@@ -11470,6 +11470,17 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 
 <!-- gport:kept found:V5A -->
 - **Session variable writes (#26049).** Native HTTP `variables/set` admits a verified bootstrap machine bearer for explicit session targets at session scope and retains the reserved and workspace protections. The native route trims scalar input, so a space-padded boolean is stored as a boolean. Activate `gobby variables` after the set slice lands.
+- **Native reserved variables (#26049).** Rust rejects manual and user-authored rule writes to
+  eleven workflow and edit-ledger names that Python leaves writable. The names are
+  `_current_user_prompt`, `_found_work_deferred_tasks`, `_found_work_gate_armed_at`,
+  `task_edited_checkout_hashes`, `task_edited_checkout_times`, `task_live_edit_starts`,
+  `task_edited_file_times`, `task_edited_file_checkouts_history`,
+  `task_edited_file_checkouts_history_started_at`, `session_edited_files`, and `task_edited_files`.
+  The question described the scope as “Gobby keeps eleven variables for its own bookkeeping,
+  such as the current prompt and the lists of edited files.” The operator answered “13. Yes”
+  to keeping the refusal on December 28, 2026 (Telegram `c17b97cb`, relayed by gobby#23332
+  in `f873309f`).
+  The native chat clear marker `_web_chat_cleared` is separately reserved by #27266.
 <!-- gport:end found:V5A -->
 
 ### V5B
