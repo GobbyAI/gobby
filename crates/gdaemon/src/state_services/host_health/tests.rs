@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use gobby_core::postgres_pool::PoolSettings;
 use gobby_terminals::host::{HostFailure, HostInfo};
 use serde_json::{Value, json};
 
@@ -34,6 +35,28 @@ fn health(pool: &Arc<Pool>, status: HostStatus, backoff: Duration) -> HostHealth
         }),
         pool: Arc::clone(pool),
     }
+}
+
+/// The hub accepts the connection and never answers.
+#[tokio::test]
+async fn a_silent_hub_omits_the_block_before_health_clients_give_up() -> Result<()> {
+    let silent = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let pool = Arc::new(Pool::build(
+        &format!(
+            "postgresql://fixture@127.0.0.1:{}/fixture",
+            silent.local_addr()?.port()
+        ),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-health-test".into(),
+            acquire_timeout: Duration::from_secs(30),
+        },
+    )?);
+    let started = std::time::Instant::now();
+    let health = health(&pool, HostStatus::Ready(info()), Duration::ZERO);
+    assert!(health.snapshot().await.is_none());
+    assert!(started.elapsed() < HEALTH_TIMEOUT);
+    Ok(())
 }
 
 async fn block(health: &HostHealth) -> Result<Value> {

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     control::{HostEvent, HostEventKind, Inventory},
     host::EpochSnapshot,
-    reconcile::{self, Observation, ReconcileError},
+    reconcile::{self, Observation, ProcessStatus, ReconcileError},
     repository::{self, Backend, State, Terminal},
 };
 
@@ -169,7 +169,7 @@ impl<E: HostEffects> Settler<E> {
                     continue;
                 }
                 if row.state == State::Live {
-                    self.settle(row.id, State::Orphaned, |now| {
+                    self.settle(row.id, row.agent_run_id, State::Orphaned, |now| {
                         now.state == State::Live && reconcile::same_attempt(&row, now)
                     })
                     .await?;
@@ -184,8 +184,45 @@ impl<E: HostEffects> Settler<E> {
     }
 
     /// Settles orphaned rows of recorded dead hosts as exited once their processes are gone.
-    pub async fn settle_orphans(&self, _epochs: &EpochSnapshot) -> anyhow::Result<()> {
-        Ok(())
+    pub async fn settle_orphans(&self, epochs: &EpochSnapshot) -> anyhow::Result<()> {
+        ensure!(
+            epochs.machine_id == self.machine,
+            "the host epochs belong to another machine"
+        );
+        // A running recovery or host death settles rows itself. The next pass comes back.
+        let Ok(_settling) = self.cursor.try_lock() else {
+            return Ok(());
+        };
+        self.fenced(async {
+            let rows = self
+                .pool
+                .transaction(None, async |tx| {
+                    repository::list_reconcilable(tx, self.machine).await
+                })
+                .await?;
+            for row in rows {
+                let dead_host = row
+                    .host_epoch
+                    .as_ref()
+                    .is_some_and(|epoch| epochs.exited_epochs.contains(epoch));
+                if !dead_host || row.state != State::Orphaned || self.effects.holds(row.id) {
+                    continue;
+                }
+                // Anything but a proven death keeps the row for a later pass.
+                if !matches!(
+                    reconcile::absent_process_status(&self.effects, &row).await,
+                    Ok(ProcessStatus::Dead)
+                ) {
+                    continue;
+                }
+                self.settle(row.id, None, State::Exited, |now| {
+                    reconcile::same_attempt(&row, now)
+                })
+                .await?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn apply(&self, cursor: &mut Cursor, event: &HostEvent) -> anyhow::Result<()> {
@@ -204,7 +241,7 @@ impl<E: HostEffects> Settler<E> {
             && let Ok(id) = Uuid::parse_str(terminal_id)
             && !self.effects.holds(id)
         {
-            self.settle(id, State::Exited, |row| {
+            self.settle(id, None, State::Exited, |row| {
                 let slot = row
                     .process
                     .as_ref()
@@ -223,16 +260,21 @@ impl<E: HostEffects> Settler<E> {
         Ok(())
     }
 
-    /// Moves a row of this machine to `state` if `applies` still holds under its lock.
+    /// Moves a row of this machine to `state` if `applies` still holds under its lock. `run`
+    /// names the run that is settled with it; `applies` must check that the row still names it.
     async fn settle(
         &self,
         id: Uuid,
+        run: Option<Uuid>,
         state: State,
         applies: impl Fn(&Terminal) -> bool + Send + Sync,
     ) -> Result<(), ReconcileError> {
         let mut settled = None;
         self.pool
             .transaction(None, async |tx| {
+                if let Some(run) = run {
+                    repository::lock_run(tx, run).await?;
+                }
                 let Some(current) = repository::get_for_update(tx, id).await? else {
                     return Ok(());
                 };

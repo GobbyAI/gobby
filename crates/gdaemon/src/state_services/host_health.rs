@@ -9,8 +9,10 @@ use gobby_core::startup_step::{StepOutcome, record};
 use gobby_terminals::control::PROTOCOL_VERSION;
 use gobby_terminals::host::{HostFailure, HostRecord, HostStatus};
 use tokio::sync::watch;
+use tokio::time::timeout;
 
 use crate::front_door::health::GtermHostHealth;
+use crate::oneshot::status_read::datastores::HEALTH_TIMEOUT;
 
 #[cfg(test)]
 mod tests;
@@ -28,7 +30,11 @@ impl HostHealth {
         let record = (self.record)();
         let epoch = record.last.as_ref().map(|host| host.epoch.clone());
         let (live, orphaned) = match &epoch {
-            Some(epoch) => match count(&self.pool, epoch).await {
+            // Health clients wait `HEALTH_TIMEOUT` for the whole answer.
+            Some(epoch) => match timeout(HEALTH_TIMEOUT / 2, count(&self.pool, epoch))
+                .await
+                .unwrap_or_else(|elapsed| Err(elapsed.into()))
+            {
                 Ok(counts) => counts,
                 Err(error) => {
                     tracing::warn!(target: "gobby.daemon", "terminals of the host are not counted: {error:#}");

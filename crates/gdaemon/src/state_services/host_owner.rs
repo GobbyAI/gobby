@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use chrono::TimeDelta;
-use gobby_agents::runs::restart::park_run_in;
+use gobby_agents::runs::restart::{park_run_in, revoke_parked_run};
 use gobby_core::family::{FamilyContext, FramePublisher};
-use gobby_core::postgres_pool::{Pool, Transaction};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction};
 use gobby_core::process_identity::group::{GroupSignal, GroupState, System, recorded_group};
 use gobby_core::write_fence::WriteFence;
 use gobby_sessions::mutate::StatusSink;
@@ -26,6 +26,7 @@ use uuid::Uuid;
 use super::host_health::{HostHealth, follow_host};
 use crate::front_door::health::GtermHealthPort;
 use crate::run_terminal::recorded_group_identity;
+use crate::wake_host::NativeAttentionHost;
 use crate::wake_host::settle::{HostStream, HostView, reap_recorded, settle, signal_recorded};
 
 const KILL_GRACE_MS: u64 = 1000;
@@ -35,6 +36,7 @@ const LIST_DEADLINE: Duration = Duration::from_secs(5);
 pub(super) struct HostOwner {
     _tasks: JoinSet<()>,
     health: Option<Arc<GtermHealthPort>>,
+    attention: Option<Arc<NativeAttentionHost>>,
 }
 
 impl HostOwner {
@@ -47,6 +49,7 @@ impl HostOwner {
     ) -> Result<Self> {
         let mut tasks = JoinSet::new();
         let health = ctx.extension::<GtermHealthPort>();
+        let attention = ctx.extension::<NativeAttentionHost>();
         if let Some(port) = &health {
             let host = Arc::clone(&supervisor);
             let health = Arc::new(HostHealth {
@@ -75,15 +78,28 @@ impl HostOwner {
                 publisher: ctx.publisher(),
             };
             let view = OwnerView {
-                supervisor,
+                supervisor: Arc::clone(&supervisor),
                 options: options.clone(),
             };
             let settler = Settler::new(Arc::clone(pool), machine, fence, in_doubt(ctx)?, effects);
+            let settler = Arc::new(settler);
+            if let Some(host) = &attention {
+                let settler = Arc::clone(&settler);
+                host.bind_orphan_sweep(Some(Arc::new(move || {
+                    let (settler, supervisor) = (Arc::clone(&settler), Arc::clone(&supervisor));
+                    Box::pin(async move {
+                        settler
+                            .settle_orphans(&supervisor.epoch_snapshot().await?)
+                            .await
+                    })
+                })));
+            }
             tasks.spawn(async move { settle(&settler, &view, streams).await });
         }
         Ok(Self {
             _tasks: tasks,
             health,
+            attention,
         })
     }
 }
@@ -92,6 +108,9 @@ impl Drop for HostOwner {
     fn drop(&mut self) {
         if let Some(port) = &self.health {
             port.clear();
+        }
+        if let Some(host) = &self.attention {
+            host.bind_orphan_sweep(None);
         }
     }
 }
@@ -189,9 +208,22 @@ impl Effects for OwnerEffects {
         Ok(())
     }
 
+    /// Runs after the commit. A run parked with its lost terminal keeps no database access;
+    /// the periodic restart reconciliation retries a revocation that fails here.
     fn settled(&self, row: &Terminal) {
         if let Some(lease) = self.viewers.as_ref().and_then(|handle| handle.current()) {
             lease.publish_settled(self.publisher.as_ref(), row);
+        }
+        if row.state == State::Orphaned
+            && let Some(run) = row.agent_run_id
+        {
+            let (pool, machine) = (Arc::clone(&self.pool), self.machine);
+            let fence = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+            tokio::spawn(async move {
+                if let Err(error) = fence.scope(revoke_parked_run(&pool, machine, run)).await {
+                    tracing::warn!(target: "gobby.daemon", "a parked run keeps its database access for now: {error:#}");
+                }
+            });
         }
     }
 }

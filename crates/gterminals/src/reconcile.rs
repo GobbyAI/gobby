@@ -479,6 +479,12 @@ pub async fn reconcile(
         }
         let mut settled = None;
         pool.transaction(None, async |tx| {
+            // Orphaning a live terminal also parks its run.
+            if snapshot.state == State::Live
+                && let Some(run) = snapshot.agent_run_id
+            {
+                repository::lock_run(tx, run).await?;
+            }
             let Some(current) = repository::get_for_update(tx, snapshot.id).await? else {
                 return Ok(());
             };
@@ -537,7 +543,7 @@ pub async fn reconcile(
     Ok(())
 }
 
-async fn absent_process_status(
+pub(crate) async fn absent_process_status(
     effects: &impl Effects,
     terminal: &Terminal,
 ) -> Result<ProcessStatus, ReconcileError> {

@@ -50,6 +50,10 @@ impl RecoveryDriver {
                 fence
                     .with_current_binding(&pool, || ())
                     .map_err(|_| failed())?;
+                // Before the early return: a dead host's terminals need no fenced run.
+                if let Err(error) = host.settle_orphans().await {
+                    tracing::warn!(target: "gobby.daemon", "terminals of dead hosts are not settled: {error:#}");
+                }
                 let selected = host.fenced_restart_runs().await.map_err(|_| failed())?;
                 if selected.is_empty() {
                     return Ok(0);

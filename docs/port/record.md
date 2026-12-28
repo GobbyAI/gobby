@@ -11733,10 +11733,11 @@ Python dream status returns the stored run options and exposes the saved planner
 ### #27524 Native terminal exits, viewers and host health
 
 - The owning daemon settles terminals from the composer feed's host events: exits, a lost event stream and a dead host. It publishes readiness only after a complete inventory, under its own write fence. All of it is dormant until the terminal-host cut in #26036.
-- Activation conditions: no launch may still start in the Python worker, or the exact in-flight holds of the native launch must be in place; and one run against an isolated daemon that owns a real gterm host must pass. Launches must wait for the settler's readiness.
-- A live terminal whose host died takes its run with it. The run is parked as after a daemon stop, with `reconciliation_pending` set, so the restart reconciliation resumes it and retires its credentials after the terminal has exited. Python cancels the run and revokes at once.
+- Activation conditions: no launch may still start in the Python worker, or the exact in-flight holds of the native launch must be in place; and one run against an isolated daemon that owns a real gterm host must pass. Launches must wait for the settler's readiness. The daemon must also restore `SpawnOccupancy` from the persisted spawn claims at start; that wiring belongs to the joint workspace activation.
+- A live terminal whose host died takes its run with it, if the run still names that terminal, is not ending, and is interactive or has no closed task. The run is parked as after a daemon stop, with `reconciliation_pending` set, so the restart reconciliation resumes it. Its database access is revoked right after that commit, while the terminal is still orphaned; the periodic reconciliation retries a failed revocation. Python cancels the run and revokes at once.
+- The same periodic pass settles an orphaned terminal as exited once its host epoch is recorded as exited and its processes are proven gone. An unproven one stays orphaned.
 - The recorded process group of a dead host's terminal is asked to end, and killed after `terminal_host.shutdown_grace_seconds`. Without a recorded group and start time, or when the leader's start time differs, nothing is signalled.
 - Viewer input that may have reached the terminal answers `indeterminate_backend` without a byte count. No backend detail reaches the answer or the log.
-- The host health block carries fixed failure names; the detail is in the daemon log. A failed terminal count omits the block.
+- The host health block carries fixed failure names; the detail is in the daemon log. A terminal count that fails or takes longer than one second omits the block, because health clients give up after two.
 - The host is not upgraded in place. A new gterm binary takes effect once the old host has exited, as after a stop that drains the terminals.
 - The terminal turn observer stays off for viewers of an owned host until its own activation.
