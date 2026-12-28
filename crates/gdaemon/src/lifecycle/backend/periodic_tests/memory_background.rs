@@ -92,7 +92,12 @@ fn has_background_owner(group: &str, step: &str) -> anyhow::Result<bool> {
     let home = tempfile::tempdir()?;
     let fence = WriteFence::new(TOKEN, 1);
     let pool = crate::native_pools::build_serve(LAZY_URL)?.with_fence(fence.clone());
-    let family = construct::family(home.path(), false, Some(Arc::new(pool)));
+    let (family, _lease, _progress) = active_family(
+        home.path(),
+        Arc::new(pool),
+        Default::default(),
+        Extensions::new(),
+    );
     for (native_memory, hub) in [(false, true), (true, false)] {
         let registry = registry(&family, LAZY_URL, &fence, native_memory, hub);
         assert!(

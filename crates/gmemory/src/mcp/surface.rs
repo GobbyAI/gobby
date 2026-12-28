@@ -227,6 +227,8 @@ pub(super) fn class(fault: &StoreError) -> &'static str {
         StoreError::Json(_) => "Json",
         StoreError::Timestamp(_) | StoreError::TimestampOutOfRange(_) => "Timestamp",
         StoreError::Embedding => "Embedding",
+        StoreError::InvalidEmbeddingDimension => "InvalidEmbeddingDimension",
+        StoreError::RestoreScope(_) => "RestoreScope",
         StoreError::Transaction(_) => "Transaction",
         StoreError::Generation(_) => "Generation",
         StoreError::Projection(_) => "Projection",

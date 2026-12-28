@@ -1066,6 +1066,21 @@ impl LaunchFixture {
             platform: srt_host_platform().into(),
         };
         let home = tree.path("gobby_home");
+        // These tests start after isolated workspace preparation registered the managed server.
+        let workspace_path = tree.path("workspace");
+        let entry = json!({"command": home.join("bin/gmcp"), "args": []});
+        fs::write(
+            workspace_path.join(".mcp.json"),
+            serde_json::to_vec(&json!({"mcpServers": {"gobby": entry}}))?,
+        )?;
+        if payload.provider == "claude" {
+            fs::write(
+                context.home.join(".claude.json"),
+                serde_json::to_vec(&json!({
+                    "projects": {workspace_path.to_string_lossy(): {"mcpServers": {"gobby": entry}}}
+                }))?,
+            )?;
+        }
         let host = fake_gterm::FakeGterm::start(&home).await?;
         let agents = Arc::new(NodeAgents::open(&home)?);
         {
@@ -1157,19 +1172,7 @@ async fn shared_launch_preparation_continues_with_a_sanitized_index_warning() ->
     let mut fixture = LaunchFixture::new().await?;
     let (gcode, _) = fixture.code_index_probe_paths()?;
     let home = &fixture.agents.home;
-    let workspace = fixture.tree.path("workspace");
     fixture.payload.workspace.mode = gobby_daemon::node_commands::SpawnMode::Worktree;
-    let entry = json!({"command": home.join("bin/gmcp"), "args": []});
-    fs::write(
-        workspace.join(".mcp.json"),
-        serde_json::to_vec(&json!({"mcpServers": {"gobby": entry}}))?,
-    )?;
-    fs::write(
-        fixture.context.home.join(".claude.json"),
-        serde_json::to_vec(&json!({
-            "projects": {workspace.to_string_lossy(): {"mcpServers": {"gobby": entry}}}
-        }))?,
-    )?;
     let probe = home.join("probe-ran");
     let raw_output = "private fixture probe output";
     executable(
@@ -1871,8 +1874,8 @@ async fn launch_aborts_prepared_child_on_commit_failure() -> Result<()> {
 #[tokio::test]
 async fn launch_trust_failure_only_warns() -> Result<()> {
     let fixture = LaunchFixture::new().await?;
-    // A directory at the store path forces a real I/O failure without chmod/root assumptions.
-    fs::create_dir_all(fixture.context.home.join(".claude.json"))?;
+    // Block the trust write while leaving the registered project readable by launch preflight.
+    fs::write(fixture.context.home.join(".claude.json.lock"), [])?;
     fixture.launch().await?;
     assert!(
         fixture
