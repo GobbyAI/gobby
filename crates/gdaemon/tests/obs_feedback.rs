@@ -991,9 +991,10 @@ async fn obs_feedback_successor_interrupts_abandoned_run_and_retries_once() -> R
         .await;
     assert!(stale_mark.is_err());
     assert_eq!(fixture.rows(RUN).await?, frozen);
-    assert_eq!(
-        gobby_daemon::feedback_reviewer::mark_orphans(&successor).await?,
-        1
+    let first_mark = gobby_daemon::feedback_reviewer::mark_orphans(&successor).await;
+    assert!(
+        matches!(first_mark, Ok(1)),
+        "first orphan mark: {first_mark:?}"
     );
     assert_eq!(
         gobby_daemon::feedback_reviewer::mark_orphans(&successor).await?,

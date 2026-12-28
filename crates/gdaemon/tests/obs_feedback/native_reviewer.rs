@@ -5,6 +5,7 @@ use gobby_daemon::feedback_reviewer::{
     SpawnRefusal,
 };
 use gobby_obs::feedback::{FeedbackReadScope, ReviewerIdentity};
+use std::sync::atomic::AtomicBool;
 
 use super::*;
 
@@ -12,6 +13,7 @@ const DEFINITION: &str = "synthetic-findings-seat";
 const MACHINE: &str = "21000000-0000-4000-8000-000000000002";
 const SYNTHESIS: &str = "# Synthetic daily synthesis";
 
+#[derive(Clone, Copy, Debug)]
 enum Outcome {
     Refused,
     RunFailed,
@@ -20,6 +22,8 @@ enum Outcome {
     InvalidSubmission,
     Submitted,
     SubmittedThenFailed,
+    WrongChild,
+    LostLease,
     ReplacedLease,
 }
 
@@ -27,6 +31,7 @@ struct Spawn<'a> {
     fixture: &'a Fixture,
     service: &'a FeedbackReviewService,
     outcome: Outcome,
+    attempted_assignment: AtomicBool,
     dispatched: AtomicUsize,
 }
 
@@ -49,19 +54,29 @@ impl Spawn<'_> {
         );
 
         let agent_run_id = Uuid::parse_str(REVIEWER)?;
-        if matches!(self.outcome, Outcome::ReplacedLease) {
-            self.fixture
-                .client
-                .execute(
-                    "UPDATE deployment_runtime SET deployment_token = 'successor', fencing_epoch = 2",
-                    &[],
-                )
-                .await?;
-            self.fixture
-                .pool
-                .rebind_fence(WriteFence::new("successor", 2));
+        let child_id = Uuid::parse_str(if matches!(self.outcome, Outcome::WrongChild) {
+            OTHER_SESSION
+        } else {
+            SESSION
+        })?;
+        match self.outcome {
+            Outcome::LostLease => self.fixture.pool.revoke_fence(),
+            Outcome::ReplacedLease => {
+                self.fixture
+                    .client
+                    .execute(
+                        "UPDATE deployment_runtime SET deployment_token = 'successor', fencing_epoch = 2",
+                        &[],
+                    )
+                    .await?;
+                self.fixture
+                    .pool
+                    .rebind_fence(WriteFence::new("successor", 2));
+            }
+            _ => {}
         }
-        assign.before_dispatch(agent_run_id).await?;
+        self.attempted_assignment.store(true, Ordering::Relaxed);
+        assign.before_dispatch(agent_run_id, child_id).await?;
         self.dispatched.fetch_add(1, Ordering::SeqCst);
 
         let identity = ReviewerIdentity {
@@ -180,6 +195,7 @@ async fn native_reviewer_requires_the_configured_enabled_definition() -> Result<
         fixture: &fixture,
         service: &service,
         outcome: Outcome::Submitted,
+        attempted_assignment: AtomicBool::new(false),
         dispatched: AtomicUsize::new(0),
     };
 
@@ -200,6 +216,7 @@ async fn native_reviewer_requires_the_configured_enabled_definition() -> Result<
             matches!(result, Err(ref error) if error.to_string().contains(expected)),
             "expected {expected:?}"
         );
+        assert!(!spawn.attempted_assignment.load(Ordering::Relaxed));
         assert_eq!(spawn.dispatched.load(Ordering::SeqCst), 0);
         assert!(fixture.rows(RUN).await?["run"]["actions"]["reviewer_agent_run_id"].is_null());
     }
@@ -230,6 +247,7 @@ async fn native_reviewer_distinguishes_launch_run_timeout_and_report_failures() 
             fixture: &fixture,
             service: &service,
             outcome,
+            attempted_assignment: AtomicBool::new(false),
             dispatched: AtomicUsize::new(0),
         };
         let result = review(&reviewer(&spawn, Some(DEFINITION))?).await;
@@ -257,16 +275,22 @@ async fn native_reviewer_assigns_before_dispatch_and_prefers_the_durable_submiss
         fixture.client.execute(
             "INSERT INTO feedback_review_runs (id, status, rows_considered, observations, actions)
              VALUES ($1, 'running', 1, $2, $3)",
-            &[&RETRY, &json!([{"id": "another-run"}]), &json!({"reviewer_agent_run_id": Uuid::new_v4()})],
+            &[&RETRY, &json!([{"id": "another-run"}]), &json!({"reviewer_agent_run_id": Uuid::from_u128(19582)})],
         ).await?;
         assert!(service.get_run(RETRY).await?.is_some());
         let spawn = Spawn {
             fixture: &fixture,
             service: &service,
             outcome,
+            attempted_assignment: AtomicBool::new(false),
             dispatched: AtomicUsize::new(0),
         };
-        let answer = review(&reviewer(&spawn, Some(DEFINITION))?).await?;
+        let result = review(&reviewer(&spawn, Some(DEFINITION))?).await;
+        assert!(
+            result.is_ok(),
+            "expected durable submission for {outcome:?}"
+        );
+        let answer = result?;
         assert_eq!(spawn.dispatched.load(Ordering::SeqCst), 1);
         assert_eq!(answer.agent_run_id, Some(Uuid::parse_str(REVIEWER)?));
         assert_eq!(answer.findings, findings()?);
@@ -276,7 +300,24 @@ async fn native_reviewer_assigns_before_dispatch_and_prefers_the_durable_submiss
 }
 
 #[tokio::test]
-async fn native_reviewer_refuses_dispatch_after_the_assignment_lease_is_replaced() -> Result<()> {
+async fn native_reviewer_refuses_an_assignment_to_the_wrong_child() -> Result<()> {
+    assert!(lease_valid_after_assignment_refusal(Outcome::WrongChild).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_reviewer_refuses_dispatch_after_assignment_lease_loss() -> Result<()> {
+    assert!(!lease_valid_after_assignment_refusal(Outcome::LostLease).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_reviewer_refuses_dispatch_after_assignment_lease_replacement() -> Result<()> {
+    assert!(!lease_valid_after_assignment_refusal(Outcome::ReplacedLease).await?);
+    Ok(())
+}
+
+async fn lease_valid_after_assignment_refusal(outcome: Outcome) -> Result<bool> {
     let fixture = Fixture::open()
         .await?
         .context("isolated feedback hub required")?;
@@ -289,14 +330,18 @@ async fn native_reviewer_refuses_dispatch_after_the_assignment_lease_is_replaced
     let spawn = Spawn {
         fixture: &fixture,
         service: &service,
-        outcome: Outcome::ReplacedLease,
+        outcome,
+        attempted_assignment: AtomicBool::new(false),
         dispatched: AtomicUsize::new(0),
     };
     let result = review(&reviewer(&spawn, Some(DEFINITION))?).await;
+    assert!(
+        spawn.attempted_assignment.load(Ordering::Relaxed),
+        "the spawn must reach the assignment callback for {outcome:?}"
+    );
     assert!(result.is_err());
     assert_eq!(spawn.dispatched.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.rows(RUN).await?, before);
     assert!(!fixture.report_path(false).exists());
-    assert!(captured.write_fence_for(&fixture.pool).is_err());
-    Ok(())
+    Ok(captured.write_fence_for(&fixture.pool).is_ok())
 }
