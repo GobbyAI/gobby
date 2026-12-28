@@ -75,7 +75,7 @@ impl Selection {
     }
 }
 
-async fn definition(
+pub(super) async fn definition(
     tx: &Transaction<'_>,
     name: &str,
     project: Option<Uuid>,

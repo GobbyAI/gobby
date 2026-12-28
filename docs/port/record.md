@@ -11690,7 +11690,10 @@ Native related-memory lookup requires the resolved dispatch project to match the
 
 ### #27435 Relaunch transitions of parked runs (dormant)
 
-- `crates/gagents/src/runs/relaunch.rs` ports the refusal, finalization, prepared rollback and failure count of `src/gobby/storage/agent_resume.py`, the relaunch half that D78 gives to AG-WAIT. The waiter registration of that file is already native in the wait tool (`crates/gdaemon/src/agent_tools/wait/agent.rs`). Nothing launches a run and no production caller is bound.
+- `crates/gagents/src/runs/relaunch.rs` ports the refusal, finalization, prepared rollback and failure count of `src/gobby/storage/agent_resume.py`, the relaunch half that D78 gives to AG-WAIT. The waiter registration of that file is already native in the wait tool (`crates/gdaemon/src/agent_tools/wait/agent.rs`). `crates/gdaemon/src/agent_spawn/relaunch.rs` and `relaunch/plan.rs` port `resume_executor.py` on top of it. No production caller is bound before the cutover (D78).
+- **Failed successors, a difference from Python:** a successor that never ran, or whose process is proved dead before the hand-off, is parked. It carries the failure count and the original parked time, so the limit of three attempts and the 24-hour window hold across successors.
+- **Unconfirmed prompt:** the new process is stopped and the successor is parked. Text that an operator typed in that terminal is lost.
+- **Model endpoints:** a parked run on a model endpoint is refused with `resume_endpoint_unavailable` until the native endpoint launch is connected.
 - **Rollback and waiters, a difference from Python:** sessions waiting on the deleted successor move back to the original. Python leaves them on the deleted run, where nobody answers them.
 - **Rollback and credentials, a difference from Python:** a successor with an unrevoked credential keeps its row, and the caller revokes and retries. Python deletes the run and leaves the credential valid.
 - **Rollback and remote stops, a difference from Python:** a successor whose remote stop is still held keeps its row. Python deletes it.
