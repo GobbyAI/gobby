@@ -538,7 +538,7 @@ impl gobby_daemon::hold_open_interactions::ConversationLookup for PendingFrame {
         None
     }
 
-    fn permits(&self, _: gobby_core::family::websocket::WsConnectionId, _: uuid::Uuid) -> bool {
+    fn knows(&self, _: gobby_core::family::websocket::WsConnectionId) -> bool {
         true
     }
 }
