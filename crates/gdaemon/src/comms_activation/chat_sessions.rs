@@ -63,7 +63,7 @@ struct Conversation {
 struct ChatSlot {
     open: Option<WebChat>,
     /// An unsaved Plan on reset restricts the first successful successor turn.
-    plan_required_in: Option<Uuid>,
+    require_plan: bool,
 }
 
 /// A stored `web_chat` session. Its id is also the runtime's conversation.
@@ -164,15 +164,6 @@ impl ChatSessionBackend {
             {
                 return Ok(Some(NOT_RESET.into()));
             }
-            if slot
-                .plan_required_in
-                .is_some_and(|required| required != project)
-            {
-                return Ok(Some(
-                    "The pending Plan must run in its original project before switching projects."
-                        .into(),
-                ));
-            }
             let (chat, binding) = match slot.open {
                 Some(chat) => (chat, self.binding(chat, &context)),
                 None => match self.store(project, &context).await {
@@ -189,7 +180,7 @@ impl ChatSessionBackend {
                 conversation: Arc::clone(&conversation),
                 transport: Arc::clone(&transport),
             };
-            (chat, binding, slot.plan_required_in.is_some(), ongoing)
+            (chat, binding, slot.require_plan, ongoing)
         };
         let mode = if require_plan {
             "plan"
@@ -216,7 +207,7 @@ impl ChatSessionBackend {
                         .as_ref()
                         .is_some_and(|running| Arc::ptr_eq(&running.transport, &transport))
                 {
-                    slot.plan_required_in = None;
+                    slot.require_plan = false;
                 }
                 Ok(None)
             }
@@ -342,17 +333,13 @@ impl ChatSessionBackend {
             running.transport.stop();
         }
         let mut ended = reset().await;
-        if matches!(ended, Ok(CallerReset::ResetWithUnsavedPlan)) {
-            slot.plan_required_in = Some(chat.project);
-        }
+        slot.require_plan |= matches!(ended, Ok(CallerReset::ResetWithUnsavedPlan));
         if let Some(running) = running {
             // The reset stops a launched turn. One that was not launched yet hears the signal, and
             // the second reset ends what it may have launched in between.
             let stopped = running.stop(self.stop_limit()).await;
             let after_stop = reset().await;
-            if matches!(after_stop, Ok(CallerReset::ResetWithUnsavedPlan)) {
-                slot.plan_required_in = Some(chat.project);
-            }
+            slot.require_plan |= matches!(after_stop, Ok(CallerReset::ResetWithUnsavedPlan));
             ended = ended.and(after_stop);
             if !stopped {
                 ended = Err("its turn goes on".into());
