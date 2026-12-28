@@ -222,7 +222,7 @@ fn discovery_search_uses_the_project_of_cwd_and_rechecks_returned_scope() -> any
                              "description": "Inspect a project", "similarity": 0.8123}]
             }))
         );
-        let searches = vectors.searches.lock().expect("observed searches");
+        let searches = std::mem::take(&mut *vectors.searches.lock().expect("observed searches"));
         assert_eq!(searches.len(), 1);
         assert_eq!(searches[0]["vector"], json!([1.0, 0.0, 0.0]));
         assert_eq!(searches[0]["limit"], 8);
@@ -238,7 +238,6 @@ fn discovery_search_uses_the_project_of_cwd_and_rechecks_returned_scope() -> any
         assert!(ids.contains(&json!(LOCAL)));
         assert!(!ids.contains(&json!(SHADOWED)));
         assert!(!ids.contains(&json!(FOREIGN)));
-        drop(searches);
 
         // As in Python, the agent's cwd chooses the project.
         let other = checkout(OTHER_PROJECT)?;

@@ -154,7 +154,7 @@ fn embedded(server: &str) -> Reply {
 }
 
 #[test]
-fn embed_takes_the_project_of_cwd_and_an_agents_own_without_it() -> anyhow::Result<()> {
+fn embed_takes_the_project_of_cwd_and_refuses_an_agent() -> anyhow::Result<()> {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         catalog(&hub).await?;
@@ -163,23 +163,20 @@ fn embed_takes_the_project_of_cwd_and_an_agents_own_without_it() -> anyhow::Resu
         let (_vectors, store, context) = world(&hub).await?;
         let fixture = Fixture::new(&hub).await;
         let active = fixture.discovery_door_with_context(Some(context));
-        let other = checkout(OTHER_PROJECT)?;
-        let elsewhere = json!({"cwd": other.path()});
+        let (here, other) = (checkout(CALLER_PROJECT)?, checkout(OTHER_PROJECT)?);
+        let here = Req::post(EMBED, &json!({"cwd": here.path()}));
+        let elsewhere = Req::post(EMBED, &json!({"cwd": other.path()}));
 
-        let forged = Req::post(EMBED, &json!({})).set("authorization", &agent_bearer(&FORGING_KEY));
-        assert_eq!(send(&active, &forged).await.status, 401);
+        // As in Python, the route is outside an agent's capability matrix.
+        let agent = send(&active, &Req::post(EMBED, &json!({})).agent()).await;
+        assert_eq!(agent.status, 401, "{agent:?}");
+        assert_eq!(agent.body["code"], "route_not_permitted", "{agent:?}");
         assert!(store.tools().is_empty());
 
-        let own = send(&active, &Req::post(EMBED, &json!({})).agent()).await;
-        assert_eq!(own, embedded("shared"));
+        assert_eq!(send(&active, &here).await, embedded("shared"));
         assert_eq!(store.tools(), ["inspect"]);
-
-        // As in Python, cwd chooses the project for every caller.
-        let agent = send(&active, &Req::post(EMBED, &elsewhere).agent()).await;
-        assert_eq!(agent, embedded("private"));
+        assert_eq!(send(&active, &elsewhere).await, embedded("private"));
         assert_eq!(store.tools().len(), 2);
-        let operator = send(&active, &Req::post(EMBED, &elsewhere)).await;
-        assert_eq!(operator, embedded("private"));
         assert!(fixture.log.relays().is_empty());
         Ok(())
     })
@@ -193,7 +190,8 @@ fn embed_tells_an_empty_project_from_an_unavailable_service() -> anyhow::Result<
         let (_vectors, store, context) = world(&hub).await?;
         let fixture = Fixture::new(&hub).await;
         let active = fixture.discovery_door_with_context(Some(context));
-        let request = Req::post(EMBED, &json!({})).agent();
+        let here = checkout(CALLER_PROJECT)?;
+        let request = Req::post(EMBED, &json!({"cwd": here.path()}));
 
         assert_eq!(
             send(&active, &request).await,
@@ -232,7 +230,8 @@ fn embed_reports_a_refused_tool_without_the_service_detail() -> anyhow::Result<(
         let active = fixture.discovery_door_with_context(Some(context));
         *store.refusal.lock().expect("the refusal") = Some("synthetic-upstream-detail");
 
-        let refused = send(&active, &Req::post(EMBED, &json!({})).agent()).await;
+        let here = checkout(CALLER_PROJECT)?;
+        let refused = send(&active, &Req::post(EMBED, &json!({"cwd": here.path()}))).await;
         // The whole answer is compared, so the service's own text cannot be in it.
         assert_eq!(
             refused,
