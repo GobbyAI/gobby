@@ -10,6 +10,7 @@ use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::{AdapterExecution, AdmittedDelivery};
+use gobby_ingress::encodes_denial;
 use gobby_ingress::envelope::Envelope;
 use gobby_workflows::engine::driver::{
     AdmissionRelease, DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
@@ -98,25 +99,70 @@ impl RuleDriver for Auditing {
     }
 }
 
+fn before_tool() -> AdmittedDelivery {
+    AdmittedDelivery {
+        envelope: Envelope {
+            hook_type: "pre-tool-use".into(),
+            source: "claude".into(),
+            input_data: json!({
+                "session_id": EXTERNAL,
+                "project_id": PROJECT.to_string(),
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Read",
+                "tool_input": {"file_path": "README.md"},
+            }),
+            critical: false,
+            enqueued_at: None,
+            response_capability: json!(1),
+        },
+        admitted_header: None,
+        live_decision_id: None,
+        platform_session_id: Some(SESSION.to_string()),
+        verified_agent: None,
+        key_machine: None,
+        agent_run: false,
+        replayed: false,
+        interaction_authority: None,
+        peer: None,
+        scope: EpochScope::Local,
+        hub: Some(HUB),
+        deadline: Instant::now() + Duration::from_secs(15),
+        admission: Box::new(NoAdmission),
+    }
+}
+
 /// The audit of a command a hook left running ends within the hook's write limit too, although
-/// the hook itself is long done.
+/// the hook itself is long done. Before that, while its session is not visible yet, the same call
+/// is denied and reaches no rule.
 #[test]
 fn a_held_audit_of_a_background_command_ends() -> anyhow::Result<()> {
-    let mut holder = None;
+    let holder = Mutex::new(None);
     let prepare = |url: &str| {
         let mut client = connect_readwrite_without_grant(url)?;
         client.batch_execute(&format!(
-            "INSERT INTO users (id, email, name, password_hash)
+            "BEGIN;
+             INSERT INTO users (id, email, name, password_hash)
              VALUES ('{HUB}', 'fixture@example.test', 'Fixture', 'unused');
              INSERT INTO machines (id, owner_user_id) VALUES ('{HUB}', '{HUB}');
              INSERT INTO projects (id, name) VALUES ('{PROJECT}', 'fixture');
              INSERT INTO sessions (id, external_id, machine_id, source, project_id)
-             VALUES ('{SESSION}', '{EXTERNAL}', '{HUB}', 'claude', '{PROJECT}');
-             BEGIN;
-             LOCK TABLE workflow_audit_log IN SHARE MODE"
+             VALUES ('{SESSION}', '{EXTERNAL}', '{HUB}', 'claude', '{PROJECT}')"
         ))?;
-        holder = Some(client);
+        *holder.lock().unwrap() = Some(client);
         Ok(())
+    };
+    // The client blocks on a runtime of its own, so it cannot run on the test's thread.
+    let store_session_and_hold_audit = || {
+        std::thread::scope(|scope| {
+            let stored = scope.spawn(|| -> anyhow::Result<()> {
+                let mut holder = holder.lock().unwrap();
+                let client = holder.as_mut().context("the holder")?;
+                client.batch_execute("COMMIT")?;
+                client.batch_execute("BEGIN; LOCK TABLE workflow_audit_log IN SHARE MODE")?;
+                Ok(())
+            });
+            stored.join().map_err(|_| anyhow!("the holder panicked"))?
+        })
     };
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     with_hook_database_on_prepared(&mut runtime, prepare, async |pool| {
@@ -131,11 +177,12 @@ fn a_held_audit_of_a_background_command_ends() -> anyhow::Result<()> {
         let (done, audited) = oneshot::channel();
         let publisher = || Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
         let mut extensions = Extensions::new();
+        let driver = Arc::new(Auditing {
+            host,
+            done: Mutex::new(Some(done)),
+        });
         extensions.insert(RulePass {
-            driver: Arc::new(Auditing {
-                host,
-                done: Mutex::new(Some(done)),
-            }),
+            driver: driver.clone(),
             tools: Arc::new(NativeToolsSlot::default()),
             activation: Arc::new(UnboundActivation),
         });
@@ -164,37 +211,25 @@ fn a_held_audit_of_a_background_command_ends() -> anyhow::Result<()> {
             startup: None,
             extensions,
         }));
-        door.execute(AdmittedDelivery {
-            envelope: Envelope {
-                hook_type: "pre-tool-use".into(),
-                source: "claude".into(),
-                input_data: json!({
-                    "session_id": EXTERNAL,
-                    "project_id": PROJECT.to_string(),
-                    "hook_event_name": "PreToolUse",
-                    "tool_name": "Read",
-                    "tool_input": {"file_path": "README.md"},
-                }),
-                critical: false,
-                enqueued_at: None,
-                response_capability: json!(1),
-            },
-            admitted_header: None,
-            live_decision_id: None,
-            platform_session_id: Some(SESSION.to_string()),
-            verified_agent: None,
-            key_machine: None,
-            agent_run: false,
-            replayed: false,
-            interaction_authority: None,
-            peer: None,
-            scope: EpochScope::Local,
-            hub: Some(HUB),
-            deadline: Instant::now() + Duration::from_secs(15),
-            admission: Box::new(NoAdmission),
-        })
-        .await
-        .map_err(|error| anyhow!("guard: the hook was refused: {error:?}"))?;
+        let ruled = || driver.done.lock().unwrap().is_none();
+        let unseen = door
+            .execute(before_tool())
+            .await
+            .map_err(|error| anyhow!("the call without a visible session failed: {error:?}"))?;
+        let unseen = unseen.response;
+        assert!(encodes_denial(&unseen), "the tool could run: {unseen:?}");
+        assert!(!ruled(), "a rule ran without a visible session");
+
+        store_session_and_hold_audit()?;
+        let answer = door
+            .execute(before_tool())
+            .await
+            .map_err(|error| anyhow!("guard: the hook was refused: {error:?}"))?;
+        anyhow::ensure!(
+            ruled(),
+            "guard: the hook never reached the rule driver: {:?}",
+            answer.response
+        );
         tokio::time::timeout(UNLIMITED, audited)
             .await
             .context("the audit waits on the held lock without a limit")?

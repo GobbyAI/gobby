@@ -93,6 +93,13 @@ fn parts<D>(driver: &Arc<D>) -> Parts<D> {
     }
 }
 
+fn unhurried<D>(driver: &Arc<D>) -> Parts<D> {
+    Parts {
+        config: default_config(),
+        ..Parts::with(driver)
+    }
+}
+
 fn recorded(hub: &Hub, reply: fn() -> Result<DriverOutcome, DriverError>) -> HookExecution {
     binding(hub, parts(&Recorder::new(reply)))
 }
@@ -247,14 +254,33 @@ fn a_denial_stands_while_its_context_queue_is_held() -> Result<()> {
     Ok(())
 }
 
-/// An ask that rewrites its tool's input and carries context no page can hold.
-fn asks_rewritten() -> Result<DriverOutcome, DriverError> {
-    let mut outcome = carrying(staging(), two_pages())?;
-    outcome.response = HookResponse {
-        context: outcome.response.context,
-        ..rewritten()
-    };
-    Ok(outcome)
+/// A pass that asks, rewrites its tool's input and carries two pages of context. It leaves the
+/// session's queue of further pages unreadable, so that context cannot go out.
+struct AsksRewritten(Arc<Pool>);
+
+impl RuleDriver for AsksRewritten {
+    fn evaluate<'a>(
+        &'a self,
+        _: DriverInput<'a>,
+    ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
+        Box::pin(async move {
+            let renamed: Result<(), TransactionError> = self
+                .0
+                .transaction(None, async |txn| txn.batch_execute(NO_VARIABLES).await)
+                .await;
+            renamed.expect("the queue becomes unreadable");
+            let mut outcome = carrying(staging(), two_pages())?;
+            outcome.response = HookResponse {
+                context: outcome.response.context,
+                ..rewritten()
+            };
+            Ok(outcome)
+        })
+    }
+
+    fn outcome_snapshot(&self) -> OutcomeSnapshot {
+        OutcomeSnapshot::new()
+    }
 }
 
 fn rewritten() -> HookResponse {
@@ -276,7 +302,8 @@ fn context_that_cannot_go_out_leaves_the_rest_of_an_ask() -> Result<()> {
         Parts {
             config: config(),
             interactions: Some(Arc::new(Scripted::default())),
-            ..with_receipts(&Recorder::new(asks_rewritten), &receipts)
+            receipts: Some(receipts.clone()),
+            ..Parts::with(&Arc::new(AsksRewritten(Arc::clone(&claimed.hub.pool))))
         },
     );
     let delivery = read(&claimed, BEFORE_TOOL);
@@ -318,19 +345,23 @@ impl AdapterExecution for FromAgent {
     }
 }
 
-/// Whether a write to `hook_receipt_effects` waits for its table within `DEFAULT_LIMIT`.
-fn a_receipt_write_waits(url: &str) -> Result<bool> {
+/// The lock requests of a write to `hook_receipt_effects`, of one to `workflow_audit_log`, and of
+/// an update that `Held::updates` holds, as conditions on `pg_locks`.
+const RECEIPT_WRITE: &str =
+    "relation = 'hook_receipt_effects'::regclass AND mode = 'RowExclusiveLock'";
+const AUDIT_WRITE: &str = "relation = 'workflow_audit_log'::regclass AND mode = 'RowExclusiveLock'";
+const HELD_UPDATE: &str = "locktype = 'advisory' AND mode = 'ShareLock'";
+
+/// Whether a `lock` request of this database waits within `DEFAULT_LIMIT`.
+fn waits(url: &str, lock: &str) -> Result<bool> {
+    let waiting = format!(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE {lock} AND NOT granted
+           AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))"
+    );
     let mut client = connect_readwrite_without_grant(url)?;
     let started = Instant::now();
     while started.elapsed() < DEFAULT_LIMIT {
-        let waits: bool = client
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_locks
-                 WHERE relation = 'hook_receipt_effects'::regclass
-                   AND mode = 'RowExclusiveLock' AND NOT granted)",
-                &[],
-            )?
-            .try_get(0)?;
+        let waits: bool = client.query_one(&waiting, &[])?.try_get(0)?;
         if waits {
             return Ok(true);
         }
@@ -465,7 +496,7 @@ fn an_allowed_tool_without_its_receipt_refuses_and_still_owes_its_mail() -> Resu
     let held = Held::on(&hub, RECEIPT_WRITES)?;
     let url = hub.database.url();
     let (waited, called) = thread::scope(|scope| {
-        let waited = scope.spawn(|| a_receipt_write_waits(url));
+        let waited = scope.spawn(|| waits(url, RECEIPT_WRITE));
         let called = call_through(&unhurried, "4f1a7d93-6eb5-4bc2-9354-7a9f1b6b8ca5");
         (waited.join(), called)
     });
@@ -600,15 +631,16 @@ fn a_held_save_after_the_decision_keeps_only_a_block() -> Result<()> {
 fn a_blocking_rule_with_a_held_audit_still_refuses() -> Result<()> {
     let ran = both(|claimed, hook| {
         store_rule(claimed, hook, &[json!({"type": "block", "reason": REASON})])?;
-        let door = installed(&claimed.hub)?;
+        let pass = installed_pass(&claimed.hub, default_config())?;
+        let door = binding(&claimed.hub, unhurried(&pass));
         let held = Held::new(claimed, AUDIT)?;
-        let delivery = read(claimed, hook);
-        let answer = block_on(async { Ok(answered(&door, &delivery).await) })?;
-        held.release()?;
-        if let Some(Ok(outcome)) = &answer {
-            let text = json!(outcome.response).to_string();
-            ensure!(text.contains(REASON), "the rule's reason was lost: {text}");
-        }
+        let delivery = || read(claimed, hook);
+        let answer = answered_while_waiting(&door, &claimed.hub, held, AUDIT_WRITE, delivery)?;
+        let Some(Ok(outcome)) = &answer else {
+            anyhow::bail!("the refusal was lost: {answer:?}");
+        };
+        let text = json!(outcome.response).to_string();
+        ensure!(text.contains(REASON), "the rule's reason was lost: {text}");
         Ok(runs(answer.as_ref()))
     })?;
     assert_eq!(ran, REFUSED);
@@ -633,6 +665,32 @@ fn answered_while(
     Ok(answer)
 }
 
+/// The same at the default limits, for a row whose hook does ordinary work before the held step:
+/// at `LIMIT` a slow machine cuts it off earlier. The proof is `lock`, seen waiting in `pg_locks`.
+fn answered_while_waiting(
+    door: &HookExecution,
+    hub: &Hub,
+    held: Held,
+    lock: &str,
+    delivery: impl FnOnce() -> Delivery,
+) -> Result<Option<Answer>> {
+    let url = hub.database.url();
+    let (waited, answer) = thread::scope(|scope| {
+        let waited = scope.spawn(|| waits(url, lock));
+        let delivery = delivery().deadline(Instant::now() + DEFAULT_LIMIT);
+        let answer = block_on(async { Ok(answered(door, &delivery).await) });
+        (waited.join(), answer)
+    });
+    held.release()?;
+    let answer = answer?;
+    let waited = waited.map_err(|_| anyhow!("the observer panicked"))??;
+    ensure!(
+        waited,
+        "guard: the hook never reached the held step: {answer:?}"
+    );
+    Ok(answer)
+}
+
 /// RED: the handler refuses an edit, and the refusal waits for its held cleanup until the client
 /// has given up. What the cut cleanup leaves blocks neither the session's next try nor another
 /// session's edit of the file.
@@ -643,7 +701,7 @@ fn a_refusal_is_not_lost_to_its_cleanup_and_leaves_the_file_free() -> Result<()>
         .hub
         .session(NEIGHBOR, NEIGHBOR_EXTERNAL, HUB, "claude", PROJECT)?;
     other_task_edits(&claimed, "held.rs")?;
-    let door = recorded(&claimed.hub, allow);
+    let door = binding(&claimed.hub, unhurried(&Recorder::new(allow)));
     let write = |call: &str| {
         let input = edit(&claimed, "held.rs");
         body(&claimed, BEFORE_TOOL, "Edit", input, call)
@@ -651,9 +709,10 @@ fn a_refusal_is_not_lost_to_its_cleanup_and_leaves_the_file_free() -> Result<()>
     // The first write that finds the call's binding stored is the cleanup's.
     let bound = format!("OLD.variables::text LIKE '%claude:{CALL}%'");
     let held = Held::updates(&claimed.hub, "session_variables", &bound)?;
-    let answer = answered_while(&door, held, || gate(BEFORE_TOOL, write(CALL)))?;
+    let refused = || gate(BEFORE_TOOL, write(CALL));
+    let answer = answered_while_waiting(&door, &claimed.hub, held, HELD_UPDATE, refused)?;
     let Some(Ok(outcome)) = answer else {
-        panic!("the refusal was lost to its cleanup");
+        panic!("the refusal was lost to its cleanup: {answer:?}");
     };
     let text = json!(outcome.response).to_string();
     assert!(text.contains("are live-attributed to #2"), "{text}");
@@ -752,11 +811,12 @@ fn a_failed_binding_start_refuses() -> Result<()> {
 }
 
 /// How fast the database fails decides nothing: an edit whose reservation fails at once is refused
-/// as well, because nothing compared its path with the files of the session's other tasks.
+/// as well, because nothing compared its path with the files of the session's other tasks. Nothing
+/// is held here, so both calls get the default limits.
 #[test]
 fn a_reservation_that_fails_at_once_refuses() -> Result<()> {
     let claimed = Claimed::new("claude")?;
-    let door = recorded(&claimed.hub, allow);
+    let door = binding(&claimed.hub, unhurried(&Recorder::new(allow)));
     let mut admin = connect_readwrite_without_grant(claimed.hub.database.url())?;
     admin.batch_execute(&format!(
         "CREATE FUNCTION fail_reservation() RETURNS trigger LANGUAGE plpgsql AS
@@ -771,12 +831,13 @@ fn a_reservation_that_fails_at_once_refuses() -> Result<()> {
             BEFORE_TOOL,
             body(&claimed, BEFORE_TOOL, "Edit", input, call),
         )
+        .deadline(Instant::now() + DEFAULT_LIMIT)
     };
     let started = Instant::now();
     let ran = block_on(async { Ok(lets_run(&door, &write(CALL)).await) })?;
     let took = started.elapsed();
     ensure!(
-        took < LIMIT - RESERVE,
+        took < DEFAULT_LIMIT - DEFAULT_RESERVE,
         "guard: the hook reached its cutoff: {took:?}"
     );
     assert!(!ran, "the edit ran without its reservation");
