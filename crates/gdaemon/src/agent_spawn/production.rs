@@ -356,7 +356,7 @@ impl SpawnIo for HostIo {
                     prepare(&home, &context, &payload.run_id, &payload, &cwd).ok()?;
                 env.extend(runtime.env);
                 let cwd = cwd.into_os_string().into_string().ok()?;
-                Some(LaunchPlan { argv, env, cwd })
+                Some(LaunchPlan::new(argv, env, cwd))
             })
             .await
             .ok()
