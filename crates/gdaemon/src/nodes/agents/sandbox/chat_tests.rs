@@ -129,7 +129,7 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         "postgresql://fixture@127.0.0.1:1/fixture",
         PoolSettings {
             max_size: 2,
-            application_name: "claude-srt-fixture".into(),
+            application_name: "gobby-gdaemon-claude-srt-fixture".into(),
             acquire_timeout: Duration::from_secs(5),
         },
     )?);
