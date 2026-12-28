@@ -62,7 +62,7 @@ async fn read_stats(project: Option<&str>) -> anyhow::Result<Option<LedgerStats>
     let pool = Pool::build(
         &url,
         PoolSettings {
-            max_size: 1,
+            max_size: 2,
             application_name: "gobby-gdaemon-token-ledger-stats".into(),
             acquire_timeout: Duration::from_secs(10),
         },
