@@ -106,7 +106,10 @@ pub async fn capture_cold(
 ) -> io::Result<(Vec<ArtifactRecord>, Map<String, Value>)> {
     validate_inputs(volumes, image)?;
     if services.limits.stop_grace_seconds == 0 || services.limits.restart_health_seconds == 0 {
-        return Err(invalid("cold volume service limits must be positive"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cold volume service limits must be positive",
+        ));
     }
     if volumes.is_empty() {
         return capture(docker, environment, root, volumes, image, cancel).await;
