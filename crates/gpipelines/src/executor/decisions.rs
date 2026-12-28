@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use super::approvals::approve_with_launcher;
 use super::context::truthy;
 use super::{ExecError, ExecuteRequest, Executor, pipeline_name, reject_step};
-use crate::executions::{ExecutionStatus, PipelineExecution};
+use crate::executions::{ExecutionStatus, ExecutionStore, PipelineExecution};
 use crate::model;
 
 /// What consuming an approval leaves to do.
