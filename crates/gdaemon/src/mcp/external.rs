@@ -514,8 +514,10 @@ fn discovery_fallback_only_accepts_a_confirmed_connection_failure() {
         assert!(!failure.connect_failed, "{failure:?}");
         assert_eq!(failure.reply(&call)["fallback_suggestions"], json!([]));
     }
-    assert!(!FENCED.connect_failed);
-    assert!(!PREPARE_TIMEOUT.connect_failed);
+    const {
+        assert!(!FENCED.connect_failed);
+        assert!(!PREPARE_TIMEOUT.connect_failed);
+    }
 }
 
 fn redact(value: &mut Value, secrets: &[String]) {
