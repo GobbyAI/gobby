@@ -370,6 +370,16 @@ impl SpawnHost {
                     &[&run, &terminal],
                 )
                 .await?;
+                if prompt.is_some() {
+                    // Before the process exists, so none is handed over without its prompt.
+                    tx.execute(
+                        "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json
+                             || '{\"native_spawn_phase\":\"prompt\"}'::jsonb
+                         WHERE id = $1",
+                        &[&run],
+                    )
+                    .await?;
+                }
                 Ok::<_, anyhow::Error>(())
             },
         )
@@ -770,21 +780,20 @@ impl SpawnHost {
         if phase == "prepared" {
             return self.take_back(successor.relaunch).await;
         }
-        if prompt {
+        match self.successor_health(&successor).await {
+            TerminalHealth::Dead { .. } => {}
             // Nothing tells whether its prompt was submitted.
-            if !self.stop(&successor).await {
-                return false;
-            }
-        } else {
-            match self.successor_health(&successor).await {
-                TerminalHealth::Live => {
-                    let message = format!("Reconnected agent run {run} after daemon restart.");
-                    return self.record_start(&successor, &phase, None, false).await
-                        && self.hand_over(&successor, "reconnected", &message).await;
+            _ if prompt => {
+                if !self.stop(&successor).await {
+                    return false;
                 }
-                TerminalHealth::Uncertain => return false,
-                TerminalHealth::Dead { .. } => {}
             }
+            TerminalHealth::Live => {
+                let message = format!("Reconnected agent run {run} after daemon restart.");
+                return self.record_start(&successor, &phase, None, false).await
+                    && self.hand_over(&successor, "reconnected", &message).await;
+            }
+            TerminalHealth::Uncertain => return false,
         }
         if !self.bury(&successor).await {
             return false;

@@ -2103,6 +2103,8 @@ struct RelaunchIo {
     host: Arc<NativeAttentionHost>,
     pane: Arc<Pane>,
     prompt: std::path::PathBuf,
+    /// The first launch starts its process but its reply is lost, and no other is prepared.
+    lose_reply: bool,
     launched: StdMutex<Vec<LaunchIdentity>>,
     stopped: PromptStop,
     revoked: StdMutex<Vec<Uuid>>,
@@ -2144,6 +2146,12 @@ impl SpawnIo for RelaunchIo {
                 identity.run_id,
             );
             self.launched.lock().unwrap().push(identity.clone());
+            if self.lose_reply {
+                return LaunchReceipt {
+                    identity,
+                    outcome: LaunchOutcome::InDoubt,
+                };
+            }
             let reply = HubLaunchReply {
                 success: true,
                 run_id: identity.run_id.to_string(),
@@ -2168,7 +2176,11 @@ impl SpawnIo for RelaunchIo {
     }
 
     fn health(&self, _: Uuid, _: Uuid) -> BoxFut<'_, TerminalHealth> {
-        panic!("a direct relaunch knows the terminal it launched");
+        assert!(
+            self.lose_reply,
+            "a direct relaunch knows the terminal it launched"
+        );
+        Box::pin(async { TerminalHealth::Live })
     }
 
     fn prepare_hub<'a>(
@@ -2177,6 +2189,9 @@ impl SpawnIo for RelaunchIo {
         cwd: &'a str,
     ) -> BoxFut<'a, Option<LaunchPlan>> {
         Box::pin(async move {
+            if self.lose_reply && !self.launched.lock().unwrap().is_empty() {
+                return None;
+            }
             let mut plan = LaunchPlan::new(Vec::new(), Default::default(), cwd.to_owned());
             plan.prompt_path = Some(self.prompt.clone());
             Some(plan)
@@ -2201,13 +2216,12 @@ impl SpawnIo for RelaunchIo {
     }
 }
 
-#[tokio::test]
-async fn a_relaunch_with_an_unconfirmed_prompt_stops_its_process_and_parks_again() -> Result<()> {
-    let (rig, _lease) = launch_rig().await?;
+/// The child session, its parked run and the checkout that run needs.
+async fn parked_run(rig: &Rig) -> Result<(Uuid, Uuid, tempfile::TempDir)> {
     let pool = &rig.pane.pool;
     let (child, old_terminal) = rig.seat(940).await?;
     let (parent, _) = rig.seat(1940).await?;
-    claude(&rig, child).await?;
+    claude(rig, child).await?;
     let original = id(943);
     let workspace = tempfile::tempdir()?;
     let sandbox = Sandbox {
@@ -2269,19 +2283,91 @@ async fn a_relaunch_with_an_unconfirmed_prompt_stops_its_process_and_parks_again
         restart::reconcile(pool, LOCAL, &sink, Some(&[original]), &[]).await?,
         1
     );
+    Ok((child, original, workspace))
+}
 
-    let file = private_prompt(MULTILINE)?;
+fn relaunch_io(
+    rig: &Rig,
+    prompt: &std::path::Path,
+    lose_reply: bool,
+) -> Result<(Arc<RelaunchIo>, SpawnHost)> {
     let host = &rig.published.as_ref().context("published host")?.host;
     let io = Arc::new(RelaunchIo {
         host: Arc::clone(host),
         pane: Arc::clone(&rig.pane),
-        prompt: file.path().to_owned(),
+        prompt: prompt.to_owned(),
+        lose_reply,
         launched: StdMutex::default(),
         stopped: PromptStop::default(),
         revoked: StdMutex::default(),
     });
-    let spawn = SpawnHost::new(Arc::clone(pool), LOCAL, io.clone(), Duration::ZERO)?
-        .with_launch_attention(Some(Arc::clone(host)));
+    let spawn = SpawnHost::new(
+        Arc::clone(&rig.pane.pool),
+        LOCAL,
+        io.clone(),
+        Duration::ZERO,
+    )?
+    .with_launch_attention(Some(Arc::clone(host)));
+    Ok((io, spawn))
+}
+
+/// The daemon stops after the process started and before it recorded that.
+#[tokio::test]
+async fn a_live_relaunch_whose_prompt_was_never_sent_is_stopped_and_not_handed_over() -> Result<()>
+{
+    let (rig, _lease) = launch_rig().await?;
+    let pool = &rig.pane.pool;
+    let (child, original, _workspace) = parked_run(&rig).await?;
+    let file = private_prompt(MULTILINE)?;
+    let (io, spawn) = relaunch_io(&rig, file.path(), true)?;
+
+    let outcome = spawn.relaunch(original).await;
+
+    let launched = io.launched.lock().unwrap().clone();
+    let [successor] = launched.as_slice() else {
+        anyhow::bail!("expected one launch: {outcome:?}");
+    };
+    let run = successor.run_id;
+    let terminal = successor.terminal_id.context("successor terminal")?;
+    assert_eq!(outcome.ok(), Some(Relaunch::InDoubt { run }));
+
+    assert_eq!(spawn.settle_relaunches().await?, 1);
+
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT r.status, r.terminal_reason, t.state, t.attempt_generation,
+                    s.agent_run_id = r.id, r.resume_metadata_json ? 'native_spawn_phase',
+                    (SELECT count(*) FROM inter_session_messages
+                     WHERE from_session = $2 AND message_type = 'agent_recovery')
+             FROM agent_runs r JOIN terminals t ON t.id = r.terminal_id
+             JOIN sessions s ON s.id = r.child_session_id WHERE r.id = $1",
+            &[&run, &child],
+        )
+        .await?;
+    assert_eq!(
+        *io.stopped.0.lock().unwrap(),
+        [(run, terminal, row.get::<_, i32>(3))]
+    );
+    assert_eq!(row.get::<_, &str>(0), "cancelled");
+    assert_eq!(row.get::<_, Option<&str>>(1), Some("daemon_stop"));
+    assert_eq!(row.get::<_, &str>(2), "exited");
+    assert_eq!(row.get::<_, Option<bool>>(4), Some(true));
+    assert!(!row.get::<_, bool>(5));
+    assert_eq!(row.get::<_, i64>(6), 0, "nothing was handed over");
+    assert_eq!(io.launched.lock().unwrap().len(), 1);
+    assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relaunch_with_an_unconfirmed_prompt_stops_its_process_and_parks_again() -> Result<()> {
+    let (rig, _lease) = launch_rig().await?;
+    let pool = &rig.pane.pool;
+    let (child, original, _workspace) = parked_run(&rig).await?;
+    let file = private_prompt(MULTILINE)?;
+    let (io, spawn) = relaunch_io(&rig, file.path(), false)?;
     rig.pane.uncertain_paste.store(true, Ordering::SeqCst);
 
     let outcome = spawn.relaunch(original).await;
