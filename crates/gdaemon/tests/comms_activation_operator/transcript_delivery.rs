@@ -5,6 +5,8 @@ use gobby_comms::store::{self, MessageQuery};
 use serde_json::{Map, json};
 use uuid::Uuid;
 
+mod sender;
+
 use super::{
     Adapters, BuilderAdmission, CHAT, CommsActions, CommsActivation, ConfigEpoch,
     NativeCommsInputs, OperatorIoInputs, Rig, SecretStore, TelegramAdapter, TelegramLoopback,

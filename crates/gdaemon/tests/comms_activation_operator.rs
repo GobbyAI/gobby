@@ -1242,6 +1242,8 @@ struct TelegramRequests {
     calls: Vec<(String, Value)>,
     updates: VecDeque<Value>,
     rate_limit_next_send: bool,
+    rate_limit_after: Option<usize>,
+    lose_next_send_ack: bool,
     refuse_sends: bool,
     refuse_edits: bool,
 }
@@ -1300,20 +1302,37 @@ async fn telegram_request(
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let mut requests = requests.lock().unwrap();
     requests.calls.push((name.into(), body));
-    let result = match name {
-        "getMe" => json!({"id": 42, "username": "fixture_bot"}),
-        "getUpdates" => json!(requests.updates.drain(..).collect::<Vec<_>>()),
-        "sendMessage" if std::mem::take(&mut requests.rate_limit_next_send) => {
+    if name == "sendMessage" {
+        if std::mem::take(&mut requests.lose_next_send_ack) {
+            return axum::http::StatusCode::OK.into_response();
+        }
+        let retry_after = if std::mem::take(&mut requests.rate_limit_next_send) {
+            Some(0)
+        } else {
+            match requests.rate_limit_after.take() {
+                Some(0) => Some(30),
+                Some(remaining) => {
+                    requests.rate_limit_after = Some(remaining - 1);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(retry_after) = retry_after {
             return (
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
                 axum::Json(json!({
                     "ok": false,
                     "description": TOKEN,
-                    "parameters": {"retry_after": 0},
+                    "parameters": {"retry_after": retry_after},
                 })),
             )
                 .into_response();
         }
+    }
+    let result = match name {
+        "getMe" => json!({"id": 42, "username": "fixture_bot"}),
+        "getUpdates" => json!(requests.updates.drain(..).collect::<Vec<_>>()),
         "sendMessage" | "editMessageText"
             if (name == "sendMessage" && requests.refuse_sends)
                 || (name == "editMessageText" && requests.refuse_edits) =>
