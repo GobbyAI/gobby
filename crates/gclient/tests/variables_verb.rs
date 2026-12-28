@@ -97,6 +97,34 @@ async fn get_unknown_session_matches_recorded_cli() {
 }
 
 #[tokio::test]
+async fn set_matches_recorded_cli() {
+    replay(
+        "set",
+        Some((
+            SESSION,
+            "set",
+            json!({"name": "cli_v5a_written", "value": true}),
+            json!({"success": true, "value": true, "scope": "session"}),
+        )),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn set_unknown_session_matches_recorded_cli() {
+    replay(
+        "set_unknown_session",
+        Some((
+            MISSING,
+            "set",
+            json!({"name": "cli_v5a_flag", "value": true}),
+            json!({"success": false, "error": format!("Session '{MISSING}' not found")}),
+        )),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn get_uses_current_session_and_hides_server_error_body() {
     let arguments = ["variables", "get", "flag"].map(str::to_owned);
     let route = format!("/api/sessions/{SESSION}/variables/get");
