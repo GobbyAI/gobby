@@ -312,7 +312,7 @@ impl Owner {
                 self.store_secrets(tx, &after, &given, &names, SHARED_ON_UPDATE)
                     .await?;
                 if before.channel_type == "teams"
-                    && credentials::credential_keys("teams")
+                    && super::providers::credential_keys("teams")
                         .iter()
                         .any(|key| before.config_json.get(*key) != after.config_json.get(*key))
                 {
