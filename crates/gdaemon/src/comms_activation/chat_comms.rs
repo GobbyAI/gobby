@@ -39,12 +39,15 @@ impl NativeChatComms {
     /// Sends and stores a text for the conversation, and the thread, that `metadata` names.
     async fn deliver(
         &self,
-        channel: &str,
+        original: &ChannelConfig,
         content: &str,
         session: Option<Uuid>,
         mut metadata: Map<String, Value>,
     ) -> Result<(), PlatformError> {
-        let channel = self.active(channel)?;
+        let channel = self.active(&original.name)?;
+        if channel.config.id != original.id || channel.config.channel_type != original.channel_type {
+            return Err(PlatformError);
+        }
         let label = self
             .telegram
             .publisher()
@@ -82,7 +85,7 @@ impl ChatComms for NativeChatComms {
         session_id: Option<Uuid>,
         metadata: Map<String, Value>,
     ) -> BoxFut<'a, Result<(), PlatformError>> {
-        Box::pin(self.deliver(&channel.name, content, session_id, metadata))
+        Box::pin(self.deliver(channel, content, session_id, metadata))
     }
 
     fn send_typing<'a>(
@@ -121,21 +124,25 @@ impl ResponderComms for NativeChatComms {
 
     fn send<'a>(
         &'a self,
-        channel: &'a str,
-        conversation_id: &'a str,
-        session_id: Option<Uuid>,
+        context: &'a ResponderContext,
         content: &'a str,
     ) -> BoxFut<'a, Result<(), PlatformError>> {
         Box::pin(async move {
             let mut metadata = Map::new();
-            metadata.insert("platform_destination".into(), json!(conversation_id));
-            let id = self.active(channel)?.config.id;
-            if let Some(thread) =
-                session_id.and_then(|session| self.sender.tracked_thread(id, session))
-            {
+            metadata.insert(
+                "platform_destination".into(),
+                json!(context.conversation_id),
+            );
+            let session_id = context.message.session_id;
+            let thread = if context.channel.channel_type == "telegram" {
+                session_id.and_then(|session| self.sender.tracked_thread(context.channel.id, session))
+            } else {
+                context.message.platform_thread_id.clone()
+            };
+            if let Some(thread) = thread {
                 metadata.insert("thread_id".into(), json!(thread));
             }
-            self.deliver(channel, content, session_id, metadata).await
+            self.deliver(&context.channel, content, session_id, metadata).await
         })
     }
 

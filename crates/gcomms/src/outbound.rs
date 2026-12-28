@@ -115,7 +115,10 @@ pub fn thread_id(metadata: &Map<String, Value>, tracked: Option<&str>) -> Option
 pub fn agent_metadata(mut metadata: Map<String, Value>, attachment: bool) -> Map<String, Value> {
     metadata.retain(|key, _| match key.as_str() {
         "callback_ttl_seconds" => true,
-        "agent_channel_id" | "operator_pending" | "pending_question_id" => false,
+        "agent_channel_id"
+        | "operator_pending"
+        | "pending_question_id"
+        | crate::teams::TEAMS_REPLY_SERVICE_URL => false,
         "inline_keyboard" => !attachment,
         key => !key.starts_with("callback_") && !key.starts_with("transcript_"),
     });
@@ -190,8 +193,8 @@ pub async fn stored_channel_matches(
 ) -> Result<bool, StoreError> {
     let row = tx
         .query_opt(
-            "SELECT id FROM comms_channels WHERE name = $1 AND enabled",
-            &[&channel.name],
+            "SELECT id FROM comms_channels WHERE name = $1 AND channel_type = $2 AND enabled",
+            &[&channel.name, &channel.channel_type],
         )
         .await?;
     let id = row.map(|row| row.try_get::<_, Uuid>(0)).transpose()?;

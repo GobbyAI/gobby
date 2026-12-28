@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gobby_comms::responder::ResponderContext;
+use gobby_comms::teams::TEAMS_REPLY_SERVICE_URL;
 use gobby_core::admission::py_strip;
 use gobby_core::family::websocket::{WsFrame, WsSendRefused, WsSender};
 use gobby_core::route_family::BoxFut;
@@ -40,7 +41,7 @@ enum End {
 
 impl Turn {
     /// Takes one frame in. A turn ends once, before anything is sent for it.
-    fn take(&mut self, frame: &Value) -> Option<End> {
+    fn take(&mut self, frame: &Value, telegram: bool) -> Option<End> {
         if self.ended {
             return None;
         }
@@ -72,12 +73,16 @@ impl Turn {
                     return Some(End::Reply(text));
                 }
                 // Nobody here saw the wait, so its end is told.
-                self.waited.then(|| End::Error(String::new()))
+                (telegram && self.waited).then(|| End::Error(String::new()))
             }
             "error" => {
                 self.ended = true;
-                let text = frame["message"].as_str().unwrap_or_default();
-                Some(End::Error(text.to_owned()))
+                let text = if telegram {
+                    frame["message"].as_str().unwrap_or_default().to_owned()
+                } else {
+                    std::mem::take(&mut self.text)
+                };
+                Some(End::Error(text))
             }
             _ => None,
         }
@@ -116,11 +121,14 @@ impl ChatReplyTransport {
     }
 
     async fn finish(&self, end: End, session_id: Option<Uuid>) -> Result<(), WsSendRefused> {
+        let telegram = self.context.channel.channel_type == "telegram";
         let text = match end {
-            End::Reply(_) if self.mirrored(session_id).await? => return Ok(()),
+            End::Reply(_) if telegram && self.mirrored(session_id).await? => return Ok(()),
             End::Reply(text) => text,
-            // The text can quote a private rule. No mirror carries an error.
-            End::Error(text) if is_private(&self.context) && !py_strip(&text).is_empty() => text,
+            End::Error(text) if py_strip(&text).is_empty() => GROUP_ERROR.to_owned(),
+            End::Error(text) if !telegram => format!("{text}\n\n{GROUP_ERROR}"),
+            // Only Telegram's private conversation receives the provider's diagnostic.
+            End::Error(text) if is_private(&self.context) => text,
             End::Error(_) => GROUP_ERROR.to_owned(),
         };
         let mut metadata = Map::new();
@@ -130,6 +138,11 @@ impl ChatReplyTransport {
         );
         if let Some(thread) = &self.context.message.platform_thread_id {
             metadata.insert("thread_id".into(), json!(thread));
+        }
+        if self.context.channel.channel_type == "teams" {
+            let source = &self.context.message.metadata_json;
+            let service = source["service_url"].as_str();
+            metadata.insert(TEAMS_REPLY_SERVICE_URL.into(), json!(service));
         }
         self.comms
             .send_reply(&self.context.channel, &text, session_id, metadata)
@@ -170,7 +183,10 @@ impl WsSender for ChatReplyTransport {
         let frame = serde_json::from_str(&frame).unwrap_or(Value::Null);
         let (end, session_id) = {
             let mut turn = self.turn();
-            (turn.take(&frame), turn.session_id)
+            (
+                turn.take(&frame, self.context.channel.channel_type == "telegram"),
+                turn.session_id,
+            )
         };
         Box::pin(async move {
             match end {
