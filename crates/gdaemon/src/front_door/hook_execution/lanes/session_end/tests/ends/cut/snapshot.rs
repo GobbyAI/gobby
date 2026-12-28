@@ -25,7 +25,10 @@ fn a_permanently_invalid_end_archives_and_the_dead_terminal_sweep_settles_once()
             .await?;
         std::fs::create_dir_all(inbox(&fixture).join("quarantine"))?;
         seed_replay_context(&fixture, &queued).await?;
-        let processor = fixture.lanes.processor().context("the end lane's processor")?;
+        let processor = fixture
+            .lanes
+            .processor()
+            .context("the end lane's processor")?;
         let other = fixture.homes.transcript.with_file_name("other.jsonl");
         std::fs::write(&other, record("user", "other", "Another live session"))?;
         for (session, path) in [(SESSION, &fixture.homes.transcript), (OTHER, &other)] {
