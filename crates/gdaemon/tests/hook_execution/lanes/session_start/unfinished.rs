@@ -42,20 +42,23 @@ fn passes_of(door: &Door, delivery: &Delivery) -> Result<Vec<HookEventType>> {
 }
 
 /// Delivers `delivery` while a start's pass runs until the delivery's budget ends, and returns the
-/// passes that ran.
-fn expiring(door: &Door, delivery: Delivery) -> Result<Vec<HookEventType>> {
+/// passes that ran and the door's answer. The budget ends ahead of the delivery's deadline, and
+/// the next hook may take the start only after that deadline, so this returns past it.
+fn expiring(door: &Door, delivery: Delivery) -> Result<(Vec<HookEventType>, Outcome)> {
     let passes = Passes::new(marking, OnStart::Expires);
-    let delivery = delivery.deadline(Instant::now() + EXTENSION);
-    let _answer = run(&opened(door, &passes), &delivery)?;
-    Ok(passes.events())
+    let end = Instant::now() + EXTENSION;
+    let outcome = run(&opened(door, &passes), &delivery.deadline(end))?;
+    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+    Ok((passes.events(), outcome))
 }
 
 /// The session's first hook, whose start runs out of time.
 fn left_unfinished(door: &Door, delivery: Delivery) -> Result<()> {
+    let (events, outcome) = expiring(door, delivery)?;
     assert_eq!(
-        expiring(door, delivery)?,
+        events,
         [HookEventType::SessionStart],
-        "guard: the start ran and ended the delivery"
+        "guard: the start ran and ended the delivery: {outcome:?}"
     );
     assert_eq!(stored_starts(&door.hub)?, 0, "guard: no start is stored");
     Ok(())
@@ -86,12 +89,12 @@ fn a_start_out_of_time_twice_is_given_up() -> Result<()> {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let repeat =
+    let (repeat, outcome) =
         tracing::subscriber::with_default(subscriber, || expiring(&door, call(&door.hub, SECOND)))?;
     assert_eq!(
         repeat,
         [HookEventType::SessionStart],
-        "the repeat runs the start and no tool pass"
+        "the repeat runs the start and no tool pass: {outcome:?}"
     );
     let lines = logs.lines();
     let given_up = lines
@@ -169,7 +172,54 @@ fn any_next_hook_runs_an_unfinished_start() -> Result<()> {
     Ok(())
 }
 
-/// RED: the provider's own `SessionStart` that ran out of time is made up the same way.
+/// RED: while the first hook may still run its start, a second call runs its own pass alone. The
+/// first call after that hook's deadline runs the start.
+#[test]
+fn a_call_inside_the_first_deadline_leaves_the_start_alone() -> Result<()> {
+    let door = fresh_door()?;
+    let end = Instant::now() + EXTENSION * 2;
+    let starting = Passes::new(marking, OnStart::Expires);
+    let own = Passes::new(marking, OnStart::Answers);
+    let (early, late) = (opened(&door, &starting), opened(&door, &own));
+    let first = call(&door.hub, LIVE).deadline(end);
+    let second = call(&door.hub, SECOND);
+    let (given_up, (outcome, at)) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            tokio::join!(early.execute(first.admitted()), async {
+                while starting.events().is_empty() && Instant::now() < end {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                (late.execute(second.admitted()).await, Instant::now())
+            })
+        });
+    assert_eq!(
+        starting.events(),
+        [HookEventType::SessionStart],
+        "guard: the first hook's start ran: {given_up:?}"
+    );
+    assert!(answered(&outcome), "{outcome:?}");
+    assert!(
+        at < end,
+        "guard: the second call ended inside the first deadline"
+    );
+    assert_eq!(own.events(), [HookEventType::BeforeTool]);
+    assert_eq!(stored_starts(&door.hub)?, 0);
+
+    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+    assert_eq!(
+        passes_of(&door, &call(&door.hub, THIRD))?,
+        [HookEventType::SessionStart, HookEventType::BeforeTool],
+        "the first call after the deadline runs the start"
+    );
+    assert_eq!(stored_starts(&door.hub)?, 1);
+    Ok(())
+}
+
+/// RED: the provider's own `SessionStart` that ran out of time is made up the same way. It resumes
+/// a thread the hub does not know, because a fresh `startup` runs no pass and leaves the start to
+/// the first hook that needs it.
 #[test]
 fn a_session_start_out_of_time_runs_with_the_next_tool_call() -> Result<()> {
     let door = Door {
@@ -179,7 +229,7 @@ fn a_session_start_out_of_time_runs_with_the_next_tool_call() -> Result<()> {
     let own = start(
         &door.hub,
         Cli::own()?,
-        "startup",
+        "resume",
         json!({"session_id": FRESH}),
     );
     left_unfinished(&door, own)?;
