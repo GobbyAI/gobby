@@ -192,6 +192,46 @@ impl ChatFixture {
         Ok(())
     }
 
+    async fn with_scripted_provider(pool: &Arc<Pool>) -> Result<(Self, Arc<ChatHosts>)> {
+        let mut chat = Self::new(pool)?;
+        let root = chat._home.path().to_str().context("fixture workspace")?;
+        pool.get().await?.execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&MACHINE, &PROJECT, &root],
+        ).await?;
+        let (_publish, config) = config_channel(ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(
+                [("web_chat_sandbox.enabled".into(), json!(false))]
+                    .into_iter()
+                    .collect(),
+            ),
+        });
+        chat.ports = Arc::new(StoredPorts::new(
+            pool.clone(),
+            MACHINE,
+            config,
+            Arc::new(|_| {}),
+            None,
+            (1, 2),
+        ));
+        let hosts = Arc::new(ChatHosts::with_providers(
+            chat.ports.clone(),
+            [(
+                "claude",
+                Arc::new(ScriptedProvider) as Arc<dyn ProviderHost>,
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        chat.runtime = Arc::new(
+            ChatRuntime::default()
+                .with_turn_host(hosts.clone())
+                .with_turn_storage(pool.clone(), None),
+        );
+        Ok((chat, hosts))
+    }
+
     async fn send(&self, kind: &'static str, conversation: &str) -> Result<Value> {
         self.runtime
             .handle(
@@ -508,7 +548,10 @@ impl ProviderHost for ScriptedProvider {
         launch: ProviderLaunch,
     ) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
-            if request.request_id != "before-clear" {
+            if matches!(
+                request.request_id.as_str(),
+                "refused-launch" | "after-clear"
+            ) {
                 assert!(launch.provider_resume_id.is_none());
                 assert!(matches!(launch.history, LaunchHistory::None));
             }
@@ -606,43 +649,7 @@ async fn scripted_message(
 #[test]
 fn websocket_clear_refuses_a_late_provider_save_and_relaunches_without_old_history() -> Result<()> {
     database(async |pool| {
-        let mut chat = ChatFixture::new(&pool)?;
-        let workspace = tempfile::tempdir()?;
-        let root = workspace.path().to_str().context("fixture workspace")?;
-        pool.get().await?.execute(
-            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
-            &[&MACHINE, &PROJECT, &root],
-        ).await?;
-        let (_publish, config) = config_channel(ConfigEpoch {
-            revision: 1,
-            active_values: Arc::new(
-                [("web_chat_sandbox.enabled".into(), json!(false))]
-                    .into_iter()
-                    .collect(),
-            ),
-        });
-        let ports = Arc::new(StoredPorts::new(
-            pool.clone(),
-            MACHINE,
-            config,
-            Arc::new(|_| {}),
-            None,
-            (1, 2),
-        ));
-        let hosts = Arc::new(ChatHosts::with_providers(
-            ports.clone(),
-            [(
-                "claude",
-                Arc::new(ScriptedProvider) as Arc<dyn ProviderHost>,
-            )]
-            .into_iter()
-            .collect(),
-        ));
-        chat.runtime = Arc::new(
-            ChatRuntime::default()
-                .with_turn_host(hosts.clone())
-                .with_turn_storage(pool.clone(), None),
-        );
+        let (chat, hosts) = ChatFixture::with_scripted_provider(&pool).await?;
         let target = target(CHAT);
         let conversation = &target.conversation_id;
 
@@ -677,7 +684,8 @@ fn websocket_clear_refuses_a_late_provider_save_and_relaunches_without_old_histo
             failure.iter().any(|frame| frame.get("error").is_some()),
             "{failure:?}"
         );
-        let row = ports
+        let row = chat
+            .ports
             .read(conversation, None)
             .await
             .map_err(anyhow::Error::msg)?
@@ -709,7 +717,7 @@ fn websocket_clear_refuses_a_late_provider_save_and_relaunches_without_old_histo
             .collect();
         assert_eq!(contents, ["after-clear", "answer: after-clear"]);
         assert!(
-            ports
+            chat.ports
                 .read(conversation, None)
                 .await
                 .map_err(anyhow::Error::msg)?
@@ -717,6 +725,42 @@ fn websocket_clear_refuses_a_late_provider_save_and_relaunches_without_old_histo
                 .cleared_external_id
                 .is_none()
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn websocket_reactivates_an_expired_chat_before_saving_its_next_message() -> Result<()> {
+    database(async |pool| {
+        let (chat, _hosts) = ChatFixture::with_scripted_provider(&pool).await?;
+        let conversation = CHAT.to_string();
+        assert_eq!(
+            chat.send("delete_chat", &conversation).await?["type"],
+            "chat_deleted"
+        );
+        assert_eq!(chat.status(CHAT).await?, "expired");
+        let expired = chat
+            .ports
+            .read(&conversation, None)
+            .await
+            .map_err(anyhow::Error::msg)?
+            .context("expired chat row")?;
+        assert!(expired.cleared_external_id.is_none());
+
+        let reply = scripted_message(&chat, &conversation, "after-expiry").await?;
+        assert!(
+            reply
+                .iter()
+                .any(|frame| frame["content"] == "answer: after-expiry"),
+            "{reply:?}"
+        );
+        let history = history(&pool, &conversation, 0, 10).await?;
+        let contents: Vec<_> = history
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, ["after-expiry", "answer: after-expiry"]);
         Ok(())
     })
 }

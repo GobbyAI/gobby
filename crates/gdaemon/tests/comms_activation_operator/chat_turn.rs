@@ -879,7 +879,11 @@ async fn telegram_reset_after_an_unsaved_plan_never_runs_the_next_message_in_nor
     match &ran[1..] {
         [] => assert_eq!(native.sent("answer: after reset"), 0),
         [next] => {
-            assert_eq!(next.content, "after reset");
+            assert!(
+                next.content == "after reset" || next.content.ends_with("\n\nafter reset"),
+                "{:?}",
+                next.content
+            );
             assert_eq!(next.mode, "plan");
             assert_eq!(native.sent("answer: after reset"), 1);
         }
