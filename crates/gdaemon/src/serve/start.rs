@@ -151,10 +151,8 @@ where
     // A relative home becomes absolute once, here, so the signing key, admission and the sandbox
     // policy name one directory. Symlinks and `..` stay: the key's creator refuses a `..`.
     let path = std::path::absolute(path).context("cannot make the Gobby home absolute")?;
-    let pid_file = path
-        .parent()
-        .context("bootstrap has no parent directory")?
-        .join("gobby.pid");
+    let home = path.parent().context("bootstrap has no parent directory")?;
+    let pid_file = home.join("gobby.pid");
     let adopted = adopt_inherited_claim(&pid_file, inherited)?;
     let bootstrap = load_enabled_bootstrap(&path)?;
     #[cfg(unix)]
@@ -171,6 +169,21 @@ where
     let native = if bootstrap.mode == RunMode::Node {
         None
     } else {
+        let machine_id = gobby_core::machine::read_machine_id_from_home(home);
+        let close_machine = if native_tools.iter().any(|key| {
+            super::entry::CLOSE_AND_LANDING_TOOLS
+                .contains(&(key.server.as_str(), key.tool.as_str()))
+        }) {
+            Some(
+                machine_id
+                    .as_deref()
+                    .ok()
+                    .and_then(|id| id.parse().ok())
+                    .context("native task close and landing require a valid machine ID")?,
+            )
+        } else {
+            None
+        };
         let mut secret = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut secret);
         let secret = URL_SAFE_NO_PAD.encode(secret);
@@ -186,7 +199,15 @@ where
         let auth = Arc::new(AuthState::new(secret.clone(), resolver, path.clone())?);
         let ports = backend_ports(bootstrap.daemon_port, bootstrap.websocket_port)?;
         let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
-        Some((secret, auth, ports, pool, terminals))
+        Some((
+            secret,
+            auth,
+            ports,
+            pool,
+            terminals,
+            machine_id,
+            close_machine,
+        ))
     };
     let tls = tls::load(&bootstrap.front_door.tls, &bootstrap.bind_host)?;
     if let Some(loaded) = &tls {
@@ -207,7 +228,9 @@ where
     let mut stop_control = None;
     let result = runtime.block_on(async {
         let home = path.parent().context("bootstrap has no parent directory")?;
-        let Some((secret, auth, (backend_http, _), pool, terminals)) = native else {
+        let Some((secret, auth, (backend_http, _), pool, terminals, machine_id, close_machine)) =
+            native
+        else {
             let Some((node, claim)) =
                 crate::state::NodeServices::prepare_claimed(&bootstrap, &path, home, adopted)?
             else {
@@ -380,7 +403,6 @@ where
             extensions.insert(port);
         }
         extensions.insert(mcp::registry_hook::TemplatesHome(home.to_owned()));
-        let machine_id = gobby_core::machine::read_machine_id_from_home(home);
         let workflow_reload = machine_id.as_ref().ok().and_then(|id| id.parse().ok()).map(|id| {
             native_reload::WorkflowReload::new(Arc::clone(&pool), home.to_owned(), id)
         });
@@ -404,8 +426,10 @@ where
         );
         let worker_ops = supervisor.worker_ops();
         extensions.insert(worker_ops.clone());
-        let activation =
-            crate::front_door::registry::activation_plan(families, &bootstrap.front_door.routes);
+        let activation = crate::front_door::registry::activation_plan(
+            crate::front_door::registry::FAMILIES,
+            &bootstrap.front_door.routes,
+        );
         if let Some(hooks) = activation
             .iter()
             .find(|entry| entry.family.name() == gobby_ingress::family::HOOKS_FAMILY)
@@ -414,17 +438,19 @@ where
         }
         let publisher: Arc<dyn gobby_core::family::FramePublisher> =
             Arc::new(BroadcastBrokerPublisher::new(broker.clone()));
-        let machine = machine_id.as_deref().ok().and_then(|id| id.parse().ok());
-        let evaluator = extensions.get::<gobby_tasks::closure::ClosureEvaluatorPort>();
-        let close_and_landing = match (machine, evaluator) {
-            (Some(machine), Some(evaluator)) => mcp::task_close_candidate::production_fragments(
+        let close_and_landing = if let Some(machine) = close_machine {
+            let evaluator = extensions
+                .get::<gobby_tasks::closure::ClosureEvaluatorPort>()
+                .context("native task close and landing require a configured closure evaluator")?;
+            mcp::task_close_candidate::production_fragments(
                 Arc::clone(&pool),
                 machine,
                 Arc::clone(&evaluator.0),
                 Arc::clone(&publisher),
                 worker_ops.clone(),
-            ),
-            _ => Vec::new(),
+            )
+        } else {
+            Vec::new()
         };
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
@@ -637,6 +663,10 @@ where
                 })?;
                 extensions.insert(handlers);
             }
+            let activation = crate::front_door::registry::activation_plan(
+                families,
+                &bootstrap.front_door.routes,
+            );
             crate::cron_runtime::install_output_files(&mut extensions, home, &activation);
         }
         super::code_index_edit::install_for_native(

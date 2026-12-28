@@ -561,11 +561,11 @@ async def refresh_landed_paths(
     else:
         indexed = result.success
     if not indexed:
-        _hand_to_trigger(code_index, main, project_id, paths)
+        queue_landed_paths(code_index, main, project_id, paths)
     return indexed
 
 
-def _hand_to_trigger(
+def queue_landed_paths(
     code_index: CodeIndexContext | None,
     main: Path,
     project_id: str,

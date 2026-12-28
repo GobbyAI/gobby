@@ -22,23 +22,28 @@ use crate::startup::StartForm;
 #[cfg(unix)]
 use crate::startup::readiness::ReadinessProbes;
 
+#[cfg(any(unix, windows))]
+pub(super) const CLOSE_AND_LANDING_TOOLS: [(&str, &str); 9] = [
+    ("gobby-tasks", "close_task"),
+    ("gobby-tasks", "repair_closed_candidate"),
+    ("gobby-tasks", "record_attestation"),
+    ("gobby-tasks", "list_attestations"),
+    ("gobby-tasks", "link_commit"),
+    ("gobby-tasks", "unlink_commit"),
+    ("gobby-tasks", "auto_link_commits"),
+    ("gobby-tasks-ops", "set_landing_freeze"),
+    ("gobby-tasks-ops", "land_commit"),
+];
+
 /// The individually reviewed Tasks MCP tools selected by production serve.
 #[cfg(any(unix, windows))]
-static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 11]> =
+static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<Vec<ToolKey>> =
     std::sync::LazyLock::new(|| {
-        [
-            ToolKey::new("gobby-tasks", "get_task"),
-            ToolKey::new("gobby-tasks", "list_tasks"),
-            ToolKey::new("gobby-tasks", "close_task"),
-            ToolKey::new("gobby-tasks", "repair_closed_candidate"),
-            ToolKey::new("gobby-tasks", "record_attestation"),
-            ToolKey::new("gobby-tasks", "list_attestations"),
-            ToolKey::new("gobby-tasks", "link_commit"),
-            ToolKey::new("gobby-tasks", "unlink_commit"),
-            ToolKey::new("gobby-tasks", "auto_link_commits"),
-            ToolKey::new("gobby-tasks-ops", "set_landing_freeze"),
-            ToolKey::new("gobby-tasks-ops", "land_commit"),
-        ]
+        [("gobby-tasks", "get_task"), ("gobby-tasks", "list_tasks")]
+            .into_iter()
+            .chain(CLOSE_AND_LANDING_TOOLS)
+            .map(|(server, tool)| ToolKey::new(server, tool))
+            .collect()
     });
 
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.

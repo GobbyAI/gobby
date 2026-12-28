@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from gobby.releases.activation import project_checkout_root
-from gobby.tasks.land_commit import refresh_landed_paths
+from gobby.tasks.land_commit import queue_landed_paths, refresh_landed_paths
 from gobby.worker.gate import current_owner
 
 if TYPE_CHECKING:
@@ -43,7 +43,11 @@ async def refresh_landed_index(
 
     runner = current_owner()
     code_index: CodeIndexContext | None = runner.code_indexer
-    if code_index is None or code_index.launch_factory is None:
+    if code_index is None:
         return {"indexed": False}
-    root = await asyncio.to_thread(project_checkout_root, runner.database, project)
-    return {"indexed": await refresh_landed_paths(Path(root), project, set(paths), code_index)}
+    root = Path(await asyncio.to_thread(project_checkout_root, runner.database, project))
+    landed_paths = set(paths)
+    if code_index.launch_factory is None:
+        queue_landed_paths(code_index, root, project, landed_paths)
+        return {"indexed": False}
+    return {"indexed": await refresh_landed_paths(root, project, landed_paths, code_index)}

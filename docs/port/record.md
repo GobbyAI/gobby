@@ -416,7 +416,7 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Resolved by:** Josh, 2026-11-04 ~14:07 CT, ruling 22
 
-**Tasks cut (#27512).** With Code Index on Proxy, the daemon asks the Python worker to refresh landed paths after the ref and receipt are durable. A missing worker leaves the landing intact and logs an incomplete refresh. The Code Index cut owns the workerless binding and retires this operation.
+**Tasks cut (#27512).** With Code Index on Proxy, the daemon asks the Python worker to refresh landed paths after the ref and receipt are durable. After an uncertain receipt commit, Code Index maintenance picks up the landed paths because neither the original call nor a retry that finds the stored receipt refreshes them. A missing worker leaves the landing intact and logs an incomplete refresh. The Code Index cut owns the workerless binding and retires this operation.
 
 ### D47: How do the Projects plan's cross-runtime guards treat Python while it still runs: the project write fence's Python half (#25059) and the 26-file project.json guard (#25057)?
 
