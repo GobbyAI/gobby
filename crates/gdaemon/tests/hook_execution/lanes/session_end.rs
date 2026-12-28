@@ -16,7 +16,7 @@ use gobby_daemon::hook_handlers::composer::end_ports::{
 };
 use gobby_daemon::hook_handlers::composer::provider_recovery::WakeBinding;
 use gobby_daemon::hook_handlers::session_end::{SessionEndStep, SessionEndTerminal};
-use gobby_ingress::adapter_execution::AdapterExecution;
+use gobby_ingress::adapter_execution::{AdapterExecution, AdapterExecutionError};
 use gobby_ingress::replay_decision::{ReplayRequest, decide_admitted_replay};
 use gobby_ingress::seams::HandlerError;
 use gobby_ingress::{Door, Replay, ReplayOutcome};
@@ -959,7 +959,7 @@ fn native_session_end_completes_the_run_of_an_already_expired_session() -> Resul
     Ok(())
 }
 
-/// The session moves after the run decision. The commit skips all writes and follow-up effects.
+/// The session moves after the run decision. The commit refuses before writes or follow-up effects.
 #[test]
 fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Result<()> {
     let hub = summary_hub()?;
@@ -1007,9 +1007,12 @@ fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Re
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime
-        .block_on(door.execute(managed_end(&hub).admitted()))
-        .map_err(|error| anyhow!("moved end was not acknowledged: {error:?}"))?;
+    match runtime.block_on(door.execute(managed_end(&hub).admitted())) {
+        Err(AdapterExecutionError::Unavailable { message }) => {
+            assert_eq!(message, "seam unavailable: the SessionEnd commit is unbound");
+        }
+        other => anyhow::bail!("expected the moved end to be refused at commit: {other:?}"),
+    }
     runtime.block_on(detached_work_ends(&hub.pool))?;
     let (project, after) = snapshot()?;
     assert_eq!(
