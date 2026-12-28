@@ -2,13 +2,13 @@
 //! held descriptor, and every name-based check is backed by a (dev, ino) comparison.
 
 use std::ffi::{CStr, CString};
-use std::fs::File;
+use std::fs::{File, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -499,6 +499,27 @@ impl FilesHome {
             limit,
             cancel,
             None::<fn(Identity) -> Result<(), FilesHomeError>>,
+            None,
+        )
+    }
+
+    /// Streams an archive member privately, then publishes it with safe permission bits.
+    /// Replacement keeps the existing regular file's ordinary permissions.
+    pub fn write_archive_stream(
+        &self,
+        rel: &RelPath,
+        src: impl Read,
+        limit: u64,
+        cancel: &Cancel,
+        mode: u32,
+    ) -> Result<Published, FilesHomeError> {
+        self.write_stream_impl(
+            rel,
+            src,
+            limit,
+            cancel,
+            None::<fn(Identity) -> Result<(), FilesHomeError>>,
+            Some(mode),
         )
     }
 
@@ -509,6 +530,7 @@ impl FilesHome {
         limit: u64,
         cancel: &Cancel,
         before_publish: Option<impl FnOnce(Identity) -> Result<(), FilesHomeError>>,
+        archive_mode: Option<u32>,
     ) -> Result<Published, FilesHomeError> {
         self.revalidate()?;
         let parent = self.open_parent(rel)?;
@@ -519,6 +541,10 @@ impl FilesHome {
         let mut file = File::from(sys::open_at(directory, &temp, TEMP_FLAGS, 0o600)?);
         let staged = (|| {
             super::stream_into(&mut file, src, limit, cancel, &self.hooks)?;
+            if let Some(mode) = archive_mode {
+                file.set_permissions(Permissions::from_mode(archive_file_mode(&parent, mode)?))?;
+                file.sync_all()?;
+            }
             self.sync_created_links()?;
             // Before the rename, so that a failed `fstat` publishes nothing.
             fault!(&self.hooks, WrittenStat)?;
@@ -818,6 +844,45 @@ impl FilesHome {
             };
         }
         Ok(())
+    }
+
+    /// Reads an existing directory's permissions through the held path without following links.
+    pub fn archive_directory_mode(&self, rel: &RelPath) -> Result<u32, FilesHomeError> {
+        let folder = self.open_archive_directory(rel)?;
+        Ok(folder.metadata()?.permissions().mode() & 0o777)
+    }
+
+    /// Applies the final archive permissions after the directory's children have been written.
+    pub fn finish_archive_directory(&self, rel: &RelPath, mode: u32) -> Result<(), FilesHomeError> {
+        let folder = self.open_archive_directory(rel)?;
+        if self.dir_identity(rel)? != sys::identity(&sys::fstat(folder.as_fd())?) {
+            return Err(FilesHomeError::IdentityChanged);
+        }
+        folder.set_permissions(Permissions::from_mode(mode & 0o777))?;
+        folder.sync_all()?;
+        Ok(())
+    }
+
+    fn open_archive_directory(&self, rel: &RelPath) -> Result<File, FilesHomeError> {
+        self.revalidate()?;
+        let mut directory = self.held.root.try_clone()?;
+        for component in rel.components() {
+            let name = sys::c_name(component.as_bytes())?;
+            directory = sys::open_at(directory.as_raw_fd(), &name, DIRECTORY_FLAGS, 0)
+                .map_err(|error| refuse_component(directory.as_raw_fd(), &name, error))?;
+        }
+        Ok(File::from(directory))
+    }
+}
+
+fn archive_file_mode(parent: &Parent, mode: u32) -> Result<u32, FilesHomeError> {
+    match sys::stat_at(parent.directory.as_raw_fd(), &parent.leaf) {
+        Ok(status) if status.st_mode & libc::S_IFMT == libc::S_IFREG => {
+            Ok((status.st_mode as u64 & 0o777) as u32)
+        }
+        Ok(_) => Err(FilesHomeError::NotRegular),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(mode & 0o755),
+        Err(error) => Err(error.into()),
     }
 }
 

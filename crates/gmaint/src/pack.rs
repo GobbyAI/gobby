@@ -1,69 +1,66 @@
 //! One archive that moves an installation to another machine.
+#![cfg(any(target_os = "linux", target_vendor = "apple"))]
 
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
-mod archive {
-    use std::path::Path;
+mod members;
+mod unpack;
+mod write;
 
-    use gobby_core::child::CancelSignal;
+use std::{io, path::Path};
 
-    use crate::files_archive::HomeClaim;
-    use crate::postgres_backup::{Database, PostgresBackup, RestoreOptions};
+use gobby_core::files_home::FilesHomeError;
 
-    pub struct Locations<'a> {
-        pub home: &'a Path,
-        pub files_home: &'a Path,
-        pub project_gobby: &'a Path,
-    }
+use crate::files_archive::{FilesArchiveError, HomeClaim, OperatorPath, SpecialKind};
 
-    #[derive(Debug, thiserror::Error)]
-    #[error("Pack archive is unavailable")]
-    pub struct ArchiveError;
+pub use unpack::UnpackPlan;
+pub use write::PackArchive;
 
-    pub struct PackArchive<'a>(&'a HomeClaim);
+/// Roots used by the operator's portable archive.
+pub struct Locations<'a> {
+    pub home: &'a Path,
+    pub files_home: &'a Path,
+    pub project_gobby: &'a Path,
+}
 
-    impl<'a> PackArchive<'a> {
-        pub fn create(_: &Locations<'_>, _: &Path, _: &'a HomeClaim) -> Result<Self, ArchiveError> {
-            Err(ArchiveError)
-        }
+#[derive(Debug, thiserror::Error)]
+pub enum ArchiveError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    FilesArchive(#[from] FilesArchiveError),
+    #[error(transparent)]
+    FilesHome(#[from] FilesHomeError),
+    #[error("Unsafe archive member {name}: {reason}")]
+    UnsafeMember { name: String, reason: &'static str },
+    #[error("Unsafe archive member {name}: resolved path escapes {}", .base.for_terminal())]
+    Escapes { name: String, base: OperatorPath },
+    #[error(
+        "Archive member {} appears more than once or conflicts with another member",
+        .0.for_terminal()
+    )]
+    ConflictingMember(OperatorPath),
+    #[error("Unsafe pack source {}: {kind:?}", .path.for_terminal())]
+    UnsafeSource {
+        kind: SpecialKind,
+        path: OperatorPath,
+    },
+    #[error("Maintenance claim does not hold this Gobby home")]
+    Claim,
+    #[error("The staged archive has already failed")]
+    FailedStage,
+    #[error("{0}")]
+    Postgres(String),
+}
 
-        pub fn append_home(&mut self, _: &Path) -> Result<(), ArchiveError> {
-            Err(ArchiveError)
-        }
-
-        pub fn append_files_home(&mut self) -> Result<(), ArchiveError> {
-            Err(ArchiveError)
-        }
-
-        pub fn publish(self) -> Result<(), ArchiveError> {
-            let Self(_claim) = self;
-            Err(ArchiveError)
-        }
-    }
-
-    #[derive(Debug)]
-    pub struct UnpackPlan(());
-
-    impl UnpackPlan {
-        pub fn prepare(_: &Locations<'_>, _: &Path, _: bool) -> Result<Self, ArchiveError> {
-            Err(ArchiveError)
-        }
-
-        pub fn apply(self, _: &HomeClaim) -> Result<(), ArchiveError> {
-            Err(ArchiveError)
-        }
-
-        pub async fn restore_postgres(
-            &self,
-            _: &HomeClaim,
-            _: &PostgresBackup,
-            _: &impl Database,
-            _: RestoreOptions,
-            _: &CancelSignal,
-        ) -> Result<bool, ArchiveError> {
-            Err(ArchiveError)
-        }
+fn require_claim(home: &Path, claim: &HomeClaim) -> Result<(), ArchiveError> {
+    if claim.holds_home(home) {
+        Ok(())
+    } else {
+        Err(ArchiveError::Claim)
     }
 }
 
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
-pub use archive::{ArchiveError, Locations, PackArchive, UnpackPlan};
+impl From<rustix::io::Errno> for ArchiveError {
+    fn from(error: rustix::io::Errno) -> Self {
+        Self::Io(error.into())
+    }
+}
