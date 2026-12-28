@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::mcp::{ToolContext, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_terminals::composer_ledger::ComposerLedger;
+use gobby_terminals::family::{RouteLatch, WsRoutes};
 use gobby_terminals::repository::Terminal;
 use gobby_terminals::write::verified_submit::ComposerState;
 use gobby_terminals::write::{Kind, Origin, Step};
@@ -10,6 +12,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::*;
+use crate::front_door::hook_execution::lanes::Lanes;
+use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::lifecycle::stop::control::StopControl;
 use crate::state::TerminalRouteSlot;
 use crate::terminal_tools::tests::{CALLER, TARGET, TERMINAL, with_bound_terminal};
@@ -53,6 +57,7 @@ struct Fixture {
     wake: TerminalHandles,
     terminal: Terminal,
     http: axum::Router,
+    handles: LaneHandles,
 }
 
 #[derive(Clone)]
@@ -174,6 +179,7 @@ impl Fixture {
             wake,
             terminal,
             http,
+            handles,
         })
     }
 
@@ -195,6 +201,71 @@ impl Fixture {
             gobby_terminals::composer_ledger::ComposerRead::Held { text: Some(text), .. } if text == HELD
         )
     }
+}
+
+#[test]
+fn registered_hook_turns_settle_only_the_owned_bound_composer() -> Result<()> {
+    with_bound_terminal(|pool, _| async move {
+        for mode in [RouteBackend::Proxy, RouteBackend::Native] {
+            let fixture = Fixture::new(Arc::clone(&pool)).await?;
+            let terminal = &fixture.terminal;
+            let ledger = Arc::clone(&fixture.wake.ledger);
+            let _ = ledger.lock().await.observe_write(
+                TERMINAL,
+                Origin::Daemon,
+                &Step {
+                    kind: Kind::Key,
+                    payload: "enter".into(),
+                    submit: true,
+                },
+                true,
+                1.0,
+            );
+            assert_eq!(ledger.lock().await.has_pending_submit(TERMINAL), Some(true));
+
+            let mut extensions = Extensions::new();
+            extensions.insert(RouteLatch::new(mode, WsRoutes::Registered)?);
+            extensions.insert(crate::wake_host::NativeComposerLedger(Arc::clone(&ledger)));
+            extensions.insert(NativeAttentionHost::new(
+                Arc::clone(&pool),
+                terminal.machine_id,
+                Some(fixture.wake),
+                Arc::new(|_| {}),
+            ));
+            extensions.insert(fixture.handles);
+            registered_processor(&mut extensions, &pool).map_err(anyhow::Error::msg)?;
+            let lanes = extensions.get::<Lanes>().context("registered hook lanes")?;
+            let binding = WakeBinding {
+                session: Uuid::parse_str(TARGET)?,
+                scope: HookMutationScope {
+                    machine_id: terminal.machine_id,
+                    project_id: terminal.project_id,
+                },
+                source: "codex",
+                external_id: "terminal-recipient",
+            };
+            let other = WakeBinding {
+                external_id: "another-recipient",
+                ..binding
+            };
+            let _ = lanes.turns().submitted(other, Utc::now()).await;
+            assert_eq!(ledger.lock().await.has_pending_submit(TERMINAL), Some(true));
+
+            lanes.turns().submitted(binding, Utc::now()).await?;
+            assert_eq!(
+                ledger.lock().await.has_pending_submit(TERMINAL),
+                Some(mode == RouteBackend::Proxy)
+            );
+            assert_eq!(
+                extensions
+                    .get::<crate::hook_handoff_delivery::Owner>()
+                    .is_some(),
+                mode == RouteBackend::Native,
+                "only the native terminal owner registers handoff delivery"
+            );
+        }
+        Ok(())
+    })
 }
 
 #[test]

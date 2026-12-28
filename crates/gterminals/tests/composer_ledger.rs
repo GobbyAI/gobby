@@ -25,12 +25,29 @@ fn daemon_submit_receipt_time_survives_snapshot_roundtrip() -> anyhow::Result<()
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("composer_ledger.json");
     ledger.save(&path)?;
-    ComposerLedger::load(&path)?.save(&path)?;
+    let mut restored = ComposerLedger::load(&path)?;
+    restored.save(&path)?;
 
-    let written: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let written: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     assert_eq!(
         written["terminals"][TERMINAL]["daemon_enter_at"].as_f64(),
         Some(received_at)
+    );
+
+    let operator_at = 13.5;
+    restored.observe_write(
+        TERMINAL,
+        Origin::Operator,
+        &step(Kind::Key, "enter"),
+        true,
+        operator_at,
+    );
+    restored.save(&path)?;
+    let written: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    assert!(written["terminals"][TERMINAL]["daemon_enter_at"].is_null());
+    assert_eq!(
+        written["terminals"][TERMINAL]["flagged_at"].as_f64(),
+        Some(operator_at)
     );
     Ok(())
 }
