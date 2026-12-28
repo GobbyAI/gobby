@@ -164,6 +164,7 @@ impl SpawnHost {
                 terminal_id: Some(terminal),
             },
             claimed_task: None,
+            docs_task: false,
             actor: selection.authority.actor.id,
             seat: match row
                 .try_get::<_, Option<Value>>(4)

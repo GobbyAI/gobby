@@ -30,9 +30,14 @@ use crate::hub_launch::composition::{
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::{registry_hook::NativeToolsSlot, routing::Backend};
 use crate::node_commands::SpawnPayload;
+use crate::nodes::agents::code_index;
+use crate::nodes::agents::commands::SEED_TIMEOUT;
+use crate::nodes::agents::executable::find_on_path;
 use crate::nodes::agents::launch::{LaunchContext, prepare};
+use crate::nodes::agents::repair::{self, RepairEnv};
 use crate::nodes::agents::sandbox::operator_bootstrap_path;
 use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
+use crate::nodes::code_index_warning::append_warning;
 use crate::nodes::{HubNodes, NativeRoutes};
 use crate::run_terminal::{GtermRunHost, RunTerminals};
 
@@ -318,6 +323,26 @@ impl SpawnIo for HostIo {
                 isolation::prepare(&self.pool, &self.home, self.machine, payload, cwd)
                     .await
                     .ok()?;
+            if branch.is_some() {
+                let hooks_dir = self.home.join("hooks");
+                let claude_json = self.launch.home.join(".claude.json");
+                let uv = find_on_path(&self.launch.path_env, "uv");
+                let repair = RepairEnv {
+                    home: &self.home,
+                    hooks_dir: &hooks_dir,
+                    claude_json: &claude_json,
+                    uv: uv.as_deref(),
+                    seed_timeout: SEED_TIMEOUT,
+                };
+                repair::repair(
+                    Path::new(&payload.source_root),
+                    &cwd,
+                    &payload.provider,
+                    &repair,
+                )
+                .await
+                .ok()?;
+            }
             let run = payload.run_id.parse().ok()?;
             let runtime = issue_spawn_grant(
                 &self.pool,
@@ -348,15 +373,28 @@ impl SpawnIo for HostIo {
                 &payload.source_root,
             );
             context.cache_env.insert(
-                "GOBBY_MANAGED_EXECUTION_BOOTSTRAP".to_owned(),
+                code_index::BOOTSTRAP.to_owned(),
                 runtime.grant_path.to_str()?.to_owned(),
             );
+            context
+                .cache_env
+                .insert(code_index::MACHINE_ID.to_owned(), self.machine.to_string());
+            if let Some(warning) = code_index::warning(&home, &context, &payload, &cwd).await {
+                payload.prompt = append_warning(
+                    &self.pool,
+                    self.machine,
+                    run,
+                    code_index::warning_body(&payload, warning),
+                )
+                .await
+                .ok()??;
+            }
             tokio::task::spawn_blocking(move || {
                 let (argv, mut env) =
                     prepare(&home, &context, &payload.run_id, &payload, &cwd).ok()?;
                 env.extend(runtime.env);
                 let cwd = cwd.into_os_string().into_string().ok()?;
-                Some(LaunchPlan { argv, env, cwd })
+                Some(LaunchPlan::new(argv, env, cwd))
             })
             .await
             .ok()

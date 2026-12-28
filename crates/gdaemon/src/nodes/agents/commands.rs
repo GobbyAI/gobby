@@ -9,7 +9,7 @@ mod stop_exact;
 use super::{NodeAgents, launch::LaunchContext};
 #[cfg(unix)]
 use super::{
-    Preparing,
+    Preparing, code_index,
     lanes::Turn,
     launch::{LaunchFailure, cancelled_failure, now_ms, record_failure, spawn_plan, start_planned},
     repair::RepairEnv,
@@ -54,7 +54,7 @@ pub(crate) const PREPARE_TIMEOUT: Duration = Duration::from_secs(300);
 const CANCEL_GRACE_MS: u64 = 1_000;
 /// Seed bound for the `uv` environment seed.
 #[cfg(unix)]
-const SEED_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const SEED_TIMEOUT: Duration = Duration::from_secs(180);
 /// Providers a spawn may name. Each maps to a command in `provider_command`.
 #[cfg(unix)]
 const PROVIDERS: [&str; 5] = ["claude", "codex", "grok", "droid", "agy"];
@@ -519,6 +519,29 @@ async fn prelaunch(
     if *cancelled.borrow() {
         return Err(cancelled_failure());
     }
+    let prompt = tokio::select! {
+        biased;
+        () = &mut deadline => return Err(timeout_failure()),
+        () = cancel_recorded(&mut cancelled) => return Err(cancelled_failure()),
+        prompt = async {
+            let warning = code_index::warning(&agents.home, context, payload, &cwd).await?;
+            match code_index::hub_prompt(agents, payload, &warning).await {
+                Ok(prompt) => Some(prompt),
+                Err(_) => {
+                    tracing::warn!(run_id = %payload.run_id, "Code-index warning relay failed");
+                    Some(crate::nodes::code_index_warning::warning_prompt(
+                        &payload.prompt,
+                        &warning.message,
+                    ))
+                }
+            }
+        } => prompt,
+    };
+    let prepared = prompt.map(|prompt| SpawnPayload {
+        prompt,
+        ..payload.clone()
+    });
+    let payload = prepared.as_ref().unwrap_or(payload);
     let mut plan = spawn_plan(agents, context, &payload.run_id, payload, &cwd);
     let (argv, env) = tokio::select! {
         biased;

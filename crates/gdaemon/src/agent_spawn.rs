@@ -60,13 +60,7 @@ pub trait SpawnIo: Send + Sync {
         _: &'a SpawnPayload,
         cwd: &'a str,
     ) -> BoxFut<'a, Option<LaunchPlan>> {
-        Box::pin(async move {
-            Some(LaunchPlan {
-                argv: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: cwd.to_owned(),
-            })
-        })
+        Box::pin(async move { Some(LaunchPlan::new(Vec::new(), BTreeMap::new(), cwd.to_owned())) })
     }
 
     fn build_root<'a>(&'a self, root: &'a str) -> BoxFut<'a, Option<String>> {
@@ -87,6 +81,14 @@ pub struct LaunchPlan {
     env: BTreeMap<String, String>,
     cwd: String,
 }
+
+impl LaunchPlan {
+    /// Assemble the command, environment, and working directory for a local spawn.
+    pub fn new(argv: Vec<String>, env: BTreeMap<String, String>, cwd: String) -> Self {
+        Self { argv, env, cwd }
+    }
+}
+
 pub(crate) type SpawnSlot = tokio::sync::watch::Receiver<Option<Arc<SpawnHost>>>;
 
 /// A health probe distinguishes authoritative death from a missing answer.

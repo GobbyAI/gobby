@@ -629,6 +629,7 @@ fn decode_attempt(machine: Uuid, row: &Row) -> anyhow::Result<(Attempt, Value, S
             terminal_id: terminal,
         },
         claimed_task: task.filter(|_| retained_claim == Some(child)),
+        docs_task: false,
         actor: metadata["caller_session_id"]
             .as_str()
             .and_then(|id| id.parse().ok())
