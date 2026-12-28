@@ -471,17 +471,23 @@ async fn write(
                 lock_current(tx, &record).await?;
                 let path = folder.relative(Path::new(&record.plan_path))?;
                 let row = record.clone();
-                blocking(move || {
-                    if path.starts_with("completed") {
-                        folder.finish_archive(&path)?;
-                    }
+                let retained = blocking(move || {
+                    let retained = if path.starts_with("completed") {
+                        folder.retained_archive_links(&path)?
+                    } else {
+                        Vec::new()
+                    };
                     if row.plan_kind == "implementation" {
                         remove_coverage(&folder, &row)?;
                     }
-                    Ok(())
+                    Ok(retained)
                 })
                 .await?;
-                return Ok((json!({"ok": true, "plan": record.answer()}), Effect::None));
+                let mut answer = json!({"ok": true, "plan": record.answer()});
+                if !retained.is_empty() {
+                    answer["retained_source_links"] = json!(retained);
+                }
+                return Ok((answer, Effect::None));
             }
             if matches!(verb, Verb::Delete) && record.plan_kind == "strategy" {
                 lock_current(tx, &record).await?;
@@ -513,21 +519,31 @@ async fn write(
             lock_current(tx, &record).await?;
             match verb {
                 Verb::Archive => {
-                    let input = PlanInput::load(Arc::clone(&folder), &record.plan_path).await?;
-                    let destination = PlanFolder::archive_destination(&input.path);
+                    let source = folder.checkout_relative(Path::new(&record.plan_path))?;
+                    let input = match PlanInput::load(Arc::clone(&folder), &record.plan_path).await
+                    {
+                        Ok(input) => Some(input),
+                        Err(Refusal::Files(FileError::Missing(_))) => None,
+                        Err(error) => return Err(error),
+                    };
+                    let destination = PlanFolder::archive_destination(&source);
                     let stored = PlanFolder::stored_path(&destination);
                     let archive_path = stored.to_str().ok_or(FileError::Outside)?;
                     let updated = registry::archive(tx, &record, archive_path).await?;
-                    let moved = blocking(move || {
-                        Ok(input
-                            .folder
-                            .stage_archive(&input.path, &destination, &input.bytes)?)
-                    })
-                    .await?;
-                    pending_archive = Some(PendingArchive {
-                        moved,
-                        _guard: Arc::clone(&folder),
-                    });
+                    if let Some(input) = input {
+                        let moved = blocking(move || {
+                            Ok(input.folder.stage_archive(
+                                &input.path,
+                                &destination,
+                                &input.bytes,
+                            )?)
+                        })
+                        .await?;
+                        pending_archive = Some(PendingArchive {
+                            moved,
+                            _guard: Arc::clone(&folder),
+                        });
+                    }
                     Ok((
                         json!({"ok": true, "plan": updated.answer()}),
                         Effect::RemoveCoverage(record, folder),

@@ -324,8 +324,8 @@ impl PlanFolder {
         Ok(archive)
     }
 
-    /// Settle a committed archive that still has its source link after an interrupted cleanup.
-    pub fn finish_archive(&self, completed: &Path) -> Result<(), FileError> {
+    /// Report candidate source aliases whose inode matches the completed file.
+    pub fn retained_archive_links(&self, completed: &Path) -> Result<Vec<PathBuf>, FileError> {
         let suffix = completed
             .strip_prefix("completed")
             .map_err(|_| FileError::Outside)?;
@@ -334,20 +334,21 @@ impl PlanFolder {
         }
         let (to, destination) = match self.parent(completed, false) {
             Ok(opened) => opened,
-            Err(FileError::Missing(_)) => return Ok(()),
+            Err(FileError::Missing(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
         let current = match fs::statat(&to, &destination, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
-            Err(Errno::NOENT) => return Ok(()),
+            Err(Errno::NOENT) => return Ok(Vec::new()),
             Err(error) => return Err(io::Error::from(error).into()),
         };
         if fs::FileType::from_raw_mode(current.st_mode) != fs::FileType::RegularFile {
-            return Err(FileError::Changed);
+            return Ok(Vec::new());
         }
-        // The archived row records only its destination. Match the retained link by inode.
+        // The archived row has no original source path. A matching inode does not prove which
+        // path was the registered source, so an archived retry leaves both candidates alone.
         let managed = Self::stored_path(suffix);
-        let mut source = None;
+        let mut retained = Vec::new();
         for candidate in [managed.as_path(), suffix] {
             if candidate == suffix && suffix.starts_with(PLAN_FOLDER) {
                 continue;
@@ -362,21 +363,11 @@ impl PlanFolder {
                 Err(Errno::NOENT) => continue,
                 Err(error) => return Err(io::Error::from(error).into()),
             };
-            if same_file(&original, &current) && source.replace((from, name, original)).is_some() {
-                return Err(FileError::Changed);
+            if same_file(&original, &current) {
+                retained.push(candidate.to_path_buf());
             }
         }
-        if let Some((from, name, original)) = source {
-            ArchiveMove {
-                from,
-                name,
-                to,
-                destination,
-                original,
-            }
-            .finish()?;
-        }
-        Ok(())
+        Ok(retained)
     }
 
     pub(crate) fn remove_coverage(&self, path: &Path, previous: &[u8]) -> Result<(), FileError> {
