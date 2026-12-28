@@ -427,6 +427,7 @@ def test_op_table_at_this_head() -> None:
         "agents.reconcile_remote_runs",
         # The interim closure-policy evaluation for native closes (D41), dormant until bound.
         "evaluate_closure_policy",
+        "refresh_landed_index",
     }
 
 

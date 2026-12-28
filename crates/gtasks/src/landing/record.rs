@@ -108,14 +108,20 @@ fn facts_answer(sha: &str, facts: &Map<String, Value>) -> Map<String, Value> {
     answer
 }
 
-/// `_record_and_notify`: the landing's answer, and whether `lock` can still run statements.
+pub(super) struct Recorded {
+    pub(super) answer: Map<String, Value>,
+    pub(super) lock_usable: bool,
+    pub(super) created: bool,
+}
+
+/// `_record_and_notify`: confirm receipt creation before running post-landing effects.
 pub(super) async fn record(
     landing: &Landing,
     lock: &mut DedicatedSession,
     task: &Task,
     facts: Map<String, Value>,
     already_landed: bool,
-) -> (Map<String, Value>, bool) {
+) -> Recorded {
     let caller = landing.caller.session;
     let stored = landing
         .pool
@@ -156,7 +162,11 @@ pub(super) async fn record(
                         | TransactionError::RollbackUnconfirmed(_)
                 )
             );
-            return (answer, settled);
+            return Recorded {
+                answer,
+                lock_usable: settled,
+                created: false,
+            };
         }
     };
     let mut answer = receipt.answer(already_landed || !created);
@@ -166,7 +176,11 @@ pub(super) async fn record(
             answer.insert("notification_pending".to_owned(), json!(unreached));
         }
     }
-    (answer, true)
+    Recorded {
+        answer,
+        lock_usable: true,
+        created,
+    }
 }
 
 /// `record_close_receipt`: the caller's receipt for this commit and whether this call created

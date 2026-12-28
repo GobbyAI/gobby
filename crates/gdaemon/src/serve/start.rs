@@ -402,14 +402,42 @@ where
             supervisor.worker_ops(),
             broker.clone(),
         );
+        let worker_ops = supervisor.worker_ops();
+        extensions.insert(worker_ops.clone());
+        let activation =
+            crate::front_door::registry::activation_plan(families, &bootstrap.front_door.routes);
+        if let Some(hooks) = activation
+            .iter()
+            .find(|entry| entry.family.name() == gobby_ingress::family::HOOKS_FAMILY)
+        {
+            crate::closure_evaluator::install(&mut extensions, hooks.backend);
+        }
+        let publisher: Arc<dyn gobby_core::family::FramePublisher> =
+            Arc::new(BroadcastBrokerPublisher::new(broker.clone()));
+        let machine = machine_id.as_deref().ok().and_then(|id| id.parse().ok());
+        let evaluator = extensions.get::<gobby_tasks::closure::ClosureEvaluatorPort>();
+        let close_and_landing = match (machine, evaluator) {
+            (Some(machine), Some(evaluator)) => mcp::task_close_candidate::production_fragments(
+                Arc::clone(&pool),
+                machine,
+                Arc::clone(&evaluator.0),
+                Arc::clone(&publisher),
+                worker_ops.clone(),
+            ),
+            _ => Vec::new(),
+        };
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
             composer_release,
             #[cfg(unix)]
-            worker_ops: supervisor.worker_ops(),
+            worker_ops,
         };
-        let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
+        let registry = mcp::registry_hook::registry_with_broker(
+            &mut deps,
+            broker.clone(),
+            close_and_landing,
+        )?;
         let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
         let policy_http = InternalCaller::for_backend(target, Arc::clone(&auth), form);
         let policy_worker = || WorkerHandle::new(supervisor.exchange_watch())
@@ -544,7 +572,6 @@ where
                 browser_testing.clone(),
             ),
         );
-        extensions.insert(supervisor.worker_ops());
         // Dormant: the Tasks family claims POST /api/tasks/{id}/claim only once it is Native.
         crate::agent_tools::install_assignment_notifier(
             &mut extensions,
@@ -610,10 +637,6 @@ where
                 })?;
                 extensions.insert(handlers);
             }
-            let activation = crate::front_door::registry::activation_plan(
-                families,
-                &bootstrap.front_door.routes,
-            );
             crate::cron_runtime::install_output_files(&mut extensions, home, &activation);
         }
         super::code_index_edit::install_for_native(
@@ -638,7 +661,7 @@ where
                     serve_pool: Some(Arc::clone(&pool)),
                     home: home.to_owned(),
                     routes: bootstrap.front_door.routes.clone(),
-                    publisher: Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
+                    publisher,
                     backend: Some(state.backend.clone()),
                     lease: state.lease_state.clone(),
                     epoch_source: Arc::clone(&epoch_source),

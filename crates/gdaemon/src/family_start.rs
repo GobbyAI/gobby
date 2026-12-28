@@ -178,9 +178,13 @@ async fn prepare_from(
             ),
         }
     }
-    if let Some(hooks) = activation
-        .iter()
-        .find(|entry| entry.family.name() == HOOKS_FAMILY)
+    if parts
+        .extensions
+        .get::<gobby_tasks::closure::ClosureEvaluatorPort>()
+        .is_none()
+        && let Some(hooks) = activation
+            .iter()
+            .find(|entry| entry.family.name() == HOOKS_FAMILY)
     {
         crate::closure_evaluator::install(&mut parts.extensions, hooks.backend);
     }

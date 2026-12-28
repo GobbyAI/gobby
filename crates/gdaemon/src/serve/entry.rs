@@ -22,13 +22,22 @@ use crate::startup::StartForm;
 #[cfg(unix)]
 use crate::startup::readiness::ReadinessProbes;
 
-/// The individually reviewed Tasks MCP reads selected by production serve.
+/// The individually reviewed Tasks MCP tools selected by production serve.
 #[cfg(any(unix, windows))]
-static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 2]> =
+static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 11]> =
     std::sync::LazyLock::new(|| {
         [
             ToolKey::new("gobby-tasks", "get_task"),
             ToolKey::new("gobby-tasks", "list_tasks"),
+            ToolKey::new("gobby-tasks", "close_task"),
+            ToolKey::new("gobby-tasks", "repair_closed_candidate"),
+            ToolKey::new("gobby-tasks", "record_attestation"),
+            ToolKey::new("gobby-tasks", "list_attestations"),
+            ToolKey::new("gobby-tasks", "link_commit"),
+            ToolKey::new("gobby-tasks", "unlink_commit"),
+            ToolKey::new("gobby-tasks", "auto_link_commits"),
+            ToolKey::new("gobby-tasks-ops", "set_landing_freeze"),
+            ToolKey::new("gobby-tasks-ops", "land_commit"),
         ]
     });
 

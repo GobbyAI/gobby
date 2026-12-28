@@ -588,6 +588,11 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"snapshot": JsonObject(), "agent": JsonObject(), "rules": Anything()},
     ),
     DomainOp(
+        name="refresh_landed_index",
+        func="gobby.worker.landing_index:refresh_landed_index",
+        params={"project_id": Str(), "commit": Str(), "paths": StrArray()},
+    ),
+    DomainOp(
         name="capture_terminal",
         func="gobby.worker.terminal_ops:capture_terminal",
         params={"terminal_id": Str(), "lines": Int()},
