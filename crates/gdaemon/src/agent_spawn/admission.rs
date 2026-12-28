@@ -206,7 +206,8 @@ pub(super) async fn prepare(
                 if args.claim
                     && tx
                         .query_opt(
-                            "SELECT 1 FROM task_dispatch_mutex WHERE task_id = $1",
+                            "SELECT 1 FROM task_dispatch_mutex
+                             WHERE task_id = $1 AND lease_until >= now()",
                             &[&task.id],
                         )
                         .await?
