@@ -17,7 +17,7 @@ use crate::lifecycle::worker_handshake::{
     ProtocolViolation, WorkerCallError, WorkerChannel, WorkerSession, perform_recovery_invoke,
 };
 use crate::lifecycle::worker_phases::WorkerStartError;
-use crate::wake_host::NativeAttentionHost;
+use crate::wake_host::{NativeAttentionHost, barrier_ids};
 
 impl RecoveryDriver {
     pub(crate) fn owns_native_agent_reconciliation(&self) -> bool {
@@ -84,11 +84,7 @@ impl RecoveryDriver {
                 if !outcome.settled || !barrier_complete(BarrierProvenance::Succeeded, &outcome) {
                     return Ok(0);
                 }
-                let excluded = outcome
-                    .queued_run_ids
-                    .iter()
-                    .filter_map(|id| id.parse().ok())
-                    .collect::<Vec<_>>();
+                let excluded = barrier_ids(&outcome.queued_run_ids)?;
                 host.reconcile_restart_runs(Some(&selected), &excluded)
                     .await
                     .map_err(|_| failed())
