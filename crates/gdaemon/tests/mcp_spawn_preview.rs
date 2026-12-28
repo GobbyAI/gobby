@@ -13,6 +13,8 @@ use gobby_daemon::mcp::routing::{Backend, BackendTable};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::mcp_spawn_capabilities::published;
+
 const SERVER: &str = "gobby-agents";
 const PROJECT: &str = "a4100000-0000-4000-8000-000000000001";
 const OTHER_PROJECT: &str = "a4100000-0000-4000-8000-000000000002";
@@ -26,7 +28,10 @@ const MISSING: &str =
     include_str!("../../../tests/contracts/v3/agents_mcp_ag1_evaluate_spawn_missing.json");
 
 fn registry(pool: Arc<Pool>, home: PathBuf) -> ToolRegistry {
-    let mut services = Extensions::new();
+    registry_with(pool, home, Extensions::new())
+}
+
+fn registry_with(pool: Arc<Pool>, home: PathBuf, mut services: Extensions) -> ToolRegistry {
     services.insert(TemplatesHome(home));
     production_registry(&mut ServeDeps {
         composer_release: None,
@@ -166,6 +171,69 @@ fn spawn_preview_native_calls_replay_corpus_without_writes() {
                 before,
                 "refusals changed spawn state"
             );
+        });
+    database.teardown().expect("drop the spawn preview fixture");
+}
+
+#[test]
+fn spawn_preview_refreshes_the_catalog_once_before_refusing_a_model() {
+    let database = crate::fixture_database::ready_database().expect("isolated test hub required");
+    let home = tempfile::tempdir().expect("isolated Gobby home");
+    let pool = pool(database.url());
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("spawn preview runtime")
+        .block_on(async {
+            seed(&pool).await;
+            let before = spawn_state(&pool).await;
+            for served in [true, false] {
+                let (coordinator, claude) =
+                    published(&pool, &["claude-sonnet-4-5"], &["codex-model"]).await;
+                if served {
+                    claude.list(&["claude-sonnet-4-5", "newer-model"]);
+                }
+                let mut services = Extensions::new();
+                services.insert(coordinator);
+                let registry = registry_with(Arc::clone(&pool), home.path().to_owned(), services);
+                let result = registry
+                    .call(
+                        SERVER,
+                        "evaluate_spawn",
+                        ToolContext {
+                            session_id: Some(SESSION.into()),
+                            project_id: Some(PROJECT.into()),
+                            ..ToolContext::default()
+                        },
+                        json!({
+                            "agent": "synthetic-ag1-model",
+                            "provider": "claude",
+                            "model": "newer-model",
+                        }),
+                    )
+                    .await
+                    .expect("native spawn preview result");
+                let errors: Vec<_> = result["items"]
+                    .as_array()
+                    .expect("preview items")
+                    .iter()
+                    .filter(|item| item["level"] == "error")
+                    .map(|item| item["code"].as_str().expect("diagnostic code"))
+                    .collect();
+                let expected: &[&str] = if served {
+                    &[]
+                } else {
+                    &["INCOMPATIBLE_MODEL_PROVIDER", "MODEL_UNRESOLVED"]
+                };
+                assert_eq!(errors, expected, "served after the refresh: {served}");
+                assert_eq!(result["can_spawn"], served);
+                assert_eq!(claude.refreshes(), 1, "served after the refresh: {served}");
+                assert_eq!(
+                    spawn_state(&pool).await,
+                    before,
+                    "preview changed spawn state"
+                );
+            }
         });
     database.teardown().expect("drop the spawn preview fixture");
 }

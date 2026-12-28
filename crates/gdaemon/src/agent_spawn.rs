@@ -80,6 +80,11 @@ pub trait SpawnIo: Send + Sync {
     fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>>;
 
     fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>>;
+
+    /// Collect the provider's model catalog again. Returns whether a collection ran.
+    fn recollect_capabilities<'a>(&'a self, _provider: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 pub struct LaunchPlan {

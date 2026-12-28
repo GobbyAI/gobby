@@ -406,6 +406,7 @@ mod mcp_proxy_compat;
 mod mcp_registry_hook;
 #[path = "mcp_registry_management.rs"]
 mod mcp_registry_management;
+mod mcp_spawn_capabilities;
 mod mcp_spawn_preview;
 
 #[path = "mcp_resolve.rs"]

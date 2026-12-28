@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use gobby_agents::capture::TerminalIncarnation;
+use gobby_ai::providers::capabilities::CapabilityCoordinator;
 use gobby_core::family::Extensions;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
@@ -17,7 +18,7 @@ use gobby_daemon::node_commands::Sandbox;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -29,6 +30,8 @@ use crate::fixture_database::migrated_database;
 mod checkout_admission;
 #[path = "mcp_spawn_lifecycle.rs"]
 mod lifecycle;
+#[path = "mcp_spawn_model_refresh.rs"]
+mod model_refresh;
 #[path = "mcp_spawn_task_state.rs"]
 mod task_state;
 
@@ -84,6 +87,10 @@ pub(crate) struct FakeIo {
     compensation_finished: tokio::sync::Notify,
     credentials: Option<Arc<gobby_runtime::managed::ManagedCredentials>>,
     last_launch: Mutex<Option<LaunchIdentity>>,
+    capabilities: OnceLock<CapabilityCoordinator>,
+    recollections: AtomicUsize,
+    /// The definition's model after a recollection.
+    model_switch: OnceLock<(Arc<Pool>, &'static str)>,
 }
 
 #[cfg(unix)]
@@ -125,6 +132,29 @@ impl SpawnIo for FakeIo {
 
     fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
         self.sandbox_settings.clone()
+    }
+
+    fn recollect_capabilities<'a>(&'a self, provider: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            self.recollections.fetch_add(1, Ordering::SeqCst);
+            let Some(coordinator) = self.capabilities.get() else {
+                return false;
+            };
+            let refreshed = coordinator.refresh_provider(provider).await;
+            if let Some((pool, model)) = self.model_switch.get() {
+                pool.get()
+                    .await
+                    .expect("definition connection")
+                    .execute(
+                        "UPDATE agent_definitions SET definition_json = definition_json || $1
+                         WHERE name = 'synthetic-open-recipient'",
+                        &[&json!({"model": model})],
+                    )
+                    .await
+                    .expect("switch the definition's model");
+            }
+            refreshed
+        })
     }
 
     fn launch<'a>(
