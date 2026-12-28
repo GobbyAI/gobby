@@ -14,7 +14,7 @@ from gobby.runtime_grants import GrantBundle, GrantRevocationStore
 from gobby.runtime_grants.schema import GrantPrincipal, PostgresDirect
 from gobby.storage.managed_credentials import ManagedCredentialManager
 from tests.runtime_grants.test_revocation import _service
-from tests.storage.test_managed_credentials import _manager
+from tests.storage.test_managed_credentials import _live_run, _manager
 from tests.storage.test_postgres_agent_authorization import AUTH_SCHEMA, AuthorizationFixture
 
 
@@ -80,13 +80,13 @@ def test_managed_generation_revoked_follows_revoked_at(
 ) -> None:
     fixture = authorization_fixture
     manager = _manager(fixture, tmp_path)
-    execution = uuid4()
+    execution = _live_run(fixture)
     try:
         live = manager.issue(
             managed_execution_id=execution,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution,
             expires_at=datetime.now(UTC) + timedelta(minutes=59),
         )
         assert live.credential_generation == 1
@@ -124,7 +124,7 @@ def test_principal_callback_reads_managed_revocation_from_the_database(
 ) -> None:
     fixture = authorization_fixture
     manager = _manager(fixture, tmp_path)
-    execution = uuid4()
+    execution = _live_run(fixture)
     in_memory = GrantRevocationStore()
     manager.bind_grant_revocations(in_memory)
     try:
@@ -132,7 +132,7 @@ def test_principal_callback_reads_managed_revocation_from_the_database(
             managed_execution_id=execution,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution,
             expires_at=datetime.now(UTC) + timedelta(minutes=59),
         )
         grant = _grant(
