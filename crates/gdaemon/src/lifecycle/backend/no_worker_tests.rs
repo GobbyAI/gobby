@@ -106,6 +106,46 @@ async fn advance_and_settle(duration: Duration) {
     }
 }
 
+fn trace_refusal(rig: &Rig, epoch: i64) -> String {
+    // Keep callsite interest correct when another test reaches the warning on a parallel thread.
+    let _rebuild_all = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let file = tempfile::NamedTempFile::new().expect("isolated warning log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(
+            file.reopen().expect("fixture log writer"),
+        ))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        assert!(!rig.attach(GENERATION, Some(epoch), &[], false));
+    });
+    std::fs::read_to_string(file.path()).expect("captured refusal")
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_attachment_warns_when_the_fence_epoch_does_not_match() {
+    let rig = Rig::new(RunnerMode::Rust, vec![group(NATIVE_GROUP, vec![])]);
+    rig.start();
+    let log = trace_refusal(&rig, EPOCH - 1);
+    advance_and_settle(2 * BOUND).await;
+    assert_eq!(rig.probe.runs(), 0);
+    rig.end().await;
+    assert!(log.contains("no-worker native recovery attachment refused"));
+    assert!(log.contains("reason=\"fence epoch does not match\""));
+    assert!(log.contains(&format!("generation={GENERATION}")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_attachment_warns_when_the_periodic_driver_is_missing() {
+    let rig = Rig::new(RunnerMode::Rust, vec![group(NATIVE_GROUP, vec![])]);
+    let log = trace_refusal(&rig, EPOCH);
+    advance_and_settle(2 * BOUND).await;
+    assert_eq!(rig.probe.runs(), 0);
+    assert!(log.contains("no-worker native recovery attachment refused"));
+    assert!(log.contains("reason=\"periodic driver missing\""));
+    assert!(log.contains(&format!("generation={GENERATION}")));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_current_recovery_outcome_attaches_once() {
     let mut delayed = group(NATIVE_GROUP, vec![]);

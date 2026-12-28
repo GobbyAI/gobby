@@ -371,6 +371,117 @@ impl ProcessLiveness for NoTerminal {
 }
 
 #[cfg(unix)]
+fn check_family_warning<F: std::future::Future<Output = ()>>(
+    test: &str,
+    message: &str,
+    exercise: impl FnOnce(std::path::PathBuf) -> F,
+) {
+    const CHILD_HOME: &str = "GOBBY_LOGGING_TEST_FAMILY_CHILD_HOME";
+    if let Some(home) = std::env::var_os(CHILD_HOME) {
+        let home = std::path::PathBuf::from(home);
+        install_pre_config();
+        activate(settings_in(&home.join("logs")), None).expect("activate log routes");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fixture runtime")
+            .block_on(exercise(home));
+        return;
+    }
+
+    let home = tempfile::tempdir().expect("isolated logging home");
+    let output = Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", test, "--nocapture"])
+        .current_dir(home.path())
+        .env(CHILD_HOME, home.path())
+        .output()
+        .expect("child test runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for file in ["daemon.log", "errors.log"] {
+        let log = read(&home.path().join("logs"), file);
+        assert_eq!(log.matches(message).count(), 1, "{message} in {file}");
+        assert!(!log.contains("missing-log-fixture-backup.jsonl"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn project_files_home_warning_reaches_daemon_logs() {
+    check_family_warning(
+        "logging::tests::routing::project_files_home_warning_reaches_daemon_logs",
+        "USER.md refused: files_home is not configured",
+        |home| async move {
+            std::fs::write(home.join("bootstrap.yaml"), "datastore_mode: local\n")
+                .expect("bootstrap without a files home");
+            assert_eq!(
+                gobby_projects::user_document::read_user_profile(&home).await,
+                Err("files_home is missing".to_owned())
+            );
+        },
+    );
+}
+
+#[cfg(unix)]
+async fn exercise_memory_restore_warning(home: std::path::PathBuf) {
+    use gobby_core::family::{ContextParts, Extensions, FamilyContext};
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_core::route_family::RouteFamily;
+    use gobby_memory::{BackupFixtureError, MemoryFamily};
+
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("isolated fixture endpoint");
+    let address = listener.local_addr().expect("fixture address");
+    let pool = Pool::build(
+        &format!("postgresql://fixture@{address}/fixture?sslmode=disable"),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-memory-log-fixture".into(),
+            acquire_timeout: std::time::Duration::from_secs(2),
+        },
+    )
+    .expect("construct the fixture pool");
+    let unbound = FamilyContext::unconfigured();
+    let context = FamilyContext::new(ContextParts {
+        publisher: unbound.publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(std::sync::Arc::new(pool)),
+        config: unbound.subscribe_config(),
+        home: home.clone(),
+        degraded: Default::default(),
+        config_publisher: unbound.config_publisher(),
+        startup: None,
+        extensions: Extensions::new(),
+    });
+    let memory = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&memory, &context)
+        .await
+        .expect("start isolated memory fixture");
+    assert_eq!(
+        memory
+            .restore_file_fixture(&home.join("missing-log-fixture-backup.jsonl"))
+            .await,
+        Err(BackupFixtureError::Failed)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn memory_restore_warning_reaches_daemon_logs() {
+    check_family_warning(
+        "logging::tests::routing::memory_restore_warning_reaches_daemon_logs",
+        "Memory backup restore failed",
+        exercise_memory_restore_warning,
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn process_routes_native_warnings_and_preserves_exclusions() {
     use gobby_workflows::event::SessionSource;
@@ -476,7 +587,12 @@ fn process_routes_native_warnings_and_preserves_exclusions() {
     let daemon = read(&logs, "daemon.log");
     let errors = read(&logs, "errors.log");
     let hooks = read(&logs, "hooks.log");
-    for message in [DAEMON_WARNING, INGRESS_WARNING, "native fixture error"] {
+    for message in [
+        DAEMON_WARNING,
+        INGRESS_WARNING,
+        "native fixture error",
+        "stop_ui_server called during test - skipping",
+    ] {
         assert_eq!(
             daemon.matches(message).count(),
             1,
@@ -503,7 +619,6 @@ fn process_routes_native_warnings_and_preserves_exclusions() {
         "native fixture info",
         "near-prefix fixture warning",
         "foreign fixture warning",
-        "stop_ui_server called during test - skipping",
         "IMAP fixture warning",
         "WebSocket fixture warning",
         ID_TAIL,
