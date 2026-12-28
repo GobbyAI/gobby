@@ -1,57 +1,14 @@
 use super::*;
-use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
-use gobby_daemon::mcp::surface::GatewayMount;
-use gobby_daemon::startup::StartForm;
-use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
 use gobby_test_support::credentials::mint_session_token;
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
 
-const CHILD: &str = "startup_no_worker::memory_reads::serve_child";
 const SERVER: &str = "gobby-memory";
 const GET: &str = "get_memory";
 const RELATED: &str = "get_related_memories";
 const GRAPH: &str = "search_knowledge_graph";
 const SIGNING_KEY: [u8; 32] = [0x4d; 32];
 
-struct FixtureProbes;
-
-impl ReadinessProbes for FixtureProbes {
-    async fn postgres(&self) -> Result<bool, ProbeError> {
-        Ok(true)
-    }
-
-    async fn qdrant(&self, _url: &str) -> bool {
-        true
-    }
-
-    async fn falkor(&self, _config: &ReadinessConfig, _graph: &str) -> bool {
-        true
-    }
-}
-
-#[test]
-#[ignore = "spawned by the isolated memory read tests"]
-fn serve_child() -> Result<()> {
-    anyhow::ensure!(std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"));
-    anyhow::ensure!(
-        std::env::var_os("GOBBY_HOME").as_deref() == Some(std::env::current_dir()?.as_os_str())
-    );
-    gobby_daemon::logging::install_pre_config();
-    gobby_daemon::serve::run_form_with_native_tools(
-        StartForm::NoWorker,
-        RunnerMode::Rust,
-        GatewayMount::Native,
-        &[],
-        |_| FixtureProbes,
-    )?;
-    Ok(())
-}
-
-fn serve(
-    run: &RunDatabase,
-    database: &mut postgres::Client,
-    configure: impl FnOnce(&FixtureRoot, &mut postgres::Client) -> Result<()>,
-) -> Result<(Boot, FixtureRoot)> {
+fn serve(run: &RunDatabase, database: &mut postgres::Client) -> Result<(Boot, FixtureRoot)> {
     let root = memory_fixture_root(run.url(), true)?;
     let path = root.bootstrap_path();
     let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -61,15 +18,8 @@ fn serve(
     std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
     std::fs::write(root.path().join("machine_id"), MACHINE_ID)?;
     write_capability_signing_key(root.path(), &SIGNING_KEY)?;
-    configure(&root, database)?;
-    let mut boot = boot_with(
-        &root,
-        "memory-reads",
-        &std::env::current_exe()?,
-        |command| {
-            command.args(["--exact", CHILD, "--ignored"]);
-        },
-    );
+    no_graph(&root, database)?;
+    let mut boot = boot(&root, "memory-reads");
     wait_for_row_matching(&mut boot, root.ports.http, BOOT_WAIT, |row| {
         row["done"] == true && row["restart_recovery_pending"] != true
     })
@@ -167,7 +117,7 @@ fn initialize_database() -> Result<(RunDatabase, postgres::Client)> {
 fn memory_reads_stay_on_proxy_by_default() -> Result<()> {
     let (run, mut database) = initialize_database()?;
     let (project, _) = seed_projects(&mut database)?;
-    let (_boot, root) = serve(&run, &mut database, no_graph)?;
+    let (_boot, root) = serve(&run, &mut database)?;
     let session = seed_session(&mut database, project)?;
     let memory = Uuid::new_v4();
     for (tool, arguments) in [
