@@ -35,6 +35,7 @@ const RESERVED_EXTRA_ENV_KEYS: &[&str] = &[
     "GOBBY_AGENT_RUN_ID",
     "GOBBY_IS_SPAWNED_AGENT",
     "GOBBY_AGENT_API_TOKEN",
+    "GOBBY_MANAGED_EXECUTION_BOOTSTRAP",
     "GOBBY_WORKFLOW_NAME",
     "GOBBY_PROJECT_ID",
     "GOBBY_AGENT_DEPTH",
@@ -80,10 +81,10 @@ const MCP_CONNECT_TIMEOUT_MS_VALUE: &str = "60000";
 pub fn build_env(payload: &SpawnPayload, inputs: &EnvInputs<'_>) -> Result<ProviderEnv> {
     let cli = payload.provider.as_str();
     let mut env = inputs.cache_env.clone();
-    insert_identity(&mut env, payload, inputs);
+    insert_identity(&mut env, payload, inputs.front_door_url, inputs.prompt_file);
     apply_extra_env(&mut env, payload, inputs.gobby_home, inputs.ambient);
     apply_provider_env(&mut env, payload, inputs.cwd);
-    // The sandbox run environment is complete, so its values win over the layers above.
+    // The sandbox supplies run-owned additions such as the copied prompt and private caches.
     env.extend(inputs.sandbox_launch.env.clone());
     apply_ambient(&mut env, cli, inputs.ambient);
     let denied = exec_removed_keys(cli, &env, inputs.ambient);
@@ -96,13 +97,22 @@ pub fn build_env(payload: &SpawnPayload, inputs: &EnvInputs<'_>) -> Result<Provi
     for key in ["VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT"] {
         env.insert(key.to_string(), String::new());
     }
+    // Preserve the terminal host's legacy precedence, including the marker in gterminal/src/lib.rs.
+    for (key, value) in [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("GTERM_ENV", "1"),
+    ] {
+        env.insert(key.into(), value.into());
+    }
     Ok(ProviderEnv { argv_prefix, env })
 }
 
-fn insert_identity(
+pub(super) fn insert_identity(
     env: &mut BTreeMap<String, String>,
     payload: &SpawnPayload,
-    inputs: &EnvInputs<'_>,
+    front_door_url: &str,
+    prompt_file: &Path,
 ) {
     let mut set = |key: &str, value: String| {
         env.insert(key.to_string(), value);
@@ -113,16 +123,17 @@ fn insert_identity(
     set("GOBBY_PROJECT_ID", payload.project_id.clone());
     set("GOBBY_AGENT_DEPTH", payload.agent_depth.to_string());
     set("GOBBY_MAX_AGENT_DEPTH", payload.max_agent_depth.to_string());
-    set("GOBBY_DAEMON_URL", inputs.front_door_url.to_string());
-    set(
-        "GOBBY_PROMPT_FILE",
-        inputs.prompt_file.display().to_string(),
-    );
-    if let Some(parent) = non_empty(&payload.parent_session_id) {
-        set("GOBBY_PARENT_SESSION_ID", parent.to_string());
-    }
-    if let Some(workflow) = non_empty(&payload.workflow_name) {
-        set("GOBBY_WORKFLOW_NAME", workflow.to_string());
+    set("GOBBY_DAEMON_URL", front_door_url.to_string());
+    set("GOBBY_PROMPT_FILE", prompt_file.display().to_string());
+    for (name, value) in [
+        ("GOBBY_PARENT_SESSION_ID", &payload.parent_session_id),
+        ("GOBBY_WORKFLOW_NAME", &payload.workflow_name),
+    ] {
+        if let Some(value) = non_empty(value) {
+            env.insert(name.to_string(), value.to_string());
+        } else {
+            env.remove(name);
+        }
     }
 }
 
@@ -176,7 +187,7 @@ fn apply_provider_env(env: &mut BTreeMap<String, String>, payload: &SpawnPayload
 }
 
 /// The native env policy's ambient layer: allowlisted keys the spawn does not already set.
-fn apply_ambient(
+pub(super) fn apply_ambient(
     env: &mut BTreeMap<String, String>,
     cli: &str,
     ambient: &BTreeMap<String, String>,
@@ -196,7 +207,7 @@ fn apply_ambient(
 
 /// Port of `merge_spawn_path`: the preferred entries, then the base entries, deduplicated,
 /// with the managed tool bin placed ahead of them.
-fn merge_spawn_path(
+pub(super) fn merge_spawn_path(
     env: &mut BTreeMap<String, String>,
     preferred: &str,
     gobby_home: &Path,

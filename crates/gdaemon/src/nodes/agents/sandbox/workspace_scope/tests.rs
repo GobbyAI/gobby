@@ -125,6 +125,7 @@ fn write_grants_never_cover_shared_workspace_folders() -> Result<()> {
         operator_bootstrap: None,
         credential_authority_roots: Vec::new(),
         env: Default::default(),
+        explicit_provider_controls: Default::default(),
         provider_executable: None,
         allow_run_unix_sockets: false,
         daemon_port: 1,
