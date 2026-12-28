@@ -449,12 +449,14 @@ async fn periodic_work_runs_before_optional_dream_recovery_retries() -> anyhow::
                 calls: AtomicUsize::new(0),
             });
             let registry = RecoveryRegistry::default();
-            registry.register(
-                "fixture-memory",
-                MemoryDreamReconcile,
-                StepTiming::EveryStart,
-                step.clone(),
-            )?;
+            registry
+                .register(
+                    "fixture-memory",
+                    MemoryDreamReconcile,
+                    StepTiming::EveryStart,
+                    step.clone(),
+                )
+                .expect("register the fixture Dream recovery step");
             let progress = RecoveryProgress::new();
             rig.supervisor.fence = Some(fence.clone());
             rig.supervisor.loss = Some(lease.loss());
