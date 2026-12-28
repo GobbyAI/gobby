@@ -41,7 +41,7 @@ pub(in crate::mcp) async fn request_scope(
     pool: Option<&Pool>,
     parts: &Parts,
     mut values: Map<String, Value>,
-) -> Result<RequestScope, Response> {
+) -> Result<RequestScope, Reply> {
     let actor = match parts.extensions.get::<Admission>() {
         // Only here: the management routes stay closed to a confined browser.
         Some(Admission::Admitted(Caller::BrowserConfined(confinement))) => {
@@ -52,7 +52,7 @@ pub(in crate::mcp) async fn request_scope(
         Some(Admission::Admitted(caller)) => Actor::http(caller),
         _ => None,
     };
-    let actor = authorize(actor, Operation::List).map_err(respond)?;
+    let actor = authorize(actor, Operation::List)?;
     query_selectors(parts, &mut values);
     if value_text(&values, "project_id").is_none()
         && value_text(&values, "scope") != Some("global")
@@ -60,15 +60,15 @@ pub(in crate::mcp) async fn request_scope(
     {
         values.insert("project_id".to_owned(), Value::String(project));
     }
-    let project = Service::project(actor, None, &values).map_err(respond)?;
+    let project = Service::project(actor, None, &values)?;
     if actor.is_operator() && project != GLOBAL {
         let Some(pool) = pool else {
-            return Err(respond(Reply::unavailable()));
+            return Err(Reply::unavailable());
         };
         match store::project_exists(pool, project).await {
             Ok(true) => {}
-            Ok(false) => return Err(respond(Reply::unresolved_project())),
-            Err(_) => return Err(respond(Reply::unavailable())),
+            Ok(false) => return Err(Reply::unresolved_project()),
+            Err(_) => return Err(Reply::unavailable()),
         }
     }
     Ok(RequestScope {
@@ -252,6 +252,6 @@ async fn handle(
     )
 }
 
-fn respond(reply: Reply) -> Response {
+pub(in crate::mcp) fn respond(reply: Reply) -> Response {
     (reply.status, Json(reply.body)).into_response()
 }

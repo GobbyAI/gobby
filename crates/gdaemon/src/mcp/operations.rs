@@ -24,7 +24,9 @@ use uuid::Uuid;
 
 use super::external::{ExternalBackend, ToolVectors, failure_text, refresh_budget};
 use super::native_tools::NativeTools;
-use super::registry::management::{BODY_LIMIT, GLOBAL, RequestScope, request_scope, scope_label};
+use super::registry::management::{
+    BODY_LIMIT, GLOBAL, RequestScope, request_scope, respond, scope_label,
+};
 use super::registry::{self, ServerRow, write::ToolChanges};
 use crate::front_door::FrontDoorState;
 
@@ -144,7 +146,7 @@ async fn status(State(state): State<FrontDoorState>, request: Request<Body>) -> 
     let pool = state.context.serve_pool();
     let scope = match request_scope(pool.as_deref(), &parts, Map::new()).await {
         Ok(scope) => scope,
-        Err(refusal) => return refusal,
+        Err(refusal) => return respond(refusal),
     };
     let Some(services) = Services::bound(&state) else {
         return failed("MCP operations unavailable");
@@ -212,7 +214,7 @@ async fn refresh(State(state): State<FrontDoorState>, request: Request<Body>) ->
     let pool = state.context.serve_pool();
     let scope = match request_scope(pool.as_deref(), &parts, values).await {
         Ok(scope) => scope,
-        Err(refusal) => return refusal,
+        Err(refusal) => return respond(refusal),
     };
     let Some(services) = Services::bound(&state) else {
         return failed("MCP operations unavailable");

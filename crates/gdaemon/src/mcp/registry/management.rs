@@ -27,7 +27,7 @@ use crate::mcp::external::{ExternalBackend, RegistryEffectContext};
 use crate::mcp::registry_hook::NativeToolsSlot;
 
 pub(crate) use http::MCP_REGISTRY;
-pub(in crate::mcp) use http::{BODY_LIMIT, RequestScope, request_scope};
+pub(in crate::mcp) use http::{BODY_LIMIT, RequestScope, request_scope, respond};
 
 pub(in crate::mcp) const GLOBAL: Uuid = match Uuid::try_parse(GLOBAL_PROJECT_ID) {
     Ok(id) => id,
@@ -87,7 +87,7 @@ enum Surface {
     Tool,
 }
 
-struct Reply {
+pub(in crate::mcp) struct Reply {
     status: StatusCode,
     body: Value,
 }
