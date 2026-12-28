@@ -15,7 +15,7 @@ autotests = false
 [features]
 default = []
 # The one shared child-process launcher and its private watchdog.
-child-process = ["dep:tokio", "dep:tempfile", "tokio/process", "tokio/io-util", "tokio/net"]
+child-process = ["dep:tokio", "dep:tempfile", "tokio/fs", "tokio/process", "tokio/io-util", "tokio/net"]
 acp-client = ["child-process", "dep:tokio-tungstenite", "dep:futures-util"]
 # Test support: the shared fake child driver consumers' tests launch in place of a provider CLI.
 # Only test targets and dev-dependency edges turn it on; it is not part of `full`.
