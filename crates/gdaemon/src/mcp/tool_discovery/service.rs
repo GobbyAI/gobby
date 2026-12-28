@@ -55,21 +55,26 @@ pub(super) async fn embed_for_caller(context: &FamilyContext, head: &Parts, body
     }
 }
 
-/// The project that embed, search and recommend work in.
+/// The project that embed, search and recommend work in: the one of `cwd`, for an agent too.
+/// Without a `cwd`, an agent works in the project of its credential.
 async fn caller_project(head: &Parts, body: &Value) -> Option<Uuid> {
+    let cwd = body
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.is_empty());
     match head.extensions.get::<Admission>() {
-        Some(Admission::Admitted(Caller::Agent(claims))) => {
+        Some(Admission::Admitted(Caller::Agent(claims))) if cwd.is_none() => {
             Uuid::parse_str(&claims.project_id).ok()
         }
         Some(Admission::Admitted(
-            Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. },
-        )) => project_from_cwd(body.get("cwd").and_then(Value::as_str)).await,
+            Caller::Agent(_) | Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. },
+        )) => project_from_cwd(cwd).await,
         _ => None,
     }
 }
 
 async fn project_from_cwd(cwd: Option<&str>) -> Option<Uuid> {
-    let cwd = cwd.filter(|cwd| !cwd.is_empty()).map(PathBuf::from);
+    let cwd = cwd.map(PathBuf::from);
     tokio::task::spawn_blocking(move || {
         let cwd = cwd.or_else(|| std::env::current_dir().ok())?;
         let project = find_project_root(&cwd)?;
