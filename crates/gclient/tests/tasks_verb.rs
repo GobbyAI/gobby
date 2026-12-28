@@ -688,7 +688,7 @@ async fn task_dep_tree_replays_blocked_child() {
             (
                 DEP_TREE,
                 json!({"task_id": CHILD}),
-                json!({"success": true, "result": {"id": CHILD, "blockers": [{"id": BLOCKER}], "blocking": []}}),
+                json!({"success": true, "result": {"id": CHILD, "blockers": [{"id": BLOCKER}]}}),
             ),
         ],
         &[],
@@ -727,6 +727,26 @@ async fn task_dep_cycles_replays_no_cycles() {
 #[tokio::test]
 async fn task_dep_cycles_replays_extra_argument_without_request() {
     replay_task_relation("cli_v2_tasks_dep_cycles_extra_argument", &[], &[]).await;
+}
+
+#[tokio::test]
+async fn task_dep_cycles_prints_short_ids_to_stderr() {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue(
+        "POST",
+        DEP_CYCLES,
+        200,
+        json!({"success": true, "result": {"has_cycles": true, "cycles": [[TASK_ID, BLOCKER, TASK_ID]]}}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = tasks::run(&["dep".into(), "cycles".into()], cwd.path(), &client).await;
+    assert_eq!(output.exit, 0);
+    assert!(output.stdout.is_empty(), "{}", output.stdout);
+    assert_eq!(
+        output.stderr,
+        "Found 1 dependency cycles:\n  69b61d36 -> c2000000 -> 69b61d36\n"
+    );
 }
 
 #[tokio::test]

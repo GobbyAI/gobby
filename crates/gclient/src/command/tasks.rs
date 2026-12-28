@@ -48,7 +48,7 @@ const PYTHON_COMMANDS: [&str; 25] = [
 
 /// The Python subcommands gclient does not port (map-v2 V2 owns them). Each is refused here
 /// before any request instead of falling into the show usage.
-const UNPORTED_COMMANDS: [&str; 15] = [
+const UNPORTED_COMMANDS: [&str; 13] = [
     "create",
     "update",
     "close",
@@ -59,9 +59,7 @@ const UNPORTED_COMMANDS: [&str; 15] = [
     "backup",
     "restore",
     "compact",
-    "dep",
     "label",
-    "commit",
     "expand",
     "clean",
 ];
@@ -169,6 +167,9 @@ mod diff;
 #[path = "tasks_doctor.rs"]
 mod doctor;
 
+#[path = "tasks_relations.rs"]
+mod relations;
+
 #[cfg(test)]
 #[path = "../../tests/tasks_ready_verb.rs"]
 mod ready_tests;
@@ -263,6 +264,12 @@ async fn run_in_terminal(
         if verb == "doctor" {
             return doctor::run(rest, client).await;
         }
+        if verb == "dep" {
+            return relations::dep(rest, cwd, client).await;
+        }
+        if verb == "commit" {
+            return relations::commit(rest, cwd, client).await;
+        }
         if UNPORTED_COMMANDS.contains(&verb.as_str()) {
             return group_usage(&format!("Command '{verb}' is not available in gclient."));
         }
@@ -291,7 +298,7 @@ async fn show(
     cwd: &Path,
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let (task, project) = match resolve_task(reference, cwd, client).await? {
+    let (task, project) = match resolve_task(reference, cwd, client, true).await? {
         Resolution::Found { task, project } => (task, project),
         Resolution::Unresolved(output) => return Ok(output),
     };
@@ -326,6 +333,7 @@ async fn resolve_task(
     reference: &str,
     cwd: &Path,
     client: &OperatorClient,
+    brief: bool,
 ) -> Result<Resolution, CommandError> {
     if reference.is_empty() {
         return Ok(Resolution::Unresolved(not_found(
@@ -352,7 +360,7 @@ async fn resolve_task(
         None
     };
     let reference = normalized.as_deref().unwrap_or(reference);
-    let task = match get_task(client, project.as_deref(), reference, true).await? {
+    let task = match get_task(client, project.as_deref(), reference, brief).await? {
         TaskLookup::Found(task) => task,
         TaskLookup::Missing(error) => {
             let reference = escape_terminal_text(reference);
