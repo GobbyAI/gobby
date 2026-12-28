@@ -284,13 +284,23 @@ async fn an_exit_event_settles_only_its_own_slot_epoch_and_sequence() -> anyhow:
 #[tokio::test]
 async fn an_interrupted_stream_withdraws_readiness_until_the_next_recovery() -> anyhow::Result<()> {
     let case = Case::new().await?;
-    case.recover(vec![], &[]).await?;
+    let row = case.live().await?;
+    let inventory = vec![listed(&row, "committed")];
+    case.recover(inventory.clone(), &[]).await?;
     assert_eq!(case.published(), Some(case.expected()));
 
     case.settler.interrupt();
     assert_eq!(case.published(), None);
 
-    case.recover(vec![], &[]).await?;
+    case.recover(inventory.clone(), &[]).await?;
+    assert_eq!(case.published(), Some(case.expected()));
+
+    let skipped = exited(&row, EPOCH, SEQ + 2, slot(&row));
+    assert!(case.settler.observe(&skipped).await.is_err());
+    assert_eq!(case.published(), None, "a skipped sequence number");
+    assert_eq!(case.state(&row).await?, State::Live);
+
+    case.recover(inventory, &[]).await?;
     assert_eq!(case.published(), Some(case.expected()));
     Ok(())
 }
