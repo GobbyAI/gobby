@@ -1,9 +1,9 @@
 //! The hold-open lane's [`Interactions`] over the pending interaction store, and the one place
 //! that builds that store.
 //!
-//! Dormant: nothing calls [`bind`]. The hook door's `interactions()` stays `None` until the chat
-//! runtime supplies a production [`ConversationLookup`]; a tool held without one would wait
-//! where no client could see it.
+//! Dormant: only the web-chat start calls [`bind`]'s work, and serve composes that start behind
+//! `pending_interaction_cut`, which is off. A start without a production [`ConversationLookup`]
+//! binds nothing; a tool held without one would wait where no client could see it.
 
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ use crate::front_door::hook_execution::lanes::{HoldAdmission, Interactions};
 use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 
 /// Python's default `timeout_seconds`; the hook route passes no other.
-const TIMEOUT_SECONDS: u32 = 300;
+pub(crate) const TIMEOUT_SECONDS: u32 = 300;
 
 /// Holds a web-chat tool or question in the store until it is answered, a port of the create,
 /// broadcast and wait steps of `hook_hold_open.py`. Answers are the store's, unchanged, and the

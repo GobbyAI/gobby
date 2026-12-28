@@ -171,7 +171,7 @@ fn dream_reconcile_cut(_ctx: &FamilyContext) -> bool {
 }
 
 /// CP-WAVE3-CUT has not flipped at this head.
-fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {
+pub(crate) fn pending_interaction_cut(_ctx: &FamilyContext) -> bool {
     false
 }
 

@@ -2,10 +2,11 @@
 //! `tool_status` frame a held tool publishes, ports of `src/gobby/servers/pending_interactions.py`
 //! and the web-chat branch of `src/gobby/servers/routes/mcp/hook_hold_open.py`.
 //!
-//! Dormant: nothing calls [`bind`], which builds the store once for the hold-open lane and the
-//! web decision host to share. The hook door's `interactions()` stays `None` until the daemon
-//! builds the web chat runtime (the production [`ConversationLookup`]) and a production
-//! `TurnReducer` to bind with.
+//! Dormant: serve composes the one [`startup::WebChatStart`], which the hook lane, the web
+//! decision host and the reconnect host share, only when `pending_interaction_cut` is on. It is
+//! off, so the hook door's `interactions()` answers `None` and nothing is registered. An active
+//! cut also needs the web chat runtime (the production [`ConversationLookup`]); without it the
+//! lane refuses every hold.
 //!
 //! The store enters each interaction's turn wait after its row is inserted and before the frame
 //! is published. It resolves that wait at resolve, expire, timeout, supersede and startup expiry,
@@ -26,9 +27,12 @@
 //! - N5: each settle writes its turn wait before it wakes the waiter; Python wakes first. Startup
 //!   expiry follows the same order. One store-wide turn gate serializes every create and settle
 //!   that writes a turn wait, so no interaction is resolved before it is entered.
-//! - N3 (ruled parity): the pending-tool frame reaches Python's recipients, every client whose
-//!   conversation is unset or equal, through [`PendingToolFrames`]. Until the chat runtime's
+//! - N3: the pending-tool frame reaches Python's recipients, every client whose conversation is
+//!   unset or equal, only when the client may answer for the session's project and session.
+//!   Python also sends it to clients that may not. Until the chat runtime's
 //!   [`ConversationLookup`] is bound nothing is published, and there is never a wider fallback.
+//! - A web answer settles only a pending tool of its own session and project; Python resolves
+//!   any interaction id from any live conversation.
 //! - N4: no Telegram question is asked until COMMS-2 activates, because the Python worker owns
 //!   every live channel and every inbound answer until then. [`bind`] therefore leaves out the
 //!   question controller; [`NativeInteractions::with_questions`] adds it.
@@ -40,6 +44,7 @@
 //! - `rebroadcast` leaves out the keys of a payload that is not an object; every payload stored
 //!   here is one.
 
+pub mod answers;
 pub mod binding;
 pub mod publish;
 mod question;
@@ -67,6 +72,8 @@ impl std::error::Error for HoldAuthorityUnavailable {}
 pub use publish::{ConnectionFrames, ConversationLookup, PendingToolFrames, pending_tool_frame};
 pub use store::{Held, NewInteraction, PendingContext, PendingInteractionStore, wait_resolution};
 
+#[cfg(test)]
+mod answers_tests;
 #[cfg(test)]
 mod binding_tests;
 #[cfg(test)]

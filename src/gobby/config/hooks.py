@@ -75,6 +75,16 @@ class HookTimeoutConfig(BaseModel):
         gt=0,
         description="Provider hook timeout in seconds emitted by supported installers.",
     )
+    hold_answer_margin_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=300,
+        description=(
+            "Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. "
+            "The hook client accepts at most 600 seconds in total. The limit AGY itself "
+            "enforces changes only with the next gobby install."
+        ),
+    )
     inline_mcp_wait_seconds: float = Field(
         default=10.0,
         gt=0,

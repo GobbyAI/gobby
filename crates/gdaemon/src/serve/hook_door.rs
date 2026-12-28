@@ -11,6 +11,7 @@ use gobby_agents::attention::AttentionStore;
 use gobby_agents::host::SharedAttentionHost;
 use gobby_agents::messaging::WakeDispatcher;
 use gobby_agents::messaging::wake::{LiveWakeDispatcher, WAKE_PROMPT, WakeRequest};
+use gobby_agents::turn::DatabaseTurnReducer;
 use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::domain_error::DomainError;
@@ -35,9 +36,11 @@ use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions_with_backend,
 };
 use crate::front_door::hook_runtime::observer_host::ObserverHost;
+use crate::hold_open_interactions::ConversationLookup;
+use crate::hold_open_interactions::startup::{self, StartedInteractions, WebChatStart};
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
 use crate::hook_inbox_drain::{BARRIER_HARD_LIMIT, HubInboxDrain};
-use crate::lifecycle::ownership::ProcessorOwner;
+use crate::lifecycle::ownership::{ProcessorOwner, pending_interaction_cut};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
@@ -48,7 +51,7 @@ use crate::wake_host::{
     ComposerFeed, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
     TerminalHandles, TranscriptTurn, focus_observer,
 };
-use crate::websocket::broker::BroadcastBroker;
+use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
 #[cfg(test)]
 #[cfg(unix)]
@@ -70,6 +73,7 @@ pub(super) struct ServedDoor {
     drain: Option<Arc<HubInboxDrain>>,
     processor: Option<Arc<Processor>>,
     replay: Option<Arc<WakeReplay>>,
+    holds: Option<Arc<WebChatStart>>,
     /// Rebuilt by the drop for its one spawned shutdown.
     dropped: bool,
 }
@@ -94,6 +98,7 @@ impl Drop for ServedDoor {
                 drain,
                 processor: self.processor.take(),
                 replay,
+                holds: self.holds.take(),
                 dropped: true,
             })));
         }
@@ -158,6 +163,7 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
     });
     served.replay = replay;
     let hold_open_interactions = interactions(ctx, parts).await;
+    served.holds = parts.extensions.get::<WebChatStart>();
     if let Some(handles) = handles {
         parts
             .extensions
@@ -283,6 +289,7 @@ fn bind_drain_consumers(
         drain,
         processor: None,
         replay: None,
+        holds: None,
         dropped: false,
     }
 }
@@ -453,6 +460,8 @@ fn terminal_handles(
 
 const DOOR_UNBOUND: &str = "the hook door needs a serve handle that is missing; it stays unbound";
 const LANES_UNBOUND: &str = "the hook lanes need a serve handle that is missing; they stay unbound";
+const HOLDS_UNBOUND: &str =
+    "the held interactions need a serve handle that is missing; every hold is refused";
 
 /// `value`, warning with `unbound` and the handle's type name when it is missing.
 fn present<T>(value: Option<T>, unbound: &str, handle: &str) -> Option<T> {
@@ -487,12 +496,62 @@ fn lifecycle_feeds(ctx: &FamilyContext, parts: &mut ContextParts, door: &HookDoo
     parts.extensions.insert(port);
 }
 
-/// The pending interactions the bound door holds open. Unbound: none.
+/// The pending interactions the bound door holds open. Unbound, or while the worker still serves
+/// them: none.
 async fn interactions(
-    _ctx: &FamilyContext,
-    _parts: &mut ContextParts,
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
 ) -> Option<Arc<dyn Interactions>> {
-    None
+    interactions_with(ctx, parts, pending_interaction_cut(ctx)).await
+}
+
+async fn interactions_with(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    cut: bool,
+) -> Option<Arc<dyn Interactions>> {
+    if !cut {
+        return None;
+    }
+    let start = web_chat_start(ctx, parts);
+    if let Some(start) = &start {
+        parts.extensions.insert_shared(Arc::clone(start));
+    }
+    Some(Arc::new(StartedInteractions(start)))
+}
+
+/// The process's one web-chat start, registered for its recovery slot. With a piece missing
+/// nothing is registered: the slot fails and the lane refuses every hold.
+fn web_chat_start(ctx: &FamilyContext, parts: &ContextParts) -> Option<Arc<WebChatStart>> {
+    let pool = present(ctx.serve_pool(), HOLDS_UNBOUND, "serve pool")?;
+    let broker = present(
+        ctx.extension::<BroadcastBroker>(),
+        HOLDS_UNBOUND,
+        "BroadcastBroker",
+    )?;
+    let lookup = present(
+        parts.extensions.get::<Arc<dyn ConversationLookup>>(),
+        HOLDS_UNBOUND,
+        "ConversationLookup",
+    )?;
+    let registry = present(
+        parts.extensions.get::<RecoveryRegistry>(),
+        HOLDS_UNBOUND,
+        "RecoveryRegistry",
+    )?;
+    let start = WebChatStart::new(
+        Arc::clone(&pool),
+        Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::clone(
+            &*broker,
+        ))),
+        Some(Arc::clone(&*lookup)),
+        Arc::new(DatabaseTurnReducer::new(pool, status_sink(ctx))),
+    );
+    if let Err(error) = startup::register(&registry, Arc::clone(&start)) {
+        tracing::warn!(target: TARGET, ?error, "web-chat start registration refused");
+        return None;
+    }
+    Some(start)
 }
 
 /// The gateway's pre-dispatch policy for the front door's routes: this door's when hooks are
@@ -513,7 +572,8 @@ pub(super) fn bind(ctx: &FamilyContext) -> Option<ServedDoor> {
     Some(served)
 }
 
-/// Drains the allow audit once the doors have closed, then stops the hub's recovery. Logs
+/// Once the doors have closed: ends the held interactions within the allow audit's own limit,
+/// drains that audit, then stops the hub's recovery. Logs
 /// counts only.
 pub(super) async fn shutdown(served: Option<ServedDoor>) {
     let Some(mut served) = served else {
@@ -525,6 +585,12 @@ pub(super) async fn shutdown(served: Option<ServedDoor>) {
         tracing::error!(target: TARGET, %error, "wake replay did not stop");
     }
     let drain = served.drain.take();
+    if let Some(holds) = served.holds.take() {
+        let bound = served.door.as_ref().map_or(AUDIT_DRAIN_BOUND, |door| {
+            door.audit_timeout().min(AUDIT_DRAIN_BOUND)
+        });
+        holds.stop(bound).await;
+    }
     if let Some(door) = served.door.take() {
         let counts = door.shutdown_audit(AUDIT_DRAIN_BOUND).await;
         tracing::info!(target: TARGET, ?counts, "hook door allow audit drained");

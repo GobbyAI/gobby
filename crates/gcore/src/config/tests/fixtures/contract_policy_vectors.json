@@ -2236,6 +2236,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.hold_answer_margin_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.inline_mcp_credential_ttl_seconds",
       "public": "plain",
       "removed": false
