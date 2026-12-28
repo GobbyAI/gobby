@@ -191,6 +191,7 @@ mod tests {
 
     #[test]
     fn production_selects_all_reviewed_task_reads() {
+        assert!(FAMILIES.iter().all(|family| family.name() != "tasks"));
         let profile: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../tests/contracts/fixtures/b0_read/activation.json"
         ))
