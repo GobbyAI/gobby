@@ -415,8 +415,6 @@ fn project_files_home_warning_reaches_daemon_logs() {
         "logging::tests::routing::project_files_home_warning_reaches_daemon_logs",
         "USER.md refused: files_home is not configured",
         |home| async move {
-            std::fs::write(home.join("bootstrap.yaml"), "datastore_mode: local\n")
-                .expect("bootstrap without a files home");
             assert_eq!(
                 gobby_projects::user_document::read_user_profile(&home).await,
                 Err("files_home is missing".to_owned())
@@ -440,7 +438,7 @@ async fn exercise_memory_restore_warning(home: std::path::PathBuf) {
         &format!("postgresql://fixture@{address}/fixture?sslmode=disable"),
         PoolSettings {
             max_size: 2,
-            application_name: "gobby-memory-log-fixture".into(),
+            application_name: "gobby-gdaemon-memory-log-fixture".into(),
             acquire_timeout: std::time::Duration::from_secs(2),
         },
     )
