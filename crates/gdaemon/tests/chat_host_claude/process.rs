@@ -476,14 +476,18 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         ".capability_signing_key-staging",
     ] {
         let path = files.at("other-gobby-home").join(protected);
-        assert!(
-            lists
-                .deny_write
-                .iter()
-                .any(|entry| std::path::Path::new(entry) == path),
-            "{}",
-            path.display()
-        );
+        for (name, entries) in [
+            ("denyRead", &lists.deny_read),
+            ("denyWrite", &lists.deny_write),
+        ] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| std::path::Path::new(entry) == path),
+                "{name} must protect {}",
+                path.display()
+            );
+        }
     }
     policy["extra_read_paths"] = json!([files.at("other-gobby-home/bootstrap.yaml")]);
     launch.sandbox.policy = SandboxPolicy::Enabled(policy);
@@ -499,10 +503,12 @@ async fn configured_endpoint_is_checked_again_for_each_process() -> Result<()> {
     let first = files.start(&launch).await.map_err(anyhow::Error::msg)?;
     assert_eq!(child(&first)["ANTHROPIC_BASE_URL"], BASE);
 
-    for address in ["http://8.8.8.8:9123/v1", "http://localhost:9123/v1"] {
-        endpoints.configure(address, Some(KEY));
-        assert!(files.refusal(&launch).await.is_some(), "{address}");
-    }
+    endpoints.configure("http://8.8.8.8:9123/v1", Some(KEY));
+    assert!(files.refusal(&launch).await.is_some());
+
+    endpoints.configure("http://localhost:9123/v1", Some(KEY));
+    let loopback = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    assert_eq!(child(&loopback)["ANTHROPIC_BASE_URL"], BASE);
 
     let private = "http://192.168.1.10:9123/v1";
     endpoints.configure(private, Some(KEY));

@@ -64,6 +64,12 @@ fn launch_uses_owned_workspace_and_current_resume_state() -> Result<()> {
             .await
             .map_err(anyhow::Error::msg)?
             .context("the authorized chat row")?;
+        assert!(
+            unpublished(Arc::clone(&pool))
+                .launch("claude", &request, &row)
+                .await
+                .is_err()
+        );
         let launch = port
             .launch("claude", &request, &row)
             .await
