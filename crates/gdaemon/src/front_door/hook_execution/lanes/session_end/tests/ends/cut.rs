@@ -50,6 +50,7 @@ use crate::periodic::unhealthy_agents::SweepHost;
 use crate::startup::progress::StartupProgress;
 use crate::unhealthy_ports;
 
+mod held_run;
 #[cfg(unix)]
 mod snapshot;
 mod stop_join;

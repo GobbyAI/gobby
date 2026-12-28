@@ -1,5 +1,6 @@
 //! Manager-owned response diagnostics.
 
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::telemetry::Telemetry;
 use gobby_workflows::event::{ContextPart, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::Value;
@@ -63,15 +64,13 @@ pub(super) async fn complete_response(
             .entry("_normalized_tool_name")
             .or_insert_with(|| Value::String(tool.into()));
     }
-    if let Err(error) = ports
-        .observers
-        .enrich(event, enriched, &workflow_context)
-        .await
-    {
-        if error == DispatchError::SeamUnavailable {
-            return Err(error);
-        }
-        tracing::warn!("hook response enrichment failed");
+    // The decision is made. What the cutoff ends from here on only adds to it.
+    let enrich = ports.observers.enrich(event, enriched, &workflow_context);
+    match FenceCapture::cut(enrich).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error @ DispatchError::SeamUnavailable)) => return Err(error),
+        Ok(Err(_)) => tracing::warn!("hook response enrichment failed"),
+        Err(_) => tracing::warn!("hook response enrichment was cut at the hook's cutoff"),
     }
     if !preserve_original
         && event.source == SessionSource::Grok
@@ -92,12 +91,8 @@ pub(super) async fn complete_response(
     // never affect its preserved decision and reason.
     let original_decision = response.decision;
     let original_reason = response.reason.clone();
-    if ports
-        .grok
-        .process_response(event, &mut response)
-        .await
-        .is_err()
-    {
+    let processed = FenceCapture::cut(ports.grok.process_response(event, &mut response)).await;
+    if !matches!(processed, Ok(Ok(_))) {
         if matches!(
             original_decision,
             gobby_workflows::event::HookDecision::Block

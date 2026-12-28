@@ -433,7 +433,7 @@ fn a_retried_credit_writes_nothing_once_its_lease_is_superseded() -> Result<()> 
         credit_works(seat).await?;
         // Taken out of the pool, whose two connections the pass needs. Only the login role sees
         // another connection's query text.
-        let held = deadpool_postgres::Object::take(seat.pool.get().await?);
+        let held = seat.pool.get().await?.detach();
         let checkout = format!(
             "hashtextextended('hook-shell:{}:{PROJECT}:{}', 0)",
             seat.fixture.hub, seat.root

@@ -23,6 +23,8 @@ const COUNT_CUT: &str = "SessionEnd could not count the transcript";
 const NO_ACTIVITY: &str = "Agent completed with no activity";
 /// The replay's own time limit, in seconds.
 const WHOLE_BUDGET: f64 = 5.0;
+/// For the rows that check only the outcome: a loaded host can need over 2 s to record it.
+const OUTCOME_RESERVE: f64 = 4.0;
 
 /// Which waits of the end never finish.
 #[derive(Clone, Copy, Default)]
@@ -277,7 +279,7 @@ fn a_queued_end_settles_its_run_and_cleans_up() -> anyhow::Result<()> {
 fn a_queued_end_whose_count_hangs_still_settles() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, true, Some("done")).await?;
-        let run = settles_after_bounded_waits(&fixture, COUNT, None).await?;
+        let run = settles_after_bounded_waits(&fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
@@ -289,7 +291,8 @@ fn a_queued_end_whose_count_hangs_still_settles() -> anyhow::Result<()> {
 fn a_queued_end_whose_flush_hangs_still_counts_the_transcript() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, false, None).await?;
-        let run = settles_after_bounded_waits(&fixture, FLUSH, None).await?;
+        // Shorter than OUTCOME_RESERVE: here the count must still finish before the cutoff.
+        let run = settles_after_bounded_waits(&fixture, FLUSH, Some(3.0)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
@@ -300,7 +303,7 @@ fn a_queued_end_whose_flush_hangs_still_counts_the_transcript() -> anyhow::Resul
 fn a_queued_end_whose_flush_and_count_hang_still_settles() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, true, Some("done")).await?;
-        let run = settles_after_bounded_waits(&fixture, BOTH, None).await?;
+        let run = settles_after_bounded_waits(&fixture, BOTH, Some(OUTCOME_RESERVE)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
@@ -323,7 +326,7 @@ fn a_reserve_of_the_whole_budget_leaves_the_end_its_time() -> anyhow::Result<()>
 fn a_cut_count_completes_a_run_that_left_a_result() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, false, Some("done")).await?;
-        let run = settles_after_bounded_waits(&fixture, COUNT, None).await?;
+        let run = settles_after_bounded_waits(&fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
         assert_eq!(run["status"], "success", "{run}");
         assert_eq!(run["result"], "done", "{run}");
         assert_eq!(run["tool_calls_count"], 0, "{run}");
@@ -333,7 +336,7 @@ fn a_cut_count_completes_a_run_that_left_a_result() -> anyhow::Result<()> {
 }
 
 async fn fails_with_activity_unknown(fixture: &Fixture, text: Option<&str>) -> anyhow::Result<()> {
-    let run = settles_after_bounded_waits(fixture, COUNT, None).await?;
+    let run = settles_after_bounded_waits(fixture, COUNT, Some(OUTCOME_RESERVE)).await?;
     assert_eq!(run["status"], "error", "{run}");
     let error = error(&run);
     assert!(error.contains("could not be counted in time"), "{error}");
