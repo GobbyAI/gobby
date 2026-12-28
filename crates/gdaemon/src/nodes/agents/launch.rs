@@ -210,8 +210,12 @@ async fn abort_cancelled(agents: &NodeAgents, host_terminal_id: &str) -> LaunchF
     )
 }
 
+/// A prepared launch: the argv, the env, and the run's granted Unix socket root.
+#[cfg(unix)]
+type Prepared = (Vec<String>, BTreeMap<String, String>, Option<String>);
+
 /// The blocking half of a launch: the agy gate, trust, the prompt file, the chokepoint, and the
-/// provider's argv and env, with the run's granted Unix socket root.
+/// provider's argv and env.
 #[cfg(unix)]
 pub(crate) fn prepare(
     gobby_home: &Path,
@@ -219,7 +223,7 @@ pub(crate) fn prepare(
     run_id: &str,
     payload: &SpawnPayload,
     cwd: &Path,
-) -> Result<(Vec<String>, BTreeMap<String, String>, Option<String>), LaunchFailure> {
+) -> Result<Prepared, LaunchFailure> {
     if payload.provider == "agy" {
         ensure_agy_support(&context.path_env, cwd)
             .map_err(|refusal| LaunchFailure::new(ExitReason::PrepareFailed, refusal))?;
