@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::runs::RunReadError;
 
-const NORMALIZE_METADATA: &str = "CASE
+pub(crate) const NORMALIZE_METADATA: &str = "CASE
     WHEN jsonb_typeof(resume_metadata_json) = 'string'
         AND pg_input_is_valid(resume_metadata_json #>> '{}', 'jsonb')
     THEN (resume_metadata_json #>> '{}')::jsonb

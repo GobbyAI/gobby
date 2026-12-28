@@ -17,7 +17,8 @@ const PARKED: &str = "run.status = 'cancelled' AND run.terminal_reason = 'daemon
     AND run.resume_metadata_json -> 'reconciliation_pending' = 'true'::jsonb";
 const RETRY: &str = "Managed access revocation for a parked run will be retried";
 
-pub(super) async fn schema(pool: &Pool) -> Result<String, RunReadError> {
+/// The quoted name of the credential schema that belongs to the pool's schema.
+pub(in crate::runs) async fn schema(pool: &Pool) -> Result<String, RunReadError> {
     let client = pool.get().await.map_err(TransactionError::from)?;
     let row = client
         .query_one("SELECT current_schema()::text", &[])
