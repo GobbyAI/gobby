@@ -162,6 +162,83 @@ async fn memory_retry_round(process: &Process, generation: u64) -> NoWorkerRecov
         .expect("finish the recovery round")
 }
 
+async fn publish_dream_config(process: &Process, epoch: ConfigEpoch) {
+    let changed = process
+        .context
+        .config_publisher()
+        .reload(|| async { Ok::<_, std::convert::Infallible>(epoch) })
+        .await
+        .expect("publish fixture settings");
+    assert!(changed, "the fixture must change the active revision");
+}
+
+async fn dream_run_rows(process: &Process) -> Vec<Value> {
+    process
+        .pool
+        .get()
+        .await
+        .expect("open a reader")
+        .query(
+            "SELECT to_jsonb(run) FROM memory_dream_runs AS run ORDER BY id",
+            &[],
+        )
+        .await
+        .expect("read the private dream run table")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+#[tokio::test]
+async fn unavailable_dream_config_degrades_memory_without_blocking_recovery() {
+    use RecoverySlot::MemoryDreamReconcile;
+
+    let db = database().await;
+    let process = Process::start(&db).await;
+    let original = dream_run_rows(&process).await;
+    assert_eq!(process.status(ORPHAN).await, "running");
+    publish_dream_config(&process, ConfigEpoch::unpublished()).await;
+
+    let outcome = memory_retry_round(&process, 1).await;
+
+    assert!(outcome.failed().contains(&MemoryDreamReconcile));
+    assert!(process.context.degraded().contains("memory"));
+    assert!(!process.claims_dreams(), "Dream admission must stay closed");
+    assert_eq!(dream_run_rows(&process).await, original);
+    assert!(
+        !recovery_pending(&process.row),
+        "general recovery must become ready"
+    );
+}
+
+#[tokio::test]
+async fn dream_reconcile_retries_after_config_is_published_on_the_same_lease() {
+    use RecoverySlot::MemoryDreamReconcile;
+
+    let db = database().await;
+    let process = Process::start(&db).await;
+    let usable = process.context.config_epoch();
+    assert!(usable.revision > 0);
+    publish_dream_config(&process, ConfigEpoch::unpublished()).await;
+
+    let first = memory_retry_round(&process, 1).await;
+    assert!(first.failed().contains(&MemoryDreamReconcile));
+    assert!(!process.claims_dreams());
+    assert!(
+        first.retryable(),
+        "the supervisor must schedule another round"
+    );
+
+    publish_dream_config(&process, usable).await;
+    let retry = memory_retry_round(&process, 2).await;
+
+    assert_eq!(retry.lease_epoch(), first.lease_epoch());
+    assert!(retry.succeeded().contains(&MemoryDreamReconcile));
+    assert!(!retry.retryable());
+    assert!(process.claims_dreams());
+    assert_eq!(process.status(ORPHAN).await, "interrupted");
+}
+
 #[tokio::test]
 async fn barrier_retry_preserves_dream_admission_on_the_same_lease() {
     use RecoverySlot::{HookInboxDrain, MemoryDreamReconcile};
