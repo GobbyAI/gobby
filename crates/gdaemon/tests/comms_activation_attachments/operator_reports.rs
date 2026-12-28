@@ -265,6 +265,11 @@ async fn unchanged_native_delta_matches_the_python_baseline_claim_rows() -> Resu
     // The capture includes the overloaded case. This integration row uses a quiet threshold
     // independent of the host's instantaneous load.
     baseline["load"] = json!({});
+    const FOREIGN_STALL: &str = "51:d227783a";
+    const OWN_STALL: &str = "52:ca41d609";
+    baseline["stalled"] = json!({
+        (FOREIGN_STALL): r#"{"session_ref": "d227783a", "task_seq": 51, "task_title": "Foreign stall"}"#,
+    });
     rig.pool
         .get()
         .await?
@@ -275,12 +280,15 @@ async fn unchanged_native_delta_matches_the_python_baseline_claim_rows() -> Resu
         )
         .await?;
     let answer = rig
-        .tool("compose_status_report", caller, compose_arguments())
+        .tool("compose_status_report", caller.clone(), compose_arguments())
         .await?;
     assert_eq!(answer["mode"], "delta", "{answer}");
-    let path = answer["file_path"].as_str().context("published delta path")?;
+    let path = answer["file_path"]
+        .as_str()
+        .context("published delta path")?;
     let markdown = std::fs::read_to_string(path)?;
     assert!(markdown.contains("No changes since the delivered full report."));
+    assert!(!markdown.contains(FOREIGN_STALL));
     assert!(!markdown.contains("Café"));
     assert!(!markdown.contains("Fractional claim"));
     let id = answer["run_id"].as_i64().context("delta run id")?;
@@ -288,10 +296,36 @@ async fn unchanged_native_delta_matches_the_python_baseline_claim_rows() -> Resu
         .pool
         .get()
         .await?
-        .query_one("SELECT snapshot FROM status_report_runs WHERE id = $1", &[&id])
+        .query_one(
+            "SELECT snapshot FROM status_report_runs WHERE id = $1",
+            &[&id],
+        )
         .await?
         .get(0);
     assert_eq!(snapshot["in_flight"], fixture["snapshot"]["in_flight"]);
+    assert_eq!(snapshot["stalled_project_scope_v1"], json!({}));
+
+    baseline["stalled_project_scope_v1"] = json!({});
+    baseline["stalled"] = json!({
+        (OWN_STALL): r#"{"session_ref": "ca41d609", "task_seq": 52, "task_title": "Own stall"}"#,
+    });
+    rig.pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE status_report_runs SET snapshot = $2 WHERE id = $1",
+            &[&run, &baseline],
+        )
+        .await?;
+    let answer = rig
+        .tool("compose_status_report", caller, compose_arguments())
+        .await?;
+    assert_eq!(answer["mode"], "delta", "{answer}");
+    let path = answer["file_path"]
+        .as_str()
+        .context("published delta path")?;
+    let markdown = std::fs::read_to_string(path)?;
+    assert!(markdown.contains(&format!("- stalled: {OWN_STALL}")));
     Ok(())
 }
 
