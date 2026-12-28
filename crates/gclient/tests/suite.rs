@@ -32,6 +32,9 @@ mod config_verb;
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
 
+#[path = "memory_record_verbs.rs"]
+mod memory_record_verbs;
+
 #[path = "observations_verbs.rs"]
 mod observations_verbs;
 
