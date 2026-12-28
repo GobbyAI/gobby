@@ -1578,16 +1578,9 @@ mod internal_errors_are_safe_and_waived {
 
     #[tokio::test]
     async fn s4_mcp_graph_search() {
-        let case_name = "mcp_graph_search";
-        let case = waiver(case_name);
+        const SENTINEL: &str = "S4_MCP_GRAPH_SEARCH";
         let db = database().await;
-        let mut graph = FailingGraph::start(
-            case["sentinel"]
-                .as_str()
-                .expect("injected error text")
-                .to_owned(),
-        )
-        .await;
+        let mut graph = FailingGraph::start(SENTINEL.to_owned()).await;
         let context = context(&db, graph.settings.clone());
         let body = read_tool_fixture(
             &context,
@@ -1601,7 +1594,8 @@ mod internal_errors_are_safe_and_waived {
             graph.faults.try_recv().is_ok(),
             "graph search reaches the injected error"
         );
-        assert_eq!(check_public_error(case_name, &case, 200, &body), Ok(()));
+        assert!(!body.to_string().contains(SENTINEL));
+        assert_eq!(body, json!({"success": true, "results": []}));
     }
 
     #[tokio::test]

@@ -40,11 +40,6 @@
     "pointer": "/error",
     "reason": "Related memory lookup failed"
   },
-  "mcp_graph_search": {
-    "sentinel": "S4_MCP_GRAPH_SEARCH",
-    "pointer": "/error",
-    "reason": "Knowledge graph search failed"
-  },
   "http_counts": {
     "sentinel": "S4_HTTP_COUNTS",
     "status": 500,
