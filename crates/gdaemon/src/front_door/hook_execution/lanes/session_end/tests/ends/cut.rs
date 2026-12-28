@@ -471,6 +471,16 @@ struct SweepPanes {
 }
 
 impl UnhealthyPorts for SweepPanes {
+    fn prepare_session_retirement(
+        &self,
+        session_id: Uuid,
+    ) -> Option<Box<dyn FnOnce() + Send + '_>> {
+        self.host
+            .as_ref()?
+            .ports
+            .prepare_session_retirement(session_id)
+    }
+
     fn terminal(&self, run: Uuid, terminal: Uuid) -> Box<dyn RunTerminal + '_> {
         assert_eq!((run, terminal), (uuid(RUN), uuid(PANE)));
         Box::new(SweepPane {
