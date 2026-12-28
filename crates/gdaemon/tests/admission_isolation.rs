@@ -780,12 +780,19 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// and its GET serves a confined caller too (`src/gobby/servers/routes/mcp/webhooks.py:31`).
 /// Its template list is served under the caller's selectors
 /// (`src/gobby/servers/routes/mcp/endpoints/templates.py:20`).
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 44] = [
+const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 49] = [
     // The roster holds the caller's own project only
     // (`src/gobby/servers/routes/attention.py:305-310`).
     ("attention", "GET", "/api/attention/roster"),
     ("auth", "GET", "/api/auth/status"),
     ("auth", "POST", "/api/auth/logout"),
+    // The browser allowlist admits these GETs (`src/gobby/servers/browser_sessions.py:81-87`),
+    // which reach the feedback handlers (`src/gobby/servers/routes/feedback.py:95-167`).
+    ("feedback", "GET", "/api/feedback/runs"),
+    ("feedback", "GET", "/api/feedback/status"),
+    ("feedback", "GET", "/api/feedback/review/{}"),
+    ("feedback", "GET", "/api/feedback/review/{}/observations"),
+    ("feedback", "GET", "/api/feedback/review/{}/results"),
     ("health", "GET", "/api/health"),
     ("mcp_gateway", "GET", "/api/mcp/tools"),
     ("mcp_gateway", "GET", "/api/mcp/{}/tools"),
