@@ -446,6 +446,11 @@ impl Route {
         Fence::new(self.token.clone(), Arc::clone(token))
     }
 
+    /// Capture the current write authority for an admitted local action.
+    pub fn capture_fence(&self) -> Option<Fence> {
+        self.token.current().map(|token| self.fence(&token))
+    }
+
     /// Queues an unheld operation and waits for its reply.
     async fn enqueue(&self, terminal: Uuid, work: Work, bytes: usize) -> Value {
         let (reply, receiver) = oneshot::channel();

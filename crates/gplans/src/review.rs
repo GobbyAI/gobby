@@ -5,6 +5,7 @@ mod checkpoint;
 mod coverage;
 mod envelope;
 mod manifest;
+mod repairs;
 mod section;
 pub mod store;
 
@@ -13,11 +14,12 @@ use gobby_core::postgres_pool::TransactionError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub use checkpoint::{parse_checkpoints, render_checkpoint, verify_checkpoint};
+pub use checkpoint::{append_round_entry, parse_checkpoints, render_checkpoint, verify_checkpoint};
 #[cfg(unix)]
 pub use coverage::{complexity, coverage_attestation};
 pub use envelope::{LANES, validate_round_result};
 pub use manifest::render_manifest;
+pub use repairs::apply_repairs;
 pub use section::{
     SectionHash, build_section_manifest, changed_reviewed_sections, verify_reviewed,
 };
@@ -27,7 +29,7 @@ pub enum EvidenceError {
     #[error("{message}")]
     Rejected {
         code: &'static str,
-        message: &'static str,
+        message: std::borrow::Cow<'static, str>,
         retryable: bool,
         details: Value,
     },
@@ -45,7 +47,7 @@ impl EvidenceError {
     pub fn refusal(code: &'static str, message: &'static str) -> Self {
         Self::Rejected {
             code,
-            message,
+            message: message.into(),
             retryable: false,
             details: Value::Null,
         }
@@ -54,16 +56,20 @@ impl EvidenceError {
     pub fn retry(code: &'static str, message: &'static str, details: Value) -> Self {
         Self::Rejected {
             code,
-            message,
+            message: message.into(),
             retryable: true,
             details,
         }
     }
 
-    pub fn with_details(code: &'static str, message: &'static str, details: Value) -> Self {
+    pub fn with_details(
+        code: &'static str,
+        message: impl Into<std::borrow::Cow<'static, str>>,
+        details: Value,
+    ) -> Self {
         Self::Rejected {
             code,
-            message,
+            message: message.into(),
             retryable: false,
             details,
         }
@@ -80,7 +86,7 @@ impl EvidenceError {
                 message,
                 retryable,
                 details,
-            } => (*code, *message, *retryable, details.as_object()),
+            } => (*code, message.as_ref(), *retryable, details.as_object()),
             Self::Database(_) => (
                 "review_evidence_failed",
                 "plan review evidence is unavailable",
@@ -99,11 +105,11 @@ impl EvidenceError {
     }
 }
 
-pub(super) fn sha256(bytes: &[u8]) -> String {
+pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub(super) fn canonical_digest(value: &Value) -> Result<String, EvidenceError> {
+pub fn canonical_digest(value: &Value) -> Result<String, EvidenceError> {
     dumps(&Json::from(value), CANONICAL)
         .map(|encoded| sha256(encoded.as_bytes()))
         .map_err(|_| EvidenceError::refusal("invalid_json", "review payload is not canonical JSON"))

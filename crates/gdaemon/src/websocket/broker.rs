@@ -301,6 +301,7 @@ impl Link {
     }
 }
 
+mod direct;
 mod hook_events;
 pub use hook_events::HookEventPublisher;
 

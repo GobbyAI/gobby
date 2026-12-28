@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use super::{
-    Port, exchange_tool_shapes, json, play_tool_notifications,
-    play_tool_notifications_with_read_policy, result_text, tool_update,
+    INTERNAL_CHAT_ERROR_TEXT, Port, assert_internal_chat_error, chat_error_text,
+    exchange_tool_shapes, json, play_tool_notifications, play_tool_notifications_with_read_policy,
+    result_text, tool_update,
 };
 use crate::lifecycle::LifecycleEvent;
 use serde_json::Value;
@@ -56,7 +57,7 @@ async fn descriptive_titles_cannot_hide_conflicting_kind_or_arguments() {
         )
         .await;
         assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
-        assert!(result.frames.iter().any(|frame| frame["type"] == "error"));
+        assert_internal_chat_error(&result.frames);
         assert_eq!(result.hooks.len(), 1);
     }
 }
@@ -76,7 +77,7 @@ async fn terminal_text_does_not_hide_conflicting_grok_arguments() {
     )
     .await;
     assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
-    assert!(result.frames.iter().any(|frame| frame["type"] == "error"));
+    assert_internal_chat_error(&result.frames);
     assert_eq!(result.hooks.len(), 1);
 }
 
@@ -194,21 +195,30 @@ async fn grok_descriptive_read_title_preserves_the_turn() {
 #[tokio::test]
 async fn grok_unknown_reported_name_is_refused_with_read_title() {
     let (frames, port) = play_named_report(json!("fixture_unknown_tool"), "Read").await;
-    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert_eq!(
+        chat_error_text(&frames, "INTERNAL_ERROR"),
+        INTERNAL_CHAT_ERROR_TEXT
+    );
     assert_report_has_no_effect(&frames, &port);
 }
 
 #[tokio::test]
 async fn grok_unknown_reported_name_is_refused_with_grep_title() {
     let (frames, port) = play_named_report(json!("fixture_unknown_tool"), "Grep").await;
-    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert_eq!(
+        chat_error_text(&frames, "INTERNAL_ERROR"),
+        INTERNAL_CHAT_ERROR_TEXT
+    );
     assert_report_has_no_effect(&frames, &port);
 }
 
 #[tokio::test]
 async fn grok_malformed_reported_name_is_refused_with_read_title() {
     let (frames, port) = play_named_report(json!(7), "Read").await;
-    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    assert_eq!(
+        chat_error_text(&frames, "INTERNAL_ERROR"),
+        INTERNAL_CHAT_ERROR_TEXT
+    );
     assert_report_has_no_effect(&frames, &port);
 }
 
@@ -243,8 +253,9 @@ async fn grok_unknown_terminal_name_cannot_reuse_an_admitted_read() {
             update["title"] = "Read".into();
             let (frames, port) =
                 play_tool_notifications(Some(call), [update.clone(), update]).await;
-            assert!(
-                frames.iter().any(|frame| frame["type"] == "error"),
+            assert_eq!(
+                chat_error_text(&frames, "INTERNAL_ERROR"),
+                INTERNAL_CHAT_ERROR_TEXT,
                 "{name}"
             );
             let hooks = port.tools.lock().unwrap();
@@ -271,7 +282,7 @@ async fn grok_unknown_terminal_name_cannot_reuse_an_admitted_edit() {
         )
         .await;
         assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
-        assert!(result.frames.iter().any(|frame| frame["type"] == "error"));
+        assert_internal_chat_error(&result.frames);
         assert_eq!(result.hooks.len(), 1);
         assert_eq!(result.hooks[0].0, LifecycleEvent::BeforeTool);
     }
@@ -287,7 +298,7 @@ async fn grok_unknown_terminal_name_cannot_reuse_a_suppressed_read() {
         let (frames, port) =
             play_tool_notifications_with_read_policy(Some(call), [update.clone(), update], true)
                 .await;
-        assert!(frames.iter().any(|frame| frame["type"] == "error"));
+        assert_internal_chat_error(&frames);
         assert!(frames.iter().all(|frame| frame["type"] != "tool_status"));
         let hooks = port.tools.lock().unwrap();
         assert_eq!(hooks.len(), 1);
@@ -305,7 +316,7 @@ async fn grok_sentence_cannot_authorize_an_unapproved_tool() {
     ] {
         let update = tool_update(Some("completed"), result_text());
         let (frames, port) = play_tool_notifications(Some(call), [update.clone(), update]).await;
-        assert!(frames.iter().any(|frame| frame["type"] == "error"));
+        assert_internal_chat_error(&frames);
         assert!(frames.iter().all(|frame| frame["done"] != true));
         assert!(port.tools.lock().unwrap().is_empty());
     }
@@ -327,7 +338,7 @@ async fn grok_write_title_cannot_reuse_an_admitted_read() {
         )
         .await;
         assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
-        assert!(result.frames.iter().any(|frame| frame["type"] == "error"));
+        assert_internal_chat_error(&result.frames);
         assert!(result.frames.iter().all(|frame| frame["done"] != true));
         assert_eq!(result.hooks.len(), 1);
         assert_eq!(result.hooks[0].0, LifecycleEvent::BeforeTool);
@@ -386,7 +397,7 @@ async fn grok_recognized_titles_cannot_change_admitted_arguments() {
     ] {
         let result = exchange_tool_shapes(requested, reported, json!({}), false, false).await;
         assert_eq!(result.reply["result"]["outcome"]["optionId"], "once");
-        assert!(result.frames.iter().any(|frame| frame["type"] == "error"));
+        assert_internal_chat_error(&result.frames);
         assert!(result.frames.iter().all(|frame| frame["done"] != true));
         assert_eq!(result.hooks.len(), 1);
         assert_eq!(result.hooks[0].0, LifecycleEvent::BeforeTool);

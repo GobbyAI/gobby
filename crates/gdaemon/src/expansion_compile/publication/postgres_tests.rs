@@ -524,7 +524,7 @@ async fn prepared_run_refuses_a_guarded_checkout_for_another_project() -> Result
 }
 
 #[tokio::test]
-async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row() -> Result<()> {
+async fn stale_cleanup_leaves_prepared_run_while_publisher_holds_the_row() -> Result<()> {
     let fixture = Fixture::new("running").await?;
     fixture.ddl(DELAY_COMPILE_UPDATE).await?;
     let mut client = fixture.pool.get().await?;
@@ -539,65 +539,53 @@ async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row(
         .await?;
     let advisory_holder: i32 = lock.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
     let observer = fixture.pool.get().await?;
-    let cleanup = async {
-        fixture.wait_for_candidate().await?;
-        Ok::<_, anyhow::Error>(cleanup_stale_runs(&fixture.pool, 1, Some(TASK)).await?)
+    let read_run = async || -> Result<(String, Option<Value>)> {
+        let row = observer
+            .query_one(
+                "SELECT status, checkpoints_json -> 'compile_prepare' FROM expansion_runs WHERE id = $1",
+                &[&RUN],
+            )
+            .await?;
+        Ok((row.get(0), row.get(1)))
     };
-    let release_when_blocked = async move {
-        let blocked = tokio::time::timeout(Duration::from_secs(2), async {
+    let original = read_run().await?;
+    assert_eq!(original.0, "running");
+    assert!(original.1.is_some());
+
+    let cleanup_while_blocked = async {
+        let checked = tokio::time::timeout(Duration::from_secs(2), async {
+            fixture.wait_for_candidate().await?;
             loop {
                 let row = observer
                     .query_one(
                         "SELECT EXISTS (
-                           SELECT 1 FROM pg_locks AS cleanup
-                           JOIN pg_locks AS publisher
-                             ON publisher.pid = ANY(pg_blocking_pids(cleanup.pid))
-                           WHERE NOT cleanup.granted
-                             AND cleanup.locktype IN ('transactionid', 'tuple')
-                             AND NOT publisher.granted
+                           SELECT 1 FROM pg_locks AS publisher
+                           WHERE NOT publisher.granted
                              AND publisher.locktype = 'advisory'
                              AND $1 = ANY(pg_blocking_pids(publisher.pid)))",
                         &[&advisory_holder],
                     )
                     .await?;
                 if row.get::<_, bool>(0) {
-                    return Ok::<_, tokio_postgres::Error>(());
+                    break;
                 }
             }
+            let cleaned = cleanup_stale_runs(&fixture.pool, 1, Some(TASK)).await?;
+            anyhow::ensure!(cleaned.is_empty(), "cleanup returned the prepared run");
+            anyhow::ensure!(
+                read_run().await? == original,
+                "cleanup changed the prepared run"
+            );
+            Ok::<_, anyhow::Error>(())
         })
         .await;
-        let activity = if blocked.is_err() {
-            observer
-                .query(
-                    "SELECT concat_ws(' ', activity.pid, lock.locktype,
-                                      pg_blocking_pids(activity.pid)::text)
-                     FROM pg_stat_activity AS activity
-                     LEFT JOIN pg_locks AS lock ON lock.pid = activity.pid AND NOT lock.granted
-                     WHERE activity.datname = current_database() AND activity.pid <> pg_backend_pid()",
-                    &[],
-                )
-                .await
-                .map(|rows| {
-                    rows.into_iter()
-                        .map(|row| row.get::<_, String>(0))
-                        .collect::<Vec<_>>()
-                })
-        } else {
-            Ok(Vec::new())
-        };
         lock.rollback().await?;
-        blocked.with_context(|| format!(
-            "cleanup UPDATE did not wait on the run-row lock held by the publisher's advisory-blocked UPDATE: {activity:?}"
-        ))??;
-        Ok::<_, anyhow::Error>(())
+        checked.context("publisher lock, cleanup, or prepared run read did not finish in time")?
     };
-    let (published, cleaned, witness) =
-        tokio::join!(fixture.finish(), cleanup, release_when_blocked);
+    let (published, checked) = tokio::join!(fixture.finish(), cleanup_while_blocked);
+    checked?;
     let published = published.context("publisher failed while cleanup was running")?;
-    let cleaned = cleaned.context("stale cleanup failed while publisher was running")?;
-    witness?;
     assert_eq!(published.0, ExpansionStatus::Compiled);
-    assert!(cleaned.is_empty());
     Ok(())
 }
 

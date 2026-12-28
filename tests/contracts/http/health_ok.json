@@ -23,7 +23,25 @@
       "hook_runtime": "@mask@",
       "install_dir": "@mask@",
       "restart_recovery_pending": "@mask@",
-      "gterm_host": "@mask@"
+      "gterm_host": "@mask@",
+      "gdaemon": {
+        "degraded": [],
+        "periodic": {
+          "withheld": {
+            "code-index-maintenance": "withheld:not_built",
+            "provider-capability-refresh": "withheld:not_built",
+            "session-kg": "withheld:not_built"
+          },
+          "missing_owners": []
+        },
+        "admission": {
+          "generation": 1,
+          "state": "open",
+          "failing_slot": null,
+          "incomplete_generations": 0,
+          "opened_worker_live": true
+        }
+      }
     }
   },
   "mask": [

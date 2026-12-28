@@ -134,7 +134,10 @@ async fn startup_shares_the_loaded_ledger_with_the_probe_handles_and_receiver() 
     let home = tempfile::tempdir()?;
     let runtime = home.path().join("runtime");
     std::fs::create_dir(&runtime)?;
-    ledger().save(&runtime.join("composer_ledger.json"))?;
+    let snapshot = runtime.join("composer_ledger.json");
+    ledger().save(&snapshot)?;
+    let saved_bytes = std::fs::read(&snapshot)?;
+    let saved_mtime = std::fs::metadata(&snapshot)?.modified()?;
     let (mut client, _host) = connection(
         json!({"epoch": EPOCH, "seq": 21, "gap": false, "composer_floor": 0}),
         Some(20),
@@ -154,6 +157,8 @@ async fn startup_shares_the_loaded_ledger_with_the_probe_handles_and_receiver() 
         handles.ledger.lock().await.read_for_delivery("terminal"),
         ComposerRead::Empty
     );
+    assert_eq!(std::fs::read(&snapshot)?, saved_bytes);
+    assert_eq!(std::fs::metadata(&snapshot)?.modified()?, saved_mtime);
     Ok(())
 }
 
