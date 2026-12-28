@@ -142,7 +142,7 @@ impl SearchSettings {
             .iter()
             .any(|row| row.key == "ai.embeddings.completed_switch");
         let embedding = if let Some(config) = config {
-            let dim = self.embedding_dimension()?;
+            let dim = u32::try_from(self.embedding_dimension()?).ok()?;
             serving_binding(
                 &snapshot,
                 CapturedEmbeddingConfig {

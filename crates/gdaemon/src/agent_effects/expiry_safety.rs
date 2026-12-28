@@ -240,65 +240,64 @@ pub(super) fn merge_proof(
         }
     };
     let runtime = tokio::runtime::Handle::try_current().map_err(|_| MergeRefusal::Unproven)?;
-    runtime
-        .block_on(async {
-            tokio::time::timeout_at(deadline.into(), async {
-                let source = Checkout::open_for_expiry(&request.source_root).await?;
-                let checkout = Checkout::open_for_expiry(&request.path).await?;
-                let target = if worktree {
-                    request.merged_into.as_deref()
+    runtime.block_on(async {
+        tokio::time::timeout_at(deadline.into(), async {
+            let source = Checkout::open_for_expiry(&request.source_root).await?;
+            let checkout = Checkout::open_for_expiry(&request.path).await?;
+            let target = if worktree {
+                request.merged_into.as_deref()
+            } else {
+                request.base_branch.as_deref()
+            }
+            .ok_or_else(landing_unavailable)?;
+            let target_oid = source
+                .local_branch_commit(target)
+                .await
+                .map_err(|_| landing_unavailable())?;
+            if checkout.has_unsaved_files().await? {
+                return Err(if worktree {
+                    MergeRefusal::DirtyWorktree
                 } else {
-                    request.base_branch.as_deref()
-                }
-                .ok_or_else(landing_unavailable)?;
-                let target_oid = source
-                    .local_branch_commit(target)
-                    .await
-                    .map_err(|_| landing_unavailable())?;
-                if checkout.has_unsaved_files().await? {
-                    return Err(if worktree {
-                        MergeRefusal::DirtyWorktree
-                    } else {
-                        MergeRefusal::Unproven
-                    });
-                }
-                if !checkout.is_ancestor("HEAD", &target_oid).await? {
-                    return Err(if worktree {
-                        MergeRefusal::BranchNotMerged
-                    } else {
-                        MergeRefusal::Unproven
-                    });
-                }
-                if !worktree {
-                    return if checkout.has_unsaved_clone_refs(&target_oid).await? {
-                        Err(MergeRefusal::Unproven)
-                    } else {
-                        Ok(MergeProof(None))
-                    };
-                }
-                let branch = request.branch_name.as_deref().ok_or(Unavailable)?;
-                let source_ref = format!("refs/heads/{branch}");
-                let source_oid = source.local_branch_commit(&source_ref).await?;
-                let target_ref = format!(
-                    "refs/heads/{}",
-                    target.strip_prefix("refs/heads/").unwrap_or(target)
-                );
-                if source_ref == target_ref {
-                    return Err(MergeRefusal::Unproven);
-                }
-                if !source.is_ancestor(&source_oid, &target_oid).await? {
-                    return Err(MergeRefusal::BranchNotMerged);
-                }
-                Ok(MergeProof(Some(BranchProof {
-                    source_ref,
-                    source_oid,
-                    target_ref,
-                    target_oid,
-                })))
-            })
-            .await
-            .unwrap_or(Err(MergeRefusal::Unproven))
+                    MergeRefusal::Unproven
+                });
+            }
+            if !checkout.is_ancestor("HEAD", &target_oid).await? {
+                return Err(if worktree {
+                    MergeRefusal::BranchNotMerged
+                } else {
+                    MergeRefusal::Unproven
+                });
+            }
+            if !worktree {
+                return if checkout.has_unsaved_clone_refs(&target_oid).await? {
+                    Err(MergeRefusal::Unproven)
+                } else {
+                    Ok(MergeProof(None))
+                };
+            }
+            let branch = request.branch_name.as_deref().ok_or(Unavailable)?;
+            let source_ref = format!("refs/heads/{branch}");
+            let source_oid = source.local_branch_commit(&source_ref).await?;
+            let target_ref = format!(
+                "refs/heads/{}",
+                target.strip_prefix("refs/heads/").unwrap_or(target)
+            );
+            if source_ref == target_ref {
+                return Err(MergeRefusal::Unproven);
+            }
+            if !source.is_ancestor(&source_oid, &target_oid).await? {
+                return Err(MergeRefusal::BranchNotMerged);
+            }
+            Ok(MergeProof(Some(BranchProof {
+                source_ref,
+                source_oid,
+                target_ref,
+                target_oid,
+            })))
         })
+        .await
+        .unwrap_or(Err(MergeRefusal::Unproven))
+    })
 }
 
 #[cfg(unix)]

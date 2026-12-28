@@ -521,8 +521,8 @@ fn expiry_removal_guard(
     request: &LocalWorkspaceRemove,
     deadline: Instant,
 ) -> Result<expiry_safety::MergeProof, LocalRemoveOutcome> {
-    let proof =
-        expiry_safety::merge_proof(request, deadline).map_err(expiry_safety::MergeRefusal::outcome)?;
+    let proof = expiry_safety::merge_proof(request, deadline)
+        .map_err(expiry_safety::MergeRefusal::outcome)?;
     if !expiry_safety::cwd_unoccupied(&request.path, deadline) {
         return Err(refused(
             "A live process is using the worktree",

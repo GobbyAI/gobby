@@ -4,11 +4,11 @@
 //! The door admits the run from its event, so each row ends the session through the door.
 
 use gobby_ingress::adapter_execution::{AdapterExecution, AdapterExecutionError};
-use uuid::Uuid;
 
 use super::super::live_message;
 use super::sweep::{Deliveries, hook_delivery};
 use super::*;
+use crate::front_door::hook_execution::lanes::LaneHandles;
 
 /// Registers the session and appends one answer that no pass has read.
 async fn unpolled_answer(fixture: &Fixture) -> anyhow::Result<(Arc<Processor>, LaneHandles)> {
