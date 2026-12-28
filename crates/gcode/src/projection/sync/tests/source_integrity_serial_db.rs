@@ -79,6 +79,9 @@ fn service() -> (String, Sender<()>, thread::JoinHandle<Vec<String>>) {
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .expect("blocking test connection");
                     let request = read_http_request(&mut stream);
                     let line = request.lines().next().expect("request line");
                     let response = if line.starts_with("GET ") {

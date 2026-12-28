@@ -3,8 +3,8 @@ use std::time::Duration;
 use gobby_core::{
     config::{
         ConfigSource, DaemonServedConfig, FalkorConfig, QdrantConfig, contains_secret_marker,
-        embedding_keys, resolve_ai_setting, resolve_embedding_config, resolve_falkordb_config,
-        resolve_qdrant_config,
+        embedding_keys, exact_key_default, resolve_ai_setting, resolve_embedding_config,
+        resolve_falkordb_config, resolve_qdrant_config,
     },
     embedding_generation::{
         CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingServingBinding,
@@ -112,6 +112,16 @@ impl SearchSettings {
         })
     }
 
+    pub(crate) fn embedding_dimension(&mut self) -> Option<usize> {
+        let key = embedding_keys::AI_DIM;
+        let dim = if self.epoch.active_values.contains_key(key) {
+            resolve_ai_setting(&mut self.source, key)?.parse().ok()?
+        } else {
+            usize::try_from(exact_key_default(key)?.as_u64()?).ok()?
+        };
+        (dim > 0).then_some(dim)
+    }
+
     pub async fn vector(&mut self, pool: &Pool) -> Option<VectorRead> {
         let qdrant = resolve_qdrant_config(&mut self.source)?;
         let primary = "memories";
@@ -132,9 +142,7 @@ impl SearchSettings {
             .iter()
             .any(|row| row.key == "ai.embeddings.completed_switch");
         let embedding = if let Some(config) = config {
-            let dim = resolve_ai_setting(&mut self.source, embedding_keys::AI_DIM)
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(768);
+            let dim = u32::try_from(self.embedding_dimension()?).ok()?;
             serving_binding(
                 &snapshot,
                 CapturedEmbeddingConfig {

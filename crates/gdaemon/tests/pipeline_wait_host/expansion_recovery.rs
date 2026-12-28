@@ -810,7 +810,7 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
                 .query_one("SELECT pg_backend_pid()", &[])
                 .await?
                 .get(0);
-            let mut starts = std::pin::pin!(async { tokio::join!(first, second) });
+            let mut starts = std::pin::pin!(async { tokio::try_join!(first, second) });
             let both_waiting = async {
                 let observer = controls.get().await?;
                 loop {
@@ -834,22 +834,26 @@ fn observed_workers_for_duplicate_starts(concurrent: bool) -> Result<usize> {
                 Ok::<_, anyhow::Error>(())
             };
             tokio::select! {
-                (first, second) = &mut starts => panic!(
-                    "concurrent starts bypassed parent lock: {:?}, {:?}",
-                    first.as_ref().map(|run| run.id),
-                    second.as_ref().map(|run| run.id),
+                ended = &mut starts => panic!(
+                    "concurrent starts ended before the parent lock was released: {:?}",
+                    ended.map(|(first, second)| (first.id, second.id)),
                 ),
                 waiting = timeout(Duration::from_secs(2), both_waiting) => {
                     waiting.context("both starts reached the locked parent")??;
                 }
             }
             parent_lock.rollback().await?;
-            starts.await
+            starts
+                .await
+                .expect("both callers get the same live expansion")
         } else {
-            (first.await, second.await)
+            (
+                first.await.expect("the first caller starts an expansion"),
+                second
+                    .await
+                    .expect("the second caller reuses the live expansion"),
+            )
         };
-        let first = first.expect("the first caller starts an expansion");
-        let second = second.expect("the second caller reuses the live expansion");
         assert_eq!(first.id, second.id);
         assert_eq!(
             lock.query("SELECT id FROM expansion_runs", &[])
