@@ -148,6 +148,7 @@ async fn agent_monitor_workerless_round_runs_tail_once_after_native_failure() {
         spec,
         mode,
         native_stop,
+        authority: None,
         generation: None,
         due: None,
     };
