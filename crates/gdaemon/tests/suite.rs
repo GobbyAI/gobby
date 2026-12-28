@@ -391,6 +391,8 @@ mod mcp_mount;
 #[path = "mcp_policy_bind.rs"]
 mod mcp_policy_bind;
 
+mod mcp_bridge_routes;
+
 #[path = "mcp_preflight.rs"]
 mod mcp_preflight;
 

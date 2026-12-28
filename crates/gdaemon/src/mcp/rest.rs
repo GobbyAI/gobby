@@ -67,7 +67,7 @@ pub const SERVER_TOOLS_TEMPLATE: &str = "/api/mcp/{}/tools";
 pub const PER_TOOL_TEMPLATE: &str = "/api/mcp/{}/tools/{}";
 
 /// The header a wrapper marks its calls with, carrying its protocol version.
-const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
+pub(super) const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
 /// The header a CLI marks its internal calls with.
 const CLI_INTERNAL_HEADER: &str = "x-gobby-cli-internal";
 
