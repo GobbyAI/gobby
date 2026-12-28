@@ -524,6 +524,11 @@ fn serialized_size(entries: &[(String, Json)]) -> usize {
     dumps(&value, SIZE_STYLE).map_or(usize::MAX, |text| text.chars().count())
 }
 
+/// Character length of a result response with the offload wrapper's JSON formatting.
+pub fn response_size(value: &serde_json::Value) -> usize {
+    dumps(&Json::from(value), SIZE_STYLE).map_or(usize::MAX, |text| text.chars().count())
+}
+
 /// `_fits`: whether `envelope` with `key` set to `value` stays within `limit`.
 fn fits(envelope: &[(String, Json)], key: &str, value: Json, limit: usize) -> bool {
     let mut candidate = envelope.to_vec();
@@ -531,8 +536,8 @@ fn fits(envelope: &[(String, Json)], key: &str, value: Json, limit: usize) -> bo
     serialized_size(&candidate) <= limit
 }
 
-/// `_fit_text_to_budget`: the longest character prefix of `text` that `fits` accepts.
-fn fit_text_to_budget(text: &str, fits: impl Fn(&str) -> bool) -> String {
+/// The longest character prefix of `text` that `fits` accepts.
+pub fn fit_text_to_budget(text: &str, fits: impl Fn(&str) -> bool) -> String {
     if fits(text) {
         return text.to_string();
     }

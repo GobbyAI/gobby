@@ -232,6 +232,9 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         deps.services,
     ));
+    families.push(Box::new(super::results::ResultsTools(Arc::clone(
+        &deps.pool,
+    ))));
     let capacity = deps
         .services
         .get::<Arc<gobby_ai::AiState>>()
