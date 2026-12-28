@@ -322,6 +322,15 @@ where
             .clone()
             .context("backend requires database_url")?;
         let broker = crate::websocket::broker::BroadcastBroker::default();
+        #[cfg(unix)]
+        let broker = match machine_id.as_ref().ok().and_then(|id| id.parse().ok()) {
+            Some(machine) => broker.with_pane_refs(crate::workspace_effects::pane_refs::start(
+                Arc::clone(&pool),
+                home.to_owned(),
+                machine,
+            )),
+            None => broker,
+        };
         let hub = PgHubStep {
             connector: Arc::new(
                 PgHubConnector::new(database_url).with_startup_diagnostics(diagnostics.clone()),

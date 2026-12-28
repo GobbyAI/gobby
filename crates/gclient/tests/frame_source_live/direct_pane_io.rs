@@ -81,6 +81,12 @@ async fn both_reference_forms_capture_and_write_without_a_daemon() {
     let (epoch, _) = spawn_native_terminal_with_id(home, TERMINAL);
     install_refs(home, &epoch, TERMINAL);
     for (reference, marker) in [(LOCAL_REF, "numeric-direct"), (TERMINAL, "uuid-direct")] {
+        if reference == TERMINAL {
+            std::fs::remove_file(home.join("direct-pane-refs.json")).unwrap();
+            let refused = client(home, &["capture-pane", LOCAL_REF, "--direct"]).await;
+            assert!(!refused.status.success());
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("local pane map"));
+        }
         capture_until(home, reference, "GCLIENT-NATIVE-READY").await;
         let output = client(
             home,
@@ -92,6 +98,7 @@ async fn both_reference_forms_capture_and_write_without_a_daemon() {
             "direct write refused: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(String::from_utf8_lossy(&output.stderr).contains(TERMINAL));
         capture_until(home, reference, marker).await;
     }
     // A subscriber joining after the commands gets the host's ordered write events.

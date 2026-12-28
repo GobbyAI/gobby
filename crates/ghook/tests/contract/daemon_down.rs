@@ -304,7 +304,12 @@ fn direct_pane_commands_require_the_scoped_outage_policy() -> TestResult {
         binary.display()
     );
     for command in [&capture, &send] {
-        assert_continues(run("pre-tool-use", shell(command))?, command)?;
+        let output = run("pre-tool-use", shell(command))?;
+        if !output.stdout.is_empty() {
+            let verdict: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_ne!(verdict["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+        assert_continues(output, command)?;
     }
 
     let wrong_program = String::from("/tmp/gclient capture-pane 3:11:7:1 --direct");
@@ -346,7 +351,8 @@ fn direct_pane_commands_require_the_scoped_outage_policy() -> TestResult {
     assert_native_denial(&run("pre-tool-use", shell(&capture))?, "claude")?;
     settings.set_len(0)?;
     let damaged = run("pre-tool-use", shell(&capture))?;
-    assert_native_denial(&damaged, "claude")?;
+    let verdict: serde_json::Value = serde_json::from_slice(&damaged.stdout)?;
+    assert_eq!(verdict["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(
         String::from_utf8(damaged.stderr)?.contains("outage setting"),
         "damaged policy has a clear diagnostic"

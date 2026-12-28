@@ -368,9 +368,32 @@ fn deliver(
 #[derive(Clone, Default)]
 pub struct BroadcastBroker {
     entries: Arc<Mutex<Entries>>,
+    #[cfg(unix)]
+    pane_refs: Option<crate::workspace_effects::pane_refs::Publisher>,
 }
 
 impl BroadcastBroker {
+    #[cfg(unix)]
+    pub(crate) fn with_pane_refs(
+        mut self,
+        publisher: crate::workspace_effects::pane_refs::Publisher,
+    ) -> Self {
+        self.pane_refs = Some(publisher);
+        self
+    }
+
+    fn workspace_committed(&self) {
+        #[cfg(unix)]
+        if let Some(publisher) = self.pane_refs.as_ref() {
+            publisher.refresh();
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn pane_refs(&self) -> Option<&crate::workspace_effects::pane_refs::Publisher> {
+        self.pane_refs.as_ref()
+    }
+
     /// A sender bound to the given registration.
     pub fn sender(&self, registration: &Registration) -> Arc<dyn WsSender> {
         Arc::new(RegisteredSender {
@@ -522,6 +545,9 @@ impl BroadcastBroker {
     /// `filter`, the original message even when the frames are fragments.
     /// Returns once each selected connection has queued it or been retired.
     pub fn publish(&self, filter: &Value, batch: &Batch) {
+        if filter["type"] == "workspace_event" {
+            self.workspace_committed();
+        }
         self.publish_selected(batch, |entry| entry.takes(filter));
     }
 
@@ -614,6 +640,7 @@ impl BroadcastBroker {
         scope: WorkspaceEventScope<'_>,
         batch: &Batch,
     ) {
+        self.workspace_committed();
         self.publish_selected(batch, |entry| {
             entry
                 .workspace_subscriptions

@@ -10,6 +10,8 @@ use tokio::time::{Duration, Instant, sleep_until};
 #[path = "control/composer.rs"]
 mod composer;
 pub use composer::ComposerInput;
+#[cfg(unix)]
+mod local;
 #[path = "control/spawn.rs"]
 mod spawn;
 pub use spawn::{SpawnPrepared, SpawnRequest};

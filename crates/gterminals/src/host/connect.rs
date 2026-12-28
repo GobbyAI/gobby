@@ -131,17 +131,12 @@ pub(super) async fn handshake(
     adopted: bool,
     spawned_pid: Option<u32>,
 ) -> Result<Adoption, HostFailure> {
-    let token = tokio::fs::read_to_string(options.socket_dir.join("gterm-control.token"))
+    let (mut client, hello) = ControlClient::hello_local(&options.socket_dir, stream)
         .await
-        .map_err(|_| HostFailure::TokenMismatch)?;
-    if token.trim().is_empty() {
-        return Err(HostFailure::TokenMismatch);
-    }
-    let mut client = ControlClient::new(stream);
-    let hello = client
-        .hello(token.trim())
-        .await
-        .map_err(|error| control_failure(error, false))?;
+        .map_err(|error| match error {
+            ControlError::NotAuthenticated => HostFailure::TokenMismatch,
+            error => control_failure(error, false),
+        })?;
     let ping = client
         .ping()
         .await

@@ -15,6 +15,8 @@
 
 pub mod composer_ledger;
 pub mod control;
+#[cfg(unix)]
+pub mod direct_pane_refs;
 pub mod family;
 pub mod frames;
 pub mod hold;
