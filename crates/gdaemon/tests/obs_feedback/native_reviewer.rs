@@ -5,6 +5,7 @@ use gobby_daemon::feedback_reviewer::{
     SpawnRefusal,
 };
 use gobby_obs::feedback::{FeedbackReadScope, ReviewerIdentity};
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use std::sync::atomic::AtomicBool;
 
 use super::*;
@@ -152,12 +153,15 @@ impl ReviewerSpawn for Spawn<'_> {
 
 async fn definition(fixture: &Fixture, row_enabled: bool, body_enabled: bool) -> Result<()> {
     let body = json!({"name": DEFINITION, "surfaces": ["spawn"], "provider": "claude",
-        "model": "synthetic-model", "enabled": body_enabled});
+        "model": "synthetic-model", "enabled": body_enabled,
+        "prompts": {"agent": "Synthetic findings reviewer."}});
+    let body = AgentDefinitionBody::validate(body, InputMode::IgnoreExtras)
+        .map_err(|issues| anyhow::anyhow!("invalid reviewer test definition: {issues:?}"))?;
     fixture.client.execute(
         "INSERT INTO agent_definitions (id, name, project_id, enabled, definition_json, source)
          VALUES ($1, $2, $3, $4, $5, 'custom')
          ON CONFLICT (id) DO UPDATE SET enabled = EXCLUDED.enabled, definition_json = EXCLUDED.definition_json",
-        &[&Uuid::from_u128(19581), &DEFINITION, &Uuid::parse_str(PROJECT)?, &row_enabled, &body],
+        &[&Uuid::from_u128(19581), &DEFINITION, &Uuid::parse_str(PROJECT)?, &row_enabled, body.normalized()],
     ).await?;
     Ok(())
 }
@@ -214,7 +218,8 @@ async fn native_reviewer_requires_the_configured_enabled_definition() -> Result<
         let result = review(&reviewer(&spawn, configured)?).await;
         assert!(
             matches!(result, Err(ref error) if error.to_string().contains(expected)),
-            "expected {expected:?}"
+            "expected {expected:?} for {configured:?}, row enabled={enabled}, body enabled={body_enabled}. Error: {:?}",
+            result.as_ref().err()
         );
         assert!(!spawn.attempted_assignment.load(Ordering::Relaxed));
         assert_eq!(spawn.dispatched.load(Ordering::SeqCst), 0);
@@ -253,7 +258,8 @@ async fn native_reviewer_distinguishes_launch_run_timeout_and_report_failures() 
         let result = review(&reviewer(&spawn, Some(DEFINITION))?).await;
         assert!(
             matches!(result, Err(ref error) if error.to_string().contains(expected)),
-            "expected {expected:?}"
+            "expected {expected:?} for {outcome:?}. Error: {:?}",
+            result.as_ref().err()
         );
         assert_eq!(spawn.dispatched.load(Ordering::SeqCst), dispatched);
         assert_eq!(service.backlog_count().await?, 2);
@@ -288,7 +294,8 @@ async fn native_reviewer_assigns_before_dispatch_and_prefers_the_durable_submiss
         let result = review(&reviewer(&spawn, Some(DEFINITION))?).await;
         assert!(
             result.is_ok(),
-            "expected durable submission for {outcome:?}"
+            "expected durable submission for {outcome:?}. Error: {:?}",
+            result.as_ref().err()
         );
         let answer = result?;
         assert_eq!(spawn.dispatched.load(Ordering::SeqCst), 1);
@@ -337,7 +344,8 @@ async fn lease_valid_after_assignment_refusal(outcome: Outcome) -> Result<bool> 
     let result = review(&reviewer(&spawn, Some(DEFINITION))?).await;
     assert!(
         spawn.attempted_assignment.load(Ordering::Relaxed),
-        "the spawn must reach the assignment callback for {outcome:?}"
+        "the spawn must reach the assignment callback for {outcome:?}. Error: {:?}",
+        result.as_ref().err()
     );
     assert!(result.is_err());
     assert_eq!(spawn.dispatched.load(Ordering::SeqCst), 0);
