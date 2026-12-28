@@ -345,21 +345,32 @@ async fn approve_reports_daemon_refusals_like_python() {
 }
 
 #[tokio::test]
-async fn approve_prints_the_login_hint_for_a_rejected_or_missing_key() {
+async fn approve_prints_the_login_hint_for_a_rejected_key() {
     let cwd = tempfile::tempdir().expect("synthetic checkout");
     let daemon = MockDaemon::start("operator").await;
     let args = [SESSION, "README.md", "--checkout", ".", "--reason", "r"];
     let stale = OperatorClient::new(daemon.url(), Some("stale")).expect("stale client");
-    let keyless = OperatorClient::new(daemon.url(), None).expect("keyless client");
-    for client in [stale, keyless] {
-        let output = approve(&args, cwd.path(), &client).await;
-        assert_eq!(output.exit, 1, "{}", output.stderr);
-        assert_eq!(output.stdout, "");
-        assert_eq!(output.stderr, LOGIN_HINT);
-    }
+    let output = approve(&args, cwd.path(), &stale).await;
+    assert_eq!(output.exit, 1, "{}", output.stderr);
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.stderr, LOGIN_HINT);
     let output = answered(401, json!({"detail": "synthetic"})).await;
     assert_eq!(output.exit, 1, "{}", output.stderr);
     assert_eq!(output.stderr, LOGIN_HINT);
+}
+
+#[tokio::test]
+async fn approve_without_operator_key_sends_nothing() {
+    let cwd = tempfile::tempdir().expect("synthetic checkout");
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), None).expect("keyless client");
+    let args = [SESSION, "README.md", "--checkout", ".", "--reason", "r"];
+    let output = approve(&args, cwd.path(), &client).await;
+    assert_eq!(daemon.http_request_count(), 0, "approval sent a request");
+    assert_eq!(
+        (output.exit, output.stdout.as_str(), output.stderr.as_str()),
+        (1, "", LOGIN_HINT)
+    );
 }
 
 #[tokio::test]
