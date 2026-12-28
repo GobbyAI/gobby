@@ -110,7 +110,8 @@ impl UnpackPlan {
         postgres
             .restore_with_claim(database, stage.path(), options, cancel, Some(claim))
             .await
-            .map_err(ArchiveError::Postgres)
+            .map_err(ArchiveError::Postgres)?;
+        Ok(true)
     }
 
     /// Applies the validated local files while the caller still owns the claim.
