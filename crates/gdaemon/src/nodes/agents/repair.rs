@@ -15,7 +15,9 @@ pub(super) use claude_config::{
 #[cfg(unix)]
 use super::workspace::git_output;
 #[cfg(unix)]
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+#[cfg(unix)]
+use gobby_core::project_metadata::{self, Metadata, MetadataRefusal};
 use serde_json::Value;
 #[cfg(unix)]
 use serde_json::{Map, json};
@@ -63,10 +65,13 @@ pub(crate) const DROID_HOOK_NAMES: [&str; 9] = [
 ];
 const GOBBY_OWNED: &str = "--gobby-owned";
 const HOOK_PLACEHOLDER: &str = "__GOBBY_HOOK_COMMAND__";
+/// The copied `project.json` limit, the same as for a new clone's.
+#[cfg(unix)]
+const MAX_PROJECT_BYTES: u64 = 1024 * 1024;
 
 /// Runs the five repair steps for `provider` in `path`, copying hooks from
-/// `source_root`. Steps the Python oracle warns on only warn here. Malformed
-/// project metadata or MCP config fails the call, as it aborts spawn there.
+/// `source_root`. Steps the Python oracle warns on only warn here. Refused project
+/// metadata fails the call before anything is written; malformed MCP config fails it too.
 #[cfg(unix)]
 pub async fn repair(
     source_root: &Path,
@@ -74,11 +79,14 @@ pub async fn repair(
     provider: &str,
     env: &RepairEnv<'_>,
 ) -> Result<()> {
+    let source = source_project(source_root).await?;
     match provider {
         "droid" => warn_on_error("droid isolation hooks", write_droid_hooks(env.home, path)),
         _ => copy_provider_hooks(source_root, path, provider).await?,
     }
-    project_marker(source_root, path).await?;
+    if let Some(source) = source {
+        project_marker(&source, source_root, path).await?;
+    }
     warn_on_error(
         "python environment seed",
         seed::preseed(path, env.uv, env.seed_timeout).await,
@@ -150,19 +158,45 @@ fn copy_tree(
     Ok(())
 }
 
+/// The source checkout's `project.json`: the bytes repair copies and the object they hold.
+#[cfg(unix)]
+struct SourceProject {
+    bytes: Vec<u8>,
+    data: Metadata,
+}
+
+/// Reads the source's project metadata under its guard, or `None` when it has none. The lock
+/// is released before this returns, so no git call runs under it.
+#[cfg(unix)]
+async fn source_project(source_root: &Path) -> Result<Option<SourceProject>> {
+    let root = source_root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let guard = match project_metadata::lock(&root, project_metadata::MAX_LOCK_WAIT) {
+            Err(MetadataRefusal::Unreadable(ErrorKind::NotFound)) => return Ok(None),
+            guard => guard?,
+        };
+        let Some(data) = guard.read()? else {
+            return Ok(None);
+        };
+        let bytes = guard.read_raw_bounded(MAX_PROJECT_BYTES)?;
+        Ok(bytes.map(|bytes| SourceProject { bytes, data }))
+    })
+    .await
+    .context("project metadata task")?
+    .map_err(|refusal: MetadataRefusal| {
+        anyhow!(
+            "project metadata of {} refused: {refusal:?}",
+            source_root.display()
+        )
+    })
+}
+
 /// Writes `.gobby/project.json` when missing and the isolation marker that pins
 /// the parent checkout. The marker's base is the workspace's selected HEAD.
 #[cfg(unix)]
-async fn project_marker(source_root: &Path, path: &Path) -> Result<()> {
-    let source_project = source_root.join(".gobby/project.json");
-    if !source_project.exists() {
-        return Ok(());
-    }
-    let source_bytes =
-        fs::read(&source_project).with_context(|| format!("read {}", source_project.display()))?;
-    let source_data: Value = serde_json::from_slice(&source_bytes)
-        .with_context(|| format!("parse {}", source_project.display()))?;
-    let parent_id = source_data
+async fn project_marker(source: &SourceProject, source_root: &Path, path: &Path) -> Result<()> {
+    let parent_id = source
+        .data
         .get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
@@ -199,7 +233,7 @@ async fn project_marker(source_root: &Path, path: &Path) -> Result<()> {
 
     let target_project = path.join(".gobby/project.json");
     if !target_project.exists() {
-        write_atomic(&target_project, &source_bytes)?;
+        write_atomic(&target_project, &source.bytes)?;
     }
     write_atomic(&marker_path, &pretty(&Value::Object(marker))?)
 }
@@ -219,7 +253,7 @@ fn read_marker(path: &Path) -> Option<Map<String, Value>> {
 async fn mcp_config(path: &Path, provider: &str, env: &RepairEnv<'_>) -> Result<()> {
     let entry = json!({"command": env.home.join("bin/gmcp").display().to_string(), "args": []});
     let mcp_path = path.join(".mcp.json");
-    let mut selected = load_json_object(&mcp_path)?;
+    let mut selected = read_mcp_object(&mcp_path)?;
     let servers = selected
         .entry("mcpServers")
         .or_insert_with(|| json!({}))
@@ -231,10 +265,10 @@ async fn mcp_config(path: &Path, provider: &str, env: &RepairEnv<'_>) -> Result<
             target: "gobby.nodes.agents",
             "gdaemon node: writing .mcp.json failed: {error:#}"
         );
-        return Ok(());
+        return require_mcp(path, provider, env.home, env.claude_json);
     }
     if provider != "claude" {
-        return Ok(());
+        return require_mcp(path, provider, env.home, env.claude_json);
     }
 
     let config = env.claude_json.to_owned();
@@ -267,7 +301,62 @@ async fn mcp_config(path: &Path, provider: &str, env: &RepairEnv<'_>) -> Result<
             "gdaemon node: patching ~/.claude.json failed: {error:#}"
         );
     }
+    require_mcp(path, provider, env.home, env.claude_json)
+}
+
+#[cfg(unix)]
+pub(super) fn require_mcp(path: &Path, provider: &str, home: &Path, claude: &Path) -> Result<()> {
+    if provider == "droid" {
+        return Ok(());
+    }
+    let config = read_mcp_object(&path.join(".mcp.json"))?;
+    let entry = config
+        .get("mcpServers")
+        .and_then(|servers| servers.get("gobby"))
+        .context("provider MCP configuration is missing the managed Gobby server")?;
+    let managed = home.join("bin/gmcp");
+    ensure!(
+        entry["command"].as_str().map(Path::new) == Some(managed.as_path())
+            && entry
+                .get("args")
+                .is_none_or(|args| args.as_array().is_some_and(Vec::is_empty)),
+        "provider MCP configuration is missing the managed Gobby server"
+    );
+    if provider == "claude" {
+        let data = read_mcp_object(claude)?;
+        let projects = data.get("projects").and_then(Value::as_object);
+        let canonical = path.canonicalize()?;
+        let registered = [path, canonical.as_path()].into_iter().any(|key| {
+            key.to_str()
+                .and_then(|key| projects.and_then(|projects| projects.get(key)))
+                .and_then(|project| project["mcpServers"].get("gobby"))
+                .is_some()
+        });
+        ensure!(
+            registered,
+            "Claude project is missing the managed Gobby registration"
+        );
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn read_mcp_object(path: &Path) -> Result<Map<String, Value>> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) => return Err(error).context("open provider MCP configuration"),
+    };
+    ensure!(
+        file.metadata()?.is_file(),
+        "provider MCP configuration must be a regular file"
+    );
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .context("parse provider MCP configuration")
 }
 
 /// Writes the droid hooks: the user's file with Gobby's groups replaced or appended.
@@ -505,6 +594,39 @@ fn write_temp(path: &Path, bytes: &[u8], mode: u32) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_isolation_requires_project_mcp_registration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let workspace = root.path().join("workspace");
+        let claude_json = root.path().join("claude.json");
+        fs::create_dir(&source)?;
+        fs::create_dir(&workspace)?;
+        fs::create_dir(&claude_json)?;
+        let env = RepairEnv {
+            home: root.path(),
+            hooks_dir: root.path(),
+            claude_json: &claude_json,
+            uv: None,
+            seed_timeout: Duration::from_secs(1),
+        };
+
+        repair(&source, &workspace, "droid", &env).await?;
+        let prepared = repair(&source, &workspace, "claude", &env).await;
+
+        let mcp = load_json_object(&workspace.join(".mcp.json"))?;
+        assert_eq!(
+            mcp["mcpServers"]["gobby"],
+            json!({"command": root.path().join("bin/gmcp"), "args": []})
+        );
+        assert!(
+            prepared.is_err(),
+            "readiness accepted an unregistered Claude project"
+        );
+        Ok(())
+    }
 
     #[test]
     fn rewrite_keeps_foreign_commands_and_flags() {

@@ -195,6 +195,46 @@ fn sweep_sync_failure_deletes_nothing() {
     assert_eq!(links, 2);
 }
 
+/// macOS can answer `NotFound` to one of two callers that create the same missing file at once.
+#[cfg(unix)]
+#[test]
+fn simultaneous_first_opens_all_get_the_sidecar() -> anyhow::Result<()> {
+    use std::sync::Barrier;
+
+    let temp = tempfile::tempdir()?;
+    for round in 0..1000 {
+        let gobby = temp.path().join(round.to_string());
+        std::fs::create_dir(&gobby)?;
+        let dir = std::fs::File::open(&gobby)?;
+        let barrier = Barrier::new(2);
+        let open = || {
+            barrier.wait();
+            super::unix::open_sidecar(&dir).map(drop)
+        };
+        let opened = std::thread::scope(|scope| {
+            let other = scope.spawn(open);
+            [open(), other.join().expect("the other caller ends")]
+        });
+        assert_eq!(opened, [Ok(()), Ok(())], "round {round}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sidecar_in_a_removed_directory_is_refused() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let gobby = temp.path().join(".gobby");
+    std::fs::create_dir(&gobby)?;
+    let dir = std::fs::File::open(&gobby)?;
+    std::fs::remove_dir(&gobby)?;
+    assert_eq!(
+        super::unix::open_sidecar(&dir).map(drop),
+        Err(MetadataRefusal::LockInvalid)
+    );
+    Ok(())
+}
+
 /// Dropping the guard frees the sidecar even while a child still holds a copy of its
 /// description, so the next writer is never kept out because this process was starting a child.
 #[cfg(unix)]

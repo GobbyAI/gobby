@@ -110,6 +110,9 @@ def init_terminal_wiring(runner: GobbyRunner, config: DaemonConfig) -> None:
     # One composer ledger: host input, daemon writes, and spawns all feed it.
     ledger_file = composer_ledger_path()
     composer_ledger = load_ledger(ledger_file)
+    composer_ledger.submit_wait = lambda: (
+        runner.config_runtime.capture().snapshot.active.hooks.composer_submit_wait_seconds
+    )
     runner.terminal_host_manager.composer_ledger = composer_ledger
     bind_composer_ledger(composer_ledger)
 

@@ -18,6 +18,8 @@ pub(super) use gobby_core::agy_tools::TOOL_NAMES;
 
 pub(super) const PROVIDER: &str = "agy";
 
+pub(super) const NATIVE_PATH_TOOLS: &[&str] = &["read_file", "write_file", "edit_file"];
+
 /// `AGY_APPROVAL_DENIED_REASON`.
 const APPROVAL_DENIED_REASON: &str =
     "This tool requires user approval, which Antigravity cannot collect; the call is denied.";
@@ -95,7 +97,7 @@ fn tool_call(raw_name: &str, input: Option<&Value>) -> (Vec<(&'static str, Value
             shared = false;
         }
     }
-    if matches!(raw_name, "read_file" | "write_file")
+    if NATIVE_PATH_TOOLS.contains(&raw_name)
         && let Some(args) = tool_input.as_object_mut()
     {
         normalize_file_args(raw_name, args);

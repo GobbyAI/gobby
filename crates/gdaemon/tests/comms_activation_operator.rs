@@ -4,6 +4,7 @@ mod agent_menu;
 mod answer_mailbox;
 mod approvals;
 mod chat_replies;
+mod chat_turn;
 mod native_actions;
 mod questions;
 mod recorded_sends;

@@ -114,6 +114,11 @@ impl HookDoor {
         counts
     }
 
+    /// The allow audit's configured drain limit.
+    pub(crate) fn audit_timeout(&self) -> Duration {
+        self.lifecycle.passes().allow_audit.shutdown_timeout()
+    }
+
     pub(crate) async fn shutdown_audit(&self, bound: Duration) -> AllowAuditCounts {
         let audit = &self.lifecycle.passes().allow_audit;
         let (counts, ()) = tokio::join!(tokio::time::timeout(bound, audit.shutdown()), async {

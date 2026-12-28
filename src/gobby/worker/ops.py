@@ -111,7 +111,7 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
     DomainOp(
         name="composer.record_submit",
         func="gobby.worker.composer_ops:record_submit",
-        params=_TERMINAL_IDENTITY,
+        params={**_TERMINAL_IDENTITY, "submitted_at": Optional(IsoDatetime())},
     ),
     DomainOp(
         name="composer.record_queued_submit",

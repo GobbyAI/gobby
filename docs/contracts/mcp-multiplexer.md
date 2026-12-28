@@ -122,19 +122,19 @@ failure carries no detail, because launch errors can name spec values.
   host fails the connect, so no server runs unsupervised. On macOS, after a promote the host path
   holds the new binary, so a launch depends on the watchdog wire version matching across that
   promote until the daemon restarts.
-- Server log. On Unix, stderr is appended to `PoolConfig::server_log`. The log's directory must be
-  a real directory owned by the daemon's user. One that group or others can write is refused; any
-  other is set to 0700 before the log is opened, and a missing one is created 0700 below an
-  existing parent. The launch does not check the directories above it. The live caller must admit
-  the Gobby home as trusted (owned by the daemon's user, writable by no one else, under trusted
-  ancestors) before it creates the pool. A missing log is created mode 0600. An existing one must
-  be a regular file owned by that user with one link and no group or other permission, checked on
-  the open descriptor. A log others could read is refused, because a mode change revokes no
-  handle they already hold. The open never blocks, so a FIFO is refused. A log that cannot be opened or is refused fails the
-  launch. On other platforms stderr is discarded until an equivalent owner-only check exists. A
-  server's stderr is untrusted output and may carry resolved env values, which is why the log is
-  owner-only and is never copied into the daemon's own logs. The order is `prepare`, then the log
-  open, then the spawn, so a refused runtime hook starts no process and opens no log.
+- Server log. On Unix, stderr is appended to `PoolConfig::server_log`. The launch walks the
+  destination's ancestors without following symlinks and checks ownership and write access.
+  The log directory must belong to the daemon user and exclude group and other writes. On
+  macOS, write ACL allows on ancestors and any ACL allow on the log directory or file refuse
+  admission. The log directory is made private with mode 0700. A missing one is created with
+  that mode below an admitted parent. An existing log must be a regular file owned by the daemon
+  user with one link, checked on the open descriptor. A log whose only group or other permission
+  is read is replaced with a new mode 0600 inode. The old contents are dropped from the log path
+  and any already-open handles stay attached to the old inode. Other group or other permissions
+  refuse admission. A missing log is created mode 0600. The open is nonblocking and a FIFO is
+  refused. A refused or unavailable log fails the launch. The order is log admission, `prepare`,
+  log publication, then spawn. On other platforms stderr is discarded. Server stderr may carry
+  resolved environment values and stays out of the daemon's own logs.
 
 ## HTTP servers
 

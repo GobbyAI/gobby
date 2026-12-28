@@ -63,6 +63,10 @@
       "parity": "proxy",
       "origin": "python"
     },
+    "feedback": {
+      "parity": "proxy",
+      "origin": "python"
+    },
     "voice": {
       "parity": "native",
       "origin": "python"
@@ -128,6 +132,10 @@
       "origin": "python"
     },
     "checkouts": {
+      "parity": "proxy",
+      "origin": "python"
+    },
+    "nodehub": {
       "parity": "proxy",
       "origin": "python"
     },

@@ -1166,7 +1166,11 @@ fn overlay_indexing_adopts_existing_content_version_without_reparse() {
         )
         .expect("load refreshed overlay stats");
     assert_eq!(overlay_stats.get::<_, i32>(0), 1);
-    assert_eq!(overlay_stats.get::<_, i32>(1), 0);
+    assert_eq!(
+        overlay_stats.get::<_, i32>(1),
+        41,
+        "project totals include the symbols in the adopted version"
+    );
 }
 
 #[test]
