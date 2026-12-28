@@ -9,6 +9,7 @@ use std::time::Duration;
 use gobby_ai::llm::{ChatCandidate, chat_candidates};
 use gobby_chat::caller_turn::{CallerTurn, CallerTurnEnd};
 use gobby_chat::ws_heartbeat::ChatRuntime;
+use gobby_comms::attachment_send::positive_setting;
 use gobby_comms::responder::{BackendError, BackendReply, ResponderBackend, ResponderContext};
 use gobby_core::admission::{Caller, Confinement, py_strip};
 use gobby_core::config::exact_key_default;
@@ -33,8 +34,8 @@ const NO_AGENT: &str =
     "Configure responder.agent with an enabled agent definition before sending messages.";
 const HELP: &str = "Commands: /new, /reset, /stop, /status, /agent, /help";
 const STILL_RUNNING: &str = "The active turn has not stopped yet. Please try again.";
-/// How long a command waits for a stopped turn to end. The channel reads nothing meanwhile.
-const STOP_LIMIT: Duration = Duration::from_secs(30);
+/// Seconds a command waits for a stopped turn to end. The channel reads nothing meanwhile.
+const STOP_LIMIT_KEY: &str = "communications.chat_stop_timeout_seconds";
 
 /// What the backend runs its chats with.
 pub struct ChatSessionParts {
@@ -247,6 +248,12 @@ impl ChatSessionBackend {
         chat_candidates(configured).into_iter().next()
     }
 
+    /// The contract gives the key a positive default, so the fallback is never used.
+    fn stop_limit(&self) -> Duration {
+        let seconds = positive_setting(&self.parts.config.borrow(), STOP_LIMIT_KEY);
+        Duration::from_secs(seconds.unwrap_or_default())
+    }
+
     /// Stores a new chat in the project.
     async fn store(
         &self,
@@ -292,7 +299,7 @@ impl ChatSessionBackend {
         if let Some(running) = running {
             // The reset stops a launched turn. One that was not launched yet hears the signal, and
             // the second reset ends what it may have launched in between.
-            let stopped = running.stop().await;
+            let stopped = running.stop(self.stop_limit()).await;
             ended = ended.and(reset().await);
             if !stopped {
                 ended = Err("its turn goes on".into());
@@ -342,7 +349,9 @@ impl ResponderBackend for ChatSessionBackend {
             let running = conversation.and_then(|conversation| conversation.running().clone());
             let text = match running {
                 None => "No active turn.",
-                Some(running) if running.stop().await => "Stopped the active turn.",
+                Some(running) if running.stop(self.stop_limit()).await => {
+                    "Stopped the active turn."
+                }
                 Some(_) => STILL_RUNNING,
             };
             Ok(Some(text.into()))
@@ -379,13 +388,13 @@ impl Conversation {
 }
 
 impl Running {
-    /// Stops the turn without another word in the conversation. Whether it ended.
-    async fn stop(&self) -> bool {
+    /// Stops the turn without another word in the conversation. Whether it ended within `limit`.
+    async fn stop(&self, limit: Duration) -> bool {
         self.transport.stop();
         self.stop.notify_one();
         let mut held = self.held.clone();
         let ended = async { while held.changed().await.is_ok() {} };
-        tokio::time::timeout(STOP_LIMIT, ended).await.is_ok()
+        tokio::time::timeout(limit, ended).await.is_ok()
     }
 }
 

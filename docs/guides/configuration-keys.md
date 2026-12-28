@@ -241,6 +241,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `communications.channel_defaults.rate_limit_per_minute` | `integer` | `30` | ≥ `1` | live | public | — |
 | `communications.channel_defaults.retention_days` | `integer` | `90` | — | live | public | — |
 | `communications.channel_defaults.retry_count` | `integer` | `3` | — | live | public | — |
+| `communications.chat_stop_timeout_seconds` | `integer` | `30` | ≥ `1` | live | public | Seconds a native chat command waits for a stopped turn to end |
 | `communications.enabled` | `boolean` | `false` | — | live | public | — |
 | `communications.operator_alert_channel` | `string` | `""` | — | live | public | — |
 | `communications.webhook_base_url` | `string` | `""` | — | live | public | — |

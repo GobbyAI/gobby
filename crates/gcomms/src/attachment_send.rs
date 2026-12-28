@@ -169,7 +169,7 @@ pub fn over_cap_text(cap: u64) -> String {
 
 /// The active value of `key`, else its contract default. `None` when neither is a positive
 /// integer.
-pub(crate) fn positive_setting(epoch: &ConfigEpoch, key: &str) -> Option<u64> {
+pub fn positive_setting(epoch: &ConfigEpoch, key: &str) -> Option<u64> {
     let positive = |value: &Value| value.as_u64().filter(|&value| value > 0);
     epoch
         .active_values
