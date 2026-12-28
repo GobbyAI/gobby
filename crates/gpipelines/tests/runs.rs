@@ -33,8 +33,8 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use executor_support::{
-    CALLER, Delivery, Fixture, Gate, LIVE_CHILD, Loader, Log, MACHINE, ORIGIN, PROJECT, Runner,
-    Sessions, USER, exit, object, pipeline,
+    CALLER, Delivery, Fixture, LIVE_CHILD, Loader, Log, MACHINE, ORIGIN, PROJECT, Runner, Sessions,
+    USER, exit, object, pipeline,
 };
 
 const NAME: &str = "synthetic-alpha";
@@ -198,7 +198,7 @@ fn rig_with(
     let delivery = Arc::new(Delivery { log: log.clone() });
     let host = Arc::new(host);
     let executor = fx
-        .executor(runner, Gate::open())
+        .executor(runner, Arc::new(fx.manager()))
         .with_loader(loader.clone())
         .with_sessions(sessions.clone())
         .with_delivery(delivery.clone())
@@ -615,7 +615,7 @@ fn foreground_http(fx: &Fixture) -> (Rig, Uuid, Arc<AtomicUsize>, JoinHandle<Sta
     let request = Request::post("/api/pipelines/run")
         .header("content-type", "application/json")
         .extension(Admission::Admitted(Caller::Browser {
-            user_id: "operator".into(),
+            user_id: USER.to_string(),
         }))
         .body(Body::from(
             json!({"name": NAME, "project_id": PROJECT}).to_string(),

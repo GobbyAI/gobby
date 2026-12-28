@@ -531,9 +531,11 @@ impl RunControl {
         execution_id: Uuid,
         caller: Option<&dyn MachineOwner>,
     ) -> Result<Value, DomainError> {
-        self.run_lease()?
-            .scope(self.cancel_bound(execution_id, caller))
-            .await
+        let lease = match self.run_lease() {
+            Ok(lease) => lease,
+            Err(error) => return Ok(refused(error.to_string())),
+        };
+        lease.scope(self.cancel_bound(execution_id, caller)).await
     }
 
     async fn cancel_bound(
@@ -568,7 +570,9 @@ impl RunControl {
         }
 
         // The run is gone before its rows are written, so it cannot write over the cancel.
-        self.store.check_run_lease()?;
+        if let Err(error) = self.store.check_run_lease() {
+            return Ok(refused(error.to_string()));
+        }
         self.drop_run(execution_id).await;
         // Best effort, as in Python: the execution's own status decides.
         if let Ok(steps) = self.store.get_steps_for_execution(execution_id).await {
