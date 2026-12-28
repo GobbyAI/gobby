@@ -12,6 +12,8 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_terminals::control::{ControlError, Inventory};
+use gobby_terminals::repository::session_binding::BindOutcome;
+use gobby_terminals::repository::{RepositoryError, session_binding};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use serde_json::json;
@@ -628,6 +630,128 @@ fn serial_db_continue_requires_the_lease_that_released_the_terminal() -> Result<
 }
 
 const TRACKED: Uuid = Uuid::from_u128(0x7418000000004000800000000000000a);
+const REPLACEMENT: Uuid = Uuid::from_u128(0x7418000000004000800000000000000b);
+
+#[test]
+fn serial_db_binding_and_in_place_conversion_exclude_each_other() -> Result<()> {
+    run(async |f| {
+        let mut client = f.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                    project_id, locator, locator_key, host_epoch, process)
+                 VALUES ($1, 'native', 'gobby', 'live', 'observe-replacement', $2, $3,
+                    '{\"host_terminal_id\":\"replacement-pane\"}'::jsonb,
+                    'native:observe-host:replacement-pane', 'observe-host',
+                    '{\"pgid\":2345,\"start_time\":1700000000}'::jsonb)",
+                &[&REPLACEMENT, &LOCAL, &PROJECT],
+            )
+            .await?;
+        let conversion = client.transaction().await?;
+        conversion
+            .query_one(
+                "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+                &[&SOURCE],
+            )
+            .await?;
+        let bind = bind_replacement(&f.pool);
+        tokio::pin!(bind);
+        let wait_on_conversion = async {
+            loop {
+                let row = conversion
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                        &[],
+                    )
+                    .await?;
+                if row.get::<_, bool>(0) {
+                    return Ok::<_, tokio_postgres::Error>(());
+                }
+            }
+        };
+        let early = tokio::select! {
+            outcome = &mut bind => Some(outcome?),
+            blocked = tokio::time::timeout(Duration::from_secs(5), wait_on_conversion) => {
+                blocked.context("bind did not reach the source session lock")??;
+                None
+            }
+        };
+        conversion
+            .execute(
+                "UPDATE sessions SET session_type = 'web_chat' WHERE id = $1",
+                &[&SOURCE],
+            )
+            .await?;
+        conversion.commit().await?;
+        let pending_bind = match early {
+            Some(outcome) => outcome,
+            None => bind.await?,
+        };
+        let holder = client
+            .query_one(
+                "SELECT session_id FROM terminals WHERE id = $1",
+                &[&REPLACEMENT],
+            )
+            .await?
+            .get::<_, Option<Uuid>>(0);
+
+        client
+            .execute(
+                "UPDATE terminals SET session_id = NULL, last_bound_session_id = NULL WHERE id = $1",
+                &[&REPLACEMENT],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET session_type = 'terminal' WHERE id = $1",
+                &[&SOURCE],
+            )
+            .await?;
+        drop(client);
+        let caller = confined();
+        let source = SOURCE.to_string();
+        let project = PROJECT.to_string();
+        result(f.observe.release_source(&caller, &source).await)?;
+        assert!(matches!(
+            bind_replacement(&f.pool).await?,
+            BindOutcome::Bound { .. }
+        ));
+        let request = continuation(&source, &project, &source, Some(&source));
+        let refused_conversion = f.observe.continue_session(&caller, request).await.is_err();
+        let kind = f
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT session_type FROM sessions WHERE id = $1",
+                &[&SOURCE],
+            )
+            .await?
+            .get::<_, String>(0);
+
+        assert_eq!(
+            (
+                early.is_none(),
+                pending_bind,
+                holder,
+                refused_conversion,
+                kind.as_str()
+            ),
+            (true, BindOutcome::Refused, None, true, "terminal"),
+            "conversion excludes later binds, and an earlier committed bind refuses conversion"
+        );
+        Ok(())
+    })
+}
+
+async fn bind_replacement(pool: &Pool) -> Result<BindOutcome, RepositoryError> {
+    pool.fenced_transaction(None, async |tx| {
+        session_binding::bind_session(tx, REPLACEMENT, SOURCE, PROJECT, None).await
+    })
+    .await
+}
 
 struct ReleaseAdapter {
     terminals: SessionTerminals,
