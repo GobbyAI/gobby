@@ -1149,6 +1149,45 @@ async fn cold_volume_capture_refuses_an_unclean_stop() -> Result<(), Box<dyn std
 }
 
 #[tokio::test]
+async fn cold_capture_keeps_a_previously_killed_service_stopped()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let fake = volume_fixture(b"before");
+    let service = "a".repeat(64);
+    fs::write(fake.root.path().join("service-id"), format!("{service}\n"))?;
+    fs::write(fake.root.path().join("require-cold"), [])?;
+    fs::write(fake.root.path().join("services-stopped"), [])?;
+    fs::write(fake.root.path().join("unclean-stop"), [])?;
+    let docker = Docker::find(&fake.environment).ok_or("fake Docker was not found")?;
+    let (artifacts, _) = tokio::time::timeout(
+        WAIT,
+        volumes::capture_cold(
+            &docker,
+            &fake.environment,
+            root.path(),
+            &["fixture_data"],
+            IMAGE,
+            volumes::VolumeServices {
+                home: fake.root.path(),
+                containers: &[service.as_str()],
+                limits: SERVICE_LIMITS,
+            },
+            &CancelSignal::new(),
+        ),
+    )
+    .await??;
+    assert_eq!(artifacts.len(), 1);
+    let calls = fake.calls("docker-argv");
+    assert!(calls.contains("<ps>") && calls.contains("<run>"), "{calls}");
+    assert!(
+        !calls.contains("<stop>") && !calls.contains("<start>"),
+        "{calls}"
+    );
+    assert!(fake.root.path().join("services-stopped").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn cold_capture_refuses_zero_service_limits() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempdir()?;
     let fake = volume_fixture(b"before");
