@@ -321,17 +321,16 @@ async fn active_wake_refreshes_and_retries_without_a_status_transition() -> Resu
             })
         }
     });
-    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch)
-        .with_transcript_refresh({
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch).with_transcript_refresh({
+        let events = Arc::clone(&events);
+        move |recipient| {
             let events = Arc::clone(&events);
-            move |recipient| {
-                let events = Arc::clone(&events);
-                Box::pin(async move {
-                    assert_eq!(recipient, session);
-                    events.lock().unwrap().push("refresh");
-                })
-            }
-        });
+            Box::pin(async move {
+                assert_eq!(recipient, session);
+                events.lock().unwrap().push("refresh");
+            })
+        }
+    });
     replay.open(fence).await?;
     let outcomes = replay.dispatch(&[notice(&hub, session).await?]).await?;
     assert!(!outcomes[0].delivered, "active turns defer the first wake");
@@ -342,10 +341,7 @@ async fn active_wake_refreshes_and_retries_without_a_status_transition() -> Resu
         Some(()),
         "the deferred wake must retry after refresh"
     );
-    assert_eq!(
-        *events.lock().unwrap(),
-        ["decision", "refresh", "decision"]
-    );
+    assert_eq!(*events.lock().unwrap(), ["decision", "refresh", "decision"]);
     Ok(())
 }
 

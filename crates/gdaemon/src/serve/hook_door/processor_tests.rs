@@ -331,7 +331,11 @@ fn native_pump_registers_existing_sessions_before_its_first_pass() -> Result<()>
     })
 }
 
-async fn write_status_line(registry: &ToolRegistry, caller: &ToolContext, text: &str) -> Result<Value> {
+async fn write_status_line(
+    registry: &ToolRegistry,
+    caller: &ToolContext,
+    text: &str,
+) -> Result<Value> {
     Ok(registry
         .call(
             "gobby-sessions",
@@ -392,7 +396,10 @@ fn served_status_line_flushes_the_generation_processor() -> Result<()> {
         let stored: Option<String> = pool
             .get()
             .await?
-            .query_one("SELECT status_line FROM sessions WHERE id = $1", &[&SESSION])
+            .query_one(
+                "SELECT status_line FROM sessions WHERE id = $1",
+                &[&SESSION],
+            )
             .await?
             .get(0);
         assert_eq!(stored.as_deref(), Some("registered"));
