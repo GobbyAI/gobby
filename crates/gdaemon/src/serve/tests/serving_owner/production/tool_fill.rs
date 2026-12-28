@@ -131,7 +131,7 @@ async fn embeddings(State(services): State<Arc<Services>>, Json(body): Json<Valu
         services.in_flight.fetch_sub(1, Ordering::Relaxed);
         return StatusCode::BAD_REQUEST.into_response();
     }
-    super::embeddings(Json(body)).await.into_response()
+    super::embedding_answer(&body)
 }
 
 /// Long enough for a second concurrent write to overlap this one.

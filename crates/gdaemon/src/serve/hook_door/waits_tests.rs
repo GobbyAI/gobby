@@ -131,6 +131,7 @@ fn empty_door() -> ServedDoor {
         door: None,
         drain: None,
         processor: None,
+        handoff_owner: None,
         replay: None,
         holds: None,
         waits: None,

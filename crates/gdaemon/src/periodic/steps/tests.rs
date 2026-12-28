@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{groups, python_rule};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::AdmissionDeps;
-use crate::periodic::natives::{GENERATION_STEPS, NativeContext, registered};
+use crate::periodic::natives::{GENERATION_STEPS, NATIVE_STEPS, NativeContext, registered};
 use crate::periodic::registry::{GroupOrigin, GroupSpec, Registry, SegmentSpec};
 
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");

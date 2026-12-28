@@ -64,10 +64,10 @@ use crate::mcp_mount::CLASS_A_USER;
 
 #[path = "mcp_rest/agent_caller.rs"]
 mod agent_caller;
-#[path = "mcp_rest/operator_caller.rs"]
-mod operator_caller;
 #[path = "mcp_rest/discovery.rs"]
 pub(crate) mod discovery;
+#[path = "mcp_rest/operator_caller.rs"]
+mod operator_caller;
 #[path = "mcp_rest/shutdown_refusal.rs"]
 mod shutdown_refusal;
 #[path = "mcp_rest/timing.rs"]

@@ -46,6 +46,8 @@ fn registry(pool: &Arc<Pool>, home: &Path, extensions: &mut Extensions) -> Resul
             worker_ops: WorkerOps::new(tokio::sync::watch::channel(None).1),
         },
         BroadcastBroker::default(),
+        Vec::new(),
+        Vec::new(),
     )?)
 }
 

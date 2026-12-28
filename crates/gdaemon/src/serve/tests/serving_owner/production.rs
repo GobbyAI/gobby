@@ -137,6 +137,11 @@ async fn embeddings(
     if fixture.fail_embedding.load(Ordering::Relaxed) {
         return StatusCode::BAD_GATEWAY.into_response();
     }
+    embedding_answer(&body)
+}
+
+/// One fixed embedding for each input.
+fn embedding_answer(body: &Value) -> Response {
     let count = body["input"].as_array().map_or(1, Vec::len);
     let data: Vec<_> = (0..count)
         .map(|index| json!({"index": index, "embedding": [1.0, 0.0, 0.0]}))
