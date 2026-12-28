@@ -122,6 +122,11 @@ case "$1" in
                 test -f "$GOBBY_HOME/local-proof" || exit 94
             fi
             : > "$GOBBY_HOME/services-started"
+            if test -f "$GOBBY_HOME/srt-helper-missing"; then
+                test "$3" = --verify-start-srt || exit 96
+                printf 'Managed SRT sandbox preflight failed: fixture helper is missing\n' >&2
+                exit 1
+            fi
         fi
         printf '{{"outcome":"skipped","detail":"fixture services"}}\n'
         ;;
@@ -517,6 +522,30 @@ esac
         assert!(fixture.path("local-proof").is_file());
         assert!(fixture.path("services-started").is_file());
         assert!(fixture.path("serve-entered").is_file());
+        assert!(!fixture.path("status-read").exists());
+        assert_eq!(hub.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enabled_srt_must_verify_before_launch() -> Result<()> {
+        let (fixture, _listener, hub) = cold_start_fixture().await?;
+        fs::write(fixture.path("srt-helper-missing"), [])?;
+        let actual = timeout(
+            WAIT,
+            super::super::start_on_host(&[], &fixture.context, true, |_| Vec::new()),
+        )
+        .await?;
+        assert_eq!(actual.exit, 1, "{}", actual.stderr);
+        assert!(
+            actual
+                .stderr
+                .contains("Managed SRT sandbox preflight failed"),
+            "{}",
+            actual.stderr
+        );
+        assert!(fixture.path("services-started").is_file());
+        assert!(!fixture.path("serve-entered").exists());
         assert!(!fixture.path("status-read").exists());
         assert_eq!(hub.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         Ok(())
