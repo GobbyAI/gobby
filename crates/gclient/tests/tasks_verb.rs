@@ -619,3 +619,168 @@ fn operator_error_escapes_daemon_code_and_message() {
     assert_eq!(output.exit, 1);
     assert_eq!(output.stderr, "refused\\r: Résumé\\nblocked\\u{202e}\n");
 }
+
+const DEP_TREE: &str = "/api/mcp/gobby-tasks/tools/get_dependency_tree";
+const DEP_CYCLES: &str = "/api/mcp/gobby-tasks/tools/check_dependency_cycles";
+const BLOCKER: &str = "c2000000-0000-4000-8000-000000000001";
+const CHILD: &str = "c2000000-0000-4000-8000-000000000002";
+const NO_COMMITS: &str = "c2000000-0000-4000-8000-000000000003";
+const ONE_COMMIT: &str = "c2000000-0000-4000-8000-000000000004";
+const MISSING: &str = "c2000000-0000-4000-8000-0000000000ff";
+const COMMIT_SHA: &str = "427e27558468e475b080b5455c10a46e38c1733b";
+
+async fn replay_task_relation(
+    name: &str,
+    calls: &[(&str, Value, Value)],
+    substitutions: &[(&str, &str)],
+) {
+    let golden = CliGolden::load(name).expect("recorded Tasks CLI case");
+    let daemon = MockDaemon::start("operator").await;
+    for (tool, _, response) in calls {
+        daemon.enqueue("POST", tool, 200, response.clone());
+    }
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let (group, arguments) = golden
+        .invocation
+        .argv
+        .split_first()
+        .expect("group and args");
+    assert_eq!(group, "tasks");
+    let output = tasks::run(arguments, cwd.path(), &client).await;
+    let replace = |mut text: String| {
+        for &(value, token) in substitutions {
+            text = text.replace(value, token);
+        }
+        text
+    };
+    golden.assert_output(
+        output.exit,
+        &replace(output.stdout),
+        &replace(output.stderr),
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), calls.len(), "{name}: request count");
+    for (request, (tool, arguments, _)) in requests.iter().zip(calls) {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, *tool);
+        assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
+        assert_eq!(request.body.as_ref(), Some(arguments));
+    }
+}
+
+#[tokio::test]
+async fn task_dep_group_replays_help_and_unknown_command_without_requests() {
+    replay_task_relation("cli_v2_tasks_dep_help", &[], &[]).await;
+    replay_task_relation("cli_v2_tasks_dep_unknown_subcommand", &[], &[]).await;
+}
+
+#[tokio::test]
+async fn task_dep_tree_replays_blocked_child() {
+    replay_task_relation(
+        "cli_v2_tasks_dep_tree_blocked_child",
+        &[
+            (
+                TOOL_PATH,
+                json!({"task_id": "#2", "brief": true}),
+                json!({"success": true, "result": {"id": CHILD, "title": "Synthetic child task"}}),
+            ),
+            (
+                DEP_TREE,
+                json!({"task_id": CHILD}),
+                json!({"success": true, "result": {"id": CHILD, "blockers": [{"id": BLOCKER}], "blocking": []}}),
+            ),
+        ],
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn task_dep_tree_replays_missing_reference_without_reading_tree() {
+    replay_task_relation(
+        "cli_v2_tasks_dep_tree_unknown_task",
+        &[(
+            TOOL_PATH,
+            json!({"task_id": "#99", "brief": true}),
+            json!({"success": false, "result": {"found": false, "error": "Task #99 not found in project"}}),
+        )],
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn task_dep_cycles_replays_no_cycles() {
+    replay_task_relation(
+        "cli_v2_tasks_dep_cycles_none",
+        &[(
+            DEP_CYCLES,
+            json!({}),
+            json!({"success": true, "result": {"has_cycles": false}}),
+        )],
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn task_dep_cycles_replays_extra_argument_without_request() {
+    replay_task_relation("cli_v2_tasks_dep_cycles_extra_argument", &[], &[]).await;
+}
+
+#[tokio::test]
+async fn task_commit_group_replays_help_and_unknown_command_without_requests() {
+    replay_task_relation("cli_v2_tasks_commit_help", &[], &[]).await;
+    replay_task_relation("cli_v2_tasks_commit_unknown_subcommand", &[], &[]).await;
+}
+
+#[tokio::test]
+async fn task_commit_list_replays_linked_and_unlinked_tasks() {
+    for (case, task, commits) in [
+        ("list_linked", ONE_COMMIT, json!([COMMIT_SHA])),
+        ("list_none_linked", NO_COMMITS, json!([])),
+    ] {
+        replay_task_relation(
+            &format!("cli_v2_tasks_commit_{case}"),
+            &[(
+                TOOL_PATH,
+                json!({"task_id": task, "brief": false}),
+                json!({"success": true, "result": {"id": task, "commits": commits}}),
+            )],
+            &[(task, "@uuid:1@"), (COMMIT_SHA, "@sha:1@")],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn task_commit_list_replays_missing_reference() {
+    replay_task_relation(
+        "cli_v2_tasks_commit_list_unknown_task",
+        &[(
+            TOOL_PATH,
+            json!({"task_id": MISSING, "brief": false}),
+            json!({"success": false, "result": {"found": false, "error": "Task not found"}}),
+        )],
+        &[(MISSING, "@uuid:1@")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn task_dep_cycles_reports_server_status_without_backend_body() {
+    let daemon = MockDaemon::start("operator").await;
+    daemon.enqueue("POST", DEP_CYCLES, 500, json!({"detail": "backend detail"}));
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let output = tasks::run(&["dep".into(), "cycles".into()], cwd.path(), &client).await;
+    assert_eq!(output.exit, 1);
+    assert!(output.stdout.is_empty(), "{}", output.stdout);
+    assert!(output.stderr.contains("HTTP 500"), "{}", output.stderr);
+    assert!(
+        !output.stderr.contains("backend detail"),
+        "{}",
+        output.stderr
+    );
+}
