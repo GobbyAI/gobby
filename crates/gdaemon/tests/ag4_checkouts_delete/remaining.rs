@@ -1008,6 +1008,8 @@ async fn check_host_lock(rebind: bool) -> Result<LocalRemoveOutcome> {
                 .get::<_, bool>(0)
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
+                // One transaction otherwise keeps its first pg_stat_activity snapshot.
+                tx.query_one("SELECT pg_stat_clear_snapshot()", &[]).await?;
             }
             Ok::<_, anyhow::Error>(())
         }) => waiting.context("host did not wait for the locked row")??,
