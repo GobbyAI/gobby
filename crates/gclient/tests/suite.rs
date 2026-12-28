@@ -29,6 +29,9 @@ mod command_mode;
 #[path = "config_verb.rs"]
 mod config_verb;
 
+#[path = "feedback_verbs.rs"]
+mod feedback_verbs;
+
 #[path = "observations_verbs.rs"]
 mod observations_verbs;
 
