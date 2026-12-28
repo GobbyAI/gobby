@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 use crate::{backup, store::MemoryStore};
 
+const DEFAULT_RESTORE_PATH: &str = ".gobby/memories.jsonl";
+
 pub(crate) struct Manager {
     pub(crate) enabled: bool,
     pub(crate) backup_target: PathBuf,
@@ -88,28 +90,29 @@ impl BackupTool {
         if !enabled {
             return failure("Memory backup manager not available");
         }
-        let path = match self {
-            Self::Backup => {
-                let home = family.home();
-                backup::default_backup_path(home, startup_directory.unwrap_or(home), Some(project))
-            }
-            Self::Restore => {
-                let configured = values
-                    .get("memory_backup.backup_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or(".gobby/memories.jsonl");
-                match restore_path(
-                    store,
-                    context,
-                    project,
-                    startup_directory,
-                    Path::new(configured),
-                )
-                .await
-                {
-                    Some(path) => path,
-                    None => return failure("Memory restore source not available"),
+        let configured = match values.get("memory_backup.backup_path") {
+            None => DEFAULT_RESTORE_PATH,
+            Some(Value::String(path)) if !path.trim().is_empty() => path,
+            Some(_) => return failure("Memory backup configuration is invalid"),
+        };
+        let path = if matches!(self, Self::Backup) && configured == DEFAULT_RESTORE_PATH {
+            let home = family.home();
+            backup::default_backup_path(home, startup_directory.unwrap_or(home), Some(project))
+        } else {
+            match configured_path(
+                store,
+                context,
+                project,
+                startup_directory,
+                Path::new(configured),
+            )
+            .await
+            {
+                Some(path) => path,
+                None if matches!(self, Self::Restore) => {
+                    return failure("Memory restore source not available");
                 }
+                None => return failure("Memory backup target not available"),
             }
         };
         self.run(&path, project, state, store).await
@@ -146,7 +149,7 @@ impl BackupTool {
     }
 }
 
-async fn restore_path(
+async fn configured_path(
     store: &MemoryStore,
     context: &ToolContext,
     project: Uuid,
