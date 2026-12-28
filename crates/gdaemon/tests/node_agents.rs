@@ -2265,19 +2265,20 @@ fn srt_git_workspace_write_policy() -> Result<()> {
         let denied = policy["filesystem"]["denyWrite"]
             .as_array()
             .context("no write policy entries")?;
+        let literal_denied = |path: &Path| denied.contains(&json!({"path": path, "literal": true}));
         assert!(
-            !denied.contains(&json!(common)),
+            !denied.contains(&json!(common)) && !literal_denied(&common),
             "the policy must leave the repository directory writable"
         );
         for name in ["config", "config.worktree", "hooks", "commondir"] {
             let path = common.join(name);
-            if !denied.contains(&json!(path)) {
+            if !literal_denied(&path) {
                 missing.push((workspace, path));
             }
         }
         let own_git = if workspace == &linked {
             let dot_git = workspace.join(".git");
-            if !denied.contains(&json!(dot_git)) {
+            if !literal_denied(&dot_git) {
                 missing.push((workspace, dot_git));
             }
             &linked_git
@@ -2286,8 +2287,14 @@ fn srt_git_workspace_write_policy() -> Result<()> {
         };
         for name in ["config.worktree", "commondir", "gitdir"] {
             let path = own_git.join(name);
-            if !denied.contains(&json!(path)) {
+            if !literal_denied(&path) {
                 missing.push((workspace, path));
+            }
+            if inputs.platform == "darwin" {
+                let pattern = common.join("worktrees").join("*").join(name);
+                if !denied.contains(&json!(pattern)) {
+                    missing.push((workspace, pattern));
+                }
             }
         }
         for other in [&linked_git, &sibling_git] {
@@ -2296,8 +2303,7 @@ fn srt_git_workspace_write_policy() -> Result<()> {
             }
             for name in ["config.worktree", "commondir", "gitdir"] {
                 let path = other.join(name);
-                let pattern = common.join("worktrees").join("*").join(name);
-                if !denied.contains(&json!(path)) && !denied.contains(&json!(pattern)) {
+                if !literal_denied(&path) {
                     missing.push((workspace, path));
                 }
             }
