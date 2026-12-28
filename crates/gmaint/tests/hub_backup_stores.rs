@@ -178,7 +178,30 @@ fn tar_bytes(payload: &[u8]) -> Vec<u8> {
 fn volume_fixture(archive_payload: &[u8]) -> FakeDocker {
     let fake = FakeDocker::new(
         r#"case "$1" in
-run) shift ;;
+run)
+    if [ -f "$FIXTURE_ROOT/require-cold" ]; then
+        [ -f "$FIXTURE_ROOT/services-stopped" ] || exit 68
+    fi
+    shift
+    ;;
+ps)
+    if [ ! -f "$FIXTURE_ROOT/services-stopped" ]; then
+        /bin/cat "$FIXTURE_ROOT/service-id"
+    elif [ -f "$FIXTURE_ROOT/foreign-mount" ]; then
+        printf '%064d\n' 2
+    fi
+    exit 0
+    ;;
+stop|start)
+    [ "$#" = 2 ] && [ "$2" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ] || exit 69
+    if [ "$1" = stop ]; then
+        : > "$FIXTURE_ROOT/services-stopped"
+    else
+        [ ! -f "$FIXTURE_ROOT/restart-fails" ] || exit 70
+        /bin/rm "$FIXTURE_ROOT/services-stopped"
+    fi
+    exit 0
+    ;;
 volume)
     [ "$2" = inspect ] && [ "$5" = fixture_data ] || exit 66
     printf 'fixture_data\n'
@@ -191,6 +214,14 @@ rm)
     ;;
 inspect)
     for name do :; done
+    if [ -f "$FIXTURE_ROOT/service-id" ] && [ "$name" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ]; then
+        if [ -f "$FIXTURE_ROOT/services-stopped" ]; then
+            printf '{"Running":false,"Health":{"Status":"unhealthy"}}\n'
+        else
+            printf '{"Running":true,"Health":{"Status":"healthy"}}\n'
+        fi
+        exit 0
+    fi
     [ "$name" = "$(/bin/cat "$FIXTURE_ROOT/started")" ] || exit 63
     if [ -f "$FIXTURE_ROOT/running" ]; then
         printf '%s\n' "$name"
@@ -991,6 +1022,129 @@ async fn changed_volume_fails_the_source_comparison() {
     assert!(error.to_string().contains("inventory"));
     assert_eq!(fake.calls("docker-argv").matches("<run>").count(), 2);
     assert!(!root.path().join("volumes/fixture_data.tar.gz").exists());
+}
+
+#[tokio::test]
+async fn cold_volume_capture_restarts_services_even_on_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let service = "a".repeat(64);
+    for (fault, payload) in [
+        ("", b"before".as_slice()),
+        ("archive-fails", b"after".as_slice()),
+        ("foreign-mount", b"before".as_slice()),
+        ("restart-fails", b"after".as_slice()),
+    ] {
+        let root = tempdir()?;
+        let fake = volume_fixture(payload);
+        fs::write(fake.root.path().join("service-id"), format!("{service}\n"))?;
+        fs::write(fake.root.path().join("require-cold"), [])?;
+        if !fault.is_empty() {
+            fs::write(fake.root.path().join(fault), [])?;
+        }
+        let docker = Docker::find(&fake.environment).ok_or("fake Docker was not found")?;
+        let result = tokio::time::timeout(
+            WAIT,
+            volumes::capture_cold(
+                &docker,
+                &fake.environment,
+                root.path(),
+                &["fixture_data"],
+                IMAGE,
+                volumes::VolumeServices {
+                    home: fake.root.path(),
+                    containers: &[service.as_str()],
+                },
+                &CancelSignal::new(),
+            ),
+        )
+        .await?;
+        assert_eq!(result.is_ok(), fault.is_empty(), "{result:?}");
+        if let Err(error) = result {
+            let error = error.to_string();
+            if fault == "foreign-mount" {
+                assert!(error.contains("running container"), "{error}");
+            } else {
+                assert!(error.contains("inventory"), "{error}");
+            }
+            if fault == "restart-fails" {
+                assert!(error.contains("restart"), "{error}");
+            }
+        }
+        let calls = fake.calls("docker-argv");
+        let stop = calls.find("<stop>").ok_or("service was never stopped")?;
+        let start = calls.find("<start>").ok_or("service was never restarted")?;
+        let mount_check = calls[stop..]
+            .find("<ps>")
+            .map(|index| index + stop)
+            .ok_or("running mounts were never checked after stop")?;
+        if fault == "foreign-mount" {
+            assert!(!calls.contains("<run>"), "{calls}");
+            assert!(mount_check < start, "{calls}");
+        } else {
+            let archive = calls.find("<run>").ok_or("volume was never read")?;
+            assert!(
+                stop < mount_check && mount_check < archive && archive < start,
+                "{calls}"
+            );
+        }
+        assert_eq!(
+            fake.root.path().join("services-stopped").exists(),
+            fault == "restart-fails"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_during_cold_volume_tar_still_restarts_services()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let service = "a".repeat(64);
+    let fake = volume_fixture(b"before");
+    fs::write(fake.root.path().join("service-id"), format!("{service}\n"))?;
+    fs::write(fake.root.path().join("require-cold"), [])?;
+    fs::write(fake.root.path().join("hold"), [])?;
+    let docker = Docker::find(&fake.environment).ok_or("fake Docker was not found")?;
+    let cancel = CancelSignal::new();
+    let services = [service.as_str()];
+    let interrupt = async {
+        let running = fake.root.path().join("running");
+        let reached = tokio::time::timeout(WAIT, async {
+            let mut checks = tokio::time::interval(Duration::from_millis(10));
+            while !running.is_file() {
+                checks.tick().await;
+            }
+        })
+        .await;
+        cancel.cancel();
+        reached
+    };
+    let (result, reached) = tokio::join!(
+        volumes::capture_cold(
+            &docker,
+            &fake.environment,
+            root.path(),
+            &["fixture_data"],
+            IMAGE,
+            volumes::VolumeServices {
+                home: fake.root.path(),
+                containers: &services,
+            },
+            &cancel,
+        ),
+        interrupt,
+    );
+    reached?;
+    assert!(
+        result
+            .expect_err("archive must stop")
+            .to_string()
+            .contains("interrupt")
+    );
+    assert!(!fake.root.path().join("services-stopped").exists());
+    assert!(!fake.root.path().join("running").exists());
+    assert!(fake.calls("docker-argv").contains("<start>"));
+    Ok(())
 }
 
 #[tokio::test]

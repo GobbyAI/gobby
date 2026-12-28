@@ -348,6 +348,35 @@ fn publication_error(error: io::Error) -> String {
 
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 mod tests {
+    #[test]
+    fn failed_or_dropped_capture_removes_its_staging() -> Result<(), Box<dyn std::error::Error>> {
+        use super::StagingBackup;
+
+        fn fail_capture(_stage: StagingBackup) -> std::io::Result<()> {
+            Err(std::io::Error::other("fixture capture failure"))
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let output = root.join("backup");
+        let stage = StagingBackup::create(&output)?;
+        let path = stage.path().to_owned();
+        std::fs::write(path.join("database.dump"), b"fixture database")?;
+        assert!(fail_capture(stage).is_err());
+        assert!(!path.exists());
+
+        let stage = StagingBackup::create(&output)?;
+        let path = stage.path().to_owned();
+        std::fs::write(path.join("database.dump"), b"fixture database")?;
+        drop(async move {
+            let _owned_stage = stage;
+            std::future::pending::<()>().await;
+        });
+        assert!(!path.exists());
+        assert!(!output.exists());
+        Ok(())
+    }
+
     use std::{
         fs,
         io::{self, Write},

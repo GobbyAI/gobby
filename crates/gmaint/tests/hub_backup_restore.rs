@@ -185,9 +185,11 @@ mod replay {
     use super::*;
     use std::fs::OpenOptions;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
 
     use gobby_core::child::{CancelSignal, ProviderEnvironment};
     use gobby_core::pid_file::{Role, claim_pid_file};
+    use gobby_maintenance::hub_backup::integrity::digest_reader;
     use gobby_maintenance::hub_backup::restore::{RestoreDatabase, RestoreRequest, restore};
     use gobby_maintenance::postgres_backup::{Database, Inspection, PostgresBackup};
     use uuid::Uuid;
@@ -273,6 +275,10 @@ case "$*" in
   *'psql -U gobby_test -d postgres -v ON_ERROR_STOP=1')
     test "$(cat ../destination/NOTE.md)" = 'restored note'
     cat > globals
+    if test -f pause-globals; then
+      : > globals-ready
+      exec /bin/sleep 30
+    fi
     if test -f change-original-dump; then
       printf 'original dump changed' > ../backup/postgres/gobby.dump
     fi
@@ -314,6 +320,81 @@ esac
             &CancelSignal::new(),
         )
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_globals_leave_files_home_untouched() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut fixture = RestoreFixture::new()?;
+        let record = fixture
+            .manifest
+            .artifacts
+            .iter_mut()
+            .find(|record| record.path == "postgres/globals.sql")
+            .ok_or("fixture globals artifact is missing")?;
+        let invalid = [0xff];
+        fs::write(fixture.backup.join(&record.path), invalid)?;
+        (record.sha256, record.size_bytes) = digest_reader(invalid.as_slice())?;
+        fixture.write_manifest()?;
+        let written = load_manifest(&fixture.backup.join(MANIFEST_NAME))?;
+        gobby_maintenance::hub_backup::integrity::verify_artifacts(
+            &fixture.backup,
+            &written.artifacts,
+        )?;
+
+        assert!(replay(&fixture, &runner(&fixture)?, ADDRESS).await.is_err());
+        assert!(fixture.destination.read_dir()?.next().is_none());
+        assert!(!fixture.home.join("globals").exists());
+        assert!(!fixture.home.join("applied").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_during_globals_prevents_reset() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = RestoreFixture::new()?;
+        fixture.write_manifest()?;
+        fs::write(fixture.home.join("pause-globals"), [])?;
+        let runner = runner(&fixture)?;
+        let database = FakeDatabase(&fixture);
+        let cancel = CancelSignal::new();
+        let ready = fixture.home.join("globals-ready");
+        let interrupt = async {
+            let observed = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut checks = tokio::time::interval(Duration::from_millis(10));
+                while !ready.is_file() {
+                    checks.tick().await;
+                }
+            })
+            .await;
+            cancel.cancel();
+            observed
+        };
+        let (result, observed) = tokio::join!(
+            restore(
+                &runner,
+                &database,
+                RestoreRequest {
+                    backup: &fixture.backup,
+                    files_home: &fixture.destination,
+                    database_url: ADDRESS,
+                    clean: true,
+                },
+                &cancel,
+            ),
+            interrupt,
+        );
+        observed?;
+        let error = result.expect_err("restore must report interruption");
+        assert!(error.contains("files_home restored"), "{error}");
+        assert!(error.contains("run the restore again"), "{error}");
+        assert!(!error.contains("before any change"), "{error}");
+        assert_eq!(
+            fs::read(fixture.destination.join("NOTE.md"))?,
+            b"restored note"
+        );
+        let calls = fs::read_to_string(fixture.home.join("calls"))?;
+        assert!(!calls.lines().any(|call| call == "reset" || call == DUMP));
         Ok(())
     }
 
@@ -513,7 +594,14 @@ esac
                 // The subprocess refuses globals replay after files have been restored.
                 fs::create_dir(fixture.home.join("globals"))?;
             }
-            assert_eq!(replay(&fixture, &runner, ADDRESS).await.is_err(), fail);
+            let result = replay(&fixture, &runner, ADDRESS).await;
+            if fail {
+                let error = result.expect_err("globals replay must fail");
+                assert!(error.contains("files_home restored"), "{error}");
+                assert!(error.contains("run the restore again"), "{error}");
+            } else {
+                result?;
+            }
             assert_eq!(
                 fs::read(fixture.destination.join("NOTE.md"))?,
                 b"restored note"
