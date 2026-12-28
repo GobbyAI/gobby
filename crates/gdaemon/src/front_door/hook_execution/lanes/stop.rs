@@ -65,6 +65,7 @@ fn runtime_with<C: WorkerChannel + Send + Sync + 'static>(
         status,
         processor,
         terminal: Arc::new(terminal),
+        attached_speech: handles.attached_speech.clone(),
         resume_wake: Arc::new(WorkerResume::new(Arc::clone(&handles.pool), ops)),
     }))
 }

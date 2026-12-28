@@ -80,6 +80,8 @@ mod session_end;
 mod session_start;
 mod session_start_response;
 mod stop;
+#[cfg(test)]
+mod test_speech;
 mod tool;
 mod tool_attribution;
 mod turns;
@@ -119,6 +121,8 @@ pub use worktree::WorktreeLane;
 pub struct LaneHandles {
     /// The published native transcript attachment reader when communications owns it.
     pub comms_mirror_read: Option<Arc<dyn gobby_core::comms_mirror_read::CommsMirrorRead>>,
+    /// Speaks final replies to attached listeners when Voice is native.
+    pub attached_speech: Option<Arc<gobby_voice::attached::AttachedSpeech>>,
     /// The serve pool.
     pub pool: Arc<Pool>,
     /// The Gobby home.

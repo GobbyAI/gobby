@@ -66,6 +66,7 @@ fn handles(hub: &Hub, frames: Arc<Frames>) -> Result<LaneHandles> {
     ));
     Ok(LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         pool: Arc::clone(&hub.pool),
         home: hub.home.clone(),
         user_home: hub.home.clone(),

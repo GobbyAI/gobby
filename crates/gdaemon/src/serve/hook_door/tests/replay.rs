@@ -495,6 +495,7 @@ async fn native_worktree_fixture(pool: Arc<Pool>) -> Result<(Fixture, PathBuf, H
     .await;
     extensions.insert(LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         home: home.clone(),
         user_home: home.clone(),
         hub: HUB,

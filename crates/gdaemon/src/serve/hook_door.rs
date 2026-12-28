@@ -24,6 +24,7 @@ use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::{StatusWorker, status_sink, status_sink_from};
 use gobby_terminals::write_api::Route;
 use gobby_terminals::ws::TerminalHandle;
+use gobby_voice::attached::AttachedSpeech;
 use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
@@ -374,6 +375,8 @@ fn lane_handles(
     );
     Some(LaneHandles {
         comms_mirror_read: None,
+        // Installed only when Voice runs natively, so None until then.
+        attached_speech: ctx.extension::<AttachedSpeech>(),
         pool: Arc::clone(&inputs.pool),
         home: inputs.home.clone(),
         user_home: inputs.observer.user_home.clone(),
