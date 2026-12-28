@@ -167,7 +167,10 @@ impl NativeStep for SweepStep {
 }
 
 /// The terminals of this machine's active runs, which the pass then reads as its own.
-async fn active_terminals(pool: &Pool, machine_id: Uuid) -> Result<Vec<Uuid>, RunReadError> {
+pub(crate) async fn active_terminals(
+    pool: &Pool,
+    machine_id: Uuid,
+) -> Result<Vec<Uuid>, RunReadError> {
     pool.read_snapshot(async |tx| {
         let rows = tx
             .query(
