@@ -3487,6 +3487,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "log",
  "md-5",
  "mime_guess",
  "nix 0.29.0",

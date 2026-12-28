@@ -67,6 +67,7 @@ import os
 import signal
 import sys
 import traceback
+from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -82,6 +83,7 @@ from tests.contracts.recorder_daemon_v3 import RecorderDaemon
 from tests.contracts.recorder_v3 import RunDatabase, observe_template
 from tests.contracts.recorder_v3_redact import SecretRegistry, capture_response_secrets, seed_from_run_home
 from tests.contracts.recorder_v3_seeds import case_project_id
+from tests.contracts.recorder_v3_support import send_mcp_rest
 from tests.contracts.rules_seed import seed_agent_definitions, seed_step_instance
 from tests.fixtures.hub_guard import check_derived_url, check_test_hub
 
@@ -219,6 +221,29 @@ for path in paths:
     evidence = ReplayEvidence(registry, policy["RESPONSE_SECRET_FIELDS"])
     phase = "prepare_fixture"
     try:
+        surface_id = case.get("surface_caller_memory_id")
+        surface_principals = {}
+        if surface_id:
+            recall_log = home.parent / "memory-serve.stderr"
+
+            def recall_stages():
+                return [line.rsplit(" ", 1)[-1] for line in recall_log.read_text().splitlines()
+                        if line.startswith("MEMORY_SURFACE_TASK ")]
+
+            before_recall = len(recall_stages())
+
+        def prepare_callers(principals):
+            install_tool_steps(database_url, definitions, principals)
+            if surface_id:
+                surface_caller = principals["caller"]
+                surface_principals["caller"] = surface_caller
+                with run.connect() as connection:
+                    connection.execute(
+                        "INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type) "
+                        "VALUES (%s, %s, false, 'fact', %s, 'user')",
+                        (surface_id, surface_caller.project_id, case["invocation"]["arguments"]["text"]),
+                    )
+
         if not uses_recorder_stores:
             # Caller matrices share a database across otherwise independent recordings.
             with run.connect() as connection, connection.transaction():
@@ -296,12 +321,32 @@ for path in paths:
             after_pass_observation=policy["after_pass_observation"],
             response_secret_fields=policy["RESPONSE_SECRET_FIELDS"],
             registry=registry, transport=evidence,
-            on_principals=lambda principals: install_tool_steps(database_url, definitions, principals),
+            on_principals=prepare_callers,
         )
         phase = "compare_case"
         response = actual["response"]
         if missing_definition:
             result = {"outcome": "missing_definition_not_blocked"}
+        elif surface_id:
+            answer = response.get("result", {})
+            if (response.get("success") is not True or answer.get("trigger") != "task"
+                    or answer.get("count") != 1
+                    or [memory["id"] for memory in answer.get("memories", [])] != [surface_id]
+                    or recall_stages()[before_recall:] != ["search"]):
+                result = {"outcome": "session_surface_index_missing"}
+            else:
+                surface_caller = surface_principals["caller"]
+                invocation = deepcopy(case["invocation"])
+                invocation["arguments"]["session_id"] = surface_caller.session_id
+                headers = {**operator, "X-Gobby-Project-Id": surface_caller.project_id}
+                key_evidence = ReplayEvidence(registry, policy["RESPONSE_SECRET_FIELDS"])
+                with httpx.Client(base_url=url, transport=key_evidence, timeout=20) as client:
+                    key_reply = send_mcp_rest(client, invocation, operator=headers)
+                empty_index = {"trigger": "task", "count": 0, "memories": []}
+                passed = (key_reply.get("success") is True
+                          and key_reply.get("result") == empty_index
+                          and recall_stages()[before_recall:] == ["search", "no_search"])
+                result = {"outcome": "passed" if passed else "api_key_surface_not_empty_or_searched"}
         elif marker := case.get("expected_inline_memory"):
             text = response.get("body", {}).get("hookSpecificOutput", {}).get("additionalContext", "")
             passed = response["status"] == 200 and '<memory-index trigger="turn">' in text and marker in text
@@ -803,7 +848,7 @@ fn write_generic_rest_case(home: &Path) -> Result<PathBuf> {
 fn replay_recorded_cases(
     target: ReplayTarget<'_>,
     scope: ReplayScope<'_>,
-    inline: Option<&Path>,
+    workerless_probes: &[PathBuf],
 ) -> Result<Vec<Value>> {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = checkout_python(&repo);
@@ -851,7 +896,7 @@ fn replay_recorded_cases(
     } else {
         Vec::new()
     };
-    for path in probe_paths.iter().map(PathBuf::as_path).chain(inline) {
+    for path in probe_paths.iter().chain(workerless_probes) {
         let name = path
             .file_stem()
             .and_then(|name| name.to_str())
@@ -864,7 +909,7 @@ fn replay_recorded_cases(
     let paths = probe_paths
         .into_iter()
         .chain(paths_from_corpus)
-        .chain(inline.map(Path::to_owned));
+        .chain(workerless_probes.iter().cloned());
     let mut client = Command::new(python);
     client
         .current_dir(&repo)
@@ -1239,6 +1284,8 @@ fn no_worker_child() -> Result<()> {
         std::env::var_os("GOBBY_HOME").as_deref() == Some(std::env::current_dir()?.as_os_str())
     );
     ensure!(Path::new(".memory-no-worker-fixture").is_file());
+    log::set_logger(&SurfaceSearchLog).map_err(|error| anyhow::anyhow!("{error}"))?;
+    log::set_max_level(log::LevelFilter::Debug);
     gobby_daemon::logging::install_pre_config();
     let native_tools: Vec<_> = OWNED_ROWS
         .iter()
@@ -1257,6 +1304,36 @@ fn no_worker_child() -> Result<()> {
         |_| IsolatedProbes,
     )?;
     Ok(())
+}
+
+// The child reports only fixed labels for the two task-trigger gateway calls.
+struct SurfaceSearchLog;
+
+impl log::Log for SurfaceSearchLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "gobby_memory::mcp::surface"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let message = record.args().to_string();
+        if let Some((_, stages)) = message
+            .strip_prefix("memory recall trigger=task ")
+            .and_then(|message| message.split_once(" stages: "))
+        {
+            let searched = stages
+                .split_whitespace()
+                .any(|stage| stage.starts_with("search="));
+            let receipt = if searched { "search" } else { "no_search" };
+            eprintln!("MEMORY_SURFACE_TASK {receipt}");
+        } else if message.starts_with("surface_memories failed for trigger task,") {
+            eprintln!("MEMORY_SURFACE_TASK error");
+        }
+    }
+
+    fn flush(&self) {}
 }
 
 struct NoWorker {
@@ -1546,6 +1623,20 @@ fn write_inline_memory_case(home: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn write_surface_caller_case(home: &Path) -> Result<PathBuf> {
+    let name = "memory_surface_session_and_api_key";
+    let mut case: Value = serde_json::from_slice(&fs::read(
+        Path::new(CORPUS).join("memory_mcp_surface_memories_turn_six_words.json"),
+    )?)?;
+    case["name"] = json!(name);
+    case["invocation"]["arguments"]["trigger"] = json!("task");
+    case["invocation"]["arguments"]["text"] = json!("Obsidian capybara tuning mandolin sapphire");
+    case["surface_caller_memory_id"] = json!(Uuid::new_v4());
+    let path = home.join(format!("{name}.json"));
+    fs::write(&path, serde_json::to_vec(&case)?)?;
+    Ok(path)
+}
+
 fn reject_rest_transport_identity(serve: &NoWorker, database_url: &str) -> Result<()> {
     let arguments = json!({"content": UNAUTHORIZED_MEMORY, "rationale": "Synthetic test row"});
     let canonical = json!({
@@ -1596,11 +1687,14 @@ fn replay_without_worker(
         .and_then(|bootstrap| bootstrap.api_key)
         .context("the isolated daemon must publish an operator API key")?;
     let home = serve.recorder_home()?;
-    let inline = if matches!(scope, ReplayScope::SyntheticProbes) {
+    let probes = if matches!(scope, ReplayScope::SyntheticProbes) {
         reject_rest_transport_identity(&serve, database_url)?;
-        Some(write_inline_memory_case(&home)?)
+        vec![
+            write_inline_memory_case(&home)?,
+            write_surface_caller_case(&home)?,
+        ]
     } else {
-        None
+        Vec::new()
     };
     let result = replay_recorded_cases(
         ReplayTarget {
@@ -1613,7 +1707,7 @@ fn replay_without_worker(
             operator_key: &key,
         },
         scope,
-        inline.as_deref(),
+        &probes,
     );
     serve.assert_backend_off();
     serve.stop()?;
@@ -1794,7 +1888,7 @@ fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
             operator_key: &gateway.operator_key(),
         },
         scope,
-        None,
+        &[],
     );
     gateway.teardown();
     let failures = result?;
@@ -1878,7 +1972,7 @@ fn proxy_recorded_memory_rows() -> Result<()> {
                 } else {
                     ReplayScope::RecorderGroup(names, None)
                 },
-                None,
+                &[],
             );
             gateway.teardown();
             result
