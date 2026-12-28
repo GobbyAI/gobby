@@ -11,7 +11,7 @@ use anyhow::{Context, bail};
 use gobby_ai::llm::TextGenerationService;
 use gobby_core::embedding_generation::EmbeddingGenerationState;
 use gobby_core::family::ConfigEpoch;
-use gobby_core::mcp::ToolCaller;
+use gobby_core::mcp::{ToolCaller, ToolError};
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::tool_results::envelope::ResultForm;
@@ -150,7 +150,7 @@ impl From<TransactionError> for Failure {
     }
 }
 
-const REFUSED: Failure = Failure::new(
+pub(super) const REFUSED: Failure = Failure::new(
     "SERVER_UNAVAILABLE",
     "External MCP server is unavailable in this project",
 );
@@ -182,19 +182,31 @@ impl Failure {
         }
     }
 
-    pub(super) fn reply(self, call: &CanonicalCall) -> Value {
-        let message = match self.auth_command {
+    fn public_message(&self) -> String {
+        match &self.auth_command {
             Some(command) => format!("{}; run {command}", self.message),
             None => self.message.to_owned(),
-        };
+        }
+    }
+
+    pub(super) fn reply(self, call: &CanonicalCall) -> Value {
         json!({
             "success": false,
-            "error": message,
+            "error": self.public_message(),
             "error_code": self.code,
             "server_name": call.server,
             "tool_name": call.tool,
             "fallback_suggestions": [],
         })
+    }
+}
+
+impl From<Failure> for ToolError {
+    fn from(failure: Failure) -> Self {
+        Self::Failed {
+            code: failure.code.into(),
+            message: failure.public_message(),
+        }
     }
 }
 
@@ -346,6 +358,38 @@ impl ExternalBackend {
             return Err(CANCELLED);
         }
         let mut result = reply?;
+        redact(&mut result, &resolved.redactions);
+        Ok(result)
+    }
+
+    pub(super) async fn read_resource(
+        &self,
+        project: Uuid,
+        server: &str,
+        uri: String,
+        oauth_operator: bool,
+    ) -> Result<Value, Failure> {
+        let deadline = Instant::now() + TOOL_TIMEOUT;
+        let fence = self.capture();
+        let (row, resolved) = timeout_at(
+            deadline,
+            self.prepare(project, server, None, &fence, oauth_operator),
+        )
+        .await
+        .map_err(|_| PREPARE_TIMEOUT)??;
+        let request = McpRequest {
+            call_id: Uuid::new_v4().to_string(),
+            op: McpOp::ReadResource,
+            server: resolved.spec,
+            tool: None,
+            arguments: None,
+            uri: Some(uri),
+            timeout_ms: remaining_ms(deadline),
+        };
+        self.remember(project, server, row.id);
+        let mut result = timeout_at(deadline, self.request(&request, &row, &fence, deadline))
+            .await
+            .map_err(|_| TIMEOUT)??;
         redact(&mut result, &resolved.redactions);
         Ok(result)
     }
