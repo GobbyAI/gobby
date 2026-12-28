@@ -2,7 +2,10 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
+use gobby_core::pid_file::{claim_pid_file, read_checked_daemon, PidFileClaim, Role};
+use gobby_core::process_identity::table::listening_on;
+use reqwest::Url;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -32,6 +35,7 @@ struct Fixture {
     _root: TempDir,
     root: PathBuf,
     context: OperatorContext,
+    port: u16,
 }
 
 impl Fixture {
@@ -55,13 +59,16 @@ impl Fixture {
                 daemon_url: Some(daemon_url.into()),
             },
             root,
+            port: Url::parse(daemon_url)?
+                .port()
+                .context("fixture port missing")?,
         })
     }
 
     fn configure(&self, report: Option<Value>) -> Result<()> {
         fs::write(
             self.context.gobby_home.join("bootstrap.yaml"),
-            "api_key: operator\n",
+            format!("api_key: operator\ndaemon_port: {}\n", self.port),
         )?;
         if let Some(report) = report {
             fs::write(
@@ -72,18 +79,31 @@ impl Fixture {
         Ok(())
     }
 
+    fn claim_listener(&self) -> Result<PidFileClaim> {
+        let pid_file = self.context.gobby_home.join("gobby.pid");
+        let claim = claim_pid_file(&pid_file, Role::Daemon)?.context("fixture claim refused")?;
+        let identity = read_checked_daemon(&pid_file)?.context("fixture identity unavailable")?;
+        assert_eq!(
+            listening_on(self.port),
+            [identity.pid],
+            "fixture listener ownership"
+        );
+        Ok(claim)
+    }
+
     fn status_read_called(&self) -> bool {
         self.context.bin_dir.join("status-read.called").is_file()
     }
 }
 
-async fn rendering_fixture() -> Result<(MockDaemon, Fixture)> {
+async fn rendering_fixture() -> Result<(MockDaemon, PidFileClaim, Fixture)> {
     let daemon = MockDaemon::start("operator").await;
     let fixture = Fixture::new(daemon.url())?;
     fixture.configure(Some(
         json!({"schema": {"database_head": 42, "expected_head": 42}}),
     ))?;
-    Ok((daemon, fixture))
+    let claim = fixture.claim_listener()?;
+    Ok((daemon, claim, fixture))
 }
 
 #[tokio::test]
@@ -155,8 +175,65 @@ async fn a_failed_hub_read_keeps_the_rest() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_unowned_listener_cannot_receive_the_operator_key() -> Result<()> {
+    let daemon = MockDaemon::start("operator").await;
+    let fixture = Fixture::new(daemon.url())?;
+    fixture.configure(Some(
+        json!({"schema": {"database_head": 42, "expected_head": 42}}),
+    ))?;
+    daemon.enqueue("GET", STATUS, 200, json!({"status": "ok"}));
+
+    let output = run(&["status".into()], &fixture.context).await;
+
+    assert_eq!(output.exit, 0, "{output:?}");
+    assert!(daemon.requests().is_empty());
+    assert!(output.stdout.contains("Status:           Stopped"));
+    assert!(output.stdout.contains("Schema:\n  Heads:"));
+    assert!(fixture.status_read_called());
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_hub_snapshot_keeps_local_dependency_rows() -> Result<()> {
+    let daemon = MockDaemon::start("operator").await;
+    let fixture = Fixture::new(daemon.url())?;
+    daemon.shutdown().await;
+    let error = json!({"error": {
+        "class": "hub_unavailable",
+        "message": "private hub diagnostic"
+    }});
+    fixture.configure(Some(json!({
+        "schema": error,
+        "git_hooks": error,
+        "embedding_provider": error,
+        "config_mismatches": error,
+        "postgres": error,
+        "qdrant": error,
+        "falkordb": error,
+        "exposures": error,
+        "srt": {"state": "healthy", "installed_version": "1.2.3"}
+    })))?;
+
+    let output = run(&["status".into()], &fixture.context).await;
+
+    assert_eq!(output.exit, 0, "{output:?}");
+    assert!(fixture.status_read_called());
+    assert!(output
+        .stdout
+        .contains("Dependency status collection failed:"));
+    assert!(output
+        .stdout
+        .contains("SRT:              1.2.3 (managed, verified)"));
+    assert!(output.stdout.contains("Status:           Stopped"));
+    assert!(!output.stdout.contains("private hub diagnostic"));
+    assert!(!output.stderr.contains("private hub diagnostic"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn render_cases_match_python() -> Result<()> {
-    let (daemon, fixture) = rendering_fixture().await?;
+    let (daemon, _claim, fixture) = rendering_fixture().await?;
     let arguments = ["status".into()];
 
     daemon.enqueue(
@@ -175,7 +252,7 @@ async fn render_cases_match_python() -> Result<()> {
     assert!(!healthy.stdout.contains("Daemon control plane:"));
     daemon.shutdown().await;
 
-    let (daemon, fixture) = rendering_fixture().await?;
+    let (daemon, _claim, fixture) = rendering_fixture().await?;
     daemon.enqueue(
         "GET",
         STATUS,
@@ -189,7 +266,7 @@ async fn render_cases_match_python() -> Result<()> {
         .contains(r"Degraded service: fixture\nservice\u{1b}[31m"));
     daemon.shutdown().await;
 
-    let (daemon, fixture) = rendering_fixture().await?;
+    let (daemon, _claim, fixture) = rendering_fixture().await?;
     daemon.enqueue(
         "GET",
         STATUS,
