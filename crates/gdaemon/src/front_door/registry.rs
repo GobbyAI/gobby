@@ -64,6 +64,8 @@ static TEMPLATES: TemplatesFamily = TemplatesFamily::new(cap_patterns);
 static ATTENTION: MountedAttention<FrontDoorState> =
     MountedAttention::new(|state| state.context.as_ref());
 static PIPELINES: workflow_reload::WorkflowReloadFamily = workflow_reload::WorkflowReloadFamily;
+static TASKS: gobby_tasks::family::TasksFamily =
+    gobby_tasks::family::TasksFamily::production(gobby_tasks::family::TasksActivation::Writes);
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
@@ -92,6 +94,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &SKILLS,
     &SOURCE_CONTROL,
     &StartupProgressFamily,
+    &TASKS,
     &TEMPLATES,
     &TerminalFamily,
     &UI,

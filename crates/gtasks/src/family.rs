@@ -2,7 +2,7 @@
 //! delete and dependency edge writes.
 //!
 //! Every other request under the prefix is proxied unchanged whatever the
-//! family's backend, and the default backend is Proxy. A caller a browser cookie confines to
+//! family's backend. A caller a browser cookie confines to
 //! one project is served the reads only: the writes declare no browser scope yet, so under a
 //! native class B owner they answer that caller 403.
 
@@ -16,15 +16,23 @@ use gobby_core::admission::{BrowserScope, ObjectScope};
 use gobby_core::family::lifecycle::HookError;
 use gobby_core::family::{FamilyContext, FramePublisher};
 use gobby_core::postgres_pool::Pool;
-use gobby_core::route_family::{BoxFut, RouteFamily};
+use gobby_core::route_family::{BoxFut, RouteBackend, RouteFamily};
 
 use crate::closure::{ClosureEvaluator, ClosureEvaluatorPort};
 use crate::{AssignmentNotifierPort, http};
 
 const PREFIX: &str = "/api/tasks";
 
+/// The HTTP ownership enabled by each intermediate Tasks cut commit.
+#[derive(Clone, Copy)]
+pub enum TasksActivation {
+    Reads,
+    Writes,
+}
+
 /// The Tasks family and the services its start hook takes from the context.
 pub struct TasksFamily {
+    activation: Option<TasksActivation>,
     pool: Mutex<Option<Arc<Pool>>>,
     publisher: Mutex<Option<Arc<dyn FramePublisher>>>,
     assignment: Mutex<Option<Arc<AssignmentNotifierPort>>>,
@@ -32,7 +40,7 @@ pub struct TasksFamily {
     home: Mutex<Option<PathBuf>>,
 }
 
-/// The one Tasks family the daemon registers.
+/// The complete family with a Proxy default for explicit route assembly.
 pub static TASKS: TasksFamily = TasksFamily::new();
 
 impl Default for TasksFamily {
@@ -43,12 +51,34 @@ impl Default for TasksFamily {
 
 impl TasksFamily {
     pub const fn new() -> Self {
+        Self::with_activation(None)
+    }
+
+    pub const fn production(activation: TasksActivation) -> Self {
+        Self::with_activation(Some(activation))
+    }
+
+    const fn with_activation(activation: Option<TasksActivation>) -> Self {
         Self {
+            activation,
             pool: Mutex::new(None),
             publisher: Mutex::new(None),
             assignment: Mutex::new(None),
             closure_evaluator: Mutex::new(None),
             home: Mutex::new(None),
+        }
+    }
+
+    fn owns(&self, method: &Method, path: &str) -> bool {
+        if read(method, path).is_some() {
+            return true;
+        }
+        match self.activation {
+            None => write(method, path),
+            Some(TasksActivation::Reads) => false,
+            Some(TasksActivation::Writes) => {
+                write(method, path) && !(method == Method::POST && path.ends_with("/close"))
+            }
         }
     }
 
@@ -146,6 +176,13 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
         &[PREFIX]
     }
 
+    fn default_backend(&self) -> RouteBackend {
+        match self.activation {
+            Some(_) => RouteBackend::Native,
+            None => RouteBackend::Proxy,
+        }
+    }
+
     /// The read and write routes over the pool the latest start took. Each table keeps the pool its
     /// own start gave it.
     fn router(&self) -> Router<S> {
@@ -169,13 +206,14 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
 
     fn claims(&self, parts: &Parts) -> bool {
         let (method, path) = (&parts.method, parts.uri.path());
-        read(method, path).is_some()
-            || write(method, path)
-            || (http::claim::matches(method, path) && self.assignment().is_some())
+        self.owns(method, path)
+            || (self.activation.is_none()
+                && http::claim::matches(method, path)
+                && self.assignment().is_some())
     }
 
     fn preflight_owned(&self, method: &Method, path: &str) -> bool {
-        read(method, path).is_some() || write(method, path)
+        self.owns(method, path)
     }
 
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {
