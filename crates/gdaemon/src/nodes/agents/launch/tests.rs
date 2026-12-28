@@ -180,7 +180,7 @@ fn droid_unmarked_exec_preserves_legacy_args_and_creates_no_settings() -> Result
     fixture.payload.prompt_transport = None;
     let prompt = "legacy synthetic first line\nsecond line";
     fixture.payload.prompt = prompt.into();
-    let (argv, _) = prepare(
+    let (argv, _, _) = prepare(
         &fixture.gobby_home,
         &fixture.context,
         &fixture.payload.run_id,
@@ -235,7 +235,7 @@ fn prepared_sandbox_env(fixture: &DroidPlanFixture) -> Result<BTreeMap<String, S
         &fixture.payload,
         &fixture.workspace,
     )
-    .map(|(_, env)| env)
+    .map(|(_, env, _)| env)
     .map_err(|error| anyhow::anyhow!("{}", error.detail))
 }
 
@@ -432,7 +432,7 @@ fn marked_empty_oneshot_uses_no_private_stdin_wrapper() -> Result<()> {
     let run_id = &fixture.payload.run_id;
     assert!(fixture.payload.prompt.is_empty());
 
-    let (argv, _) = prepare(
+    let (argv, _, _) = prepare(
         &fixture.gobby_home,
         &fixture.context,
         run_id,
