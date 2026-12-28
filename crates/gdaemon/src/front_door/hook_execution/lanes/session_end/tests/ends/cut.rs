@@ -49,9 +49,9 @@ use crate::periodic::unhealthy_agents::SweepHost;
 use crate::startup::progress::StartupProgress;
 use crate::unhealthy_ports;
 
+mod run_cleanup;
 #[cfg(unix)]
 mod snapshot;
-mod run_cleanup;
 mod stop_join;
 mod waits;
 

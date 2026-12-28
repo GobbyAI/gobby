@@ -50,10 +50,7 @@ async fn run_step(
 ) -> anyhow::Result<Option<u64>> {
     let home = &fixture.homes.home;
     std::fs::write(home.join("machine_id"), HUB)?;
-    let extensions = installed(
-        handles(Arc::clone(&fixture.pool), &fixture.homes),
-        delivery,
-    );
+    let extensions = installed(handles(Arc::clone(&fixture.pool), &fixture.homes), delivery);
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let family = FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
@@ -200,7 +197,11 @@ fn a_timed_out_run_is_handed_off_once_and_releases_what_it_held() -> anyhow::Res
         );
 
         assert_eq!(run_step(&fixture, deliveries.clone()).await?, Some(0));
-        assert_eq!(deliveries.runs(), [uuid(RUN)], "a later pass repeats nothing");
+        assert_eq!(
+            deliveries.runs(),
+            [uuid(RUN)],
+            "a later pass repeats nothing"
+        );
         Ok(())
     })
 }
@@ -333,7 +334,11 @@ fn a_run_its_session_end_completed_is_not_handed_off_again() -> anyhow::Result<(
             .await
             .map_err(|error| anyhow::anyhow!("the sweep: {error:?}"))?;
         assert_eq!(pass.ended, [uuid(RUN)]);
-        assert_eq!(deliveries.runs(), [uuid(RUN)], "the session end hands it off");
+        assert_eq!(
+            deliveries.runs(),
+            [uuid(RUN)],
+            "the session end hands it off"
+        );
 
         cleanup.clean(&pass).await;
 
