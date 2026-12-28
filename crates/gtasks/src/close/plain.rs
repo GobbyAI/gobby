@@ -1,6 +1,6 @@
-//! The close without Git evidence or task protections, behind `POST /api/tasks/{id}/close`
-//! (`src/gobby/storage/tasks/_transitions_facade.py:187-285`). The policy decides on the links
-//! the close would leave, and no fact names the commit.
+//! Operator HTTP close, behind `POST /api/tasks/{id}/close`
+//! (`src/gobby/storage/tasks/_transitions_facade.py:187-285`). An already linked candidate
+//! uses the explicit close envelope's Git evidence. A new link is proposed in the close.
 
 use std::path::Path;
 
@@ -8,8 +8,8 @@ use gobby_core::daemon_git::DaemonGit;
 use gobby_core::postgres_pool::Pool;
 use serde_json::Value;
 
-use super::envelope::extend_linked;
-use super::envelope_git::Git;
+use super::envelope::{CloseCaller, CloseEnvelope, hydrate};
+use super::envelope_git::{Git, extend_linked};
 use super::{CloseRefusal, CloseRequest, Closed, Terms, commit_close_on, row_error};
 use crate::closure::ClosureEvaluator;
 
@@ -20,6 +20,7 @@ pub(crate) struct ClosingCommit<'a> {
     /// Git's canonical short SHA, which the task's links keep.
     pub short: &'a str,
     pub root: &'a Path,
+    pub machine_id: &'a str,
 }
 
 /// Close `request`'s task and link `commit` in the same transaction. A closed task is left
@@ -31,6 +32,7 @@ pub(crate) async fn close_plain(
     evaluator: &dyn ClosureEvaluator,
 ) -> Result<Option<(Closed, String)>, CloseRefusal> {
     let mut before = None;
+    let mut prelinked = None;
     if let Some(commit) = &commit {
         let Some(linked) = open_links(pool, &request.task_id).await? else {
             return Ok(None);
@@ -42,11 +44,28 @@ pub(crate) async fn close_plain(
         };
         let mut proposed = linked.clone();
         extend_linked(&repo, &mut proposed, commit.short).await?;
+        if proposed.len() == linked.len() {
+            let envelope = CloseEnvelope {
+                task_id: &request.task_id,
+                session_id: request.session_id.as_deref(),
+                machine_id: commit.machine_id,
+                reason: &request.reason,
+                commit_sha: Some(commit.given),
+                project_path: None,
+                superseded_by: None,
+                expected_closure_revision: None,
+            };
+            let observed = hydrate(pool, &envelope, CloseCaller::OperatorHttp, None).await?;
+            request.facts.clone_from(&observed.request.facts);
+            prelinked = Some((envelope, observed));
+        }
         request.prospective_commits = Some(proposed);
         before = Some(linked);
     }
     let terms = Terms {
-        evidence: None,
+        evidence: prelinked
+            .as_ref()
+            .and_then(|(_, observed)| observed.evidence.as_ref()),
         commit: commit.as_ref().map(|commit| commit.given),
         check_protections: false,
     };
@@ -56,6 +75,11 @@ pub(crate) async fn close_plain(
     commit_close_on(pool, &request, evaluator, terms, async || {
         if before.is_some() && open_links(pool, &request.task_id).await? != before {
             return Err(CloseRefusal::Stale(request.task_id.clone()));
+        }
+        if let Some((envelope, observed)) = &prelinked {
+            observed
+                .recheck(pool, envelope, CloseCaller::OperatorHttp)
+                .await?;
         }
         Ok(())
     })
