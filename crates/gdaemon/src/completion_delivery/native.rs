@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use gobby_agents::completion_wait::CompletionWaiter;
 use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher};
 use gobby_agents::runs::completion::CompletionHandoff;
 use gobby_core::family::{Extensions, FamilyContext, lifecycle::HookError};
@@ -60,7 +61,7 @@ impl NativePort {
 
 pub(crate) fn install(
     ctx: &FamilyContext,
-    extensions: &Extensions,
+    extensions: &mut Extensions,
     pool: Arc<Pool>,
     machine: Uuid,
 ) {
@@ -86,7 +87,7 @@ pub(crate) fn install(
         return;
     };
     let mailbox = Arc::new(Mailbox::new(Arc::clone(&pool), Arc::clone(wakes.as_ref())));
-    let delivery = Arc::new(NativeDelivery::new(pool, mailbox, machine));
+    let delivery = Arc::new(NativeDelivery::new(pool, mailbox, machine, Arc::default()));
     if let Err(error) = registry.register(
         FAMILY,
         RecoverySlot::CompletionSubscriberRecovery,
@@ -244,14 +245,22 @@ pub(super) struct NativeDelivery {
     pool: Arc<Pool>,
     mailbox: Arc<Mailbox>,
     machine: Uuid,
+    #[expect(dead_code, reason = "the delivery does not release waiters yet")]
+    waiter: Arc<CompletionWaiter>,
 }
 
 impl NativeDelivery {
-    pub(super) fn new(pool: Arc<Pool>, mailbox: Arc<Mailbox>, machine: Uuid) -> Self {
+    pub(super) fn new(
+        pool: Arc<Pool>,
+        mailbox: Arc<Mailbox>,
+        machine: Uuid,
+        waiter: Arc<CompletionWaiter>,
+    ) -> Self {
         Self {
             pool,
             mailbox,
             machine,
+            waiter,
         }
     }
 

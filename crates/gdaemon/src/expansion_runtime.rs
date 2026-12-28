@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use gobby_agents::{completion_wait::CompletionWaiter, messaging::Mailbox};
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::project_metadata::MetadataRefusal;
 use gobby_plans::expansion_runs::{self, ExpansionRun, ExpansionStatus};
@@ -62,6 +63,15 @@ impl From<TransactionError> for ExpansionRuntimeError {
             _ => Self::Unavailable,
         }
     }
+}
+
+/// Offers the daemon's expansion runtime over the shared completion waiter.
+pub(crate) fn install(
+    _ctx: &FamilyContext,
+    _extensions: &mut Extensions,
+    _pool: Arc<Pool>,
+    _machine: Uuid,
+) {
 }
 
 /// Daemon-owned expansion execution and its completion delivery.

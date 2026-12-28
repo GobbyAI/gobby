@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
+use gobby_agents::completion_wait::CompletionWaiter;
 use gobby_agents::messaging::{Mailbox, Message, WakeDispatcher, WakeOutcome};
 use gobby_agents::runs::completion::{CompletionHandoff, ExitFacts, compose_exit};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
@@ -24,6 +25,8 @@ use crate::completion_delivery::native::{NativeDelivery, NativePort, install};
 
 #[path = "remote_run.rs"]
 mod remote_run;
+#[path = "shared_waiter.rs"]
+mod shared_waiter;
 #[path = "wake_intent.rs"]
 mod wake_intent;
 
@@ -49,7 +52,7 @@ pub(crate) async fn recover_session_end_completion(pool: &Arc<Pool>, machine: Uu
         pool: Arc::clone(pool),
     });
     let mailbox = Arc::new(Mailbox::new(Arc::clone(pool), wakes));
-    NativeDelivery::new(Arc::clone(pool), mailbox, machine)
+    NativeDelivery::new(Arc::clone(pool), mailbox, machine, Arc::default())
         .recover()
         .await?;
     Ok(())
@@ -209,7 +212,11 @@ impl Hub {
     }
 
     fn delivery(&self) -> NativeDelivery {
-        NativeDelivery::new(self.pool.clone(), self.mailbox.clone(), MACHINE)
+        self.delivery_with(Arc::default())
+    }
+
+    fn delivery_with(&self, waiter: Arc<CompletionWaiter>) -> NativeDelivery {
+        NativeDelivery::new(self.pool.clone(), self.mailbox.clone(), MACHINE, waiter)
     }
 
     async fn run(
@@ -311,7 +318,7 @@ async fn native_delivery_registers_each_start_and_holds_queued_sessions() -> Res
     let wakes: Arc<dyn WakeDispatcher> = hub.wakes.clone();
     extensions.insert(wakes);
     let ctx = FamilyContext::unconfigured();
-    install(&ctx, &extensions, hub.pool.clone(), MACHINE);
+    install(&ctx, &mut extensions, hub.pool.clone(), MACHINE);
     assert!(port.live().is_none(), "the default serves through Python");
     let steps = registry.freeze();
     let [step] = steps.as_slice() else {
