@@ -2220,6 +2220,97 @@ fn srt_gobby_home_override_denies_bound_and_canonical_break_glass_paths() -> Res
 }
 
 #[test]
+fn srt_git_workspace_write_policy() -> Result<()> {
+    let corpus = srt_corpus()?;
+    let case = srt_entries(&corpus, "cases")?
+        .iter()
+        .find(|case| srt_case_on_host(case))
+        .context("no host corpus case")?;
+    let root = tempfile::tempdir()?;
+    let fixture = root.path().canonicalize()?;
+    let tree = SrtTree::new(&fixture)?;
+    tree.materialize(&case["inputs"])?;
+    let mut inputs = srt_policy_inputs(&tree, &case["inputs"])?;
+    let source = source_repo(&fixture)?;
+    let linked = fixture.join("linked");
+    let sibling = fixture.join("linked sibling [notes]");
+    for workspace in [&linked, &sibling] {
+        git(
+            &source,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "--detach",
+                workspace.to_str().context("fixture worktree path")?,
+            ],
+        )?;
+    }
+    let common = source.join(".git");
+    let linked_git = linked.join(git(&linked, &["rev-parse", "--git-dir"])?.trim());
+    let sibling_git = sibling.join(git(&sibling, &["rev-parse", "--git-dir"])?.trim());
+    assert!(common.is_dir());
+    assert!(linked.join(".git").is_file());
+    assert!(!common.join("commondir").exists());
+    for git_dir in [&common, &linked_git, &sibling_git] {
+        assert!(!git_dir.join("config.worktree").exists());
+    }
+
+    inputs.source_root = source.clone();
+    let mut missing = Vec::new();
+    for workspace in [&source, &linked] {
+        inputs.workspace = workspace.clone();
+        let policy: Value = serde_json::from_slice(&resolve_srt_policy(&inputs)?.settings)?;
+        let denied = policy["filesystem"]["denyWrite"]
+            .as_array()
+            .context("no write policy entries")?;
+        assert!(
+            !denied.contains(&json!(common)),
+            "the policy must leave the repository directory writable"
+        );
+        for name in ["config", "config.worktree", "hooks", "commondir"] {
+            let path = common.join(name);
+            if !denied.contains(&json!(path)) {
+                missing.push((workspace, path));
+            }
+        }
+        let own_git = if workspace == &linked {
+            let dot_git = workspace.join(".git");
+            if !denied.contains(&json!(dot_git)) {
+                missing.push((workspace, dot_git));
+            }
+            &linked_git
+        } else {
+            &common
+        };
+        for name in ["config.worktree", "commondir", "gitdir"] {
+            let path = own_git.join(name);
+            if !denied.contains(&json!(path)) {
+                missing.push((workspace, path));
+            }
+        }
+        for other in [&linked_git, &sibling_git] {
+            if other == own_git {
+                continue;
+            }
+            for name in ["config.worktree", "commondir", "gitdir"] {
+                let path = other.join(name);
+                let pattern = common.join("worktrees").join("*").join(name);
+                if !denied.contains(&json!(path)) && !denied.contains(&json!(pattern)) {
+                    missing.push((workspace, path));
+                }
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "missing Git workspace policy entries: {missing:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn srt_canonical_break_glass_paths_are_denied_without_authorities() -> Result<()> {
     let corpus = srt_corpus()?;
     let case = srt_entries(&corpus, "cases")?
