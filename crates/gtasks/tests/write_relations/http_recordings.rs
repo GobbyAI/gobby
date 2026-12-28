@@ -23,10 +23,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::{Request, header};
-use gobby_core::admission::{Admission, Caller};
+use axum::http::{Request, StatusCode, header};
+use gobby_core::admission::{Admission, Caller, Confinement};
+use gobby_core::family::{
+    ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
+};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::route_family::{ProxiedCheck, RouteFamily};
 use gobby_core::write_fence::WriteFence;
+use gobby_tasks::family::TasksFamily;
 use gobby_tasks::write::claims::{Claim, ClaimMode, ClaimPath, claim_task};
 use serde_json::{Map, Value, json};
 use tokio_postgres::Client;
@@ -406,6 +411,144 @@ fn close_replays_pythons_recorded_rows() -> Result<()> {
         "recorded close mismatches: {replayed:#?}"
     );
     Ok(())
+}
+
+#[test]
+fn compares_the_recorded_operator_close_without_writing() -> Result<()> {
+    with_relations(async |client, pool, url| {
+        let case = recorded!("tasks_http_authority_http_operator_close", seeded);
+        let recording = expanded(&serde_json::from_str(case.json)?);
+        let request = &recording["request"];
+        let path = request["path"].as_str().context("recorded path")?;
+        let project = request["headers"]["X-Gobby-Project-Id"]
+            .as_str()
+            .context("recorded project")?;
+        seed(&client, &pool, &mut Router::new(), &case, &recording).await?;
+        let task_rows = async || -> Result<Value> {
+            Ok(client
+                .query_one("SELECT jsonb_agg(to_jsonb(tasks) ORDER BY id) FROM tasks", &[])
+                .await?
+                .get(0))
+        };
+
+        let publisher = Arc::new(RecordingPublisher::new(url, "tasks"));
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let context = FamilyContext::new(ContextParts {
+            publisher: publisher.clone(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(Arc::new(pool)),
+            config,
+            home: Default::default(),
+            degraded: DegradedServices::default(),
+            config_publisher,
+            startup: None,
+            extensions: Extensions::new(),
+        });
+        let family = TasksFamily::new();
+        let family: &dyn RouteFamily<()> = &family;
+        family
+            .start(&context)
+            .await
+            .map_err(|error| anyhow::anyhow!("starting Tasks test family: {error:?}"))?;
+
+        let check = async |path: &str, admission: Admission, status, body: &Value, answer: &Value| {
+            let (parts, ()) = Request::post(path)
+                .header("X-Gobby-Project-Id", project)
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(admission)
+                .body(())?
+                .into_parts();
+            Ok::<_, anyhow::Error>(
+                family
+                    .check_proxied(
+                        &parts,
+                        &serde_json::to_vec(body)?,
+                        status,
+                        &serde_json::to_vec(answer)?,
+                    )
+                    .await,
+            )
+        };
+        let operator = Admission::Admitted(Caller::BreakGlass);
+        let ok = StatusCode::OK;
+        let body = &request["body"];
+        let mut answer = recording["response"]["body"].clone();
+        let stamp = "2026-02-01T00:00:00+00:00";
+        answer["closed_at"] = json!(stamp);
+        answer["updated_at"] = json!(stamp);
+        answer["state"]["closed_at"] = json!(stamp);
+
+        let before = task_rows().await?;
+        let still_open = check(path, operator.clone(), ok, body, &answer).await?;
+        assert_eq!(task_rows().await?, before);
+
+        // Install the recorded committed outcome as fixture state. The full-daemon replay
+        // obtains that outcome from the single Python POST.
+        let id = answer["id"].as_str().context("recorded task")?;
+        assert_eq!(
+            client
+                .execute(
+                    "UPDATE tasks SET closed_at = $2::text::timestamptz,
+                         updated_at = $2::text::timestamptz, closed_reason = 'done',
+                         claimed_by_session_id = NULL, state_bucket = 'closed'
+                     WHERE id = $1::text::uuid",
+                    &[&id, &stamp],
+                )
+                .await?,
+            1
+        );
+        let committed = task_rows().await?;
+        let verified = check(path, operator.clone(), ok, body, &answer).await?;
+        let wrong_id = "00000000-0000-4000-8000-000000000001";
+        let wrong_target = format!("/api/tasks/{wrong_id}/close");
+        let wrong_target = check(&wrong_target, operator.clone(), ok, body, &answer).await?;
+        let mut forged = answer.clone();
+        forged["id"] = json!(wrong_id);
+        let wrong_answer = check(path, operator.clone(), ok, body, &forged).await?;
+        let wrong_reason = check(
+            path,
+            operator.clone(),
+            ok,
+            &json!({"reason": "other"}),
+            &answer,
+        )
+        .await?;
+
+        let confined = Admission::Admitted(Caller::BrowserConfined(Confinement {
+            user_id: "fixture-user".into(),
+            project_id: project.into(),
+            session_id: None,
+            run_id: None,
+            expires_at: i64::MAX,
+        }));
+        for (path, admission, status, body) in [
+            (path, Admission::Unauthenticated, ok, body.clone()),
+            (path, confined, ok, body.clone()),
+            ("/api/tasks", operator.clone(), ok, body.clone()),
+            (path, operator.clone(), StatusCode::BAD_REQUEST, body.clone()),
+            (path, operator, ok, json!({"commit_sha": "abcdef"})),
+        ] {
+            assert_eq!(
+                check(path, admission, status, &body, &answer).await?,
+                ProxiedCheck::Skipped
+            );
+        }
+        assert_eq!(task_rows().await?, committed);
+        assert!(publisher.publications.lock().unwrap().is_empty());
+        assert_eq!(
+            [verified, still_open, wrong_target, wrong_answer, wrong_reason],
+            [
+                ProxiedCheck::Verified,
+                ProxiedCheck::Mismatch("/state/is_closed".into()),
+                ProxiedCheck::Mismatch("/task".into()),
+                ProxiedCheck::Mismatch("/id".into()),
+                ProxiedCheck::Mismatch("/closed_reason".into()),
+            ]
+        );
+        Ok(())
+    })
 }
 
 #[test]
