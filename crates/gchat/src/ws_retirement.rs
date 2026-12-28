@@ -132,19 +132,20 @@ impl ChatRuntime {
             let runtime = self.teardown_handle();
             let host = host.clone();
             retirements.spawn(async move {
+                let now = Instant::now();
+                let phase = deadline.saturating_duration_since(now) / 3;
+                let hook_deadline = now + phase;
                 let gate = runtime.configuration_lock(&ConfigTarget::Conversation(id.clone()));
-                let Ok(_guard) = timeout_at(deadline, gate.lock_owned()).await else {
-                    tracing::warn!("Chat shutdown could not acquire the conversation gate");
-                    return;
-                };
+                let guard = timeout_at(hook_deadline, gate.lock_owned()).await.ok();
+                // A busy gate can already be running SessionEnd. Reserve time to
+                // stop the provider under its own ownership lock even in that case.
                 let Some(target) = runtime.live_target(&id) else {
                     return;
                 };
-                let now = Instant::now();
-                let phase = deadline.saturating_duration_since(now) / 3;
-                if notify_session_end && runtime.conversation(&id).is_some() {
-                    let _ = timeout_at(now + phase, runtime.notify_retirement(&target, json!({})))
-                        .await;
+                if guard.is_some() && notify_session_end && runtime.conversation(&id).is_some() {
+                    let _ =
+                        timeout_at(hook_deadline, runtime.notify_retirement(&target, json!({})))
+                            .await;
                 }
                 let _ = timeout_at(deadline - phase, runtime.shutdown_turn(&target)).await;
                 match timeout_at(

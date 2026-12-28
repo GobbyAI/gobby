@@ -66,7 +66,7 @@ pub struct LiveConfig {
     pub workspace_generation: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct PendingChatConfig {
     pub mode: Option<String>,
     pub provider: Option<String>,
@@ -77,6 +77,21 @@ pub struct PendingChatConfig {
     pub(crate) reset_plan_target: Option<TurnIdentity>,
     pub(crate) updated_at: Option<DateTime<Utc>>,
 }
+
+impl PartialEq for PendingChatConfig {
+    fn eq(&self, other: &Self) -> bool {
+        // Reapplying an identical choice refreshes expiry without invalidating preparation.
+        self.mode == other.mode
+            && self.provider == other.provider
+            && self.agent_name == other.agent_name
+            && self.project_id == other.project_id
+            && self.worktree_path == other.worktree_path
+            && self.session_id == other.session_id
+            && self.reset_plan_target == other.reset_plan_target
+    }
+}
+
+impl Eq for PendingChatConfig {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManagedTerminal {
