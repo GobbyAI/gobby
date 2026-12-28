@@ -415,7 +415,9 @@ fn a_failed_wait_read_counts_as_not_waiting() {
 
         write(
             pool,
-            "ALTER TABLE completion_subscribers RENAME TO moved_subscribers;",
+            "RESET ROLE;
+             ALTER TABLE completion_subscribers RENAME TO moved_subscribers;
+             SET ROLE gobby_daemon_runtime;",
         )
         .await;
         let lines = Lines::default();
