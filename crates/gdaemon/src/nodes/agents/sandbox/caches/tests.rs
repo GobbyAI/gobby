@@ -452,9 +452,18 @@ fn a_foreign_tmp_registration_refuses_the_layout() -> Result<()> {
         fs::create_dir(&foreign)?;
         fs::write(foreign.join("kept.txt"), b"kept")?;
         let registration = root.join("tmp-path");
+        // A path the layout would accept, free again once its folder is dropped, so only the
+        // link itself can refuse.
+        let valid = tempfile::Builder::new()
+            .prefix("gobby-")
+            .rand_bytes(8)
+            .tempdir_in(std::env::temp_dir().canonicalize()?)?
+            .path()
+            .to_path_buf();
+        let _short_tmp = ShortTmp(registration.clone());
         if linked {
             let target = dir.path().join("registration");
-            fs::write(&target, text(&foreign))?;
+            fs::write(&target, text(&valid))?;
             symlink(&target, &registration)?;
         } else {
             fs::write(&registration, text(&foreign))?;
@@ -463,6 +472,7 @@ fn a_foreign_tmp_registration_refuses_the_layout() -> Result<()> {
         let layout = run_layout(&inputs, &BTreeMap::new());
 
         assert!(layout.is_err(), "linked {linked}: the layout must refuse");
+        assert!(!valid.exists(), "linked {linked}: the folder was created");
         assert_eq!(fs::read(foreign.join("kept.txt"))?, b"kept");
     }
     Ok(())
