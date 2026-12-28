@@ -1,19 +1,24 @@
 //! The native transcript delivery reservation boundary.
 
+use std::time::Duration;
+
 use gobby_core::postgres_pool::{Pool, Transaction};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::model::CommsMessage;
+use crate::model::{ChannelConfig, CommsMessage};
 use crate::store::{self, StoreError};
 
 const MAX_ATTEMPTS: i64 = 3;
-const LEASE_SECONDS: f64 = 900.0;
+pub const LEASE_DURATION: Duration = Duration::from_secs(900);
+const LEASE_SECONDS: f64 = LEASE_DURATION.as_secs() as f64;
 const ATTEMPT: &str = "transcript_delivery_attempt";
 const LEASE: &str = "transcript_lease_until";
 const RETRY: &str = "transcript_retry_at";
 const CLAIM: &str = "transcript_claim_id";
 const MANIFEST: &str = "transcript_render_manifest";
+/// Effective preview options used by the first authorized render, including null.
+pub const LINK_PREVIEWS: &str = "transcript_link_preview_options";
 const MANIFEST_VERSION: u64 = 1;
 const PART_IDS: &str = "platform_message_ids";
 
@@ -31,6 +36,57 @@ pub fn delivery_id(session: Uuid, message_key: &str) -> Uuid {
         &Uuid::NAMESPACE_URL,
         format!("gobby:transcript:{session}:{message_key}").as_bytes(),
     )
+}
+
+/// Queues a later block without changing a row that another delivery already owns.
+pub async fn hold(pool: &Pool, reply: &CommsMessage) -> Result<(), StoreError> {
+    let mut metadata = reply.metadata_json.clone();
+    metadata[ATTEMPT] = json!(0);
+    metadata[LEASE] = json!(0);
+    metadata[RETRY] = json!(0);
+    pool.fenced_transaction(None, async |tx| {
+        tx.execute(
+            "INSERT INTO comms_messages (id, channel_id, direction, content, content_type, \
+                platform_thread_id, session_id, status, error, metadata_json) \
+             VALUES ($1, $2, 'outbound', $3, 'text', $4, $5, 'failed', \
+                'Transcript delivery held for an earlier block', $6) ON CONFLICT (id) DO NOTHING",
+            &[
+                &reply.id,
+                &reply.channel_id,
+                &reply.content,
+                &reply.platform_thread_id,
+                &reply.session_id,
+                &metadata,
+            ],
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Retires pending work for this session whose stored route has been replaced.
+pub async fn cancel_other_routes(
+    pool: &Pool,
+    session_id: Uuid,
+    channel_id: Uuid,
+    destination: &str,
+    thread: Option<&str>,
+) -> Result<(), StoreError> {
+    pool.fenced_transaction(None, async |tx| {
+        tx.execute(
+            "UPDATE comms_messages SET status = 'cancelled', \
+                error = 'Transcript attachment changed before delivery' \
+             WHERE session_id = $1 AND direction = 'outbound' AND status IN ('pending', 'failed') \
+               AND metadata_json ? 'transcript_message_id' \
+               AND (channel_id <> $2 OR platform_thread_id IS DISTINCT FROM $3 \
+                   OR metadata_json->'platform_destination' IS DISTINCT FROM to_jsonb($4::text))",
+            &[&session_id, &channel_id, &thread, &destination],
+        )
+        .await?;
+        Ok(())
+    })
+    .await
 }
 
 pub async fn reserve(pool: &Pool, reply: &CommsMessage) -> Result<Reservation, StoreError> {
@@ -143,6 +199,19 @@ async fn reclaim(
         _ => false,
     };
     let spent = attempt(&stored);
+    if stored.status == "pending" && ready && spent == MAX_ATTEMPTS {
+        stored.metadata_json[LEASE] = json!(0);
+        stored.metadata_json[RETRY] = json!(0);
+        if let Some(metadata) = stored.metadata_json.as_object_mut() {
+            metadata.remove(CLAIM);
+        }
+        let row = tx.query_one(
+            "UPDATE comms_messages SET status = 'failed', error = 'Transcript delivery failed', \
+                metadata_json = $2 WHERE id = $1 RETURNING *",
+            &[&stored.id, &stored.metadata_json],
+        ).await?;
+        return Ok(Reservation::Existing(store::message(&row)?));
+    }
     if !ready || !(0..MAX_ATTEMPTS).contains(&spent) {
         return Ok(Reservation::Existing(stored));
     }
@@ -248,7 +317,35 @@ pub async fn renew_parts(
     claim: Uuid,
     manifest: RenderManifest,
 ) -> Result<PartProgress, StoreError> {
+    renew_render(pool, reply, claim, manifest, None).await
+}
+
+/// Checks the stored channel and pins the effective options in the same fenced renewal.
+pub async fn renew_for_channel(
+    pool: &Pool,
+    reply: &CommsMessage,
+    claim: Uuid,
+    manifest: RenderManifest,
+    channel: &ChannelConfig,
+    previews: &Value,
+) -> Result<PartProgress, StoreError> {
+    renew_render(pool, reply, claim, manifest, Some((channel, previews))).await
+}
+
+async fn renew_render(
+    pool: &Pool,
+    reply: &CommsMessage,
+    claim: Uuid,
+    manifest: RenderManifest,
+    render: Option<(&ChannelConfig, &Value)>,
+) -> Result<PartProgress, StoreError> {
     pool.fenced_transaction(None, async |tx| {
+        if let Some((channel, _)) = render
+            && (channel.id != reply.channel_id
+                || !super::stored_channel_matches(tx, channel).await?)
+        {
+            return Ok(PartProgress::Unavailable);
+        }
         let Some(mut stored) = lock_reply(tx, reply.id).await? else {
             return Ok(PartProgress::Unavailable);
         };
@@ -259,9 +356,20 @@ pub async fn renew_parts(
         });
         let confirmed = confirmed_prefix(&stored, manifest.part_count)
             .filter(|ids| ids.is_empty() || stored.metadata_json.get(MANIFEST) == Some(&encoded))
+            .filter(|_| {
+                render.is_none_or(|(_, previews)| {
+                    stored
+                        .metadata_json
+                        .get(LINK_PREVIEWS)
+                        .is_none_or(|saved| saved == previews)
+                })
+            })
             .map(<[Value]>::len);
         let (write, progress) = if let Some(confirmed) = confirmed {
             stored.metadata_json[MANIFEST] = encoded;
+            if let Some((_, previews)) = render {
+                stored.metadata_json[LINK_PREVIEWS] = previews.clone();
+            }
             (PartWrite::Pending, PartProgress::Ready { confirmed })
         } else {
             (PartWrite::Incompatible, PartProgress::Incompatible)
@@ -366,10 +474,58 @@ fn valid_part_id(id: &str) -> bool {
     id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|id| id > 0)
 }
 
+#[derive(Clone, Copy)]
 enum PartWrite<'a> {
     Pending,
     Sent(&'a str),
     Incompatible,
+    Cancelled,
+    Failed { retry_at: f64, deferred: bool },
+}
+
+/// How the current attempt ended, with its minimum channel/provider delay.
+pub enum AttemptEnd {
+    Failed(Duration),
+    Deferred(Duration),
+    Retired,
+    Incompatible,
+}
+
+/// Ends the current claim without discarding confirmed parts. Only a skipped request
+/// can return the attempt to the available provider-failure budget.
+pub async fn end_attempt(
+    pool: &Pool,
+    reply: &CommsMessage,
+    claim: Uuid,
+    end: AttemptEnd,
+) -> Result<bool, StoreError> {
+    let spent = attempt(reply);
+    if !(1..=MAX_ATTEMPTS).contains(&spent) {
+        return Ok(false);
+    }
+    pool.fenced_transaction(None, async |tx| {
+        let Some(stored) = lock_reply(tx, reply.id).await? else {
+            return Ok(false);
+        };
+        let write = match end {
+            AttemptEnd::Deferred(wait) => PartWrite::Failed {
+                retry_at: hub_time(tx).await? + wait.as_secs_f64(),
+                deferred: true,
+            },
+            AttemptEnd::Failed(wait) => PartWrite::Failed {
+                retry_at: if spent == MAX_ATTEMPTS {
+                    0.0
+                } else {
+                    hub_time(tx).await? + wait.as_secs_f64().max(10.0 * spent as f64)
+                },
+                deferred: false,
+            },
+            AttemptEnd::Retired => PartWrite::Cancelled,
+            AttemptEnd::Incompatible => PartWrite::Incompatible,
+        };
+        write_parts(tx, reply, claim, stored.metadata_json, write).await
+    })
+    .await
 }
 
 /// Apply a change computed from the locked row, with the live claim and route checked by the write.
@@ -391,10 +547,23 @@ async fn write_parts(
                 None,
             )
         }
+        PartWrite::Cancelled => ("cancelled", Some("Transcript attachment changed"), None),
+        PartWrite::Failed { deferred, .. } => {
+            let error = if deferred {
+                metadata[ATTEMPT] = json!(attempt(reply) - 1);
+                "Transcript delivery deferred"
+            } else {
+                "Transcript delivery failed"
+            };
+            ("failed", Some(error), None)
+        }
     };
     if status != "pending" {
         metadata[LEASE] = json!(0);
-        metadata[RETRY] = json!(0);
+        metadata[RETRY] = json!(match write {
+            PartWrite::Failed { retry_at, .. } => retry_at,
+            _ => 0.0,
+        });
         if let Some(metadata) = metadata.as_object_mut() {
             metadata.remove(CLAIM);
         }
@@ -469,6 +638,15 @@ SELECT reply.* FROM transcript reply
  ORDER BY reply.created_at, reply.id LIMIT 10";
 
 pub async fn expire_waiting(pool: &Pool, session: Uuid) -> Result<u64, StoreError> {
+    expire_waiting_except(pool, session, &[]).await
+}
+
+/// Excludes rows whose local worker could still be settling an admitted request.
+pub async fn expire_waiting_except(
+    pool: &Pool,
+    session: Uuid,
+    protected: &[Uuid],
+) -> Result<u64, StoreError> {
     pool.fenced_transaction(None, async |tx| {
         Ok(tx
             .execute(
@@ -479,6 +657,7 @@ pub async fn expire_waiting(pool: &Pool, session: Uuid) -> Result<u64, StoreErro
                        'transcript_retry_at', 0) \
                  WHERE session_id = $1 AND direction = 'outbound' \
                    AND metadata_json ? 'transcript_message_id' \
+                   AND NOT (id = ANY($3::uuid[])) \
                    AND created_at <= statement_timestamp() - interval '24 hours' \
                    AND ((status = 'pending' AND extract(epoch FROM statement_timestamp()) >= \
                          CASE WHEN jsonb_typeof(metadata_json->'transcript_lease_until') = 'number' \
@@ -486,7 +665,7 @@ pub async fn expire_waiting(pool: &Pool, session: Uuid) -> Result<u64, StoreErro
                         OR (status = 'failed' AND $2::bigint > \
                          CASE WHEN jsonb_typeof(metadata_json->'transcript_delivery_attempt') = 'number' \
                          THEN (metadata_json->>'transcript_delivery_attempt')::numeric ELSE 0 END))",
-                &[&session, &MAX_ATTEMPTS],
+                &[&session, &MAX_ATTEMPTS, &protected],
             )
             .await?)
     })

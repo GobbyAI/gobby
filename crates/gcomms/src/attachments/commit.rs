@@ -94,10 +94,8 @@ async fn publish(
         if claim.switching {
             // Python's pop-then-assign: the key goes last.
             state.remove(&key);
-            state.holders.push((key, session_id));
-        } else {
-            state.set_holder(key, session_id);
         }
+        state.set_holder(key, session_id);
     }
     if !claim.managed
         && let Some(displaced) = displaced

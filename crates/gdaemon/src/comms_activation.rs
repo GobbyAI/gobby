@@ -15,6 +15,7 @@ mod operator_io;
 pub mod outbound;
 pub mod providers;
 pub mod telegram;
+mod transcript;
 
 pub use operator_io::{OperatorIo, OperatorIoInputs};
 
@@ -106,6 +107,7 @@ pub struct CommsActivation {
     telegram: Arc<telegram::TelegramComms>,
     operator: Arc<NativeOperator>,
     responder: Option<Arc<CommunicationsResponder>>,
+    transcript: Arc<transcript::NativeTranscriptMirror>,
 }
 
 impl CommsActivation {
@@ -158,7 +160,7 @@ impl CommsActivation {
     pub fn new_transcript_mirror(
         &self,
     ) -> Arc<dyn gobby_sessions::transcript_mirror::TranscriptMirror> {
-        Arc::new(gobby_sessions::transcript_mirror::Unbound)
+        self.transcript.clone()
     }
 
     fn compose_inner(
@@ -275,6 +277,7 @@ impl CommsActivation {
             threads,
         ));
         let adapter_config = config.clone();
+        let transcript_config = config.clone();
         let inbound =
             PreparedComms::new(files_home, store.clone(), view.clone(), config, transcriber)?;
         operator.bind_sink(&inbound.0);
@@ -290,7 +293,7 @@ impl CommsActivation {
             policy,
         ));
         let runtime = Arc::new(ChannelRuntime::new_with_limiter(
-            inputs.pool,
+            Arc::clone(&inputs.pool),
             Arc::new(StoreAdapterFactory {
                 adapters: inputs.adapters,
                 secrets: inputs.secrets,
@@ -300,9 +303,17 @@ impl CommsActivation {
             Arc::new(PreparedSecrets::default()),
             policy,
             polling,
-            limiter,
+            Arc::clone(&limiter),
         ));
         view.bind(&runtime)?;
+        let transcript = Arc::new(transcript::NativeTranscriptMirror::new(
+            inputs.pool,
+            inputs.machine_id,
+            Arc::clone(&runtime),
+            operator.transcript_bindings(),
+            limiter,
+            transcript_config,
+        ));
         Ok(Some(Self {
             sender,
             inbound,
@@ -311,6 +322,7 @@ impl CommsActivation {
             telegram,
             operator,
             responder,
+            transcript,
         }))
     }
 

@@ -60,6 +60,9 @@ use crate::telegram_actions::LIVE_SESSION_STATUSES;
 mod clear;
 mod commit;
 mod scoped_list;
+mod transcript;
+
+pub use transcript::{TranscriptBinding, TranscriptBindingGuard};
 pub mod tools;
 
 use clear::Gate;
@@ -221,9 +224,15 @@ impl BindingKey {
 /// `_attachment_mirror_offsets`). Holders keep insertion order, as Python's dict does.
 #[derive(Debug, Default)]
 struct BindingState {
-    holders: Vec<(BindingKey, Uuid)>,
+    holders: Vec<(BindingKey, Holder)>,
     managed: HashSet<BindingKey>,
     mirror_offsets: HashMap<Uuid, u64>,
+}
+
+#[derive(Debug)]
+struct Holder {
+    session_id: Uuid,
+    stamp: Arc<()>,
 }
 
 impl BindingState {
@@ -235,22 +244,29 @@ impl BindingState {
 
     fn holder(&self, key: &BindingKey) -> Option<Uuid> {
         self.position(key.channel_id, &key.conversation_id)
-            .map(|index| self.holders[index].1)
+            .map(|index| self.holders[index].1.session_id)
     }
 
     /// Python's `_conversation_attachments[key] = session_id`: an existing key keeps its
     /// place, a new one goes last.
     fn set_holder(&mut self, key: BindingKey, session_id: Uuid) {
+        let holder = Holder {
+            session_id,
+            stamp: Arc::new(()),
+        };
         match self.position(key.channel_id, &key.conversation_id) {
-            Some(index) => self.holders[index].1 = session_id,
-            None => self.holders.push((key, session_id)),
+            Some(index) if self.holders[index].1.session_id != session_id => {
+                self.holders[index].1 = holder;
+            }
+            Some(_) => {}
+            None => self.holders.push((key, holder)),
         }
     }
 
     /// Python's `_conversation_attachments.pop(key, None)`.
     fn remove(&mut self, key: &BindingKey) -> Option<Uuid> {
         self.position(key.channel_id, &key.conversation_id)
-            .map(|index| self.holders.remove(index).1)
+            .map(|index| self.holders.remove(index).1.session_id)
     }
 
     /// Removes the conversation's holder only when it is `session_id`; whether it did.
@@ -261,7 +277,7 @@ impl BindingState {
         session_id: Uuid,
     ) -> bool {
         match self.position(channel_id, conversation_id) {
-            Some(index) if self.holders[index].1 == session_id => {
+            Some(index) if self.holders[index].1.session_id == session_id => {
                 self.holders.remove(index);
                 true
             }
@@ -273,7 +289,7 @@ impl BindingState {
     fn holds_elsewhere(&self, key: &BindingKey, session_id: Uuid) -> bool {
         self.holders
             .iter()
-            .any(|(bound, holder)| *holder == session_id && bound != key)
+            .any(|(bound, holder)| holder.session_id == session_id && bound != key)
     }
 }
 
@@ -654,8 +670,9 @@ impl ConversationBindings {
         if let Err(error) = switched {
             // Python's rollback re-inserts the previous holder last.
             let mut state = self.state();
-            if let Some(current) = state.remove(&key) {
-                state.holders.push((key.clone(), current));
+            if let Some(index) = state.position(channel_id, conversation_id) {
+                let current = state.holders.remove(index);
+                state.holders.push(current);
             }
             if !was_managed {
                 state.managed.remove(&key);
