@@ -20,6 +20,7 @@ pub mod operator;
 pub mod operator_dispatch;
 mod option_suggestion;
 pub mod pack;
+mod plans;
 pub mod postgres;
 pub mod postgres_admin;
 pub mod postgres_backup;

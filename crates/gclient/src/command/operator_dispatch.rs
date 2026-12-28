@@ -16,6 +16,7 @@ use std::time::SystemTime;
 use super::comms::Console;
 use super::gdaemon_exec::Gdaemon;
 use super::operator::{projects, tasks, OperatorClient, OperatorOutput};
+use super::plans;
 use super::rollback::python_repr;
 use super::{
     comms, config, cron, cutover, datastores, health, hooks, hub_backup, lease, mcp_proxy, memory,
@@ -170,8 +171,8 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "status" => status::run(rest, context).await,
         "stop" => stop::run(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
-        "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "projects" | "rules" | "sessions"
-        | "skills" | "tasks" => match context.client() {
+        "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "plans" | "projects" | "rules"
+        | "sessions" | "skills" | "tasks" => match context.client() {
             Ok(client) => run_with_client(verb, rest, context, &client).await,
             Err(error) => OperatorOutput::from_error(error),
         },
@@ -198,6 +199,7 @@ async fn run_with_client(
         "hooks" => hooks::run(arguments, cwd, client).await,
         "mcp-proxy" => mcp_proxy::run(arguments, cwd, client).await,
         "memory" => memory::run(arguments, cwd, client).await,
+        "plans" => plans::run(arguments, cwd, client).await,
         "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,
         "rules" => rules::run(arguments, cwd, client).await,
         "sessions" => sessions::run(arguments, cwd, client).await,
