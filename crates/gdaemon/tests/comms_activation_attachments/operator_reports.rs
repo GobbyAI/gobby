@@ -121,6 +121,49 @@ async fn compose_refuses_an_ordinary_caller_before_effects() -> Result<()> {
 async fn daemon_compose_publishes_a_full_report_without_a_delivered_baseline() -> Result<()> {
     let rig = Rig::open().await?;
     let caller = report_step(&rig, true).await?;
+    let project = Uuid::parse_str(&rig.project)?;
+    let seat = Uuid::parse_str(&rig.seat)?;
+    let machine = Uuid::parse_str(&rig.machine)?;
+    let foreign = Uuid::new_v4();
+    let foreign_seat = Uuid::new_v4();
+    let local_run = Uuid::new_v4();
+    let foreign_run = Uuid::new_v4();
+    let db = rig.pool.get().await?;
+    db.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'synthetic-report-other-project')",
+        &[&foreign],
+    )
+    .await?;
+    db.execute(
+        "INSERT INTO sessions (id, project_id, external_id, machine_id, source, status)
+         VALUES ($1, $2, 'synthetic-report-foreign-parent', $3, 'codex', 'active')",
+        &[&foreign_seat, &foreign, &machine],
+    )
+    .await?;
+    for (project, parent, run, title) in [
+        (project, seat, local_run, "Synthetic local stalled task"),
+        (
+            foreign,
+            foreign_seat,
+            foreign_run,
+            "Synthetic foreign stalled task",
+        ),
+    ] {
+        let task = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO tasks (id, project_id, seq_num, title) VALUES ($1, $2, 42, $3)",
+            &[&task, &project, &title],
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO agent_runs
+             (id, machine_id, parent_session_id, task_id, provider, prompt, status, started_at)
+             VALUES ($1, $2, $3, $4, 'codex', 'synthetic', 'running', now() - interval '1 hour')",
+            &[&run, &machine, &parent, &task],
+        )
+        .await?;
+    }
+    drop(db);
     let answer = rig
         .tool("compose_status_report", caller, compose_arguments())
         .await;
@@ -132,6 +175,16 @@ async fn daemon_compose_publishes_a_full_report_without_a_delivered_baseline() -
     assert!(path.starts_with(rig.checkout.join(".gobby/reports").canonicalize()?));
     let bytes = std::fs::read(&path)?;
     assert!(!bytes.is_empty());
+    let markdown = std::str::from_utf8(&bytes)?;
+    let local_ref = local_run.simple().to_string();
+    let foreign_ref = foreign_run.simple().to_string();
+    assert!(markdown.contains(&format!(
+        "{}: stalled on #42 Synthetic local stalled task",
+        &local_ref[..8]
+    )));
+    assert!(
+        !markdown.contains(&foreign_ref[..8]) && !markdown.contains("Synthetic foreign stalled task")
+    );
     let id = answer["run_id"].as_i64().context("published run id")?;
     let row = rig
         .pool
