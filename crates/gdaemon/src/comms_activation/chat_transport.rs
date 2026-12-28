@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use gobby_comms::email::first_reply_thread;
 use gobby_comms::responder::ResponderContext;
 use gobby_comms::teams::TEAMS_REPLY_SERVICE_URL;
 use gobby_core::admission::py_strip;
@@ -137,6 +138,15 @@ impl ChatReplyTransport {
             json!(self.context.conversation_id),
         );
         if let Some(thread) = &self.context.message.platform_thread_id {
+            metadata.insert("thread_id".into(), json!(thread));
+        } else if self.context.channel.channel_type == "email"
+            && let Some(thread) = self
+                .context
+                .message
+                .platform_message_id
+                .as_deref()
+                .and_then(first_reply_thread)
+        {
             metadata.insert("thread_id".into(), json!(thread));
         }
         if self.context.channel.channel_type == "teams" {
