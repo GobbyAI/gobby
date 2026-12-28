@@ -27,7 +27,7 @@ pub enum ChatMode {
 }
 
 impl ChatMode {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "normal" | "accept_edits" => Some(Self::Normal),
             "bypass" => Some(Self::Bypass),
@@ -613,6 +613,7 @@ impl ChatRuntime {
                     }
                 }
                 if project_changed {
+                    state.clear_continuation_context(&id);
                     state
                         .connections
                         .retain(|_, binding| binding.conversation_id != id);

@@ -458,7 +458,7 @@ impl ChatRuntime {
     async fn launch_selected_turn(
         &self,
         host: &Arc<dyn TurnHost>,
-        request: TurnRequest,
+        mut request: TurnRequest,
         delivery: &TurnDelivery,
         effort: Option<&str>,
         prepared: preparation::Prepared,
@@ -564,6 +564,15 @@ impl ChatRuntime {
         }
         if launched {
             state.revoke_turn_delivery(&id);
+        }
+        let carryover = state.continuation_contexts.remove(&request.target);
+        state.clear_continuation_context(&id);
+        if let Some(mut carryover) = carryover {
+            if let Some(context) = request.injected_context.take() {
+                carryover.push_str("\n\n");
+                carryover.push_str(&context);
+            }
+            request.injected_context = Some(carryover);
         }
         state.conversations.insert(
             id.clone(),

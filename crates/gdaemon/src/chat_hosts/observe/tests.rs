@@ -461,7 +461,7 @@ fn serial_db_continue_releases_local_terminal_before_converting_its_identity() -
         assert!(refused.is_err());
         let client = f.pool.get().await?;
         let read =
-            "SELECT session_type, machine_id, terminal_context, sandbox_enabled, sandbox_policy_hash
+            "SELECT session_type, machine_id, terminal_context, sandbox_enabled, sandbox_policy_hash, external_id
              FROM sessions WHERE id = $1";
         let row = client.query_one(read, &[&SOURCE]).await?;
         assert_eq!(row.get::<_, String>(0), "terminal");
@@ -482,6 +482,9 @@ fn serial_db_continue_releases_local_terminal_before_converting_its_identity() -
             Some(source.as_str()),
             "expected resume to preserve the terminal's durable ID"
         );
+        let continued = result(outcome)?;
+        assert!(continued.resumed);
+        assert!(continued.injected_context.is_none());
         let client = f.pool.get().await?;
         let row = client.query_one(read, &[&SOURCE]).await?;
         assert_eq!(row.get::<_, String>(0), "web_chat");
@@ -489,6 +492,7 @@ fn serial_db_continue_releases_local_terminal_before_converting_its_identity() -
         assert_eq!(row.get::<_, Value>(2), json!({}));
         assert_eq!(row.get::<_, Option<bool>>(3), Some(false));
         assert_eq!(row.get::<_, Option<String>>(4).as_deref(), Some(POLICY));
+        assert_eq!(row.get::<_, String>(5), "source-external");
         assert_eq!(f.terminal.releases.load(Ordering::SeqCst), 2);
         assert!(
             f.observe
@@ -555,10 +559,9 @@ fn serial_db_continue_keeps_eligible_destination_or_creates_one_linked_child() -
             Some(existing.as_str()),
             "expected an eligible web destination to keep its ID"
         );
-        assert_eq!(
-            result(keep)?.injected_context.as_deref(),
-            Some("private summary")
-        );
+        let kept = result(keep)?;
+        assert!(!kept.resumed);
+        assert_eq!(kept.injected_context.as_deref(), Some("private summary"));
         let new_conversation = Uuid::new_v4().to_string();
         let child = result(
             f.observe
@@ -569,6 +572,8 @@ fn serial_db_continue_keeps_eligible_destination_or_creates_one_linked_child() -
                 .await,
         )?;
         assert_eq!(child.session_id, new_conversation);
+        assert!(!child.resumed);
+        assert_eq!(child.injected_context.as_deref(), Some("private summary"));
         let child = Uuid::parse_str(&child.session_id)?;
         assert_ne!(child, SOURCE);
         assert_ne!(child, EXISTING);
@@ -582,6 +587,12 @@ fn serial_db_continue_keeps_eligible_destination_or_creates_one_linked_child() -
         assert_eq!(saved.get::<_, Uuid>(2), LOCAL);
         assert_eq!(saved.get::<_, String>(3), "web_chat");
         assert_eq!(saved.get::<_, Option<String>>(4).as_deref(), Some(POLICY));
+        for id in [EXISTING, child] {
+            let saved = client
+                .query_one("SELECT external_id FROM sessions WHERE id = $1", &[&id])
+                .await?;
+            assert!(saved.get::<_, String>(0).starts_with("web-chat-bootstrap:"));
+        }
         let foreign = OTHER.to_string();
         let before = client
             .query_one("SELECT count(*) FROM sessions", &[])

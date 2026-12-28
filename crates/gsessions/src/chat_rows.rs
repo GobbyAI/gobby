@@ -13,7 +13,8 @@ use crate::mutate::{StatusSink, dispatch_after_commit, status_transition};
 use crate::register::web_chat_bootstrap_id;
 use crate::store::SELECT_SESSIONS;
 
-pub(crate) const WEB_CHAT_CLEARED: &str = "_web_chat_cleared";
+/// Stored marker that prevents the provider thread from being resumed after clear.
+pub const WEB_CHAT_CLEARED: &str = "_web_chat_cleared";
 
 pub async fn read(
     tx: &Transaction<'_>,

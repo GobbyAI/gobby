@@ -308,6 +308,7 @@ struct Entry {
     confined: bool,
     broadcast_ready: bool,
     state: SubscriptionState,
+    observation_subscriptions: SubscriptionState,
     workspace_subscriptions: Vec<WorkspaceSubscription>,
     hook_observation: Option<hook_events::HookObservationScope>,
     link: Arc<Link>,
@@ -316,6 +317,9 @@ struct Entry {
 impl Entry {
     /// Whether a broadcast routed by `filter` reaches this connection.
     fn takes(&self, filter: &Value) -> bool {
+        if self.observation_subscriptions.matches_confined(filter) {
+            return true;
+        }
         if self.confined {
             self.state.matches_confined(filter)
         } else {
@@ -440,6 +444,7 @@ impl BroadcastBroker {
                     confined,
                     broadcast_ready,
                     state: SubscriptionState::new(entry),
+                    observation_subscriptions: SubscriptionState::Absent,
                     workspace_subscriptions: Vec::new(),
                     hook_observation: None,
                     link: Arc::clone(&registration.link),
@@ -665,13 +670,40 @@ impl BroadcastBroker {
         let _ = self.subscribe(id, events);
     }
 
-    /// Replaces the specified server subscriptions of a live connection.
+    /// Capture the registration before looking up an observation target.
+    pub(crate) fn observation_registration(&self, id: ConnectionId) -> Option<Registration> {
+        self.entries().get(&id).map(|entry| Registration {
+            id,
+            link: Arc::clone(&entry.link),
+        })
+    }
+
+    /// Replaces only the named observation subscriptions of a live registration.
     pub fn replace_server_subscriptions(
         &self,
-        _id: ConnectionId,
-        _previous: &[String],
-        _next: Vec<String>,
-    ) {
+        registration: &Registration,
+        previous: &[String],
+        next: Vec<String>,
+    ) -> bool {
+        let mut entries = self.entries();
+        let Some(entry) = owned(&mut entries, registration) else {
+            return false;
+        };
+        if let SubscriptionState::Initialized(events) = &mut entry.observation_subscriptions {
+            events.retain(|event| !previous.contains(event));
+        }
+        entry
+            .observation_subscriptions
+            .add_server_subscriptions(next);
+        true
+    }
+
+    pub(crate) fn clear_observation_subscriptions(&self, id: ConnectionId) {
+        if let Some(entry) = self.entries().get_mut(&id)
+            && let SubscriptionState::Initialized(events) = &mut entry.observation_subscriptions
+        {
+            events.clear();
+        }
     }
 
     pub(super) fn add_bound_subscriptions(&self, registration: &Registration, events: Vec<String>) {

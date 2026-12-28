@@ -11565,3 +11565,9 @@ The agents cut binds the native completion port once during startup, before fami
 
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
+
+### #27498 Native chat observation and continuation
+
+- Detach removes both the exact session message selector and the provider hook selector for that observation. Python left the hook selector subscribed. The socket's other subscriptions keep their own lifecycle.
+- An in-place continuation keeps the terminal's durable session UUID. A different destination has its own UUID and can use private fallback context for its next turn. That context expires on clear, delete, or a project switch.
+- The resume reply reports whether the continuation kept a provider thread. The next provider launch confirms whether it can resume that thread. If a named transcript is missing, continuation uses a fresh thread and the requested private fallback.

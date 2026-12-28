@@ -77,6 +77,7 @@ impl ChatRuntime {
             state.tool_contexts.remove(id);
             state.pending_configuration.remove(id);
             state.continuation_sources.remove(id);
+            state.clear_continuation_context(id);
             state.unsettled_modes.remove(id);
             state
                 .connections
