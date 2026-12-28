@@ -18,7 +18,9 @@ impl CallerSessions for ResourceSessions {
         project: Option<&'a str>,
     ) -> BoxFut<'a, Option<CallContext>> {
         Box::pin(async move {
-            let authority = EffectAuthority::from_verified(incoming, &self.0).await.ok()?;
+            let authority = EffectAuthority::from_verified(incoming, &self.0)
+                .await
+                .ok()?;
             Some(CallContext::new(session, project.map(str::to_owned)).with_authority(authority))
         })
     }
@@ -44,8 +46,12 @@ fn resource_entry(world: &World) -> Result<FixtureEntry> {
         [(ToolKey::new("gobby", TOOL), Backend::Native)],
         Some(world.policy.clone()),
     )?;
-    let tools = NativeTools::new(registry, table, Arc::new(ResourceSessions(world.db.clone())))
-        .with_external(world.backend.clone());
+    let tools = NativeTools::new(
+        registry,
+        table,
+        Arc::new(ResourceSessions(world.db.clone())),
+    )
+    .with_external(world.backend.clone());
     Ok(FixtureEntry {
         entry: CallEntry::new(Arc::new(tools), world.cancel.clone(), Arc::new(Unused)),
         db: world.db.clone(),

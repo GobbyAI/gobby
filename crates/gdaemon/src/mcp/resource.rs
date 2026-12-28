@@ -43,9 +43,13 @@ async fn read(
     arguments: Value,
 ) -> Result<Value, ToolError> {
     let (project, caller) = admitted_tool_project(&context).ok_or(REFUSED)?;
-    let request: ResourceRead = serde_json::from_value(arguments)
-        .map_err(|_| ToolError::InvalidArguments("Expected a server name and resource URI".into()))?;
-    let oauth_operator = matches!(caller, ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. });
+    let request: ResourceRead = serde_json::from_value(arguments).map_err(|_| {
+        ToolError::InvalidArguments("Expected a server name and resource URI".into())
+    })?;
+    let oauth_operator = matches!(
+        caller,
+        ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }
+    );
     let result = backend
         .read_resource(
             project,
@@ -54,11 +58,10 @@ async fn read(
             oauth_operator,
         )
         .await?;
-    let (cleaned, _) = clean_untrusted_value(&result, false, false, true).map_err(|_| {
-        ToolError::Failed {
+    let (cleaned, _) =
+        clean_untrusted_value(&result, false, false, true).map_err(|_| ToolError::Failed {
             code: "SERVER_ERROR".into(),
             message: "External MCP resource contains an invalid key".into(),
-        }
-    })?;
+        })?;
     Ok(cleaned)
 }
