@@ -38,7 +38,7 @@ mod capture_scope;
 mod gate_tests;
 #[cfg(unix)]
 #[path = "tests/native_host.rs"]
-mod native_host;
+pub(crate) mod native_host;
 #[path = "tests/recipient_admission.rs"]
 mod recipient_admission;
 #[cfg(unix)]

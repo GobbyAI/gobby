@@ -375,6 +375,7 @@ where
             let release = gate.release_port();
             extensions.insert_shared(gate);
             extensions.insert(crate::wake_host::NativeComposerLedger::default());
+            extensions.insert(crate::front_door::health::GtermHealthPort::default());
             Some(release)
         } else {
             (form == StartForm::Worker && runner == RunnerMode::Rust).then(|| {

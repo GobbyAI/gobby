@@ -7,10 +7,9 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use uuid::Uuid;
 
 use super::{
-    AdmittedWrite, BoxFuture, Coordinator, Delivery, DeliveryMode, Kind, Origin, Outcome,
-    PromptIdentity, Refusal, RowCheck, Runtime, Stage, Step, Terminal,
-    UNRESOLVED_MAX_SERIALIZED_BYTES, WriteFailure, WriteRequest, ascii_json_len, fingerprint,
-    repository,
+    AdmittedWrite, BoxFuture, Coordinator, Delivery, Kind, Origin, Outcome, PromptIdentity,
+    Refusal, RowCheck, Runtime, Stage, Step, Terminal, UNRESOLVED_MAX_SERIALIZED_BYTES,
+    WriteFailure, WriteRequest, ascii_json_len, fingerprint, held::DeliveryMode, repository,
 };
 use crate::write_api::{ActionHold, MAX_PASTE_BYTES};
 

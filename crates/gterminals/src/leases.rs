@@ -359,6 +359,15 @@ impl Registry {
         };
         lock.lock_owned().await
     }
+    /// Whether `held` is the current lock of `terminal` in this registry.
+    pub(crate) fn covers(&self, terminal: Uuid, held: &OwnedMutexGuard<()>) -> bool {
+        self.terminals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&terminal)
+            .and_then(Weak::upgrade)
+            .is_some_and(|lock| Arc::ptr_eq(&lock, OwnedMutexGuard::mutex(held)))
+    }
     pub fn epoch(&self) -> Uuid {
         self.epoch
     }

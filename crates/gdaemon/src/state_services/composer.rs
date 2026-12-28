@@ -9,11 +9,14 @@ use gobby_core::postgres_pool::Pool;
 use gobby_sessions::tail_cursor::TailCursor;
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_terminals::composer_ledger::saver::ComposerSaver;
+use gobby_terminals::family::SupervisorMode;
 use gobby_terminals::host::HostOptions;
 use gobby_terminals::repository::{self, State};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::wake_host::settle::{HostStream, host_streams};
 use crate::wake_host::{ComposerFeed, NativeComposerLedger};
 
 const INTERVAL: &str = "terminal_host.composer_ledger_save_interval_seconds";
@@ -24,6 +27,8 @@ pub(super) struct ComposerOwner {
     pub(super) saver: Arc<ComposerSaver>,
     job: JoinHandle<()>,
     pending_status: Arc<PendingStatus>,
+    /// The host events the feed forwards, until the settler takes them.
+    pub(super) streams: Option<UnboundedReceiver<HostStream>>,
 }
 
 struct PendingStatus(Mutex<Option<FamilyContext>>);
@@ -73,6 +78,7 @@ impl ComposerOwner {
         let worker_status = Arc::clone(&pending_status);
         let options = options.clone();
         let ctx = ctx.clone();
+        let (mut forward, streams) = host_streams(SupervisorMode::Owner);
         let job = tokio::spawn(async move {
             if pending {
                 loop {
@@ -85,7 +91,7 @@ impl ComposerOwner {
                 }
             }
             tokio::join!(
-                ComposerFeed::run_owned(&ledger, &options),
+                ComposerFeed::run_owned(&ledger, &options, &mut forward),
                 worker.run_periodic(interval),
                 settle_local_commands(&ctx, &ledger, interval),
             );
@@ -94,6 +100,7 @@ impl ComposerOwner {
             saver,
             job,
             pending_status,
+            streams,
         })
     }
 

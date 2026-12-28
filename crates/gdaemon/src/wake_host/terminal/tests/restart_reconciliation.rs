@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use gobby_agents::runs::RunReadError;
+use gobby_agents::runs::restart::{park_run_in, revoke_parked_run};
 use gobby_core::postgres_pool::TransactionError;
 use gobby_core::write_fence::WriteFence;
 use serde_json::{Value, json};
@@ -298,7 +299,16 @@ async fn restart_recheck_advances_after_an_ineligible_legacy_page() -> Result<()
 
 #[tokio::test]
 async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
-    let observed = observe_parked_run_revocation(false).await?;
+    revokes_a_parked_run("exited").await
+}
+
+#[tokio::test]
+async fn host_death_revokes_managed_hub_access_before_the_terminal_exits() -> Result<()> {
+    revokes_a_parked_run("orphaned").await
+}
+
+async fn revokes_a_parked_run(terminal: &str) -> Result<()> {
+    let observed = observe_parked_run_revocation(terminal, false).await?;
     assert!(observed.could_login);
     assert!(
         !observed.can_login,
@@ -309,7 +319,16 @@ async fn restart_revokes_managed_hub_access_for_a_parked_run() -> Result<()> {
 
 #[tokio::test]
 async fn restart_retries_failed_managed_revocation_for_an_already_parked_run() -> Result<()> {
-    let observed = observe_parked_run_revocation(true).await?;
+    retries_a_failed_revocation("exited").await
+}
+
+#[tokio::test]
+async fn the_sweep_retries_a_failed_revocation_while_the_terminal_is_orphaned() -> Result<()> {
+    retries_a_failed_revocation("orphaned").await
+}
+
+async fn retries_a_failed_revocation(terminal: &str) -> Result<()> {
+    let observed = observe_parked_run_revocation(terminal, true).await?;
     let (parked, login_still_live) = observed.failed_attempt.context("missing first pass")?;
     assert!(observed.could_login);
     assert_eq!(parked.status, "cancelled");
@@ -326,15 +345,136 @@ async fn restart_retries_failed_managed_revocation_for_an_already_parked_run() -
     Ok(())
 }
 
+/// The daemon's own settlement of a dead host parks the run and revokes its access, while the
+/// terminal is still orphaned.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_daemon_revokes_the_run_it_parks_when_its_host_dies() -> Result<()> {
+    let observed = observe_parked_run_revocation("live", false).await?;
+    assert!(observed.could_login);
+    assert_eq!(observed.run.status, "cancelled");
+    assert_eq!(observed.run.reason.as_deref(), Some("daemon_stop"));
+    assert_eq!(observed.terminal, "orphaned");
+    assert!(
+        !observed.can_login,
+        "the parked run's database role can still log in"
+    );
+    Ok(())
+}
+
+/// Lists `terminal` as the live child of its host and then loses that host. No process has the
+/// recorded birth, so nothing is signalled.
+#[cfg(unix)]
+async fn lose_host(rig: &Rig, terminal: Uuid) -> Result<()> {
+    let key = format!("wake-{terminal}");
+    let process = json!({"host_terminal_id": key, "pgid": 999_999, "start_time": 123.25});
+    rig.hub
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET process = $2 WHERE id = $1",
+            &[&terminal, &process],
+        )
+        .await?;
+    let inventory = gobby_terminals::control::Inventory {
+        epoch: "fixture".into(),
+        seq: 1,
+        terminals: vec![json!({
+            "terminal_id": terminal.to_string(), "spawn_key": key, "host_terminal_id": key,
+            "commit_state": "committed", "pgid": 999_999, "start_time": 123.25
+        })],
+    };
+    crate::state_services::tests::lose_terminal_host(
+        &rig.hub.pool,
+        LOCAL,
+        WriteFence::new(DEPLOYMENT, 1),
+        rig.hub.sent.sink(),
+        &inventory,
+    )
+    .await
+}
+
 struct ParkedRevocation {
     could_login: bool,
     can_login: bool,
     failed_attempt: Option<(RunState, bool)>,
+    run: RunState,
+    terminal: String,
 }
 
-async fn observe_parked_run_revocation(fail_first: bool) -> Result<ParkedRevocation> {
+/// Parks `run` as the settlement of its dead host's `terminal` does.
+async fn park_run(rig: &Rig, run: Uuid, terminal: Uuid) -> Result<bool, RunReadError> {
+    let sink = rig.hub.sent.sink();
+    rig.hub
+        .pool
+        .transaction(None, async |tx| {
+            park_run_in(tx, LOCAL, run, terminal, &sink).await
+        })
+        .await
+}
+
+#[tokio::test]
+async fn host_death_parks_only_a_run_that_still_owns_its_terminal() -> Result<()> {
     let rig = fenced_rig().await?;
-    let (run, _) = terminal_run(&rig, "exited", false).await?;
+    let (stopping, stopping_terminal) = terminal_run(&rig, "live", false).await?;
+    let (rebound, _) = terminal_run(&rig, "live", false).await?;
+    let (closed, closed_terminal) = terminal_run(&rig, "live", false).await?;
+    let (free, free_terminal) = terminal_run(&rig, "live", false).await?;
+    let client = rig.hub.pool.get().await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET pending_terminal_action = 'cancel' WHERE id = $1",
+            &[&stopping],
+        )
+        .await?;
+    let task = Uuid::new_v4();
+    client
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, seq_num, closed_at, closed_reason)
+             VALUES ($1, $2, 'fixture', 1, now(), 'done')",
+            &[&task, &PROJECT],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET task_id = $2 WHERE id = $1",
+            &[&closed, &task],
+        )
+        .await?;
+
+    for (what, run, terminal) in [
+        ("a run that is already ending", stopping, stopping_terminal),
+        ("a run bound to another terminal", rebound, free_terminal),
+        ("a run of a closed task", closed, closed_terminal),
+    ] {
+        let before = run_state(&rig, run).await?;
+        assert!(!park_run(&rig, run, terminal).await?, "parked {what}");
+        assert_eq!(run_state(&rig, run).await?, before, "changed {what}");
+    }
+
+    assert!(park_run(&rig, free, free_terminal).await?);
+    let parked = run_state(&rig, free).await?;
+    assert_eq!(parked.status, "cancelled");
+    assert_eq!(parked.reason.as_deref(), Some("daemon_stop"));
+    Ok(())
+}
+
+/// An exited terminal's run is parked by the sweep, an orphaned one's by its settlement.
+async fn observe_parked_run_revocation(state: &str, fail_first: bool) -> Result<ParkedRevocation> {
+    let rig = fenced_rig().await?;
+    let (run, terminal) = terminal_run(&rig, state, false).await?;
+    let first_pass = async || -> Result<()> {
+        #[cfg(unix)]
+        if state == "live" {
+            return lose_host(&rig, terminal).await;
+        }
+        if state != "orphaned" {
+            return Ok(reconcile_runs(&rig, None, &[]).await?);
+        }
+        park_run(&rig, run, terminal).await?;
+        Ok(revoke_parked_run(&rig.hub.pool, LOCAL, run).await?)
+    };
     let client = rig.hub.pool.get().await?;
     let role: String = client
         .query_one(
@@ -370,7 +510,7 @@ async fn observe_parked_run_revocation(fail_first: bool) -> Result<ParkedRevocat
                      SET ROLE gobby_daemon_runtime"
                 ))
                 .await?;
-            let _first_pass = reconcile_runs(&rig, None, &[]).await;
+            let _first_pass = first_pass().await;
             let while_blocked =
                 async { Ok::<_, anyhow::Error>((run_state(&rig, run).await?, can_login().await?)) }
                     .await;
@@ -382,12 +522,24 @@ async fn observe_parked_run_revocation(fail_first: bool) -> Result<ParkedRevocat
                 )
                 .await?;
             failed_attempt = Some(while_blocked?);
+            reconcile_runs(&rig, None, &[]).await?;
+        } else {
+            first_pass().await?;
         }
-        reconcile_runs(&rig, None, &[]).await?;
+        // The daemon revokes beside the settlement, which waits for no database role.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state == "live" && can_login().await? && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         Ok(ParkedRevocation {
             could_login: before,
             can_login: can_login().await?,
             failed_attempt,
+            run: run_state(&rig, run).await?,
+            terminal: client
+                .query_one("SELECT state FROM terminals WHERE id = $1", &[&terminal])
+                .await?
+                .try_get(0)?,
         })
     }
     .await;

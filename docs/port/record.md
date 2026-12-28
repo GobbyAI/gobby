@@ -11758,3 +11758,21 @@ Native related-memory lookup requires the resolved dispatch project to match the
 - Serve builds one `ExternalBackend` before the tool registry, so the gateway and the MCP management tools share it. This needs the Rust runner, the Native gateway mount and `NATIVE_EXTERNAL_MCP` (`crates/gdaemon/src/serve/start.rs`), which is false.
 - The isolated harness enters through `run_form_with_native_external_mcp` with its own `PoolConfig`. The daemon always uses the default one: its own executable hosts the child watchdog, and no setting selects another.
 - **Before `NATIVE_EXTERNAL_MCP` is on:** tests on a served daemon show that a management tool reaches the shared backend, and that a published configuration change reaches a tool call. The two `mcp_gw2_native` rows cover neither.
+
+### #27502 Native terminal session liveness
+
+- The `terminal_ws` family reserves the existing `session_liveness_monitor` lifespan entry. The native monitor waits for startup and recovery readiness and stops with the admitted daemon lease. Python owns the entry until the terminal-host cut in #26036. The native poll interval is `session_lifecycle.liveness_poll_interval_seconds`, default 30 seconds.
+- The monitor expires only the observed local session, using the named exited native terminal for turn-ended sessions or a definite ownerless foreground probe for other sessions. Both guarded writes preserve sessions with a pending or running agent run. The winning write retires hook effects, settles its bound terminal, and schedules the session summary.
+- #26029 requires exact native processor retirement at activation. Capture the registration before the expiry write and remove it after commit only if it is still current. A newer registration survives, including one whose registration is still in flight.
+
+### #27524 Native terminal exits, viewers and host health
+
+- The owning daemon settles terminals from the composer feed's host events: exits, a lost event stream and a dead host. It publishes readiness only after a complete inventory, under its own write fence. All of it is dormant until the terminal-host cut in #26036.
+- Activation conditions: no launch may still start in the Python worker, or the exact in-flight holds of the native launch must be in place; and one run against an isolated daemon that owns a real gterm host must pass. Launches must wait for the settler's readiness. The daemon must also restore `SpawnOccupancy` from the persisted spawn claims at start; that wiring belongs to the joint workspace activation.
+- A live terminal whose host died takes its run with it, if the run still names that terminal, is not ending, and is interactive or has no closed task. The run is parked as after a daemon stop, with `reconciliation_pending` set, so the restart reconciliation resumes it. Its database access is revoked right after that commit, while the terminal is still orphaned; the periodic reconciliation retries a failed revocation. Python cancels the run and revokes at once.
+- The same periodic pass settles an orphaned terminal as exited once its host epoch is recorded as exited and its processes are proven gone. An unproven one stays orphaned.
+- The recorded process group of a dead host's terminal is asked to end, and killed after `terminal_host.shutdown_grace_seconds`. Without a recorded group and start time, or when the leader's start time differs, nothing is signalled.
+- Viewer input that may have reached the terminal answers `indeterminate_backend` without a byte count. No backend detail reaches the answer or the log.
+- The host health block carries fixed failure names; the detail is in the daemon log. A terminal count that fails or takes longer than one second omits the block, because health clients give up after two.
+- The host is not upgraded in place. A new gterm binary takes effect once the old host has exited, as after a stop that drains the terminals.
+- The terminal turn observer stays off for viewers of an owned host until its own activation.

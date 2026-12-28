@@ -278,7 +278,7 @@ impl Record {
     }
 }
 
-fn recorded_group_identity(row: &Terminal) -> Option<(i64, Birth)> {
+pub(crate) fn recorded_group_identity(row: &Terminal) -> Option<(i64, Birth)> {
     let process = row.process.as_ref()?;
     let pgid = process.get("pgid")?.as_i64()?;
     let born = Birth::durable(process.get("start_time")?)?;

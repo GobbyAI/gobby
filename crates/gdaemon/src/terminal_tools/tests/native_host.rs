@@ -21,19 +21,19 @@ use crate::lifecycle::worker_ops::WorkerOps;
 use crate::lifecycle::worker_ops::tests::{Answer, Rig, rig};
 
 const EPOCH: &str = "fixture-host-epoch";
-const SLOT: &str = "fixture-host-terminal";
+pub(crate) const SLOT: &str = "fixture-host-terminal";
 const TOKEN: &str = "terminal-tool-fixture-token";
 const BIRTH: f64 = 123.0;
 
-struct Host {
+pub(crate) struct Host {
     _launch: LaunchDir,
     process: Child,
     task: JoinHandle<Result<()>>,
-    effects: Arc<Mutex<Vec<Value>>>,
+    pub(crate) effects: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Host {
-    fn start(home: &Path, pgid: u32) -> Result<Self> {
+    pub(crate) fn start(home: &Path, pgid: u32) -> Result<Self> {
         let listener = UnixListener::bind(home.join("gterm-control.sock"))?;
         fs::write(home.join("gterm-control.token"), TOKEN)?;
         let launch = launch_dir()?;
@@ -123,23 +123,29 @@ async fn serve(
     }
 }
 
+/// The gate of a daemon that owns the host under `home`.
+pub(crate) fn owner_gate(pool: Arc<Pool>, home: &Path) -> Result<Arc<NativeTargetGate>> {
+    fs::write(home.join("machine_id"), super::MACHINE)?;
+    let gate = NativeTargetGate::new(pool, Default::default());
+    gate.set_home(home.to_owned());
+    Ok(gate)
+}
+
 fn owner_registry(
     pool: Arc<Pool>,
     home: &Path,
     answers: impl IntoIterator<Item = Answer>,
 ) -> Result<(ToolRegistry, Rig)> {
-    std::fs::write(home.join("machine_id"), super::MACHINE)?;
     let script = rig(answers);
     let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
-    let gate = NativeTargetGate::new(Arc::clone(&pool), Default::default());
-    gate.set_home(home.to_owned());
+    let gate = owner_gate(Arc::clone(&pool), home)?;
     let transcripts: HubTranscriptsSource = Arc::new(|| None);
     let family = family_with_owner(pool, ops, transcripts, WORKER_REPLY_BUDGET, Some(gate));
     let registry = ToolRegistry::new(vec![family])?;
     Ok((registry, script))
 }
 
-fn dead_group() -> Result<u32> {
+pub(crate) fn dead_group() -> Result<u32> {
     let mut child = Command::new("/bin/sh")
         .args(["-c", "exit 0"])
         .process_group(0)
@@ -149,7 +155,7 @@ fn dead_group() -> Result<u32> {
     Ok(pgid)
 }
 
-async fn record_group(pool: &Pool, pgid: u32) -> Result<()> {
+pub(crate) async fn record_group(pool: &Pool, pgid: u32) -> Result<()> {
     let process = json!({"pgid": pgid, "start_time": BIRTH}).to_string();
     pool.get()
         .await?
@@ -172,7 +178,7 @@ async fn terminate(registry: &ToolRegistry, context: ToolContext) -> Result<Valu
         .await?)
 }
 
-async fn terminal_state(pool: &Pool) -> Result<String> {
+pub(crate) async fn terminal_state(pool: &Pool) -> Result<String> {
     Ok(pool
         .get()
         .await?

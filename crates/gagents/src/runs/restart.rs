@@ -172,16 +172,7 @@ async fn reconcile_one(
         }
         match terminal.state {
             State::Exited => {
-                if metadata.get("execution_mode").and_then(Value::as_str) != Some("interactive")
-                    && let Some(task) = task
-                    && tx
-                        .query_opt(
-                            "SELECT 1 FROM tasks WHERE id = $1 AND closed_at IS NOT NULL",
-                            &[&task],
-                        )
-                        .await?
-                        .is_some()
-                {
+                if work_is_done(tx, &metadata, task).await? {
                     return Ok(Reconciled::Unchanged);
                 }
                 if let Some(task_id) = task {
@@ -214,6 +205,27 @@ async fn reconcile_one(
     } else {
         Reconciled::Unchanged
     })
+}
+
+/// Whether a run that is not interactive has its task closed. Such a run never resumes.
+async fn work_is_done(
+    tx: &Transaction<'_>,
+    metadata: &Map<String, Value>,
+    task: Option<Uuid>,
+) -> Result<bool, RunReadError> {
+    let Some(task) = task else {
+        return Ok(false);
+    };
+    if metadata.get("execution_mode").and_then(Value::as_str) == Some("interactive") {
+        return Ok(false);
+    }
+    Ok(tx
+        .query_opt(
+            "SELECT 1 FROM tasks WHERE id = $1 AND closed_at IS NOT NULL",
+            &[&task],
+        )
+        .await?
+        .is_some())
 }
 
 async fn park(
@@ -258,6 +270,57 @@ async fn park(
     )
     .await?;
     Ok(Reconciled::Parked)
+}
+
+/// Parks an active run whose terminal host died, in the caller's transaction, so that it
+/// resumes like one a daemon stop cancelled. Its terminal stays the caller's to settle.
+/// Returns `false`, changing nothing, for a run that is missing, ended, ending, on another
+/// machine or bound to another terminal, and for one whose work is done.
+pub async fn park_run_in(
+    tx: &Transaction<'_>,
+    machine: Uuid,
+    run: Uuid,
+    terminal: Uuid,
+    sessions: &StatusSink,
+) -> Result<bool, RunReadError> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT task_id, resume_metadata_json FROM agent_runs
+             WHERE id = $1 AND machine_id = $2 AND terminal_id = $3
+               AND status IN ('queued', 'pending', 'running')
+               AND pending_terminal_action IS NULL FOR UPDATE",
+            &[&run, &machine, &terminal],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let task: Option<Uuid> = row.get(0);
+    let metadata = metadata(row.get(1));
+    if work_is_done(tx, &metadata, task).await? {
+        return Ok(false);
+    }
+    if let Some(task_id) = task {
+        tx.acquire_lock(&DispatchMutexRow { task_id }).await?;
+    }
+    park(tx, run, metadata, sessions).await?;
+    Ok(true)
+}
+
+/// Retires the database access of a run [`park_run_in`] parked, once that has committed. A
+/// run that is no longer parked keeps its access. The periodic sweep retries what fails.
+pub async fn revoke_parked_run(pool: &Pool, machine: Uuid, run: Uuid) -> Result<(), RunReadError> {
+    let fence = FenceCapture::current_for(pool).unwrap_or_else(|| pool.capture_fence());
+    fence
+        .clone()
+        .scope(credentials::revoke_parked(
+            pool,
+            &fence,
+            machine,
+            Some(&[run]),
+            &[],
+        ))
+        .await
 }
 
 #[derive(PartialEq, Eq)]

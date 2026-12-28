@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use chrono::{DateTime, Utc};
 use gobby_agents::attention::AttentionState;
@@ -31,6 +31,7 @@ mod record;
 mod recovery_steps;
 pub(crate) mod replay;
 mod response;
+pub(crate) mod settle;
 mod state;
 mod subscription;
 mod terminal;
@@ -67,7 +68,11 @@ pub struct NativeAttentionHost {
     /// Each withheld session keeps the identity of the pane it was withheld from.
     focus_holds: Mutex<HashMap<Uuid, HashMap<Uuid, PaneIdentity>>>,
     launch_receipts: terminal::launch::LaunchReceipts,
+    /// Settles the terminals of dead hosts, bound only while this daemon owns a terminal host.
+    orphans: std::sync::Mutex<Option<OrphanSweep>>,
 }
+
+pub(crate) type OrphanSweep = Arc<dyn Fn() -> BoxFut<'static, anyhow::Result<()>> + Send + Sync>;
 
 pub(crate) use terminal::launch::{
     Delivery as LaunchPromptDelivery, LaunchProof, LaunchRegistration, PROMPT_WINDOW,
@@ -90,6 +95,24 @@ impl NativeAttentionHost {
             sink,
             focus_holds: Mutex::default(),
             launch_receipts: terminal::launch::LaunchReceipts::default(),
+            orphans: std::sync::Mutex::default(),
+        }
+    }
+
+    pub(crate) fn bind_orphan_sweep(&self, sweep: Option<OrphanSweep>) {
+        *self.orphans.lock().unwrap_or_else(PoisonError::into_inner) = sweep;
+    }
+
+    /// Settles the terminals of dead hosts. Does nothing without an owned terminal host.
+    pub(crate) async fn settle_orphans(&self) -> anyhow::Result<()> {
+        let sweep = self
+            .orphans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match sweep {
+            Some(sweep) => sweep().await,
+            None => Ok(()),
         }
     }
 
