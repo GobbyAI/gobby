@@ -213,6 +213,15 @@ async fn store_answer(pool: &Pool, conversation: &str, content: &str) -> Result<
     Ok(())
 }
 
+async fn owner_batch(owner_url: &str, sql: &'static str) -> Result<()> {
+    let owner_url = owner_url.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        connect_readwrite_without_grant(&owner_url)?.batch_execute(sql)?;
+        Ok(())
+    })
+    .await?
+}
+
 #[test]
 fn websocket_clear_removes_stored_messages_before_marker_consumption() -> Result<()> {
     database(async |pool| {
@@ -283,20 +292,18 @@ fn websocket_clear_removes_stored_messages_before_marker_consumption() -> Result
 
 #[test]
 fn websocket_clear_rolls_back_history_when_the_marker_write_fails() -> Result<()> {
-    database(async |pool| {
+    database_with_owner(async |pool, owner_url| {
         let conversation = CHAT.to_string();
         let chat = ChatFixture::new(&pool)?;
         store_answer(&pool, &conversation, "old answer").await?;
-        let client = pool.get().await?;
-        client
-            .batch_execute(
-                "CREATE FUNCTION reject_clear_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+        owner_batch(
+            &owner_url,
+            "CREATE FUNCTION reject_clear_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN RAISE EXCEPTION 'fixture refuses clear status'; END $$;
                  CREATE TRIGGER reject_clear_fixture BEFORE UPDATE OF status ON sessions
                  FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION reject_clear_fixture()",
-            )
-            .await?;
-        drop(client);
+        )
+        .await?;
 
         assert_eq!(
             chat.send("clear_chat", &conversation).await?["type"],
@@ -315,11 +322,11 @@ fn websocket_clear_rolls_back_history_when_the_marker_write_fails() -> Result<()
             1
         );
 
-        let client = pool.get().await?;
-        client
-            .batch_execute("DROP TRIGGER reject_clear_fixture ON sessions")
-            .await?;
-        drop(client);
+        owner_batch(
+            &owner_url,
+            "DROP TRIGGER reject_clear_fixture ON sessions; DROP FUNCTION reject_clear_fixture();",
+        )
+        .await?;
         assert_eq!(
             chat.send("clear_chat", &conversation).await?["type"],
             "chat_cleared"

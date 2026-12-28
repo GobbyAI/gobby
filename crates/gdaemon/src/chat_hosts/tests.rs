@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
 use gobby_chat::ws_turn::TurnIdentity;
@@ -33,12 +33,23 @@ fn target(session: Uuid) -> TurnIdentity {
 }
 
 fn database<T>(test: impl AsyncFnOnce(Arc<Pool>) -> Result<T>) -> Result<T> {
+    database_with_owner(async |pool, _| test(pool).await)
+}
+
+fn database_with_owner<T>(test: impl AsyncFnOnce(Arc<Pool>, String) -> Result<T>) -> Result<T> {
+    let owner_url = OnceLock::new();
     with_hook_database_on_prepared(
         &mut tokio::runtime::Builder::new_current_thread(),
-        seed,
+        |url| {
+            seed(url)?;
+            owner_url
+                .set(url.to_owned())
+                .map_err(|_| anyhow::anyhow!("fixture database already prepared"))
+        },
         async |pool| {
             pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
-            test(pool).await
+            let url = owner_url.get().context("fixture database owner")?;
+            test(pool, url.clone()).await
         },
     )
 }
