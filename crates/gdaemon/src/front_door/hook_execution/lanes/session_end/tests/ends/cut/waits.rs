@@ -219,7 +219,8 @@ fn a_queued_end_whose_count_hangs_settles_in_one_pass() -> anyhow::Result<()> {
 fn a_queued_end_whose_flush_hangs_still_counts_the_transcript() -> anyhow::Result<()> {
     run(async |fixture| {
         seed(&fixture, false, None).await?;
-        let run = settles_in_one_pass(&fixture, FLUSH, Some(OUTCOME_RESERVE)).await?;
+        // Shorter than OUTCOME_RESERVE: here the count must still finish before the cutoff.
+        let run = settles_in_one_pass(&fixture, FLUSH, Some(3.0)).await?;
         assert_eq!(run["status"], "success", "{run}");
         Ok(())
     })
