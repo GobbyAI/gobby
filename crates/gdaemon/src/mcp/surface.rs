@@ -112,6 +112,16 @@ pub enum GatewayMount {
     Native,
 }
 
+/// How the registered gateway serves streamable HTTP transport sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpTransport {
+    /// The Python worker owns the transport.
+    #[default]
+    Proxy,
+    /// The Rust front door owns the transport.
+    Native,
+}
+
 impl GatewayMount {
     /// The route families a routing table is built from under this mount: `base`, with the
     /// gateway surface appended for the native mount.
