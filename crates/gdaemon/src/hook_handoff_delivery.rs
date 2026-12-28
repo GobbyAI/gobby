@@ -44,7 +44,7 @@ pub(crate) use production::ProductionHandoff;
 pub struct Owner {
     pub boundary: Arc<boundary::BoundaryRegistry>,
     dispatch_owner: Uuid,
-    jobs: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
+    jobs: std::sync::Mutex<tokio::task::JoinSet<()>>,
     shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -54,7 +54,7 @@ impl Owner {
         (terminals.mode() == SupervisorMode::Owner).then(|| Self {
             boundary: Arc::new(boundary::BoundaryRegistry::default()),
             dispatch_owner: Uuid::new_v4(),
-            jobs: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
+            jobs: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             shutdown: tokio::sync::watch::channel(false).0,
         })
     }

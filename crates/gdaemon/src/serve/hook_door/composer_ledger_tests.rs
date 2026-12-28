@@ -225,6 +225,7 @@ fn registered_hook_turns_settle_only_the_owned_bound_composer() -> Result<()> {
 
             let mut extensions = Extensions::new();
             extensions.insert(RouteLatch::new(mode, WsRoutes::Registered)?);
+            extensions.insert_shared(TerminalRouteSlot::default());
             extensions.insert(crate::wake_host::NativeComposerLedger(Arc::clone(&ledger)));
             extensions.insert(NativeAttentionHost::new(
                 Arc::clone(&pool),

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
 use gobby_agents::messaging::mailbox::{Mailbox, Message, WakeDispatcher, WakeOutcome};
@@ -18,7 +18,7 @@ use gobby_terminals::write::verified_submit::VerifiedSubmitRequest;
 use gobby_terminals::write_api::{ActionHold, Route};
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
 use super::boundary::{BoundaryBinding, TerminalProcess};
@@ -32,8 +32,9 @@ use crate::hook_handlers::compact_continuation::{
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::continuation_delivery::{
     ContinuationDelivery, ContinuationHost, NativeCompactComposer, NativeContinuationHost,
-    PromptReceiptBook, RecoveredLocalPane, VerifiedLocalPane,
+    PromptReceiptBook, RecoveredLocalPane, VerifiedLocalPane, open_compact_cursor,
 };
+use crate::run_terminal::{GtermRunHost, RunHost};
 use crate::state::TerminalRouteSlot;
 use crate::wake_host::{LedgerProbe, NativeComposerLedger};
 
@@ -51,6 +52,7 @@ struct PaneHost {
     route: TerminalRouteSlot,
     ledger: Arc<NativeComposerLedger>,
     receipts: Arc<PromptReceiptBook>,
+    screen: Arc<dyn RunHost>,
 }
 
 pub(crate) struct ProductionHandoff {
@@ -66,10 +68,10 @@ impl ProductionHandoff {
         owner: Arc<Owner>,
         pool: Arc<Pool>,
         machine: Uuid,
-        route: TerminalRouteSlot,
-        ledger: Arc<NativeComposerLedger>,
+        (route, ledger): (TerminalRouteSlot, Arc<NativeComposerLedger>),
         transcripts: Arc<TranscriptHost>,
         config: watch::Receiver<ConfigEpoch>,
+        home: &Path,
     ) -> Self {
         let panes = Arc::new(PaneHost {
             pool: Arc::clone(&pool),
@@ -77,6 +79,11 @@ impl ProductionHandoff {
             route,
             ledger,
             receipts: Arc::default(),
+            screen: Arc::new(GtermRunHost::new(
+                Arc::clone(&pool),
+                home.to_path_buf(),
+                machine,
+            )),
         });
         let continuation = Arc::new(ContinuationOwner::new(
             Arc::clone(&pool),
@@ -185,9 +192,7 @@ impl ProductionHandoff {
             .staged(binding.session, Some(binding), attempt, site)
             .await
         {
-            self.owner
-                .schedule(Arc::clone(&self.panes.pool), delivery)
-                .await;
+            self.owner.schedule(Arc::clone(&self.panes.pool), delivery);
         }
     }
 
@@ -236,6 +241,20 @@ impl ProductionHandoff {
         };
         let panes = Arc::clone(&self.panes);
         let action_key = format!("handoff-compact:{attempt_id}");
+        let transcripts = self.transcripts().await;
+        let transcript = transcripts
+            .as_ref()
+            .filter(|transcripts| transcripts.hub == session.machine_id)
+            .cloned()
+            .zip(session.transcript_path.as_ref().map(PathBuf::from));
+        let recovery_cursor = if admitted.is_none() {
+            open_compact_cursor(staged_target.source, transcript.clone()).await
+        } else {
+            None
+        };
+        let compact_cursor = Arc::new(Mutex::new(recovery_cursor));
+        let cursor_for_composer = Arc::clone(&compact_cursor);
+        let shutdown = self.owner.shutdown.subscribe();
         let composer: BoxFut<'static, Option<NativeCompactComposer>> = Box::pin(async move {
             let route = panes.route()?;
             let pane = Arc::new(pane?);
@@ -261,6 +280,12 @@ impl ProductionHandoff {
                     text: command.to_owned(),
                 },
                 baseline: OnceLock::new(),
+                claim: OnceLock::new(),
+                preparation_failure: OnceLock::new(),
+                transcript,
+                shutdown,
+                screen: Arc::clone(&panes.screen),
+                compact_cursor: cursor_for_composer,
             })
         });
         let panes = Arc::clone(&self.panes);
@@ -275,9 +300,8 @@ impl ProductionHandoff {
                 Some(ContinuationTarget { target, proof })
             })
         });
-        let transcripts = self.transcripts().await;
-        let cursor = open_compact_cursor(&session, transcripts.as_ref()).await;
         let observe_boundary: BoxFut<'static, bool> = Box::pin(async move {
+            let cursor = compact_cursor.lock().await.take();
             if let Some((source, cursor)) = cursor {
                 observe_compact_transcript(cursor, source).await
             } else {
@@ -337,38 +361,14 @@ impl ProductionHandoff {
         else {
             return;
         };
-        self.owner
-            .schedule_codex_watch(
-                Arc::clone(&self.panes.pool),
-                Arc::clone(&self.continuation),
-                target,
-                session.updated_at,
-                cursor,
-            )
-            .await;
+        self.owner.schedule_codex_watch(
+            Arc::clone(&self.panes.pool),
+            Arc::clone(&self.continuation),
+            target,
+            session.updated_at,
+            cursor,
+        );
     }
-}
-
-async fn open_compact_cursor(
-    row: &SessionRow,
-    transcripts: Option<&HubTranscripts>,
-) -> Option<(&'static str, TailCursor)> {
-    let source = match row.source.as_str() {
-        "codex" => "codex",
-        "droid" => "droid",
-        _ => return None,
-    };
-    let path = row.transcript_path.clone()?;
-    let transcripts = transcripts
-        .filter(|transcripts| transcripts.hub == row.machine_id)?
-        .clone();
-    let cursor = tokio::task::spawn_blocking(move || {
-        TailCursor::at_eof(&transcripts.folders, source, Some(Path::new(&path)))
-    })
-    .await
-    .ok()?
-    .ok()?;
-    Some((source, cursor))
 }
 
 impl PaneHost {
@@ -647,6 +647,7 @@ impl TerminalContinuation {
         hold: Option<&'a ActionHold>,
     ) -> NativeContinuationHost<'a> {
         NativeContinuationHost {
+            compact_claim: None,
             handoff_attempt: self.attempt.as_deref(),
             pool: &self.panes.pool,
             writer: route.coordinator(),

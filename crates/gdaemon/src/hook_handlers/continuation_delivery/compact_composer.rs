@@ -1,7 +1,11 @@
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::handoff_dispatch::DeliveryClaim;
+use gobby_sessions::tail_cursor::TailCursor;
+use gobby_sessions::transcript_service::HubTranscripts;
 use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
 use gobby_terminals::hold::HoldError;
 use gobby_terminals::write::verified_submit::{
@@ -9,14 +13,19 @@ use gobby_terminals::write::verified_submit::{
 };
 use gobby_terminals::write::{Delivery, Refusal};
 use gobby_terminals::write_api::{ActionHold, ActionHoldError, Route};
-use tokio::sync::Mutex;
+use gobby_workflows::event::SessionSource;
+use tokio::sync::{Mutex, watch};
 
+use super::compact_controls::open_compact_cursor;
 use super::{
     ComposerAttempt, ContinuationHost, InitialWipeCheck, NativeContinuationHost, PROOF_POLL,
     PROOF_WINDOW, PromptReceiptBook, Target, VerifiedLocalPane, WriteCheck, holds,
     wipe_still_allowed,
 };
-use crate::hook_handoff_delivery::command::{CompactComposer, Renewal, Submission};
+use crate::hook_handoff_delivery::command::{
+    CompactComposer, InterruptFailure, Renewal, Submission,
+};
+use crate::run_terminal::RunHost;
 
 pub(crate) struct NativeCompactComposer {
     pub pool: Arc<Pool>,
@@ -29,11 +38,18 @@ pub(crate) struct NativeCompactComposer {
     pub target: Target,
     pub request: VerifiedSubmitRequest,
     pub baseline: OnceLock<i64>,
+    pub claim: OnceLock<Arc<DeliveryClaim>>,
+    pub preparation_failure: OnceLock<InterruptFailure>,
+    pub transcript: Option<(HubTranscripts, PathBuf)>,
+    pub shutdown: watch::Receiver<bool>,
+    pub screen: Arc<dyn RunHost>,
+    pub compact_cursor: Arc<Mutex<Option<(&'static str, TailCursor)>>>,
 }
 
 impl NativeCompactComposer {
-    fn host(&self) -> NativeContinuationHost<'_> {
+    pub(super) fn host(&self) -> NativeContinuationHost<'_> {
         NativeContinuationHost {
+            compact_claim: self.claim.get().map(Arc::as_ref),
             handoff_attempt: None,
             pool: &self.pool,
             writer: self.route.coordinator(),
@@ -56,6 +72,10 @@ impl NativeCompactComposer {
 }
 
 impl CompactComposer for NativeCompactComposer {
+    fn bind_claim(&self, claim: Arc<DeliveryClaim>) {
+        let _ = self.claim.set(claim);
+    }
+
     fn renew(&self) -> BoxFut<'_, Renewal> {
         Box::pin(async {
             match self.hold.renew().await {
@@ -86,9 +106,22 @@ impl CompactComposer for NativeCompactComposer {
     }
 
     fn prepare<'a>(&'a self, command: &'a str) -> BoxFut<'a, bool> {
-        Box::pin(
-            async move { command == self.request.text && self.capture_ready(&self.host()).await },
-        )
+        Box::pin(async move {
+            if command != self.request.text {
+                return false;
+            }
+            match self.prepare_turn().await {
+                Ok(ready) => ready,
+                Err(failure) => {
+                    let _ = self.preparation_failure.set(failure);
+                    false
+                }
+            }
+        })
+    }
+
+    fn preparation_failure(&self) -> Option<InterruptFailure> {
+        self.preparation_failure.get().copied()
     }
 
     fn wipe(&self) -> BoxFut<'_, bool> {
@@ -150,8 +183,14 @@ impl CompactComposer for NativeCompactComposer {
                 observed,
                 receipt: None,
             };
-            if enter_only {
-                return match attempt
+            let droid = self.target.source == SessionSource::Droid;
+            if droid && self.droid_modal(&attempt).await != Some(false) {
+                return Submission::Refused;
+            }
+            let cursor = open_compact_cursor(self.target.source, self.transcript.clone()).await;
+            *self.compact_cursor.lock().await = cursor;
+            let submission = if enter_only {
+                match attempt
                     .lease
                     .composer_key(&self.request, ComposerKey::Enter, host.probe, &guard)
                     .await
@@ -161,25 +200,30 @@ impl CompactComposer for NativeCompactComposer {
                         Submission::Unconfirmed
                     }
                     _ => Submission::Refused,
-                };
-            }
-            let request = VerifiedSubmitRequest {
-                terminal_id: self.request.terminal_id,
-                action_key: self.request.action_key.clone(),
-                idempotency_key: self.request.idempotency_key.clone(),
-                text: command.to_owned(),
-            };
-            match attempt
-                .lease
-                .submit(request, host.probe, Some(&guard))
-                .await
-            {
-                Ok(VerifiedSubmitOutcome::Verified) => Submission::Submitted,
-                Ok(VerifiedSubmitOutcome::Unverified) | Err(Refusal::Write(_)) => {
-                    Submission::Unconfirmed
                 }
-                _ => Submission::Refused,
+            } else {
+                let request = VerifiedSubmitRequest {
+                    terminal_id: self.request.terminal_id,
+                    action_key: self.request.action_key.clone(),
+                    idempotency_key: self.request.idempotency_key.clone(),
+                    text: command.to_owned(),
+                };
+                match attempt
+                    .lease
+                    .submit(request, host.probe, Some(&guard))
+                    .await
+                {
+                    Ok(VerifiedSubmitOutcome::Verified) => Submission::Submitted,
+                    Ok(VerifiedSubmitOutcome::Unverified) | Err(Refusal::Write(_)) => {
+                        Submission::Unconfirmed
+                    }
+                    _ => Submission::Refused,
+                }
+            };
+            if droid && submission == Submission::Submitted {
+                return self.confirm_droid_modal(&attempt).await;
             }
+            submission
         })
     }
 }

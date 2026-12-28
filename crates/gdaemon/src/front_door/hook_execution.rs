@@ -131,21 +131,22 @@ pub(crate) fn registered_processor(
             .as_deref()
             .and_then(crate::hook_handoff_delivery::Owner::bind)
         {
-            extensions.insert(owner);
-        }
-        if let (Some(owner), Some(slot), Some(ledger)) = (
-            extensions.get::<crate::hook_handoff_delivery::Owner>(),
-            extensions.get::<std::sync::RwLock<Option<Arc<gobby_terminals::write_api::Route>>>>(),
-            extensions.get::<crate::wake_host::NativeComposerLedger>(),
-        ) {
+            let slot = extensions
+                .get::<std::sync::RwLock<Option<Arc<gobby_terminals::write_api::Route>>>>()
+                .ok_or("missing native handoff terminal route slot")?;
+            let ledger = extensions
+                .get::<crate::wake_host::NativeComposerLedger>()
+                .ok_or("missing native handoff composer ledger")?;
+            let owner = Arc::new(owner);
+            extensions.insert_shared(Arc::clone(&owner));
             extensions.insert(crate::hook_handoff_delivery::ProductionHandoff::new(
                 owner,
                 Arc::clone(pool),
                 handles.hub,
-                slot,
-                ledger,
+                (slot, ledger),
                 Arc::clone(&handles.transcripts),
                 handles.config.clone(),
+                &handles.home,
             ));
         }
         let lanes = build_lanes(

@@ -29,6 +29,8 @@ use super::session_start::terminal_owner::{
 };
 
 mod compact_composer;
+mod compact_controls;
+pub(crate) use compact_controls::open_compact_cursor;
 mod receipt_book;
 mod recovered_pane;
 
@@ -221,6 +223,7 @@ impl PromptReceiptPublisher for NativePromptPublisher<'_> {
 /// The writer's runtime must record writes and host input in this same ledger
 /// before the next guard check.
 pub struct NativeContinuationHost<'a> {
+    pub compact_claim: Option<&'a gobby_sessions::handoff_dispatch::DeliveryClaim>,
     pub handoff_attempt: Option<&'a str>,
     pub pool: &'a Pool,
     pub writer: &'a Coordinator,
@@ -276,6 +279,12 @@ impl NativeContinuationHost<'_> {
 
     async fn bound_turn(&self, target: &Target, terminal: &Terminal) -> Effect<Option<TurnState>> {
         if !self.binding_matches(target, terminal).await {
+            return Ok(None);
+        }
+        if let Some(claim) = self.compact_claim
+            && (claim.session_id != target.session_id
+                || !claim.is_current(self.pool).await.unwrap_or(false))
+        {
             return Ok(None);
         }
         if let Some(expected) = self.handoff_attempt
@@ -390,7 +399,8 @@ impl ComposerAttempt for NativeAttempt<'_> {
             };
             self.same_pane(&current)
                 && matches!(self.host.bound_turn(self.target, &current).await,
-                    Ok(Some(turn)) if turn.writable() && Some(turn.generation) == self.baseline)
+                    Ok(Some(turn)) if turn.writable() && Some(turn.generation) == self.baseline
+                        && (self.host.compact_claim.is_none() || turn.status != "active"))
         })
     }
 

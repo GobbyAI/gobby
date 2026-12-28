@@ -1310,6 +1310,7 @@ fn run_native_held_by(
             _ => None,
         };
         let delivery = ContinuationDelivery::new(NativeContinuationHost {
+            compact_claim: None,
             handoff_attempt: None,
             pool: &pool,
             writer: &writer,
