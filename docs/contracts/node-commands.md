@@ -110,16 +110,14 @@ Routing also reuses `node_offline`.
 
 These stay with the flows that produce them. They are not node-command
 frames. `machine_cap_reached` is section 2.5's per-machine
-`max_active_agents` ceiling. `remote_loopback_endpoint` refuses, with
-`stage` `"none"` and before any row, a remote spawn whose resolved generation
-endpoint is loopback: a loopback `api_base` names a different server on each
-machine. A non-loopback endpoint reaches the node unchanged.
+`max_active_agents` ceiling. A generation endpoint is no reason for a refusal
+here: its `api_base` reaches the node unchanged, and a loopback one means the
+machine the agent runs on.
 
 | Code |
 | --- |
 | `not_stopped` |
 | `spawn_in_doubt` |
-| `remote_loopback_endpoint` |
 | `machine_cap_reached` |
 
 ### Hub route codes
@@ -770,8 +768,8 @@ Each `SpawnRequest` field (`src/gobby/agents/spawn_models.py`) that the
 - `placement_releaser`: a hub-side callable that frees the terminal placement;
   the node never receives it.
 - `claimed_session_id`, `machine_id`, `is_local`: run-row attributes the hub
-  records. A loopback endpoint is refused with `remote_loopback_endpoint`,
-  and node bodies name no machine.
+  records. `is_local` also marks a run on a loopback endpoint of its node.
+  Node bodies name no machine.
 - `requested_reasoning_effort`, `reasoning_required`, `reasoning_status`,
   `reasoning_message`: the hub resolves reasoning and records it; the node
   gets the effective effort as `reasoning_effort`.
