@@ -21,7 +21,7 @@ use gobby_comms::runtime::{ActiveChannels, AdapterFactory, ChannelRuntime, Retry
 use gobby_comms::store::StoreError;
 use gobby_core::admission::Admission;
 use gobby_core::mcp::ToolRegistry;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, PooledClient};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::comms_activation::channel_owner::{
     CHANNEL_CONFIG_LOCK, NativeChannelParts, NativeChannels,
@@ -532,7 +532,7 @@ impl ChannelRig {
     }
 
     /// Holds the shared lock of every channel change until the client commits.
-    pub(super) async fn hold_changes(&self) -> Result<deadpool_postgres::Client> {
+    pub(super) async fn hold_changes(&self) -> Result<PooledClient> {
         let holder = self.pool.get().await?;
         holder
             .batch_execute(&format!(
