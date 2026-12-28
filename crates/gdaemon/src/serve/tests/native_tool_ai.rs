@@ -287,8 +287,8 @@ async fn seed_merge(
         &[&session, &session.to_string(), &machine, &project],
     ).await?;
     client.execute(
-        "INSERT INTO worktrees (id, project_id, machine_id, worktree_path, branch_name, base_branch) VALUES ($1, $2, $3, $4, 'main', 'main')",
-        &[&worktree, &project, &machine, &root],
+        "INSERT INTO worktrees (id, project_id, machine_id, worktree_path, branch_name, base_branch, agent_session_id, status) VALUES ($1, $2, $3, $4, 'main', 'main', $5, 'active')",
+        &[&worktree, &project, &machine, &root, &session],
     ).await?;
     client.execute("INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'fixture')", &[&token]).await?;
     let state = json!({
