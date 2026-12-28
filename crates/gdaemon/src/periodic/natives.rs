@@ -8,6 +8,7 @@ mod hook_retention;
 mod hourly_isolation;
 mod memory_background;
 mod model_metadata;
+mod oauth_keepalive;
 mod observability;
 mod pipeline_maintenance;
 mod provider_capabilities;
@@ -440,6 +441,7 @@ impl NativeStep for CompactWorkflowPrune {
 /// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
     crate::nodes::remote_reconcile_job::ENTRY,
+    oauth_keepalive::ENTRY,
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
     observability::TOOL_CLEANUP,
     observability::ARCHIVE,
