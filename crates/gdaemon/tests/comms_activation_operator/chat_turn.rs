@@ -26,7 +26,7 @@ use gobby_daemon::comms_activation::chat_transport::GROUP_ERROR;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Duration, Instant, timeout};
 use uuid::Uuid;
 
 use super::approvals::chatting_with;
@@ -38,6 +38,7 @@ use super::{WAIT, deliver_telegram_update, telegram_channel};
 const MEMBER: i64 = 4999;
 const GROUP: i64 = -1_004_200;
 const TOPIC: i64 = 7;
+const SLOW_STOP: Duration = Duration::from_secs(4);
 const NO_AGENT: &str =
     "Configure responder.agent with an enabled agent definition before sending messages.";
 
@@ -65,6 +66,8 @@ struct Host {
     started: Notify,
     finish: Notify,
     refuses_end: AtomicBool,
+    /// Whether a dropped waiting turn needs `SLOW_STOP` to end.
+    stops_slowly: AtomicBool,
     /// How many running turns a later one interrupted.
     superseded: AtomicUsize,
     /// Whether anyone answered an approval, a plan or a question.
@@ -92,6 +95,9 @@ struct Waiting<'a>(&'a Host, &'a str);
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
+        if self.0.stops_slowly.load(Ordering::SeqCst) {
+            std::thread::sleep(SLOW_STOP);
+        }
         self.0.stopped.lock().unwrap().push(self.1.to_owned());
     }
 }
@@ -245,6 +251,10 @@ impl Chat {
     }
 
     async fn with_candidates(candidates: Value) -> Result<Self> {
+        Self::with_setting("chat.candidates", candidates).await
+    }
+
+    async fn with_setting(key: &str, value: Value) -> Result<Self> {
         let native = Native::new().await?;
         // Only a daemon with its lease stores a chat.
         native.lease(1).await?;
@@ -261,7 +271,7 @@ impl Chat {
             ..Host::default()
         });
         let comms = Arc::new(Comms::default());
-        let values = Map::from_iter([("chat.candidates".into(), candidates)]);
+        let values = Map::from_iter([(key.into(), value)]);
         let (_, config) = config_channel(ConfigEpoch {
             revision: 1,
             active_values: Arc::new(values),
@@ -483,6 +493,26 @@ async fn stop_and_status_answer_for_the_running_turn() -> Result<()> {
     let unnamed = none.backend.status(message(sender, "/status", &helper()));
     let expected = "Responder idle. Provider: claude. Model: provider default.";
     assert_eq!(unnamed.await?.as_deref(), Some(expected));
+    Ok(())
+}
+
+/// `SLOW_STOP` blocks its thread, so the turn needs another one than the command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_waits_for_a_stopped_turn_as_long_as_configured() -> Result<()> {
+    const KEY: &str = "communications.chat_stop_timeout_seconds";
+    let slow = "The active turn has not stopped yet. Please try again.";
+    for (seconds, reply) in [(1, slow), (30, "Stopped the active turn.")] {
+        let chat = Chat::with_setting(KEY, json!(seconds)).await?;
+        let sender = Uuid::new_v4();
+        let turn = chat.waiting(sender).await?;
+        chat.host.stops_slowly.store(true, Ordering::SeqCst);
+        let stop = chat
+            .backend
+            .stop_turn(message(sender, "/stop", &helper()))
+            .await?;
+        assert_eq!(stop.as_deref(), Some(reply), "{seconds}");
+        ended(turn).await?;
+    }
     Ok(())
 }
 
