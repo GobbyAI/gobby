@@ -1009,7 +1009,10 @@ fn native_session_end_stops_when_the_session_leaves_the_admitted_project() -> Re
         .build()?;
     match runtime.block_on(door.execute(managed_end(&hub).admitted())) {
         Err(AdapterExecutionError::Unavailable { message }) => {
-            assert_eq!(message, "seam unavailable: the SessionEnd commit is unbound");
+            assert_eq!(
+                message,
+                "seam unavailable: the SessionEnd commit is unbound"
+            );
         }
         other => anyhow::bail!("expected the moved end to be refused at commit: {other:?}"),
     }
