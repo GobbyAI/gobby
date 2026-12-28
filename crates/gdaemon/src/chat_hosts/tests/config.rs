@@ -7,9 +7,12 @@ use gobby_chat::ws_config::{
 };
 use gobby_core::admission::{Caller, Confinement};
 use gobby_core::route_family::BoxFut;
+use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
 use gobby_terminals::leases::Registry;
 use gobby_terminals::repository::Terminal;
-use gobby_terminals::write::{Coordinator, Delivery, Kind, Runtime, Runtimes, Step, WriteFailure};
+use gobby_terminals::write::{
+    Coordinator, Delivery, Kind, Origin, Runtime, Runtimes, Step, WriteFailure,
+};
 use serde_json::{Value, json};
 
 use super::*;
@@ -27,10 +30,18 @@ impl TerminalRoute for UnpublishedRoute {
 }
 
 fn ports(pool: Arc<Pool>, route: Arc<dyn TerminalRoute>) -> ConfigPorts {
+    ports_with_composer(pool, route, None)
+}
+
+fn ports_with_composer(
+    pool: Arc<Pool>,
+    route: Arc<dyn TerminalRoute>,
+    composer: Option<Arc<tokio::sync::Mutex<ComposerLedger>>>,
+) -> ConfigPorts {
     let hosts = Arc::new(ChatHosts::new(Arc::new(super::stored::unpublished(
         Arc::clone(&pool),
     ))));
-    ConfigPorts::new(pool, MACHINE, hosts, route, Arc::new(|_| {}))
+    ConfigPorts::new(pool, MACHINE, hosts, route, Arc::new(|_| {}), composer)
 }
 
 fn project_caller(project: Uuid) -> Caller {
@@ -456,6 +467,31 @@ impl Runtime for PersonaPane {
             })
         })
     }
+
+    fn write_with_composer<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        composer: Option<Arc<tokio::sync::Mutex<ComposerLedger>>>,
+    ) -> BoxFut<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async move {
+            if let Some(composer) = composer
+                && step.payload.ends_with("fixture-unconfirmed")
+            {
+                // The text arrived but the submit has no delivery receipt.
+                let mut typed = step.clone();
+                typed.submit = false;
+                let _ = composer.lock().await.observe_write(
+                    &terminal.id.to_string(),
+                    Origin::Automatic,
+                    &typed,
+                    true,
+                    0.0,
+                );
+            }
+            self.write(terminal, step).await
+        })
+    }
 }
 
 #[test]
@@ -473,12 +509,18 @@ fn config_persona_reports_published_terminal_delivery() -> Result<()> {
                 native: Some(runtime),
             },
         ));
-        let port = ports(
+        let composer = Arc::new(tokio::sync::Mutex::new(ComposerLedger::default()));
+        composer
+            .lock()
+            .await
+            .record_spawn(&terminal.to_string(), "fixture-epoch");
+        let port = ports_with_composer(
             pool,
             Arc::new(PublishedRoute(ResolvedRoute {
                 coordinator,
                 leases,
             })),
+            Some(Arc::clone(&composer)),
         );
         let caller = project_caller(PROJECT);
         let session = TERMINAL.to_string();
@@ -503,6 +545,14 @@ fn config_persona_reports_published_terminal_delivery() -> Result<()> {
             port.dispatch_persona(&caller, &session, &terminal, "fixture-unconfirmed")
                 .await,
             PersonaDelivery::Unconfirmed,
+        );
+        assert_eq!(
+            composer.lock().await.read_for_delivery(&terminal),
+            ComposerRead::Held {
+                text: Some("/gobby persona fixture-unconfirmed".into()),
+                unsubmitted: true,
+            },
+            "an unconfirmed persona submit leaves its text held in the shared ledger"
         );
         let writes = pane.0.lock().unwrap();
         assert_eq!(writes.len(), 2);

@@ -1050,22 +1050,26 @@ async fn native_chat_start_publishes_one_runtime_for_websocket_and_hold_lookup()
     let machine = inputs.hub;
     fs::write(home.path().join("machine_id"), machine.to_string())?;
     let mut extensions = Extensions::default();
-    let door =
-        hook_extensions_for_backend(inputs, &mut extensions, None, RouteBackend::Native).await;
-    let lifecycle: Arc<dyn LifecyclePort> = Arc::new(DoorLifecycle::new(
-        door.lifecycle_execution(),
+    extensions.insert(TranscriptHost::new(
         Arc::clone(&pool),
-        machine,
+        home.path().to_owned(),
     ));
-    extensions.insert(lifecycle);
+    extensions.insert(NativeToolsSlot::default());
+    extensions.insert(gateway_slot::GatewaySlot::default());
+    extensions.insert(BroadcastBroker::default());
     let parts = serve_parts(home.path(), &pool, extensions);
     let entries = [ActivationEntry {
         family: &gobby_chat::CHAT,
         backend: RouteBackend::Native,
     }];
     let parts = crate::serve::start::install_mcp_runtime(parts, &entries).await;
-    door.shutdown(AUDIT_DRAIN_BOUND).await;
     let ctx = FamilyContext::new(parts);
+    let served = bind(&ctx).context("native hook door must be bound first")?;
+    shutdown(Some(served)).await;
+    ensure!(
+        ctx.extension::<Arc<dyn LifecyclePort>>().is_some(),
+        "the hook door must provide the lifecycle port"
+    );
     let runtime = ctx
         .extension::<ChatRuntime>()
         .context("native chat startup must publish the WebSocket runtime")?;

@@ -14,6 +14,8 @@ use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::mutate::{SessionLock, StatusSink, allocate_sequence, update_status_in};
 use gobby_sessions::register::web_chat_bootstrap_id;
 use gobby_templates::{Definition, resolve_definition};
+use gobby_terminals::composer_ledger::ComposerLedger;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::context_route::ChatOwner;
@@ -36,6 +38,7 @@ impl ConfigPorts {
         hosts: Arc<ChatHosts>,
         terminal: Arc<dyn TerminalRoute>,
         status: StatusSink,
+        _composer: Option<Arc<Mutex<ComposerLedger>>>,
     ) -> Self {
         Self {
             pool,

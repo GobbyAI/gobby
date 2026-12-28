@@ -540,6 +540,53 @@ fn serial_db_continue_releases_local_terminal_before_converting_its_identity() -
 }
 
 #[test]
+fn serial_db_continue_requires_the_lease_that_released_the_terminal() -> Result<()> {
+    run(async |f| {
+        let caller = confined();
+        let source = SOURCE.to_string();
+        let project = PROJECT.to_string();
+        *f.terminal.release.lock().expect("release script") = Release::Confirmed;
+        result(f.observe.release_source(&caller, &source).await)?;
+
+        let client = f.pool.get().await?;
+        client
+            .execute(
+                "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                &[&DEPLOYMENT],
+            )
+            .await?;
+        drop(client);
+        f.pool
+            .rebind_fence(gobby_core::write_fence::WriteFence::new(DEPLOYMENT, 2));
+
+        let old_release = continuation(&source, &project, &source, Some(&source));
+        assert!(
+            f.observe
+                .continue_session(&caller, old_release)
+                .await
+                .is_err(),
+            "a release from the previous epoch cannot convert the terminal"
+        );
+        let client = f.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT session_type, terminal_context FROM sessions WHERE id = $1",
+                &[&SOURCE],
+            )
+            .await?;
+        assert_eq!(row.get::<_, String>(0), "terminal");
+        assert_eq!(row.get::<_, Value>(1), json!({"parent_pid":1234}));
+        drop(client);
+        result(f.observe.release_source(&caller, &source).await)?;
+        let retried = continuation(&source, &project, &source, Some(&source));
+        let continued = result(f.observe.continue_session(&caller, retried).await)?;
+        assert_eq!(continued.session_id, source);
+        assert_eq!(f.terminal.releases.load(Ordering::SeqCst), 2);
+        Ok(())
+    })
+}
+
+#[test]
 fn serial_db_continue_keeps_eligible_destination_or_creates_one_linked_child() -> Result<()> {
     run(async |f| {
         let caller = confined();
