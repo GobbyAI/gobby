@@ -1,14 +1,32 @@
 //! Dormant fill of one project's cached external tools into the tool vectors.
 
 #[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, MutexGuard},
+};
 
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use gobby_core::{
-    embedding_generation::EmbeddingServingSlot, family::ConfigEpochPublisher, postgres_pool::Pool,
+    config::QdrantConfig,
+    embedding_generation::{EmbeddingServingSlot, ProjectionSourceKind, ServingGeneration},
+    family::ConfigEpochPublisher,
+    postgres_pool::Pool,
+    qdrant::{self, QdrantError, SearchRequest},
 };
 use gobby_runtime::active_credentials::ActiveCredentials;
+use serde_json::json;
 use uuid::Uuid;
+
+use super::{
+    production::active_qdrant,
+    tool_writer::{TOOL_COLLECTION, WriteError, write_cached_tool},
+};
+use crate::mcp::registry;
 
 /// What a search finds before it asks for ranked tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,13 +66,39 @@ pub(in crate::serve) enum FillError {
     Switching,
 }
 
+type FillResult = Result<FillStats, FillError>;
+type RunningFills = HashMap<Uuid, Shared<BoxFuture<'static, FillResult>>>;
+
 pub(in crate::serve) struct ToolEmbeddingFill {
     pool: Arc<Pool>,
     slot: Arc<EmbeddingServingSlot>,
     config: Arc<ConfigEpochPublisher>,
     credentials: Option<Arc<ActiveCredentials>>,
+    running: Mutex<RunningFills>,
+    /// Each write holds a fence connection, so all fills together write one tool at a time.
+    write: tokio::sync::Mutex<()>,
     #[cfg(test)]
     pub(in crate::serve) write_attempts: AtomicUsize,
+}
+
+struct CachedTool {
+    id: Uuid,
+    name: String,
+    server: String,
+    server_id: Uuid,
+    project: Uuid,
+}
+
+/// Lets the next caller start a new fill, also after a panic in this one.
+struct RunningFill {
+    owner: Arc<ToolEmbeddingFill>,
+    project: Uuid,
+}
+
+impl Drop for RunningFill {
+    fn drop(&mut self) {
+        self.owner.running().remove(&self.project);
+    }
 }
 
 impl ToolEmbeddingFill {
@@ -69,21 +113,202 @@ impl ToolEmbeddingFill {
             slot,
             config,
             credentials,
+            running: Mutex::default(),
+            write: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             write_attempts: AtomicUsize::new(0),
         }
     }
 
     /// Write every cached external tool the project sees, or join its running fill.
-    pub(in crate::serve) async fn fill(
-        self: &Arc<Self>,
-        _project: Uuid,
-    ) -> Result<FillStats, FillError> {
-        Err(FillError::Unavailable)
+    pub(in crate::serve) async fn fill(self: &Arc<Self>, project: Uuid) -> FillResult {
+        self.join(project).await
     }
 
     /// Answer without waiting for a fill, and start one for tools without points.
-    pub(in crate::serve) async fn for_search(self: &Arc<Self>, _project: Uuid) -> SearchState {
-        SearchState::Unavailable
+    pub(in crate::serve) async fn for_search(self: &Arc<Self>, project: Uuid) -> SearchState {
+        let Ok(tools) = self.visible_tools(project).await else {
+            return SearchState::Unavailable;
+        };
+        if tools.is_empty() {
+            return SearchState::NoTools;
+        }
+        match self.has_points(&tools).await {
+            Ok(true) => SearchState::Present,
+            Ok(false) => {
+                drop(self.join(project));
+                SearchState::Generating
+            }
+            Err(_) => SearchState::Unavailable,
+        }
+    }
+
+    fn running(&self) -> MutexGuard<'_, RunningFills> {
+        self.running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The fill has its own task, so no caller that leaves can end it.
+    fn join(self: &Arc<Self>, project: Uuid) -> Shared<BoxFuture<'static, FillResult>> {
+        self.running()
+            .entry(project)
+            .or_insert_with(|| {
+                let running = RunningFill {
+                    owner: Arc::clone(self),
+                    project,
+                };
+                let task = tokio::spawn(async move { running.owner.run(project).await });
+                async move { task.await.unwrap_or(Err(FillError::Unavailable)) }
+                    .boxed()
+                    .shared()
+            })
+            .clone()
+    }
+
+    async fn run(&self, project: Uuid) -> FillResult {
+        let tools = self.visible_tools(project).await?;
+        let mut stats = FillStats::default();
+        if tools.is_empty() {
+            return Ok(stats);
+        }
+        // An unreachable vector service ends the fill before the first embedding.
+        self.has_points(&tools).await?;
+        for tool in tools {
+            let _write = self.write.lock().await;
+            // A daemon stop retires the slot, which ends the fill here.
+            let (serving, qdrant) = self.services().await?;
+            #[cfg(test)]
+            self.write_attempts.fetch_add(1, Ordering::Relaxed);
+            let written = write_cached_tool(
+                Arc::clone(&self.pool),
+                Arc::clone(&serving),
+                qdrant,
+                tool.project,
+                tool.id,
+            )
+            .await;
+            let server = stats.by_server.entry(tool.server.clone()).or_default();
+            let Err(error) = written else {
+                stats.embedded += 1;
+                server.embedded += 1;
+                continue;
+            };
+            match error.downcast_ref::<WriteError>() {
+                Some(WriteError::IncompatibleStaging) => return Err(FillError::Switching),
+                Some(WriteError::ToolUnavailable) => {
+                    stats.skipped += 1;
+                    server.skipped += 1;
+                }
+                _ if serving.lease.assert_serving().is_err() => {
+                    return Err(FillError::Unavailable);
+                }
+                _ => {
+                    stats.failed += 1;
+                    server.failed += 1;
+                    stats
+                        .errors
+                        .push(format!("{}/{}: {error}", tool.server, tool.name));
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    async fn visible_tools(&self, project: Uuid) -> Result<Vec<CachedTool>, FillError> {
+        let servers: HashMap<_, _> = registry::list_runtime(&self.pool, project, false)
+            .await
+            .map_err(|_| FillError::Unavailable)?
+            .into_iter()
+            .map(|server| (server.id, server))
+            .collect();
+        let ids: Vec<_> = servers.keys().copied().collect();
+        let rows = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| FillError::Unavailable)?
+            .query(
+                "SELECT id, name, mcp_server_id FROM tools
+                  WHERE mcp_server_id = ANY($1) ORDER BY mcp_server_id, name",
+                &[&ids],
+            )
+            .await
+            .map_err(|_| FillError::Unavailable)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let server_id: Uuid = row.get("mcp_server_id");
+                let server = &servers[&server_id];
+                CachedTool {
+                    id: row.get("id"),
+                    name: row.get("name"),
+                    server: server.name.clone(),
+                    server_id,
+                    project: server.project_id,
+                }
+            })
+            .collect())
+    }
+
+    /// The serving generation and the vector service of the same configuration epoch.
+    async fn services(&self) -> Result<(Arc<ServingGeneration>, QdrantConfig), FillError> {
+        // `current` answers only while the lease serves.
+        let serving = self.slot.current().ok_or(FillError::Unavailable)?;
+        let epoch = self.config.current();
+        if epoch.revision != serving.binding.revision {
+            return Err(FillError::Unavailable);
+        }
+        let qdrant = active_qdrant(&epoch, self.credentials.as_deref())
+            .await
+            .map_err(|_| FillError::Unavailable)?;
+        Ok((serving, qdrant))
+    }
+
+    /// Whether every project that owns one of these tools has a point for its servers.
+    /// Points of a global server must not stand in for the project's own ones.
+    async fn has_points(&self, tools: &[CachedTool]) -> Result<bool, FillError> {
+        let (serving, qdrant) = self.services().await?;
+        let collection = serving
+            .binding
+            .collection(ProjectionSourceKind::Tool, TOOL_COLLECTION)
+            .map_err(|_| FillError::Unavailable)?
+            .to_owned();
+        let dimension = serving.binding.dim as usize;
+        let mut owners: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+        for tool in tools {
+            owners.entry(tool.project).or_default().push(tool.server_id);
+        }
+        tokio::task::spawn_blocking(move || {
+            for (project, mut servers) in owners {
+                servers.dedup();
+                let request = SearchRequest {
+                    vector: vec![1.0; dimension],
+                    limit: 1,
+                    filter: Some(json!({"must": [
+                        {"key": "project_id", "match": {"value": project}},
+                        {"key": "server_id", "match": {"any": servers}},
+                    ]})),
+                };
+                match qdrant::search(&qdrant, &collection, request) {
+                    Ok(hits) if hits.is_empty() => return Ok(false),
+                    Ok(_) => {}
+                    // No collection yet: the first write creates it.
+                    Err(error)
+                        if matches!(
+                            error.downcast_ref::<QdrantError>(),
+                            Some(QdrantError::HttpStatus { status, .. })
+                                if status.as_u16() == 404
+                        ) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(_) => return Err(FillError::Unavailable),
+                }
+            }
+            Ok(true)
+        })
+        .await
+        .map_err(|_| FillError::Unavailable)?
     }
 }

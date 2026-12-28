@@ -18,11 +18,11 @@ use uuid::Uuid;
 
 use super::tool_rebuild::ToolProjection;
 
-const TOOL_COLLECTION: &str = "tool_embeddings";
+pub(super) const TOOL_COLLECTION: &str = "tool_embeddings";
 const SWITCH_JOURNAL: &str = "ai.embeddings.switch_run";
 
 #[derive(Debug, thiserror::Error)]
-enum WriteError {
+pub(super) enum WriteError {
     #[error("cached tool is unavailable in the requested project")]
     ToolUnavailable,
     #[error("tool projection project admission failed")]
