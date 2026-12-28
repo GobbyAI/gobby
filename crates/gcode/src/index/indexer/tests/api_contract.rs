@@ -302,7 +302,7 @@ fn refresh_project_stats_counts_selected_file_versions_without_reading_symbols()
         (&machine_id, &empty, api::IndexWriteMode::Primary),
         (&other_machine_id, &before, api::IndexWriteMode::Overlay),
     ] {
-        api::upsert_file_state(&mut conn, machine, file, root.path(), mode)
+        api::file_state::upsert_file_state(&mut conn, machine, file, root.path(), mode)
             .expect("select an indexed file version for this machine");
     }
 
