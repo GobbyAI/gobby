@@ -20,7 +20,7 @@ use gobby_core::family::websocket::{
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
-use tower::Service;
+use tower_service::Service;
 
 use super::super::stored::StoredPorts;
 use super::*;
