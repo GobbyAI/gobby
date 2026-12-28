@@ -24,7 +24,7 @@ use crate::node_commands::{
 };
 use crate::nodes::{HubNodes, internal_api};
 
-/// The terminal tools' worker effects, each invoke held to `invoke_budget`.
+/// Terminal tool effects. Worker invocations are held to `invoke_budget`.
 pub(crate) struct TerminalToolEffects<C> {
     pub ops: WorkerOps<C>,
     pub invoke_budget: Duration,
@@ -38,6 +38,18 @@ pub(crate) struct Capture {
     pub truncated: bool,
     pub dropped_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
+}
+
+#[cfg(unix)]
+impl From<gobby_terminals::control::Snapshot> for Capture {
+    fn from(snapshot: gobby_terminals::control::Snapshot) -> Self {
+        Self {
+            text: snapshot.text,
+            truncated: snapshot.truncated,
+            dropped_bytes: snapshot.dropped_bytes,
+            total_bytes: snapshot.total_bytes,
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -88,11 +100,33 @@ impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
         terminal_id: Uuid,
         lines: i64,
     ) -> Result<Option<Capture>, OpError> {
+        #[cfg(unix)]
+        if let Some(gate) = &self.native_gate {
+            return gate
+                .capture_from_host(terminal_id, None, lines)
+                .await
+                .map(|snapshot| snapshot.map(Capture::from));
+        }
         self.decode(
             "capture_terminal",
             json!({"terminal_id": terminal_id, "lines": lines}),
         )
         .await
+    }
+
+    pub(crate) async fn capture_bound_terminal(
+        &self,
+        terminal: &Terminal,
+        lines: i64,
+    ) -> Result<Option<Capture>, OpError> {
+        #[cfg(unix)]
+        if let Some(gate) = &self.native_gate {
+            return gate
+                .capture_from_host(terminal.id, Some(terminal), lines)
+                .await
+                .map(|snapshot| snapshot.map(Capture::from));
+        }
+        self.capture_terminal(terminal.id, lines).await
     }
 
     pub(crate) async fn send_keys_target_refusal(
@@ -122,9 +156,22 @@ impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
 
     pub(crate) async fn terminate_terminal(
         &self,
-        terminal_id: Uuid,
+        terminal: &Terminal,
     ) -> Result<Termination, OpError> {
-        self.decode("terminate_terminal", json!({"terminal_id": terminal_id}))
+        #[cfg(unix)]
+        if let Some(gate) = &self.native_gate {
+            if self.ops.lease_lost() {
+                return Err(OpError::NotServing);
+            }
+            return gate
+                .terminate_on_host(terminal)
+                .await
+                .map(|killed| Termination {
+                    killed,
+                    error: None,
+                });
+        }
+        self.decode("terminate_terminal", json!({"terminal_id": terminal.id}))
             .await
     }
 }
