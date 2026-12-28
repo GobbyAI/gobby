@@ -148,6 +148,31 @@ pub async fn mark_exited_in(
         == 1)
 }
 
+/// Record the prepared process of the launch attempt `attempt` while its row is pending.
+/// Returns `true` if the terminal row changed.
+pub(crate) async fn record_process_in(
+    tx: &Transaction<'_>,
+    attempt: &Terminal,
+    process: &Value,
+) -> Result<bool, RepositoryError> {
+    Ok(tx
+        .execute(
+            "UPDATE terminals SET process=$2::text::jsonb, updated_at=now()
+             WHERE id=$1::text::uuid AND state='pending' AND backend='native'
+             AND attempt_generation=$3 AND attempt_started_at=$4::text::timestamptz
+             AND spawn_key IS NOT DISTINCT FROM $5",
+            &[
+                &attempt.id.to_string(),
+                &process.to_string(),
+                &attempt.attempt_generation,
+                &attempt.attempt_started_at.to_rfc3339(),
+                &attempt.spawn_key,
+            ],
+        )
+        .await?
+        == 1)
+}
+
 /// Promote a pending terminal to live with its native identity in the caller's transaction,
 /// as `promote_to_live` does in `src/gobby/storage/terminal_settlement.py`. The locator holds
 /// only `host_terminal_id`. Returns `true` if the terminal row changed.

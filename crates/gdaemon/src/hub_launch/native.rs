@@ -5,10 +5,15 @@ use std::collections::BTreeMap;
 
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::local_spawn::{LocalSpawn, SpawnOutcome, ThemeSource};
-use tokio::time::Instant;
+use serde_json::{Map, Value};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use super::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
+use super::HubLaunchReply;
+use super::composition::{
+    AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
+};
+use crate::nodes::agents::provider_env::native_env_policy;
 
 /// Runs one launch to its end on the native terminal host.
 pub trait NativeRuntime: Send + Sync {
@@ -24,14 +29,106 @@ pub struct Surroundings<'a> {
 
 /// Launches once, with the same receipt as [`super::composition::dispatch_launch`].
 pub async fn launch_natively(
-    _runtime: &dyn NativeRuntime,
-    _hub_machine: Uuid,
+    runtime: &dyn NativeRuntime,
+    hub_machine: Uuid,
     launch: AdmittedLaunch<'_>,
-    _surroundings: Surroundings<'_>,
-    _deadline: Instant,
+    surroundings: Surroundings<'_>,
+    deadline: Instant,
 ) -> LaunchReceipt {
-    LaunchReceipt {
-        identity: launch.identity,
-        outcome: LaunchOutcome::NotDispatched,
+    let AdmittedLaunch { identity, route } = launch;
+    let outcome = match local_spawn(&identity, route, hub_machine, surroundings) {
+        Some(spawn) if Instant::now() < deadline => {
+            let terminal_id = spawn.terminal_id;
+            match timeout_at(deadline, runtime.launch(spawn)).await {
+                Ok(outcome) => answer(&identity, terminal_id, outcome),
+                Err(_) => LaunchOutcome::InDoubt,
+            }
+        }
+        _ => LaunchOutcome::NotDispatched,
+    };
+    LaunchReceipt { identity, outcome }
+}
+
+/// The process of a launch for this machine; `None` if the request is not the admitted one.
+fn local_spawn(
+    identity: &LaunchIdentity,
+    route: LaunchRoute<'_>,
+    hub_machine: Uuid,
+    surroundings: Surroundings<'_>,
+) -> Option<LocalSpawn> {
+    let LaunchRoute::Hub(request) = route else {
+        return None;
+    };
+    let admitted = identity.machine_id == hub_machine
+        && request.machine_id == hub_machine.to_string()
+        && identity.matches_payload(
+            request.project_id,
+            request.agent_run_id,
+            request.child_session_id,
+            Some(request.parent_session_id),
+            request.retry_terminal_id,
+        )
+        && request
+            .argv
+            .first()
+            .is_some_and(|program| !program.is_empty());
+    if !admitted {
+        return None;
     }
+    let policy = native_env_policy(request.auth_cli, request.env.clone(), surroundings.ambient);
+    let mut argv = policy.argv_prefix;
+    argv.extend_from_slice(request.argv);
+    Some(LocalSpawn {
+        terminal_id: identity.terminal_id?,
+        argv,
+        cwd: request.cwd.to_owned(),
+        env: policy.env,
+        clear_env: true,
+        cols: 80,
+        rows: 24,
+        theme_from: surroundings.theme_from,
+    })
+}
+
+fn answer(identity: &LaunchIdentity, terminal_id: Uuid, outcome: SpawnOutcome) -> LaunchOutcome {
+    let mut reply = HubLaunchReply {
+        success: false,
+        run_id: identity.run_id.to_string(),
+        child_session_id: Some(identity.child_session_id.to_string()),
+        status: "failed".into(),
+        pid: None,
+        backend: None,
+        error: None,
+        error_detail: None,
+        message: None,
+        codex_session_id: None,
+        terminal_id: Some(terminal_id.to_string()),
+        locator: None,
+        retryable_infrastructure: false,
+        prior_attempt: None,
+    };
+    match outcome {
+        SpawnOutcome::Live {
+            host_terminal_id,
+            host_epoch,
+            pid,
+        } => {
+            reply.success = true;
+            // The run becomes active when its caller settles the start.
+            reply.status = "pending".into();
+            reply.pid = Some(pid);
+            reply.backend = Some("native".into());
+            reply.locator = Some(Map::from_iter([
+                ("backend".to_owned(), Value::from("native")),
+                ("frame_host_epoch".to_owned(), Value::from(host_epoch)),
+                ("host_terminal_id".to_owned(), Value::from(host_terminal_id)),
+            ]));
+        }
+        SpawnOutcome::Refused(reason) => reply.error = Some(reason),
+        SpawnOutcome::InDoubt(reason) => {
+            tracing::warn!(target: "gobby.daemon", %terminal_id, "a native launch is in doubt: {reason}");
+            return LaunchOutcome::InDoubt;
+        }
+    }
+    LaunchOutcome::HubReply(Box::new(reply))
 }

@@ -69,8 +69,8 @@ pub mod progress;
 pub mod readiness;
 pub mod sequence;
 #[cfg_attr(
-    not(all(test, any(unix, windows))),
-    expect(dead_code, reason = "dormant until joint workspace activation")
+    not(any(unix, all(test, windows))),
+    expect(dead_code, reason = "only a Unix terminal host has claims to restore")
 )]
 pub(crate) mod workspace_occupancy;
 

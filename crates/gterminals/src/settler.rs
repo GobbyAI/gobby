@@ -239,8 +239,9 @@ impl<E: HostEffects> Settler<E> {
             ..
         } = &event.kind
             && let Ok(id) = Uuid::parse_str(terminal_id)
-            && !self.effects.holds(id)
         {
+            // A running launch's row too: its exit is reported once, and the row lock orders
+            // it with the launch that makes the row live.
             self.settle(id, None, State::Exited, |row| {
                 let slot = row
                     .process

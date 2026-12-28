@@ -26,6 +26,10 @@ use uuid::Uuid;
 
 use super::common::{Hub, terminal};
 
+#[cfg(unix)]
+#[path = "local_spawn/real_host.rs"]
+mod real_host;
+
 const EPOCH: &str = "epoch-E";
 const SLOT: &str = "slot-1";
 const RESERVATION: &str = "rsv-1";

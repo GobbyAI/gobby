@@ -104,14 +104,29 @@ pub fn build_env(payload: &SpawnPayload, inputs: &EnvInputs<'_>) -> Result<Provi
 
 /// Python's `apply_native_env_policy` for a launch whose own variables are complete.
 pub fn native_env_policy(
-    _cli: &str,
-    env: BTreeMap<String, String>,
-    _ambient: &BTreeMap<String, String>,
+    cli: &str,
+    mut env: BTreeMap<String, String>,
+    ambient: &BTreeMap<String, String>,
 ) -> ProviderEnv {
-    ProviderEnv {
-        argv_prefix: Vec::new(),
-        env,
+    apply_ambient(&mut env, cli, ambient);
+    let mut denied = exec_removed_keys(cli, &env, ambient);
+    // A managed launch gets its token from its bootstrap, never from an older launch.
+    if env
+        .get("GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
+        .is_some_and(|bootstrap| !bootstrap.is_empty())
+    {
+        denied.push("GOBBY_AGENT_API_TOKEN".to_string());
     }
+    let mut argv_prefix = vec!["/usr/bin/env".to_string()];
+    for key in denied {
+        env.remove(&key);
+        argv_prefix.extend(["-u".to_string(), key]);
+    }
+    argv_prefix.push("--".to_string());
+    for key in ["VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT"] {
+        env.insert(key.to_string(), String::new());
+    }
+    ProviderEnv { argv_prefix, env }
 }
 
 fn insert_identity(
