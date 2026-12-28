@@ -9,8 +9,7 @@ mod stop_exact;
 use super::{NodeAgents, launch::LaunchContext};
 #[cfg(unix)]
 use super::{
-    Preparing,
-    code_index,
+    Preparing, code_index,
     lanes::Turn,
     launch::{LaunchFailure, cancelled_failure, now_ms, record_failure, spawn_plan, start_planned},
     repair::RepairEnv,

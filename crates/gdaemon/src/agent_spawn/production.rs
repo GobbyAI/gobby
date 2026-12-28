@@ -334,9 +334,14 @@ impl SpawnIo for HostIo {
                     uv: uv.as_deref(),
                     seed_timeout: SEED_TIMEOUT,
                 };
-                repair::repair(Path::new(&payload.source_root), &cwd, &payload.provider, &repair)
-                    .await
-                    .ok()?;
+                repair::repair(
+                    Path::new(&payload.source_root),
+                    &cwd,
+                    &payload.provider,
+                    &repair,
+                )
+                .await
+                .ok()?;
             }
             let run = payload.run_id.parse().ok()?;
             let runtime = issue_spawn_grant(

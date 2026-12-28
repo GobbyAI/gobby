@@ -58,9 +58,7 @@ pub trait SpawnIo: Send + Sync {
         _: &'a SpawnPayload,
         cwd: &'a str,
     ) -> BoxFut<'a, Option<LaunchPlan>> {
-        Box::pin(async move {
-            Some(LaunchPlan::new(Vec::new(), BTreeMap::new(), cwd.to_owned()))
-        })
+        Box::pin(async move { Some(LaunchPlan::new(Vec::new(), BTreeMap::new(), cwd.to_owned())) })
     }
 
     fn build_root<'a>(&'a self, root: &'a str) -> BoxFut<'a, Option<String>> {

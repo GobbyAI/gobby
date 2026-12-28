@@ -29,7 +29,10 @@ pub(crate) async fn warning(
     let Some(mode @ "best_effort") = payload.code_index_preflight.as_deref() else {
         return None;
     };
-    if !matches!(payload.workspace.mode, SpawnMode::Worktree | SpawnMode::Clone) {
+    if !matches!(
+        payload.workspace.mode,
+        SpawnMode::Worktree | SpawnMode::Clone
+    ) {
         return None;
     }
     probe(home, context, payload, cwd)
@@ -133,7 +136,9 @@ async fn run(
     }
     match time::timeout_at(deadline, command.status()).await {
         Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Err("gcode_not_installed"),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err("gcode_not_installed")
+        }
         Ok(_) => Err(failure),
         Err(_) => Err(timeout),
     }

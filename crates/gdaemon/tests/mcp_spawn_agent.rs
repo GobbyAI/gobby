@@ -123,7 +123,11 @@ impl SpawnIo for FakeIo {
                 .lock()
                 .unwrap()
                 .push(payload.code_index_preflight.clone());
-            Some(LaunchPlan::new(Vec::new(), Default::default(), cwd.to_owned()))
+            Some(LaunchPlan::new(
+                Vec::new(),
+                Default::default(),
+                cwd.to_owned(),
+            ))
         })
     }
 

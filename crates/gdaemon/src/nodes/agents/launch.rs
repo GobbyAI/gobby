@@ -230,7 +230,10 @@ pub(crate) fn prepare(
     payload: &SpawnPayload,
     cwd: &Path,
 ) -> Result<(Vec<String>, BTreeMap<String, String>), LaunchFailure> {
-    if matches!(payload.workspace.mode, SpawnMode::Worktree | SpawnMode::Clone) {
+    if matches!(
+        payload.workspace.mode,
+        SpawnMode::Worktree | SpawnMode::Clone
+    ) {
         require_mcp(
             cwd,
             &payload.provider,
