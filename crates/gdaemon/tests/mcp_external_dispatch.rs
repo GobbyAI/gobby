@@ -151,7 +151,9 @@ impl World {
                 &[&PROJECT, &FOREIGN],
             )
             .await?;
-        let home = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .context("resolve the system temporary root")?;
+        let home = tempfile::tempdir_in(base)?;
         let config = PoolConfig {
             connect_retry_delays: Vec::new(),
             watchdog_host: GDAEMON.into(),
