@@ -128,6 +128,7 @@ fn owner_registry(
     home: &Path,
     answers: impl IntoIterator<Item = Answer>,
 ) -> Result<(ToolRegistry, Rig)> {
+    std::fs::write(home.join("machine_id"), super::MACHINE)?;
     let script = rig(answers);
     let ops = WorkerOps::new(watch::channel(Some(script.ops.clone())).1);
     let gate = NativeTargetGate::new(Arc::clone(&pool), Default::default());

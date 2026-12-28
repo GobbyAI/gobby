@@ -57,9 +57,9 @@ pub use gterm_host::GtermRunHost;
 
 /// `snapshot_full`'s mode and line limit (`native_runtime.py:482-483`).
 const SNAPSHOT_MODE: &str = "text";
-const SNAPSHOT_MAX_LINES: usize = 10_000;
+pub(crate) const SNAPSHOT_MAX_LINES: usize = 10_000;
 /// The byte limit `snapshot` sends when its caller names none (`host_client.py:693`).
-const SNAPSHOT_MAX_BYTES: usize = 262_144;
+pub(crate) const SNAPSHOT_MAX_BYTES: usize = 262_144;
 /// `SNAPSHOT_CAPTURE_ATTEMPTS`, `SNAPSHOT_CAPTURE_RETRY_SECONDS` and
 /// `_TRANSIENT_CAPTURE_ERRORS` (`native_runtime.py:71-73`).
 const SNAPSHOT_ATTEMPTS: usize = 5;
@@ -633,7 +633,7 @@ impl RunTerminalPort {
     }
 }
 
-/// Waits one poll, cut short at `end`; false once `end` has passed.
+/// Confirms that both the recorded process group and the in-epoch slot are gone.
 pub(crate) async fn wait_for_host_absence(
     control: &mut dyn RunHostControl,
     slot: &SlotIdentity,
@@ -655,6 +655,7 @@ pub(crate) async fn wait_for_host_absence(
     }
 }
 
+/// Waits one poll, cut short at `end`; false once `end` has passed.
 async fn wait_poll(end: Instant) -> bool {
     let now = Instant::now();
     if now >= end {
