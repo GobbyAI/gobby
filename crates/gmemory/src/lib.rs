@@ -142,7 +142,12 @@ impl MemoryFamily {
 
     /// The one gate for dream routes and tools: a bound service and this spawn's recovery.
     fn admits_dreams(&self) -> bool {
-        self.dream_binding().get().is_some() && self.gate().get().is_some_and(Gate::admits_dreams)
+        let admits = if self.serves_native_http() {
+            Gate::admits_served_dreams
+        } else {
+            Gate::admits_dreams
+        };
+        self.dream_binding().get().is_some() && self.gate().get().is_some_and(admits)
     }
 
     #[doc(hidden)]
@@ -172,6 +177,11 @@ impl MemoryFamily {
             startup_directory: std::env::current_dir().ok(),
             ..Self::with_records(Records::Serve { http_native })
         }
+    }
+
+    /// Whether the serve composition selected native Memory HTTP.
+    pub fn serves_native_http(&self) -> bool {
+        matches!(self.records, Records::Serve { http_native: true })
     }
 
     const fn with_records(records: Records) -> Self {
@@ -474,7 +484,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
         if let Records::Serve { http_native } = self.records {
             return http_native
                 && (http::record_request(&parts.method, &parts.uri)
-                    || graph::invalidate_claims(&parts.method, parts.uri.path()));
+                    || http::graph_read_request(&parts.method, parts.uri.path())
+                    || graph::maintenance_claims(&parts.method, parts.uri.path())
+                    || dream_http::claims(&parts.method, parts.uri.path()));
         }
         if dream_http::claims(&parts.method, parts.uri.path()) {
             return self.admits_dreams();
@@ -489,7 +501,8 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
     }
 
     fn router(&self) -> Router<S> {
-        let router = dream_http::router(Arc::clone(self.dream_binding()));
+        let dream_gate = self.serves_native_http().then(|| Arc::clone(self.gate()));
+        let router = dream_http::router(Arc::clone(self.dream_binding()), dream_gate);
         match self.records {
             Records::Dormant => router,
             Records::Fixture => router.merge(http::router(Arc::clone(self.state()), None)),
@@ -499,7 +512,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
                     Some(Arc::clone(self.gate())),
                 ));
                 if http_native {
-                    router.merge(graph::invalidate_router(
+                    router.merge(graph::maintenance_router(
                         Arc::clone(self.maintenance()),
                         Some((Arc::clone(self.state()), Arc::clone(self.gate()))),
                     ))
@@ -516,12 +529,25 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
     fn start<'a>(&'a self, context: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async {
+            let pool = context.serve_pool();
             if self.records != Records::Dormant && self.gate().get().is_none() {
-                let dream = (self.records == Records::Fixture).then(|| self.dream_binding());
+                if self.serves_native_http()
+                    && self.dream_binding().get().is_none()
+                    && let Some(pool) = &pool
+                {
+                    let planner = dream::ServiceDreamPlanner::new(context.clone());
+                    let config = dream::DreamServiceConfig::from_epoch(&context.config_epoch());
+                    let service = dream::MemoryDreamService::new(Arc::clone(pool), planner, config)
+                        .with_context(context.clone());
+                    self.bind_dream_http(Arc::new(service));
+                }
+                let dream = (self.records == Records::Fixture
+                    || (self.serves_native_http() && self.dream_binding().get().is_some()))
+                .then(|| self.dream_binding());
                 let gate = Gate::start(RouteFamily::<S>::name(self), context, dream)?;
                 let _ = self.gate().set(gate);
             }
-            if let Some(pool) = context.serve_pool() {
+            if let Some(pool) = pool {
                 self.state()
                     .get_or_init(|| MemoryStore::new(pool, context.clone()));
                 if let Records::Serve { http_native: true } = self.records
@@ -566,23 +592,23 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
 impl BrowserScope for MemoryFamily {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        // A managed browser reads the record rows with its own project selector, or none, as
-        // Python allows; its writes have no scope and are refused at the door.
+        if graph::status_claims(method, path) {
+            return Some(ObjectScope::Object {
+                kind: "memory_graph_rebuild",
+            });
+        }
+        if dream_http::status_request(method, path) {
+            return Some(ObjectScope::Object {
+                kind: "memory_dream_run",
+            });
+        }
+        // Record and graph selectors are screened by the door. Object status routes check
+        // the stored project in the handler.
         let record_read = !matches!(
             http::record_row(method, path),
             None | Some(http::Row::Write)
         );
-        // The graph and rebuild-status reads take the same selector, as Python serves them.
-        let graph_read = *method == Method::GET
-            && match path.strip_prefix("/api/memories/graph") {
-                Some("" | "/counts" | "/entities" | "/rebuild/status") => true,
-                Some(rest) => rest
-                    .strip_prefix("/entities/")
-                    .and_then(|tail| tail.strip_suffix("/neighbors"))
-                    .is_some_and(|key| !key.is_empty() && !key.contains('/')),
-                None => false,
-            };
-        (record_read || graph_read || dream_http::status_request(method, path))
-            .then_some(ObjectScope::ProjectSelector)
+        let graph_read = http::graph_read_request(method, path);
+        (record_read || graph_read).then_some(ObjectScope::ProjectSelector)
     }
 }

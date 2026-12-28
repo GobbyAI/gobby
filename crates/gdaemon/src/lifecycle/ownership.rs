@@ -17,6 +17,7 @@ use super::service_inventory::{
     LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
 };
 use crate::agent_tools::coordination_wait::WaitsOwner;
+use crate::mcp::registry_hook::ServeMemory;
 use crate::periodic::{GroupSpec, SegmentSpec, natives, steps};
 
 /// A unit of worker work that a native family can replace.
@@ -103,7 +104,7 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: crate::periodic::natives::dream_retention::FAMILY,
         cut: crate::periodic::natives::dream_retention::owner_cut_active,
     },
-    // The dream-run reconcile (#26007). Dormant: CP-WAVE3-CUT activates it.
+    // Native Memory HTTP reserves dream reconciliation for its request gate.
     OwnerRow {
         keys: &[OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile)],
         family: "memory",
@@ -184,9 +185,12 @@ pub(crate) enum ProcessorOwner {
     Unavailable(&'static str),
 }
 
-/// CP-WAVE3-CUT has not flipped at this head.
-fn dream_reconcile_cut(_ctx: &FamilyContext) -> bool {
-    false
+/// Whether this serve selected native Memory HTTP.
+fn dream_reconcile_cut(ctx: &FamilyContext) -> bool {
+    // Tool-only activation also starts the Memory family. Reserve the recovery
+    // slot only for its HTTP composition, even if registration failed.
+    ctx.extension::<ServeMemory>()
+        .is_some_and(|memory| memory.0.serves_native_http())
 }
 
 /// CP-WAVE3-CUT has not flipped at this head.

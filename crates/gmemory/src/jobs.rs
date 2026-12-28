@@ -140,7 +140,7 @@ impl Drop for Reservation {
     }
 }
 
-fn idle_snapshot() -> Value {
+pub(super) fn idle_snapshot() -> Value {
     json!({
         "job_id": null,
         "status": "idle",

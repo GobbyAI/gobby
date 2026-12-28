@@ -821,6 +821,16 @@ async fn projection_transport(db: Arc<RunDatabase>) -> ProjectionTransport {
             post(|| async { Json(json!({"result": []})) }),
         )
         .route(
+            "/collections/{collection}/points/count",
+            post(
+                |RoutePath(collection): RoutePath<String>, Json(request): Json<Value>| async move {
+                    assert_eq!(collection, super::search::SERVING_COLLECTION);
+                    assert_eq!(request, json!({"exact": true}));
+                    Json(json!({"result": {"count": 7}, "status": "ok", "time": 0.0}))
+                },
+            ),
+        )
+        .route(
             "/collections/{collection}/points/{action}",
             post({
                 let writes = Arc::clone(&writes);
