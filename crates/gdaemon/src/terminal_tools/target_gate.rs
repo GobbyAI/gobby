@@ -20,6 +20,8 @@ use crate::state::TerminalRouteSlot;
 #[cfg(unix)]
 pub(super) mod foreground;
 #[cfg(unix)]
+mod host_effects;
+#[cfg(unix)]
 pub(super) mod input;
 
 pub(crate) struct NativeTargetGate {

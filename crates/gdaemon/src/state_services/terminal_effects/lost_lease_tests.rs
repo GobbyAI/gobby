@@ -175,7 +175,7 @@ async fn terminal_tool_effects_queued_before_the_loss_send_no_frame() {
     let session = Uuid::from_u128(1).to_string();
     let mut typed = Box::pin(tools.write_terminal(json!({"terminal_id": terminal.id})));
     let mut cleared = Box::pin(tools.send_keys_target_refusal(&session, None, true, false));
-    let mut ended = Box::pin(tools.terminate_terminal(terminal.id));
+    let mut ended = Box::pin(tools.terminate_terminal(&terminal));
     assert!(futures_util::poll!(typed.as_mut()).is_pending());
     assert!(futures_util::poll!(cleared.as_mut()).is_pending());
     assert!(futures_util::poll!(ended.as_mut()).is_pending());
