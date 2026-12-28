@@ -5,7 +5,7 @@ use std::process::Output;
 
 use gobby_core::service_manager::{SYSTEMCTL, SYSTEMD_UNIT as UNIT};
 
-use super::unit_text::{UnitHome, invalid_value, is_home_setting};
+use super::unit_text::{invalid_value, is_home_setting, UnitHome};
 use super::{Manager, Verb};
 
 fn run(manager: &mut Manager<'_>, args: &[&str]) -> io::Result<Output> {

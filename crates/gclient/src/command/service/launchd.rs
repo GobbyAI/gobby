@@ -3,9 +3,9 @@ use std::io;
 use std::path::Path;
 use std::process::Output;
 
-use gobby_core::service_manager::{LAUNCHCTL, launchd_domain as domain, launchd_target as target};
+use gobby_core::service_manager::{launchd_domain as domain, launchd_target as target, LAUNCHCTL};
 
-use super::unit_text::{UnitHome, invalid_value, is_home_setting};
+use super::unit_text::{invalid_value, is_home_setting, UnitHome};
 use super::{Manager, Verb};
 
 fn run(manager: &mut Manager<'_>, args: &[&OsStr]) -> io::Result<Output> {
