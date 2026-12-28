@@ -1,5 +1,7 @@
 //! Bootstrap and admission for the owned daemon listeners.
 
+mod task_tools;
+
 use super::{
     ListenerShared, ServeExit, ServingConsumer, ServingRegistration, TARGET, admin_ports, ai,
     backend_table, bind, browser_testing_for,
@@ -153,10 +155,8 @@ where
     // A relative home becomes absolute once, here, so the signing key, admission and the sandbox
     // policy name one directory. Symlinks and `..` stay: the key's creator refuses a `..`.
     let path = std::path::absolute(path).context("cannot make the Gobby home absolute")?;
-    let pid_file = path
-        .parent()
-        .context("bootstrap has no parent directory")?
-        .join("gobby.pid");
+    let home = path.parent().context("bootstrap has no parent directory")?;
+    let pid_file = home.join("gobby.pid");
     let adopted = adopt_inherited_claim(&pid_file, inherited)?;
     let bootstrap = load_enabled_bootstrap(&path)?;
     #[cfg(unix)]
@@ -173,6 +173,8 @@ where
     let native = if bootstrap.mode == RunMode::Node {
         None
     } else {
+        let machine_id = gobby_core::machine::read_machine_id_from_home(home);
+        let task_tools = task_tools::Selection::new(native_tools, machine_id.as_deref())?;
         let mut secret = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut secret);
         let secret = URL_SAFE_NO_PAD.encode(secret);
@@ -188,7 +190,7 @@ where
         let auth = Arc::new(AuthState::new(secret.clone(), resolver, path.clone())?);
         let ports = backend_ports(bootstrap.daemon_port, bootstrap.websocket_port)?;
         let terminals = terminal_route_latch(&bootstrap.front_door.routes)?;
-        Some((secret, auth, ports, pool, terminals))
+        Some((secret, auth, ports, pool, terminals, machine_id, task_tools))
     };
     let tls = tls::load(&bootstrap.front_door.tls, &bootstrap.bind_host)?;
     if let Some(loaded) = &tls {
@@ -209,7 +211,9 @@ where
     let mut stop_control = None;
     let result = runtime.block_on(async {
         let home = path.parent().context("bootstrap has no parent directory")?;
-        let Some((secret, auth, (backend_http, _), pool, terminals)) = native else {
+        let Some((secret, auth, (backend_http, _), pool, terminals, machine_id, task_tools)) =
+            native
+        else {
             let Some((node, claim)) =
                 crate::state::NodeServices::prepare_claimed(&bootstrap, &path, home, adopted)?
             else {
@@ -384,7 +388,6 @@ where
             extensions.insert(port);
         }
         extensions.insert(mcp::registry_hook::TemplatesHome(home.to_owned()));
-        let machine_id = gobby_core::machine::read_machine_id_from_home(home);
         let workflow_reload = machine_id.as_ref().ok().and_then(|id| id.parse().ok()).map(|id| {
             native_reload::WorkflowReload::new(Arc::clone(&pool), home.to_owned(), id)
         });
@@ -406,25 +409,44 @@ where
             supervisor.worker_ops(),
             broker.clone(),
         );
-        let memory_http_native = bootstrap.front_door.routes.get("memory") == Some(&RouteBackend::Native);
-        let memory_mcp_native = native_tools.iter().any(|key| {
-            matches!(key.server.as_str(), "gobby-memory" | "gobby-review-learning")
-        });
+        let memory_http_native =
+            bootstrap.front_door.routes.get("memory") == Some(&RouteBackend::Native);
+        let memory_mcp_native = native_tools
+            .iter()
+            .any(|key| matches!(key.server.as_str(), "gobby-memory" | "gobby-review-learning"));
         let bind_memory = memory_http_native || memory_mcp_native;
         #[cfg(all(unix, feature = "memory-recovery-fixture"))]
         let bind_memory = bind_memory && !matches!(fixture, Some(ServeFixture::MemoryRecords));
         if bind_memory {
-            let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(memory_http_native)));
+            let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(
+                memory_http_native,
+            )));
             extensions.insert(mcp::registry_hook::ServeMemory(memory));
         }
+        let worker_ops = supervisor.worker_ops();
+        extensions.insert(worker_ops.clone());
+        let publisher: Arc<dyn gobby_core::family::FramePublisher> =
+            Arc::new(BroadcastBrokerPublisher::new(broker.clone()));
+        let (task_writes, close_and_landing) = task_tools.fragments(
+            &pool,
+            &bootstrap.front_door.routes,
+            &mut extensions,
+            &publisher,
+            &worker_ops,
+        )?;
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
             composer_release,
             #[cfg(unix)]
-            worker_ops: supervisor.worker_ops(),
+            worker_ops,
         };
-        let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
+        let registry = mcp::registry_hook::registry_with_broker(
+            &mut deps,
+            broker.clone(),
+            task_writes,
+            close_and_landing,
+        )?;
         let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
         let policy_http = InternalCaller::for_backend(target, Arc::clone(&auth), form);
         let policy_worker = || WorkerHandle::new(supervisor.exchange_watch())
@@ -561,8 +583,7 @@ where
                 browser_testing.clone(),
             ),
         );
-        extensions.insert(supervisor.worker_ops());
-        // Dormant: the Tasks family claims POST /api/tasks/{id}/claim only once it is Native.
+        // The explicit Tasks family uses the notifier for assignment-producing claims.
         crate::agent_tools::install_assignment_notifier(
             &mut extensions,
             &pool,
@@ -665,7 +686,7 @@ where
                     serve_pool: Some(Arc::clone(&pool)),
                     home: home.to_owned(),
                     routes: lifecycle_routes,
-                    publisher: Arc::new(BroadcastBrokerPublisher::new(broker.clone())),
+                    publisher,
                     backend: Some(state.backend.clone()),
                     lease: state.lease_state.clone(),
                     epoch_source: Arc::clone(&epoch_source),

@@ -132,17 +132,24 @@ pub struct ServeDeps<'a> {
 
 /// The native tool families of the production gateway, in listing order.
 pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
-    production_families_with_broker(deps, None)
+    production_families_with_broker(deps, None, Vec::new(), Vec::new())
 }
 
 fn production_families_with_broker(
     deps: &mut ServeDeps<'_>,
     broker: Option<crate::websocket::broker::BroadcastBroker>,
+    task_writes: Vec<Fragment>,
+    close_and_landing: Vec<Fragment>,
 ) -> Vec<Box<dyn ToolFamily>> {
     // Python registers each write before the reads of its slot (create_task before
     // get_task, add_dependency before get_dependency_tree).
-    let mut fragments = write_fragments(Arc::clone(&deps.pool));
+    let mut fragments = if task_writes.is_empty() {
+        write_fragments(Arc::clone(&deps.pool))
+    } else {
+        task_writes
+    };
     fragments.extend(read_fragments(Arc::clone(&deps.pool)));
+    fragments.extend(close_and_landing);
     fragments.push(Fragment {
         slot: Slot::HubProjects,
         family: Box::new(gobby_projects::projects::hub_tools(
@@ -356,9 +363,16 @@ pub fn production_registry(deps: &mut ServeDeps<'_>) -> Result<ToolRegistry, Reg
 pub(crate) fn registry_with_broker(
     deps: &mut ServeDeps<'_>,
     broker: crate::websocket::broker::BroadcastBroker,
+    task_writes: Vec<Fragment>,
+    close_and_landing: Vec<Fragment>,
 ) -> Result<ToolRegistry, RegistryError> {
     deps.services.insert(NativeToolsSlot::default());
-    ToolRegistry::new(production_families_with_broker(deps, Some(broker)))
+    ToolRegistry::new(production_families_with_broker(
+        deps,
+        Some(broker),
+        task_writes,
+        close_and_landing,
+    ))
 }
 
 #[cfg(all(test, unix))]
