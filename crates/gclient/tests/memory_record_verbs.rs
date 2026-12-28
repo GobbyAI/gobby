@@ -166,3 +166,58 @@ async fn show_passes_a_scoped_prefix_to_the_record_route() {
         Some(PROJECT)
     );
 }
+
+#[tokio::test]
+async fn list_resolves_an_explicit_project_name() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    daemon.enqueue(
+        "GET",
+        "/api/projects",
+        200,
+        json!([{"id": PROJECT, "name": "memory fixture"}]),
+    );
+    daemon.enqueue("GET", LIST, 200, json!([seeded_record()]));
+
+    let result = invoke(&daemon, &["memory", "list", "--project", "memory fixture"]).await;
+    assert_exit(&result, 0);
+    let requests = daemon.requests();
+    let [resolve, list] = requests.as_slice() else {
+        panic!("expected project lookup and memory list: {requests:?}");
+    };
+    assert_eq!(
+        (resolve.method.as_str(), resolve.target.as_str()),
+        ("GET", "/api/projects")
+    );
+    assert_eq!(list.method, "GET");
+    let url = reqwest::Url::parse(&format!("http://localhost{}", list.target)).unwrap();
+    assert_eq!(url.path(), LIST);
+    let query: BTreeMap<_, _> = url.query_pairs().collect();
+    assert_eq!(
+        query.get("project_id").map(|value| value.as_ref()),
+        Some(PROJECT)
+    );
+}
+
+#[tokio::test]
+async fn show_prints_ambiguous_candidate_ids_on_stderr() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    let path = format!("/api/memories/{PREFIX}");
+    let second = "b4440000-0000-4000-8000-000000000002";
+    daemon.enqueue(
+        "GET",
+        &path,
+        409,
+        json!({"detail": "Memory reference is ambiguous", "candidates": [ID, second]}),
+    );
+
+    let result = invoke(&daemon, &["memory", "show", PREFIX]).await;
+    assert_exit(&result, 1);
+    assert!(result.stdout.is_empty());
+    assert_eq!(
+        text(&result.stderr),
+        format!(
+            "Ambiguous memory reference '{PREFIX}' matches:\n  {ID}\n  {second}\nError: Ambiguous memory reference: {PREFIX}\n"
+        )
+    );
+    assert_eq!(requested_url(&daemon).path(), path);
+}
