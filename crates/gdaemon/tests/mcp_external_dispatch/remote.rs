@@ -64,6 +64,7 @@ fn capture_daemon_log() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
 struct Peer {
     stream: Mutex<Option<mpsc::Sender<String>>>,
     calls: AtomicUsize,
+    call_receipts: Mutex<Vec<(&'static str, String)>>,
     list_started: Notify,
     list_released: Notify,
     call_started: Notify,
@@ -216,7 +217,13 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
         }
         Some("tools/call") => {
             peer.calls.fetch_add(1, Ordering::Relaxed);
-            match message["params"]["name"].as_str() {
+            let tool = message["params"]["name"].as_str();
+            let transport = if legacy { "sse" } else { "http" };
+            peer.call_receipts
+                .lock()
+                .await
+                .push((transport, tool.unwrap_or_default().to_owned()));
+            match tool {
                 Some("wire_success") => {
                     answer["result"] = json!({
                         "content": [{"type": "text", "text": "wire-ok"}], "isError": false
@@ -572,14 +579,31 @@ async fn external_http_and_sse_use_gateway_tool_result_and_failure_forms() -> Re
         let error = call(&entry, PROJECT, transport, "error", json!({}), None, 4.0).await;
         assert!(!matches!(error.form, RestForm::ToolResult));
         assert!(!error.result.to_string().contains(RAW_DETAIL));
-        let elapsed = call(&entry, PROJECT, transport, "hang", json!({}), None, 0.25).await;
+        let elapsed = call(&entry, PROJECT, transport, "hang", json!({}), None, 3.0).await;
         assert!(
             elapsed.result["error"]
                 .as_str()
                 .is_some_and(|message| message.to_ascii_lowercase().contains("timed out"))
         );
     }
-    assert_eq!(peer.calls.load(Ordering::Relaxed), 6);
+    {
+        let receipts = peer.call_receipts.lock().await;
+        let receipts: Vec<_> = receipts
+            .iter()
+            .map(|(transport, tool)| (*transport, tool.as_str()))
+            .collect();
+        assert_eq!(
+            receipts,
+            [
+                ("http", "echo"),
+                ("http", "error"),
+                ("http", "hang"),
+                ("sse", "echo"),
+                ("sse", "error"),
+                ("sse", "hang"),
+            ]
+        );
+    }
     world.backend.shutdown().await;
     server.abort();
     let capture = captured.0.lock().unwrap();
