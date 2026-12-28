@@ -3,8 +3,8 @@ use std::{process::Command, time::Duration};
 use gobby_core::{
     config::{EmbeddingConfig, QdrantConfig},
     embedding_generation::{
-        CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
-        ServingGeneration, SwitchJournal, SwitchPhase, serving_binding,
+        CapturedEmbeddingConfig, EmbeddingGenerationError, EmbeddingGenerationSnapshot,
+        EmbeddingGenerationState, ServingGeneration, SwitchJournal, SwitchPhase, serving_binding,
     },
     project_fence::{ProjectFenceError, ProjectWriteFence},
 };
@@ -284,5 +284,41 @@ fn dormant_writer_refuses_fenced_project() {
         );
         assert!(fixture.vectors.points.lock().unwrap().is_empty());
         assert_eq!(fixture.vectors.writes.load(super::Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn dormant_writer_preserves_existing_point_when_embedding_fails() {
+    with_hub(async |pool, instance| {
+        let fixture = WriterFixture::start(pool, instance, None).await;
+        fixture
+            .write()
+            .await
+            .expect("write the original tool point");
+        let original = fixture
+            .point(TOOL_COLLECTION)
+            .expect("read the original point from the vector fixture");
+        let writes = fixture.vectors.writes.load(super::Ordering::Relaxed);
+
+        fixture
+            .vectors
+            .fail_embedding
+            .store(true, super::Ordering::Relaxed);
+        let error = fixture
+            .write()
+            .await
+            .expect_err("the replacement embedding request must fail");
+        assert!(
+            matches!(
+                error.downcast_ref::<EmbeddingGenerationError>(),
+                Some(EmbeddingGenerationError::Unavailable)
+            ),
+            "expected an embedding failure, got {error:?}"
+        );
+        assert_eq!(fixture.point(TOOL_COLLECTION), Some(original));
+        assert_eq!(
+            fixture.vectors.writes.load(super::Ordering::Relaxed),
+            writes
+        );
     });
 }
