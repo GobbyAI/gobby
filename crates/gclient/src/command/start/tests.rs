@@ -1,0 +1,472 @@
+use std::path::Path;
+
+use serde::Deserialize;
+
+use super::{OperatorContext, run};
+
+fn context(home: &Path) -> OperatorContext {
+    OperatorContext {
+        cwd: home.to_owned(),
+        gobby_home: home.to_owned(),
+        bin_dir: home.join("bin"),
+        search_path: Some(home.join("bin").into_os_string()),
+        session: None,
+        daemon_url: None,
+    }
+}
+
+#[derive(Deserialize)]
+struct Golden {
+    invocation: Invocation,
+    response: Response,
+}
+
+#[derive(Deserialize)]
+struct Invocation {
+    argv: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Response {
+    exit: i32,
+    stdout: String,
+    stderr: String,
+}
+
+#[tokio::test]
+async fn goldens_replay() -> anyhow::Result<()> {
+    let golden: Golden = serde_json::from_str(include_str!(
+        "../../../../../tests/contracts/v3/cli_v1a_start_unknown_option.json"
+    ))?;
+    let home = tempfile::tempdir()?;
+    let actual = run(&golden.invocation.argv[1..], &context(home.path())).await;
+    assert_eq!(actual.exit, golden.response.exit, "{}", actual.stderr);
+    assert_eq!(actual.stdout, golden.response.stdout);
+    assert_eq!(actual.stderr, golden.response.stderr);
+    Ok(())
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::fs;
+    use std::io::{ErrorKind, Write};
+    use std::net::{Ipv4Addr, TcpListener as StdListener};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result, ensure};
+    use gobby_core::bootstrap::{HubDatabaseBootstrap, parse_hub_database_bootstrap};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::{sleep, timeout};
+
+    use super::super::{launch, start};
+    use super::{OperatorContext, context, run};
+
+    const SEAT_PROBE: &str = "GOBBY_TEST_START_SEAT_PROBE";
+    const SERVE_PROBE: &str = "GOBBY_TEST_START_SERVE_PROBE";
+    const WAIT: Duration = Duration::from_secs(8);
+    const SEAT_REFUSAL: &str = concat!(
+        "spawned_agent_refused: spawned agents may not stop or start the daemon; ",
+        "activation follows the configured owner"
+    );
+
+    fn executable(path: &Path, script: &str) -> Result<()> {
+        fs::write(path, script)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    fn bootstrap(path: &Path, body: &str, mode: u32) -> Result<()> {
+        fs::write(path, body)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        Ok(())
+    }
+
+    struct FakeDaemon {
+        home: TempDir,
+        context: OperatorContext,
+    }
+
+    impl FakeDaemon {
+        fn new() -> Result<Self> {
+            let home = tempfile::tempdir()?;
+            let context = context(home.path());
+            fs::create_dir(&context.bin_dir)?;
+            fs::write(home.path().join("fixture-start-home"), [])?;
+            let executable_path = std::env::current_exe()?;
+            let executable_path = executable_path
+                .to_str()
+                .context("test binary path is UTF-8")?
+                .replace('\'', "'\"'\"'");
+            let script = format!(
+                r#"#!/bin/sh
+test -f "$GOBBY_HOME/fixture-start-home" || exit 90
+case "$1" in
+    start-proof)
+        if test -f "$GOBBY_HOME/proof-refusal"; then
+            /bin/cat "$GOBBY_HOME/proof-refusal" >&2
+            exit 1
+        fi
+        ;;
+    managed-services)
+        if test "$2" = start; then
+            : > "$GOBBY_HOME/services-started"
+        fi
+        printf '{{"outcome":"skipped","detail":"fixture services"}}\n'
+        ;;
+    status-read)
+        : > "$GOBBY_HOME/status-read"
+        if test -f "$GOBBY_HOME/exposure"; then
+            printf '{{"exposures":{{"ui":{{"mode":"tailnet","port":8443}},"mcp":null}}}}\n'
+        else
+            printf '{{"exposures":{{"ui":null,"mcp":null}}}}\n'
+        fi
+        ;;
+    serve)
+        : > "$GOBBY_HOME/serve-entered"
+        if test "${{GOBBY_BACKEND_COMMAND+x}}" = x; then
+            printf 'legacy command leaked into child\n'
+            exit 92
+        fi
+        if test -f "$GOBBY_HOME/exit-early"; then
+            printf 'fixture daemon boot diagnostic\n'
+            exit 9
+        fi
+        exec '{executable_path}' --ignored --exact command::start::tests::unix::serve_fixture
+        ;;
+    *) exit 91 ;;
+esac
+"#
+            );
+            executable(&context.bin_dir.join("gdaemon"), &script)?;
+            Ok(Self { home, context })
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.home.path().join(name)
+        }
+
+        fn no_launch(&self) {
+            assert!(!self.path("services-started").exists());
+            assert!(!self.path("serve-entered").exists());
+            assert!(!self.path("gobby.pid").exists());
+        }
+
+        async fn front_door(&mut self) -> Result<(TcpListener, HubDatabaseBootstrap)> {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let address = listener.local_addr()?;
+            self.context.daemon_url = Some(format!("http://{address}"));
+            let bootstrap = parse_hub_database_bootstrap(&format!(
+                "daemon_port: {}\nbind_host: 127.0.0.1\n",
+                address.port()
+            ))?
+            .context("fixture bootstrap")?;
+            Ok((listener, bootstrap))
+        }
+    }
+
+    impl Drop for FakeDaemon {
+        fn drop(&mut self) {
+            let _ = fs::write(self.path("release-fixture"), []);
+        }
+    }
+
+    #[tokio::test]
+    async fn refusals_launch_nothing() -> Result<()> {
+        let fixture = FakeDaemon::new()?;
+        let path = fixture.path("bootstrap.yaml");
+
+        bootstrap(&path, "bind_host: 127.0.0.1\n", 0o644)?;
+        let actual = start(&[], &fixture.context, true).await;
+        assert_eq!(actual.exit, 1, "{}", actual.stderr);
+        assert!(actual.stderr.contains("0600"), "{}", actual.stderr);
+        fixture.no_launch();
+
+        bootstrap(
+            &path,
+            "datastore_mode: remote\nhub_daemon_url: http://127.0.0.1:39391\n",
+            0o600,
+        )?;
+        let actual = start(&[], &fixture.context, true).await;
+        assert_eq!(actual.exit, 1, "{}", actual.stderr);
+        assert!(
+            actual.stderr.to_lowercase().contains("node"),
+            "{}",
+            actual.stderr
+        );
+        fixture.no_launch();
+
+        bootstrap(&path, "bind_host: 127.0.0.1\n", 0o600)?;
+        fs::write(
+            fixture.path("proof-refusal"),
+            "Refusing to start the Gobby daemon from linked worktree fixture\n",
+        )?;
+        let actual = start(&[], &fixture.context, true).await;
+        assert_eq!(actual.exit, 1, "{}", actual.stderr);
+        assert!(
+            actual.stderr.contains("linked worktree fixture"),
+            "{}",
+            actual.stderr
+        );
+        fixture.no_launch();
+
+        fs::remove_file(fixture.path("proof-refusal"))?;
+        let actual = start(&[], &fixture.context, true).await;
+        assert_eq!(actual.exit, 1, "{}", actual.stderr);
+        for dependency in ["git", "Node.js", "Impeccable"] {
+            assert!(
+                actual.stderr.contains(dependency),
+                "missing diagnostic for {dependency}: {}",
+                actual.stderr
+            );
+        }
+        fixture.no_launch();
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_caller_function_skips_admission() -> Result<()> {
+        if std::env::var_os(SEAT_PROBE).is_some() {
+            let home = std::env::current_dir()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let context = context(&home);
+            let normal = runtime.block_on(run(&[], &context));
+            assert_eq!(normal.exit, 1, "{}", normal.stderr);
+            assert!(normal.stderr.contains(SEAT_REFUSAL), "{}", normal.stderr);
+            for flag in ["--after-own-stop", "--start-after-own-stop"] {
+                let rejected = runtime.block_on(run(&[flag.into()], &context));
+                assert_eq!(rejected.exit, 2, "{}", rejected.stderr);
+                assert!(rejected.stderr.contains(flag), "{}", rejected.stderr);
+            }
+            let after_stop = runtime.block_on(start(&[], &context, true));
+            assert_eq!(after_stop.exit, 1, "{}", after_stop.stderr);
+            assert!(
+                after_stop.stderr.contains("bootstrap.yaml")
+                    && !after_stop.stderr.contains(SEAT_REFUSAL),
+                "{}",
+                after_stop.stderr
+            );
+            return Ok(());
+        }
+
+        for marker in [
+            "GOBBY_AGENT_RUN_ID",
+            "GOBBY_MANAGED_EXECUTION_ID",
+            "GOBBY_MANAGED_EXECUTION_BOOTSTRAP",
+            gobby_core::local_token::AGENT_API_TOKEN_ENV,
+        ] {
+            let fixture = FakeDaemon::new()?;
+            let listener = StdListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            listener.set_nonblocking(true)?;
+            let child = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "command::start::tests::unix::only_the_caller_function_skips_admission",
+                ])
+                .env_clear()
+                .env("HOME", fixture.home.path())
+                .env("GOBBY_HOME", fixture.home.path())
+                .env(
+                    "GOBBY_DAEMON_URL",
+                    format!("http://{}", listener.local_addr()?),
+                )
+                .env("GOBBY_TEST_PROTECT", "1")
+                .env("START_AFTER_OWN_STOP", "1")
+                .env("GOBBY_START_AFTER_OWN_STOP", "1")
+                .env(marker, "fixture-seat")
+                .env(SEAT_PROBE, "1")
+                .current_dir(fixture.home.path())
+                .output()?;
+            fixture.no_launch();
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            let stdout = String::from_utf8(child.stdout)?;
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{marker}: {stdout}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_direct_start_waits_for_the_record() -> Result<()> {
+        if std::env::var_os(SERVE_PROBE).is_none() {
+            let child = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "command::start::tests::unix::a_direct_start_waits_for_the_record",
+                ])
+                .env("GOBBY_TEST_PROTECT", "1")
+                .env("GOBBY_BACKEND_COMMAND", "[\"legacy synthetic worker\"]")
+                .env(SERVE_PROBE, "1")
+                .output()?;
+            let stdout = String::from_utf8(child.stdout)?;
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return Ok(());
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let mut fixture = FakeDaemon::new()?;
+            let (listener, bootstrap) = fixture.front_door().await?;
+            let context = fixture.context.clone();
+            let mut pending =
+                tokio::spawn(async move { launch(&context, &bootstrap, false).await });
+
+            timeout(WAIT, async {
+                while !fixture.path("serve-entered").exists() {
+                    assert!(!pending.is_finished(), "start returned before launching");
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            assert!(!fixture.path("gobby.pid").exists());
+            assert!(
+                timeout(Duration::from_millis(150), &mut pending)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+
+            fs::write(fixture.path("allow-record"), [])?;
+            answer(&listener, false).await?;
+            assert!(fixture.path("gobby.pid").is_file());
+            assert!(!pending.is_finished(), "start returned before readiness");
+            answer(&listener, true).await?;
+            let actual = timeout(WAIT, pending).await??;
+            assert_eq!(actual.exit, 0, "{}", actual.stderr);
+            assert!(fixture.path("status-read").is_file());
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn an_early_exit_is_a_failed_start() -> Result<()> {
+        let mut fixture = FakeDaemon::new()?;
+        let (_listener, bootstrap) = fixture.front_door().await?;
+        fs::write(fixture.path("exit-early"), [])?;
+
+        let actual = timeout(WAIT, launch(&fixture.context, &bootstrap, false)).await?;
+        assert_eq!(actual.exit, 1, "{}", actual.stderr);
+        assert!(
+            actual.stderr.to_lowercase().contains("exited"),
+            "{}",
+            actual.stderr
+        );
+        assert!(
+            actual.stderr.contains("fixture daemon boot diagnostic"),
+            "{}",
+            actual.stderr
+        );
+        assert!(fixture.path("serve-entered").is_file());
+        assert!(!fixture.path("status-read").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_exposure_only_warns() -> Result<()> {
+        let mut fixture = FakeDaemon::new()?;
+        let (listener, bootstrap) = fixture.front_door().await?;
+        fs::write(fixture.path("allow-record"), [])?;
+        fs::write(fixture.path("exposure"), [])?;
+        executable(
+            &fixture.context.bin_dir.join("tailscale"),
+            "#!/bin/sh\nprintf 'fixture tailscale failed\\n' >&2\nexit 1\n",
+        )?;
+
+        let actual = timeout(WAIT, async {
+            let launch = launch(&fixture.context, &bootstrap, false);
+            tokio::pin!(launch);
+            tokio::select! {
+                actual = &mut launch => Ok::<_, anyhow::Error>(actual),
+                answered = answer(&listener, true) => {
+                    answered?;
+                    Ok(launch.await)
+                }
+            }
+        })
+        .await??;
+        assert_eq!(actual.exit, 0, "{}", actual.stderr);
+        assert!(
+            actual.stderr.to_lowercase().contains("warning"),
+            "{}",
+            actual.stderr
+        );
+        assert!(
+            actual.stderr.contains("fixture tailscale failed"),
+            "{}",
+            actual.stderr
+        );
+        assert!(fixture.path("status-read").is_file());
+        Ok(())
+    }
+
+    async fn answer(listener: &TcpListener, done: bool) -> Result<()> {
+        let (mut stream, _) = timeout(WAIT, listener.accept()).await??;
+        let mut request = Vec::new();
+        let mut chunk = [0; 1024];
+        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            let count = timeout(WAIT, stream.read(&mut chunk)).await??;
+            ensure!(
+                count > 0 && request.len() < 16384,
+                "incomplete startup request"
+            );
+            request.extend_from_slice(&chunk[..count]);
+        }
+        let request = String::from_utf8(request)?;
+        ensure!(
+            request.starts_with("GET /api/admin/startup-progress "),
+            "unexpected startup probe"
+        );
+        let body = format!(r#"{{"done":{done}}}"#);
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "launched as the process owned by the isolated start fixture"]
+    fn serve_fixture() -> Result<()> {
+        let home = PathBuf::from(std::env::var_os("GOBBY_HOME").context("fixture GOBBY_HOME")?);
+        ensure!(home.join("fixture-start-home").is_file());
+        ensure!(std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"));
+        let deadline = Instant::now() + 2 * WAIT;
+        while !home.join("allow-record").is_file() {
+            if !home.is_dir()
+                || home.join("release-fixture").is_file()
+                || Instant::now() >= deadline
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _claim = gobby_core::pid_file::claim_from_environment(&home.join("gobby.pid"))?
+            .context("fixture adopted its exact launch reservation")?;
+        std::io::stdout().flush()?;
+        while home.is_dir() && !home.join("release-fixture").is_file() && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
