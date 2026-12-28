@@ -1,4 +1,10 @@
-use std::{future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc};
+use std::time::Duration;
+use std::{
+    future::Future,
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    sync::{Arc, Weak},
+};
 
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
@@ -27,7 +33,41 @@ use super::{
         wait_for_codex_readiness,
     },
 };
-use crate::hook_handlers::compact_continuation::{Owner as ContinuationOwner, Target};
+use crate::hook_handlers::compact_continuation::{
+    ContinuationError, ContinuationJob, Effect, Owner as ContinuationOwner, Scheduler, Target,
+};
+
+pub(crate) struct ContinuationScheduler(pub Weak<Owner>);
+
+// Match Python's compact_markers.py, giving the provider hook time to return.
+const CONTINUATION_DELAY: Duration = Duration::from_secs(1);
+
+impl Scheduler for ContinuationScheduler {
+    fn enqueue(&self, job: ContinuationJob) -> Effect<()> {
+        let owner = self
+            .0
+            .upgrade()
+            .ok_or(ContinuationError::Unavailable("handoff owner"))?;
+        let mut jobs = owner
+            .jobs
+            .try_lock()
+            .map_err(|_| ContinuationError::Unavailable("handoff job admission"))?;
+        if *owner.shutdown.borrow() {
+            return Err(ContinuationError::Unavailable("handoff job admission"));
+        }
+        let mut shutdown = owner.shutdown.subscribe();
+        jobs.spawn(async move {
+            tokio::select! {
+                () = sleep(CONTINUATION_DELAY) => {},
+                _ = shutdown.wait_for(|stopped| *stopped) => {},
+            }
+            if job.run(shutdown).await.is_err() {
+                tracing::warn!("compact handoff continuation did not settle");
+            }
+        });
+        Ok(())
+    }
+}
 
 /// Inputs from the verified terminal route. The composer owns its action hold.
 /// The observation future supplies only verified provider boundary evidence.
@@ -69,7 +109,7 @@ impl Owner {
         B: Future<Output = bool> + Send + 'static,
         N: FnOnce(Uuid) -> Continued + Send + 'static,
         Continued: Future<Output = Option<ContinuationTarget>> + Send,
-        Resolved: Future<Output = StagedDelivery<C, B, N>>,
+        Resolved: Future<Output = Option<StagedDelivery<C, B, N>>>,
     {
         for candidate in compact_recovery_candidates(pool, machine_id, self.dispatch_owner).await? {
             match candidate {
@@ -77,8 +117,8 @@ impl Owner {
                     session_id,
                     attempt_id,
                 } => {
-                    let mut delivery = resolve(session_id, attempt_id.clone()).await;
-                    if delivery.binding.session_id == session_id
+                    if let Some(mut delivery) = resolve(session_id, attempt_id.clone()).await
+                        && delivery.binding.session_id == session_id
                         && delivery.attempt_id == attempt_id
                     {
                         delivery.site = ClaimSite::Stop;

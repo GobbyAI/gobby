@@ -346,6 +346,7 @@ impl Delivery for Rig {
 impl Rig {
     fn delivery(&self) -> ContinuationDelivery<NativeContinuationHost<'_>> {
         ContinuationDelivery::new(NativeContinuationHost {
+            handoff_attempt: None,
             pool: &self.pool,
             writer: &self.writer,
             action_hold: None,

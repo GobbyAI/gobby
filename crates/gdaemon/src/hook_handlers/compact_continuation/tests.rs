@@ -632,7 +632,7 @@ fn restart_recovers_dead_dispatch_and_unconfirmed_compact_without_a_draft() -> a
                     |session_id, attempt_id| {
                         assert_eq!(session_id, SESSION);
                         let composer = composer.clone();
-                        std::future::ready(StagedDelivery {
+                        std::future::ready(Some(StagedDelivery {
                             binding: BoundaryBinding {
                                 session_id,
                                 machine_id: SCOPE.machine_id,
@@ -656,7 +656,7 @@ fn restart_recovers_dead_dispatch_and_unconfirmed_compact_without_a_draft() -> a
                             continuation_owner: continuation.clone(),
                             continuation_target: |_| async { None::<ContinuationTarget> },
                             transcripts: None,
-                        })
+                        }))
                     },
                 )
                 .await?;

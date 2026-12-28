@@ -98,8 +98,18 @@ fn build_lanes(
     handles: &LaneHandles,
     labels: Option<Arc<WorkspaceRead>>,
     launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
+    route: Option<Arc<gobby_terminals::family::RouteLatch>>,
+    ledger: Option<Arc<crate::wake_host::NativeComposerLedger>>,
+    handoff: Option<Arc<crate::hook_handoff_delivery::ProductionHandoff>>,
 ) -> Lanes {
-    Lanes::build(handles.clone(), None)
+    let lanes = if route
+        .is_some_and(|route| route.mode() == gobby_terminals::family::SupervisorMode::Owner)
+    {
+        Lanes::build_owned_composer(handles.clone(), ledger, handoff)
+    } else {
+        Lanes::build(handles.clone(), None)
+    };
+    lanes
         .announcing_labels(labels)
         .with_launch_attention(launch_attention)
 }
@@ -113,7 +123,39 @@ pub(crate) fn registered_processor(
         let handles = extensions
             .get::<LaneHandles>()
             .ok_or("missing processor ports")?;
-        let lanes = build_lanes(&handles, extensions.get(), extensions.get());
+        if !Arc::ptr_eq(pool, &handles.pool) {
+            return Err("processor lanes use a different serve pool");
+        }
+        let route = extensions.get::<gobby_terminals::family::RouteLatch>();
+        if let Some(owner) = route
+            .as_deref()
+            .and_then(crate::hook_handoff_delivery::Owner::bind)
+        {
+            extensions.insert(owner);
+        }
+        if let (Some(owner), Some(slot), Some(ledger)) = (
+            extensions.get::<crate::hook_handoff_delivery::Owner>(),
+            extensions.get::<std::sync::RwLock<Option<Arc<gobby_terminals::write_api::Route>>>>(),
+            extensions.get::<crate::wake_host::NativeComposerLedger>(),
+        ) {
+            extensions.insert(crate::hook_handoff_delivery::ProductionHandoff::new(
+                owner,
+                Arc::clone(pool),
+                handles.hub,
+                slot,
+                ledger,
+                Arc::clone(&handles.transcripts),
+                handles.config.clone(),
+            ));
+        }
+        let lanes = build_lanes(
+            &handles,
+            extensions.get(),
+            extensions.get(),
+            route,
+            extensions.get(),
+            extensions.get(),
+        );
         extensions.insert(lanes);
     }
     let lanes = extensions.get::<Lanes>().ok_or("missing processor lanes")?;
@@ -175,6 +217,9 @@ impl HookExecution {
                 return Some(self.door.get_or_init(|| DoorLanes {
                     lanes: Arc::new(build_lanes(
                         &handles,
+                        self.context.extension(),
+                        self.context.extension(),
+                        self.context.extension(),
                         self.context.extension(),
                         self.context.extension(),
                     )),

@@ -35,8 +35,10 @@ pub mod agy;
 pub mod boundary;
 pub mod command;
 mod owner;
+mod production;
 pub mod watch;
 pub use owner::{CodexReadiness, ContinuationTarget, StagedDelivery};
+pub(crate) use production::ProductionHandoff;
 
 /// One native owner shared by staged delivery, boundary notification and Codex watch.
 pub struct Owner {

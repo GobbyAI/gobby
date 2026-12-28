@@ -477,6 +477,23 @@ async fn uncertain_enter_preserves_the_pending_prompt() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn owned_continuation_does_not_repeat_an_uncertain_enter() {
+    let host = TestHost::new(Script {
+        composer: held(PROMPT),
+        enter_result: TerminalWrite::Uncertain,
+        ..Script::default()
+    });
+    let delivery = ContinuationDelivery::new(&host);
+
+    assert_eq!(
+        delivery.submit_once(&target(), PROMPT).await.unwrap(),
+        TypedDelivery::SubmittedUnconfirmed
+    );
+    assert_eq!(host.script().composer, held(PROMPT));
+    assert_eq!(host.script().operations, [Operation::Enter]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn retry_enter_confirms_before_any_second_paste() {
     let host = TestHost::new(Script {
         confirm_from_enter: true,
@@ -1293,6 +1310,7 @@ fn run_native_held_by(
             _ => None,
         };
         let delivery = ContinuationDelivery::new(NativeContinuationHost {
+            handoff_attempt: None,
             pool: &pool,
             writer: &writer,
             action_hold: hold.as_ref(),
