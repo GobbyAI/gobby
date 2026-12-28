@@ -15,7 +15,6 @@
 
 use std::path::Path as FsPath;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
@@ -29,7 +28,6 @@ use gobby_core::route_family::ProxiedCheck;
 use gobby_core::session_ref::{SessionRefError, resolve_reference};
 use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value, json};
-use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::{
@@ -44,10 +42,11 @@ use crate::git::{RootError, require_root};
 use crate::write::{WriteError, task_json};
 
 const MAX_REASON_CHARS: usize = 120;
-const COMPARE_READ_LIMIT: Duration = Duration::from_millis(500);
 
 /// Observe Python's single successful plain close after it answered. A concurrent update
 /// between that answer and this read can register a mismatch.
+/// Repeated closes preserve the first close's reason, session and commit. A repeat can
+/// register a mismatch against the new request even though its original close is intact.
 pub(crate) async fn check_proxied_close(
     pool: Reads,
     parts: &Parts,
@@ -84,14 +83,17 @@ pub(crate) async fn check_proxied_close(
     let Ok(reference) = percent_decode_str(reference).decode_utf8() else {
         return ProxiedCheck::Mismatch("/task".into());
     };
-    match timeout(COMPARE_READ_LIMIT, async {
-        let client = connect(&pool).await.map_err(|_| "/task")?;
+    let check = async {
+        let client = connect(&pool).await.map_err(|_| "read_unavailable")?;
         let task = admitted_task(&client, parts, &reference, StatusCode::BAD_REQUEST)
             .await
-            .map_err(|_| "/task")?;
+            .map_err(|failure| match failure {
+                Failure::Internal | Failure::Unavailable => "read_unavailable",
+                _ => "/task",
+            })?;
         let project = request_project(&client, &parts.headers)
             .await
-            .map_err(|_| "/task")?;
+            .map_err(|_| "read_unavailable")?;
         if let Some(project) = project {
             let actual = task["project_id"]
                 .as_str()
@@ -101,12 +103,11 @@ pub(crate) async fn check_proxied_close(
             }
         }
         compare_plain_close(&task, &answer, &input.reason)
-    })
-    .await
-    {
-        Ok(Ok(())) => ProxiedCheck::Verified,
-        Ok(Err(field)) => ProxiedCheck::Mismatch(field.into()),
-        Err(_) => ProxiedCheck::Mismatch("/task".into()),
+    }
+    .await;
+    match check {
+        Ok(()) => ProxiedCheck::Verified,
+        Err(detail) => ProxiedCheck::Mismatch(detail.into()),
     }
 }
 

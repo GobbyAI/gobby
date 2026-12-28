@@ -480,6 +480,25 @@ fn compares_the_recorded_operator_close_without_writing() -> Result<()> {
         answer["updated_at"] = json!(stamp);
         answer["state"]["closed_at"] = json!(stamp);
 
+        let (parts, ()) = Request::post(path)
+            .header("X-Gobby-Project-Id", project)
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(operator.clone())
+            .body(())?
+            .into_parts();
+        let unbound = TasksFamily::new();
+        assert_eq!(
+            RouteFamily::<()>::check_proxied(
+                &unbound,
+                &parts,
+                &serde_json::to_vec(body)?,
+                ok,
+                &serde_json::to_vec(&answer)?,
+            )
+            .await,
+            ProxiedCheck::Mismatch("read_unavailable".into())
+        );
+
         let before = task_rows().await?;
         let still_open = check(path, operator.clone(), ok, body, &answer).await?;
         assert_eq!(task_rows().await?, before);
