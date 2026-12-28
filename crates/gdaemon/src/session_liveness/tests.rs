@@ -465,6 +465,66 @@ fn liveness_cleanup_error_keeps_expiry_and_remaining_cleanup() -> Result<()> {
 }
 
 #[test]
+fn liveness_stale_expiry_cleanup_preserves_revived_session_resources() -> Result<()> {
+    with_fixture(async |fixture| {
+        let id = Uuid::from_u128(38);
+        let terminal = Uuid::from_u128(39);
+        let candidate = fixture
+            .session(id, MACHINE, "active", json!({"parent_pid": 321}))
+            .await?;
+        let expired = expire_if_active(
+            &fixture.monitor.pool,
+            id,
+            MACHINE,
+            candidate.updated_at,
+            &fixture.monitor.status_sink,
+        )
+        .await?
+        .expect("the observed session expires before the revival");
+        assert_eq!(fixture.status(id).await?, "expired");
+
+        let db = fixture.monitor.pool.get().await?;
+        db.execute(
+            "UPDATE sessions SET status = 'active', updated_at = updated_at + interval '1 second'
+             WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+        db.execute(
+            "INSERT INTO hook_force_continue_budgets (session_id, execution_num, count)
+             VALUES ($1, 1, 1)",
+            &[&id],
+        )
+        .await?;
+        drop(db);
+        fixture.terminal(terminal, id, "live", "gobby").await?;
+
+        fixture.monitor.clean_up(&expired, TERMINAL_PROBE).await;
+
+        assert_eq!(fixture.status(id).await?, "active");
+        let db = fixture.monitor.pool.get().await?;
+        let resources = db
+            .query_one(
+                "SELECT state, session_id,
+                        EXISTS (SELECT 1 FROM hook_force_continue_budgets WHERE session_id = $2)
+                 FROM terminals WHERE id = $1",
+                &[&terminal, &id],
+            )
+            .await?;
+        assert_eq!(
+            (
+                resources.try_get::<_, String>(0)?.as_str(),
+                resources.try_get::<_, Option<Uuid>>(1)?,
+                resources.try_get::<_, bool>(2)?,
+            ),
+            ("live", Some(id), true),
+            "cleanup for the earlier expiry must preserve the revived terminal binding and hook budget",
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn liveness_spares_live_unknown_remote_managed_and_changed_sessions() -> Result<()> {
     with_fixture(async |fixture| {
         let owned = Uuid::from_u128(31);
