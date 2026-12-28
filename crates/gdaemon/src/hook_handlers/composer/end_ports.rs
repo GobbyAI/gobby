@@ -64,6 +64,8 @@ pub trait EndServices: Sync {
     fn wait_cutoff(&self) -> Option<Instant> {
         None
     }
+    /// End the session's speech without waiting for it.
+    fn release_speech(&self, _session: Uuid) {}
 }
 
 /// The decided settlement of one admitted run, with the facts read before the run is locked.
@@ -122,6 +124,7 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
             match step {
                 SessionEndStep::UnregisterProcessor => {
                     unregister_session_end_processor(self.processor, session_id);
+                    self.services.release_speech(session_id);
                 }
                 SessionEndStep::CancelSpawnedClear => {
                     schedule_spawned_clear(

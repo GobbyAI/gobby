@@ -9666,6 +9666,9 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
   Differences from Python: the `tts_status` error frame carries `reply_id` and no `conversation_id`, because the shared speech object does not know the conversation. A failed synthesis sends the fixed text "TTS synthesis failed" where Python sends the exception's text.
 
   Before activating Voice, `VoiceWsHost::resolve` must let a socket hear only a session its caller may read, checked again when speech is turned on. The tests use synthetic engines. No real speech engine or audio device was used.
+- **Dormant spoken replies of terminal sessions (#27414, slice 2).** Tests: `5475b4b03c431a472d9f71f41041abaa6c33a023`. A turn's Stop flushes its transcript, then the shared speech object speaks the last text of the turn's completed assistant message, without holding up the Stop. The object keeps that text only while a listener with speech on hears the session. A new user message, a failed flush or the session's release drops it unspoken. Ending a session stops only its speech; stopping the daemon ends all of it.
+
+  Difference from Python (owner rulings 6c5d0eaa and b50d97ef): Python speaks every assistant message as it streams, also those before a tool call. Rust speaks only the final reply. The speech object exists only when the Voice route is explicitly native, so nothing changes before its activation, and the `VoiceWsHost::resolve` condition above applies to these replies too.
 <!-- gport:end found:VOICE -->
 
 ### MCP-CRATE

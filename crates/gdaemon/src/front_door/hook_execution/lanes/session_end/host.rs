@@ -22,6 +22,7 @@ use gobby_core::family::{ConfigEpoch, FramePublisher};
 use gobby_core::json::Json;
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
+use gobby_core::voice::AttachedVoice;
 use gobby_sessions::events::StatusEffects;
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::mutate::StatusSink;
@@ -31,6 +32,7 @@ use gobby_sessions::processor::{
 use gobby_sessions::status_sink_from;
 use gobby_sessions::transcript_mirror::TranscriptMirror;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
+use gobby_voice::attached::AttachedSpeech;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -51,6 +53,7 @@ pub(super) struct EndProcessorHost<C> {
     publisher: Arc<dyn FramePublisher>,
     sink: StatusSink,
     mirror: WorkerTranscriptMirror<C>,
+    speech: Option<Arc<AttachedSpeech>>,
     started: Instant,
 }
 
@@ -74,6 +77,7 @@ impl<C> EndProcessorHost<C> {
                 Some(Arc::clone(&handles.activity)),
             ),
             mirror: WorkerTranscriptMirror::new(Arc::clone(&handles.pool), ops),
+            speech: handles.attached_speech.clone(),
             started: Instant::now(),
         }
     }
@@ -235,7 +239,19 @@ impl<C: WorkerChannel + Send + Sync + 'static> ProcessorHost for EndProcessorHos
                         .publisher
                         .publish_frames(&frame, vec![frame.to_string()]);
                 }
-                ProcessorEvent::Speech { .. } | ProcessorEvent::Usage(_) => {}
+                ProcessorEvent::Speech {
+                    session_id,
+                    message,
+                    complete,
+                } => {
+                    if let (Some(speech), Some(message)) = (&self.speech, message.as_object()) {
+                        // Best effort: speech never holds up the transcript.
+                        let _ = speech
+                            .feed_attached_session(&session_id.to_string(), message, complete)
+                            .await;
+                    }
+                }
+                ProcessorEvent::Usage(_) => {}
             }
             Ok(())
         })
