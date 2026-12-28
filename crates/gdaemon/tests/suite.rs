@@ -407,6 +407,8 @@ mod mcp_registry_hook;
 #[path = "mcp_registry_management.rs"]
 mod mcp_registry_management;
 mod mcp_spawn_preview;
+#[path = "mcp_tool_results.rs"]
+mod mcp_tool_results;
 
 #[path = "mcp_resolve.rs"]
 mod mcp_resolve;

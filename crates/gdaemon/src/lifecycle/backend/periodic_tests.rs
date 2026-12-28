@@ -19,6 +19,8 @@ mod dream_retention;
 mod memory_background;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
+#[path = "periodic_tests/tool_result_cleanup.rs"]
+mod tool_result_cleanup;
 #[path = "periodic_tests/unhealthy_runs.rs"]
 mod unhealthy_runs;
 #[path = "periodic_tests/workflow_audit_retention.rs"]
