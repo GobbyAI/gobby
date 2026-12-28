@@ -127,9 +127,15 @@ fn failed_restore(
         .filter(|name| !progress.replaced.contains(name))
         .collect();
     let burn_note = burn_swapped_over(bin_dir, request, progress);
+    let warning_note = if progress.warnings.is_empty() {
+        String::new()
+    } else {
+        format!("warnings: {}; ", progress.warnings.join("; "))
+    };
     io::Error::other(format!(
         "restore of generation {} failed after the daemon was stopped; replaced: {}; \
-         not replaced: {}; cause: {cause}; {burn_note}the daemon is stopped and was not restarted",
+         not replaced: {}; cause: {cause}; {burn_note}{warning_note}\
+         the daemon is stopped and was not restarted",
         request.generation_id,
         names(&progress.replaced),
         names(&not_replaced),
