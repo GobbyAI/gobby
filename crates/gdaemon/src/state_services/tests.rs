@@ -212,6 +212,8 @@ pub(crate) fn services(
         terminals,
         #[cfg(unix)]
         composer: None,
+        #[cfg(unix)]
+        host_owner: None,
         terminal_ws: None,
         recovery_pool: None,
         activated: Vec::new(),
