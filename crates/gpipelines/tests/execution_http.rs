@@ -608,18 +608,27 @@ fn approval(surface: &Surface, decision: &str) -> (Uuid, String) {
 
 #[test]
 fn execution_http_approve_uses_the_project_of_each_waiting_run() {
-    assert_http_decision_uses_run_project("approve");
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    assert_eq!(
+        http_decision_projects(&surface, "approve"),
+        [PROJECT, FOREIGN]
+    );
 }
 
 #[test]
 fn execution_http_reject_uses_the_project_of_each_waiting_run() {
-    assert_http_decision_uses_run_project("reject");
-}
-
-fn assert_http_decision_uses_run_project(decision: &str) {
     let Some(surface) = Surface::new() else {
         return;
     };
+    assert_eq!(
+        http_decision_projects(&surface, "reject"),
+        [PROJECT, FOREIGN]
+    );
+}
+
+fn http_decision_projects(surface: &Surface, decision: &str) -> [Uuid; 2] {
     surface.fx.sql(&format!(
         "INSERT INTO projects (id, name) VALUES ('{FOREIGN}', 'second execution project')"
     ));
@@ -627,7 +636,7 @@ fn assert_http_decision_uses_run_project(decision: &str) {
         &surface.oracle["approvals"]["http_approve"]["waiting_database"]["execution"],
     );
 
-    for project in [PROJECT, FOREIGN] {
+    [PROJECT, FOREIGN].map(|project| {
         let expected = &surface.oracle["approvals"][format!("http_{decision}")];
         if project != PROJECT {
             surface.seed_definition_in(&expected["waiting_database"]["execution"], project);
@@ -667,7 +676,6 @@ fn assert_http_decision_uses_run_project(decision: &str) {
         assert_eq!(reply.0, StatusCode::OK, "{decision} in project {project}");
         replay(reply, &expected["decision"]);
         let row = surface.fx.run(store.get_execution(id)).unwrap().unwrap();
-        assert_eq!(row.project_id, project);
         assert_eq!(
             row.status.as_str(),
             expected["decided_database"]["execution"]["status"]
@@ -679,7 +687,8 @@ fn assert_http_decision_uses_run_project(decision: &str) {
                 .unwrap()
                 .is_none()
         );
-    }
+        row.project_id
+    })
 }
 
 #[test]

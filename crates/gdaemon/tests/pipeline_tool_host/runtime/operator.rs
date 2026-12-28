@@ -13,9 +13,8 @@ use tokio::net::TcpListener;
 
 use super::{
     Arc, CompatClient, ExecError, ExecutionStatus, Fixture, Harness, LauncherScope, Loader, Mutex,
-    PROJECT, Uuid, Value, call, compose, json, model,
+    PROJECT, PipelineExecution, USER, Uuid, Value, call, compose, json, model,
 };
-use crate::pipeline_tool_host::LAUNCHING_USER;
 
 const SECRET: &str = "fixture-daemon-worker-proof";
 const NAME: &str = "fixture-operator";
@@ -71,7 +70,7 @@ async fn operator(
             "class": "daemon_owned",
             "pipeline_execution_id": id,
             "launcher_bound": true,
-            "launcher_user_id": LAUNCHING_USER,
+            "launcher_user_id": USER,
         })
     );
     let snapshot =
@@ -133,11 +132,13 @@ fn definition(grant: bool) -> Value {
     .expect("valid operator pipeline")
 }
 
-fn exercise(grant: bool) {
-    let Some(fx) = Fixture::new() else { return };
+fn run_after_snapshot_change(
+    fx: &Fixture,
+    grant: bool,
+) -> (Uuid, Result<PipelineExecution, ExecError>, Vec<Value>) {
     let (compat, seen) = fx.run(worker(Arc::clone(&fx.pool)));
     let loader = Loader::new(vec![definition(grant)]);
-    let Harness { control, .. } = compose(&fx, Arc::clone(&loader), Some(compat));
+    let Harness { control, .. } = compose(fx, Arc::clone(&loader), Some(compat));
     let paused = fx.run(control.run_foreground(call(NAME))).expect("started");
     let Err(ExecError::ApprovalRequired(approval)) = paused else {
         panic!("expected the gate, got {paused:?}");
@@ -147,39 +148,37 @@ fn exercise(grant: bool) {
     // The installed definition changes while the execution has its original snapshot.
     *loader.0.lock().expect("fixture definitions") = vec![definition(!grant)];
     let result = fx.run(control.approve(&approval.token, None, LauncherScope::unbound()));
-    let calls = seen.0.lock().expect("worker record");
-    if grant {
-        let end = result.unwrap_or_else(|error| {
-            panic!("granted operator step must finish through the worker: {error}")
-        });
-        assert_eq!(end.status, ExecutionStatus::Completed);
-        assert_eq!(end.outputs_json, Some(json!({"delivery": "fixture-only"})));
-        assert_eq!(calls.len(), 1);
-        assert_eq!(
-            calls[0]["authority"]["pipeline_execution_id"],
-            approval.execution_id.to_string()
-        );
-    } else {
-        let refused = result.expect_err("the original snapshot did not grant operator messaging");
-        assert_eq!(
-            refused.to_string(),
-            format!(
-                "MCP step operator failed: gobby-communications:send_operator_message returned error: {DENIED}"
-            )
-        );
-        assert!(
-            calls.is_empty(),
-            "a refused step must never reach the worker"
-        );
-    }
+    let calls = std::mem::take(&mut *seen.0.lock().expect("worker record"));
+    (approval.execution_id, result, calls)
 }
 
 #[test]
 fn an_operator_step_keeps_the_grant_from_its_launch() {
-    exercise(true);
+    let Some(fx) = Fixture::new() else { return };
+    let (id, result, calls) = run_after_snapshot_change(&fx, true);
+    let end = result.expect("granted operator step finishes through the worker");
+    assert_eq!(end.status, ExecutionStatus::Completed);
+    assert_eq!(end.outputs_json, Some(json!({"delivery": "fixture-only"})));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["authority"]["pipeline_execution_id"],
+        id.to_string()
+    );
 }
 
 #[test]
 fn an_operator_step_cannot_gain_a_grant_after_launch() {
-    exercise(false);
+    let Some(fx) = Fixture::new() else { return };
+    let (_, result, calls) = run_after_snapshot_change(&fx, false);
+    let refused = result.expect_err("the original snapshot did not grant operator messaging");
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "MCP step operator failed: gobby-communications:send_operator_message returned error: {DENIED}"
+        )
+    );
+    assert!(
+        calls.is_empty(),
+        "a refused step must never reach the worker"
+    );
 }

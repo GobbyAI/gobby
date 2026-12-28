@@ -7,7 +7,7 @@ use gobby_agents::messaging::Mailbox;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::mcp::compat_client::CompatClient;
 use gobby_daemon::pipeline_host::{PipelineRuntime, PipelineToolHost, RuntimePorts};
-use gobby_pipelines::executions::{ExecutionStatus, ExecutionStore};
+use gobby_pipelines::executions::{ExecutionStatus, ExecutionStore, PipelineExecution};
 use gobby_pipelines::executor::{
     BoxFuture, CommandRunner, ExecError, ExecOutcome, ExecRequest, PipelineLoader,
     PipelineSessions, PromptFailure, PromptRunner, RegisterSession, SessionRecord,
@@ -320,22 +320,24 @@ fn held_rows(fx: &Fixture) -> (Uuid, Value, Value) {
 
 #[test]
 fn active_calls_cannot_write_after_lease_supersession() {
-    assert_active_call_cannot_write(Loss::Superseded);
+    let Some(fx) = Fixture::new() else { return };
+    assert!(active_call_after_loss(&fx, Loss::Superseded).is_err());
 }
 
 #[test]
 fn active_calls_cannot_write_after_lease_revocation() {
-    assert_active_call_cannot_write(Loss::Revoked);
+    let Some(fx) = Fixture::new() else { return };
+    assert!(active_call_after_loss(&fx, Loss::Revoked).is_err());
 }
 
 #[test]
 fn active_calls_cannot_write_after_lease_reacquisition() {
-    assert_active_call_cannot_write(Loss::Regained);
+    let Some(fx) = Fixture::new() else { return };
+    assert!(active_call_after_loss(&fx, Loss::Regained).is_err());
 }
 
-fn assert_active_call_cannot_write(loss: Loss) {
-    let Some(fx) = Fixture::new() else { return };
-    epoch(&fx, 1);
+fn active_call_after_loss(fx: &Fixture, loss: Loss) -> Result<PipelineExecution, ExecError> {
+    epoch(fx, 1);
     fx.pool.rebind_fence(WriteFence::new(LEASE, 1));
     let definition = model::normalize(json!({
         "name": "fixture-held",
@@ -350,21 +352,21 @@ fn assert_active_call_cannot_write(loss: Loss) {
         shared,
         waiter,
         ..
-    } = compose(&fx, Loader::new(vec![definition]), None);
+    } = compose(fx, Loader::new(vec![definition]), None);
     let pending = fx.run(async {
         let run = Arc::clone(&control);
         let pending = tokio::spawn(async move { run.run_foreground(call("fixture-held")).await });
         shared.hold_started.notified().await;
         pending
     });
-    let before = held_rows(&fx);
+    let before = held_rows(fx);
     assert!(control.is_active(before.0), "{loss:?}");
     match loss {
-        Loss::Superseded => epoch(&fx, 2),
+        Loss::Superseded => epoch(fx, 2),
         Loss::Revoked => fx.pool.revoke_fence(),
         Loss::Regained => {
             fx.pool.revoke_fence();
-            epoch(&fx, 2);
+            epoch(fx, 2);
             fx.pool.rebind_fence(WriteFence::new(LEASE, 2));
         }
     }
@@ -373,10 +375,10 @@ fn assert_active_call_cannot_write(loss: Loss) {
         .run(pending)
         .expect("the call task returned")
         .expect("started");
-    assert!(outcome.is_err(), "a stale write must fail after {loss:?}");
-    assert_eq!(held_rows(&fx), before, "{loss:?}");
+    assert_eq!(held_rows(fx), before, "{loss:?}");
     assert!(shared.seen().is_empty(), "{loss:?}");
     assert_eq!(waiter.notify(before.0, &Value::Null), 0, "{loss:?}");
+    outcome
 }
 
 fn run_count(fx: &Fixture) -> i64 {
