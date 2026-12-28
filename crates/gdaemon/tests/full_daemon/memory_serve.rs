@@ -442,7 +442,10 @@ fn compiled_proxy_memory_tool_still_reaches_the_worker() {
     ] {
         let (status, result) = tool(&daemon, RECORDS, name, arguments);
         assert_eq!(status, 200, "{name}: {result}");
-        assert!(ran_in_python(&daemon, RECORDS, name), "{name} stayed native");
+        assert!(
+            ran_in_python(&daemon, RECORDS, name),
+            "{name} stayed native"
+        );
     }
     daemon.teardown();
 }
