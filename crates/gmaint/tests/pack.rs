@@ -487,6 +487,38 @@ async fn no_daemon_starts_during_an_unpack() -> TestResult {
 }
 
 #[test]
+fn unpack_refuses_maintenance_control_members_during_preparation() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let claim = maintenance_claim(&target.home)?;
+    let pid = target.home.join("gobby.pid");
+    let ordinary = target.home.join("ordinary");
+    fs::write(&ordinary, b"original")?;
+
+    for name in ["gobby/gobby.pid", "gobby/gobby.pid.lock"] {
+        archive(
+            &output,
+            &[
+                (EntryType::Regular, "gobby/ordinary", 0o600, b"replacement"),
+                (EntryType::Regular, name, 0o600, b""),
+            ],
+        )?;
+        let error = UnpackPlan::prepare(&target.locations(), &output, false)
+            .expect_err("maintenance control members must be refused during preparation");
+        assert!(
+            error.to_string().contains("maintenance control path"),
+            "unexpected rejection for {name}: {error}"
+        );
+        assert_eq!(fs::read(&ordinary)?, b"original");
+        assert!(claim_pid_file(&pid, Role::Daemon)?.is_none());
+    }
+
+    drop(claim);
+    assert!(claim_pid_file(&pid, Role::Daemon)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn archives_are_created_private() -> TestResult {
     let host = Installation::new()?;
     let output = host.output();
