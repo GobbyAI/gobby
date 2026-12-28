@@ -11819,3 +11819,7 @@ Native related-memory lookup requires the resolved dispatch project to match the
   - Arguments that do not match a tool's schema are refused with that schema.
   - Only Native tools run. Any other target gets "Tool call failed" until external tools follow. `SERVER_NOT_FOUND` is answered only where no external or worker backend could know the server.
 - **Dropped connection:** a call that has started finishes after its socket is gone, and a frame queued behind it never runs.
+
+### #27256 Dispatch lease renewal by the agent monitor
+
+- The native `dispatch-mutex-refresh` step is registered under `CP-WAVE2-CUT` and dormant. Like Python, it renews at most 100 runs a pass and continues by offset, so a run can miss a pass when earlier runs in the list end between two passes. One difference from Python: each renewal first locks the run's row and requires the run to be still active, so a run that ended after the list was read does not keep or regain its lease for another ten minutes.

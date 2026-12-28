@@ -1,6 +1,6 @@
 //! Proof-based reconciliation of machine-local runs after daemon restart.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_sessions::mutate::StatusSink;
 use gobby_tasks::write::dispatch_mutex::DispatchMutexRow;
@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{RunReadError, RunStatus};
+use crate::spawn_prepare::DISPATCH_LEASE_TTL;
 use crate::termination::{RunEnding, store_ending};
 
 mod credentials;
@@ -324,13 +325,15 @@ pub async fn revoke_parked_run(pool: &Pool, machine: Uuid, run: Uuid) -> Result<
 }
 
 #[derive(PartialEq, Eq)]
-enum Lease {
+pub(super) enum Lease {
     Free,
     Foreign,
     Refreshed,
 }
 
-async fn renew_dispatch_lease(
+/// Renews the task's lease if `run` holds it, or restores a missing one that `run`'s own spawn
+/// took. The caller already holds the lock on the run's row.
+pub(super) async fn renew_dispatch_lease(
     tx: &Transaction<'_>,
     task: Uuid,
     run: Uuid,
@@ -338,7 +341,7 @@ async fn renew_dispatch_lease(
 ) -> Result<Lease, RunReadError> {
     tx.acquire_lock(&DispatchMutexRow { task_id: task }).await?;
     let now = Utc::now();
-    let until = now + TimeDelta::minutes(10);
+    let until = now + DISPATCH_LEASE_TTL;
     let row = tx
         .query_opt(
             "SELECT run_id, lease_holder, action_kind FROM task_dispatch_mutex
@@ -385,7 +388,7 @@ async fn renew_dispatch_lease(
     Ok(Lease::Refreshed)
 }
 
-fn metadata(stored: Option<Value>) -> Map<String, Value> {
+pub(super) fn metadata(stored: Option<Value>) -> Map<String, Value> {
     match stored {
         Some(Value::Object(metadata)) => metadata,
         Some(Value::String(legacy)) => serde_json::from_str(&legacy).unwrap_or_default(),
