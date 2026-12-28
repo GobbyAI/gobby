@@ -158,6 +158,7 @@ impl MirrorWorker {
             while let Ok(request) = read_frame(&mut peer, 64 * 1024).await {
                 let frame: Value = serde_json::from_slice(&request)?;
                 let value = match frame["body"]["op"].as_str() {
+                    Some("composer.record_submit") => json!(true),
                     Some("communications.transcript_mirror_start_offset") => json!(0),
                     Some("communications.get_transcript_delivery") => json!(false),
                     Some(

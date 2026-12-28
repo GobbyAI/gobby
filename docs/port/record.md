@@ -4112,9 +4112,9 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 
 <!-- gport:kept debt:SES-3B -->
 - #27298 measured startup transcript registration for 1,001 rows at 48.755 s,
-  46.931 s, and 34.055 s across three isolated Mac runs. These timings cover
-  registration and exclude fixture setup and transcript seeding. Review the
-  startup cost before enabling the native processor. The cut remains off.
+  46.931 s, 34.055 s, and 55.902 s across four isolated Mac runs. These timings
+  cover registration and exclude fixture setup and transcript seeding. Review
+  the startup cost before enabling the native processor. The cut remains off.
 <!-- gport:end debt:SES-3B -->
 
 ### AG-4: Worktrees and clones
