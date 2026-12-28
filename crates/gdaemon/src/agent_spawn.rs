@@ -10,10 +10,13 @@ mod launch_prompt;
 mod preflight;
 #[cfg(unix)]
 pub(crate) mod production;
+mod relaunch;
 pub(crate) mod request;
 mod retirement;
 mod safety;
 mod settle;
+
+pub use relaunch::Relaunch;
 
 use std::collections::BTreeMap;
 use std::fmt;
