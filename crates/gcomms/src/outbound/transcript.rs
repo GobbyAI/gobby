@@ -258,12 +258,7 @@ pub async fn renew_parts(
             "part_count": manifest.part_count,
         });
         let confirmed = confirmed_prefix(&stored, manifest.part_count)
-            .filter(|ids| {
-                stored
-                    .metadata_json
-                    .get(MANIFEST)
-                    .map_or_else(|| ids.is_empty(), |previous| previous == &encoded)
-            })
+            .filter(|ids| ids.is_empty() || stored.metadata_json.get(MANIFEST) == Some(&encoded))
             .map(<[Value]>::len);
         let (write, progress) = if let Some(confirmed) = confirmed {
             stored.metadata_json[MANIFEST] = encoded;

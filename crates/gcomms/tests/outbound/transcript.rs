@@ -231,16 +231,26 @@ async fn an_equal_length_render_cannot_reuse_another_manifest_prefix() -> Result
     let Reservation::Acquired(row, claim) = reserve(&db.pool, &reply).await? else {
         anyhow::bail!("fresh delivery was not claimed");
     };
+    let different_render = RenderManifest {
+        digest: [43; 32],
+        ..TWO_PARTS
+    };
     assert_eq!(
         renew_parts(&db.pool, &row, claim, TWO_PARTS).await?,
         PartProgress::Ready { confirmed: 0 },
         "the original manifest authorizes part one"
     );
+    assert_eq!(
+        renew_parts(&db.pool, &row, claim, different_render).await?,
+        PartProgress::Ready { confirmed: 0 },
+        "a changed render is allowed before any part is confirmed"
+    );
+    assert_eq!(
+        renew_parts(&db.pool, &row, claim, TWO_PARTS).await?,
+        PartProgress::Ready { confirmed: 0 },
+        "the original render can be restored before the first checkpoint"
+    );
     assert!(checkpoint_part(&db.pool, &row, claim, 0, "801").await?);
-    let different_render = RenderManifest {
-        digest: [43; 32],
-        ..TWO_PARTS
-    };
     assert_eq!(
         renew_parts(&db.pool, &row, claim, different_render).await?,
         PartProgress::Incompatible
