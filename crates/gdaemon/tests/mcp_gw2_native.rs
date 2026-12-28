@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
     AgentSession, GatewayHarness, HarnessOptions, NATIVE_EXTERNAL_FIXTURE, POLICY_PROBE_BOOTSTRAP,
-    RECORDING_SERVER, RECORDING_TOOL, SEED_MACHINE_ID, SEED_PROJECT_ID, seed_project,
-    seed_recording_server,
+    RECORDING_TEMPLATE, RECORDING_TOOL, SEED_MACHINE_ID, SEED_PROJECT_ID, seed_project,
+    seed_recording_server, seed_recording_template,
 };
 use crate::mcp_gw2_agent::{
     CALL_PATH, Counts, MARKS, Mark, NOTHING, OPEN_ERRORS, OTHER_PROJECT, assert_blocked,
@@ -72,7 +72,8 @@ fn external_harness(native_tools: &[&str]) -> GatewayHarness {
         HarnessOptions {
             configure: Some(Box::new(|context| {
                 crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
-                seed_recording_server(context)
+                seed_recording_server(context)?;
+                seed_recording_template(context)
             })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
             native_mount: true,
@@ -183,14 +184,8 @@ fn management_harness() -> GatewayHarness {
     external_harness(&[NATIVE_EXTERNAL_FIXTURE, &format!("{server}:{tool}")])
 }
 
-/// Adds the seeded recording server once more under `name`, and answers whether it connected.
-/// Its own description keeps the daemon from asking a model for one.
+/// Adds the recording server once more under `name`, and answers whether it connected.
 fn add_recording_server(harness: &GatewayHarness, name: &str) -> bool {
-    let rows = harness.query(
-        "SELECT args ->> 0 FROM mcp_servers WHERE name = $1",
-        &[&RECORDING_SERVER],
-    );
-    let launcher: String = rows.first().expect("the seeded recording server").get(0);
     let (server, tool) = ADD_SERVER;
     let headers = [(
         "authorization",
@@ -205,10 +200,7 @@ fn add_recording_server(harness: &GatewayHarness, name: &str) -> bool {
             "tool_name": tool,
             "arguments": {
                 "name": name,
-                "transport": "stdio",
-                "command": "/bin/sh",
-                "args": [launcher],
-                "description": "Records its calls.",
+                "template": RECORDING_TEMPLATE,
                 "scope": "global",
             },
         }),

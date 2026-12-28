@@ -11,6 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::mcp::routing::ToolKey;
@@ -18,6 +19,7 @@ use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_daemon::mcp_client::PoolConfig;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
+use gobby_templates::sync::mcp_templates::{McpTemplateScan, sync_bundled_mcp_templates};
 use gobby_test_support::credentials::{
     AgentTokenClaims, CAPABILITY_SIGNING_KEY_FILENAME, mint_agent_token, mint_session_token,
     write_capability_signing_key,
@@ -66,6 +68,8 @@ const SESSION_TOKEN_TTL: i64 = 3600;
 /// The recording stdio server and its one tool.
 pub const RECORDING_SERVER: &str = "fixture-recording";
 pub const RECORDING_TOOL: &str = "record_payload";
+/// The template that adds the recording server under another name.
+pub const RECORDING_TEMPLATE: &str = "fixture-recording-template";
 /// The variable that makes this binary serve the recording server, naming its directory.
 const RECORDING_VARIABLE: &str = "GOBBY_FIXTURE_RECORDING_DIR";
 /// The recording server's calls, one line of arguments each, and the file that holds its tool.
@@ -1632,6 +1636,54 @@ pub fn seed_recording_server(context: &SeedContext<'_>) -> Result<(), String> {
         )
         .map(drop)
         .map_err(|error| format!("seed the recording server: {error}"))
+}
+
+/// Publishes [`RECORDING_TEMPLATE`] through the template sync, after [`seed_recording_server`]
+/// wrote the launcher. The description it gives a server keeps the daemon from asking a model
+/// for one.
+pub fn seed_recording_template(context: &SeedContext<'_>) -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|error| format!("create the template root: {error}"))?;
+    let launcher = recording_dir(context.home).join("serve");
+    fs::write(
+        root.path().join("recording.yaml"),
+        format!(
+            "name: {RECORDING_TEMPLATE}\ndescription: Records its calls.\nversion: 1\n\
+             transport: stdio\ncommand: /bin/sh\nargs: {}\n",
+            json!([launcher])
+        ),
+    )
+    .map_err(|error| format!("write the recording template: {error}"))?;
+    let report = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|error| format!("build the template sync's runtime: {error}"))?
+        .block_on(async {
+            let settings = PoolSettings {
+                max_size: 1,
+                application_name: "gobby-gdaemon-gw2-template".into(),
+                acquire_timeout: Duration::from_secs(5),
+            };
+            let pool = Pool::build(context.database_url, settings)
+                .map_err(|error| format!("build the template sync's pool: {error}"))?;
+            Ok::<_, String>(
+                sync_bundled_mcp_templates(
+                    &pool,
+                    McpTemplateScan {
+                        roots: &[root.path().to_path_buf()],
+                        tag: "fixture",
+                        project_id: None,
+                        project_root: None,
+                    },
+                )
+                .await,
+            )
+        })?;
+    if report.synced == 1 && report.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("publish the recording template: {report:?}"))
+    }
 }
 
 /// Serves the recording server over stdio from `dir`, until its client closes standard input.
