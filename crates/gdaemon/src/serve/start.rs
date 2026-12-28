@@ -98,8 +98,8 @@ pub(super) fn raise_nofile_limit(
 pub(super) enum ServeFixture {
     #[cfg(unix)]
     PublishTemplates(TemplateFixture),
-    /// The executable that hosts the child watchdog: a harness serves from a binary without one.
-    NativeExternalMcp(std::path::PathBuf),
+    /// The harness's pool policy: it serves from a binary without a child watchdog.
+    NativeExternalMcp(crate::mcp_client::PoolConfig),
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
@@ -435,10 +435,10 @@ where
             && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp(_))))
         {
             let policy = policy.as_ref().context("native external MCP requires a gateway policy")?;
-            let mut config = crate::mcp_client::PoolConfig::default();
-            if let Some(ServeFixture::NativeExternalMcp(watchdog_host)) = &fixture {
-                config.watchdog_host.clone_from(watchdog_host);
-            }
+            let config = match &fixture {
+                Some(ServeFixture::NativeExternalMcp(config)) => config.clone(),
+                _ => crate::mcp_client::PoolConfig::default(),
+            };
             extensions.insert(mcp::external::ExternalBackend::new(
                 Arc::clone(&pool),
                 home,

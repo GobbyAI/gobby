@@ -142,12 +142,11 @@ where
 }
 
 /// Serve with native external MCP ownership for an isolated harness. The daemon CLI cannot select
-/// this entry point. `watchdog_host` hosts the child watchdog of every stdio server; the daemon
-/// itself always uses its own executable.
+/// this entry point; the daemon itself always uses the default pool policy.
 #[cfg(any(unix, windows))]
 pub fn run_form_with_native_external_mcp<P, F>(
     form: StartForm,
-    watchdog_host: &Path,
+    config: crate::mcp_client::PoolConfig,
     probes: F,
 ) -> Result<ServeExit>
 where
@@ -161,9 +160,7 @@ where
         &[],
         probes,
         None,
-        Some(start::ServeFixture::NativeExternalMcp(
-            watchdog_host.to_path_buf(),
-        )),
+        Some(start::ServeFixture::NativeExternalMcp(config)),
     )
 }
 

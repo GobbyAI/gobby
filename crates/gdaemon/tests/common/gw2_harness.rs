@@ -15,6 +15,7 @@ use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::mcp::routing::ToolKey;
 use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp_client::PoolConfig;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
 use gobby_test_support::credentials::{
@@ -1711,11 +1712,18 @@ fn run_rust_daemon() -> ! {
     let selection = std::env::var(NATIVE_TOOLS_VARIABLE).unwrap_or_default();
     if selection == NATIVE_EXTERNAL_FIXTURE {
         assert_eq!(mount, GatewayMount::Native);
-        gobby_daemon::serve::run_form_with_native_external_mcp(
-            StartForm::Worker,
-            Path::new(GDAEMON),
-            |_| FixtureProbes,
-        )
+        // This binary hosts no child watchdog, and a launch refuses a server log behind a link,
+        // as the system temporary directory is on macOS.
+        let home = gobby_core::gobby_home().expect("the fixture's Gobby home");
+        let home = fs::canonicalize(home).expect("resolve the fixture's Gobby home");
+        let config = PoolConfig {
+            watchdog_host: GDAEMON.into(),
+            server_log: home.join("logs").join("mcp-servers.log"),
+            ..PoolConfig::default()
+        };
+        gobby_daemon::serve::run_form_with_native_external_mcp(StartForm::Worker, config, |_| {
+            FixtureProbes
+        })
         .expect("serve the isolated Rust runner with native external MCP");
         std::process::exit(0);
     }
