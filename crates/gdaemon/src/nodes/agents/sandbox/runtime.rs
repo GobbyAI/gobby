@@ -334,6 +334,7 @@ pub fn prepare_launch_with(
             .deny_read_paths
             .iter()
             .chain(&resolved.deny_write_paths)
+            .chain(&resolved.literal_deny_write_paths)
             .map(PathBuf::from)
             .collect(),
         run_socket_root: caches::native_cargo_grants(inputs, &layout).0,
