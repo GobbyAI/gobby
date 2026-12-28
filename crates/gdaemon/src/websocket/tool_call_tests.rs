@@ -543,8 +543,11 @@ async fn a_second_frame_waits_and_a_started_tool_finishes_without_its_socket() {
     );
 
     // The connection is dropped in the middle of a call, as it is when its credential ends.
+    // The started tool finishes, and the frame queued behind it never runs.
+    fixture.probe.take();
     socket.send(call("third", "held")).await;
     fixture.event("started").await;
+    socket.send(call("fourth", "echo")).await;
     socket.driver.abort();
     let dropped = within(&mut socket.driver, "the connection is dropped").await;
     assert!(dropped.expect_err("an aborted connection").is_cancelled());
@@ -560,4 +563,9 @@ async fn a_second_frame_waits_and_a_started_tool_finishes_without_its_socket() {
         "nothing of the socket stays behind",
     )
     .await;
+    assert_eq!(
+        fixture.probe.take(),
+        Vec::<Value>::new(),
+        "a dropped connection started another call"
+    );
 }
