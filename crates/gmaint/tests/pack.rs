@@ -7,6 +7,7 @@ use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::{Compression, write::GzEncoder};
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
@@ -342,6 +343,7 @@ fn unpack_writes_through_held_directories() -> TestResult {
 struct DatabaseProbe<'a> {
     pid: &'a Path,
     last_file: &'a Path,
+    reset_called: AtomicBool,
 }
 
 impl Database for DatabaseProbe<'_> {
@@ -361,6 +363,7 @@ impl Database for DatabaseProbe<'_> {
                 .map_err(|error| error.to_string())?
                 .is_none()
         );
+        self.reset_called.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -433,6 +436,7 @@ async fn no_daemon_starts_during_an_unpack() -> TestResult {
     let database = DatabaseProbe {
         pid: &pid,
         last_file: &last_file,
+        reset_called: AtomicBool::new(false),
     };
     assert!(!last_file.exists());
     assert!(claim_pid_file(&pid, Role::Daemon)?.is_none());
@@ -440,10 +444,14 @@ async fn no_daemon_starts_during_an_unpack() -> TestResult {
         &claim,
         &postgres,
         &database,
-        RestoreOptions::default(),
+        RestoreOptions {
+            clean: true,
+            ..RestoreOptions::default()
+        },
         &CancelSignal::new(),
     )
     .await?;
+    assert!(database.reset_called.load(Ordering::Relaxed));
     assert_eq!(fs::read(target.home.join("received"))?, dump);
     assert!(!last_file.exists());
     assert!(claim_pid_file(&pid, Role::Daemon)?.is_none());
