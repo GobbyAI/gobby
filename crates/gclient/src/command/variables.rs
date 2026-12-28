@@ -1,15 +1,14 @@
 use std::collections::HashSet;
 
-use gobby_core::session_ref::python_uuid;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
+use uuid::Uuid;
 
 use super::click::{Click, ValueOption};
-use super::operator::{
-    escape_terminal_text, status_error, CommandError, OperatorClient, OperatorOutput,
-};
+use super::operator::{escape_terminal_text, status_error, OperatorClient, OperatorOutput};
 use super::operator_dispatch::OperatorContext;
 use super::rollback::python_repr;
+use super::CommandError;
 
 const GROUP: Click<'_> = Click {
     command: "variables",
@@ -236,7 +235,8 @@ fn variables(answer: &Value) -> Result<&Map<String, Value>, CommandError> {
 fn response_session(value: &Value) -> Result<String, CommandError> {
     value
         .as_str()
-        .and_then(python_uuid)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .map(|id| id.to_string())
         .ok_or_else(invalid_response)
 }
 
