@@ -157,8 +157,9 @@ fn perform(action: Action) -> Result<Option<String>, String> {
                     .await?;
                 if verify_start_srt {
                     let url = hub.database_url()?;
+                    let srt_home = home.clone();
                     tokio::task::spawn_blocking(move || {
-                        crate::lifecycle::start_proof::verify_enabled_start_srt(&home, &url)
+                        crate::lifecycle::start_proof::verify_enabled_start_srt(&srt_home, &url)
                     })
                     .await
                     .map_err(|_| "Managed SRT sandbox preflight failed")??;
