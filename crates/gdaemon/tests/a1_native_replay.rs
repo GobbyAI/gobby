@@ -1759,7 +1759,7 @@ fn case_map_places_every_case_once() {
         ("ConfigSchema", 1),
         ("ConfigReads", 4),
         ("ConfigExport", 3),
-        ("ConfigPatch", 9),
+        ("ConfigPatch", 11),
         ("ConfigDocuments", 10),
         ("GrantRoutes", 70),
         ("HandshakeManaged", 10),
