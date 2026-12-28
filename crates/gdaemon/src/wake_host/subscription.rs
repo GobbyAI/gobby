@@ -11,6 +11,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use super::settle::HostForward;
 use super::{LedgerProbe, load_ledger};
 
 const RETRY: Duration = Duration::from_millis(250);
@@ -29,7 +30,7 @@ impl ComposerFeed {
         ledger: &Mutex<ComposerLedger>,
         options: &gobby_terminals::host::HostOptions,
     ) {
-        run(ledger, || async {
+        run(ledger, &mut HostForward::default(), || async {
             Ok(gobby_terminals::host::open_control(options).await?.0)
         })
         .await;
@@ -57,7 +58,10 @@ impl ComposerFeed {
                             return;
                         }
                     };
-                    run(&ledger, || async { Ok(open_control(&options).await?.0) }).await;
+                    run(&ledger, &mut HostForward::default(), || async {
+                        Ok(open_control(&options).await?.0)
+                    })
+                    .await;
                 }))
             };
             #[cfg(not(unix))]
@@ -89,15 +93,18 @@ impl Drop for ComposerFeed {
 }
 
 #[cfg(any(unix, test))]
-pub(super) async fn run<S, F, Connect>(ledger: &Mutex<ComposerLedger>, mut connect: Connect)
-where
+pub(super) async fn run<S, F, Connect>(
+    ledger: &Mutex<ComposerLedger>,
+    forward: &mut HostForward,
+    mut connect: Connect,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
     F: Future<Output = Result<ControlClient<S>>>,
     Connect: FnMut() -> F,
 {
     loop {
         if let Ok(mut client) = connect().await {
-            let _ = follow(ledger, &mut client).await;
+            let _ = follow(ledger, forward, &mut client).await;
         }
         tokio::time::sleep(RETRY).await;
     }
@@ -106,9 +113,11 @@ where
 #[cfg(any(unix, test))]
 pub(super) async fn follow<S: AsyncRead + AsyncWrite + Unpin>(
     ledger: &Mutex<ComposerLedger>,
+    forward: &mut HostForward,
     client: &mut ControlClient<S>,
 ) -> Result<()> {
-    let result = receive(ledger, client).await;
+    let result = receive(ledger, forward, client).await;
+    forward.lost();
     ledger.lock().await.await_subscription();
     result
 }
@@ -116,6 +125,7 @@ pub(super) async fn follow<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(any(unix, test))]
 async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     ledger: &Mutex<ComposerLedger>,
+    forward: &mut HostForward,
     client: &mut ControlClient<S>,
 ) -> Result<()> {
     let since = {
@@ -138,6 +148,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
         composer_floor: ack.composer_floor,
         composer_gap: changed.as_deref(),
     });
+    forward.subscribed(&ack.epoch);
     let mut cursor = since
         .filter(|since| !ack.gap && *since <= ack.seq)
         .unwrap_or(ack.seq);
@@ -149,6 +160,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
             "composer event sequence is not contiguous"
         );
         cursor = event.seq;
+        forward.event(&event);
         let activity = match &event.kind {
             HostEventKind::ControlWrite {
                 terminal_id,

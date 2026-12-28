@@ -31,6 +31,7 @@ mod record;
 mod recovery_steps;
 pub(crate) mod replay;
 mod response;
+mod settle;
 mod state;
 mod subscription;
 mod terminal;
