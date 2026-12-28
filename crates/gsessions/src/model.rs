@@ -385,7 +385,7 @@ pub(crate) fn session_ref_text(
 
 /// Python's `can_proxy_attach`: a terminal session in a live status whose
 /// context names a Gobby terminal.
-fn can_proxy_attach(row: &SessionRow, context: Option<&Value>) -> bool {
+pub fn can_proxy_attach(row: &SessionRow, context: Option<&Value>) -> bool {
     row.session_type == "terminal"
         && row
             .status

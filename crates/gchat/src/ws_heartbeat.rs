@@ -56,6 +56,7 @@ pub struct LiveConversation {
 pub(crate) struct ChatState {
     pub(crate) conversations: HashMap<String, (LiveConversation, LiveConfig)>,
     pub(crate) continuation_sources: HashMap<String, String>,
+    pub(crate) continuation_contexts: HashMap<TurnIdentity, String>,
     pub(crate) pending_configuration: HashMap<String, PendingChatConfig>,
     pub(crate) connections: HashMap<WsConnectionId, ChatBinding>,
     pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,

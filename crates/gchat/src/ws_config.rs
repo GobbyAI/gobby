@@ -617,6 +617,7 @@ impl ChatRuntime {
                     }
                 }
                 if project_changed {
+                    state.clear_continuation_context(&id);
                     state
                         .connections
                         .retain(|_, binding| binding.conversation_id != id);
