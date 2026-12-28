@@ -264,9 +264,9 @@ impl RuleDriver for AsksRewritten {
         _: DriverInput<'a>,
     ) -> BoxFut<'a, Result<DriverOutcome, DriverError>> {
         Box::pin(async move {
-            let renamed: Result<(), TransactionError> = self
+            let renamed: Result<u64, TransactionError> = self
                 .0
-                .transaction(None, async |txn| txn.batch_execute(NO_VARIABLES).await)
+                .transaction(None, async |txn| txn.execute(NO_VARIABLES, &[]).await)
                 .await;
             renamed.expect("the queue becomes unreadable");
             let mut outcome = carrying(staging(), two_pages())?;
