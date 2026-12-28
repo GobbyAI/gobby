@@ -2,7 +2,7 @@
 //! run through the chat runtime. Python: `ChatSessionCommsBackend` in
 //! `src/gobby/communications/chat_backend.py`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
@@ -65,6 +65,8 @@ struct Host {
     started: Notify,
     finish: Notify,
     refuses_end: AtomicBool,
+    /// How many running turns a later one interrupted.
+    superseded: AtomicUsize,
     /// Whether anyone answered an approval, a plan or a question.
     decided: AtomicBool,
     /// Another session or project that every conversation is resolved to.
@@ -191,10 +193,17 @@ impl TurnHost for Host {
         })
     }
 
-    fn end<'a>(&'a self, target: &'a TurnIdentity, _: TurnEnd) -> BoxFut<'a, Result<(), String>> {
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             if self.refuses_end.load(Ordering::SeqCst) {
                 return Err("synthetic refusal".into());
+            }
+            if matches!(reason, TurnEnd::Superseded) {
+                self.superseded.fetch_add(1, Ordering::SeqCst);
             }
             self.ended.lock().unwrap().push(target.session_id.clone());
             Ok(())
@@ -409,9 +418,24 @@ async fn two_first_messages_at_once_store_one_chat() -> Result<()> {
     let chat = Chat::new().await?;
     let sender = Uuid::new_v4();
     let (first, second) = tokio::join!(chat.says(sender, "one"), chat.says(sender, "two"));
-    first?;
-    second?;
     assert_eq!(chat.chats().await?.len(), 1);
+    // The responder never runs two turns of a conversation at once. Here the later one may
+    // interrupt the earlier, and nothing else may keep a turn from its answer.
+    let answered = match (&first, &second) {
+        (Ok(_), Ok(_)) => return Ok(()),
+        (Ok(_), Err(_)) => "one",
+        (Err(_), Ok(_)) => "two",
+        (Err(_), Err(_)) => "",
+    };
+    let ran = chat.host.ran();
+    let ran: Vec<_> = ran.iter().map(|ran| ran.content.as_str()).collect();
+    let told = format!(
+        "{first:?}, {second:?}, ran {ran:?}, told {:?}",
+        chat.comms.texts()
+    );
+    assert_eq!(chat.host.superseded.load(Ordering::SeqCst), 1, "{told}");
+    assert_eq!(ran.len(), 2, "{told}");
+    assert_eq!(ran[1], answered, "{told}");
     Ok(())
 }
 
@@ -581,10 +605,10 @@ async fn a_chat_reaches_no_other_session_or_project() -> Result<()> {
     Ok(())
 }
 
-/// The chat runtime's own error frame, as the transport's tests imitate it.
+/// The chat runtime tells a caller's turn one fixed text, whatever failed.
 #[tokio::test]
 async fn a_failed_turn_is_told_once() -> Result<()> {
-    let private = "An error occurred. Check daemon logs for details.";
+    let private = "Chat provider unavailable";
     for (place, text) in [(Place::Private, private), (Place::Topic, GROUP_ERROR)] {
         let chat = Chat::new().await?;
         let mut failing = context(place, "fail");
@@ -752,12 +776,19 @@ async fn a_message_during_a_tool_wait_approves_nothing() -> Result<()> {
     drained(&native).await?;
     let ran = host.ran();
     let contents: Vec<_> = ran.iter().map(|ran| ran.content.as_str()).collect();
-    assert_eq!(contents, ["wait", "approve"]);
+    // The second message comes with the usual line on what the chat sent before it.
+    let approve = format!(
+        "Recent outbound messages in this conversation were sent from these sessions \
+         (comms_messages.session_id): {}\n\napprove",
+        ran[0].session
+    );
+    assert_eq!(contents, ["wait", approve.as_str()]);
     assert_eq!(ran[0].session, ran[1].session);
     assert_eq!(*host.stopped.lock().unwrap(), [] as [String; 0]);
     assert!(!host.decided.load(Ordering::SeqCst), "a decision was given");
     assert_eq!(native.sent("answer: wait"), 1);
-    assert_eq!(native.sent("answer: approve"), 1);
+    // The host answers with the whole prompt, so the usual line stands before the word.
+    assert_eq!(native.sent("approve"), 1);
     native.rig.activation.runtime().stop().await;
     Ok(())
 }
