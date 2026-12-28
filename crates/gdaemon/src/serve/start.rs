@@ -419,14 +419,6 @@ where
             let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(memory_http_native)));
             extensions.insert(mcp::registry_hook::ServeMemory(memory));
         }
-        let mut deps = mcp::registry_hook::ServeDeps {
-            pool: Arc::clone(&pool),
-            services: &mut extensions,
-            composer_release,
-            #[cfg(unix)]
-            worker_ops: supervisor.worker_ops(),
-        };
-        let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
         let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
         let policy_http = InternalCaller::for_backend(target, Arc::clone(&auth), form);
         let policy_worker = || WorkerHandle::new(supervisor.exchange_watch())
@@ -436,11 +428,7 @@ where
             mcp::serve_policy(policy_worker()),
             &mut extensions,
         );
-        let reader = reader
-            .with_native_gateway(
-                extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
-            )
-            .with_queue_capacity(supervisor.queue_capacity());
+        // Before the registry, whose management tools take the gateway's backend as they are built.
         if runner == RunnerMode::Rust
             && mount == GatewayMount::Native
             && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp)))
@@ -453,6 +441,19 @@ where
                 Arc::clone(policy),
             ));
         }
+        let mut deps = mcp::registry_hook::ServeDeps {
+            pool: Arc::clone(&pool),
+            services: &mut extensions,
+            composer_release,
+            #[cfg(unix)]
+            worker_ops: supervisor.worker_ops(),
+        };
+        let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
+        let reader = reader
+            .with_native_gateway(
+                extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
+            )
+            .with_queue_capacity(supervisor.queue_capacity());
         let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(
             registry,
@@ -773,6 +774,9 @@ where
         });
         let hook_door = started.as_ref().ok().and_then(|started| hook_door::bind(&started.ctx));
         if let Ok(started) = started.as_ref() {
+            if let Some(backend) = started.ctx.extension::<mcp::external::ExternalBackend>() {
+                backend.bind_config(started.ctx.subscribe_config());
+            }
             #[cfg(all(unix, feature = "memory-recovery-fixture"))]
             if let Some(ServeFixture::ObserveMemoryContext(observe)) = fixture {
                 observe(started.ctx.clone());

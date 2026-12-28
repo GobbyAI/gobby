@@ -58,7 +58,7 @@ pub struct ExternalBackend {
     clients: Arc<ClientPool>,
     journal: EmbeddingGenerationState,
     policy: Arc<dyn PreDispatch>,
-    config: Option<tokio::sync::watch::Receiver<ConfigEpoch>>,
+    config: OnceLock<tokio::sync::watch::Receiver<ConfigEpoch>>,
     description_model: OnceLock<Arc<TextGenerationService>>,
     seen: Mutex<HashMap<(Uuid, String), Uuid>>,
 }
@@ -211,21 +211,20 @@ impl ExternalBackend {
             db,
             clients: Arc::new(ClientPool::new(config)),
             policy,
-            config: None,
+            config: OnceLock::new(),
             description_model: OnceLock::new(),
             seen: Mutex::default(),
         }
     }
 
     /// Supplies the configuration stream for native tool and background callers.
-    pub fn with_config(mut self, config: tokio::sync::watch::Receiver<ConfigEpoch>) -> Self {
-        self.config = Some(config);
-        self
+    pub(crate) fn bind_config(&self, config: tokio::sync::watch::Receiver<ConfigEpoch>) {
+        let _ = self.config.set(config);
     }
 
     pub(crate) fn config_epoch(&self) -> ConfigEpoch {
         self.config
-            .as_ref()
+            .get()
             .map(|config| config.borrow().clone())
             .unwrap_or_else(ConfigEpoch::unpublished)
     }
