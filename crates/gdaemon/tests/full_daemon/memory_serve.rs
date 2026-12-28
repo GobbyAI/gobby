@@ -389,7 +389,7 @@ fn worker_serve_connects_native_memory_crossrefs() {
         json!({"memory_id": memory_id}),
     );
     assert_eq!(status, 200, "{related}");
-    assert_eq!(related["memory_id"], memory_id, "{related}");
+    assert_eq!(related["result"]["memory_id"], memory_id, "{related}");
     assert!(!ran_in_python(&daemon, RECORDS, "get_related_memories"));
     daemon.teardown();
 }

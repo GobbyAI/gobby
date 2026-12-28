@@ -97,9 +97,10 @@ fn native_get_memory_records_scoped_access() -> Result<()> {
         |session: &AgentSession| json!({"memory_id": memory, "session_id": session.session_id});
     let (status, reply) = native_read(&daemon, &owner.headers(), GET, args(&owner));
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["memory"]["id"], json!(memory), "{reply}");
-    assert_eq!(reply["memory"]["content"], "Scoped memory", "{reply}");
-    assert_eq!(reply["memory"]["access_count"], 0, "{reply}");
+    let returned = &reply["result"]["memory"];
+    assert_eq!(returned["id"], json!(memory), "{reply}");
+    assert_eq!(returned["content"], "Scoped memory", "{reply}");
+    assert_eq!(returned["access_count"], 0, "{reply}");
     assert_eq!(
         access(&daemon, memory, &owner)?,
         (1, json!([{"memory_id": memory, "task_id": null}])),
@@ -133,9 +134,10 @@ fn native_related_memories_reads_project_visible_crossrefs() -> Result<()> {
     let args = json!({"memory_id": source});
     let (status, reply) = native_read(&daemon, &owner.headers(), RELATED, args.clone());
     assert_eq!(status, 200, "{reply}");
-    assert_eq!(reply["memory_id"], json!(source), "{reply}");
-    assert_eq!(reply["count"], 2, "{reply}");
-    let related = reply["related"].as_array().context("related rows")?;
+    let result = &reply["result"];
+    assert_eq!(result["memory_id"], json!(source), "{reply}");
+    assert_eq!(result["count"], 2, "{reply}");
+    let related = result["related"].as_array().context("related rows")?;
     let observed: Vec<_> = related
         .iter()
         .map(|row| (&row["id"], &row["content"]))
@@ -353,11 +355,17 @@ fn native_graph_search_uses_embedding_and_substring_fallback() -> Result<()> {
                 json!({"query": "shoreline marker"}),
             );
             assert_graph_keys(&reply, &["semantic"])?;
-            assert!(reply.1["results"][0]["score"].is_number(), "{reply:?}");
+            assert!(
+                reply.1["result"]["results"][0]["score"].is_number(),
+                "{reply:?}"
+            );
         }
         let reply = native_read(&daemon, &headers, GRAPH, json!({"query": "aRcHiVe"}));
         assert_graph_keys(&reply, &["text"])?;
-        assert_eq!(reply.1["results"][0]["name"], "Archive Ledger", "{reply:?}");
+        assert_eq!(
+            reply.1["result"]["results"][0]["name"], "Archive Ledger",
+            "{reply:?}"
+        );
         daemon.teardown();
     }
     Ok(())
@@ -365,7 +373,7 @@ fn native_graph_search_uses_embedding_and_substring_fallback() -> Result<()> {
 
 fn assert_graph_keys(reply: &(u16, Value), expected: &[&str]) -> Result<()> {
     assert_eq!(reply.0, 200, "{reply:?}");
-    let keys: Vec<_> = reply.1["results"]
+    let keys: Vec<_> = reply.1["result"]["results"]
         .as_array()
         .with_context(|| format!("graph results: {reply:?}"))?
         .iter()
