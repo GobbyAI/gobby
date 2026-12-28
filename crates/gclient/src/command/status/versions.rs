@@ -113,6 +113,7 @@ pub(super) async fn collect(context: &OperatorContext, data: &Value) -> Versions
             },
             source_stale(context, workspace, name),
         );
+        let timed_out = matches!(&version, Err(CaptureFailure::TimedOut));
         let fallback = version
             .as_ref()
             .err()
@@ -131,6 +132,9 @@ pub(super) async fn collect(context: &OperatorContext, data: &Value) -> Versions
         };
         if has_version && stale == Some(true) {
             detail.push_str("  [stale: rebuild and install]");
+        }
+        if has_version && timed_out {
+            detail.push_str("  version probe timed out");
         }
         (name, detail)
     }));
