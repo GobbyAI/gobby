@@ -884,6 +884,7 @@ fn check_strict_effects(
         assert_eq!(
             trace,
             [
+                ReplayStep::ReceiptSettlement,
                 Pass(BeforeTool),
                 BlockingWebhook(BeforeTool),
                 Broadcast(BeforeTool),
@@ -895,6 +896,7 @@ fn check_strict_effects(
         assert_eq!(
             trace,
             [
+                ReplayStep::ReceiptSettlement,
                 Pass(BeforeTool),
                 Broadcast(BeforeTool),
                 block_dispatch(row)?
