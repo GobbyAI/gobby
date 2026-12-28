@@ -3,6 +3,7 @@
 //! own, so nothing a door keeps in memory can carry the unfinished start to the next hook, as
 //! after a daemon restart. The receipts are the hub's own.
 
+use super::super::tool::denied;
 use super::admission::{Cli, start, start_hub};
 use super::*;
 use crate::hook_execution::Logs;
@@ -33,11 +34,20 @@ fn call(hub: &Hub, live: &str) -> Delivery {
     delivery
 }
 
+/// Whether the door answered and let the hook through. A refused tool call carries its refusal in
+/// `permissionDecision`, which [`answered`] does not read.
+fn let_through(outcome: &Outcome) -> bool {
+    answered(outcome)
+        && outcome
+            .as_ref()
+            .is_ok_and(|answer| !denied(&answer.response))
+}
+
 /// Delivers `delivery` while the start's pass answers, and returns the passes that ran.
 fn passes_of(door: &Door, delivery: &Delivery) -> Result<Vec<HookEventType>> {
     let passes = Passes::new(marking, OnStart::Answers);
     let outcome = run(&opened(door, &passes), delivery)?;
-    assert!(answered(&outcome), "{outcome:?}");
+    assert!(let_through(&outcome), "{outcome:?}");
     Ok(passes.events())
 }
 
@@ -199,7 +209,7 @@ fn a_call_inside_the_first_deadline_leaves_the_start_alone() -> Result<()> {
         [HookEventType::SessionStart],
         "guard: the first hook's start ran: {given_up:?}"
     );
-    assert!(answered(&outcome), "{outcome:?}");
+    assert!(let_through(&outcome), "{outcome:?}");
     assert!(
         at < end,
         "guard: the second call ended inside the first deadline"
@@ -264,7 +274,10 @@ fn two_calls_at_once_run_an_unfinished_start_once() -> Result<()> {
                 execution.execute(third.admitted()),
             )
         });
-    assert!(answered(&one) && answered(&other), "{one:?} {other:?}");
+    assert!(
+        let_through(&one) && let_through(&other),
+        "{one:?} {other:?}"
+    );
     let events = passes.events();
     let count = |kind| events.iter().filter(|event| **event == kind).count();
     assert_eq!(count(HookEventType::BeforeTool), 2, "{events:?}");
