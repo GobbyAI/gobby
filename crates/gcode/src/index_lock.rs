@@ -446,17 +446,20 @@ fn try_advisory_lock_until_mode(
         // session 20 minutes and a daemon restart (#21233).
         if let Some(due) = next_notice.filter(|due| elapsed >= *due) {
             let notice = format!(
-                "waiting for the gcode index lock ({}s elapsed, giving up after {}s); {}",
-                elapsed.as_secs(),
-                total_wait.as_secs(),
-                holder_detail(conn, key),
-            );
-            tracing::warn!(
                 "waiting for the gcode index lock ({}s elapsed, giving up after {}s)",
                 elapsed.as_secs(),
-                total_wait.as_secs()
+                total_wait.as_secs(),
             );
-            eprintln!("warning: {notice}");
+            let holder = query_lock_holder(conn, key);
+            let safe_detail = holder
+                .as_ref()
+                .map(|(pid, _)| format!("holder: backend pid {pid}"));
+            let safe_detail = safe_detail.as_deref().unwrap_or(UNKNOWN_LOCK_HOLDER);
+            tracing::warn!("{notice}; {safe_detail}");
+            let detail = holder
+                .as_ref()
+                .map_or(UNKNOWN_LOCK_HOLDER, |(_, detail)| detail);
+            eprintln!("warning: {notice}; {detail}");
             next_notice = notify_every.map(|interval| due + interval);
         }
 
@@ -558,7 +561,7 @@ fn clear_lock_acquisition_stamp(conn: &mut Client) {
 ///
 /// Diagnostics must never mask the contention they describe, so every failure
 /// here returns `None` and the caller falls back to reporting bare contention.
-fn describe_lock_holder(conn: &mut Client, key: i64) -> Option<String> {
+fn query_lock_holder(conn: &mut Client, key: i64) -> Option<(i32, String)> {
     // `pg_advisory_lock(bigint)` splits its key across `classid` (high 32 bits)
     // and `objid` (low 32 bits) with `objsubid = 1`. Comparing in that direction
     // keeps the reassembled key out of SQL, where shifting the high word of a
@@ -601,15 +604,21 @@ fn describe_lock_holder(conn: &mut Client, key: i64) -> Option<String> {
         Some(held) => format!("held for {held:.0}s"),
         None => format!("connection age {connection_age:.0}s (acquisition time not recorded)"),
     };
-    Some(format!(
+    let detail = format!(
         "holder: backend pid {pid}, application_name {application_name:?}, state {state:?}, {age}"
-    ))
+    );
+    Some((pid, detail))
 }
+
+fn describe_lock_holder(conn: &mut Client, key: i64) -> Option<String> {
+    query_lock_holder(conn, key).map(|(_, detail)| detail)
+}
+
+const UNKNOWN_LOCK_HOLDER: &str = "the lock holder could not be identified";
 
 /// The holder description, or a plain statement that none could be read.
 fn holder_detail(conn: &mut Client, key: i64) -> String {
-    describe_lock_holder(conn, key)
-        .unwrap_or_else(|| "the lock holder could not be identified".to_string())
+    describe_lock_holder(conn, key).unwrap_or_else(|| UNKNOWN_LOCK_HOLDER.to_string())
 }
 
 pub(crate) fn project_lock_key(project_id: &str) -> i64 {
