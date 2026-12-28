@@ -79,6 +79,10 @@ pub(super) struct NativeOperator {
 }
 
 impl NativeOperator {
+    pub(super) fn transcript_bindings(&self) -> Arc<ConversationBindings> {
+        Arc::clone(&self.bindings)
+    }
+
     pub(super) fn new(
         inputs: &NativeCommsInputs,
         view: Arc<RuntimeView>,

@@ -11180,6 +11180,8 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### COMMS-2
 
 <!-- gport:kept found:COMMS-2 -->
+- **Dormant native transcript delivery (#27279).** The Telegram mirror uses the existing transcript delivery keys and queue, checks the attachment and write authority before each request, and checkpoints each confirmed part. A retry resumes the confirmed prefix only when it matches the stored render. If Telegram accepts a request and its acknowledgment never reaches the ledger, a bounded retry may repeat that part. #27264 owns publication of the native mirror to the transcript processor.
+
 - **Native Telegram chat activation (#27535).** Activate only after the runtime distinguishes a panicked turn task from an interrupted one.
 
 - **Dormant webhook verification (#26564).** Merge `1cb8251a5baa096e5dff47fa85c9841c06ede36c` landed at `7fa5a922fb828fce87cc62afe602a8169bc4da0d`. Order 4231 passed 75 tests. The verification core preserves Python's secret, raw-body and verifier order for Slack, Twilio, Telegram and Discord. Under coordinator `aea95c14`, native Slack timestamps must be finite and use ASCII digits. Python can parse non-ASCII decimal digits and its freshness comparison leaves NaN unchecked. Native still accepts surrounding whitespace and digit underscores. Live webhook mount remains separate.

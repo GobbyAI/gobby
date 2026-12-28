@@ -76,7 +76,7 @@ impl ConversationBindings {
         let state = self.state();
         state
             .position(channel_id, conversation_id)
-            .map(|index| state.holders[index].1)
+            .map(|index| state.holders[index].1.session_id)
     }
 
     /// A snapshot of every raw holder in binding order.
@@ -85,10 +85,10 @@ impl ConversationBindings {
         state
             .holders
             .iter()
-            .map(|(key, session_id)| RawBinding {
+            .map(|(key, holder)| RawBinding {
                 channel_id: key.channel_id,
                 conversation_id: key.conversation_id.clone(),
-                session_id: *session_id,
+                session_id: holder.session_id,
                 managed: state.managed.contains(key),
             })
             .collect()

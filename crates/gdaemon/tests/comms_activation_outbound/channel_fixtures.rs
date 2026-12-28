@@ -240,6 +240,7 @@ impl BindingComms for Unused {
         _: Uuid,
         _: &'a str,
         _: Option<Uuid>,
+        _: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         unreachable!("binding write")
     }
