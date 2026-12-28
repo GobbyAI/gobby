@@ -40,7 +40,8 @@ fn launch_uses_owned_workspace_and_current_resume_state() -> Result<()> {
             .await?;
         client
             .execute(
-                "UPDATE sessions SET sandbox_enabled = false WHERE id = $1",
+                "UPDATE sessions SET sandbox_enabled = false, reasoning_effort = 'high'
+                 WHERE id = $1",
                 &[&CHAT],
             )
             .await?;
@@ -84,6 +85,7 @@ fn launch_uses_owned_workspace_and_current_resume_state() -> Result<()> {
             .map_err(anyhow::Error::msg)?;
         assert_eq!(launch.cwd, workspace.path());
         assert_eq!(launch.model.as_deref(), Some("fixture-model"));
+        assert_eq!(launch.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(launch.permission_mode, ChatMode::Bypass);
         assert!(matches!(launch.sandbox.policy, SandboxPolicy::Disabled));
         assert_eq!(
@@ -91,6 +93,19 @@ fn launch_uses_owned_workspace_and_current_resume_state() -> Result<()> {
             Some("first-provider-id")
         );
         assert!(matches!(launch.history, LaunchHistory::None));
+        let defaults = watch::channel(ConfigEpoch {
+            revision: 2,
+            active_values: Arc::default(),
+        })
+        .1;
+        let default_launch = ports(Arc::clone(&pool), defaults)
+            .launch("claude", &request, &row)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert!(matches!(
+            default_launch.sandbox.policy,
+            SandboxPolicy::Enabled(_)
+        ));
 
         assert!(
             port.clear(&request.target)

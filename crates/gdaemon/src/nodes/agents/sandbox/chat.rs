@@ -19,6 +19,10 @@ use super::{
 };
 use crate::node_commands::{Sandbox, SandboxBackend};
 
+#[cfg(test)]
+#[path = "chat_tests.rs"]
+mod tests;
+
 pub const UNAVAILABLE: &str = "Chat sandbox policy is unavailable";
 
 /// Trusted daemon paths used for each provider's sandbox.
@@ -27,6 +31,8 @@ pub struct ChatSandbox {
     pub gobby_home: PathBuf,
     pub build_root: PathBuf,
     pub credential_authority_roots: Vec<PathBuf>,
+    #[cfg(test)]
+    fixture_installation: Option<runtime::SrtInstallation>,
 }
 
 struct Run {
@@ -49,6 +55,22 @@ pub(crate) struct ClaudeSettings {
 }
 
 impl ChatSandbox {
+    pub fn new(
+        home: PathBuf,
+        gobby_home: PathBuf,
+        build_root: PathBuf,
+        credential_authority_roots: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            home,
+            gobby_home,
+            build_root,
+            credential_authority_roots,
+            #[cfg(test)]
+            fixture_installation: None,
+        }
+    }
+
     pub fn prepare(self: &Arc<Self>) -> SandboxPrepare {
         let sandbox = self.clone();
         Arc::new(move |request| {

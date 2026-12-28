@@ -1,5 +1,4 @@
-//! The daemon's port of the Claude chat host. Rows with a database run on an isolated hub;
-//! the native start witness uses a local fixture CLI.
+//! The daemon's port of the Claude chat host. Rows with a database run on an isolated hub.
 
 #[path = "chat_host_claude/endpoint.rs"]
 mod endpoint;
@@ -69,12 +68,12 @@ fn port(root: &Path, pool: Arc<Pool>, machine_id: Uuid) -> ClaudeChatPort {
         status: Arc::new(|_| {}),
         machine_id,
         gobby_home: root.join("other-gobby-home"),
-        sandbox: Arc::new(ChatSandbox {
-            home: root.join("home"),
-            gobby_home: root.join("other-gobby-home"),
-            build_root: root.canonicalize().expect("fixture root exists"),
-            credential_authority_roots: Vec::new(),
-        }),
+        sandbox: Arc::new(ChatSandbox::new(
+            root.join("home"),
+            root.join("other-gobby-home"),
+            root.canonicalize().expect("fixture root exists"),
+            Vec::new(),
+        )),
         ambient: BTreeMap::from([("PATH".into(), path), ("HOME".into(), home)]),
         windows: Arc::new(AiModelWindows::new(pool.clone(), None)),
         overrides: Arc::new(PoolContextOverridesRead::new(pool)),

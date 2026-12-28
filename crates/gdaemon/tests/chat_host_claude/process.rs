@@ -3,12 +3,9 @@ use std::ffi::OsString;
 use std::os::unix::fs::symlink;
 
 use gobby_ai::llm::endpoint_prepare::{CREDENTIAL, MODEL_NAME, REMOVED, SELECTOR, UNKNOWN};
-use gobby_chat::hosts::ProviderHost;
-use gobby_chat::hosts::claude::Host;
 use gobby_chat::hosts::claude::ports::{ClaudePort, ClaudeProcess};
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use gobby_chat::ws_config::ChatMode;
-use gobby_chat::ws_turn::TurnRequest;
 use gobby_core::acp::ChildEnvironment;
 use gobby_daemon::chat_hosts::claude::{NO_CLI, NO_ENDPOINT_KEY, NO_FOLDER, NO_GMCP};
 use serde_json::json;
@@ -384,8 +381,31 @@ async fn a_plain_model_keeps_the_daemons_provider_variables() -> Result<()> {
 async fn invalid_enabled_sandbox_refuses() -> Result<()> {
     let files = Files::new()?;
     files.started().await?;
+    let policy = json!({
+        "enabled": true,
+        "backend": "srt",
+        "mode": "permissive",
+        "allow_network": false,
+        "extra_read_paths": [],
+        "extra_write_paths": [],
+        "extra_deny_read_paths": [],
+        "extra_deny_write_paths": [],
+        "allowed_domains": [],
+        "denied_domains": [],
+        "allow_git_network": false,
+        "allow_package_registries": false,
+        "allow_unix_sockets": [],
+    });
+    let mut allow_network = policy.clone();
+    allow_network["allow_network"] = json!(true);
+    let mut provider_native = policy.clone();
+    provider_native["backend"] = json!("provider-native");
+    let mut wildcard = policy;
+    wildcard["allowed_domains"] = json!(["*"]);
     for policy in [
-        json!({"enabled": true, "backend": "srt", "mode": "permissive", "allow_network": true}),
+        allow_network,
+        provider_native,
+        wildcard,
         json!({}),
         json!(null),
         json!({"backend": "unknown"}),
@@ -404,143 +424,6 @@ async fn invalid_enabled_sandbox_refuses() -> Result<()> {
     assert_eq!(fs::read_dir(files.at("workspace"))?.count(), 0);
     Ok(())
 }
-
-#[tokio::test]
-async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() -> Result<()> {
-    let mut files = Files::new()?;
-    let user = files.at("user-claude");
-    fs::create_dir(&user)?;
-    let user_settings = user.join("settings.json");
-    let user_document = r#"{"hooks":{"PreToolUse":[]},"permissions":{"allow":["Bash"]}}"#;
-    fs::write(&user_settings, user_document)?;
-    files.ambient(
-        "CLAUDE_CONFIG_DIR",
-        user.to_str().context("fixture Claude folder")?,
-    );
-    let mut launch = files.launch();
-    let pattern = files.at("workspace/cache/**/*.txt");
-    let child_path = files.at("workspace/local-cache");
-    let mut policy = json!({
-        "enabled": true,
-        "backend": "srt",
-        "mode": "permissive",
-        "allow_network": false,
-        "extra_read_paths": [files.at("workspace")],
-        "extra_write_paths": [&pattern, &child_path],
-        "extra_deny_read_paths": [],
-        "extra_deny_write_paths": [],
-        "allowed_domains": ["models.example.test"],
-        "denied_domains": [],
-        "allow_git_network": false,
-        "allow_package_registries": false,
-        "allow_unix_sockets": [],
-    });
-    launch.sandbox.policy = SandboxPolicy::Enabled(policy.clone());
-    let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
-    let path = process.settings.context("daemon-owned Claude settings")?;
-    let lists = process
-        .sandbox_lists
-        .context("independently resolved sandbox lists")?;
-    assert_ne!(path, user_settings);
-    assert_eq!(fs::read_to_string(user_settings)?, user_document);
-    let settings: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
-    assert!(settings.get("hooks").is_none());
-    assert!(settings["permissions"].get("allow").is_none());
-    let sandbox = &settings["sandbox"];
-    let filesystem = &sandbox["filesystem"];
-    assert_eq!(sandbox["enabled"], true);
-    assert_eq!(filesystem["denyRead"], json!(lists.deny_read));
-    assert_eq!(filesystem["denyWrite"], json!(lists.deny_write));
-    assert_eq!(filesystem["allowWrite"], json!(lists.allow_write));
-    assert!(filesystem.get("allowRead").is_none());
-    let network = &sandbox["network"];
-    assert_eq!(network["allowedDomains"], json!(lists.allowed_domains));
-    assert_eq!(network["allowUnixSockets"], json!([]));
-    for requested in [pattern, child_path] {
-        let relative = requested.strip_prefix(files.root.path())?;
-        assert!(
-            lists
-                .allow_write
-                .iter()
-                .any(|entry| std::path::Path::new(entry).ends_with(relative)),
-            "{}",
-            requested.display()
-        );
-    }
-    for protected in [
-        "bootstrap.yaml",
-        ".secret_kek",
-        "grants",
-        "tools/srt",
-        "break_glass",
-        ".break_glass-staging",
-        "session-credentials",
-        "capability_signing_key",
-        ".capability_signing_key-staging",
-        "gcode-runtime",
-        "runtime/managed-executions",
-    ] {
-        let path = files.at("other-gobby-home").join(protected);
-        for (name, entries) in [
-            ("denyRead", &lists.deny_read),
-            ("denyWrite", &lists.deny_write),
-        ] {
-            assert!(
-                entries
-                    .iter()
-                    .any(|entry| std::path::Path::new(entry) == path),
-                "{name} must protect {}",
-                path.display()
-            );
-        }
-    }
-    policy["extra_read_paths"] = json!([files.at("other-gobby-home/bootstrap.yaml")]);
-    let denied = ProviderLaunch {
-        sandbox: SandboxSnapshot {
-            policy_hash: launch.sandbox.policy_hash.clone(),
-            policy: SandboxPolicy::Enabled(policy),
-        },
-        ..files.launch()
-    };
-    assert!(files.refusal(&denied).await.is_some());
-    fs::write(files.at("bin/claude"), SETTINGS_CHILD)?;
-    let request = TurnRequest {
-        target: files.target.clone(),
-        request_id: "sandbox-start".into(),
-        message_id: None,
-        provider: None,
-        model: None,
-        content: String::new(),
-        content_blocks: vec![],
-        pending: None,
-        live_config: None,
-        injected_context: None,
-    };
-    let host = Host::new(Arc::new(files.port));
-    host.start(&request, launch)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    host.stop(&request.target)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    Ok(())
-}
-
-/// Only initializes when the real host passes its checked native settings document.
-const SETTINGS_CHILD: &str = r#"#!/bin/sh
-if [ "$1" = "--version" ] || [ "$1" = "-v" ]; then
-    printf '%s\n' '2.1.0 (Claude Code)'
-    exit 0
-fi
-while [ "$#" -ge 2 ] && [ "$1" != "--settings" ]; do shift; done
-case "$2" in *'"enabled":true'*) ;; *) exit 1 ;; esac
-IFS= read -r frame || exit 1
-id=${frame#*\"request_id\":\"}
-id=${id%%\"*}
-case "$id" in ''|*[!a-zA-Z0-9_]*) exit 1 ;; esac
-printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
-while IFS= read -r frame; do :; done
-"#;
 
 #[tokio::test]
 async fn configured_endpoint_is_checked_again_for_each_process() -> Result<()> {
