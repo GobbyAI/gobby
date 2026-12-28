@@ -34,6 +34,8 @@ use uuid::Uuid;
 
 #[path = "mcp_external_dispatch/remote.rs"]
 mod remote;
+#[path = "mcp_external_dispatch/resource.rs"]
+mod resource;
 
 const PROJECT: Uuid = Uuid::from_u128(901);
 const FOREIGN: Uuid = Uuid::from_u128(902);
@@ -149,19 +151,21 @@ impl World {
                 &[&PROJECT, &FOREIGN],
             )
             .await?;
+        // Stdio launch rejects symlinked ancestors, including aliases in the system temp path.
         let base = std::fs::canonicalize(std::env::temp_dir())
             .context("resolve the system temporary root")?;
         let home = tempfile::tempdir_in(base)?;
+        let home_path = home.path().canonicalize()?;
         let config = PoolConfig {
             connect_retry_delays: Vec::new(),
             watchdog_host: GDAEMON.into(),
-            server_log: home.path().join("servers.log"),
+            server_log: home_path.join("servers.log"),
             ..PoolConfig::default()
         };
         let policy = Arc::new(FixturePolicy::default());
         let backend = Arc::new(ExternalBackend::new(
             db.clone(),
-            home.path(),
+            &home_path,
             config,
             policy.clone(),
         ));

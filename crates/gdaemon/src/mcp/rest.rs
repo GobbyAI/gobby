@@ -81,7 +81,7 @@ const FALLBACK_TOOL_TIMEOUT: f64 = 30.0;
 
 /// The tool timeout Python's REST call routes give a call (`_mcp_call_timeout`): the stored
 /// value, else the contract default, when it is a positive number, and 30 s otherwise.
-async fn tool_timeout(pool: &Pool) -> f64 {
+pub(super) async fn tool_timeout(pool: &Pool) -> f64 {
     let stored = match pool.get().await {
         Ok(client) => client
             .query_opt(

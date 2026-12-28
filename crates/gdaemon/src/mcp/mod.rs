@@ -92,6 +92,7 @@ mod request_budget;
 #[cfg(test)]
 pub(crate) use request_budget::assert_known_cutoff_wire;
 pub mod resolve;
+mod resource;
 pub mod rest;
 pub(crate) mod rest_shapes;
 mod rest_timing;

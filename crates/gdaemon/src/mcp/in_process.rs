@@ -130,6 +130,28 @@ pub fn dispatch_tool_scope(
     (scope == ToolScopeEvaluation::Decision(ToolScope::Restrict)).then_some(ToolScope::Restrict)
 }
 
+/// The project and caller bound to a live native invocation.
+pub(super) fn admitted_tool_project(context: &ToolContext) -> Option<(Uuid, &ToolCaller)> {
+    let caller = context.caller.as_ref()?;
+    let project = context.project_id.as_deref()?;
+    let lease = context.dispatch_authority.as_ref()?.receipt::<Lease>()?;
+    let receipt = lease.0.upgrade()?;
+    if &receipt.caller != caller
+        || receipt.session_id != context.session_id
+        || receipt.dispatch_project_id.as_deref() != Some(project)
+        || receipt.ended.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let project = Uuid::parse_str(project).ok()?;
+    if let ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. } = caller
+        && Uuid::parse_str(project_id).ok() != Some(project)
+    {
+        return None;
+    }
+    Some((project, caller))
+}
+
 fn classified_receipt(
     authority: &DispatchAuthority,
     session_id: &str,

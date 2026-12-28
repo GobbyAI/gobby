@@ -201,6 +201,9 @@ fn production_families_with_broker(
             super::registry::management::Service::for_tools(Arc::clone(&deps.pool), deps.services),
         ),
     ));
+    if let Some(backend) = deps.services.get::<super::external::ExternalBackend>() {
+        families.push(Box::new(super::resource::ResourceTools(backend)));
+    }
     let mut tools = sessions::tools(&deps.pool);
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
