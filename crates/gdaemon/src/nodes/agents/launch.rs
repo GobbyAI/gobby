@@ -154,6 +154,8 @@ pub(super) fn spawn_plan(
             &owned_payload,
             &owned_cwd,
         )
+        // Only a launch on the hub's own machine records the socket root.
+        .map(|(argv, env, _)| (argv, env))
     })
 }
 
@@ -209,7 +211,7 @@ async fn abort_cancelled(agents: &NodeAgents, host_terminal_id: &str) -> LaunchF
 }
 
 /// The blocking half of a launch: the agy gate, trust, the prompt file, the chokepoint, and the
-/// provider's argv and env.
+/// provider's argv and env, with the run's granted Unix socket root.
 #[cfg(unix)]
 pub(crate) fn prepare(
     gobby_home: &Path,
@@ -217,7 +219,7 @@ pub(crate) fn prepare(
     run_id: &str,
     payload: &SpawnPayload,
     cwd: &Path,
-) -> Result<(Vec<String>, BTreeMap<String, String>), LaunchFailure> {
+) -> Result<(Vec<String>, BTreeMap<String, String>, Option<String>), LaunchFailure> {
     if payload.provider == "agy" {
         ensure_agy_support(&context.path_env, cwd)
             .map_err(|refusal| LaunchFailure::new(ExitReason::PrepareFailed, refusal))?;
@@ -248,7 +250,7 @@ pub(crate) fn prepare(
     let command = build_command(payload, cwd, gobby_home, &sandbox, &provider_env.env)
         .map_err(prepare_error)?;
     let argv = wrap_with_prefix(&sandbox, &provider_env.argv_prefix, &command);
-    Ok((argv, provider_env.env))
+    Ok((argv, provider_env.env, sandbox.run_socket_root))
 }
 
 #[cfg(unix)]

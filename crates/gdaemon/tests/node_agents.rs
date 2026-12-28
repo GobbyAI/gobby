@@ -3080,6 +3080,49 @@ fn chokepoint_grok_home() -> Result<()> {
     Ok(())
 }
 
+/// Removes the short run tmp a launch registered under its run root.
+#[cfg(target_os = "macos")]
+struct ShortRunTmp(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for ShortRunTmp {
+    fn drop(&mut self) {
+        if let Ok(path) = fs::read_to_string(&self.0) {
+            // Only an empty folder goes, so a wrong registration cannot remove anything else.
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn chokepoint_reports_only_a_granted_socket_root() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for (name, granted) in [("no", false), ("yes", true)] {
+        // Each case has its own parent folder, which also holds its monitor socket.
+        let case_dir = root.path().join(name).join("case");
+        let (tree, inputs) = chokepoint_fixture(&case_dir, "claude", |inputs| {
+            inputs.allow_run_unix_sockets = granted;
+        })?;
+        let prompt = chokepoint_prompt(&tree)?;
+        let node = monitor_node(&tree, "exit 0\n")?;
+        let _monitor = StopMonitor(monitor_pidfile(&tree));
+        let _short_tmp = ShortRunTmp(tree.path("run_root").join("tmp-path"));
+
+        let launch = prepare_launch_with(&inputs, &prompt, &srt_installation(&tree, node))?;
+
+        let tmp = launch.env.get("TMPDIR").context("TMPDIR is not set")?;
+        assert_eq!(launch.run_socket_root.as_ref(), granted.then_some(tmp));
+        assert_eq!(
+            Path::new(tmp).starts_with(tree.path("run_root")),
+            !granted,
+            "{name}: {tmp}"
+        );
+        assert!(launch.write_paths.contains(&PathBuf::from(tmp)), "{name}");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn chokepoint_droid_ps_shim() -> Result<()> {
