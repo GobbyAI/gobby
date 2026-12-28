@@ -8,7 +8,7 @@ use super::{
     Adoption, CONNECT_RETRY, HostFailure, HostInfo, HostOptions, Inner, OwnedHost, READY_DEADLINE,
     SpawnedHost, control_failure, pre_io, spawn,
 };
-use crate::control::ControlClient;
+use crate::control::{ControlClient, ControlError};
 
 /// Dial and authenticate a running host's control socket within `READY_DEADLINE`.
 /// It never spawns a host.
