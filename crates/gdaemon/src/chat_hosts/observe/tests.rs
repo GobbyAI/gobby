@@ -148,7 +148,7 @@ fn run(test: impl AsyncFnOnce(Fixture) -> Result<()>) -> Result<()> {
         PoolSettings {
             max_size: 2,
             acquire_timeout: Duration::from_secs(5),
-            application_name: "gobby-observe-test".into(),
+            application_name: "gobby-gdaemon-observe-test".into(),
         },
     )?);
     let broker = BroadcastBroker::default();
