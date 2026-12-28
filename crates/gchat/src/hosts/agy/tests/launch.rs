@@ -428,6 +428,52 @@ fn request() -> TurnRequest {
 }
 
 #[tokio::test]
+async fn cancelled_agy_start_retains_its_watchdog_until_reap() -> Result<()> {
+    use crate::hosts::tests::watchdog_fixture::{
+        CHECK_PENDING, HeldWatchdog, WATCHDOG_LIMIT, process_exists,
+    };
+    let mut fixture = Fixture::new("")?;
+    let host = Arc::get_mut(&mut fixture.host).expect("fixture owns AGY host");
+    let config = Arc::get_mut(&mut host.config).context("fixture owns AGY launch config")?;
+    let watchdog = HeldWatchdog::new(&config.watchdog_executable)?;
+    config.watchdog_executable = watchdog.executable();
+    let request = request();
+    let launch = || -> Result<ProviderLaunch> {
+        let mut launch = fixture.launch();
+        launch.agy_hook_proof = Some(fixture.proof(&request.target)?);
+        Ok(launch)
+    };
+    let pid = tokio::select! {
+        pid = watchdog.entered() => pid?,
+        _ = fixture.host.start(&request, launch()?) => {
+            anyhow::bail!("AGY connect finished before the watchdog acknowledgement")
+        }
+    };
+    assert!(
+        !matches!(
+            tokio::time::timeout(CHECK_PENDING, fixture.host.stop(&request.target)).await,
+            Ok(Ok(_))
+        ),
+        "AGY Stop confirmed before its watchdog was reaped"
+    );
+    assert!(process_exists(pid));
+    assert!(!matches!(
+        tokio::time::timeout(CHECK_PENDING, fixture.host.start(&request, launch()?)).await,
+        Ok(Ok(_))
+    ));
+
+    watchdog.release()?;
+    let stopped = tokio::time::timeout(WATCHDOG_LIMIT, fixture.host.stop(&request.target))
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    assert!(matches!(stopped, crate::hosts::StopOutcome::Stopped));
+    assert!(!process_exists(pid));
+    assert!(fixture.host.start(&request, launch()?).await.is_ok());
+    assert!(fixture.host.stop(&request.target).await.is_ok());
+    Ok(())
+}
+
+#[tokio::test]
 async fn agy_default_registry_refuses_even_when_a_fake_is_first_on_path() -> Result<()> {
     const PROBE: &str = "GOBBY_TEST_AGY_DORMANT_PATH";
     const TEST: &str = concat!(

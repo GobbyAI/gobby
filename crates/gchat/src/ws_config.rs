@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, LiveConversation, caller_permits};
+use crate::ws_turn::TurnIdentity;
 
 pub(crate) const fn config_claim(message_type: &'static str) -> WsClaim {
     WsClaim {
@@ -68,6 +69,7 @@ pub struct PendingChatConfig {
     pub project_id: Option<String>,
     pub worktree_path: Option<String>,
     session_id: Option<String>,
+    pub(crate) reset_plan_target: Option<TurnIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -429,12 +431,19 @@ impl ChatRuntime {
                     .unwrap_or_default(),
             )
         };
+        let preparing = self.pending_turn_target(id);
         let caller = &connection.caller;
         let old_project = live.as_ref().map(|(live, _)| live.project_id.as_str());
-        let project = old_project.or(pending.project_id.as_deref());
-        let session = live
-            .as_ref()
-            .map(|(live, _)| live.session_id.as_str())
+        let reset_target = pending.reset_plan_target.as_ref();
+        let project = reset_target
+            .map(|target| target.project_id.as_str())
+            .or(old_project)
+            .or(preparing.as_ref().map(|turn| turn.project_id.as_str()))
+            .or(pending.project_id.as_deref());
+        let session = reset_target
+            .map(|target| target.session_id.as_str())
+            .or_else(|| live.as_ref().map(|(live, _)| live.session_id.as_str()))
+            .or(preparing.as_ref().map(|turn| turn.session_id.as_str()))
             .or(pending.session_id.as_deref());
         if !caller_permits(caller, project, session) {
             return Err(ConfigError::denied());
@@ -443,10 +452,11 @@ impl ChatRuntime {
         let change = match request {
             Request::Mode(mode) => {
                 if let Some((live, config)) = &live {
-                    self.change_live_mode(caller, id, live, config, mode)
+                    self.change_live_mode(caller, id, live, config, mode, preparing.is_some())
                         .await?;
                 } else {
                     pending.mode = Some(mode.as_str().into());
+                    pending.reset_plan_target = None;
                     self.state()
                         .pending_configuration
                         .insert(id.into(), pending);
@@ -480,7 +490,9 @@ impl ChatRuntime {
                 )
             }
             Switch::Project(next) => {
-                if !caller_permits(caller, Some(next), session) {
+                if !caller_permits(caller, Some(next), session)
+                    || reset_target.is_some_and(|target| target.project_id != next)
+                {
                     return Err(ConfigError::denied());
                 }
                 if old_project == Some(next) {
@@ -536,6 +548,12 @@ impl ChatRuntime {
         let task = tokio::spawn(async move {
             let id = conversation;
             let result = async {
+                if let Some(target) = &preparing {
+                    runtime
+                        .interrupt_preparation(target)
+                        .await
+                        .map_err(ConfigError::invalid)?;
+                }
                 if let Some((live, _)) = &live {
                     let host = runtime.config_host()?;
                     host.apply(
@@ -545,7 +563,10 @@ impl ChatRuntime {
                         },
                     )
                     .await?;
-                    runtime.cancel_configured_turn(&id, live).await;
+                    runtime
+                        .cancel_configured_turn(&id, live)
+                        .await
+                        .map_err(ConfigError::invalid)?;
                     host.apply(
                         &caller,
                         ConfigEffect::StopConversation {
@@ -587,7 +608,9 @@ impl ChatRuntime {
                     state.conversations.remove(&id);
                     state.provider_modes.remove(&id);
                     state.tool_contexts.remove(&id);
-                    state.unsettled_modes.remove(&id);
+                    if state.unsettled_modes.remove(&id) {
+                        pending.mode = Some(ChatMode::Plan.as_str().into());
+                    }
                 }
                 if project_changed {
                     state
@@ -638,24 +661,27 @@ impl ChatRuntime {
         live: &LiveConversation,
         config: &LiveConfig,
         mode: ChatMode,
+        preparing: bool,
     ) -> Result<(), ConfigError> {
         if config.mode == mode && !self.state().unsettled_modes.contains(id) {
             self.state().provider_modes.remove(id);
             return Ok(());
         }
-        let host = self.config_host()?;
         // An error or cancellation can occur after the provider applies the change.
         // Keep reconciling requests, including requests for the old mode, until
         // provider permissions and stored variables have both been updated.
         self.state().unsettled_modes.insert(id.into());
-        host.apply(
-            caller,
-            ConfigEffect::SyncLiveMode {
-                conversation_id: id,
-                mode,
-            },
-        )
-        .await?;
+        let host = self.config_host()?;
+        if !preparing {
+            host.apply(
+                caller,
+                ConfigEffect::SyncLiveMode {
+                    conversation_id: id,
+                    mode,
+                },
+            )
+            .await?;
+        }
         if mode != ChatMode::Plan {
             host.apply(
                 caller,
@@ -665,14 +691,8 @@ impl ChatRuntime {
             )
             .await?;
         }
-        host.apply(
-            caller,
-            ConfigEffect::PersistModeVariables {
-                session_id: &live.session_id,
-                mode,
-            },
-        )
-        .await?;
+        self.persist_turn_mode(caller, &live.session_id, mode)
+            .await?;
         let mut state = self.state();
         if let Some((_, config)) = state.conversations.get_mut(id) {
             config.mode = mode;
@@ -680,6 +700,20 @@ impl ChatRuntime {
         state.provider_modes.remove(id);
         state.unsettled_modes.remove(id);
         Ok(())
+    }
+
+    pub(crate) async fn persist_turn_mode(
+        &self,
+        caller: &Caller,
+        session_id: &str,
+        mode: ChatMode,
+    ) -> Result<(), ConfigError> {
+        self.config_host()?
+            .apply(
+                caller,
+                ConfigEffect::PersistModeVariables { session_id, mode },
+            )
+            .await
     }
 
     async fn validate_agent(
