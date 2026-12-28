@@ -90,7 +90,7 @@ impl ToolCallWs {
                 scope: None,
                 call_id: None,
                 context,
-                served: Served::RestCall,
+                served: Served::Socket,
                 pass_runs: false,
                 offload: false,
                 cli_internal: false,

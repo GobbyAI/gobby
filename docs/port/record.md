@@ -11731,9 +11731,8 @@ Python dream status returns the stored run options and exposes the saved planner
 - **No policy pass:** Python runs none for this message, and the ruling on #27525 keeps it so. The older scope of #27427, with before and after rules on the gateway, does not apply here.
 - **No dispatch authority:** the socket keeps no verified credential. Nested calls and tools that need the memory write scope are refused.
 - **Differences from Python:**
-  - A failure of the port itself is the fixed text "Tool call failed", with no exception text in the frame or the log. A tool that panics is answered by the shared entry as on the REST route, and that result names the panic text.
+  - A failure of the port itself is the fixed text "Tool call failed", with no exception text in the frame or the log. A tool that panics gets the fixed failure "Tool call ended without a result", put in before the after-tool step. The other routes still name the panic text, as Python does.
   - Results have the shape of the native REST route: a successful one carries no added top-level `success: true`.
   - Arguments that do not match a tool's schema are refused with that schema.
   - Only Native tools run. Any other target gets "Tool call failed" until external tools follow. `SERVER_NOT_FOUND` is answered only where no external or worker backend could know the server.
 - **Dropped connection:** a call that has started finishes after its socket is gone, and a frame queued behind it never runs.
-- **Before activation:** the socket reply must not carry a tool's panic text, with one failing row for it first.

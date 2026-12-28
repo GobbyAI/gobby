@@ -906,8 +906,8 @@ impl CallEntry {
                 false,
             )
             .await;
-            let result = match invoked {
-                Invoked::Dispatched(result) => {
+            let result = match invoked.shown_on(leg.served, &leg.call) {
+                Invoked::Dispatched(result) | Invoked::Panicked(result) => {
                     completion::finish_native(hook, finish, result, armed).await
                 }
                 Invoked::Refused(refusal) => refusal,

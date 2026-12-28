@@ -777,7 +777,7 @@ async fn invoke_native(
     };
     let arguments = Value::Object(args);
     match intercept::invoke(tools.registry(), server, tool, context, arguments, metrics).await {
-        Invoked::Dispatched(result) => Ok(result),
+        Invoked::Dispatched(result) | Invoked::Panicked(result) => Ok(result),
         Invoked::Refused(refusal) => Err(InProcessDispatchError::ArgumentsRefused(refusal)),
     }
 }
