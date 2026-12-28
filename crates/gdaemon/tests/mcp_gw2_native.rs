@@ -34,6 +34,8 @@ const OTHER_TASK: &str = "7e000000-0000-4000-8000-000000000b02";
 const TASK_REF: &str = "#1";
 const NATIVE_HITS: &str = "fixture_native_gateway_hits";
 const NATIVE_PROJECT: &str = "fixture_native_gateway_project";
+const MEMORY: &str = "gobby-memory";
+const RELATED: &str = "get_related_memories";
 
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
@@ -781,6 +783,93 @@ fn a_foreign_project_in_a_native_call_leaves_the_handler_in_the_agents_project()
         Some(json!(1)),
         "the rule wrote once, on the agent's session"
     );
+    harness.teardown();
+}
+
+fn related_memory_harness() -> GatewayHarness {
+    GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                seed_project(context, OTHER_PROJECT, "fixture-other")
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        &[&format!("{MEMORY}:{RELATED}")],
+    )
+}
+
+fn assert_related_memory_dispatch_project(
+    harness: &GatewayHarness,
+    session: &str,
+    headers: &[(&'static str, String)],
+) {
+    let (status, seeded) = harness.get(&format!("/api/sessions/{session}"));
+    assert_eq!(status, 200, "seeded caller: {seeded}");
+    let verified_project = seeded["session"]["project_id"]
+        .as_str()
+        .expect("the seeded caller's project");
+    assert_eq!(verified_project, SEED_PROJECT_ID);
+
+    // The dispatch metric observes the context before the memory handler's own project check.
+    let missing = uuid::Uuid::new_v4().to_string();
+    let (status, answer) = post(
+        harness,
+        CALL_PATH,
+        headers,
+        &json!({
+            "server_name": MEMORY,
+            "tool_name": RELATED,
+            "project_id": OTHER_PROJECT,
+            "arguments": {"memory_id": missing},
+        }),
+    );
+    let observed: Vec<(Option<String>, Option<String>)> = harness
+        .query(
+            "SELECT project_id::text, session_id::text FROM metrics_events
+             WHERE event_type = 'tool_call' AND server_name = $1 AND name = $2 ORDER BY id",
+            &[&MEMORY, &RELATED],
+        )
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        observed,
+        [(Some(verified_project.to_owned()), Some(session.to_owned()))],
+        "native handler context, HTTP {status}: {answer}"
+    );
+    assert!(
+        !harness.backend_log().iter().any(|record| {
+            record["event"] == "internal_call" && record["tool_name"] == RELATED
+        }),
+        "the native witness must dispatch in Rust"
+    );
+    assert_eq!(status, 200, "related memory lookup: {answer}");
+    assert!(
+        answer.to_string().contains(&format!("Memory {missing} not found")),
+        "the scoped read reached the nonexistent reference: {answer}"
+    );
+}
+
+#[test]
+fn related_memory_dispatch_keeps_a_session_bearers_project() {
+    let harness = related_memory_harness();
+    let caller = harness.session_credential(SEED_PROJECT_ID);
+    let headers = [
+        ("authorization", format!("Bearer {}", caller.token)),
+        ("x-gobby-caller-project-id", caller.project_id.clone()),
+        ("x-gobby-session-id", caller.session_id.clone()),
+    ];
+    assert_related_memory_dispatch_project(&harness, &caller.session_id, &headers);
+    harness.teardown();
+}
+
+#[test]
+fn related_memory_dispatch_keeps_an_agent_bearers_project() {
+    let harness = related_memory_harness();
+    let caller = harness.agent_session(SEED_PROJECT_ID);
+    assert_related_memory_dispatch_project(&harness, &caller.session_id, &caller.headers());
     harness.teardown();
 }
 
