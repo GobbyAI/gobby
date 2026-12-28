@@ -237,7 +237,7 @@ pub async fn register_web_chat_in(
 ) -> Result<Uuid, TransactionError> {
     let sequence = allocate_sequence(tx, registration.project_id).await?;
     let id = Uuid::new_v4();
-    let external = format!("web-chat-bootstrap:{}", Uuid::new_v4());
+    let external = web_chat_bootstrap_id();
     tx.execute(
         "INSERT INTO sessions (id, external_id, machine_id, project_id, source, model,
              is_local, sandbox_enabled, sandbox_policy_hash, seq_num, session_type, status,
@@ -261,6 +261,10 @@ pub async fn register_local_session_in(
         Err(RegisterError::MachineOwnership { .. }) => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+pub(crate) fn web_chat_bootstrap_id() -> String {
+    format!("web-chat-bootstrap:{}", Uuid::new_v4())
 }
 
 /// Run a registration's whole transaction once more when its session row went while it waited

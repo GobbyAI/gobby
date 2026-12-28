@@ -96,8 +96,8 @@ pub struct ChatHosts {
     registry: Arc<Registry>,
 }
 
-#[derive(Default)]
 struct Registry {
+    ports: Arc<dyn HostPorts>,
     sessions: Mutex<HashMap<TurnIdentity, Arc<Session>>>,
     // A provider can be evicted while its turn still owns final writes.
     storage_generations: Mutex<HashMap<TurnIdentity, Arc<()>>>,
@@ -186,19 +186,21 @@ impl Registry {
             if ending {
                 self.storage_generations().remove(target);
             }
-            let Some(session) = sessions.get(target) else {
-                return Ok(());
-            };
-            if !session.revoke(ending, turn.as_ref()) {
-                return Ok(());
-            }
-            session.clone()
+            sessions
+                .get(target)
+                .filter(|session| session.revoke(ending, turn.as_ref()))
+                .cloned()
         };
-        session.join_interrupt().await;
-        if ending {
-            self.stop(&session).await?;
-        } else if session.state().must_stop {
-            self.stop_after_interrupt(&session).await?;
+        if let Some(session) = session {
+            session.join_interrupt().await;
+            if ending {
+                self.stop(&session).await?;
+            } else if session.state().must_stop {
+                self.stop_after_interrupt(&session).await?;
+            }
+        }
+        if reason == TurnEnd::Clear && !self.ports.clear(target).await.map_err(|_| UNAVAILABLE)? {
+            return Err(UNAVAILABLE.into());
         }
         Ok(())
     }
@@ -309,9 +311,14 @@ impl ChatHosts {
         providers: HashMap<&'static str, Arc<dyn ProviderHost>>,
     ) -> Self {
         Self {
-            ports,
+            ports: ports.clone(),
             providers,
-            registry: Arc::new(Registry::default()),
+            registry: Arc::new(Registry {
+                ports,
+                sessions: Mutex::default(),
+                storage_generations: Mutex::default(),
+                gates: Mutex::default(),
+            }),
         }
     }
 
@@ -333,6 +340,19 @@ impl ChatHosts {
             row.target.conversation_id == conversation
                 && hint.is_none_or(|id| row.target.session_id == id)
         }))
+    }
+
+    async fn read_for_target(&self, target: &TurnIdentity) -> Result<StoredChat, String> {
+        let row = self
+            .read(&target.conversation_id, Some(&target.session_id))
+            .await?;
+        if let Some(row) = row.filter(|row| row.target == *target) {
+            return Ok(row);
+        }
+        if let Some(session) = self.session(target) {
+            self.registry.stop(&session).await?;
+        }
+        Err(UNAVAILABLE.into())
     }
 
     pub async fn switch_model(&self, target: &TurnIdentity, model: &str) -> Result<(), String> {
@@ -452,7 +472,7 @@ impl ChatHosts {
                 {
                     state.plan.set_mode(effective_mode);
                 }
-                state.ended_row = row.ended;
+                state.cleared_external_id = row.cleared_external_id;
                 state.reasoning_effort = effort;
                 if selection.model.is_some() {
                     state.model = row.model;
@@ -476,12 +496,21 @@ impl ChatHosts {
     ) -> Result<(TurnSession, bool), String> {
         let target = &request.target;
         let gate = self.registry.lock(target).await;
-        let current = self.registry.current(target).await?;
-        let row = self
-            .read(&target.conversation_id, Some(&target.session_id))
-            .await?
-            .filter(|row| row.target == *target)
-            .ok_or(UNAVAILABLE)?;
+        let mut current = self.registry.current(target).await?;
+        let row = self.read_for_target(target).await?;
+        if let Some(live) = &current {
+            let stale = {
+                let state = live.state();
+                state.ending
+                    || state.root != row.project_root
+                    || (row.cleared_external_id.is_some()
+                        && state.cleared_external_id != row.cleared_external_id)
+            };
+            if stale {
+                self.registry.stop(live).await?;
+                current = None;
+            }
+        }
         let name = request
             .provider
             .as_deref()
@@ -516,7 +545,7 @@ impl ChatHosts {
             if let Some(effort) = effort {
                 state.reasoning_effort = Some(effort.into());
             }
-            state.ended_row = row.ended;
+            state.cleared_external_id = row.cleared_external_id;
             let mut started = state.started.clone().ok_or(UNAVAILABLE)?;
             if let Some(config) = &request.live_config {
                 if config.mode != started.config.mode {
@@ -680,12 +709,37 @@ impl TurnHost for ChatHosts {
                 .await
                 .map_err(|_| TurnStreamError::Internal)?
                 .ok_or(TurnStreamError::Internal)?;
-            if session.state().ended_row {
-                self.ports
-                    .activate(&request.target)
+            let row = self
+                .read_for_target(&request.target)
+                .await
+                .map_err(|_| TurnStreamError::Internal)?;
+            let (workspace_changed, cleared_external_id) = {
+                let state = session.state();
+                (
+                    state.root != row.project_root,
+                    state.cleared_external_id.clone(),
+                )
+            };
+            if workspace_changed {
+                self.registry
+                    .stop(&session)
                     .await
                     .map_err(|_| TurnStreamError::Internal)?;
-                session.state().ended_row = false;
+                return Err(TurnStreamError::Internal);
+            }
+            if row.ended || row.cleared_external_id.is_some() || cleared_external_id.is_some() {
+                let activated = self
+                    .ports
+                    .activate(&request.target, cleared_external_id.as_deref())
+                    .await;
+                if !matches!(activated, Ok(true)) {
+                    self.registry
+                        .stop(&session)
+                        .await
+                        .map_err(|_| TurnStreamError::Internal)?;
+                    return Err(TurnStreamError::Internal);
+                }
+                session.state().cleared_external_id = None;
             }
             let (mut guard, context, callbacks) = session
                 .install(&request.request_id, output.hooks())

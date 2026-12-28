@@ -255,19 +255,28 @@ impl HostPorts for Fake {
                 project_root: self.root.lock().unwrap().clone(),
                 approved_tools: vec!["stored".into()],
                 ended: self.ended.load(Ordering::SeqCst),
+                cleared_external_id: None,
             }))
         })
     }
 
-    fn activate<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
+    fn activate<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Result<bool, String>> {
         Box::pin(async move {
             self.record("activate");
             if self.activation_failed.load(Ordering::SeqCst) {
                 return Err(SECRET.into());
             }
             self.ended.store(false, Ordering::SeqCst);
-            Ok(())
+            Ok(true)
         })
+    }
+
+    fn clear<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
     }
 
     fn persist_approval<'a>(
@@ -1060,6 +1069,11 @@ async fn failed_activation_never_sends_a_prompt() {
     })
     .await
     .expect("activation must refuse the turn");
-    assert!(rig.fake.calls().ends_with(&["activate".into()]));
+    let calls = rig.fake.calls();
+    assert!(calls.ends_with(&["activate".into(), "stop".into()]));
+    let stops = calls.iter().filter(|call| call.as_str() == "stop").count();
+    assert_eq!(stops, 1);
+    assert!(!calls.iter().any(|call| call.starts_with("stream ")));
+    assert!(rig.hosts.session(&target()).is_none());
     assert!(!format!("{:?}", rig.frames()).contains(SECRET));
 }
