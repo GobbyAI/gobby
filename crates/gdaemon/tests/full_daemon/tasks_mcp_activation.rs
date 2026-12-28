@@ -7,6 +7,8 @@ use gobby_test_support::credentials::{mint_session_token, write_capability_signi
 use gobby_test_support::full_daemon::{FullDaemon, FullDaemonError};
 use serde_json::{Value, json};
 
+use crate::common::gw2_harness::POLICY_PROBE_BOOTSTRAP;
+
 use super::{
     GDAEMON, MACHINE_ID, PROJECT_ID, REPO_ROOT, admission_open, agent, python_seed, test_hub, wait_for,
 };
@@ -14,8 +16,8 @@ use super::{
 const SIGNING_KEY: [u8; 32] = [71; 32];
 const SESSION: &str = "91810000-0000-4000-8000-000000000001";
 
-fn call(daemon: &FullDaemon, token: &str, tool: &str, arguments: Value) -> Value {
-    let response = agent()
+fn request(daemon: &FullDaemon, token: &str, tool: &str, arguments: Value) -> Value {
+    agent()
         .post(&format!("{}/api/mcp/tools/call", daemon.front_door()))
         .set("Authorization", &format!("Bearer {token}"))
         .set("X-Gobby-Session-Id", SESSION)
@@ -25,8 +27,41 @@ fn call(daemon: &FullDaemon, token: &str, tool: &str, arguments: Value) -> Value
             "tool_name": tool,
             "arguments": arguments,
         }))
-        .expect("the admitted Tasks call returns an envelope");
-    let body = response.into_json::<Value>().expect("Tasks JSON envelope");
+        .expect("the admitted Tasks call returns an envelope")
+        .into_json::<Value>()
+        .expect("Tasks JSON envelope")
+}
+
+fn backend_log(daemon: &FullDaemon) -> Vec<Value> {
+    let path = daemon.home().join("home/gw2-backend.jsonl");
+    let log = match std::fs::read_to_string(path) {
+        Ok(log) => log,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("read the isolated worker trace: {error}"),
+    };
+    log.lines()
+        .map(|line| serde_json::from_str(line).expect("JSON backend event"))
+        .collect()
+}
+
+fn assert_no_relay(daemon: &FullDaemon, before: usize, tool: &str) {
+    let log = backend_log(daemon);
+    assert!(
+        !log[before..].iter().any(|event| {
+            event["event"] == "internal_call"
+                || (event["event"] == "request"
+                    && event["path"]
+                        .as_str()
+                        .is_some_and(|path| path.starts_with("/api/mcp/")))
+        }),
+        "{tool} reached the Python worker"
+    );
+}
+
+fn call(daemon: &FullDaemon, token: &str, tool: &str, arguments: Value) -> Value {
+    let before = backend_log(daemon).len();
+    let body = request(daemon, token, tool, arguments);
+    assert_no_relay(daemon, before, tool);
     assert_eq!(body["success"], true, "{tool}: {body}");
     body["result"].clone()
 }
@@ -35,6 +70,8 @@ fn call(daemon: &FullDaemon, token: &str, tool: &str, arguments: Value) -> Value
 fn production_mcp_create_claim_and_escalation_use_the_startup_bindings() {
     let url = test_hub().expect("isolated test hub");
     let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .backend_script(POLICY_PROBE_BOOTSTRAP)
+        .ready_on_file("gw2-worker-attached")
         .seed(|context| {
             let operator = python_seed(context)?;
             write_capability_signing_key(context.home, &SIGNING_KEY)
@@ -123,6 +160,7 @@ fn production_mcp_create_claim_and_escalation_use_the_startup_bindings() {
     );
     assert_eq!(de_escalated, json!({}));
 
+    let before = backend_log(&daemon).len();
     let restore = agent()
         .post(&format!(
             "{}/api/mcp/gobby-tasks-ops/tools/restore_tasks",
@@ -135,8 +173,28 @@ fn production_mcp_create_claim_and_escalation_use_the_startup_bindings() {
         .expect("restore refuses the session caller in a tool envelope")
         .into_json::<Value>()
         .expect("restore refusal JSON");
+    assert_no_relay(&daemon, before, "restore_tasks");
     assert_eq!(restore["success"], false, "{restore}");
     assert_eq!(restore["error_code"], "forbidden", "{restore}");
+
+    for tool in ["add_dependency", "remove_dependency"] {
+        let before = backend_log(&daemon).len();
+        let response = request(
+            &daemon,
+            &token,
+            tool,
+            json!({"task_id": created_id, "depends_on": unassigned_id}),
+        );
+        assert_eq!(response["success"], true, "{tool}: {response}");
+        assert!(
+            backend_log(&daemon)[before..].iter().any(|event| {
+                event["event"] == "internal_call"
+                    && event["server_name"] == "gobby-tasks"
+                    && event["tool_name"] == tool
+            }),
+            "{tool} did not reach the Python worker"
+        );
+    }
     drop(db);
     daemon.teardown().expect("teardown isolated daemon");
 }
