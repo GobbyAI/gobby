@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use axum::body::{Body, to_bytes};
@@ -999,8 +999,48 @@ pub(super) struct MemoryDependencies {
 struct MemoryCollection {
     exists: bool,
     deletes: Vec<String>,
-    point_deletes: Vec<(String, bool)>,
+    point_deletes: Vec<(String, Value)>,
+    puts: usize,
     unmatched: Vec<(String, String)>,
+}
+
+fn scoped_tool_delete(path: &str, body: &Value) -> Option<&'static str> {
+    if path != "/collections/tool_embeddings/points/delete" {
+        return None;
+    }
+    if let Some(source) = body
+        .pointer("/filter/must/0/match/value")
+        .and_then(Value::as_str)
+    {
+        return (Uuid::parse_str(source).is_ok()
+            && *body
+                == json!({"filter": {"must": [{"key": "source_id", "match": {"value": source}}]}}))
+        .then_some("source ID filter");
+    }
+    if let Some(source) = body.pointer("/points/0").and_then(Value::as_str) {
+        return (Uuid::parse_str(source).is_ok() && *body == json!({"points": [source]}))
+            .then_some("legacy point ID");
+    }
+    let duplicates = body.pointer("/filter/should").and_then(Value::as_array)?;
+    (!duplicates.is_empty()
+        && *body == json!({"filter": {"should": duplicates}})
+        && duplicates.iter().all(|entry| {
+            let server = &entry["must"][0]["match"]["value"];
+            let tool = &entry["must"][1]["match"]["value"];
+            let id = &entry["must_not"][0]["has_id"][0];
+            server.is_string()
+                && tool.is_string()
+                && id.as_str().is_some_and(|id| Uuid::parse_str(id).is_ok())
+                && *entry
+                    == json!({
+                        "must": [
+                            {"key": "server_id", "match": {"value": server}},
+                            {"key": "tool_name", "match": {"value": tool}},
+                        ],
+                        "must_not": [{"has_id": [id]}],
+                    })
+        }))
+    .then_some("duplicate tool filter")
 }
 
 impl MemoryDependencies {
@@ -1210,8 +1250,10 @@ fn dependency_routes(vectors: Arc<Mutex<MemoryCollection>>) -> Router {
             .put(
                 |State(vectors): State<Arc<Mutex<MemoryCollection>>>,
                  AxumPath(name): AxumPath<String>| async move {
+                    let mut vectors = vectors.lock().expect("collection state");
+                    vectors.puts += 1;
                     if name == MEMORY_COLLECTION {
-                        vectors.lock().expect("collection state").exists = true;
+                        vectors.exists = true;
                     }
                     Json(json!({"status": "ok", "result": true}))
                 },
@@ -1239,7 +1281,10 @@ fn dependency_routes(vectors: Arc<Mutex<MemoryCollection>>) -> Router {
         .route(
             "/collections/{collection}/points",
             post(|| async { Json(json!({"status": "ok", "result": []})) })
-                .put(|| async { Json(json!({"status": "ok", "result": {"status": "completed"}})) }),
+                .put(|State(vectors): State<Arc<Mutex<MemoryCollection>>>| async move {
+                    vectors.lock().expect("collection state").puts += 1;
+                    Json(json!({"status": "ok", "result": {"status": "completed"}}))
+                }),
         )
         .route(
             "/collections/{collection}/points/search",
@@ -1257,12 +1302,11 @@ fn dependency_routes(vectors: Arc<Mutex<MemoryCollection>>) -> Router {
                 |State(vectors): State<Arc<Mutex<MemoryCollection>>>,
                  uri: Uri,
                  Json(body): Json<Value>| async move {
-                    let global = body.get("filter") == Some(&json!({"must": []}));
                     vectors
                         .lock()
                         .expect("collection state")
                         .point_deletes
-                        .push((uri.path().to_owned(), global));
+                        .push((uri.path().to_owned(), body));
                     Json(json!({"status": "ok", "result": {"status": "completed"}}))
                 },
             ),
@@ -1400,6 +1444,37 @@ impl NoWorker {
             thread::sleep(Duration::from_millis(50));
         }
         anyhow::bail!("memory serve startup did not complete within {BOOT_TIMEOUT:?}");
+    }
+
+    fn wait_for_embedding_serving(
+        &mut self,
+        database_url: &str,
+        boot_started: SystemTime,
+    ) -> Result<()> {
+        let machine = Uuid::parse_str(SEED_MACHINE_ID)?;
+        let mut connection = connect_readwrite_without_grant(database_url)?;
+        let deadline = Instant::now() + BOOT_TIMEOUT;
+        // A fresh acknowledgement for this revision follows the startup rebuild.
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait()? {
+                anyhow::bail!("memory serve child exited before embedding serving: {status}");
+            }
+            let ready: bool = connection
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM embedding_generation_acks ack \
+                     JOIN config_state config ON config.id = true \
+                     WHERE ack.daemon_instance_id = $1 AND ack.updated_at >= $2 \
+                       AND ack.committed_revision = config.revision AND ack.acknowledged \
+                       AND ack.lease_expires_at > clock_timestamp())",
+                    &[&machine, &boot_started],
+                )?
+                .get(0);
+            if ready {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        anyhow::bail!("memory embedding serving did not complete within {BOOT_TIMEOUT:?}")
     }
 
     fn url(&self, path: &str) -> String {
@@ -1686,6 +1761,7 @@ fn replay_without_worker(
     database_url: &str,
     serve: NoWorker,
     scope: ReplayScope<'_>,
+    invalidate_vectors: Option<&Mutex<MemoryCollection>>,
 ) -> Result<Vec<Value>> {
     let key = read_hub_database_bootstrap_file(&serve.root.bootstrap_path())?
         .and_then(|bootstrap| bootstrap.api_key)
@@ -1700,6 +1776,10 @@ fn replay_without_worker(
     } else {
         Vec::new()
     };
+    let before = invalidate_vectors.map(|vectors| {
+        let vectors = vectors.lock().expect("collection state");
+        (vectors.point_deletes.len(), vectors.puts)
+    });
     let result = replay_recorded_cases(
         ReplayTarget {
             url: &serve.url(""),
@@ -1713,8 +1793,48 @@ fn replay_without_worker(
         scope,
         &probes,
     );
+    let after = invalidate_vectors.map(|vectors| {
+        vectors
+            .lock()
+            .expect("collection state")
+            .point_deletes
+            .len()
+    });
     serve.assert_backend_off();
     serve.stop()?;
+    if let (Some(vectors), Some((before, startup_puts)), Some(after), Ok(failures)) =
+        (invalidate_vectors, before, after, &result)
+    {
+        let vectors = vectors.lock().expect("collection state");
+        let (startup, remaining) = vectors.point_deletes.split_at(before);
+        let (replay, shutdown) = remaining.split_at(after - before);
+        let startup_selectors: Option<Vec<_>> = startup
+            .iter()
+            .map(|(path, body)| scoped_tool_delete(path, body))
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "Native invalidate receipts: {failures:?}\nQdrant requests: {vectors:?}"
+        );
+        assert!(
+            startup_selectors.is_some()
+                && matches!(replay, [(path, body)] if path == "/collections/memories/points/delete" && *body == json!({"filter": {"must": []}}))
+                && shutdown.is_empty()
+                && vectors.puts == startup_puts
+                && vectors.exists
+                && vectors.deletes.is_empty()
+                && vectors.unmatched.is_empty(),
+            "Native invalidate must clear only memory points and preserve the collection: startup={startup:?}, replay={replay:?}, shutdown={shutdown:?}, extra puts={}, collection deletes={:?}, unmatched={:?}, exists={}",
+            vectors.puts - startup_puts,
+            vectors.deletes,
+            vectors.unmatched,
+            vectors.exists
+        );
+        eprintln!(
+            "Native invalidate verified: startup tool delete selectors {:?}, one global memories point delete with {{\"must\":[]}}, no collection deletes or unmatched requests, collection preserved",
+            startup_selectors.expect("classified startup requests")
+        );
+    }
     result
 }
 
@@ -1727,27 +1847,25 @@ fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
         let database_url = database.url();
         seed_startup(database_url)?;
         let dependencies = MemoryDependencies::start()?;
-        let serve = NoWorker::start(database_url, hub, |root| {
+        let invalidate = matches!(scope, ReplayScope::Isolated(INVALIDATE));
+        let boot_started = SystemTime::now();
+        let mut serve = NoWorker::start(database_url, hub, |root| {
             dependencies.configure(database_url, root.path())?;
             publish_memory_config(database_url, root.path(), &root.files_home())?;
             dependencies.verify_active_config(database_url, root.path())
         })?;
-        let failures = replay_without_worker(database_url, serve, scope)?;
-        if matches!(scope, ReplayScope::Isolated(INVALIDATE)) {
-            let vectors = dependencies.vectors.lock().expect("collection state");
-            assert!(
-                failures.is_empty(),
-                "Native invalidate receipts: {failures:?}\nQdrant requests: {vectors:?}"
-            );
-            assert!(
-                matches!(
-                    vectors.point_deletes.as_slice(),
-                    [(path, true)] if path == "/collections/memories/points/delete"
-                ) && vectors.deletes.is_empty(),
-                "Native invalidate must clear all points in the memories collection and preserve it: {vectors:?}"
-            );
+        if invalidate
+            && let Err(error) = serve.wait_for_embedding_serving(database_url, boot_started)
+        {
+            serve.stop()?;
+            return Err(error);
         }
-        failures
+        replay_without_worker(
+            database_url,
+            serve,
+            scope,
+            invalidate.then_some(&*dependencies.vectors),
+        )?
     };
     let mut counts = BTreeMap::new();
     for receipt in &failures {
@@ -1792,7 +1910,8 @@ fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value
             stores = Some(fixture);
             verified
         });
-        let result = serve.and_then(|serve| replay_without_worker(database_url, serve, scope));
+        let result =
+            serve.and_then(|serve| replay_without_worker(database_url, serve, scope, None));
         failures.extend(finish_recorder_group(&group, stores, result)?);
     }
     Ok(failures)
