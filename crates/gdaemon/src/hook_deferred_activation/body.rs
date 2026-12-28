@@ -7,13 +7,16 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::model::SessionRow;
+use gobby_sessions::processor::Processor;
 use gobby_workflows::event::{ContextPart, HookEvent};
 use uuid::Uuid;
 
 use super::{MaterializedActivation, handler, synthetic_session_start};
 use crate::agent_workspaces::AgentWorkspaceBinding;
 use crate::front_door::hook_runtime::policy::SessionActivation;
-use crate::hook_handlers::session_start::materialize::native::settle_deferred_terminal;
+use crate::hook_handlers::session_start::materialize::native::{
+    register_deferred_transcript, settle_deferred_terminal,
+};
 use crate::hook_handlers::session_start::terminal_owner::native::NativeTerminalStore;
 use crate::hook_handlers::session_start::terminal_owner::{LocalCliProof, TerminalOwner};
 use crate::hook_preparation::SessionStartDefinitionActivation;
@@ -29,22 +32,35 @@ pub struct CallerTerminal {
 /// Applies the installed definition when an admitted local session materializes.
 pub struct HubMaterializedActivation {
     definition: SessionStartDefinitionActivation,
+    pool: Arc<Pool>,
     hub_machine: Uuid,
     terminal: Option<CallerTerminal>,
+    processor: Option<Arc<Processor>>,
 }
 
 impl HubMaterializedActivation {
     pub fn new(pool: Arc<Pool>, workspace: AgentWorkspaceBinding, hub_machine: Uuid) -> Self {
         Self {
-            definition: SessionStartDefinitionActivation::new(pool, workspace, hub_machine),
+            definition: SessionStartDefinitionActivation::new(
+                Arc::clone(&pool),
+                workspace,
+                hub_machine,
+            ),
+            pool,
             hub_machine,
             terminal: None,
+            processor: None,
         }
     }
 
     /// Settle the session's terminal through `terminal` before the definition applies.
     pub fn with_caller_terminal(mut self, terminal: CallerTerminal) -> Self {
         self.terminal = Some(terminal);
+        self
+    }
+
+    pub(crate) fn with_processor(mut self, processor: Option<Arc<Processor>>) -> Self {
+        self.processor = processor;
         self
     }
 }
@@ -57,7 +73,7 @@ impl MaterializedActivation for HubMaterializedActivation {
         &'a self,
         event: &'a mut HookEvent,
         session: &'a SessionRow,
-        _transcript_path: Option<&'a str>,
+        transcript_path: Option<&'a str>,
         deadline: Instant,
     ) -> BoxFut<'a, Result<Vec<ContextPart>, HandlerError>> {
         Box::pin(async move {
@@ -81,6 +97,14 @@ impl MaterializedActivation for HubMaterializedActivation {
                     )
                     .await
                     .map_err(|error| handler(format!("{error:?}")))?;
+                if let Some(processor) = &self.processor
+                    && let Some(path) = transcript_path.filter(|path| !path.is_empty())
+                    && register_deferred_transcript(&self.pool, processor, session, path)
+                        .await
+                        .is_err()
+                {
+                    tracing::warn!("Failed to register deferred session transcript");
+                }
             }
             Ok(Vec::new())
         })

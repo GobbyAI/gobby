@@ -623,6 +623,10 @@ impl Lanes {
                 tools: Arc::clone(&pass.tools),
                 help,
                 peer,
+                processor: self
+                    .processor()
+                    .cloned()
+                    .filter(|_| matches!(scope, EpochScope::Local)),
             },
             self.webhooks(),
             self.agent_instructions(),

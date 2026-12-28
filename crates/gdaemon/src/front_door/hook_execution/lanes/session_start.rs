@@ -17,6 +17,7 @@ use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::verified_identity::VerifiedSession;
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::processor::Processor;
 use gobby_sessions::status_sink_from;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_terminals::WorkspaceRead;
@@ -248,6 +249,7 @@ pub(super) fn deferred_startup(
         tools,
         help,
         peer,
+        processor,
     } = delivery;
     let status = status_sink_from(
         Arc::clone(&handles.publisher),
@@ -273,7 +275,8 @@ pub(super) fn deferred_startup(
                 AgentWorkspaceBinding::new(handles.home.join("agents_workspaces")),
                 handles.hub,
             )
-            .with_caller_terminal(terminal),
+            .with_caller_terminal(terminal)
+            .with_processor(processor),
         ),
         transcript: Arc::new(HubTranscriptRederive::new(
             Arc::clone(&handles.pool),
@@ -293,4 +296,5 @@ pub(super) struct DeferredDelivery {
     pub help: Arc<dyn HelpRouting + Send + Sync>,
     /// A local delivery's verified socket peer, whose live CLI alone proves its terminal.
     pub peer: Option<VerifiedSocketPeer>,
+    pub processor: Option<Arc<Processor>>,
 }

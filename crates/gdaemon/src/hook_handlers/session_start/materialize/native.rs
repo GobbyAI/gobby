@@ -22,6 +22,7 @@ use gobby_sessions::{
         start_refresh::{CompactRefresh, HookStartTarget, StartFact},
     },
     processor::Processor,
+    store::{RowLock, SessionSelector, session_rows},
     transcripts::paths::{TranscriptFolders, find_deferred_hook_transcript},
 };
 use gobby_tasks::write::claims::release_retired_session_claim;
@@ -302,18 +303,13 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
                     let Some(path) = row.transcript_path.as_deref() else {
                         return Ok(());
                     };
-                    if !self.rows.read(identity.id).await?.is_some_and(|current| {
-                        current.identity == *identity
-                            && current.transcript_path.as_deref() == Some(path)
-                    }) {
-                        return Ok(());
-                    }
-                    return self
-                        .input
-                        .processor
-                        .register(identity.id, Path::new(path), identity.source.as_str())
-                        .await
-                        .map_err(|_| unavailable());
+                    return register_current_transcript(
+                        self.rows.pool,
+                        self.input.processor,
+                        identity,
+                        path,
+                    )
+                    .await;
                 }
                 ExpireStaleTerminal => return Err(unavailable()),
                 ExpireRegisteredParent => {
@@ -391,6 +387,44 @@ fn lifecycle_row(mut row: SessionRow) -> Option<LifecycleRow> {
         terminal_context,
         admission: RowAdmission::Live,
     })
+}
+
+async fn register_current_transcript(
+    pool: &Pool,
+    processor: &Processor,
+    identity: &StartRow,
+    path: &str,
+) -> Result<(), HandlerError> {
+    let current = pool
+        .transaction(None, async |tx| {
+            let ids = [identity.id];
+            session_rows(tx, SessionSelector::SessionIds(&ids), RowLock::None)
+                .await
+                .map(|mut rows| rows.pop())
+        })
+        .await
+        .map_err(|_| unavailable())?;
+    if !current.and_then(lifecycle_row).is_some_and(|current| {
+        current.identity == *identity && current.transcript_path.as_deref() == Some(path)
+    }) {
+        return Ok(());
+    }
+    processor
+        .register(identity.id, Path::new(path), identity.source.as_str())
+        .await
+        .map_err(|_| unavailable())
+}
+
+pub(crate) async fn register_deferred_transcript(
+    pool: &Pool,
+    processor: &Processor,
+    session: &SessionRow,
+    path: &str,
+) -> Result<(), HandlerError> {
+    let Some(identity) = start_row(session.clone()) else {
+        return Ok(());
+    };
+    register_current_transcript(pool, processor, &identity, path).await
 }
 
 /// The terminal effects a deferred start owes its session on the first work prompt, in
