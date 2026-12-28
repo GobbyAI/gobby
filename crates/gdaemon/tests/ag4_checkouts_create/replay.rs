@@ -35,7 +35,7 @@ async fn replay(shard: &str) -> Result<()> {
         );
         let rows_before = fixture.rows().await?;
         assert_eq!(
-            rows_before,
+            crate::ag4_checkouts_sync::python_recorded_checkout_rows(rows_before),
             fixture.materialize(
                 &json!({
                     "worktrees": case["db"]["before"]["worktrees"],
@@ -81,7 +81,8 @@ async fn replay(shard: &str) -> Result<()> {
                 "{label}: Git expected {expected_git}, got {git_after}"
             ));
         }
-        let rows_after = fixture.rows().await?;
+        let rows_after =
+            crate::ag4_checkouts_sync::python_recorded_checkout_rows(fixture.rows().await?);
         let expected_rows = fixture.materialize(
             &json!({
                 "worktrees": case["db"]["after"]["worktrees"],

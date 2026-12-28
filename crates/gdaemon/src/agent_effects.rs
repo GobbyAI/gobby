@@ -404,12 +404,9 @@ fn remove_local(
     }
     // Admit the expiry Git view before running any ordinary Git command.
     if let Some(deadline) = deadline
-        && expiry_safety::merge_proof(request, deadline).is_none()
+        && let Err(refusal) = expiry_safety::merge_proof(request, deadline)
     {
-        return refused(
-            "Cannot prove that all checkout work is saved and merged",
-            "checkout_expiry_unproven",
-        );
+        return refusal.outcome();
     }
     let outcome = if request.mode == WorkspaceMode::Clone {
         remove_clone(
@@ -524,12 +521,8 @@ fn expiry_removal_guard(
     request: &LocalWorkspaceRemove,
     deadline: Instant,
 ) -> Result<expiry_safety::MergeProof, LocalRemoveOutcome> {
-    let Some(proof) = expiry_safety::merge_proof(request, deadline) else {
-        return Err(refused(
-            "Cannot prove that all checkout work is saved and merged",
-            "checkout_expiry_unproven",
-        ));
-    };
+    let proof =
+        expiry_safety::merge_proof(request, deadline).map_err(expiry_safety::MergeRefusal::outcome)?;
     if !expiry_safety::cwd_unoccupied(&request.path, deadline) {
         return Err(refused(
             "A live process is using the worktree",

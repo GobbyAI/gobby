@@ -255,7 +255,12 @@ pub(super) fn outcome(kind: Kind, outcome: LocalRemoveOutcome) -> Option<Outcome
 }
 
 #[cfg(unix)]
-pub(super) async fn witness(kind: Kind, selected: &Selected, options: &Options) -> Option<Witness> {
+pub(super) async fn witness(
+    kind: Kind,
+    selected: &Selected,
+    options: &Options,
+    direct: bool,
+) -> Option<Witness> {
     let path = PathBuf::from(&selected.path);
     let source = PathBuf::from(selected.source.as_deref()?);
     let branch = selected.branch.clone();
@@ -269,13 +274,21 @@ pub(super) async fn witness(kind: Kind, selected: &Selected, options: &Options) 
             .clone()
             .or_else(|| selected.base.clone())
     };
+    let absent_target = options
+        .merged_into
+        .clone()
+        .filter(|_| direct && !options.force && !options.force_delete_branch);
     tokio::task::spawn_blocking(move || {
-        if matches!(kind, Kind::Clone)
-            && path
-                .symlink_metadata()
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        if path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
-            return Witness::observe_absent_clone(&path, &source);
+            if matches!(kind, Kind::Clone) {
+                return Witness::observe_absent_clone(&path, &source);
+            }
+            if let (Some(branch), Some(target)) = (branch.as_deref(), absent_target.as_deref()) {
+                return Witness::observe_absent_worktree(&path, &source, branch, target);
+            }
         }
         Witness::observe(
             kind.admission_kind(),

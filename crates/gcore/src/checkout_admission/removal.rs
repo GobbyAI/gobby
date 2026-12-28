@@ -107,6 +107,29 @@ impl Witness {
         }
     }
 
+    /// Capture a branch-only deletion after proving the tree and registration are absent.
+    pub fn observe_absent_worktree(
+        path: &Path,
+        source: &Path,
+        branch: &str,
+        target: &str,
+    ) -> Result<Self, Unavailable> {
+        let parent = parent_identity(path)?;
+        let source_repo = Repository::observe(source)?;
+        let branch = DirectRef::observe(source, branch)?;
+        let base = DirectRef::observe(source, target)?;
+        verify_tree_absent(path, source, &branch.name)?;
+        let witness = Self {
+            parent,
+            checkout: None,
+            source: source_repo,
+            branch: Some(branch),
+            base: Some(base),
+        };
+        witness.verify_recorded_merge(source, target)?;
+        Ok(witness)
+    }
+
     pub fn check_present(&self, kind: Kind, path: &Path, source: &Path) -> Result<(), Unavailable> {
         self.check_source(path, source)?;
         let branch_root = match kind {
@@ -151,6 +174,24 @@ impl Witness {
         let branch = self.branch.as_ref().ok_or(Unavailable)?;
         verify_tree_absent(path, source, &branch.name)?;
         if !branch.matches(source)? {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
+
+    /// Verify ancestry at the exact OIDs used by the branch deletion transaction.
+    pub fn verify_recorded_merge(&self, source: &Path, target: &str) -> Result<(), Unavailable> {
+        let branch = self.branch.as_ref().ok_or(Unavailable)?;
+        let base = self.base.as_ref().ok_or(Unavailable)?;
+        if base.name != local_ref(target)? || base.name == branch.name {
+            return Err(Unavailable);
+        }
+        let proof = git(
+            source,
+            &["merge-base", "--is-ancestor", &branch.oid, &base.oid],
+            None,
+        )?;
+        if proof.status != GitExit::Code(0) {
             return Err(Unavailable);
         }
         Ok(())

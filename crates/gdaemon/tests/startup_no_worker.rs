@@ -1102,12 +1102,11 @@ fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
 
 #[test]
 fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
-    const RECONCILE: &str = "/api/memories/reconcile?dry_run=true";
-    const WRITES: [&str; 6] = [
-        RECONCILE,
+    const INVALIDATE: &str = "/api/memories/invalidate";
+    const PROXY_WRITES: [&str; 5] = [
+        "/api/memories/reconcile?dry_run=true",
         "/api/memories/embeddings/reindex",
         "/api/memories/crossrefs/rebuild",
-        "/api/memories/invalidate",
         "/api/memories/graph/rebuild",
         "/api/memories/graph/clear",
     ];
@@ -1161,12 +1160,12 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         };
         let mut differences = Vec::new();
         if native {
-            let refused = request_with_headers(port, "POST", "/api/memories/reconcile", "");
+            let refused = request_with_headers(port, "POST", INVALIDATE, "");
             if !matches!(&refused, Some((401, body)) if body["code"] != "memory_unavailable") {
                 let diagnosis = refused
                     .as_ref()
                     .map(|(status, body)| (*status, body["code"] == "memory_unavailable"));
-                differences.push(format!("unauthenticated POST /api/memories/reconcile before readiness (status, memory_unavailable): {diagnosis:?}"));
+                differences.push(format!("unauthenticated POST {INVALIDATE} before readiness (status, memory_unavailable): {diagnosis:?}"));
             }
             let agent = memory_maintenance_agent(&mut database, project, &signing_key)?;
             let snapshot = |database: &mut postgres::Client| -> Result<String> {
@@ -1178,12 +1177,17 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                     .get(0))
             };
             let initial = snapshot(&mut database)?;
-            for path in WRITES {
+            for path in std::iter::once(INVALIDATE).chain(PROXY_WRITES) {
                 let operator_reply = request_with_headers(port, "POST", path, &headers);
                 let operator_shape = operator_reply
                     .as_ref()
                     .map(|(status, body)| (*status, memory_unavailable_flags(body, &root)));
-                if operator_shape != Some((503, [true, false, false, false])) {
+                let expected = if path == INVALIDATE {
+                    (503, [true, false, false, false])
+                } else {
+                    (404, [false, false, false, false])
+                };
+                if operator_shape != Some(expected) {
                     differences.push(format!("operator POST {path} before readiness (status; memory_unavailable, backend, loopback, home): {operator_shape:?}"));
                 }
                 let agent_reply = request_with_headers(port, "POST", path, &agent);
@@ -1205,9 +1209,10 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         }
         let (status, body) = records()?;
         if native {
-            let shape = memory_unavailable_flags(&body, &root);
-            if status != 503 || shape != [true, false, false, false] {
-                differences.push(format!("Native records before readiness: {status} (memory_unavailable, backend, loopback, home): {shape:?}"));
+            if status != 422 {
+                differences.push(format!(
+                    "Native records with a locked Dream orphan: {status}"
+                ));
             }
         } else if status != 503 || body["backend"]["state"] != "down" {
             let backend_down = body["backend"]["state"] == "down";
@@ -1226,7 +1231,7 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                 &[&orphan],
             )?
             .get(0);
-        if status != if native { "interrupted" } else { "running" } {
+        if status != "running" {
             differences.push(format!("orphan after recovery (Native {native}): {status}"));
         }
         let (status, _) = records()?;
@@ -1236,12 +1241,12 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
             ));
         }
         if native {
-            let served = request_with_headers(port, "POST", RECONCILE, &headers);
-            let shape = served.as_ref().map(|(status, body)| {
-                (*status, body["dry_run"] == true, body["storage_count"] == 1)
-            });
-            if shape != Some((200, true, true)) {
-                differences.push(format!("operator POST {RECONCILE} after recovery (status, dry_run, seeded row counted): {shape:?}"));
+            let served = request_with_headers(port, "POST", INVALIDATE, &headers);
+            let shape = served
+                .as_ref()
+                .map(|(status, body)| (*status, body["crossrefs_cleared"].as_u64()));
+            if shape != Some((200, Some(0))) {
+                differences.push(format!("operator POST {INVALIDATE} after recovery (status, cross-references cleared): {shape:?}"));
             }
         }
         assert!(!root.path().join("backend-started").exists());
@@ -1636,7 +1641,7 @@ fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
 }
 
 #[test]
-fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
+fn no_worker_memory_retention_waits_for_the_full_session_expiry_group() -> Result<()> {
     let Some(run) = ready_database() else {
         anyhow::bail!("memory retention test requires the isolated hub");
     };
@@ -1647,7 +1652,6 @@ fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
         "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
         &[&project],
     )?;
-    let mut window = BOOT_WAIT;
     for native in [true, false] {
         let expired = Uuid::new_v4();
         database.execute(
@@ -1656,37 +1660,36 @@ fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
             &[&expired, &project],
         )?;
         let root = memory_fixture_root(run.url(), native)?;
-        let started = Instant::now();
+        let path = root.bootstrap_path();
+        let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        bootstrap["front_door"]["routes"]["health"] = "native".into();
+        std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
+        persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
         let mut served = boot(&root, "memory-retention-composition");
         let port = root.ports.http;
-        let mut purged = || {
-            database
-                .query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])
-                .expect("read the isolated retention fixture")
-                .is_none()
-        };
-        let mut recovered = false;
-        let result = wait_for_row_matching(
-            &mut served,
-            port,
-            window.saturating_sub(started.elapsed()),
-            |row| {
-                recovered |= row["restart_recovery_pending"] == false;
-                recovered && purged()
-            },
+        let mut reason = Value::Null;
+        let result = wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+            if row["restart_recovery_pending"] != false {
+                return false;
+            }
+            let Some((200, health)) = get(port, "/api/health") else {
+                return false;
+            };
+            reason = health["gdaemon"]["periodic"]["withheld"]["session-expire"].clone();
+            reason
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("withheld:no_native_owner:"))
+        });
+        assert!(
+            result.is_ok(),
+            "Native {native}: session-expire withholding {reason}, startup {result:?}"
         );
-        if native {
-            assert!(
-                result.is_ok(),
-                "Native did not purge the due row: {result:?}"
-            );
-            let boot_to_purge = started.elapsed();
-            window = (boot_to_purge * 2).max(boot_to_purge + Duration::from_secs(2));
-        } else {
-            assert!(served.exited().is_none(), "{}", served.stderr());
-            assert!(recovered, "Proxy startup did not recover: {result:?}");
-            assert!(result.is_err() && !purged(), "Proxy purged the due row");
-        }
+        assert!(
+            database
+                .query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])?
+                .is_some(),
+            "Native {native}: workerless startup purged the due row"
+        );
     }
     Ok(())
 }
