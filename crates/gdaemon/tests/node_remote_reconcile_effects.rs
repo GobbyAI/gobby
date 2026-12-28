@@ -1543,8 +1543,22 @@ async fn runtime_binding_read_includes_the_same_run_under_another_execution_id()
             "SELECT * FROM gobby_agent_auth.issue_principal(
                 $1, 'agent_run', $2, $3, $4, clock_timestamp() + interval '10 minutes',
                 'fixture-password', NULL)",
-            &[&alternate_execution, &CHILD, &RUN, &NODE],
+            &[&RUN, &CHILD, &RUN, &NODE],
         )
+        .await?;
+    // Only stored history can hold such a binding, so the issuer role seeds it.
+    transaction
+        .batch_execute("SET LOCAL ROLE gobby_agent_issuer")
+        .await?;
+    transaction
+        .execute(
+            "UPDATE gobby_agent_auth.principal_bindings SET managed_execution_id = $1
+             WHERE agent_run_id = $2",
+            &[&alternate_execution, &RUN],
+        )
+        .await?;
+    transaction
+        .batch_execute("SET LOCAL ROLE gobby_daemon_runtime")
         .await?;
     let row = transaction
         .query_one(

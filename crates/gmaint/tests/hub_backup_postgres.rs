@@ -261,7 +261,7 @@ impl Seat {
                 "SELECT role_name::text FROM gobby_agent_auth.issue_principal( \
                      $1, 'agent_run', $2, $3, $4, \
                      clock_timestamp() + INTERVAL '10 minutes', $5)",
-                &[&Uuid::new_v4(), &session, &run, &machine, &password],
+                &[&run, &session, &run, &machine, &password],
             )
             .await
             .expect("issue a principal");

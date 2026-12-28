@@ -3777,7 +3777,7 @@ fn code_inheritance_has_gcode_project_policies() -> anyhow::Result<()> {
     let child_session_id = Uuid::new_v4();
     let agent_run_id = Uuid::new_v4();
     let worktree_id = Uuid::new_v4();
-    let execution_id = Uuid::new_v4();
+    let execution_id = agent_run_id;
     let password = format!("gobby-inheritance-rls-{}", Uuid::new_v4().simple());
 
     client.execute(

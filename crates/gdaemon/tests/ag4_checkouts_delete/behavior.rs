@@ -1162,18 +1162,78 @@ async fn remote_http_worktree_delete_allows_a_well_formed_foreign_run_marker() -
     Ok(())
 }
 
+#[tokio::test]
+async fn remote_http_clone_delete_refuses_a_durable_stop_hold_before_dispatch() -> Result<()> {
+    remote_delete_with_stop_metadata(Kind::Clone, |marker| json!({ "remote_stop": marker }), true)
+        .await
+}
+
+/// The old agent may still work in the checkout when its machine returns.
+#[tokio::test]
+async fn remote_delete_after_a_release_waits_for_the_proven_stop() -> Result<()> {
+    for kind in [Kind::Worktree, Kind::Clone] {
+        for stop_pending in [true, false] {
+            remote_delete_with_stop_metadata(
+                kind,
+                |mut marker| {
+                    marker["workspace_held"] = json!(false);
+                    marker["terminal_stop_pending"] = json!(stop_pending);
+                    marker["released"] = json!({
+                        "by": "fixture",
+                        "at": "2026-12-27T00:00:00Z",
+                        "reason": "the machine was wiped",
+                    });
+                    json!({ "remote_stop": marker })
+                },
+                stop_pending,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Without a readable release record the marker still holds.
+#[tokio::test]
+async fn remote_delete_refuses_a_released_marker_without_its_record() -> Result<()> {
+    for kind in [Kind::Worktree, Kind::Clone] {
+        remote_delete_with_stop_metadata(
+            kind,
+            |mut marker| {
+                marker["workspace_held"] = json!(false);
+                marker["terminal_stop_pending"] = json!(false);
+                json!({ "remote_stop": marker })
+            },
+            true,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn remote_worktree_delete_with_stop_metadata(
     metadata: impl FnOnce(Value) -> Value,
     expected_hold: bool,
 ) -> Result<()> {
+    remote_delete_with_stop_metadata(Kind::Worktree, metadata, expected_hold).await
+}
+
+async fn remote_delete_with_stop_metadata(
+    kind: Kind,
+    metadata: impl FnOnce(Value) -> Value,
+    expected_hold: bool,
+) -> Result<()> {
+    let (case, column) = match kind {
+        Kind::Worktree => (
+            "delete-node-worktree-removed-deletes-the-row",
+            "worktree_id",
+        ),
+        Kind::Clone => ("delete-node-clone-removed-deletes-the-row", "clone_id"),
+    };
     let effects = RemoteEffects::new(RemoveOutcome::Removed, false);
-    let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
+    let fixture = Fixture::open_with_effects(kind, Some(effects.clone())).await?;
     let remote = Uuid::new_v4();
-    let recorded = materialize_remote(
-        &remote_case("delete-node-worktree-removed-deletes-the-row"),
-        &fixture,
-        remote,
-    )?;
+    let recorded = materialize_remote(&remote_case(case), &fixture, remote)?;
     let payload = &recorded["expect"]["frames"][0]["payload"];
     fixture.relocate_to_remote(remote, payload).await?;
 
@@ -1190,9 +1250,11 @@ async fn remote_worktree_delete_with_stop_metadata(
     let client = fixture.pool.get().await?;
     client
         .execute(
-            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
-                provider, prompt, status, worktree_id, resume_metadata_json)
-             VALUES ($1, $2, $3, $3, 'codex', 'fixture', 'error', $4, $5::text::jsonb)",
+            &format!(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                    provider, prompt, status, {column}, resume_metadata_json)
+                 VALUES ($1, $2, $3, $3, 'codex', 'fixture', 'error', $4, $5::text::jsonb)"
+            ),
             &[
                 &run,
                 &remote,

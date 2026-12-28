@@ -86,16 +86,15 @@ def _seed_agent_run(db: PostgresHubDatabase, machine_id: UUID) -> tuple[UUID, UU
 
 
 def _issue(manager: ManagedCredentialManager, session_id: UUID, run_id: UUID) -> UUID:
-    execution_id = uuid4()
     credential = manager.issue(
-        managed_execution_id=execution_id,
+        managed_execution_id=run_id,
         owner_kind="agent_run",
         session_id=session_id,
         agent_run_id=run_id,
         expires_at=datetime.now(UTC) + timedelta(minutes=5),
     )
     assert credential.role_name.startswith("gobby_agent_")
-    return execution_id
+    return run_id
 
 
 def test_sibling_schema_apply_and_drop_leave_this_hubs_auth_functions_alone(
@@ -117,10 +116,9 @@ def test_sibling_schema_apply_and_drop_leave_this_hubs_auth_functions_alone(
         database=postgres_db, machine_id=machine_id, runtime_root=tmp_path
     )
     manager.heartbeat()
-    session_id, run_id = _seed_agent_run(postgres_db, machine_id)
     issued: list[UUID] = []
     try:
-        issued.append(_issue(manager, session_id, run_id))
+        issued.append(_issue(manager, *_seed_agent_run(postgres_db, machine_id)))
 
         with isolated_test_schema(postgres_database_url, "sibling") as sibling:
             apply_schema(postgres_database_url, schema=sibling)
@@ -130,7 +128,7 @@ def test_sibling_schema_apply_and_drop_leave_this_hubs_auth_functions_alone(
             # The sibling apply must not have touched this hub's functions.
             assert _heartbeat_body(postgres_database_url, auth_schema) == body_before
             manager.heartbeat()
-            issued.append(_issue(manager, session_id, run_id))
+            issued.append(_issue(manager, *_seed_agent_run(postgres_db, machine_id)))
 
             # A sibling that disappears while this hub is live (the migration
             # test dropping its schemas mid-run) must leave every auth entry
@@ -139,7 +137,7 @@ def test_sibling_schema_apply_and_drop_leave_this_hubs_auth_functions_alone(
             assert not _schema_exists(postgres_database_url, sibling_auth)
             manager.heartbeat()
             assert manager.reconcile() >= 0
-            issued.append(_issue(manager, session_id, run_id))
+            issued.append(_issue(manager, *_seed_agent_run(postgres_db, machine_id)))
             assert _heartbeat_body(postgres_database_url, auth_schema) == body_before
 
         assert not _schema_exists(postgres_database_url, sibling)
