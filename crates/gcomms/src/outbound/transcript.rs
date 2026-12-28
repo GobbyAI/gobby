@@ -224,6 +224,46 @@ pub async fn release(pool: &Pool, id: Uuid, claim: Uuid) -> Result<bool, StoreEr
     .await
 }
 
+/// Identity and length of the ordered Telegram payloads belonging to a delivery.
+#[derive(Clone, Copy)]
+pub struct RenderManifest {
+    pub digest: [u8; 32],
+    pub part_count: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PartProgress {
+    Unavailable,
+    Incompatible,
+    Ready { confirmed: usize },
+}
+
+/// Renew the current claim for this route and check its rendered payloads.
+pub async fn renew_parts(
+    _: &Pool,
+    _: &CommsMessage,
+    _: Uuid,
+    _: RenderManifest,
+) -> Result<PartProgress, StoreError> {
+    Ok(PartProgress::Unavailable)
+}
+
+/// Record one confirmed Telegram part at the end of the durable prefix.
+pub async fn checkpoint_part(
+    _: &Pool,
+    _: &CommsMessage,
+    _: Uuid,
+    _: usize,
+    _: &str,
+) -> Result<bool, StoreError> {
+    Ok(false)
+}
+
+/// Publish the original root once every part is confirmed.
+pub async fn finish_parts(_: &Pool, _: &CommsMessage, _: Uuid) -> Result<bool, StoreError> {
+    Ok(false)
+}
+
 pub async fn retryable(pool: &Pool, session: Uuid) -> Result<Vec<CommsMessage>, StoreError> {
     let rows = pool
         .get()

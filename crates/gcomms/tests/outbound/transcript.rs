@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use gobby_comms::model::CommsMessage;
 use gobby_comms::outbound::insert_outbound;
 use gobby_comms::outbound::transcript::{
-    Reservation, delivery_id, expire_waiting, release, reserve, retryable,
+    PartProgress, RenderManifest, Reservation, checkpoint_part, delivery_id, expire_waiting,
+    finish_parts, release, renew_parts, reserve, retryable,
 };
 use gobby_comms::store;
 use gobby_core::write_fence::WriteFence;
@@ -14,6 +15,10 @@ use super::{DEPLOYMENT, Fixture, MACHINE, PROJECT, channel, pending};
 const SESSION: Uuid = uuid!("00000000-0000-0000-0000-000000000041");
 const TURN_ID: Uuid = uuid!("7c835590-829a-54ee-b031-e31b92f1effe");
 const FIRST_BLOCK_ID: Uuid = uuid!("d3e7de46-fb7a-5998-94b3-97e3dccaa2db");
+const TWO_PARTS: RenderManifest = RenderManifest {
+    digest: [42; 32],
+    part_count: 2,
+};
 
 #[test]
 fn delivery_ids_match_the_python_url_namespace() {
@@ -105,6 +110,175 @@ async fn an_expired_lease_has_one_winner_and_a_released_attempt_gets_a_new_claim
     );
     assert_ne!(new_claim, old_claim);
     assert!(!release(&db.pool, winner.id, old_claim).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_parts_survive_reclaim_and_finish_with_the_original_root() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let reply = seed_reply(&db).await?;
+    let Reservation::Acquired(row, claim) = reserve(&db.pool, &reply).await? else {
+        anyhow::bail!("fresh delivery was not claimed");
+    };
+    assert_eq!(
+        renew_parts(&db.pool, &row, claim, TWO_PARTS).await?,
+        PartProgress::Ready { confirmed: 0 },
+        "a new manifest authorizes the first part"
+    );
+    assert!(!checkpoint_part(&db.pool, &row, claim, 1, "802").await?);
+    assert!(checkpoint_part(&db.pool, &row, claim, 0, "801").await?);
+    assert!(!finish_parts(&db.pool, &row, claim).await?);
+    let stored = store::get_message(&db.pool, row.id)
+        .await?
+        .context("pending row after the first checkpoint")?;
+    assert_eq!(stored.status, "pending");
+    assert_eq!(stored.metadata_json["platform_message_ids"], json!(["801"]));
+
+    // Expire the old lease without waiting for wall-clock time.
+    db.client
+        .execute(
+            "UPDATE comms_messages SET metadata_json = metadata_json || \
+             '{\"transcript_lease_until\":0}'::jsonb WHERE id = $1",
+            &[&row.id],
+        )
+        .await?;
+    let Reservation::Acquired(resumed, next_claim) = reserve(&db.pool, &reply).await? else {
+        anyhow::bail!("expired delivery was not reclaimed");
+    };
+    assert_eq!(
+        renew_parts(&db.pool, &resumed, next_claim, TWO_PARTS).await?,
+        PartProgress::Ready { confirmed: 1 }
+    );
+    assert!(!checkpoint_part(&db.pool, &row, claim, 1, "999").await?);
+    assert!(!finish_parts(&db.pool, &row, claim).await?);
+    assert!(checkpoint_part(&db.pool, &resumed, next_claim, 1, "802").await?);
+    assert!(finish_parts(&db.pool, &resumed, next_claim).await?);
+
+    let sent = store::get_message(&db.pool, row.id)
+        .await?
+        .context("finished delivery")?;
+    assert_eq!(sent.status, "sent");
+    assert_eq!(sent.platform_message_id.as_deref(), Some("801"));
+    assert_eq!(
+        sent.metadata_json["platform_message_ids"],
+        json!(["801", "802"])
+    );
+    assert!(matches!(
+        reserve(&db.pool, &reply).await?,
+        Reservation::Existing(_)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_requires_current_claim_route_and_uncancelled_row() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let reply = seed_reply(&db).await?;
+    let Reservation::Acquired(row, claim) = reserve(&db.pool, &reply).await? else {
+        anyhow::bail!("fresh delivery was not claimed");
+    };
+    assert!(release(&db.pool, row.id, claim).await?);
+    let Reservation::Acquired(resumed, next_claim) = reserve(&db.pool, &reply).await? else {
+        anyhow::bail!("released delivery was not reclaimed");
+    };
+    assert_eq!(
+        row.metadata_json["transcript_delivery_attempt"],
+        resumed.metadata_json["transcript_delivery_attempt"]
+    );
+    assert_eq!(
+        renew_parts(&db.pool, &row, claim, TWO_PARTS).await?,
+        PartProgress::Unavailable
+    );
+    let mut wrong_route = resumed.clone();
+    wrong_route.metadata_json["platform_destination"] = json!("999");
+    assert_eq!(
+        renew_parts(&db.pool, &wrong_route, next_claim, TWO_PARTS).await?,
+        PartProgress::Unavailable
+    );
+    assert_eq!(
+        renew_parts(&db.pool, &resumed, next_claim, TWO_PARTS).await?,
+        PartProgress::Ready { confirmed: 0 },
+        "the replacement claim owns the same numbered attempt"
+    );
+    assert!(!checkpoint_part(&db.pool, &row, claim, 0, "999").await?);
+    assert!(!checkpoint_part(&db.pool, &wrong_route, next_claim, 0, "999").await?);
+    assert!(checkpoint_part(&db.pool, &resumed, next_claim, 0, "801").await?);
+
+    store::cancel_transcript_messages(&db.pool, SESSION).await?;
+    assert!(!checkpoint_part(&db.pool, &resumed, next_claim, 1, "802").await?);
+    assert!(!finish_parts(&db.pool, &resumed, next_claim).await?);
+    let cancelled = store::get_message(&db.pool, row.id)
+        .await?
+        .context("cancelled row after late checkpoint")?;
+    assert_eq!(cancelled.status, "cancelled");
+    assert_eq!(
+        cancelled.metadata_json["platform_message_ids"],
+        json!(["801"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_equal_length_render_cannot_reuse_another_manifest_prefix() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let reply = seed_reply(&db).await?;
+    let Reservation::Acquired(row, claim) = reserve(&db.pool, &reply).await? else {
+        anyhow::bail!("fresh delivery was not claimed");
+    };
+    assert_eq!(
+        renew_parts(&db.pool, &row, claim, TWO_PARTS).await?,
+        PartProgress::Ready { confirmed: 0 },
+        "the original manifest authorizes part one"
+    );
+    assert!(checkpoint_part(&db.pool, &row, claim, 0, "801").await?);
+    let different_render = RenderManifest {
+        digest: [43; 32],
+        ..TWO_PARTS
+    };
+    assert_eq!(
+        renew_parts(&db.pool, &row, claim, different_render).await?,
+        PartProgress::Incompatible
+    );
+    let stored = store::get_message(&db.pool, row.id)
+        .await?
+        .context("row after changed manifest")?;
+    assert_eq!(stored.metadata_json["platform_message_ids"], json!(["801"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unverifiable_legacy_prefix_cannot_be_admitted() -> Result<()> {
+    let Some(db) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let reply = seed_reply(&db).await?;
+    let mut legacy = reply.clone();
+    legacy.status = "failed".into();
+    legacy.platform_message_id = Some("801".into());
+    legacy.metadata_json["transcript_delivery_attempt"] = json!(1);
+    legacy.metadata_json["transcript_retry_at"] = json!(0);
+    legacy.metadata_json["platform_message_ids"] = json!(["801"]);
+    insert_outbound(&db.pool, &legacy, None).await?;
+
+    let Reservation::Acquired(row, claim) = reserve(&db.pool, &reply).await? else {
+        anyhow::bail!("due legacy delivery was not claimed");
+    };
+    assert_eq!(
+        renew_parts(&db.pool, &row, claim, TWO_PARTS).await?,
+        PartProgress::Incompatible,
+        "a legacy prefix cannot authorize any part of a new manifest"
+    );
+    let stored = store::get_message(&db.pool, row.id)
+        .await?
+        .context("legacy row after refused manifest")?;
+    assert_eq!(stored.platform_message_id.as_deref(), Some("801"));
+    assert_eq!(stored.metadata_json["platform_message_ids"], json!(["801"]));
     Ok(())
 }
 
