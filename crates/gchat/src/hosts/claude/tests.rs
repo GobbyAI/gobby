@@ -1020,6 +1020,38 @@ fn said(text: &str) -> LaunchHistory {
 // Delivery
 
 #[tokio::test]
+async fn claude_receives_the_added_context_once_before_the_prompt() {
+    let rig = Rig::new("opening()\nrequest()\ndone()\nidle()\n");
+    let frame = json!({
+        "type": "chat_message", "conversation_id": ID, "request_id": "wire-context",
+        "content": "hello", "inject_context": "wire-only note",
+    });
+    rig.runtime
+        .handle(&rig.connection, "chat_message", frame)
+        .await
+        .unwrap();
+    let completed = eventually(|| {
+        rig.frames()
+            .iter()
+            .any(|frame| frame["request_id"] == "wire-context" && frame["done"] == true)
+    })
+    .await;
+    assert!(completed, "{:?}", rig.frames());
+
+    let prompts = rig.logged("prompt");
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["content"], "hello");
+    let contexts = rig.contexts("UserPromptSubmit");
+    assert_eq!(contexts.len(), 1);
+    let context = &contexts[0];
+    assert!(context.contains("<gobby-context>\nwire-only note\n</gobby-context>"));
+    assert_eq!(context.matches("<gobby-context>").count(), 1);
+    assert_eq!(context.matches("</gobby-context>").count(), 1);
+    assert_eq!(context.matches("wire-only note").count(), 1);
+    assert_eq!(rig.fake.state().steps, ["acknowledged", "streamed"]);
+}
+
+#[tokio::test]
 async fn a_prompt_is_delivered_once_and_before_the_turn_ends() {
     let rig = Rig::new("opening()\nrequest()\nrequest()\ndone()\nidle()\n");
     rig.fake.state().contexts = vec![(LifecycleEvent::BeforeAgent, "agent context")];

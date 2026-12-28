@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use gobby_core::acp::{ChildEnvironment, SandboxPrepare};
 use gobby_core::admission::Caller;
-use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSender};
+use gobby_core::family::websocket::{
+    WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -268,6 +270,7 @@ struct Output {
     frames: Mutex<Vec<Value>>,
     delivery_at_terminal: Mutex<Vec<usize>>,
     ports: Arc<Ports>,
+    terminal: Notify,
 }
 
 impl WsSender for Output {
@@ -275,6 +278,8 @@ impl WsSender for Output {
         Box::pin(async move {
             if let WsFrame::Text(text) = frame {
                 let value: Value = serde_json::from_str(&text).unwrap();
+                let terminal = value["done"] == true
+                    || matches!(value["type"].as_str(), Some("error" | "chat_error"));
                 if value["done"] == true || value["type"] == "error" {
                     self.delivery_at_terminal
                         .lock()
@@ -282,6 +287,9 @@ impl WsSender for Output {
                         .push(*self.ports.acknowledgements.lock().unwrap());
                 }
                 self.frames.lock().unwrap().push(value);
+                if terminal {
+                    self.terminal.notify_one();
+                }
             }
             Ok(())
         })
@@ -394,6 +402,7 @@ impl Fixture {
             frames: Mutex::new(Vec::new()),
             delivery_at_terminal: Mutex::new(Vec::new()),
             ports: ports.clone(),
+            terminal: Notify::new(),
         });
         let runtime = ChatRuntime::default()
             .with_turn_host(hosts.clone())
@@ -438,6 +447,54 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[tokio::test]
+async fn codex_receives_the_added_context_once_before_the_prompt() {
+    let fixture = Fixture::new(COMPLETED, None);
+    let connection = WsConnection {
+        id: WsConnectionId::new(1),
+        caller: Caller::BreakGlass,
+        sender: fixture.output.clone(),
+    };
+    let frame = json!({
+        "type": "chat_message", "conversation_id": ID, "request_id": "wire-context",
+        "provider": "codex", "content": "fixture prompt", "inject_context": "wire-only note",
+    });
+    fixture
+        .runtime
+        .handle_turn(&connection, "chat_message", &frame)
+        .await
+        .expect("runtime handles chat messages")
+        .expect("fixture accepts frames");
+    tokio::time::timeout(LIMIT, fixture.output.terminal.notified())
+        .await
+        .expect("provider turn reaches a terminal frame");
+    let frames = fixture.output.frames.lock().unwrap();
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["request_id"] == "wire-context" && frame["done"] == true),
+        "{frames:?}"
+    );
+    drop(frames);
+
+    let wire = fixture.wire();
+    let starts: Vec<Value> = wire
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|frame| frame["method"] == "turn/start")
+        .collect();
+    assert_eq!(starts.len(), 1);
+    let input = starts[0]["params"]["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[0]["type"], "text");
+    let context = input[0]["text"].as_str().unwrap();
+    assert!(context.ends_with("<gobby-context>\nwire-only note\n</gobby-context>"));
+    assert_eq!(context.matches("<gobby-context>").count(), 1);
+    assert_eq!(context.matches("</gobby-context>").count(), 1);
+    assert_eq!(context.matches("wire-only note").count(), 1);
+    assert_eq!(input[1], json!({"type": "text", "text": "fixture prompt"}));
 }
 
 #[tokio::test]
