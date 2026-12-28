@@ -11772,6 +11772,12 @@ Native related-memory lookup requires the resolved dispatch project to match the
 - A launch on the hub's own machine stores the granted root in the child session's `_agent_srt_socket_root`, or withdraws an earlier one, before the process starts. A failed write refuses the launch. Launches on another machine do not record the root.
 - `inherit_run_socket_root` is not ported: it has had no production caller in Python since #25935.
 
+### #26001 A launch checks its model against the provider catalog
+
+- `SpawnHost::check_model` (`crates/gdaemon/src/agent_spawn/model.rs`) refuses a model its provider does not serve with `incompatible_model_provider`, before the launch writes anything. A refusal first gets one new collection of that provider's catalog, under the existing cooldown. New and resumed launches pass the same check, and `evaluate_spawn` refreshes in the same way.
+- A failed or declined collection keeps the refusal. The time the collection takes is subtracted from the launch limit. A model that changes between the check and the admission refuses the launch.
+- A provider without an authoritative catalog launches as before, unless another spawn provider serves the model; then the launch is refused, as in Python.
+
 ### CIX-2 hourly prune (#27219)
 
 - R4 owns a separate hourly prune group on the hub or standalone daemon. The first tick waits one hour. The group binds behind `CP-WAVE3-CUT` with both code-index and Cron Native, an admitted native Cron lease, and the matching serve-pool fence. Both routes default to Proxy.
