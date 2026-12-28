@@ -194,6 +194,9 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
         scheduler_owner: Uuid::new_v4(),
         max_concurrent_jobs: 1,
     };
+    let woken = Jobs::wake(&fixture.pool, job_id, due).await?;
+    assert!(!woken.enabled);
+    assert!(woken.next_run_at.is_none());
     assert!(
         admit_scheduled(&fixture.pool, fixture.project, job_id, due, owner, due)
             .await?
@@ -203,7 +206,6 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
         admit_manual(&fixture.pool, fixture.project, job_id, owner, due).await?,
         ManualAdmission::Retired { .. }
     ));
-    assert!(Jobs::wake(&fixture.pool, job_id, due).await.is_err());
     let enable = JobPatch([("enabled".into(), json!(true))].into_iter().collect());
     assert!(
         Jobs::patch(&fixture.pool, fixture.project, job_id, enable, due)
