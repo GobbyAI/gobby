@@ -8,6 +8,8 @@
 //! provider refusal calls it exactly once and leaves a failed message and its attachment row.
 
 mod recorded_sends;
+#[path = "comms_activation_attachments/operator_reports.rs"]
+mod operator_reports;
 
 #[path = "../../gcomms/tests/common/fake_http.rs"]
 mod fake_http;
