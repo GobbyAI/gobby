@@ -427,7 +427,6 @@ async fn native_transport_finishes_posts_and_retires_the_id_on_delete() {
 async fn native_transport_keeps_foreign_requests_from_observing_or_ending_the_entry() {
     let doors = Doors::native_transport().await;
     let owner = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-1")));
-    let same_user = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-2")));
     let foreign = doors.door(GatewayMount::Native, Arc::new(SecondUser));
     let key = bearer_key();
     let (id, _) = open_transport(&owner, &[("authorization", &key)]).await;
@@ -468,18 +467,62 @@ async fn native_transport_keeps_foreign_requests_from_observing_or_ending_the_en
         assert_eq!(body(hidden).await, absent);
     }
     assert_eq!(table.entry(&id), Some(before));
-    let second_key = bearer_key();
     let response = answer(
-        &same_user,
-        transport_request(Method::POST, &second_key, &id, Some(&ping)),
+        &owner,
+        transport_request(Method::POST, &key, &id, Some(&ping)),
     )
     .await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
-        "the entry is still open for its user"
+        "the entry is still open for its credential"
     );
     assert_eq!(result_event(&body(response).await)["id"], 2);
+    assert_eq!(doors.take_received(), 0);
+}
+
+#[tokio::test]
+async fn native_transport_requires_the_opening_credential_even_for_the_same_user() {
+    let doors = Doors::native_transport().await;
+    let opener = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-1")));
+    let same_user = doors.door(GatewayMount::Native, Arc::new(FixedKey("key-2")));
+    let first = bearer_key();
+    let second = bearer_key();
+    let (id, _) = open_transport(&opener, &[("authorization", &first)]).await;
+    let (other_id, _) = open_transport(&same_user, &[("authorization", &second)]).await;
+    assert_ne!(id, other_id);
+    let table = doors.sessions();
+    let before = table.entry(&id).expect("the opener's entry");
+    let ping = ping_request();
+    for (method, payload) in [
+        (Method::POST, Some(&ping)),
+        (Method::GET, None),
+        (Method::DELETE, None),
+    ] {
+        let rejected = answer(
+            &same_user,
+            transport_request(method.clone(), &second, &id, payload),
+        )
+        .await;
+        assert_eq!(
+            rejected.status(),
+            StatusCode::NOT_FOUND,
+            "same-user {method}"
+        );
+        let error: Value = serde_json::from_str(&body(rejected).await).expect("JSON-RPC error");
+        assert_eq!(
+            error,
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "Session not found"}})
+        );
+    }
+    assert_eq!(table.entry(&id), Some(before));
+    let reply = answer(
+        &opener,
+        transport_request(Method::POST, &first, &id, Some(&ping)),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(result_event(&body(reply).await)["id"], 2);
     assert_eq!(doors.take_received(), 0);
 }
 
