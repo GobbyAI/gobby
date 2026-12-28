@@ -140,7 +140,8 @@ fn disconnect_config_listener(db: &mut postgres::Client) -> Result<()> {
         let connections = db.query(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
              WHERE datname = current_database() AND pid <> pg_backend_pid()
-             AND state = 'idle' AND lower(btrim(query, '; ')) = 'listen gobby_config_changed'",
+             AND state = 'idle' AND lower(btrim(query, '; ')) IN
+                 ('listen gobby_config_changed', 'listen \"gobby_config_changed\"')",
             &[],
         )?;
         if connections.iter().any(|row| row.get::<_, bool>(0)) {
@@ -166,7 +167,7 @@ fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()>
             SECRET.to_owned(),
             SecretUpdate {
                 plaintext: SENTINEL.to_owned(),
-                name: Some("active-config-fixture".to_owned()),
+                name: Some("active_config_fixture".to_owned()),
                 category: "general".to_owned(),
                 description: None,
             },
@@ -213,7 +214,7 @@ fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()>
     assert!(!state.to_string().contains(SENTINEL));
     for field in ["desired_bindings", "active_bindings"] {
         let binding = &state[field][SECRET];
-        assert_eq!(binding["reference"], "$secret:active-config-fixture");
+        assert_eq!(binding["reference"], "$secret:active_config_fixture");
         let fingerprint = binding["fingerprint"]
             .as_str()
             .context("binding fingerprint")?;
@@ -277,13 +278,28 @@ fn active_config_failed_first_write_keeps_daemon_ready_and_retries() -> Result<(
     let fixture = ConfigFixture::new(&run)?;
     let revision = fixture.write(0, &[("test_mode", "true"), (LIVE, "false")], Vec::new())?;
     let mut db = client(run.url())?;
-    db.batch_execute(
-        "CREATE FUNCTION reject_test_publish() RETURNS trigger LANGUAGE plpgsql AS $$
-             BEGIN RAISE EXCEPTION 'fixture rejects active publication'; END;
-         $$;
-         CREATE TRIGGER reject_test_publish BEFORE INSERT OR UPDATE ON config_active_state
-         FOR EACH ROW EXECUTE FUNCTION reject_test_publish();",
-    )?;
+    // The startup catalog check must see the real schema. SHARE permits reads but blocks writes.
+    let set_lock_timeout: String = db
+        .query_one(
+            "SELECT format('ALTER DATABASE %I SET lock_timeout = %L', current_database(), '1s')",
+            &[],
+        )?
+        .get(0);
+    db.batch_execute(&set_lock_timeout)?;
+    let mut blocker = client(run.url())?;
+    let mut lock = blocker.transaction()?;
+    lock.batch_execute("LOCK TABLE config_active_state IN SHARE MODE")?;
+    let denied = client(run.url())?
+        .execute(
+            "INSERT INTO config_active_state (deployment_token, revision, state)
+             VALUES ($1, $2, '{}'::jsonb)",
+            &[&fixture.token, &revision],
+        )
+        .expect_err("fixture lock must refuse the publication write");
+    assert_eq!(
+        denied.code(),
+        Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+    );
 
     let mut first = boot(&fixture.root, "active-config-retry");
     fixture.ready(&mut first)?;
@@ -295,7 +311,7 @@ fn active_config_failed_first_write_keeps_daemon_ready_and_retries() -> Result<(
     assert_eq!(status, 503);
     assert_eq!(response["error"]["code"], "runtime_unavailable");
 
-    db.batch_execute("DROP TRIGGER reject_test_publish ON config_active_state")?;
+    lock.rollback()?;
     let state = fixture.wait_for_revision(&mut db, revision, Duration::from_secs(40))?;
     assert_eq!(state["active_values"][LIVE], false);
     let (status, response) =
