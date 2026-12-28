@@ -25,6 +25,10 @@ use tokio::sync::watch;
 
 use super::super::{monitor, verify::SRT_RELEASE};
 use super::*;
+use super::{
+    paths::{expand_user, resolve_nonstrict, subtree_prefix},
+    tables::SRT_DEFAULT_WRITE_PATHS,
+};
 use crate::chat_hosts::claude::ClaudeChatPort;
 use crate::sessions_ports::PoolContextOverridesRead;
 use crate::sessions_windows::AiModelWindows;
@@ -243,6 +247,18 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
     for write in [&pattern, &child_path] {
         assert_list_path(&filesystem["allowWrite"], write, false)?;
     }
+    let write_grants: Vec<_> = filesystem["allowWrite"]
+        .as_array()
+        .context("rendered write grants")?
+        .iter()
+        .filter_map(Value::as_str)
+        .chain(SRT_DEFAULT_WRITE_PATHS.iter().copied())
+        .flat_map(|grant| {
+            let literal = expand_user(&subtree_prefix(grant), &home);
+            let real = resolve_nonstrict(&literal);
+            [literal, real]
+        })
+        .collect();
     for protected in [
         "bootstrap.yaml",
         ".secret_kek",
@@ -256,8 +272,16 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         "gcode-runtime",
         "runtime/managed-executions",
     ] {
-        for deny in ["denyRead", "denyWrite"] {
-            assert_list_path(&filesystem[deny], &gobby_home.join(protected), true)?;
+        let path = gobby_home.join(protected);
+        assert_list_path(&filesystem["denyRead"], &path, true)?;
+        // SRT denies writes outside every grant, even without an explicit deny.
+        let real = resolve_nonstrict(&path);
+        if write_grants.iter().any(|grant| {
+            [&path, &real]
+                .into_iter()
+                .any(|path| path.starts_with(grant) || grant.starts_with(path))
+        }) {
+            assert_list_path(&filesystem["denyWrite"], &path, true)?;
         }
     }
     let network = &settings["network"];

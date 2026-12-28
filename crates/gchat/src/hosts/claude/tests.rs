@@ -200,7 +200,8 @@ HOOKS = initialize["request"].get("hooks") or {}
 log(**entry, hooks=HOOKS)
 if os.path.exists(os.path.join(ROOT, "refuse")):
     sys.exit(1)
-if "--resume" in flags and os.path.exists(os.path.join(ROOT, "refuse-resume")):
+resuming = any(flag == "--resume" or flag.startswith("--resume=") for flag in flags)
+if resuming and os.path.exists(os.path.join(ROOT, "refuse-resume")):
     sys.exit(1)
 reply(initialize)
 "#;
