@@ -15,6 +15,9 @@ use super::{escape_terminal_text, status_error, OperatorClient, OperatorOutput, 
 use crate::command::click::{Arguments, Click, ValueOption};
 use crate::command::CommandError;
 
+#[path = "projects/refresh.rs"]
+mod refresh;
+
 const GROUP_USAGE: &str = "Usage: gobby projects [OPTIONS] COMMAND [ARGS]...\n";
 const GROUP_HELP: &str = "
   Manage Gobby projects.
@@ -140,6 +143,7 @@ pub async fn run(
         "delete" => delete(rest, client).await,
         "purge" => purge(rest, client).await,
         "rebind" => rebind(rest, cwd, gobby_home, client).await,
+        "refresh-verification" => return refresh::run(rest, cwd, client).await,
         "repair" => repair(rest, cwd, gobby_home, client).await,
         name => return click.unknown_command(name),
     };
@@ -701,7 +705,7 @@ async fn projects(
     let reply = client
         .request(Method::GET, &["api", "projects"], query, None, None)
         .await?;
-    match reply.into_json()? {
+    match reply_json(reply)? {
         Value::Array(rows) => Ok(rows),
         _ => Err(CommandError::connection(
             "daemon returned an invalid project list",

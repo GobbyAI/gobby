@@ -54,6 +54,7 @@ async fn refresh_outside_a_checkout_matches_the_recording_without_a_request() {
     let daemon = MockDaemon::start("operator").await;
     let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
     let output = projects::run(&golden.invocation.argv[1..], &cwd, root.path(), &client).await;
+    let cwd = cwd.canonicalize().expect("resolved working directory");
     let stderr = output
         .stderr
         .replace(cwd.to_str().expect("UTF-8 cwd"), "@root:sandbox@/cwd");
@@ -134,4 +135,73 @@ async fn refresh_rejects_invalid_choices_before_network_access() {
         assert!(output.stderr.contains("invalid"));
     }
     assert!(daemon.requests().is_empty());
+}
+
+#[tokio::test]
+async fn refresh_preserves_ai_and_read_error_output_in_both_formats() {
+    let root = TempDir::new().expect("sandbox");
+    let target = format!("/api/projects/{PROJECT}/verification/refresh");
+    for (error, escaped) in [
+        (
+            "No text generation service is available.",
+            "No text generation service is available.\n",
+        ),
+        (
+            "Refusing to update /checkout\x1b/.gobby/project.json: invalid data",
+            "Refusing to update /checkout\\u{1b}/.gobby/project.json: invalid data\n",
+        ),
+    ] {
+        for json in [false, true] {
+            let daemon = MockDaemon::start("operator").await;
+            let reply = json!({"error": error});
+            daemon.enqueue("POST", &target, 422, reply.clone());
+            let client =
+                OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+            let mut arguments = words(&["refresh-verification", PROJECT, "--ai", "on"]);
+            if json {
+                arguments.push("--json".to_owned());
+            }
+            let output = projects::run(&arguments, root.path(), root.path(), &client).await;
+            assert_eq!(output.exit, 1);
+            if json {
+                assert!(output.stderr.is_empty());
+                assert!(!output.stdout.contains('\x1b'));
+                assert_eq!(
+                    serde_json::from_str::<Value>(&output.stdout).expect("error JSON"),
+                    reply
+                );
+            } else {
+                assert!(output.stdout.is_empty());
+                assert_eq!(output.stderr, escaped);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn refresh_hides_a_server_error_body() {
+    let root = TempDir::new().expect("sandbox");
+    let target = format!("/api/projects/{PROJECT}/verification/refresh");
+    for (reference, method, path) in [
+        (PROJECT, "POST", target.as_str()),
+        (NAME, "GET", "/api/projects"),
+    ] {
+        let daemon = MockDaemon::start("operator").await;
+        daemon.enqueue(
+            method,
+            path,
+            500,
+            json!({"error": "private backend output"}),
+        );
+        let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+        let arguments = words(&["refresh-verification", reference, "--json"]);
+        let output = projects::run(&arguments, root.path(), root.path(), &client).await;
+        assert_eq!(output.exit, 1);
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, "daemon returned HTTP 500\n");
+        let requests = daemon.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, method);
+        assert_eq!(requests[0].target, path);
+    }
 }
