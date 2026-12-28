@@ -18,6 +18,7 @@ use gobby_core::family::websocket::{
     WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
 };
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::files_home::{Cancel, FilesHome, RelPath};
 use gobby_core::route_family::BoxFut;
 use gobby_projects::{ProjectServices, attachments};
 use serde_json::{Map, Value, json};
@@ -87,7 +88,8 @@ async fn session_detail(mut reads: Router, session: Uuid) -> Result<Value> {
 }
 
 struct ChatFixture {
-    home: tempfile::TempDir,
+    files: tempfile::TempDir,
+    _home: tempfile::TempDir,
     ports: Arc<StoredPorts>,
     runtime: Arc<ChatRuntime>,
     reads: Router,
@@ -99,12 +101,15 @@ struct ChatFixture {
 impl ChatFixture {
     fn new(pool: &Arc<Pool>) -> Result<Self> {
         let home = tempfile::tempdir()?;
-        let files = home.path().join("files");
-        fs::create_dir(&files)?;
+        let files = tempfile::tempdir_in(home.path().canonicalize()?)?;
+        FilesHome::hold(files.path()).context("fixture files home must be admissible")?;
         fs::write(home.path().join("machine_id"), MACHINE.to_string())?;
         fs::write(
             home.path().join("bootstrap.yaml"),
-            format!("datastore_mode: local\nfiles_home: {}\n", json!(files)),
+            format!(
+                "datastore_mode: local\nfiles_home: {}\n",
+                json!(files.path())
+            ),
         )?;
         let ports = Arc::new(stored::unpublished(pool.clone()));
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
@@ -143,7 +148,8 @@ impl ChatFixture {
             sender: frames.clone(),
         };
         Ok(Self {
-            home,
+            files,
+            _home: home,
             ports,
             runtime,
             reads,
@@ -195,13 +201,17 @@ impl ChatFixture {
     ) -> Result<(Uuid, PathBuf)> {
         let id = Uuid::new_v4();
         let prefix = id.to_string();
-        let relative = format!(
-            "_personal/attachments/{project}/{}/{id}/note.txt",
-            &prefix[..2]
-        );
-        let path = self.home.path().join("files").join(&relative);
-        fs::create_dir_all(path.parent().context("attachment directory")?)?;
-        fs::write(&path, "fixture")?;
+        let directory = format!("_personal/attachments/{project}/{}/{id}", &prefix[..2]);
+        let relative = format!("{directory}/note.txt");
+        let path = self.files.path().join(&relative);
+        let files = FilesHome::hold(self.files.path())?;
+        files.ensure_dir(&RelPath::new(&directory)?)?;
+        files.write_stream(
+            &RelPath::new(&relative)?,
+            &b"fixture"[..],
+            7,
+            &Cancel::new(),
+        )?;
         let client = pool.get().await?;
         client
             .execute(
@@ -211,6 +221,8 @@ impl ChatFixture {
                 &[&id, &MACHINE, &project, &conversation, &relative],
             )
             .await?;
+        drop(client);
+        self.assert_attachment_content(id).await?;
         Ok((id, path))
     }
 }
@@ -370,6 +382,7 @@ fn websocket_clear_rolls_back_history_when_the_marker_write_fails() -> Result<()
                 &[&attachment, &message.to_string()],
             )
             .await?;
+        chat.assert_attachment_content(attachment).await?;
         owner_batch(
             &owner_url,
             "CREATE FUNCTION reject_clear_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
