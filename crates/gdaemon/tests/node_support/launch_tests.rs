@@ -1067,17 +1067,17 @@ impl LaunchFixture {
         };
         let home = tree.path("gobby_home");
         // These tests start after isolated workspace preparation registered the managed server.
-        let workspace = tree.path("workspace");
+        let workspace_path = tree.path("workspace");
         let entry = json!({"command": home.join("bin/gmcp"), "args": []});
         fs::write(
-            workspace.join(".mcp.json"),
+            workspace_path.join(".mcp.json"),
             serde_json::to_vec(&json!({"mcpServers": {"gobby": entry}}))?,
         )?;
         if payload.provider == "claude" {
             fs::write(
                 context.home.join(".claude.json"),
                 serde_json::to_vec(&json!({
-                    "projects": {workspace.to_string_lossy(): {"mcpServers": {"gobby": entry}}}
+                    "projects": {workspace_path.to_string_lossy(): {"mcpServers": {"gobby": entry}}}
                 }))?,
             )?;
         }

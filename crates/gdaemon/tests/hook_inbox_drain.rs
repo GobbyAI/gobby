@@ -1655,8 +1655,10 @@ fn storage_failure_retains_without_dispatch_or_marker() {
         .block_on(drain.drain_once(HORIZON_MS))
         .expect_err("the pass reports the unavailable hub");
     assert_eq!(
-        error.to_string(),
-        "hub hook drain: the Gobby PostgreSQL hub is unavailable"
+        error,
+        gobby_core::family::lifecycle::HookError::Ordinary {
+            message: "hub hook drain: the Gobby PostgreSQL hub is unavailable".into()
+        }
     );
     assert!(dispatch.calls.lock().unwrap().is_empty());
     assert!(path.exists());
