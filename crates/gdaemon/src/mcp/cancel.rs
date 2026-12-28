@@ -513,9 +513,14 @@ impl CallEntry {
         let Some(policy) = policy else {
             return Some(self.upstream.send(call.inbound, &context, &canonical).await);
         };
-        let Ok(bound) =
-            in_process::bind_native_dispatch(call.inbound, &context, &canonical, Some(&*policy))
-                .await
+        let Ok(bound) = in_process::bind_native_dispatch(
+            call.inbound,
+            &context,
+            &canonical,
+            Some(&*policy),
+            self.metrics_pool.as_deref(),
+        )
+        .await
         else {
             return Some(super::call_tool::failure("policy evaluation unavailable"));
         };
@@ -710,6 +715,7 @@ impl CallEntry {
                 &context,
                 &canonical,
                 pass_runs.then_some(&*policy),
+                self.metrics_pool.as_deref(),
             )
             .await
             else {

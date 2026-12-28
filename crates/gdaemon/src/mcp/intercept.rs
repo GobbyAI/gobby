@@ -440,8 +440,14 @@ impl Call<'_> {
             return Some(session_not_found());
         };
         let bound = if matches!(&target, Target::Native) {
-            let Ok(bound) =
-                in_process::bind_native_dispatch(self.parts, &context, &call, Some(&*policy)).await
+            let Ok(bound) = in_process::bind_native_dispatch(
+                self.parts,
+                &context,
+                &call,
+                Some(&*policy),
+                self.metrics_pool.map(Arc::as_ref),
+            )
+            .await
             else {
                 return failure("policy evaluation unavailable".into());
             };

@@ -299,6 +299,7 @@ pub(super) async fn bind_native_dispatch(
     context: &CallContext,
     call: &CanonicalCall,
     policy: Option<&dyn PreDispatch>,
+    _pool: Option<&Pool>,
 ) -> Result<Option<BoundDispatch>, PolicyError> {
     let requires_scope = requires_memory_write_scope(&call.server, &call.tool);
     let Some((scope, mut bound)) = context.authorized_scope.get().and_then(|scope| {
