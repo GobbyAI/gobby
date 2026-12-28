@@ -120,7 +120,14 @@ impl RunHost for NativePipelineRunHost {
                 return Err("Child agent run belongs to another machine".to_owned());
             }
             let mut held = Vec::new();
-            if let Some(terminal) = run.run.terminal_id
+            let terminal_id = run
+                .run
+                .terminal_id
+                .as_deref()
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|_| "Child agent run has an invalid terminal ID".to_owned())?;
+            if let Some(terminal) = terminal_id
                 && (services.terminal_spawn_held)(terminal).await
             {
                 held.push(terminal);
