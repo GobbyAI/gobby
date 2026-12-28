@@ -477,6 +477,19 @@ fn owner_api_key_wake_checks_ownership_before_recipient_policy() -> Result<()> {
     })
 }
 
+async fn queued_messages(pool: &Pool) -> Result<i64> {
+    Ok(pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM inter_session_messages
+             WHERE to_session = $1::text::uuid AND delivered_at IS NULL",
+            &[&TARGET],
+        )
+        .await?
+        .get(0))
+}
+
 /// The whole native wake with no Python worker: admission, gate, ledger, route and coordinator
 /// are the real ones. The terminal host is a double, so no gterm process receives the text.
 #[test]
@@ -536,17 +549,11 @@ fn workerless_wake_writes_its_fixed_line_once() -> Result<()> {
             }]
         );
         assert_eq!(delivered.composer, ComposerRead::Empty);
-        let pending: i64 = pool
-            .get()
-            .await?
-            .query_one(
-                "SELECT count(*) FROM inter_session_messages
-                 WHERE to_session = $1::text::uuid AND delivered_at IS NULL",
-                &[&TARGET],
-            )
-            .await?
-            .get(0);
-        assert_eq!(pending, 1, "send_wake must leave the message queued");
+        assert_eq!(
+            queued_messages(&pool).await?,
+            1,
+            "send_wake must leave the message queued"
+        );
         Ok(())
     })
 }

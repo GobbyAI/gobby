@@ -106,6 +106,9 @@ async fn search_candidates_with_settings(
     if request.limit == 0 {
         return Ok(Vec::new());
     }
+    if !request.query.is_empty() && settings.embedding_dimension().is_none() {
+        return Err(StoreError::InvalidEmbeddingDimension);
+    }
     let rows = if request.query.is_empty() {
         let listed = store
             .list_with_tags(

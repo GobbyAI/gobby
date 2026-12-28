@@ -8,7 +8,7 @@ use std::{
 use chrono::{DateTime, SecondsFormat, Utc};
 use gobby_ai::llm::{FeatureRoutingError, validate_feature_routing};
 use gobby_core::{
-    family::{FamilyContext, LeaseState},
+    family::{ConfigEpoch, FamilyContext, LeaseState},
     postgres_pool::{FenceCapture, Pool, TransactionError},
     route_family::BoxFut,
 };
@@ -294,11 +294,16 @@ pub struct MemoryDreamService<P> {
 impl<P: DreamPlanner> MemoryDreamService<P> {
     /// The settings in force now: a bound context's live values, with this service's own scope.
     fn settings(&self) -> DreamServiceConfig {
+        let epoch = self.context.as_ref().map(FamilyContext::config_epoch);
+        self.settings_from(epoch.as_ref())
+    }
+
+    fn settings_from(&self, epoch: Option<&ConfigEpoch>) -> DreamServiceConfig {
         let config = self.config.clone();
-        let Some(context) = &self.context else {
+        let Some(epoch) = epoch else {
             return config;
         };
-        let mut live = DreamServiceConfig::from_epoch(&context.config_epoch());
+        let mut live = DreamServiceConfig::from_epoch(epoch);
         live.report_roots = config.report_roots;
         live.current_project_id = config.current_project_id;
         live.platform_truth_digest_hash = config.platform_truth_digest_hash;
@@ -326,12 +331,36 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
 
     /// Run the nightly aggregate inline, or report the run that already owns admission.
     pub async fn run_nightly(&self) -> Result<String, super::NightlyDreamError> {
-        self.settings()
+        let epoch = self.context.as_ref().map(FamilyContext::config_epoch);
+        if epoch.as_ref().is_some_and(|epoch| {
+            epoch.revision <= 0
+                || [
+                    "memory.dream.min_action_confidence",
+                    "memory.dream.min_delete_confidence",
+                    "memory.dream.min_rescope_confidence",
+                ]
+                .iter()
+                .any(|key| {
+                    epoch.active_values.get(*key).is_some_and(|value| {
+                        !value
+                            .as_f64()
+                            .is_some_and(|ratio| (0.0..=1.0).contains(&ratio))
+                    })
+                })
+                || epoch
+                    .active_values
+                    .get("memory.dream.enabled")
+                    .is_some_and(|value| !value.is_boolean())
+        }) {
+            return Ok("memory dream skipped: configuration unavailable or invalid".to_owned());
+        }
+        let config = self.settings_from(epoch.as_ref());
+        config
             .sweep
             .max_runtime
             .ok_or(super::NightlyDreamError::Unbounded)?;
         let id = match self
-            .admit_all_due_projects(&DreamRunRequest::default())
+            .admit_with_settings(&DreamRunRequest::default(), true, &config)
             .await?
         {
             Admission::Admitted(id) | Admission::Resumed(id) => id,
@@ -348,7 +377,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
                 ));
             }
         };
-        super::nightly::outcome(&self.execute_run(id).await?)
+        super::nightly::outcome(&self.execute_with_settings(id, Some(config)).await?)
     }
 
     pub fn new(pool: Arc<Pool>, planner: P, mut config: DreamServiceConfig) -> Self {
@@ -385,7 +414,16 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         request: &DreamRunRequest,
         all_due: bool,
     ) -> Result<Admission, DreamServiceError> {
-        let config = self.settings();
+        self.admit_with_settings(request, all_due, &self.settings())
+            .await
+    }
+
+    async fn admit_with_settings(
+        &self,
+        request: &DreamRunRequest,
+        all_due: bool,
+        config: &DreamServiceConfig,
+    ) -> Result<Admission, DreamServiceError> {
         if !config.enabled {
             return Err(DreamServiceError::Disabled);
         }
@@ -475,6 +513,14 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
     }
 
     pub async fn execute_run(&self, id: Uuid) -> Result<DreamRun, DreamStoreError> {
+        self.execute_with_settings(id, None).await
+    }
+
+    async fn execute_with_settings(
+        &self,
+        id: Uuid,
+        config: Option<DreamServiceConfig>,
+    ) -> Result<DreamRun, DreamStoreError> {
         let _execution = self.execution.lock().await;
         let run = self
             .status(id)
@@ -486,7 +532,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         let mut request: DreamRunRequest = serde_json::from_value(run.options.clone())?;
         request.project_id = run.project_id;
         request.dry_run = run.dry_run;
-        let service = self.settings();
+        let service = config.unwrap_or_else(|| self.settings());
         let mut config = service.sweep.clone();
         // Older runs have no saved planner settings and use the current settings.
         if let Some(planner) = run.options.get(ADMITTED_PLANNER) {

@@ -1348,10 +1348,8 @@ async fn invalidate_requeue_failure_restores_previous_job() {
     let (router, _) = fixture_with_graph(&db, Some(&vectors), Some(port)).await;
     let path = "/api/memories/invalidate";
     let report = successful_report(&router, path).await;
-    assert_eq!(
-        report["graph_cleared"],
-        json!({"memories_deleted": 0, "entities_deleted": 0})
-    );
+    assert!(report.get("graph_cleared").is_none());
+    assert_eq!(report["graph_error"], "Graph clear failed");
     let previous = timeout(BUDGET, async {
         let mut poll = tokio::time::interval(Duration::from_millis(10));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

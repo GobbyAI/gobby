@@ -293,6 +293,37 @@ impl MemoryFamily {
         mcp::reads::invoke(store, tool, project_id, arguments).await
     }
 
+    /// Serve memory cross-references for the gateway's verified caller and dispatch project.
+    pub async fn dispatch_related_memories(
+        &self,
+        context: &ToolContext,
+        arguments: Value,
+    ) -> Result<Value, ToolError> {
+        let denied = || ToolError::Failed {
+            code: "FORBIDDEN".into(),
+            message: "Memory cross-references require the caller's verified project".into(),
+        };
+        let scope = mcp::scope::ToolScope::of(context).map_err(|_| denied())?;
+        let dispatch_project = context
+            .project_id
+            .as_deref()
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|_| denied())?;
+        if scope.confined && scope.current_project != dispatch_project {
+            return Err(denied());
+        }
+        let store = self.record_store().ok_or_else(|| ToolError::Failed {
+            code: gobby_core::domain_error::DomainErrorClass::Unavailable
+                .as_str()
+                .into(),
+            message: "Memory tools are not active".into(),
+        })?;
+        mcp::mem2_tools::Mem2Tools::new(store.family_context().clone())
+            .invoke("get_related_memories", context, arguments)
+            .await
+    }
+
     /// Invoke an isolated write tool for a verified caller context.
     #[doc(hidden)]
     pub async fn write_tool_fixture(

@@ -5254,6 +5254,10 @@
       "parity": "proxy",
       "origin": "python"
     },
+    "mcp-bridge": {
+      "parity": "native",
+      "origin": "python"
+    },
     "mcp-registry": {
       "parity": "native",
       "origin": "python"

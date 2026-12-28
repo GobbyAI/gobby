@@ -3257,6 +3257,16 @@
           "default": 16,
           "description": "Maximum pending inter-session messages considered for one Native Grok briefing."
         },
+        "hooks.hold_answer_margin_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30.0,
+          "description": "Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install."
+        },
         "hooks.inline_mcp_credential_ttl_seconds": {
           "type": "integer",
           "namespace": "hooks",
@@ -3666,6 +3676,26 @@
           "machineExport": false,
           "default": 30.0,
           "description": "Timeout in seconds for establishing connections to MCP servers"
+        },
+        "mcp_client_proxy.description_output_bytes": {
+          "type": "integer",
+          "namespace": "mcp_client_proxy",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1024,
+          "description": "Maximum UTF-8 bytes accepted from the native MCP description model."
+        },
+        "mcp_client_proxy.description_prompt_bytes": {
+          "type": "integer",
+          "namespace": "mcp_client_proxy",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 8192,
+          "description": "Maximum UTF-8 bytes in the native MCP description prompts combined."
         },
         "mcp_client_proxy.enabled": {
           "type": "boolean",
@@ -5396,6 +5426,16 @@
           "machineExport": false,
           "default": 30000,
           "description": "Maximum wait for a prepared child to cross the exec-status barrier."
+        },
+        "terminal_host.composer_ledger_save_interval_seconds": {
+          "type": "number",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 1.0,
+          "description": "Seconds between native composer ledger save attempts."
         },
         "terminal_host.enabled": {
           "type": "boolean",
