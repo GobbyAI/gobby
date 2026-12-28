@@ -43,9 +43,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, Method, Request, Response};
+use axum::http::{Method, Request, Response};
 use futures_util::FutureExt;
 use gobby_core::admission::Admission;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
@@ -60,6 +59,7 @@ use super::call_tool::{self, ClientGuard, WrapperRead};
 use super::caller_sessions::HubCallerSessions;
 mod operator_caller;
 mod policy_route;
+mod transport;
 use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
 use super::completion::{self, Finish};
 use super::discovery;
@@ -83,6 +83,7 @@ use super::variable_doors;
 pub(super) use policy_route::{
     Target, admits_effect, policy_pass, policy_route, policy_route_where,
 };
+pub(super) use transport::{TransportCall, sse, sse_body, sse_message};
 
 /// The principal a Native handler is given for a caller Python reads as the operator.
 const OPERATOR_PRINCIPAL: &str = "operator";
@@ -166,6 +167,7 @@ pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Inter
                 table,
                 parts: &parts,
                 session,
+                native_ticket: None,
             };
             call.serve(&bytes).await
         }
@@ -192,13 +194,15 @@ pub(super) struct Call<'a> {
     pub(super) table: &'a Arc<SessionTable>,
     pub(super) parts: &'a Parts,
     pub(super) session: &'a str,
+    native_ticket: Option<Ticket>,
 }
 
 impl Call<'_> {
     /// The native answer to the request with `body`, or `None` when it relays.
     async fn serve(&self, body: &[u8]) -> Option<Response<Body>> {
-        if guards::legacy(self.policy, &self.parts.method, &self.parts.headers, body)
-            != Verdict::Pass
+        if self.native_ticket.is_none()
+            && guards::legacy(self.policy, &self.parts.method, &self.parts.headers, body)
+                != Verdict::Pass
         {
             return None;
         }
@@ -216,7 +220,8 @@ impl Call<'_> {
             Some(_) => return None,
         };
         let name = params.get("name").and_then(Value::as_str)?;
-        if let Some(compare) = &self.tools.compare
+        if self.native_ticket.is_none()
+            && let Some(compare) = &self.tools.compare
             && let Some(response) = compare.discovery(self, &id, name, &parameters).await
         {
             return Some(response);
@@ -285,7 +290,8 @@ impl Call<'_> {
             }
             // A closed tool is never relayed, through the Proxy backend either.
             Dispatch::Proxy
-                if !direct
+                if self.native_ticket.is_none()
+                    && !direct
                     && !variable_doors::closed_tools(self.tools.table())
                         .iter()
                         .any(|closed| *closed == read.tool) =>
@@ -326,7 +332,7 @@ impl Call<'_> {
                     .await?
             }
         };
-        let ProbeOutcome::Proceed(ticket) = self.table.probe(self.parts, self.session).await else {
+        let Some(ticket) = self.ticket().await else {
             if operator_resolved {
                 return Some(session_not_found());
             }
@@ -384,7 +390,10 @@ impl Call<'_> {
             context.preserve_failure_identity(&call);
         }
         super::session_argument::rewrite(pool, &*policy, &context, &mut call.arguments).await;
-        let proxy = self.tools.proxy().filter(|_| !direct);
+        let proxy = self
+            .tools
+            .proxy()
+            .filter(|_| self.native_ticket.is_none() && !direct);
         let routed = policy_route(
             self.tools.table(),
             &*policy,
@@ -906,30 +915,6 @@ fn failed(server: &str, tool: &str, code: &str, error: String) -> Value {
         "tool_name": tool,
         "fallback_suggestions": [],
     })
-}
-
-/// The SDK's answer to `tools/call` request `id` in `session`: one server-sent event
-/// carrying the call's `result`.
-pub(super) fn sse(id: &Value, session: &str, result: Value) -> Response<Body> {
-    let message = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    });
-    let mut response = Response::new(Body::from(format!(
-        "event: message\r\ndata: {message}\r\n\r\n"
-    )));
-    let headers = response.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("no-cache, no-transform"),
-    );
-    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    if let Ok(session) = HeaderValue::from_str(session) {
-        headers.insert(SESSION_HEADER, session);
-    }
-    response
 }
 
 #[cfg(test)]

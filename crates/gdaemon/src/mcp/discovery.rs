@@ -33,7 +33,7 @@ use super::dispatch::CallContext;
 use super::intercept::{Call, sse};
 use super::resolve;
 use super::routing::Dispatch;
-use super::session::{ProbeOutcome, correlated, in_session, success};
+use super::session::{correlated, in_session, success};
 use super::surface::BODY_CAP;
 
 /// The longest brief Python's progressive discovery gives.
@@ -64,11 +64,13 @@ pub(super) async fn list_tools(
         return None;
     }
     let context = caller(call, parameters).await?;
-    let ProbeOutcome::Proceed(ticket) = call.table.probe(call.parts, call.session).await else {
-        return None;
+    let ticket = call.ticket().await?;
+    let _request = (!call.is_native_transport()).then(|| call.table.request(call.session));
+    let (tools, alone) = if call.is_native_transport() {
+        (native.into_iter().map(entry).collect(), true)
+    } else {
+        overlay(&fetch(call, parameters).await?, &target, &native)?
     };
-    let _request = call.table.request(call.session);
-    let (tools, alone) = overlay(&fetch(call, parameters).await?, &target, &native)?;
     if alone
         && let Some(leases) = call.tools.leases()
         && let Ok(_effect) = call.table.commit(&ticket)
@@ -100,9 +102,7 @@ pub(super) async fn get_tool_schema(
     let registered = call.tools.registry().tool(&target, &tool)?;
     let leases = call.tools.leases()?;
     let context = caller(call, parameters).await?;
-    let ProbeOutcome::Proceed(ticket) = call.table.probe(call.parts, call.session).await else {
-        return None;
-    };
+    let ticket = call.ticket().await?;
     let payload = json!({"success": true, "tool": schema(registered)});
     match call.table.fence(&ticket).await {
         Ok(_effect) => leases.record(&context.session_id, &server, &tool).await,
@@ -287,7 +287,7 @@ async fn fetch(call: &Call<'_>, arguments: &Map<String, Value>) -> Option<Value>
     let answered = tokio::time::timeout(FETCH_DEADLINE, async {
         let response = call
             .table
-            .internal()
+            .internal()?
             .forward(call.parts, outbound)
             .await
             .ok()?;
