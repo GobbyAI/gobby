@@ -83,9 +83,8 @@ struct OwnedLater {
 /// The cases a later chunk owns. None remain: the terminal-backed cases run against a real pane
 /// that the bootstrap opens on the started terminal host, so the corpus records them.
 const OWNED_LATER: [OwnedLater; 0] = [];
-/// The checkpoint-3 cases: the 26 planned cases the corpus records and the two no-live-transport
-/// cases (the raise case and its recorded control), 28 in all.
-const CHECKPOINT_3_CASES: usize = 28;
+/// The checkpoint-3 cases, including the no-live-transport and pipeline delivery cases.
+const CHECKPOINT_3_CASES: usize = 30;
 /// The stale pending run every barrier raise case seeds for the sweep: the monitor's 60-minute
 /// pending timeout has passed for a run created two hours before seeding.
 const SWEEPABLE_AGE_MINUTES: u64 = 120;
@@ -1153,6 +1152,8 @@ case_tests!(
         monitor_cleanup_raises_recovery_completes,
         pipeline_running_kill_before_recovery,
         pipeline_running_kill_before_ready,
+        pipeline_interrupted_kill_before_delivery,
+        pipeline_delivered_kill_before_ready,
         completion_no_live_transport_notification_persisted,
         drain_kill_before_sigterm,
         drain_kill_after_admission_close,

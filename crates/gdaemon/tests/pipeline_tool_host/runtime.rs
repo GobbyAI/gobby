@@ -24,6 +24,8 @@ use crate::pipeline_wait_host::{MACHINE, OTHER_PROJECT, USER};
 
 #[path = "runtime/operator.rs"]
 mod operator;
+#[path = "runtime/recovery.rs"]
+mod recovery;
 
 struct Command;
 
@@ -154,8 +156,10 @@ fn compose(fx: &Fixture, loader: Arc<Loader>, compat: Option<Arc<CompatClient>>)
         Arc::clone(&fx.pool),
         Dispatcher::new(Wake::Delivered),
     ));
+    let shared_waiter = Arc::new(CompletionWaiter::default());
     let PipelineRuntime { control, waiter } = PipelineRuntime::new(
         Arc::clone(&fx.pool),
+        Arc::clone(&shared_waiter),
         RuntimePorts {
             machine_id: MACHINE,
             system_session_id: FIRST,
@@ -173,6 +177,7 @@ fn compose(fx: &Fixture, loader: Arc<Loader>, compat: Option<Arc<CompatClient>>)
             webhooks: None,
         },
     );
+    assert!(Arc::ptr_eq(&waiter, &shared_waiter));
     assert!(shared.control.set(Arc::downgrade(&control)).is_ok());
     Harness {
         control,

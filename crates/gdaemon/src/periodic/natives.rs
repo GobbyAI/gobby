@@ -11,6 +11,7 @@ mod model_metadata;
 mod oauth_keepalive;
 mod observability;
 mod pipeline_maintenance;
+pub(crate) use pipeline_maintenance::recover_closed_pipeline_children;
 mod provider_capabilities;
 mod skills_retention;
 mod tool_result_cleanup;

@@ -38,6 +38,8 @@ use crate::executor::{
 use crate::model;
 use crate::render::input_refusal;
 
+mod recovery;
+
 /// An agent run a cancel would stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChildRun {
@@ -865,7 +867,7 @@ impl RunControl {
         let Some(row) = self.store.get_execution(execution_id).await? else {
             return Ok(());
         };
-        if !terminal(row.status)
+        if !(terminal(row.status) || row.status == ExecutionStatus::Interrupted)
             || self
                 .subscribers
                 .get_completion_subscribers(execution_id)

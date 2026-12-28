@@ -118,6 +118,11 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         cut: crate::completion_delivery::native::cut_active,
     },
     OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::PipelineRecovery)],
+        family: crate::pipeline_host::recovery::FAMILY,
+        cut: crate::pipeline_host::recovery::cut_active,
+    },
+    OwnerRow {
         keys: &[
             OwnerKey::Recovery(RecoverySlot::AgentRunReconciliation),
             OwnerKey::Recovery(RecoverySlot::RestartSessionReconciliation),
