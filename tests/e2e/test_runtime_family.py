@@ -1,9 +1,7 @@
 """The runtime family's activation evidence on an isolated daemon (plan 6.3).
 
-Each test picks `front_door.routes.runtime` in the isolated home's `bootstrap.yaml` and
-restarts the same gdaemon command. Under D37 the compiled default stays `proxy` until the
-CP-TEMPLATE-CLOSE-CUT activation commit, so the native phases set `native` explicitly and
-clearing the entry proves the family proxies again.
+The isolated home's `bootstrap.yaml` can select Proxy, Compare or Native with the same
+gdaemon binary. With no override, the runtime family uses its compiled Native default.
 
 The tests assert only what holds at this commit. `UNMET_ASSERTIONS` names each 6.3.1 and 6.3.2
 assertion that waits on unlanded work, with its owner; `docs/port/record.md` mirrors it.
@@ -25,7 +23,9 @@ from typing import Any
 
 import httpx
 import psutil
+import psycopg
 import pytest
+from psycopg import sql
 
 from gobby.config.bootstrap_io import update_bootstrap_yaml
 from gobby.runtime_grants.handshake import challenge_proof, encode_grant_header
@@ -33,6 +33,7 @@ from gobby.runtime_grants.launch import materialize_managed_launch
 from gobby.runtime_grants.schema import GrantBundle
 from gobby.storage.agents import LocalAgentRunManager
 from gobby.storage.hub.protocol import HubDatabase
+from gobby.storage.managed_credential_types import resolve_auth_schema
 from gobby.storage.sessions import SessionManager
 from gobby.sync_registry import sync_bundled_content_to_db
 from gobby.utils.local_token import (
@@ -541,3 +542,91 @@ def test_managed_handshake_and_rotation_survive_backend_kill(
     assert g2 != g1 and rewritten == g2, observed
     assert observed.capability_valid, observed
     assert observed.presented == 200, observed
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires observing a stopped worker process")
+def test_periodic_rotation_advances_with_worker_suspended(
+    daemon_instance: DaemonInstance, managed: ManagedRun, postgres_db: HubDatabase
+) -> None:
+    """Rotate a due grant while the admitted Python worker is suspended."""
+    with _client(daemon_instance) as client:
+
+        def monitor_admitted() -> bool:
+            health = client.get("/api/health", timeout=5.0)
+            periodic = health.json().get("gdaemon", {}).get("periodic")
+            return (
+                health.status_code == 200
+                and periodic is not None
+                and "agent-monitor" not in periodic["withheld"]
+            )
+
+        wait_for_condition(
+            monitor_admitted, timeout=30.0, interval=0.2, description="agent monitor admitted"
+        )
+        first = client.post(
+            HANDSHAKE,
+            headers=managed.headers(),
+            json={"machine_id": MACHINE_ID, "project_id": PROJECT_ID},
+        )
+        assert first.status_code == 200
+        grant = GrantBundle.model_validate(first.json()["grant"])
+
+    generation = _generation(grant)
+    execution = daemon_instance.gobby_home / "runtime" / "managed-executions" / managed.run_id
+    launch = materialize_managed_launch(
+        grant, dest_dir=execution, signing_key=managed.signing_key, deadline_seconds=3600
+    )
+    python = Path(sys.executable).resolve()
+    workers = [
+        child
+        for child in psutil.Process(daemon_instance.pid).children()
+        if Path(child.exe()).resolve() == python
+    ]
+    assert len(workers) == 1, "expected one fixture Python worker"
+    worker = workers[0]
+    bindings = sql.Identifier(resolve_auth_schema(postgres_db), "principal_bindings")
+
+    def successor_published() -> bool:
+        assert worker.status() == psutil.STATUS_STOPPED
+        published = GrantBundle.model_validate_json(launch.grant_path.read_bytes())
+        published_generation = _generation(published)
+        assert published_generation in (generation, generation + 1)
+        return published_generation == generation + 1
+
+    worker.suspend()
+    try:
+        wait_for_condition(
+            lambda: worker.status() == psutil.STATUS_STOPPED,
+            timeout=5.0,
+            interval=0.05,
+            description="fixture Python worker suspended",
+        )
+        with psycopg.connect(postgres_db.conninfo, autocommit=True) as admin:
+            aged = admin.execute(
+                sql.SQL(
+                    "UPDATE {} SET issued_at = NOW() - INTERVAL '61 minutes' "
+                    "WHERE managed_execution_id = %s AND credential_generation = %s "
+                    "AND revoked_at IS NULL AND revocation_requested_at IS NULL"
+                ).format(bindings),
+                (managed.run_id, generation),
+            )
+            assert aged.rowcount == 1
+            wait_for_condition(
+                successor_published,
+                timeout=45.0,
+                interval=0.2,
+                description="native scheduler to persist one successor grant",
+            )
+            generations = admin.execute(
+                sql.SQL(
+                    "SELECT credential_generation, "
+                    "revoked_at IS NULL AND predecessor_drain_deadline IS NULL AS current "
+                    "FROM {} WHERE managed_execution_id = %s ORDER BY credential_generation"
+                ).format(bindings),
+                (managed.run_id,),
+            ).fetchall()
+            assert worker.status() == psutil.STATUS_STOPPED
+            assert generations == [(generation, False), (generation + 1, True)]
+    finally:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            worker.resume()
