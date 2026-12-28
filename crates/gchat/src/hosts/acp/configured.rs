@@ -620,14 +620,16 @@ impl ProviderHost for ConfiguredAcpHost {
         target: &'a TurnIdentity,
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            let slot = self.clients.get(target).ok_or(UNAVAILABLE)?;
+            let Some(slot) = self.clients.get_for_turn(target)? else {
+                return Ok(());
+            };
             let running = tokio::time::timeout(STOP_LIMIT, slot.lock())
                 .await
                 .map_err(|_| UNAVAILABLE)?;
             if !self.clients.allows_turn(target, &slot) {
                 return Err(UNAVAILABLE.into());
             }
-            check_live_history(running.as_ref().ok_or(UNAVAILABLE)?)
+            running.as_ref().map_or(Ok(()), check_live_history)
         })
     }
 
