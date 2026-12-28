@@ -5,8 +5,11 @@ use tracing::{Level, Metadata};
 // Rust target roots reviewed for native WARN/ERROR routing.
 pub(super) const NATIVE_WARNING_ROOTS: &[&str] = &[
     "gdaemon",
+    "gobby_core",
     "gobby_daemon",
     "gobby_ingress",
+    "gobby_memory",
+    "gobby_projects",
     "gobby_sessions",
     "gobby_tasks",
 ];
