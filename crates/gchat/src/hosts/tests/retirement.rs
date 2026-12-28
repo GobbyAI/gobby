@@ -283,6 +283,59 @@ async fn a_stalled_end_event_does_not_hold_the_other_chat_or_shutdown() {
 }
 
 #[tokio::test]
+async fn choosing_the_same_plan_during_preparation_does_not_restart_the_provider() {
+    let (rig, _) = recorded_runtime();
+    rig.fake
+        .record_preparation_modes
+        .store(true, Ordering::SeqCst);
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    choose_mode(&rig, ID, "plan").await;
+    rig.runtime
+        .state()
+        .pending_configuration
+        .get_mut(ID)
+        .unwrap()
+        .updated_at = Some(Utc::now() - TimeDelta::minutes(1));
+    rig.send("chat_message", "same-plan").await;
+    timeout(WAIT, rig.fake.starting.notified())
+        .await
+        .expect("the first provider is loading");
+
+    choose_mode(&rig, ID, "plan").await;
+    rig.fake.hold_start.store(false, Ordering::SeqCst);
+    rig.fake.resume_start.notify_one();
+    finish_answer(&rig).await;
+
+    assert_eq!(
+        *rig.fake.launch_modes.lock().unwrap(),
+        [crate::ws_config::ChatMode::Plan]
+    );
+}
+
+#[tokio::test]
+async fn shutdown_stops_the_provider_when_the_conversation_gate_is_busy() {
+    let (rig, ends) = recorded_runtime();
+    rig.start().await;
+    let gate = rig
+        .runtime
+        .configuration_lock(&ConfigTarget::Conversation(ID.into()));
+    let _guard = gate.lock().await;
+    rig.runtime.close_intake();
+
+    timeout(
+        WAIT,
+        rig.runtime
+            .shutdown_chats(Instant::now() + Duration::from_millis(200), true),
+    )
+    .await
+    .expect("shutdown must obey its deadline");
+
+    assert_eq!(*rig.fake.stopped_provider.lock().unwrap(), Some("claude"));
+    assert!(ends.events.lock().unwrap().is_empty());
+    assert!(rig.runtime.conversation(ID).is_none());
+}
+
+#[tokio::test]
 async fn caller_reset_stops_the_provider_without_session_end() {
     let (rig, ends) = recorded_runtime();
     rig.start().await;
