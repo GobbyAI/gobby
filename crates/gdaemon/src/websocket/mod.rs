@@ -20,6 +20,8 @@ pub mod subscriptions;
 pub mod transport;
 pub(crate) mod transport_support;
 
+pub(crate) use dispatch::BROWSER_REFUSED;
+
 #[cfg(test)]
 mod connection_tests;
 #[cfg(test)]

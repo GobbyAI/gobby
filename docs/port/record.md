@@ -11723,3 +11723,16 @@ Python dream status returns the stored run options and exposes the saved planner
 - R4 owns a separate hourly prune group on the hub or standalone daemon. The first tick waits one hour. The group binds behind `CP-WAVE3-CUT` with both code-index and Cron Native, an admitted native Cron lease, and the matching serve-pool fence. Both routes default to Proxy.
 - After the replacement binds, a fenced Cron write retires the old system schedule by exact name and handler. It preserves the job ID and run history. Only then does startup publish the worker exclusion and start the periodic driver. A same-handler user job uses the bound prune step through native Cron. If a prune pass already holds the slot, the user run records `skipped` and the active pass continues.
 - At RED pin `839107eb740f16aa6fd33d9229444e4d3d8ca163`, the two registration tests compiled and reached the expected missing-owner assertions. CIX-2 activation still requires the named cut and its live verification.
+
+### #27525 The WebSocket message `tool_call` (dormant)
+
+- `ToolCallWs` (`crates/gdaemon/src/mcp/ws_call.rs`) claims the message for the leg-free socket and runs the tool through the gateway's `CallEntry::call_rest`. Nothing registers it before the coordinator's cut. No sender of this message was found in this repository.
+- **Caller and scope:** only an API key or an unconfined browser session runs a tool, in the global project and with no session, as in Python. A frame field never selects the user, session, project or call identity. Every other caller class gets the refusal a confined browser gets, before the port and again in it.
+- **No policy pass:** Python runs none for this message, and the ruling on #27525 keeps it so. The older scope of #27427, with before and after rules on the gateway, does not apply here.
+- **No dispatch authority:** the socket keeps no verified credential. Nested calls and tools that need the memory write scope are refused.
+- **Differences from Python:**
+  - A failure of the port itself is the fixed text "Tool call failed", with no exception text in the frame or the log. A tool that panics is answered by the shared entry as on the REST route, and that result names the panic text.
+  - Results have the shape of the native REST route: a successful one carries no added top-level `success: true`.
+  - Arguments that do not match a tool's schema are refused with that schema.
+  - Only Native tools run. Any other target gets "Tool call failed" until external tools follow. `SERVER_NOT_FOUND` is answered only where no external or worker backend could know the server.
+- **Dropped connection:** a call that has started finishes after its socket is gone, and a frame queued behind it never runs.

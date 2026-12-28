@@ -427,6 +427,11 @@ impl CallEntry {
         }
     }
 
+    /// The tools this entry dispatches to.
+    pub(super) fn tools(&self) -> &NativeTools {
+        &self.tools
+    }
+
     /// This call entry with each Native dispatch's metrics recorded in `pool`.
     pub fn with_metrics_pool(mut self, pool: Arc<Pool>) -> Self {
         self.metrics_pool = Some(pool);
