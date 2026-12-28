@@ -236,7 +236,7 @@ fn registered_hook_turns_settle_only_the_owned_bound_composer() -> Result<()> {
             registered_processor(&mut extensions, &pool).map_err(anyhow::Error::msg)?;
             let lanes = extensions.get::<Lanes>().context("registered hook lanes")?;
             let binding = WakeBinding {
-                session: Uuid::parse_str(TARGET)?,
+                session: uuid::Uuid::parse_str(TARGET)?,
                 scope: HookMutationScope {
                     machine_id: terminal.machine_id,
                     project_id: terminal.project_id,
