@@ -37,6 +37,7 @@ pub mod start;
 pub mod status;
 pub mod stop;
 mod tokens;
+mod ui;
 mod verbs;
 
 use std::collections::{BTreeMap, BTreeSet};
