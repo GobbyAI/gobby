@@ -112,6 +112,18 @@ pub enum GatewayMount {
     Native,
 }
 
+/// How the registered gateway serves streamable HTTP transport sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpTransport {
+    /// The Python worker owns the transport.
+    #[default]
+    Proxy,
+    /// The Rust front door owns the transport.
+    Native,
+}
+
+mod native;
+
 impl GatewayMount {
     /// The route families a routing table is built from under this mount: `base`, with the
     /// gateway surface appended for the native mount.
@@ -177,7 +189,7 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
             // restored, exactly as the WebSocket surface passes it on. A bound template
             // listing and some `/mcp` upgrades are refused instead: Python could serve
             // either as a plain request.
-            if ws::is_upgrade(request.headers()) {
+            if ws::is_upgrade(request.headers()) && !native::selected(state, &request) {
                 let refusal = template_list::refused_upgrade(state, &request)
                     .or_else(|| refused_upgrade(state, &request));
                 return refusal.map_or(Ok(request), Err);
@@ -273,6 +285,9 @@ async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body>
         request
     };
     let runtime = state.context.extension::<NativeRuntime>();
+    if native::selected(state, &request) {
+        return native::serve(state, runtime.as_deref(), request).await;
+    }
     let request = match runtime.as_deref() {
         Some(runtime) => match intercept(runtime, request).await {
             Interception::Native(response) => return response,

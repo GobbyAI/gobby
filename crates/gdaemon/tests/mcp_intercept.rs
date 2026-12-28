@@ -56,7 +56,7 @@ use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::{
     DeleteAnswer, EffectBarrier, OwnerKey, SessionTable, Ticket, session_not_found,
 };
-use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp::surface::{GatewayMount, McpTransport};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
@@ -681,6 +681,10 @@ impl Gateway {
     /// [`Gateway::new`] with each `server:tool` in `native` also compiled Native, whether or
     /// not the fixture registers it.
     async fn with_native(native: &[(&str, &str)]) -> Self {
+        Self::with_transport(native, McpTransport::Proxy).await
+    }
+
+    async fn with_transport(native: &[(&str, &str)], transport: McpTransport) -> Self {
         let delete = Arc::new(Mutex::new(200));
         let (backend, relayed) = stub_backend(Arc::clone(&delete)).await;
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
@@ -735,6 +739,9 @@ impl Gateway {
                 results: Arc::clone(&hook_results),
             }));
         let mut extensions = ContextExtensions::new();
+        if transport == McpTransport::Native {
+            extensions.insert(transport);
+        }
         extensions.insert(Arc::clone(&internal) as Arc<dyn InternalCall>);
         extensions.insert(Arc::clone(&gap) as Arc<dyn EffectBarrier>);
         extensions.insert(tools);
@@ -2860,6 +2867,56 @@ async fn a_native_call_outlives_its_dropped_connection() {
         ));
     }
     assert_eq!(observed, wanted);
+}
+
+#[tokio::test]
+async fn native_transport_delete_ends_a_streamed_call_before_its_result() {
+    let gateway = Gateway::with_transport(&[], McpTransport::Native).await;
+    let door = Arc::new(gateway.door(GatewayMount::Native, "key-1"));
+    let open = Probe::post(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": PROTOCOL, "capabilities": {},
+                   "clientInfo": {"name": "fixture", "version": "1"}}
+    }))
+    .without("mcp-session-id");
+    let opened = send(&door, &open).await;
+    assert_eq!(opened.status, 200, "open the workerless transport");
+    let id = opened
+        .headers
+        .iter()
+        .find_map(|(header, value)| (header == "mcp-session-id").then_some(value.as_str()))
+        .expect("issued transport ID");
+    let initialized = Probe::post(&json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized"
+    }))
+    .set("mcp-session-id", id);
+    assert_eq!(send(&door, &initialized).await.status, 202);
+
+    let probe = Probe::call(2, "native_stall", json!({})).set("mcp-session-id", id);
+    let request = tokio::spawn({
+        let door = Arc::clone(&door);
+        async move { send(&door, &probe).await }
+    });
+    assert!(
+        filled(&gateway.dispatched).await,
+        "the stalled handler started"
+    );
+    let delete = Probe::post(&Value::Null)
+        .raw(b"")
+        .method(Method::DELETE)
+        .set("mcp-session-id", id);
+    assert_eq!(send(&door, &delete).await.status, 200);
+    let ended = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("DELETE ends the POST before the handler is released")
+        .expect("request task completes");
+    assert_eq!(ended.status, 200);
+    assert!(!ended.body.lines().any(|line| line.starts_with("data:")));
+    gateway.release.notify_one();
+    let after = Probe::post(&json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}))
+        .set("mcp-session-id", id);
+    assert_eq!(send(&door, &after).await.status, 404);
+    assert_eq!(take(&gateway.relayed).len(), 0);
 }
 
 #[tokio::test]

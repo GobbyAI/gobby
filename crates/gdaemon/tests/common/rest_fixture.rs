@@ -52,7 +52,7 @@ use gobby_daemon::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
 use gobby_daemon::mcp::resolve::AliasTable;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
-use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp::surface::{GatewayMount, McpTransport};
 use gobby_daemon::mcp::{serve_completion, serve_proxy};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
@@ -992,7 +992,21 @@ impl Fixture {
     }
 
     pub(crate) async fn verified_agent_caller(hub: &Hub) -> Self {
-        let mut fixture = Self::operator_caller(hub).await;
+        Self::verified_agent_caller_with_transport(hub, McpTransport::Proxy).await
+    }
+
+    pub(crate) async fn verified_agent_caller_with_transport(
+        hub: &Hub,
+        transport: McpTransport,
+    ) -> Self {
+        let mut fixture = Self::built_with_transport(
+            hub,
+            GatewayMount::Native,
+            None,
+            Extra::OperatorCaller,
+            transport,
+        )
+        .await;
         fixture.state = fixture
             .state
             .clone()
@@ -1029,7 +1043,15 @@ impl Fixture {
         families: Vec<Box<dyn ToolFamily>>,
     ) -> Self {
         let added = Some((server, families));
-        Self::composed(hub, GatewayMount::Native, None, Extra::None, added).await
+        Self::composed(
+            hub,
+            GatewayMount::Native,
+            None,
+            Extra::None,
+            added,
+            McpTransport::Proxy,
+        )
+        .await
     }
 
     /// Opens the `/mcp` entry [`SESSION`] for the fixture's API key: whether one is held.
@@ -1066,7 +1088,17 @@ impl Fixture {
         deadlines: Option<(Duration, Duration)>,
         extra: Extra,
     ) -> Self {
-        Self::composed(hub, mount, deadlines, extra, None).await
+        Self::built_with_transport(hub, mount, deadlines, extra, McpTransport::Proxy).await
+    }
+
+    async fn built_with_transport(
+        hub: &Hub,
+        mount: GatewayMount,
+        deadlines: Option<(Duration, Duration)>,
+        extra: Extra,
+        transport: McpTransport,
+    ) -> Self {
+        Self::composed(hub, mount, deadlines, extra, None, transport).await
     }
 
     async fn composed(
@@ -1075,6 +1107,7 @@ impl Fixture {
         deadlines: Option<(Duration, Duration)>,
         extra: Extra,
         added: Option<(&'static str, Vec<Box<dyn ToolFamily>>)>,
+        transport: McpTransport,
     ) -> Self {
         let log = Arc::new(Log::default());
         let worker = Worker {
@@ -1214,6 +1247,9 @@ impl Fixture {
             ))
             .with_proxy(serve_proxy(WorkerHandle::new(current), client));
         let mut extensions = Extensions::new();
+        if transport == McpTransport::Native {
+            extensions.insert(transport);
+        }
         extensions.insert(tools);
         extensions.insert(log.slot.clone());
         if answers_probes {

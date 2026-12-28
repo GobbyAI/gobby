@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use gobby_core::mcp::ToolCaller;
+use gobby_daemon::mcp::surface::McpTransport;
 use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token};
 
 use super::{
@@ -223,28 +224,36 @@ fn http_mcp_preserves_the_session_and_agent_run_bearer_route_refusal() -> Result
     let hub = Hub::start();
     hub.runtime.block_on(async {
         seed_session(&hub).await?;
-        let fixture = Fixture::verified_agent_caller(&hub).await;
         let call = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "call_tool", "arguments": {
                 "server_name": NATIVE, "tool_name": "native_tool", "session_id": AGENT_SESSION,
             }},
         });
-        for bearer in [agent_bearer(&SIGNING_KEY), run_bearer()] {
-            let request = Probe::post(&call)
-                .set("authorization", &bearer)
-                .set("x-gobby-session-id", AGENT_SESSION)
-                .set("x-gobby-caller-project-id", CALLER_PROJECT);
-            let reply = send(&fixture.door, &request).await;
-            assert_eq!(reply.status, 401);
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&reply.body)?,
-                json!({"error": "Request rejected", "code": "route_not_permitted"})
-            );
+        for transport in [McpTransport::Proxy, McpTransport::Native] {
+            let fixture = Fixture::verified_agent_caller_with_transport(&hub, transport).await;
+            for bearer in [agent_bearer(&SIGNING_KEY), run_bearer()] {
+                let request = Probe::post(&call)
+                    .set("authorization", &bearer)
+                    .set("x-gobby-session-id", AGENT_SESSION)
+                    .set("x-gobby-caller-project-id", CALLER_PROJECT);
+                let reply = send(&fixture.door, &request).await;
+                assert_eq!(reply.status, 401, "{transport:?}");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&reply.body)?,
+                    json!({"error": "Request rejected", "code": "route_not_permitted"})
+                );
+                assert!(
+                    !reply
+                        .headers
+                        .iter()
+                        .any(|(name, _)| name == "mcp-session-id")
+                );
+            }
+            assert!(fixture.log.handed().is_empty());
+            assert!(fixture.log.contexts().is_empty());
+            assert!(fixture.log.relays().is_empty());
         }
-        assert!(fixture.log.handed().is_empty());
-        assert!(fixture.log.contexts().is_empty());
-        assert!(fixture.log.relays().is_empty());
         Ok(())
     })
 }
