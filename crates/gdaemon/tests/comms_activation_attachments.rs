@@ -604,7 +604,7 @@ struct Rig {
     checkout: PathBuf,
     outside: PathBuf,
     _dir: TempDir,
-    database: RunDatabase,
+    _database: RunDatabase,
 }
 
 impl Rig {
@@ -721,7 +721,7 @@ impl Rig {
             checkout,
             outside,
             _dir: dir,
-            database,
+            _database: database,
         };
         for channel in [&rig.a, &rig.b, &rig.c, &rig.directory.channel] {
             rig.connect(channel, adapter.on(&channel.name)).await?;

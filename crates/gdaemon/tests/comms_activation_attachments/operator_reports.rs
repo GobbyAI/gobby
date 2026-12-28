@@ -623,7 +623,7 @@ async fn failed_send_and_failed_acknowledgement_leave_no_delivered_baseline() ->
     assert_eq!(acknowledgement(&rig, run).await?, (false, None));
     assert_eq!(rig.adapter.sent().len(), 1);
 
-    let url = rig.database.url().to_owned();
+    let url = rig._database.url().to_owned();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut client = gobby_core::postgres::connect_readwrite_without_grant(&url)?;
         client.batch_execute(
