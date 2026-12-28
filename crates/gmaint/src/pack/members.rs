@@ -80,6 +80,15 @@ pub(super) fn read_members(
                 continue;
             }
         }
+        if area == Area::Home
+            && relative.split('/').next().is_some_and(|part| {
+                ["gobby.pid", "gobby.pid.lock", "managed-services.lock"]
+                    .iter()
+                    .any(|name| part.eq_ignore_ascii_case(name))
+            })
+        {
+            return Err(unsafe_member(&name, "maintenance control path"));
+        }
         if relative.is_empty() {
             if directory {
                 continue;

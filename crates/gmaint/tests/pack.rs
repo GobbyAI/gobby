@@ -495,7 +495,14 @@ fn unpack_refuses_maintenance_control_members_during_preparation() -> TestResult
     let ordinary = target.home.join("ordinary");
     fs::write(&ordinary, b"original")?;
 
-    for name in ["gobby/gobby.pid", "gobby/gobby.pid.lock"] {
+    for name in [
+        "gobby/gobby.pid",
+        "gobby/gobby.pid.lock",
+        "gobby/managed-services.lock",
+        "gobby/GOBBY.PID",
+        "gobby/./gobby.pid",
+        "gobby/gobby.pid/x",
+    ] {
         archive(
             &output,
             &[
