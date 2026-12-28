@@ -1,6 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use gobby_core::pid_file::{claim_pid_file, Role};
 use serde_json::json;
 
 use super::{healthy, marked, registered, unmarked, words, CliGolden, MockDaemon, PROJECT, SERVER};
@@ -67,6 +68,10 @@ async fn auth_missing_server_matches_the_recording_without_launching_gdaemon() {
     let home = unmarked();
     let cwd = marked(PROJECT);
     let daemon = MockDaemon::start("operator").await;
+    daemon.allow_anonymous_health();
+    let _claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)
+        .expect("claim test daemon singleton")
+        .expect("test daemon singleton is free");
     let context = operator(cwd.path(), home.path(), &daemon, "exit 99");
     for (method, path, status, body) in [healthy(), registered()] {
         daemon.enqueue(method, &path, status, body);
@@ -80,7 +85,9 @@ async fn auth_missing_server_matches_the_recording_without_launching_gdaemon() {
     let golden = CliGolden::load("cli_v5b_mcp_proxy_auth_unknown_server").expect("auth refusal");
     let output = run(&golden.invocation.argv, &context).await;
     golden.assert_output(output.exit, &output.stdout, &output.stderr);
-    assert_eq!(daemon.requests().len(), 3);
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].authorization, None);
     assert!(!context.bin_dir.join("invoked").exists());
 }
 
@@ -88,8 +95,12 @@ async fn auth_missing_server_matches_the_recording_without_launching_gdaemon() {
 async fn auth_updates_the_project_only_after_successful_login() {
     let home = unmarked();
     let cwd = marked(PROJECT);
+    let _claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)
+        .expect("claim test daemon singleton")
+        .expect("test daemon singleton is free");
     for child_exit in [7, 0] {
         let daemon = MockDaemon::start("operator").await;
+        daemon.allow_anonymous_health();
         let context = operator(
             cwd.path(),
             home.path(),
@@ -125,6 +136,7 @@ async fn auth_updates_the_project_only_after_successful_login() {
             format!("mcp-auth\n--project-id\n{PROJECT}\n--timeout\n9\n--\n{SERVER}\n")
         );
         let requests = daemon.requests();
+        assert_eq!(requests[0].authorization, None);
         if child_exit == 0 {
             assert_eq!(output.stdout, format!("Authorized MCP server: {SERVER}\n"));
             assert!(output.stderr.is_empty());
@@ -140,4 +152,23 @@ async fn auth_updates_the_project_only_after_successful_login() {
             assert_eq!(requests.len(), 3);
         }
     }
+}
+
+#[tokio::test]
+async fn auth_refuses_an_unproven_listener_without_sending_a_request() {
+    let home = unmarked();
+    let cwd = marked(PROJECT);
+    let foreign = MockDaemon::start("operator").await;
+    foreign.allow_anonymous_health();
+    let context = operator(cwd.path(), home.path(), &foreign, "exit 99");
+
+    let output = run(&words(&["mcp-proxy", "auth", SERVER]), &context).await;
+
+    assert_eq!(output.exit, 1);
+    assert_eq!(
+        output.stderr,
+        "Error: Cannot verify the local Gobby daemon listener\n"
+    );
+    assert_eq!(foreign.http_request_count(), 0);
+    assert!(!context.bin_dir.join("invoked").exists());
 }
