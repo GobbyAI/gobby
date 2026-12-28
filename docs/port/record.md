@@ -5396,6 +5396,9 @@ daemon owns that replay, including for mail committed by a run on another machin
   holds the write fence. Python's startup recovery settles only its own machine's runs
   (src/gobby/runner_lifecycle_agents.py:121). This meets the NODEHUB condition that a completion
   handoff refused after committed run settlement is delivered by a later recovery.
+- Shared completion waiter (#27529), dormant: the daemon offers one waiter for agent run waits,
+  pipeline waits and the expansion runtime. Native delivery releases a run's waits with its
+  stored outcome beside the subscriber settlement, so neither holds up the other.
 
 #### Restart reconciliation activation (#27434)
 
