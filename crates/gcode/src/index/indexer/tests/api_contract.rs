@@ -4,7 +4,6 @@ use super::super::types::IndexTarget;
 use super::super::{
     IndexDegradation, IndexDurations, IndexOptions, IndexOutcome, IndexRequest, index_files,
 };
-use super::serial_db::test_symbol;
 use crate::cli_error::CliError;
 use crate::config::{CodeVectorSettings, Context, ProjectIndexScope};
 use crate::db;
@@ -264,8 +263,6 @@ fn refresh_project_stats_counts_selected_file_versions_without_reading_symbols()
     let machine_uuid = db::id_param(&machine_id).expect("machine uuid");
     let other_machine = uuid::Uuid::new_v4();
     let other_machine_id = other_machine.to_string();
-    let mut lock_conn = gobby_core::postgres::connect_readwrite(&database_url)
-        .expect("open a second PostgreSQL test connection");
     let _cleanup = ContractProjectCleanup {
         database_url,
         project_id: project_id.clone(),
@@ -287,21 +284,16 @@ fn refresh_project_stats_counts_selected_file_versions_without_reading_symbols()
             .expect("seed machine-local project state");
     }
 
-    let [before, after, empty] = [
-        ("changed.rs", "before", &["first", "second"][..]),
-        ("changed.rs", "after", &["current"][..]),
-        ("empty.rs", "empty", &[][..]),
-    ]
-    .map(|(path, hash, names)| {
+    // Seed only file metadata so a symbol-row count cannot satisfy the test.
+    let versions = [
+        ("changed.rs", "before", 2),
+        ("changed.rs", "after", 1),
+        ("empty.rs", "empty", 0),
+    ];
+    let [before, after, empty] = versions.map(|(path, hash, symbol_count)| {
         let mut file = contract_file(&project_id, path, hash);
-        let symbols: Vec<_> = names
-            .iter()
-            .enumerate()
-            .map(|(offset, name)| test_symbol(&project_id, path, hash, name, offset, name))
-            .collect();
-        file.symbol_count = symbols.len();
+        file.symbol_count = symbol_count;
         api::upsert_file(&mut conn, &file).expect("seed indexed file version");
-        api::upsert_symbols(&mut conn, &symbols).expect("seed its exact symbol rows");
         file
     });
     for (machine, file, mode) in [
@@ -314,12 +306,7 @@ fn refresh_project_stats_counts_selected_file_versions_without_reading_symbols()
             .expect("select an indexed file version for this machine");
     }
 
-    conn.batch_execute("SET lock_timeout = '250ms'")
-        .expect("bound an accidental symbol-table read");
-    let mut lock = lock_conn.transaction().expect("begin lock transaction");
-    lock.batch_execute("LOCK TABLE code_symbols IN ACCESS EXCLUSIVE MODE NOWAIT")
-        .expect("make symbol reads wait while file metadata stays available");
-    let refresh = refresh_project_stats(
+    refresh_project_stats(
         &mut conn,
         &machine_id,
         IndexTarget {
@@ -334,9 +321,8 @@ fn refresh_project_stats_counts_selected_file_versions_without_reading_symbols()
         None,
         None,
         true,
-    );
-    lock.rollback().expect("release symbol table lock");
-    refresh.expect("refresh from machine-local file metadata");
+    )
+    .expect("refresh from machine-local file metadata");
     let project_uuid = db::id_param(&project_id).expect("project uuid");
     let stats = conn
         .query_one(
