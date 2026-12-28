@@ -2,6 +2,7 @@
 
 pub mod claude;
 pub mod observe;
+pub mod runtime;
 pub mod session_create;
 
 mod context_route;
