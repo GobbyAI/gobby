@@ -75,7 +75,7 @@ pub(crate) fn start(
     let monitor = Arc::new(Monitor {
         pool,
         machine_id,
-        status_sink: gobby_sessions::family::status_sink(ctx),
+        status_sink: gobby_sessions::status_sink(ctx),
         summaries: summary_scheduler(),
         processor,
     });
