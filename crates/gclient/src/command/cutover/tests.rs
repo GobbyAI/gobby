@@ -7,13 +7,40 @@ use gobby_core::installed_set::promotion::release::native::probe_native_version;
 use gobby_core::installed_set::promotion::release::{
     check_binary_release, write_release_identity, ReleaseIdentity,
 };
+use gobby_core::installed_set::promotion::swap::{SwapFailure, SwapReport};
 use gobby_core::installed_set::{validate_identity, Identity, SET_MEMBERS};
 use serde_json::json;
 
-use super::promote::{workspace, AdmittedMember, WorkspacePromotion};
+use super::promote::{promotion_error, workspace, AdmittedMember, WorkspacePromotion};
 
 const VERSION: &str = "1.2.3";
 const SOURCE: &str = "workspace:fixture-source";
+
+#[test]
+fn promotion_errors_preserve_progress_and_warnings() {
+    let report = SwapReport {
+        promoted: vec!["gcode", "gdaemon"],
+        warnings: vec!["could not record the promotion".into()],
+        failure: Some(SwapFailure::Swap {
+            member: "ghook",
+            cause: std::io::Error::other("replacement denied"),
+        }),
+    };
+    let failure = report.failure.as_ref().unwrap().to_string();
+    for error in [failure.as_str(), "daemon start failed"] {
+        let message = promotion_error(error, &report);
+        assert!(message.starts_with(error), "{message}");
+        assert!(
+            message.contains("Already replaced gcode, gdaemon."),
+            "{message}"
+        );
+        assert!(
+            message.contains("Warning: could not record the promotion"),
+            "{message}"
+        );
+        assert!(message.contains("`gobby start`"), "{message}");
+    }
+}
 
 struct Fixture {
     _root: tempfile::TempDir,

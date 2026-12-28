@@ -10,7 +10,7 @@ use gobby_core::installed_set::promotion::stage::{stage_candidate, StageRequest}
 use gobby_core::installed_set::promotion::stamps::{
     promote_staged_workspace, workspace_bin_dir, WorkspaceMetadata, WorkspaceRequest,
 };
-use gobby_core::installed_set::promotion::swap::{SwapMember, SwapRequest};
+use gobby_core::installed_set::promotion::swap::{SwapMember, SwapReport, SwapRequest};
 use gobby_core::installed_set::{Identity, SET_MEMBERS};
 
 pub(super) struct AdmittedMember<'a> {
@@ -88,11 +88,25 @@ pub(super) fn workspace(
         |_| Ok(()),
         || Ok(()),
     );
-    if let Some(failure) = report.failure {
-        return Err(recover_start(failure.to_string()));
+    if let Some(failure) = &report.failure {
+        return Err(promotion_error(&failure.to_string(), &report));
     }
-    start().map_err(recover_start)?;
+    start().map_err(|error| promotion_error(&error, &report))?;
     Ok(report.warnings)
+}
+
+pub(super) fn promotion_error(error: &str, report: &SwapReport) -> String {
+    let mut message = recover_start(error.to_owned());
+    if !report.promoted.is_empty() {
+        message.push_str("\nAlready replaced ");
+        message.push_str(&report.promoted.join(", "));
+        message.push('.');
+    }
+    for warning in &report.warnings {
+        message.push_str("\nWarning: ");
+        message.push_str(warning);
+    }
+    message
 }
 
 fn recover_start(error: String) -> String {
