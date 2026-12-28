@@ -23,6 +23,10 @@ use super::{
     service, sessions, skills, start, status, stop, CommandError,
 };
 
+#[cfg(test)]
+#[path = "../../tests/plans_verb.rs"]
+mod plans_tests;
+
 /// The program name that reads operator verbs.
 const OPERATOR_PROGRAM: &str = "gobby";
 
