@@ -4,6 +4,9 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Response, StatusCode, request::Parts};
+use gobby_core::admission::{AgentClaims, Refusal};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::SessionServices;
 use serde_json::{Value, json};
@@ -11,7 +14,10 @@ use uuid::Uuid;
 
 use crate::front_door::FrontDoorState;
 use crate::mcp::authority::AuthorityClass;
-use crate::mcp::caller_sessions::{HubCallerSessions, OperatorResolutionError};
+use crate::mcp::caller_sessions::{
+    AgentResolutionError, HubCallerSessions, OperatorResolutionError, resolve_rest_agent,
+    validate_rest_terminal_header,
+};
 use crate::mcp::compat_client::{CompatClient, CompatError, ContextReply, ContextReq};
 use crate::mcp::{rest_shapes, surface};
 
@@ -115,4 +121,57 @@ pub(super) async fn resolve_operator_context(
             state.backend_unavailable(),
         ))),
     }
+}
+
+pub(super) async fn resolve_agent_context(
+    state: &FrontDoorState,
+    pool: &Pool,
+    claims: &AgentClaims,
+    parts: &Parts,
+    body: &Value,
+    wrapper: bool,
+) -> Result<ContextReply, NoContext> {
+    if validate_rest_terminal_header(&parts.headers, wrapper).is_err() {
+        return Err(NoContext::Refused(Box::new(surface::session_required(
+            &parts.headers,
+        ))));
+    }
+    let (session, project) = match resolve_rest_agent(pool, claims).await {
+        Ok(binding) => binding,
+        Err(AgentResolutionError::Unavailable) => {
+            return Err(NoContext::Unavailable(Box::new(
+                state.backend_unavailable(),
+            )));
+        }
+        Err(AgentResolutionError::Inactive) => {
+            return Err(NoContext::Refused(Box::new(
+                Refusal::new(StatusCode::UNAUTHORIZED, Some("run_inactive")).into_response(),
+            )));
+        }
+        Err(AgentResolutionError::RunIdentity(detail)) => {
+            return Err(NoContext::Refused(Box::new(rest_shapes::answer(
+                StatusCode::FORBIDDEN,
+                &json!({"detail": detail}),
+            ))));
+        }
+    };
+    // Python ignores a competing project selector once a session binds the project. The
+    // explicit global view is a request scope, while dispatch still follows the session.
+    let body_scope = body
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let query_scope = super::query_param(parts, "scope");
+    let project = project.to_string();
+    let scope = match body_scope.or(query_scope.as_deref().map(str::trim)) {
+        Some("global") => GLOBAL_PROJECT_ID.to_owned(),
+        _ => project.clone(),
+    };
+    Ok(ContextReply {
+        session_id: Some(session.to_string()),
+        project_id: Some(scope),
+        dispatch_project_id: Some(project),
+        server_resolution: None,
+    })
 }

@@ -31,7 +31,9 @@ use gobby_core::mcp::{
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::admission::agent::{
+    AgentAuthority, AuthorityUnavailable, HubAgentAuthority,
+};
 use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
@@ -987,6 +989,16 @@ impl Fixture {
 
     pub(crate) async fn operator_caller(hub: &Hub) -> Self {
         Self::built(hub, GatewayMount::Native, None, Extra::OperatorCaller).await
+    }
+
+    pub(crate) async fn verified_agent_caller(hub: &Hub) -> Self {
+        let mut fixture = Self::operator_caller(hub).await;
+        fixture.state = fixture
+            .state
+            .clone()
+            .with_agent_authority(Arc::new(HubAgentAuthority::new(Arc::clone(&hub.pool))));
+        fixture.door = door_with_state(fixture.state.clone(), Some(GatewayMount::Native));
+        fixture
     }
 
     /// The native mount with [`RELAY`] compiled Native.
