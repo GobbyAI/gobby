@@ -59,8 +59,7 @@ async fn a_loopback_server_of_another_machine_is_not_asked() {
 
 #[tokio::test]
 async fn a_shared_server_is_asked_for_another_machine_too() {
-    let base = "https://models.example.test";
-    let rig = rig("vllm", "auto", &[("api_base", base)]);
+    let rig = rig("vllm", "auto", &[("api_base", SHARED)]);
     rig.host.server().models = vec!["served"];
     let endpoint = launch_elsewhere(&rig, "claude").await.unwrap();
     assert_eq!(endpoint.model, "served");
