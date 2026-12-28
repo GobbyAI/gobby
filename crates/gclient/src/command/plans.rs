@@ -222,10 +222,10 @@ impl RegistryCommand {
         client: &OperatorClient,
         request: &Value,
     ) -> Result<OperatorOutput, CommandError> {
-        let tool = match self {
-            Self::List => "list_plans",
-            Self::Show => "get_plan",
-            Self::Archive => "archive_plan",
+        let (tool, fallback) = match self {
+            Self::List => ("list_plans", "plan registry read failed"),
+            Self::Show => ("get_plan", "plan registry read failed"),
+            Self::Archive => ("archive_plan", "plan registry request failed"),
         };
         let reply = client
             .request(
@@ -249,7 +249,7 @@ impl RegistryCommand {
                 .as_str()
                 .or_else(|| body["message"].as_str())
                 .or_else(|| body["error"].as_str())
-                .unwrap_or("plan registry request failed");
+                .unwrap_or(fallback);
             return Err(CommandError {
                 code: 1,
                 message: format!("Error: {}", escape_terminal_text(message)),
