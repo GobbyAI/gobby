@@ -29,7 +29,7 @@ fn fixture(test: impl AsyncFnOnce(Arc<Pool>, ToolRegistry) -> Result<()>) -> Res
         database.url(),
         PoolSettings {
             max_size: 2,
-            application_name: "gobby-test-tool-results".into(),
+            application_name: "gobby-gdaemon-test-tool-results".into(),
             acquire_timeout: Duration::from_secs(1),
         },
     )?);

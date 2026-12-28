@@ -24,7 +24,7 @@ fn entry() -> &'static NativeEntry {
 fn tool_result_cleanup_uses_the_existing_daily_hub_slot() {
     let groups = crate::periodic::steps::groups();
     let row = groups.iter().find(|row| row.group == GROUP).unwrap();
-    assert_eq!(row.cadence.first_run, Duration::from_secs(18_000));
+    assert_eq!(row.cadence.first_run, Duration::from_secs(18));
     assert_eq!(row.cadence.next, Duration::from_secs(86_400));
     assert!(row.hub_only);
     let entry = entry();
