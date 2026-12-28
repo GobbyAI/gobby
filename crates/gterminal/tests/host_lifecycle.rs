@@ -916,7 +916,10 @@ fn stopped_pane_stays_listed_until_its_leader_exits() {
     assert_eq!(unsafe { libc::kill(pane.pgid, libc::SIGCONT) }, 0);
     let exited = recv_json(&mut events);
     assert_eq!(exited["event"], "terminal_exited", "{exited}");
-    assert_eq!(exited["host_terminal_id"], pane.host_terminal_id, "{exited}");
+    assert_eq!(
+        exited["host_terminal_id"], pane.host_terminal_id,
+        "{exited}"
+    );
     assert_eq!(exited["exit_code"], 7, "{exited}");
     wait_for_no_terminals(dir.path(), &mut stream);
 }
