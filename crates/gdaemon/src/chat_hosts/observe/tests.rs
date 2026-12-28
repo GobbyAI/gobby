@@ -660,8 +660,8 @@ fn serial_db_binding_and_in_place_conversion_exclude_each_other() -> Result<()> 
             loop {
                 let row = conversion
                     .query_one(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                         WHERE datname = current_database()
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                         WHERE NOT granted
                            AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
                         &[],
                     )
