@@ -3,8 +3,8 @@
 pub(crate) mod bm25_startup;
 
 mod embedding_generation;
-pub(crate) use embedding_generation::ServingRegistration;
 pub use embedding_generation::{ServingConsumer, ServingSource, tool_fill::ToolEmbeddingFill};
+pub(crate) use embedding_generation::{ServingRegistration, tool_fill::SearchState};
 
 use std::collections::BTreeMap;
 use std::future::Future;

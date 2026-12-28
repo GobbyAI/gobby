@@ -1,4 +1,4 @@
-//! Dormant fill of one project's cached external tools into the tool vectors.
+//! Fill of one project's cached external tools into the tool vectors.
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,7 +30,7 @@ use crate::mcp::registry;
 
 /// What a search finds before it asks for ranked tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::serve) enum SearchState {
+pub(crate) enum SearchState {
     /// The project sees no cached external tool.
     NoTools,
     Present,
@@ -40,26 +40,26 @@ pub(in crate::serve) enum SearchState {
     Unavailable,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::serve) struct ServerStats {
-    pub(in crate::serve) embedded: usize,
-    pub(in crate::serve) skipped: usize,
-    pub(in crate::serve) failed: usize,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ServerStats {
+    pub(crate) embedded: usize,
+    pub(crate) skipped: usize,
+    pub(crate) failed: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::serve) struct FillStats {
-    pub(in crate::serve) embedded: usize,
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct FillStats {
+    pub(crate) embedded: usize,
     /// Tools deleted between the listing and their write.
-    pub(in crate::serve) skipped: usize,
-    pub(in crate::serve) failed: usize,
+    pub(crate) skipped: usize,
+    pub(crate) failed: usize,
     /// `server/tool: reason`, with the writer's fixed texts only.
-    pub(in crate::serve) errors: Vec<String>,
-    pub(in crate::serve) by_server: BTreeMap<String, ServerStats>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) by_server: BTreeMap<String, ServerStats>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub(in crate::serve) enum FillError {
+pub(crate) enum FillError {
     #[error("tool vector service is unavailable")]
     Unavailable,
     #[error("an embedding switch to another configuration is in progress")]
@@ -78,7 +78,7 @@ pub struct ToolEmbeddingFill {
     /// Each write holds a fence connection, so all fills together write one tool at a time.
     write: tokio::sync::Mutex<()>,
     #[cfg(test)]
-    pub(in crate::serve) write_attempts: AtomicUsize,
+    pub(crate) write_attempts: AtomicUsize,
 }
 
 struct CachedTool {
@@ -121,12 +121,12 @@ impl ToolEmbeddingFill {
     }
 
     /// Write every cached external tool the project sees, or join its running fill.
-    pub(in crate::serve) async fn fill(self: &Arc<Self>, project: Uuid) -> FillResult {
+    pub(crate) async fn fill(self: &Arc<Self>, project: Uuid) -> FillResult {
         self.join(project).await
     }
 
     /// Answer without waiting for a fill, and start one for tools without points.
-    pub(in crate::serve) async fn for_search(self: &Arc<Self>, project: Uuid) -> SearchState {
+    pub(crate) async fn for_search(self: &Arc<Self>, project: Uuid) -> SearchState {
         let Ok(tools) = self.visible_tools(project).await else {
             return SearchState::Unavailable;
         };

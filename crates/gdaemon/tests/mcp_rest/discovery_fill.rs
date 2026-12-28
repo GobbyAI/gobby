@@ -21,6 +21,8 @@ use crate::mcp_runtime::{ContextHandles, no_node_name};
 struct Store {
     points: Mutex<BTreeMap<String, Value>>,
     down: AtomicBool,
+    /// The embedding service refuses with this text in its body.
+    refusal: Mutex<Option<&'static str>>,
 }
 
 impl Store {
@@ -81,8 +83,13 @@ async fn world(hub: &Hub) -> anyhow::Result<(Vectors, Arc<Store>, FamilyContext)
     let app = Router::new()
         .route(
             "/v1/embeddings",
-            post(|| async {
+            post(|State(store): State<Arc<Store>>| async move {
+                if let Some(detail) = *store.refusal.lock().expect("the refusal") {
+                    let body = AxumJson(json!({"error": {"message": detail}}));
+                    return (StatusCode::BAD_REQUEST, body).into_response();
+                }
                 AxumJson(json!({"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}))
+                    .into_response()
             }),
         )
         .route(
@@ -210,6 +217,32 @@ fn embed_tells_an_empty_project_from_an_unavailable_service() -> anyhow::Result<
             ok(json!({"success": false, "error": "Semantic search not configured"}))
         );
         assert!(fixture.log.relays().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn embed_reports_a_refused_tool_without_the_service_detail() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        catalog(&hub).await?;
+        cache_tool(&hub, CALLER_PROJECT, LOCAL, "inspect").await?;
+        let (_vectors, store, context) = world(&hub).await?;
+        let fixture = Fixture::new(&hub).await;
+        let active = fixture.discovery_door_with_context(Some(context));
+        *store.refusal.lock().expect("the refusal") = Some("synthetic-upstream-detail");
+
+        let refused = send(&active, &Req::post(EMBED, &json!({})).agent()).await;
+        // The whole answer is compared, so the service's own text cannot be in it.
+        assert_eq!(
+            refused,
+            ok(json!({"success": true, "stats": {
+                "embedded": 0, "skipped": 0, "failed": 1,
+                "errors": ["shared/inspect: embedding generation is unavailable"],
+                "by_server": {"shared": {"embedded": 0, "skipped": 0, "failed": 1}}
+            }}))
+        );
+        assert!(store.tools().is_empty());
         Ok(())
     })
 }

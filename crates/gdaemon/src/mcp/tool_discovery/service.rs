@@ -18,9 +18,11 @@ use uuid::Uuid;
 
 use super::Operation;
 use crate::mcp::{registry, registry_hook::NativeToolsSlot};
+use crate::serve::{SearchState, ToolEmbeddingFill};
 
 mod models;
 
+const NO_PROJECT: &str = "No .gobby/project.json found. Run 'gobby init' to initialize a project.";
 const COLLECTION: &str = "tool_embeddings";
 const QDRANT_URL: &str = "databases.qdrant.url";
 const QDRANT_KEY: &str = "databases.qdrant.api_key";
@@ -34,7 +36,28 @@ pub(super) async fn read_for_caller(
     query: &str,
     body: &Value,
 ) -> Value {
-    let project = match head.extensions.get::<Admission>() {
+    let Some(project) = caller_project(head, body).await else {
+        return failure(operation, query, NO_PROJECT);
+    };
+    read(context, project, operation, query, body).await
+}
+
+pub(super) async fn embed_for_caller(context: &FamilyContext, head: &Parts, body: &Value) -> Value {
+    let Some(project) = caller_project(head, body).await else {
+        return json!({"success": false, "error": NO_PROJECT});
+    };
+    let Some(fill) = context.extension::<ToolEmbeddingFill>() else {
+        return json!({"success": false, "error": "Semantic search not configured"});
+    };
+    match fill.fill(project).await {
+        Ok(stats) => json!({"success": true, "stats": stats}),
+        Err(error) => json!({"success": false, "error": error.to_string()}),
+    }
+}
+
+/// The project that embed, search and recommend work in.
+async fn caller_project(head: &Parts, body: &Value) -> Option<Uuid> {
+    match head.extensions.get::<Admission>() {
         Some(Admission::Admitted(Caller::Agent(claims))) => {
             Uuid::parse_str(&claims.project_id).ok()
         }
@@ -42,15 +65,7 @@ pub(super) async fn read_for_caller(
             Caller::ApiKey { .. } | Caller::BreakGlass | Caller::Browser { .. },
         )) => project_from_cwd(body.get("cwd").and_then(Value::as_str)).await,
         _ => None,
-    };
-    let Some(project) = project else {
-        return failure(
-            operation,
-            query,
-            "No .gobby/project.json found. Run 'gobby init' to initialize a project.",
-        );
-    };
-    read(context, project, operation, query, body).await
+    }
 }
 
 async fn project_from_cwd(cwd: Option<&str>) -> Option<Uuid> {
@@ -89,6 +104,18 @@ async fn read(
         });
     match operation {
         Operation::Search => {
+            if let Some(fill) = context.extension::<ToolEmbeddingFill>()
+                && fill.for_search(project).await == SearchState::Generating
+            {
+                return json!({
+                    "success": true,
+                    "embeddings_generating": true,
+                    "query": query,
+                    "results": [],
+                    "total_results": 0,
+                    "message": "Embeddings are being generated. Please retry in a few seconds.",
+                });
+            }
             let server = body
                 .get("server")
                 .and_then(Value::as_str)
