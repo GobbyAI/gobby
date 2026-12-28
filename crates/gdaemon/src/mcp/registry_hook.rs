@@ -9,10 +9,14 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
+use gobby_ai::AiState;
+use gobby_ai::providers::usage::UsageService;
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::composer::ComposerReleasePort;
+#[cfg(unix)]
+use gobby_source::merge::{MergeFamily, MergeResolver};
 use gobby_tasks::mcp::{Fragment, HUB_DESCRIPTION, Slot, compose, read_fragments, write_fragments};
 use gobby_workflows::condition::rule_queries::QueryFuture;
 use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
@@ -99,6 +103,38 @@ pub fn fill_native_tools(ctx: &FamilyContext) {
         ctx.extension::<NativeTools>(),
     ) {
         slot.fill(&tools);
+    }
+}
+
+/// Shared by the tool handlers and family startup, which installs AI after registry composition.
+#[derive(Default)]
+struct ToolAiServices {
+    capacity: Arc<OnceLock<Arc<UsageService>>>,
+    #[cfg(unix)]
+    resolver: Arc<OnceLock<Arc<dyn MergeResolver>>>,
+}
+
+impl ToolAiServices {
+    fn bind(&self, state: &Arc<AiState>) {
+        if let Some(usage) = state.provider_usage() {
+            let _ = self.capacity.set(usage);
+        }
+        #[cfg(unix)]
+        self.resolver.get_or_init(|| {
+            Arc::new(MergeModel(gobby_ai::llm::TextGenerationService::new(
+                Arc::clone(state),
+            )))
+        });
+    }
+}
+
+/// Make the installed AI services visible to native tool handlers before admission.
+pub(crate) fn bind_tool_ai(ctx: &FamilyContext) {
+    if let (Some(services), Some(state)) = (
+        ctx.extension::<ToolAiServices>(),
+        ctx.extension::<Arc<AiState>>(),
+    ) {
+        services.bind(state.as_ref());
     }
 }
 
@@ -242,19 +278,24 @@ fn production_families_with_broker(
     families.push(Box::new(super::results::ResultsTools(Arc::clone(
         &deps.pool,
     ))));
-    let capacity = deps
-        .services
-        .get::<Arc<gobby_ai::AiState>>()
-        .and_then(|ai| ai.as_ref().provider_usage());
-    families.push(gobby_obs::metrics_tools::family(
+    let ai_services = ToolAiServices::default();
+    #[cfg(unix)]
+    if let Some(resolver) = deps.services.get::<Arc<dyn MergeResolver>>() {
+        let _ = ai_services.resolver.set(Arc::clone(resolver.as_ref()));
+    }
+    if let Some(state) = deps.services.get::<Arc<AiState>>() {
+        ai_services.bind(state.as_ref());
+    }
+    families.push(gobby_obs::metrics_tools::family_with_capacity_slot(
         Arc::clone(&deps.pool),
-        capacity,
+        Arc::clone(&ai_services.capacity),
     ));
     if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
         families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));
     }
     #[cfg(unix)]
-    families.push(merge_family(deps));
+    families.push(merge_family(deps, Arc::clone(&ai_services.resolver)));
+    deps.services.insert(ai_services);
     let memory = deps
         .services
         .get::<ServeMemory>()
@@ -276,24 +317,16 @@ fn production_families_with_broker(
 }
 
 #[cfg(unix)]
-fn merge_family(deps: &ServeDeps<'_>) -> Box<dyn ToolFamily> {
+fn merge_family(
+    deps: &ServeDeps<'_>,
+    resolver: Arc<OnceLock<Arc<dyn MergeResolver>>>,
+) -> Box<dyn ToolFamily> {
     let machine = deps
         .services
         .get::<TemplatesHome>()
         .and_then(|home| gobby_core::machine::read_machine_id_from_home(&home.0).ok())
         .and_then(|id| id.parse().ok());
-    let resolver = deps
-        .services
-        .get::<Arc<dyn gobby_source::merge::MergeResolver>>()
-        .map(|resolver| Arc::clone(resolver.as_ref()))
-        .or_else(|| {
-            deps.services.get::<Arc<gobby_ai::AiState>>().map(|state| {
-                Arc::new(MergeModel(gobby_ai::llm::TextGenerationService::new(
-                    Arc::clone(&state),
-                ))) as Arc<dyn gobby_source::merge::MergeResolver>
-            })
-        });
-    Box::new(gobby_source::merge::MergeFamily::new(
+    Box::new(MergeFamily::with_resolver_slot(
         Arc::clone(&deps.pool),
         machine,
         resolver,
@@ -304,17 +337,19 @@ fn merge_family(deps: &ServeDeps<'_>) -> Box<dyn ToolFamily> {
 struct MergeModel(gobby_ai::llm::TextGenerationService);
 
 #[cfg(unix)]
-impl gobby_source::merge::MergeResolver for MergeModel {
+impl MergeResolver for MergeModel {
     fn resolve(&self, prompt: String) -> gobby_core::route_family::BoxFut<'_, Option<String>> {
         Box::pin(async move {
             self.0
-                .generate_result(gobby_ai::llm::TextGenerationRequest {
-                    prompt,
-                    profile: Some("merge_resolution".into()),
-                    caller: Some("merge_resolve".into()),
-                    total_timeout_seconds: Some(90.0),
-                    ..Default::default()
-                })
+                .generate_feature_result(
+                    "merge_resolution",
+                    gobby_ai::llm::TextGenerationRequest {
+                        prompt,
+                        caller: Some("merge_resolve".into()),
+                        total_timeout_seconds: Some(90.0),
+                        ..Default::default()
+                    },
+                )
                 .await
                 .ok()
                 .map(|result| result.text)
