@@ -62,6 +62,8 @@ pub(crate) use crate::common::rest_fixture::{
 use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION};
 use crate::mcp_mount::CLASS_A_USER;
 
+#[path = "mcp_rest/agent_caller.rs"]
+mod agent_caller;
 #[path = "mcp_rest/operator_caller.rs"]
 mod operator_caller;
 #[path = "mcp_rest/shutdown_refusal.rs"]
@@ -1407,8 +1409,10 @@ fn ordinary_same_project_mcp_claim_has_one_completion_and_claim_link() -> anyhow
 fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
+        agent_caller::seed_session(&hub)
+            .await
+            .expect("agent session");
         let fixture = Fixture::new(&hub).await;
-        fixture.context(Ctx::Session(Some(AGENT_SESSION)));
         let mut decided = allow(NATIVE, "native_tool", json!({"a": 1}), json!({}));
         decided["effective_session_id"] = json!(AGENT_SESSION);
         fixture.decide(decided);
@@ -1421,7 +1425,7 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
         );
         assert_eq!(
             fixture.log.events(),
-            ["context", "op before", "native native_tool", "op after"]
+            ["op before", "native native_tool", "op after"]
         );
         let ops = fixture.log.ops();
         let verified = json!({
@@ -1430,7 +1434,7 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
             "agent_run_id": null,
             "project_id": CALLER_PROJECT,
             "machine_id": AGENT_MACHINE,
-            "scope_user_id": null,
+            "scope_user_id": CLASS_A_USER,
         });
         let authorities: Vec<Value> = ops.iter().map(|op| op["authority"].clone()).collect();
         assert_eq!(authorities, [verified.clone(), verified]);
@@ -1453,7 +1457,7 @@ fn an_agent_bearer_native_call_runs_both_phases_under_its_own_authority() {
             fixture.log.callers(),
             [Some(ToolCaller::Session {
                 session_id: AGENT_SESSION.into(),
-                user_id: None,
+                user_id: Some(CLASS_A_USER.into()),
                 project_id: CALLER_PROJECT.into(),
             })],
         );
@@ -1466,6 +1470,12 @@ fn a_rest_native_handler_sees_the_claims_from_owned_agent_tokens() {
     const EXECUTION: &str = "4b000000-0000-4000-8000-000000000002";
     let hub = Hub::start();
     hub.runtime.block_on(async {
+        agent_caller::seed_session(&hub)
+            .await
+            .expect("agent session");
+        agent_caller::bind_run(&hub, RUN, AGENT_SESSION)
+            .await
+            .expect("agent run");
         let fixture = Fixture::new(&hub).await;
         for (kind, agent_run_id, managed_execution_id, header, owner) in [
             ("agent_run", Some(RUN), None, "x-gobby-agent-run-id", RUN),
@@ -1490,7 +1500,9 @@ fn a_rest_native_handler_sees_the_claims_from_owned_agent_tokens() {
                     kind: Some(kind),
                 },
             );
-            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            if managed_execution_id.is_some() {
+                fixture.context(Ctx::Session(Some(AGENT_SESSION)));
+            }
             let arguments = json!({"a": 1});
             let mut decided = allow(NATIVE, "native_tool", arguments.clone(), json!({}));
             decided["effective_session_id"] = json!(AGENT_SESSION);
@@ -1510,13 +1522,13 @@ fn a_rest_native_handler_sees_the_claims_from_owned_agent_tokens() {
             [
                 Some(ToolCaller::Agent {
                     session_id: AGENT_SESSION.into(),
-                    user_id: None,
+                    user_id: Some(CLASS_A_USER.into()),
                     agent_run_id: Some(RUN.into()),
                     project_id: CALLER_PROJECT.into(),
                 }),
                 Some(ToolCaller::Agent {
                     session_id: AGENT_SESSION.into(),
-                    user_id: None,
+                    user_id: Some(CLASS_A_USER.into()),
                     agent_run_id: None,
                     project_id: CALLER_PROJECT.into(),
                 }),
@@ -1594,8 +1606,10 @@ fn a_rest_config_write_runs_for_an_api_key_and_a_class_a_cookie_as_the_operator(
 fn a_rest_config_write_from_an_agent_or_an_authority_less_caller_has_no_principal() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
+        agent_caller::seed_session(&hub)
+            .await
+            .expect("agent session");
         let fixture = Fixture::configuring(&hub).await;
-        fixture.context(Ctx::Session(Some(AGENT_SESSION)));
         let mut decided = allow(NATIVE, CONFIG_WRITE, json!({}), json!({}));
         decided["effective_session_id"] = json!(AGENT_SESSION);
         fixture.decide(decided);
@@ -1775,9 +1789,12 @@ fn a_percent_encoded_intent_is_decoded_and_reaches_the_handler_and_both_completi
 fn a_session_bound_cli_internal_call_runs_the_pass_as_cli_internal() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
+        agent_caller::seed_session(&hub)
+            .await
+            .expect("agent session");
         let fixture = Fixture::new(&hub).await;
+        fixture.context(Ctx::Session(Some(AGENT_SESSION)));
         for (server, tool) in [(NATIVE, "native_tool"), (REMOTE, "remote_tool")] {
-            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
             let mut decided = ticketed(server, tool, json!({}));
             decided["effective_session_id"] = json!(AGENT_SESSION);
             fixture.decide(decided);
@@ -1796,7 +1813,6 @@ fn a_session_bound_cli_internal_call_runs_the_pass_as_cli_internal() {
         assert_eq!(
             fixture.log.events(),
             [
-                "context",
                 "op before",
                 "native native_tool",
                 "op after",
@@ -2712,10 +2728,13 @@ fn a_decision_that_grows_the_request_past_the_bound_answers_too_large_after_the_
 fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
+        agent_caller::seed_session(&hub)
+            .await
+            .expect("agent session");
         let fixture = Fixture::relaying(&hub).await;
         let caller = Some(ToolCaller::Session {
             session_id: AGENT_SESSION.into(),
-            user_id: None,
+            user_id: Some(CLASS_A_USER.into()),
             project_id: CALLER_PROJECT.into(),
         });
         let form = [
@@ -2723,7 +2742,6 @@ fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
             Req::call(NATIVE, RELAY, json!({"a": 1})).agent(),
         ];
         for (index, request) in form.iter().enumerate() {
-            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
             let mut decided = allow(NATIVE, RELAY, json!({"a": 1}), json!({}));
             decided["effective_session_id"] = json!(AGENT_SESSION);
             fixture.decide(decided);
@@ -2791,11 +2809,13 @@ fn a_rest_native_handler_gets_a_live_receipt_that_ends_with_its_answer() {
 fn a_per_tool_call_naming_an_alias_is_served_as_a_call_naming_its_target() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
+        agent_caller::seed_session(&hub)
+            .await
+            .expect("agent session");
         let fixture = Fixture::new(&hub).await;
         let mut observed = Vec::new();
         for server in [NATIVE, NATIVE_ALIAS] {
             let (events, ops) = (fixture.log.events().len(), fixture.log.ops().len());
-            fixture.context(Ctx::Session(Some(AGENT_SESSION)));
             let mut decided = allow(NATIVE, "native_tool", json!({"a": 1}), json!({}));
             decided["effective_session_id"] = json!(AGENT_SESSION);
             fixture.decide(decided);
@@ -2829,6 +2849,9 @@ fn a_per_tool_call_naming_an_alias_is_served_as_a_call_naming_its_target() {
 fn a_rest_call_naming_an_alias_is_not_served_under_its_target() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
+        agent_caller::seed_session(&hub)
+            .await
+            .expect("agent session");
         let fixture = Fixture::new(&hub).await;
         let mut observed = Vec::new();
         for server in [NATIVE, NATIVE_ALIAS] {
