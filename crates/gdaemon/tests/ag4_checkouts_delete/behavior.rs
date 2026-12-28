@@ -1248,6 +1248,14 @@ async fn remote_delete_with_stop_metadata(
         "workspace_held": true,
     }));
     let client = fixture.pool.get().await?;
+    // Only the worktree fixture stores its session.
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
+             VALUES ($1, 'held-run', $2, 'test', $3, 'expired') ON CONFLICT (id) DO NOTHING",
+            &[&fixture.session, &remote, &fixture.project],
+        )
+        .await?;
     client
         .execute(
             &format!(

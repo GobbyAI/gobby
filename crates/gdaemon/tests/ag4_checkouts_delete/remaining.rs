@@ -994,12 +994,23 @@ async fn check_host_lock(rebind: bool) -> Result<LocalRemoveOutcome> {
     tokio::pin!(removal);
     tokio::select! {
         _ = &mut removal => anyhow::bail!("host finished while the row was still locked"),
-        acquired = tokio::time::timeout(Duration::from_secs(5), async {
-            while RemovalLock::acquire(&fixture.checkout)?.is_some() {
+        // The host takes the removal lock before it waits for the row. Probing that lock here could
+        // take it from the host, which then refuses at once.
+        waiting = tokio::time::timeout(Duration::from_secs(5), async {
+            while !tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await?
+                .get::<_, bool>(0)
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Ok::<_, anyhow::Error>(())
-        }) => acquired.context("host did not acquire the removal lock")??,
+        }) => waiting.context("host did not wait for the locked row")??,
     }
     let duplicate = tokio::time::timeout(
         Duration::from_secs(5),

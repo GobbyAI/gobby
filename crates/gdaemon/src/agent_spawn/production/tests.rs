@@ -138,7 +138,7 @@ async fn a_launch_waits_for_the_proven_stop_in_its_checkout() -> Result<()> {
             client
                 .batch_execute(&format!(
                     "INSERT INTO {table}s (id, project_id, machine_id, branch_name, {table}_path, status)
-                     VALUES ('{id}', '{project}', '{machine}', 'held', '/held/{id}', 'active')"
+                     VALUES ('{id}', '{project}', '{machine}', '{id}', '/held/{id}', 'active')"
                 ))
                 .await?;
         }
