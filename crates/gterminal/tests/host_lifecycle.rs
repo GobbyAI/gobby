@@ -855,6 +855,69 @@ fn fast_exit_after_exec_is_committed_then_exited() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn stopped_pane_stays_listed_until_its_leader_exits() {
+    let token = "control-token-stopped-pane";
+    let dir = temp_socket_dir();
+    write_token(dir.path(), token);
+    let mut host = host_support::spawn_host_in_own_session(&host_support::gterm_bin(), dir.path());
+    let socket = dir.path().join(CONTROL_SOCKET);
+    wait_socket(&socket);
+    let mut stream = connect(&socket);
+    assert_eq!(hello(&mut stream, token)["ok"], true);
+    let mut events = connect(&socket);
+    assert_eq!(hello(&mut events, token)["ok"], true);
+    send_json(&mut events, &json!({"method": "subscribe_events"}));
+    assert_eq!(recv_json(&mut events)["gap"], false);
+
+    let pane = host_support::committed_pane(
+        &mut host,
+        &mut stream,
+        1,
+        "stopped-pane",
+        "read -r trigger || exit 8; kill -STOP $$; exit 7",
+    );
+    let written = host_support::write_text(&mut stream, 2, &pane.host_terminal_id, "stop\n");
+    assert_eq!(written["ok"], true, "{written}");
+    wait_until_host(dir.path(), "pane leader stopped", || {
+        let state = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pane.pgid.to_string()])
+            .output()
+            .expect("inspect pane leader");
+        state.status.success()
+            && String::from_utf8_lossy(&state.stdout)
+                .trim_start()
+                .starts_with('T')
+    });
+
+    let stopped_until = Instant::now() + Duration::from_secs(1);
+    loop {
+        send_json(&mut stream, &json!({"method": "list"}));
+        let listed = recv_json(&mut stream);
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert!(
+            listed["terminals"]
+                .as_array()
+                .expect("terminal rows")
+                .iter()
+                .any(|row| row["host_terminal_id"] == pane.host_terminal_id),
+            "stopped pane disappeared from the host: {listed}"
+        );
+        if Instant::now() >= stopped_until {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: the host's spawn reply identifies this test's stopped pane leader.
+    assert_eq!(unsafe { libc::kill(pane.pgid, libc::SIGCONT) }, 0);
+    let exited = recv_json(&mut events);
+    assert_eq!(exited["event"], "terminal_exited", "{exited}");
+    assert_eq!(exited["host_terminal_id"], pane.host_terminal_id, "{exited}");
+    assert_eq!(exited["exit_code"], 7, "{exited}");
+    wait_for_no_terminals(dir.path(), &mut stream);
+}
+
 #[test]
 fn exited_terminal_keeps_its_final_output_for_snapshot() {
     // A process that dies right after printing its error must still be
