@@ -388,8 +388,10 @@ impl ChatHosts {
             .switch_model(target, model)
             .await
             .map_err(|_| UNAVAILABLE)?;
-        self.ports.set_context_route(target, model);
         session.state().model = Some(model.into());
+        if self.ports.set_context_route(target, model).await.is_err() {
+            tracing::warn!("Chat context route persistence failed");
+        }
         Ok(())
     }
 
@@ -822,8 +824,12 @@ impl TurnHost for ChatHosts {
         })
     }
 
-    fn publish_preparation_model(&self, target: &TurnIdentity, model: &str) {
-        self.ports.set_context_route(target, model);
+    fn publish_preparation_model<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.ports.set_context_route(target, model)
     }
 
     fn tool_policy(&self, target: &TurnIdentity) -> TurnPolicy {

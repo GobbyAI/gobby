@@ -133,8 +133,12 @@ impl HostPorts for Relaunch {
         self.fake.global_rules()
     }
 
-    fn set_context_route(&self, target: &TurnIdentity, model: &str) {
-        self.fake.set_context_route(target, model);
+    fn set_context_route<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.fake.set_context_route(target, model)
     }
 
     fn plan_timed_out<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {

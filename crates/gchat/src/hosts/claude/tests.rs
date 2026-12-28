@@ -356,7 +356,13 @@ impl HostPorts for Fake {
         None
     }
 
-    fn set_context_route(&self, _: &TurnIdentity, _: &str) {}
+    fn set_context_route<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn plan_timed_out<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
@@ -753,8 +759,12 @@ impl TurnHost for Recorder {
             .cancel_preparation(target, selection, configuration_changed)
     }
 
-    fn publish_preparation_model(&self, target: &TurnIdentity, model: &str) {
-        self.hosts.publish_preparation_model(target, model);
+    fn publish_preparation_model<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.hosts.publish_preparation_model(target, model)
     }
 
     fn tool_policy(&self, target: &TurnIdentity) -> TurnPolicy {
