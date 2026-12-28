@@ -36,6 +36,8 @@ const OBS_HELD_BACK: &[(&str, &str)] = &[
 const HELD_BACK: &[(&str, &str)] = &[
     ("remote-run-reconcile", "remote-run-reconcile"),
     ("agent-monitor", "terminal-run-sessions"),
+    #[cfg(unix)]
+    ("agent-monitor", "acknowledged-stale-sweep"),
     ("zombie-message-cleanup", "zombie-message-cleanup"),
     ("comms-message-cleanup", "delivered-mailbox-retention"),
     ("session-expire", "prompt-file-cleanup"),
@@ -486,6 +488,45 @@ fn native_cuts_match_the_loop_list() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+#[cfg(unix)]
+fn acknowledged_stale_sweep_has_one_dormant_fenced_constructor() {
+    let entries: Vec<_> = registered()
+        .filter(|entry| entry.group == "agent-monitor" && entry.step == "acknowledged-stale-sweep")
+        .collect();
+    let [entry] = entries.as_slice() else {
+        panic!(
+            "expected one acknowledged-stale sweep registration, found {}",
+            entries.len()
+        );
+    };
+    let family = family_with_serve_pool();
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: Some(&family),
+        native_families: None,
+        clock: None,
+    };
+    let cut = entry.cut.as_ref().expect("the sweep has a cut");
+
+    assert_eq!(entry.family, Some("agents"));
+    assert!(
+        entry.spec.is_none(),
+        "the sweep overlays the agent-monitor group"
+    );
+    assert!(
+        entry.cadence.is_none(),
+        "the group owns its existing cadence"
+    );
+    assert!(!(cut.active)(cut.id, &context), "the sweep remains dormant");
+    assert!(
+        (entry.construct)(&context).is_err(),
+        "a lease fence is required"
+    );
 }
 
 /// RED 5139 item 4: the sweep's loop-list entry carries the remote reconcile as the worker op
