@@ -178,6 +178,18 @@ pub(crate) async fn build_spec_in(
     .await
 }
 
+pub(crate) fn parse_transport(row: &ServerRow) -> Result<Transport, SpecError> {
+    match row.transport.as_str() {
+        "stdio" => Ok(Transport::Stdio),
+        "http" => Ok(Transport::Http),
+        "sse" => Ok(Transport::Sse),
+        other => Err(SpecError::UnsupportedTransport {
+            server: row.name.clone(),
+            transport: other.to_owned(),
+        }),
+    }
+}
+
 async fn resolve_spec<S, L>(
     row: &ServerRow,
     bearer: Option<String>,
@@ -192,17 +204,7 @@ where
     if !row.enabled {
         return Err(SpecError::Disabled { server: server() });
     }
-    let transport = match row.transport.as_str() {
-        "stdio" => Transport::Stdio,
-        "http" => Transport::Http,
-        "sse" => Transport::Sse,
-        other => {
-            return Err(SpecError::UnsupportedTransport {
-                server: server(),
-                transport: other.to_owned(),
-            });
-        }
-    };
+    let transport = parse_transport(row)?;
     if row.requires_oauth && transport != Transport::Stdio && bearer.is_none() {
         return Err(SpecError::AuthorizationRequired { server: server() });
     }

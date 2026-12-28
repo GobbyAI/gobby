@@ -35,7 +35,9 @@ use super::oauth::{OAuthTarget, stored_bearer, stored_bearer_in};
 use super::preflight::Served;
 use super::proxy_backend::{RestAnswer, RestForm, legacy_tool_result};
 use super::registry::lifecycle::lock_matching_connection;
-use super::registry::spec::{ResolvedSpec, SpecError, build_spec_in, build_spec_with_bearer};
+use super::registry::spec::{
+    ResolvedSpec, SpecError, build_spec_in, build_spec_with_bearer, parse_transport,
+};
 use super::registry::write::{CachedTool, replace_tools};
 use super::registry::{self, ServerRow};
 use super::rest_shapes;
@@ -635,6 +637,7 @@ fn oauth_command(row: &ServerRow) -> String {
 }
 
 fn oauth_target(row: &ServerRow) -> Result<OAuthTarget, Failure> {
+    parse_transport(row).map_err(|_| REFUSED)?;
     OAuthTarget::from_config(row.project_id, row.id, row.url.as_deref().ok_or(REFUSED)?)
         .map_err(|_| REFUSED)
 }
