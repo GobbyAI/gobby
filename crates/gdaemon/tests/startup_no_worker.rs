@@ -1655,7 +1655,7 @@ fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
 }
 
 #[test]
-fn no_worker_memory_retention_waits_for_the_full_session_expiry_group() -> Result<()> {
+fn no_worker_memory_retention_stays_withheld_without_core_services() -> Result<()> {
     let Some(run) = ready_database() else {
         anyhow::bail!("memory retention test requires the isolated hub");
     };
@@ -1690,9 +1690,7 @@ fn no_worker_memory_retention_waits_for_the_full_session_expiry_group() -> Resul
                 return false;
             };
             reason = health["gdaemon"]["periodic"]["withheld"]["session-expire"].clone();
-            reason
-                .as_str()
-                .is_some_and(|reason| reason.starts_with("withheld:no_native_owner:"))
+            reason == "withheld:CoreServices"
         });
         assert!(
             result.is_ok(),

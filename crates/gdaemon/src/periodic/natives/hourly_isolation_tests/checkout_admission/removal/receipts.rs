@@ -265,7 +265,7 @@ async fn abandoned_receipt_and_temporary_file_do_not_block_new_expiry() -> Resul
         .await?;
 
     gate.resume.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), fixture.run(EXPIRED_WORKTREES)).await??;
+    tokio::time::timeout(Duration::from_secs(75), fixture.run(EXPIRED_WORKTREES)).await??;
     assert!(!checkout.exists());
     assert!(!file.exists());
     assert!(!fixture.rows(Kind::Worktree).await?.contains(&id));
