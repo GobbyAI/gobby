@@ -1768,6 +1768,7 @@ fn serve_binds_the_production_codex_observations_once() {
     let serve = [
         production_text(include_str!("../src/serve.rs")),
         production_text(include_str!("../src/serve/start.rs")),
+        production_text(include_str!("../src/serve/mcp_runtime.rs")),
     ]
     .concat();
     let door = production_text(include_str!("../src/serve/hook_door.rs"));
