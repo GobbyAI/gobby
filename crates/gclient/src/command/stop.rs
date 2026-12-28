@@ -10,6 +10,7 @@ use reqwest::header::HeaderValue;
 use reqwest::StatusCode;
 use tokio::time::{sleep_until, timeout_at, Instant};
 
+use super::install_assets::managed_services_assets;
 use super::operator::{escape_terminal_text, status_error, OperatorClient, OperatorOutput};
 use super::operator_dispatch::OperatorContext;
 use super::protected_runs::clear_protected_runs;
@@ -332,8 +333,13 @@ async fn stop_containers(
 }
 
 #[doc(hidden)]
-pub fn managed_services_stop_args(_home: &Path) -> Vec<OsString> {
-    vec!["managed-services".into(), "stop".into()]
+pub fn managed_services_stop_args(home: &Path) -> Vec<OsString> {
+    vec![
+        "managed-services".into(),
+        "stop".into(),
+        "--assets".into(),
+        managed_services_assets(home).into_os_string(),
+    ]
 }
 
 fn refuse(output: &mut OperatorOutput, message: &str) {

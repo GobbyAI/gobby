@@ -118,12 +118,13 @@ case "$1" in
         ;;
     managed-services)
         if test "$2" = start; then
+            test "$#" = 6 && test "$3" = --verify-start-srt && test "$4" = --require-schema-owner &&
+                test "$5" = --assets && test "$6" = "$GOBBY_HOME/services" || exit 96
             if test -f "$GOBBY_HOME/cold-start"; then
                 test -f "$GOBBY_HOME/local-proof" || exit 94
             fi
             : > "$GOBBY_HOME/services-started"
             if test -f "$GOBBY_HOME/srt-helper-missing"; then
-                test "$3" = --verify-start-srt || exit 96
                 printf 'Managed SRT sandbox preflight failed: fixture helper is missing\n' >&2
                 exit 1
             fi

@@ -15,7 +15,7 @@ fn client_lifecycle_arguments_use_the_daemon_parser() {
         vec!["schema".into(), "version".into(), "--json".into()],
     ];
     let errors: Vec<_> = calls
-        .into_iter()
+        .iter()
         .filter_map(|args| {
             let argv = std::iter::once(OsString::from("gdaemon")).chain(args.iter().cloned());
             Cli::try_parse_from(argv)
@@ -24,4 +24,11 @@ fn client_lifecycle_arguments_use_the_daemon_parser() {
         })
         .collect();
     assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let assets = [
+        OsString::from("--assets"),
+        home.join("services").into_os_string(),
+    ];
+    for args in &calls[..2] {
+        assert!(args.ends_with(&assets), "{args:?}");
+    }
 }

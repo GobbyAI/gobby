@@ -6,6 +6,7 @@ use super::operator_dispatch::OperatorContext;
 #[cfg(unix)]
 use {
     super::daemon_probe::{listener_owner, wait_until_ready, ListenerOwner, StartupFailure},
+    super::install_assets::managed_services_assets,
     super::operator::{escape_terminal_multiline, OperatorClient},
     super::service,
     gobby_core::bootstrap::{HubDatabaseBootstrap, RunMode},
@@ -215,16 +216,15 @@ async fn start_checked(
 
 #[cfg(unix)]
 #[doc(hidden)]
-pub fn managed_services_start_args(_home: &Path) -> Vec<OsString> {
-    [
-        "managed-services",
-        "start",
-        "--verify-start-srt",
-        "--require-schema-owner",
+pub fn managed_services_start_args(home: &Path) -> Vec<OsString> {
+    vec![
+        "managed-services".into(),
+        "start".into(),
+        "--verify-start-srt".into(),
+        "--require-schema-owner".into(),
+        "--assets".into(),
+        managed_services_assets(home).into_os_string(),
     ]
-    .into_iter()
-    .map(OsString::from)
-    .collect()
 }
 
 #[cfg(unix)]
