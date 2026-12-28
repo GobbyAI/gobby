@@ -2818,6 +2818,167 @@
       }
     },
     {
+      "name": "pipeline-interrupted-kill-before-delivery",
+      "cp": 3,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "pipeline_recovery"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "envelopes": [],
+        "pipelines": [
+          {
+            "label": "interrupted",
+            "status": "interrupted",
+            "pipeline_name": "r3-probe-pipeline",
+            "age_minutes": 1
+          }
+        ],
+        "sessions": [
+          {
+            "label": "first",
+            "status": "idle",
+            "session_type": "web_chat",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          },
+          {
+            "label": "second",
+            "status": "idle",
+            "session_type": "web_chat",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "subscribers": [
+          {
+            "run": "interrupted",
+            "session": "first"
+          },
+          {
+            "run": "interrupted",
+            "session": "second"
+          }
+        ]
+      },
+      "tables": [
+        "pipeline_executions",
+        "completion_subscribers",
+        "completion_notifications"
+      ],
+      "expected": {
+        "tables": {
+          "pipeline_executions": [
+            {
+              "label": "interrupted",
+              "present": true,
+              "status": "interrupted"
+            }
+          ],
+          "completion_subscribers": [],
+          "completion_notifications": [
+            {
+              "session": "first",
+              "completion": "interrupted",
+              "wake_requested": false
+            },
+            {
+              "session": "second",
+              "completion": "interrupted",
+              "wake_requested": false
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
+      "name": "pipeline-delivered-kill-before-ready",
+      "cp": 3,
+      "legs": [
+        "python",
+        "rust"
+      ],
+      "needs": [],
+      "point": {
+        "kind": "kill",
+        "step": "recovery_ready"
+      },
+      "settle_seconds": 1,
+      "seed": {
+        "runs": [],
+        "envelopes": [],
+        "pipelines": [
+          {
+            "label": "running",
+            "status": "running",
+            "pipeline_name": "r3-probe-pipeline",
+            "age_minutes": 1
+          }
+        ],
+        "sessions": [
+          {
+            "label": "subscriber",
+            "status": "idle",
+            "session_type": "web_chat",
+            "source": "claude",
+            "age_minutes": 0,
+            "run": null
+          }
+        ],
+        "subscribers": [
+          {
+            "run": "running",
+            "session": "subscriber"
+          }
+        ]
+      },
+      "tables": [
+        "pipeline_executions",
+        "completion_subscribers",
+        "completion_notifications"
+      ],
+      "expected": {
+        "tables": {
+          "pipeline_executions": [
+            {
+              "label": "running",
+              "present": true,
+              "status": "interrupted"
+            }
+          ],
+          "completion_subscribers": [],
+          "completion_notifications": [
+            {
+              "session": "subscriber",
+              "completion": "running",
+              "wake_requested": false
+            }
+          ]
+        },
+        "inbox": {
+          "pending": [],
+          "processed": {},
+          "quarantined": {}
+        },
+        "restart_recovery_pending": false
+      }
+    },
+    {
       "name": "barrier-classification-raises-pipelines-wait",
       "cp": 3,
       "legs": [

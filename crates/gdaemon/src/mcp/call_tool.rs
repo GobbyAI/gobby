@@ -338,7 +338,7 @@ fn python_float(value: &Value) -> Option<f64> {
 }
 
 /// Python's `str()` of a JSON value: a string is itself, anything else its `repr()`.
-fn python_str(value: &Value) -> String {
+pub(super) fn python_str(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => repr(other),

@@ -43,8 +43,15 @@ pub enum RawReadError {
 
 /// Yield nonempty LF-separated lines from the end, retaining carriage returns.
 pub fn reverse_lines(
-    mut file: impl Read + Seek,
+    file: impl Read + Seek,
 ) -> io::Result<impl Iterator<Item = io::Result<Vec<u8>>>> {
+    Ok(reverse_positioned_lines(file)?.map(|line| line.map(|(_, bytes)| bytes)))
+}
+
+/// Nonempty lines in reverse order, with their absolute starting byte offsets.
+pub(crate) fn reverse_positioned_lines(
+    mut file: impl Read + Seek,
+) -> io::Result<impl Iterator<Item = io::Result<(u64, Vec<u8>)>>> {
     let mut position = file.seek(SeekFrom::End(0))?;
     let mut block = vec![0; REVERSE_BLOCK_BYTES];
     let mut end = 0;
@@ -56,7 +63,10 @@ pub fn reverse_lines(
                 end = newline;
                 if !reversed.is_empty() {
                     reversed.reverse();
-                    return Some(Ok(std::mem::take(&mut reversed)));
+                    return Some(Ok((
+                        position + newline as u64 + 1,
+                        std::mem::take(&mut reversed),
+                    )));
                 }
                 continue;
             }
@@ -65,7 +75,7 @@ pub fn reverse_lines(
             if position == 0 {
                 return (!reversed.is_empty()).then(|| {
                     reversed.reverse();
-                    Ok(std::mem::take(&mut reversed))
+                    Ok((0, std::mem::take(&mut reversed)))
                 });
             }
             let size = position.min(REVERSE_BLOCK_BYTES as u64) as usize;

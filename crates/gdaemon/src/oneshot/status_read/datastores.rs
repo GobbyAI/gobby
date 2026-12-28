@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::Failure;
 
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const FINGERPRINT_TIMEOUT: Duration = Duration::from_millis(1500);
 const FINGERPRINT_BODY_LIMIT: usize = 256 * 1024;
 

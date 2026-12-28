@@ -48,7 +48,7 @@ pub(crate) async fn get_memory(
     fetch(store, &scope, &request)
         .await
         .unwrap_or_else(|error| {
-            log::error!("get_memory failed: {}", class(&error));
+            tracing::error!(error_class = class(&error), "get_memory failed");
             refused("Internal server error".to_owned())
         })
 }

@@ -141,6 +141,31 @@ where
     run_adopting(form, runner, mount, native_tools, probes, None, None)
 }
 
+/// Serve with native external MCP ownership for an isolated harness. The daemon CLI cannot select
+/// this entry point; the daemon itself always uses the default pool policy. `native_tools` are
+/// compiled Native.
+#[cfg(any(unix, windows))]
+pub fn run_form_with_native_external_mcp<P, F>(
+    form: StartForm,
+    native_tools: &[ToolKey],
+    config: crate::mcp_client::PoolConfig,
+    probes: F,
+) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_adopting(
+        form,
+        RunnerMode::Rust,
+        GatewayMount::Native,
+        native_tools,
+        probes,
+        None,
+        Some(start::ServeFixture::NativeExternalMcp(config)),
+    )
+}
+
 /// Publishes a decided refusal on `supervisor` before any listener serves, and hands an
 /// admitted start's families on.
 #[cfg(any(unix, windows))]
@@ -348,6 +373,8 @@ mod native_templates;
 mod owned;
 #[cfg(any(unix, windows))]
 mod routed;
+#[cfg(unix)]
+mod service_recovery;
 mod speech;
 #[cfg(any(unix, windows))]
 mod start;

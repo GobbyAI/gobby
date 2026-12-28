@@ -175,9 +175,20 @@ def _seed_subscribers(db: Any, case: dict[str, Any], session_ids: dict[str, str]
 
     manager = CompletionSubscriberManager(db)
     for spec in case["seed"].get("subscribers", []):
-        manager.add_completion_subscriber(
-            _seeded_id(case, spec["run"]), session_ids[spec["session"]]
-        )
+        completion_id = _seeded_id(case, spec["run"])
+        session_id = session_ids[spec["session"]]
+        manager.add_completion_subscriber(completion_id, session_id)
+        assert session_id in manager.get_completion_subscribers(completion_id)
+
+
+def _completion_ids(case: dict[str, Any]) -> dict[str, str]:
+    return {
+        **_run_ids(case),
+        **{
+            spec["label"]: _seeded_id(case, spec["label"])
+            for spec in case["seed"].get("pipelines", [])
+        },
+    }
 
 
 def _seed_feedback_runs(db: Any, case: dict[str, Any]) -> None:
@@ -236,6 +247,9 @@ def _seed_pipelines(db: Any, case: dict[str, Any], now: datetime) -> None:
             """,
             (_seeded_id(case, spec["label"]), aged, aged, execution.id),
         )
+        seeded = manager.get_execution(_seeded_id(case, spec["label"]))
+        assert seeded is not None and seeded.status == ExecutionStatus(spec["status"])
+        assert seeded.created_at == aged and seeded.updated_at == aged
 
 
 def _seed_sessions(db: Any, case: dict[str, Any], now: datetime) -> dict[str, str]:
@@ -575,7 +589,7 @@ def _live_wake_labels(db: Any, case: dict[str, Any]) -> list[str]:
 def _notification_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
     """The completion notifications persisted to the seeded sessions, by session and run label,
     and whether each payload asks for a live wake."""
-    by_run = {run_id: label for label, run_id in _run_ids(case).items()}
+    by_run = {run_id: label for label, run_id in _completion_ids(case).items()}
     rows: list[dict[str, Any]] = []
     for label in sorted(_session_labels(case)):
         found = db.fetchall(
@@ -593,7 +607,9 @@ def _notification_rows(db: Any, case: dict[str, Any]) -> list[dict[str, Any]]:
             rows.append(
                 {
                     "session": label,
-                    "completion": by_run.get(str(metadata.get("run_id")), "unseeded"),
+                    "completion": by_run.get(
+                        str(metadata.get("completion_id") or metadata.get("run_id")), "unseeded"
+                    ),
                     "wake_requested": metadata.get("wake_requested") is True,
                 }
             )
@@ -634,7 +650,7 @@ def _subscriber_labels(db: Any, case: dict[str, Any]) -> list[dict[str, str]]:
     """The completion subscriber rows of the seeded runs, by run and session label."""
     by_session = {_external_id(case, label): label for label in _session_labels(case)}
     rows: list[dict[str, str]] = []
-    for label, run_id in sorted(_run_ids(case).items()):
+    for label, run_id in sorted(_completion_ids(case).items()):
         found = db.fetchall(
             """
             SELECT s.external_id FROM completion_subscribers c
@@ -897,11 +913,11 @@ def seed(db: Any, home: Path, case: dict[str, Any], leg: str) -> dict[str, Any]:
     _seed_messages(db, case, session_ids)
     _seed_pending_interactions(db, case, session_ids)
     _seed_coordination_waits(db, case, session_ids)
+    _seed_pipelines(db, case, now)
     _seed_subscribers(db, case, session_ids)
     _seed_feedback_runs(db, case)
     _seed_dream_runs(db, case)
     _seed_worktrees(db, home, case)
-    _seed_pipelines(db, case, now)
     _seed_envelopes(home, case, now, session_ids)
     (home / PARK_FILE).write_text(json.dumps(_park_directive(case)), encoding="utf-8")
     (home / FAKES_FILE).write_text(json.dumps(_fakes(case, session_ids)), encoding="utf-8")

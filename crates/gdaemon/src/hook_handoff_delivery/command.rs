@@ -1,8 +1,9 @@
 //! Submit a staged compact command within one terminal action hold.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use gobby_core::route_family::BoxFut;
+use gobby_sessions::handoff_dispatch::DeliveryClaim;
 use tokio::time::sleep;
 
 const RENEW_AFTER: Duration = Duration::from_secs(4);
@@ -30,19 +31,30 @@ pub enum Renewal {
 pub enum Submission {
     /// No command bytes were dispatched.
     Refused,
+    PreparationRefused(InterruptFailure),
     /// Command text or Enter may have reached the terminal. Await provider proof.
     Unconfirmed,
     /// Command dispatch returned success. The provider boundary is still required.
     Submitted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptFailure {
+    ObservationUnavailable,
+    Unconfirmed,
+}
+
 /// One held and verified terminal composer. Its guard releases on drop.
 /// These operations must check the same live binding and hold before a write.
 pub trait CompactComposer: Send + Sync {
+    fn bind_claim(&self, _claim: Arc<DeliveryClaim>) {}
     fn renew(&self) -> BoxFut<'_, Renewal>;
     fn has_exact_command<'a>(&'a self, command: &'a str) -> BoxFut<'a, bool>;
     /// Verify the live seat, settle or interrupt its turn, and save its ready baseline.
     fn prepare<'a>(&'a self, command: &'a str) -> BoxFut<'a, bool>;
+    fn preparation_failure(&self) -> Option<InterruptFailure> {
+        None
+    }
     /// Perform the single bounded blind wipe under the verified lease.
     fn wipe(&self) -> BoxFut<'_, bool>;
     /// Submit once. Any provider-specific confirmation write stays under this guard.
@@ -93,7 +105,9 @@ where
         prepared = prepare(&composer, command) => prepared,
     };
     let Some(enter_only) = enter_only else {
-        return Submission::Refused;
+        return composer
+            .preparation_failure()
+            .map_or(Submission::Refused, Submission::PreparationRefused);
     };
     let armed = tokio::select! {
         biased;

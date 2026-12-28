@@ -145,6 +145,9 @@ async fn call(
         "get_related_memories" => {
             return memory.dispatch_related_memories(context, arguments).await;
         }
+        "search_knowledge_graph" => {
+            return memory.dispatch_mem2_read(tool, context, arguments).await;
+        }
         // These take the whole verified context, not only the caller's project.
         "get_memory"
         | "review_task_memories"
@@ -156,7 +159,6 @@ async fn call(
                 .read_tool_fixture(tool, context.project_id.as_deref(), arguments)
                 .await
         }
-        // The other graph and index tools stay on Proxy until their handlers are connected.
         _ => None,
     };
     reply.ok_or_else(inactive)

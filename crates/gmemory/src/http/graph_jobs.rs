@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
-    extract::{Query, State},
+    Extension, Json, Router,
+    extract::Query,
     http::StatusCode,
-    middleware,
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -13,7 +12,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{GraphClearMode, Maintenance, jobs::Reservation, rebuild::GraphRun};
-use crate::{graph::prompts::PromptError, http::admission::admit_operator, store::StoreError};
+use crate::{graph::prompts::PromptError, mcp::surface::class, store::StoreError};
+
+const REBUILD: &str = "/api/memories/graph/rebuild";
+const CLEAR: &str = "/api/memories/graph/clear";
 
 #[derive(Deserialize)]
 struct RebuildQuery {
@@ -27,16 +29,18 @@ struct ClearQuery {
     project_id: Option<String>,
 }
 
-pub(super) fn router(service: Arc<Maintenance>) -> Router {
+pub(super) fn claims(path: &str) -> bool {
+    matches!(path, REBUILD | CLEAR)
+}
+
+pub(super) fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
-        .route("/api/memories/graph/rebuild", post(rebuild))
-        .route("/api/memories/graph/clear", post(clear))
-        .route_layer(middleware::from_fn(admit_operator))
-        .with_state(service)
+        .route(REBUILD, post(rebuild))
+        .route(CLEAR, post(clear))
 }
 
 async fn rebuild(
-    State(service): State<Arc<Maintenance>>,
+    Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<RebuildQuery>,
 ) -> Response {
     if let Some(running) = service.jobs.coalesced() {
@@ -63,8 +67,8 @@ async fn rebuild(
             )
                 .into_response();
         }
-        Err(error) => {
-            log::warn!("Knowledge graph prompt preflight failed: {error}");
+        Err(_) => {
+            tracing::warn!("Knowledge graph prompt preflight failed");
             return detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Knowledge graph prompt preflight failed",
@@ -102,7 +106,10 @@ async fn execute(
             Json(result).into_response()
         }
         Err(error) => {
-            log::warn!("Knowledge graph rebuild failed: {error}");
+            tracing::warn!(
+                error_class = class(&error),
+                "Knowledge graph rebuild failed"
+            );
             reservation.fail("Knowledge graph rebuild failed");
             detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -113,7 +120,7 @@ async fn execute(
 }
 
 async fn clear(
-    State(service): State<Arc<Maintenance>>,
+    Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ClearQuery>,
 ) -> Response {
     let project = match resolve_project(&service, query.project_id.as_deref()).await {
@@ -141,7 +148,7 @@ async fn clear(
             Json(report).into_response()
         }
         _ => {
-            log::warn!("Knowledge graph clear failed");
+            tracing::warn!("Knowledge graph clear failed");
             detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Knowledge graph clear failed",
@@ -163,7 +170,10 @@ async fn resolve_project(
             Err(Box::new(detail(StatusCode::NOT_FOUND, "Project not found")))
         }
         Err(error) => {
-            log::warn!("Knowledge graph project lookup failed: {error}");
+            tracing::warn!(
+                error_class = class(&error),
+                "Knowledge graph project lookup failed"
+            );
             Err(Box::new(detail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Project lookup failed",

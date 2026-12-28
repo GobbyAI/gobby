@@ -197,7 +197,7 @@ impl NightlyStore for HubStore {
             .log
             .record_nightly_repair(run_id, project_id, root, duration, result)
         {
-            log::warn!("Nightly repair maintenance record could not be written: {error}");
+            tracing::warn!("Nightly repair maintenance record could not be written: {error}");
         }
     }
 }

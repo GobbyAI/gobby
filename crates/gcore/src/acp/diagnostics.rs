@@ -128,22 +128,6 @@ pub(crate) fn compact_stderr<S: AsRef<str>>(bytes: &[u8], credentials: &[S]) -> 
     let tail: String = joined.chars().skip(count - COMPACT_STDERR_TAIL).collect();
     Some(format!("...{tail}"))
 }
-
-pub(crate) fn initialize_diagnostic<S: AsRef<str>>(
-    provider: &str,
-    display: &str,
-    purpose: &str,
-    reply: &Value,
-    credentials: &[S],
-) -> Value {
-    serde_json::json!({
-        "provider": provider,
-        "provider_display": display,
-        "purpose": purpose,
-        "payload": redact_json(reply, credentials),
-    })
-}
-
 #[test]
 fn diagnostic_excerpt_lengths_stay_bounded_after_redaction() {
     let credential = "synthetic-prefix".repeat(6) + "synthetic-suffix";

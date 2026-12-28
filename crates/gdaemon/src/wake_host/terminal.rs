@@ -411,7 +411,7 @@ impl WakeGuard<'_, '_> {
                     )
                     && terminal.unresolved_writes.get(self.action_key).is_some()
             }
-            VerifiedWrite::Drain => false,
+            VerifiedWrite::Drain | VerifiedWrite::Control => false,
         };
         if !proven {
             return Err("composer_unconfirmed");

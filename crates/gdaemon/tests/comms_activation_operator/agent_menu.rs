@@ -408,6 +408,82 @@ async fn a_command_or_choice_from_a_lost_lease_does_nothing() -> Result<()> {
     Ok(())
 }
 
+/// A page press is held at the seats' names, its last read before the edit, while the stored
+/// channel or the lease changes. The active adapter stays the same throughout.
+#[tokio::test]
+async fn a_menu_is_rewritten_only_on_its_stored_channel_and_lease() -> Result<()> {
+    for case in [
+        "unchanged",
+        "removed",
+        "disabled",
+        "another id",
+        "superseded",
+        "revoked",
+        "marked",
+    ] {
+        let native = Native::new().await?;
+        let current = native.named_seat("alpha-seat").await?;
+        let channel = native.saved_channel("menu-binding", current).await?;
+        native.lease(1).await?;
+        native.start(&channel).await?;
+        let update = native.page_press(&channel, json!(0)).await?;
+        let sent = native.sends().len();
+
+        let id = channel.id;
+        let change = match case {
+            "removed" => format!("DELETE FROM comms_channels WHERE id = '{id}'"),
+            "disabled" => format!("UPDATE comms_channels SET enabled = false WHERE id = '{id}'"),
+            "another id" => format!(
+                "UPDATE comms_channels SET name = 'menu-binding-retired' WHERE id = '{id}'; \
+                 INSERT INTO comms_channels (id, channel_type, name, enabled, config_json) \
+                 SELECT '{}', channel_type, 'menu-binding', true, config_json \
+                 FROM comms_channels WHERE id = '{id}'",
+                Uuid::new_v4()
+            ),
+            _ => String::new(),
+        };
+        let pool = &native.rig.pool;
+        let inbound = native.rig.activation.inbound();
+        let drains = inbound.binding_lock(id).await;
+        let mut locker = pool.get().await?;
+        let holder = backend_pid(&locker).await?;
+        let tx = locker.transaction().await?;
+        tx.batch_execute("LOCK TABLE session_variables IN ACCESS EXCLUSIVE MODE")
+            .await?;
+        let changing = async {
+            wait_until_blocks(&native.rig, holder).await?;
+            tx.batch_execute(&change).await?;
+            match case {
+                "superseded" => native.lease(2).await?,
+                "revoked" => pool.revoke_fence(),
+                "marked" => pool.capture_fence().write_fence_for(pool)?.mark_lost(),
+                _ => {}
+            }
+            tx.commit().await?;
+            drop(drains);
+            Ok::<_, anyhow::Error>(())
+        };
+        let held = deliver_telegram_update(&native.rig, &channel, &update);
+        let (delivered, changed) =
+            tokio::time::timeout(WAIT, async { tokio::join!(held, changing) })
+                .await
+                .with_context(|| case.to_owned())?;
+        changed.with_context(|| case.to_owned())?;
+
+        let edits = native.edits();
+        if case == "unchanged" {
+            delivered?;
+            assert_eq!(edits.len(), 1, "{edits:?}");
+        } else {
+            // The press may fail once its channel or lease is gone.
+            assert!(edits.is_empty(), "{case}: {edits:?}");
+        }
+        assert_eq!(native.sends().len(), sent, "{case}: {:?}", native.sends());
+        native.rig.activation.runtime().stop().await;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_group_gets_neither_menu_nor_labels() -> Result<()> {
     let native = Native::new().await?;

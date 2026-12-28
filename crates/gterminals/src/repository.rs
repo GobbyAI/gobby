@@ -175,6 +175,17 @@ pub async fn promote_live_in(
         == 1)
 }
 
+/// Locks an agent run. Run writers lock the run before its terminal, so whoever settles a
+/// terminal together with its run takes this lock first.
+pub(crate) async fn lock_run(tx: &Transaction<'_>, run: Uuid) -> Result<(), RepositoryError> {
+    tx.query_opt(
+        "SELECT 1 FROM agent_runs WHERE id=$1::text::uuid FOR UPDATE",
+        &[&run.to_string()],
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn get_for_update(
     tx: &Transaction<'_>,
     id: Uuid,

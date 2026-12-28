@@ -38,6 +38,9 @@ use tokio::time::Instant;
 use crate::front_door::admission::cookie::token_hash;
 use crate::front_door::internal_call::VerifiedCredential;
 
+mod native;
+use native::Origin;
+
 /// How much of a relayed `initialize` answer the tee reads for its result.
 pub const HANDSHAKE_LIMIT: usize = 64 * 1024;
 
@@ -131,14 +134,14 @@ fn published(receiver: &watch::Receiver<BackendStatus>) -> bool {
 /// The backend status watch as seen before a relayed `initialize` was forwarded.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
-    backend: watch::Receiver<BackendStatus>,
+    backend: Option<watch::Receiver<BackendStatus>>,
 }
 
 impl Snapshot {
     /// Whether the backend status was published since the snapshot was taken. A closed
     /// channel counts as changed.
     pub fn has_changed(&self) -> bool {
-        published(&self.backend)
+        self.backend.as_ref().is_none_or(published)
     }
 }
 
@@ -170,7 +173,7 @@ pub struct Ticket {
     session_id: String,
     incarnation: u64,
     state_version: u64,
-    backend: watch::Receiver<BackendStatus>,
+    backend: Option<watch::Receiver<BackendStatus>>,
 }
 
 impl Ticket {
@@ -188,7 +191,7 @@ impl Ticket {
 
     /// Whether the backend status was published since the probe.
     pub fn backend_changed(&self) -> bool {
-        published(&self.backend)
+        self.backend.as_ref().is_some_and(published)
     }
 }
 
@@ -334,7 +337,7 @@ pub struct PendingInitialize {
 struct Entry {
     incarnation: u64,
     owner: OwnerKey,
-    snapshot: watch::Receiver<BackendStatus>,
+    origin: Origin,
     state: EntryState,
     state_version: u64,
     last_request: Instant,
@@ -345,17 +348,19 @@ struct Entry {
 impl Entry {
     /// Open, and no backend publish since its snapshot.
     fn servable(&self) -> bool {
-        self.state == EntryState::Open && !published(&self.snapshot)
+        self.state == EntryState::Open
+            && self.origin.proxy_snapshot().is_some_and(|s| !published(s))
     }
 
     /// No backend publish since its snapshot, and not idle past [`IDLE_EXPIRY`].
     fn alive(&self, now: Instant) -> bool {
-        if published(&self.snapshot) {
-            return false;
+        let fresh = now.saturating_duration_since(self.last_request) < IDLE_EXPIRY;
+        match self.origin.proxy_snapshot() {
+            Some(snapshot) => {
+                !published(snapshot) && (fresh || self.in_flight > 0 || self.open_streams > 0)
+            }
+            None => fresh,
         }
-        self.in_flight > 0
-            || self.open_streams > 0
-            || now.saturating_duration_since(self.last_request) < IDLE_EXPIRY
     }
 
     fn view(&self) -> EntryView {
@@ -374,6 +379,7 @@ impl Entry {
 #[derive(Default)]
 struct Inner {
     entries: HashMap<String, Entry>,
+    native_stopped: bool,
     incarnations: u64,
     tokens: u64,
 }
@@ -393,7 +399,7 @@ impl Inner {
             .ok_or(Stale)?;
         let fresh = entry.state == EntryState::Open
             && entry.state_version == ticket.state_version
-            && !published(&ticket.backend);
+            && !ticket.backend_changed();
         if fresh { Ok(entry) } else { Err(Stale) }
     }
 }
@@ -404,8 +410,8 @@ fn lock(shared: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 
 /// The gateway's session table.
 pub struct SessionTable {
-    backend: watch::Receiver<BackendStatus>,
-    internal: Arc<dyn InternalCall>,
+    backend: Option<watch::Receiver<BackendStatus>>,
+    internal: Option<Arc<dyn InternalCall>>,
     barrier: Option<Arc<dyn EffectBarrier>>,
     shared: Arc<Mutex<Inner>>,
     probes: AtomicU64,
@@ -420,8 +426,8 @@ impl SessionTable {
         barrier: Option<Arc<dyn EffectBarrier>>,
     ) -> Self {
         Self {
-            backend,
-            internal,
+            backend: Some(backend),
+            internal: Some(internal),
             barrier,
             shared: Arc::default(),
             probes: AtomicU64::new(0),
@@ -432,7 +438,9 @@ impl SessionTable {
     /// forwarded.
     pub fn snapshot(&self) -> Snapshot {
         let mut backend = self.backend.clone();
-        backend.borrow_and_update();
+        if let Some(backend) = &mut backend {
+            backend.borrow_and_update();
+        }
         Snapshot { backend }
     }
 
@@ -448,7 +456,7 @@ impl SessionTable {
         let entry = Entry {
             incarnation,
             owner,
-            snapshot: snapshot.backend.clone(),
+            origin: Origin::Proxy(snapshot.backend.clone()?),
             state: EntryState::Open,
             state_version: 0,
             last_request: Instant::now(),
@@ -492,12 +500,17 @@ impl SessionTable {
         let ticket = {
             let inner = lock(&self.shared);
             match inner.entries.get(session_id) {
-                Some(entry) if entry.servable() && entry.owner == owner => Ticket {
-                    session_id: session_id.to_owned(),
-                    incarnation: entry.incarnation,
-                    state_version: entry.state_version,
-                    backend: entry.snapshot.clone(),
-                },
+                Some(entry) if entry.servable() && entry.owner == owner => {
+                    let Some(backend) = entry.origin.proxy_snapshot() else {
+                        return ProbeOutcome::Relay;
+                    };
+                    Ticket {
+                        session_id: session_id.to_owned(),
+                        incarnation: entry.incarnation,
+                        state_version: entry.state_version,
+                        backend: Some(backend.clone()),
+                    }
+                }
                 _ => return ProbeOutcome::Relay,
             }
         };
@@ -507,7 +520,12 @@ impl SessionTable {
             return ProbeOutcome::Relay;
         };
         let answer = tokio::time::timeout(PROBE_DEADLINE, async {
-            let response = self.internal.forward(inbound, outbound).await.ok()?;
+            let response = self
+                .internal
+                .as_ref()?
+                .forward(inbound, outbound)
+                .await
+                .ok()?;
             Some(judge_ping(response, &id).await)
         })
         .await;
@@ -525,8 +543,8 @@ impl SessionTable {
 
     /// The internal caller the table probes through, which every other gateway-originated
     /// request to Python's `/mcp` uses too.
-    pub(crate) fn internal(&self) -> &Arc<dyn InternalCall> {
-        &self.internal
+    pub(crate) fn internal(&self) -> Option<&dyn InternalCall> {
+        self.internal.as_deref()
     }
 
     /// The fence before the policy pass.
@@ -564,7 +582,7 @@ impl SessionTable {
         let entry = inner
             .entries
             .get_mut(session_id)
-            .filter(|entry| entry.owner == *owner)?;
+            .filter(|entry| entry.origin.proxy_snapshot().is_some() && entry.owner == *owner)?;
         let token = DeleteToken {
             incarnation: entry.incarnation,
             token,
@@ -633,29 +651,6 @@ impl SessionTable {
         let before = inner.entries.len();
         inner.entries.retain(|_, entry| entry.alive(now));
         before - inner.entries.len()
-    }
-
-    /// The cleanup task: removes dead entries on every backend status publish, and idle
-    /// ones every [`SWEEP_INTERVAL`]. The fence never depends on it having run.
-    pub fn cleanup(self: Arc<Self>) -> BoxFut<'static, ()> {
-        // Not marked seen: a publish before the task first runs still wakes it.
-        let mut backend = self.backend.clone();
-        Box::pin(async move {
-            let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                self.sweep();
-                tokio::select! {
-                    changed = backend.changed() => {
-                        if changed.is_err() {
-                            self.sweep();
-                            return;
-                        }
-                    }
-                    _ = ticks.tick() => {}
-                }
-            }
-        })
     }
 
     /// Streams a relayed `initialize` answer to the client unchanged, publishing an entry

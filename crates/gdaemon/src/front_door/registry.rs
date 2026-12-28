@@ -67,6 +67,8 @@ static ATTENTION: MountedAttention<FrontDoorState> =
 static OBS_FEEDBACK: FeedbackFamily<FrontDoorState> =
     FeedbackFamily::new(|state| state.context.as_ref());
 static PIPELINES: workflow_reload::WorkflowReloadFamily = workflow_reload::WorkflowReloadFamily;
+static TASKS: gobby_tasks::family::TasksFamily =
+    gobby_tasks::family::TasksFamily::production(gobby_tasks::family::TasksActivation::Close);
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
@@ -96,12 +98,14 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &SKILLS,
     &SOURCE_CONTROL,
     &StartupProgressFamily,
+    &TASKS,
     &TEMPLATES,
     &TerminalFamily,
     &UI,
     &VOICE,
     &WebhooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &crate::mcp::bridge::MCP_BRIDGE,
+    &crate::mcp::operations::MCP_OPERATIONS,
     &crate::mcp::registry::management::MCP_REGISTRY,
 ];
 

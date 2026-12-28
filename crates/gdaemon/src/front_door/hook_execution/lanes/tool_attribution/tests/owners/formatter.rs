@@ -317,6 +317,11 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
 
 #[tokio::test]
 async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> anyhow::Result<()> {
+    // The warnings say why an edit lost its task.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .try_init();
     let mut failures = Vec::new();
     for (case, suffix) in [
         ("formatter", ""),

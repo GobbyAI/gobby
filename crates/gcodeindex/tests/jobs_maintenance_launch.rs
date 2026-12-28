@@ -536,13 +536,12 @@ fn a_release_failure_in_a_pass_is_logged_and_does_not_end_it() {
 
     let logged = LOG.0.lock().unwrap().clone();
     for id in [ACTIVE, TARGET] {
-        let count = logged
-            .iter()
-            .filter(|line| line.contains(id) && line.contains(REVOKE_FAILED))
-            .count();
+        let expected = format!("Maintenance reindex launch lease could not be revoked for {id}");
+        let count = logged.iter().filter(|line| **line == expected).count();
         assert_eq!(count, 1, "{id}: {logged:?}");
     }
     for line in &logged {
+        assert!(!line.contains(REVOKE_FAILED), "{line}");
         assert!(!line.contains(SECRET), "{line}");
         assert!(!line.contains("launch-secret"), "{line}");
     }

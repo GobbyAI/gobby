@@ -56,7 +56,7 @@ pub(super) fn render(paths: &ResolvedPaths, home: &Path) -> Value {
             "denyRead": paths.deny_read_paths,
             "allowRead": paths.read_paths,
             "allowWrite": paths.write_paths,
-            "denyWrite": effective_deny_write(&paths.write_paths, &paths.deny_write_paths, home),
+            "denyWrite": effective_deny_write(paths, home),
             "allowGitConfig": false,
         },
         "allowPty": true,
@@ -77,7 +77,7 @@ pub(super) fn render(paths: &ResolvedPaths, home: &Path) -> Value {
 
 /// `_effective_deny_write`: keep only the write denies that share a subtree with a grant.
 /// Writes outside every grant are already denied, and seatbelt compiles each entry.
-fn effective_deny_write(allow_write: &[String], deny_write: &[String], home: &Path) -> Vec<String> {
+fn effective_deny_write(paths: &ResolvedPaths, home: &Path) -> Vec<Value> {
     let defaults: Vec<String> = SRT_DEFAULT_WRITE_PATHS
         .iter()
         .map(|path| text(&expand_user(path, home)))
@@ -90,18 +90,26 @@ fn effective_deny_write(allow_write: &[String], deny_write: &[String], home: &Pa
     let grants: Vec<String> = defaults
         .iter()
         .chain(&real)
-        .chain(allow_write)
+        .chain(&paths.write_paths)
         .map(|path| subtree_prefix(path))
         .collect();
-    deny_write
+    let overlaps_grant = |prefix: &str| {
+        grants
+            .iter()
+            .any(|grant| prefix.starts_with(grant) || grant.starts_with(prefix))
+    };
+    paths
+        .deny_write_paths
         .iter()
-        .filter(|deny| {
-            let prefix = subtree_prefix(deny);
-            grants
+        .filter(|deny| overlaps_grant(&subtree_prefix(deny)))
+        .map(|path| json!(path))
+        .chain(
+            paths
+                .literal_deny_write_paths
                 .iter()
-                .any(|grant| prefix.starts_with(grant) || grant.starts_with(&prefix))
-        })
-        .cloned()
+                .filter(|deny| overlaps_grant(&format!("{}/", deny.trim_end_matches('/'))))
+                .map(|path| json!({ "path": path, "literal": true })),
+        )
         .collect()
 }
 

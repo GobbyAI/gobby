@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 mod front_door;
 mod lease_heartbeat;
+pub mod private;
 pub(crate) mod run_mode;
 mod yaml;
 

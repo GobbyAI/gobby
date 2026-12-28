@@ -216,7 +216,10 @@ impl Maintenance {
         match result {
             Ok(result) => json!({"success": true, "result": result}),
             Err(error) => {
-                log::warn!("Knowledge graph densification failed: {error}");
+                tracing::warn!(
+                    error_class = crate::mcp::surface::class(&error),
+                    "Knowledge graph densification failed"
+                );
                 json!({"success": false, "error": "Knowledge graph densify failed"})
             }
         }
@@ -548,7 +551,7 @@ impl Maintenance {
             if let Some(qdrant) = qdrant {
                 let links = find_links(&qdrant, &collection, threshold, &update.vectors);
                 if write_links(client, update.scope, &links).is_err() {
-                    log::warn!("Could not write graph code links");
+                    tracing::warn!("Could not write graph code links");
                 }
             }
             Ok(Outcome {
@@ -788,7 +791,10 @@ async fn settle(
         Err(
             error @ StoreError::Transaction(gobby_core::postgres_pool::TransactionError::Server(_)),
         ) if !outcome.status.completed() && !session.client().is_closed() => {
-            log::warn!("Failed to persist graph retry state: {error}");
+            tracing::warn!(
+                error_class = crate::mcp::surface::class(&error),
+                "Failed to persist graph retry state: database operation failed"
+            );
             outcome
                 .errors
                 .push("Failed to persist graph retry state: database operation failed".to_owned());
@@ -857,7 +863,7 @@ impl Progress {
                 "status": outcome.status.key(), "errors": outcome.errors}));
         }
         if self.done.is_multiple_of(50) || self.done == self.total {
-            log::info!("KG extraction progress: {}/{}", self.done, self.total);
+            tracing::info!(target: "gobby.memory", "KG extraction progress: {}/{}", self.done, self.total);
         }
     }
 

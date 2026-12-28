@@ -41,6 +41,10 @@ pub trait HostPorts: Send + Sync {
     ) -> BoxFut<'a, Result<bool, String>>;
     /// Persist Clear after teardown. `Ok(false)` means the target row is ineligible.
     fn clear<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>>;
+    /// Expire the resolved chat after teardown while retaining stored history.
+    fn expire<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
+    }
     /// Store only the approved key in one transaction. Dropping before commit
     /// leaves no write; dropping during commit leaves its outcome uncertain.
     fn persist_approval<'a>(
@@ -49,6 +53,10 @@ pub trait HostPorts: Send + Sync {
         key: &'a str,
     ) -> BoxFut<'a, Result<(), String>>;
     fn global_rules(&self) -> Option<Value>;
-    fn set_context_route(&self, target: &TurnIdentity, model: &str);
+    fn set_context_route<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>>;
     fn plan_timed_out<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>>;
 }

@@ -7,6 +7,7 @@ mod dispatch;
 #[cfg(unix)]
 mod isolation;
 mod launch_prompt;
+mod model;
 mod preflight;
 #[cfg(unix)]
 pub(crate) mod production;
@@ -40,6 +41,7 @@ use uuid::Uuid;
 
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
 use crate::node_commands::{SpawnMode, SpawnPayload};
+use crate::nodes::agents::commands::PREPARE_TIMEOUT;
 use crate::wake_host::{LaunchPromptDelivery, NativeAttentionHost, PROMPT_WINDOW};
 
 use self::admission::{Attempt, Reservation};
@@ -83,6 +85,11 @@ pub trait SpawnIo: Send + Sync {
     fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>>;
 
     fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>>;
+
+    /// Collect the provider's model catalog again. Returns whether a collection ran.
+    fn recollect_capabilities<'a>(&'a self, _provider: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 pub struct LaunchPlan {
@@ -278,9 +285,7 @@ impl SpawnHost {
         if !self.io.node_connected(selection.machine) {
             return Some(routed_refusal("node_offline", "Launch node is offline"));
         }
-        if (!args.prompt.is_empty() || selection.execution_mode(args) == "interactive")
-            && !self.io.node_private_prompt_supported(selection.machine)
-        {
+        if !self.io.node_private_prompt_supported(selection.machine) {
             return Some(routed_refusal(
                 "remote_prompt_transport_unavailable",
                 "Launch node has not proved private prompt transport support",
@@ -312,6 +317,11 @@ impl SpawnHost {
         if !self.authorized().await {
             return Err(SpawnError::Unavailable);
         }
+        // A resumed launch takes its stored provider and model through this check too.
+        let budget = match self.check_model(&selection).await? {
+            Ok(spent) => PREPARE_TIMEOUT.saturating_sub(spent),
+            Err(refusal) => return Ok(refusal),
+        };
         let Some(credential_roots) = self.io.credential_authority_roots().await else {
             return Ok(routed_refusal(
                 "sandbox_required",
@@ -422,6 +432,7 @@ impl SpawnHost {
                     || current.machine != selection.machine
                     || current.project != selection.project
                     || current.provider != selection.provider
+                    || current.model != selection.model
                     || current.root != selection.root
                     || current.depth != selection.depth
                     || current.checkout != selection.checkout
@@ -439,7 +450,6 @@ impl SpawnHost {
                         "Spawn authority or checkout changed during admission",
                     )));
                 }
-                selection.model = current.model;
                 selection.effort = current.effort;
                 selection.body = current.body;
                 selection.resume = current.resume;
@@ -534,8 +544,7 @@ impl SpawnHost {
                 &selection.root,
             );
         }
-        payload.prompt_transport = (!payload.prompt.is_empty())
-            .then_some(crate::node_commands::PromptTransport::PrivateV1);
+        payload.prompt_transport = Some(crate::node_commands::PromptTransport::PrivateV1);
         let run = id.run_id;
         let terminal = id.terminal_id;
         let wait_for_prompt = !remote && launch_prompt_source(&payload).is_some();
@@ -554,7 +563,7 @@ impl SpawnHost {
             work.spawn(FenceCapture::carry(async move {
                 tokio::select! {
                     _ = stop.wait_for(|stopping| *stopping) => {}
-                    () = host.execute(attempt, payload, args, response) => {}
+                    () = host.execute(attempt, payload, args, budget, response) => {}
                 }
             }));
         }
@@ -647,6 +656,7 @@ impl SpawnHost {
         attempt: Attempt,
         payload: SpawnPayload,
         args: SpawnArgs,
+        budget: Duration,
         response: tokio::sync::oneshot::Sender<RemoteAnswer>,
     ) {
         let clean_isolation = args.cleanup_isolation_on_failure;
@@ -669,7 +679,7 @@ impl SpawnHost {
         } else {
             None
         };
-        match dispatch::run(self, &attempt, payload, launch.as_mut()).await {
+        match dispatch::run(self, &attempt, payload, budget, launch.as_mut()).await {
             LaunchOutcome::HubReply(reply) if reply.success => {
                 let id = &attempt.identity;
                 let receipt_terminal = reply.terminal_id.as_deref().and_then(|id| id.parse().ok());

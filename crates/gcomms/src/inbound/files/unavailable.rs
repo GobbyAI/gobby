@@ -55,4 +55,8 @@ impl AdmittedFile {
     pub fn read(self, _: u64) -> Result<Vec<u8>, AttachmentError> {
         Err(AttachmentError::Refused)
     }
+
+    pub fn read_named(self, _: &Path, _: u64) -> Result<Vec<u8>, AttachmentError> {
+        Err(AttachmentError::Refused)
+    }
 }

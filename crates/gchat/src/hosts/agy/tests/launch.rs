@@ -300,7 +300,13 @@ impl HostPorts for FixturePorts {
         None
     }
 
-    fn set_context_route(&self, _target: &TurnIdentity, _model: &str) {}
+    fn set_context_route<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn plan_timed_out<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async { Err("unexpected fixture plan timeout".into()) })

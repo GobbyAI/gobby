@@ -20,6 +20,8 @@ use crate::state::TerminalRouteSlot;
 #[cfg(unix)]
 pub(super) mod foreground;
 #[cfg(unix)]
+mod host_effects;
+#[cfg(unix)]
 pub(super) mod input;
 
 pub(crate) struct NativeTargetGate {
@@ -64,7 +66,7 @@ impl NativeTargetGate {
         ComposerReleasePort(self.clone())
     }
 
-    fn route(&self) -> Option<Arc<Route>> {
+    pub(crate) fn route(&self) -> Option<Arc<Route>> {
         self.routes.read().ok()?.clone()
     }
 
@@ -81,7 +83,7 @@ impl NativeTargetGate {
     }
 }
 
-pub(super) fn same_binding(before: &Terminal, after: &Terminal) -> bool {
+pub(crate) fn same_binding(before: &Terminal, after: &Terminal) -> bool {
     before.id == after.id
         && before.session_id == after.session_id
         && before.project_id == after.project_id
@@ -236,6 +238,16 @@ struct CallerBinding {
 struct LockedBinding {
     context: Option<Value>,
     caller: Option<CallerBinding>,
+}
+
+pub(crate) async fn lock_hook_binding(
+    tx: &Transaction<'_>,
+    target: Uuid,
+    bound: &Terminal,
+) -> Result<bool, repository::RepositoryError> {
+    lock_binding(tx, target, None, bound)
+        .await
+        .map(|result| result.is_ok())
 }
 
 /// Take sorted session locks, then the terminal row. Ledger and dispatch callers

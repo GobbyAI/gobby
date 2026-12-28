@@ -16,8 +16,9 @@ use gobby_tasks::close::envelope::ForeignClosePaths;
 use gobby_tasks::closure::ClosureEvaluator;
 use gobby_tasks::landing::{LandCandidateServices, LandedIndex, LandingMessages, MessageNotStored};
 use gobby_tasks::mcp::{
-    CloseCandidateServices, Fragment, attestation_fragment, close_candidate_fragments,
+    CloseCandidateServices, Fragment, attestation_fragment, close_candidate_fragments_with_probe,
     commit_link_candidate_fragments, land_commit_candidate_fragments,
+    landing_freeze_candidate_fragments,
 };
 use gobby_workflows::engine::FactReads;
 use gobby_workflows::seams::admission::DefinitionAdmission;
@@ -25,6 +26,12 @@ use uuid::Uuid;
 
 use crate::front_door::hook_execution::UnboundCheckoutBackend;
 use crate::hook_fact_reads::HookFactReads;
+use crate::lifecycle::worker_ops::WorkerOps;
+use crate::task_checkout_probe::GitCheckoutProbe;
+
+mod landed_index;
+
+use landed_index::WorkerLandedIndex;
 
 struct LocalOwnership {
     pool: Arc<Pool>,
@@ -82,7 +89,12 @@ pub fn fragments(
         pool: Arc::clone(&pool),
         machine,
     });
-    let mut fragments = close_candidate_fragments(
+    let probe = Arc::new(GitCheckoutProbe::new(
+        Arc::clone(&pool),
+        DaemonGit::new(),
+        machine,
+    ));
+    let mut fragments = close_candidate_fragments_with_probe(
         Arc::clone(&pool),
         CloseCandidateServices {
             machine,
@@ -91,6 +103,7 @@ pub fn fragments(
             admission: Arc::new(DefinitionAdmission),
             publisher,
         },
+        Some(probe),
     );
     fragments.extend(commit_link_candidate_fragments(
         Arc::clone(&pool),
@@ -126,7 +139,40 @@ pub fn landing_fragments(
     )
 }
 
-/// Mailbox binding for the dormant landing candidate.
+/// Bind the close and landing slots to the same production policy and frame publisher.
+pub(crate) fn production_fragments(
+    pool: Arc<Pool>,
+    machine: Uuid,
+    config: tokio::sync::watch::Receiver<ConfigEpoch>,
+    evaluator: Arc<dyn ClosureEvaluator>,
+    publisher: Arc<dyn FramePublisher>,
+    worker: WorkerOps,
+) -> Vec<Fragment> {
+    let git = Arc::new(DaemonGit::new());
+    let mut tools = fragments(
+        Arc::clone(&pool),
+        machine,
+        Arc::clone(&evaluator),
+        Some(Arc::clone(&publisher)),
+    );
+    tools.extend(landing_freeze_candidate_fragments(
+        Arc::clone(&pool),
+        Arc::clone(&git),
+        machine.to_string(),
+    ));
+    tools.extend(landing_fragments(
+        pool,
+        machine,
+        git,
+        config,
+        evaluator,
+        Arc::new(WorkerLandedIndex(worker)),
+        Some(publisher),
+    ));
+    tools
+}
+
+/// Mailbox binding for the landing candidate.
 pub struct LandingMailbox(Arc<Pool>);
 
 impl LandingMailbox {

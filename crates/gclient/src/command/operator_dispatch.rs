@@ -14,14 +14,21 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::comms::Console;
+use super::feedback;
 use super::gdaemon_exec::Gdaemon;
+use super::observations;
 use super::operator::{projects, tasks, OperatorClient, OperatorOutput};
+use super::plans;
 use super::rollback::python_repr;
 use super::{
     comms, config, cron, cutover, datastores, health, hooks, hub_backup, lease, mcp_proxy, memory,
     pack, postgres, postgres_admin, postgres_backup, qdrant, restart, rollback, rules, schema,
     service, sessions, skills, start, status, stop, CommandError,
 };
+
+#[cfg(test)]
+#[path = "../../tests/plans_verb.rs"]
+mod plans_tests;
 
 /// The program name that reads operator verbs.
 const OPERATOR_PROGRAM: &str = "gobby";
@@ -139,9 +146,11 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "config" => config::run(rest, context).await,
         "cutover" => cutover::run(rest, context).await,
         "datastores" => datastores::run(rest, context).await,
+        "feedback" => feedback::run(rest, context).await,
         "health" => health::run(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
         "lease" => lease::run(rest, context).await,
+        "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
         // Three modules answer for this group, so that each has one owner. `postgres` owns the
         // group's own help and usage errors.
@@ -165,9 +174,11 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "start" => start::run(rest, context).await,
         "status" => status::run(rest, context).await,
         "stop" => stop::run(rest, context).await,
+        "tokens" => super::tokens::run(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
-        "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "projects" | "rules" | "sessions"
-        | "skills" | "tasks" => match context.client() {
+        "variables" => super::variables::run(rest, context).await,
+        "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "plans" | "projects" | "rules"
+        | "sessions" | "skills" | "tasks" => match context.client() {
             Ok(client) => run_with_client(verb, rest, context, &client).await,
             Err(error) => OperatorOutput::from_error(error),
         },
@@ -194,6 +205,7 @@ async fn run_with_client(
         "hooks" => hooks::run(arguments, cwd, client).await,
         "mcp-proxy" => mcp_proxy::run(arguments, cwd, client).await,
         "memory" => memory::run(arguments, cwd, client).await,
+        "plans" => plans::run(arguments, cwd, client).await,
         "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,
         "rules" => rules::run(arguments, cwd, client).await,
         "sessions" => sessions::run(arguments, cwd, client).await,

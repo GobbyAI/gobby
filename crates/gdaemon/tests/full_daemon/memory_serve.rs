@@ -13,6 +13,9 @@ use crate::common::gw2_harness::{
 use crate::mcp_gw2_agent::{CALL_PATH, assert_blocked, post};
 use crate::mcp_gw2_harness::create_rule;
 
+#[path = "memory_serve/read_tools.rs"]
+mod read_tools;
+
 const STATS: &str = "memory_stats";
 const RECORDS: &str = "gobby-memory";
 const REVIEW: &str = "gobby-review-learning";
@@ -430,6 +433,30 @@ fn compiled_proxy_memory_tool_still_reaches_the_worker() {
     let (status, stats) = tool(&daemon, RECORDS, STATS, json!({}));
     assert_eq!(status, 200, "{stats}");
     assert!(ran_in_python(&daemon, RECORDS, STATS));
+
+    let owner = daemon.agent_session(SEED_PROJECT_ID);
+    let headers = owner.headers();
+    let memory_id = uuid::Uuid::new_v4().to_string();
+    for (name, arguments) in [
+        (
+            "get_memory",
+            json!({"memory_id": memory_id, "session_id": owner.session_id}),
+        ),
+        ("get_related_memories", json!({"memory_id": memory_id})),
+        ("search_knowledge_graph", json!({"query": "fixture entity"})),
+    ] {
+        let (status, result) = post(
+            &daemon,
+            CALL_PATH,
+            &headers,
+            &json!({"server_name": RECORDS, "tool_name": name, "arguments": arguments}),
+        );
+        assert_eq!(status, 200, "{name}: {result}");
+        assert!(
+            ran_in_python(&daemon, RECORDS, name),
+            "{name} did not reach the worker: {result}"
+        );
+    }
     daemon.teardown();
 }
 

@@ -4,20 +4,21 @@ use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
 use gobby_core::{
     ai::embeddings::embed_batch,
-    config::EmbeddingConfig,
+    config::{EmbeddingConfig, QdrantConfig},
     embedding_generation::{CollectionRebuildSeam, EmbeddingGenerationError as Error},
     loopback::dial_localhost_as_loopback,
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool, TransactionError},
     project::GLOBAL_PROJECT_ID,
     project_fence::{ProjectFenceError, ProjectWriteFence},
     qdrant::{self, DEFAULT_UPSERT_BATCH_SIZE, UpsertRequest},
     route_family::BoxFut,
 };
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
-use super::production::LegacyWriteGuard;
+use super::{production::LegacyWriteGuard, switch::SwitchPointWrites};
 use crate::mcp::intercept::NativeTools;
 
 const CACHE_ROWS: &str = "SELECT tools.id, tools.name, tools.description, tools.input_schema,
@@ -31,7 +32,7 @@ const CACHE_ROWS: &str = "SELECT tools.id, tools.name, tools.description, tools.
 pub(super) struct ToolCollectionRebuild {
     pool: Arc<Pool>,
     catalog: Arc<NativeTools>,
-    guard: LegacyWriteGuard,
+    guard: ToolWriteGuard,
     dimension: u32,
 }
 
@@ -45,7 +46,21 @@ impl ToolCollectionRebuild {
         Self {
             pool,
             catalog,
-            guard,
+            guard: ToolWriteGuard::Legacy(guard),
+            dimension,
+        }
+    }
+
+    pub(super) fn for_switch(
+        pool: Arc<Pool>,
+        catalog: Arc<NativeTools>,
+        guard: SwitchPointWrites,
+        dimension: u32,
+    ) -> Self {
+        Self {
+            pool,
+            catalog,
+            guard: ToolWriteGuard::Switch(guard),
             dimension,
         }
     }
@@ -104,18 +119,8 @@ impl ToolCollectionRebuild {
         config: &EmbeddingConfig,
     ) -> Result<(), Error> {
         let id = Uuid::parse_str(source_id).map_err(|_| Error::MissingSourceId)?;
-        let row = self
-            .pool
-            .get()
-            .await
-            .map_err(|_| Error::Unavailable)?
-            .query_opt(&format!("{CACHE_ROWS} AND tools.id = $1"), &[&id])
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        if let Some(row) = row {
-            return self
-                .upsert(collection, config, &[ToolProjection::from_row(row)?])
-                .await;
+        if let Some(row) = ToolProjection::load(&self.pool, id).await? {
+            return self.upsert(collection, config, &[row]).await;
         }
 
         let source = id.to_string();
@@ -171,15 +176,7 @@ impl ToolCollectionRebuild {
         for (project, points) in projects {
             let duplicates: Vec<_> = points
                 .iter()
-                .map(|point| {
-                    json!({
-                        "must": [
-                            term("server_id", &point.payload["server_id"]),
-                            term("tool_name", &point.payload["tool_name"]),
-                        ],
-                        "must_not": [{"has_id": [point.id]}],
-                    })
-                })
+                .map(ToolProjection::duplicate_filter)
                 .collect();
             let filter = json!({"should": duplicates});
             self.write(
@@ -211,28 +208,64 @@ impl ToolCollectionRebuild {
         &self,
         project: Option<Uuid>,
         collection: &str,
-        operation: impl FnOnce(LegacyWriteGuard, String) -> F,
+        operation: impl FnOnce(ToolWriteGuard, String) -> F,
     ) -> Result<(), Error>
     where
         F: Future<Output = Result<(), Error>> + Send + 'static,
     {
-        let fence = ProjectWriteFence::new(Arc::clone(&self.pool));
+        if let ToolWriteGuard::Switch(guard) = &self.guard {
+            guard.require_target(collection)?;
+        }
+        let pool = Arc::clone(&self.pool);
+        let deployment_fenced = matches!(&self.guard, ToolWriteGuard::Switch(_));
         let work = operation(self.guard.clone(), collection.to_owned());
-        // The dedicated project fence remains attached until blocking I/O returns, even
-        // if the serving lease is stopped. No serve-pool checkout crosses that I/O.
-        tokio::spawn(async move {
-            let result = match project {
-                Some(project) => fence.writer(project, work).await,
-                None => fence.global_writer(work).await,
+        // A cancelled caller must leave both fences attached until the bounded I/O returns.
+        tokio::spawn(FenceCapture::carry(async move {
+            let fence = ProjectWriteFence::new(Arc::clone(&pool));
+            let result = if deployment_fenced {
+                fence
+                    .writer_on_session(project, async |session| {
+                        pool.fenced_transaction_on_until(
+                            session,
+                            Instant::now() + pool.acquire_timeout(),
+                            async |_| Ok::<_, TransactionError>(work.await),
+                        )
+                        .await
+                        .map_err(|_| Error::StaleRetarget)?
+                    })
+                    .await
+            } else {
+                match project {
+                    Some(project) => fence.writer(project, work).await,
+                    None => fence.global_writer(work).await,
+                }
             };
             match result {
                 Ok(result) => result,
                 Err(ProjectFenceError::MissingProject(_)) => Ok(()),
                 Err(_) => Err(Error::Unavailable),
             }
-        })
+        }))
         .await
         .map_err(|_| Error::Unavailable)?
+    }
+}
+
+#[derive(Clone)]
+enum ToolWriteGuard {
+    Legacy(LegacyWriteGuard),
+    Switch(SwitchPointWrites),
+}
+
+impl ToolWriteGuard {
+    async fn write(
+        &self,
+        operation: impl FnOnce(&QdrantConfig) -> Result<(), Error> + Send + 'static,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Legacy(guard) => guard.write(operation).await,
+            Self::Switch(guard) => guard.write(operation).await,
+        }
     }
 }
 
@@ -255,17 +288,28 @@ impl CollectionRebuildSeam for ToolCollectionRebuild {
     }
 }
 
-struct ToolProjection {
+pub(super) struct ToolProjection {
     source_id: Option<Uuid>,
     name: String,
     description: Option<String>,
     schema: Value,
     server_id: String,
     server_name: String,
-    project: Uuid,
+    pub(super) project: Uuid,
 }
 
 impl ToolProjection {
+    pub(super) async fn load(pool: &Pool, id: Uuid) -> Result<Option<Self>, Error> {
+        let row = pool
+            .get()
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .query_opt(&format!("{CACHE_ROWS} AND tools.id = $1"), &[&id])
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        row.map(Self::from_row).transpose()
+    }
+
     fn from_row(row: Row) -> Result<Self, Error> {
         let read = || -> Result<_, tokio_postgres::Error> {
             Ok(Self {
@@ -283,7 +327,7 @@ impl ToolProjection {
         read().map_err(|_| Error::InvalidSnapshot)
     }
 
-    fn embedding_text(&self) -> String {
+    pub(super) fn embedding_text(&self) -> String {
         let mut text = format!("Tool: {}", self.name);
         if let Some(description) = self.description.as_deref().filter(|text| !text.is_empty()) {
             text.push_str("\nDescription: ");
@@ -326,7 +370,7 @@ impl ToolProjection {
         text
     }
 
-    fn point(&self, vector: Vec<f32>, model: &str) -> UpsertRequest {
+    pub(super) fn point(&self, vector: Vec<f32>, model: &str) -> UpsertRequest {
         let key = format!("{}/{}", self.server_id, self.name);
         let id = Uuid::new_v5(&Uuid::NAMESPACE_DNS, key.as_bytes());
         let mut payload = serde_json::Map::from_iter([
@@ -349,6 +393,16 @@ impl ToolProjection {
             vector,
             payload,
         }
+    }
+
+    pub(super) fn duplicate_filter(point: &UpsertRequest) -> Value {
+        json!({
+            "must": [
+                term("server_id", &point.payload["server_id"]),
+                term("tool_name", &point.payload["tool_name"]),
+            ],
+            "must_not": [{"has_id": [point.id]}],
+        })
     }
 }
 

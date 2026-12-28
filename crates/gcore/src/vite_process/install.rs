@@ -4,10 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::json::{Json, PYTHON, dumps};
-
-/// How many differences a reason names (`src/gobby/cli/utils_ui.py:203`).
-const SAMPLE: usize = 3;
+use crate::json::Json;
 
 type Members = [(String, Json)];
 
@@ -44,13 +41,11 @@ fn mismatch(web_dir: &Path) -> Option<String> {
                 .to_owned(),
         );
     };
-    if differences.is_empty() {
+    if differences == 0 {
         return None;
     }
-    let count = differences.len();
-    let sample = differences[..count.min(SAMPLE)].join("; ");
     Some(format!(
-        "node_modules is out of sync with package-lock.json ({count}: {sample})"
+        "node_modules is out of sync with package-lock.json ({differences} differences)"
     ))
 }
 
@@ -68,26 +63,20 @@ fn read_packages(path: &Path) -> Option<Vec<(String, Json)>> {
 /// `_lock_differences`: the paths where the installed tree disagrees with the lock file, or
 /// `None` when an entry that must be read is not an object. The root entry, which has an
 /// empty path, does not count, nor does an optional package that is not installed.
-fn differences(locked: &Members, installed: &Members) -> Option<Vec<String>> {
+fn differences(locked: &Members, installed: &Members) -> Option<usize> {
     let locked_by_path: HashMap<&str, &Json> = by_path(locked);
     let installed_by_path: HashMap<&str, &Json> = by_path(installed);
-    let mut versions = Vec::new();
-    let mut not_locked = Vec::new();
+    let mut count = 0;
     for (path, entry) in installed.iter().filter(|(path, _)| !path.is_empty()) {
         let Some(locked) = locked_by_path.get(path.as_str()) else {
-            not_locked.push(format!("{path} installed but not locked"));
+            count += 1;
             continue;
         };
         let (found, wanted) = (member(entry, "version")?, member(locked, "version")?);
         if found != wanted {
-            versions.push(format!(
-                "{path} installed {}, locked {}",
-                shown(found),
-                shown(wanted)
-            ));
+            count += 1;
         }
     }
-    let mut not_installed = Vec::new();
     for (path, entry) in locked.iter().filter(|(path, _)| !path.is_empty()) {
         if installed_by_path.contains_key(path.as_str()) {
             continue;
@@ -97,10 +86,10 @@ fn differences(locked: &Members, installed: &Members) -> Option<Vec<String>> {
             optional |= is_truthy(member(entry, flag)?);
         }
         if !optional {
-            not_installed.push(format!("{path} locked but not installed"));
+            count += 1;
         }
     }
-    Some([versions, not_locked, not_installed].concat())
+    Some(count)
 }
 
 fn by_path(packages: &Members) -> HashMap<&str, &Json> {
@@ -117,15 +106,6 @@ fn member<'a>(entry: &'a Json, name: &str) -> Option<&'a Json> {
     };
     let found = members.iter().find(|(member, _)| member == name);
     Some(found.map_or(&Json::Null, |(_, value)| value))
-}
-
-/// A version as Python's `f"{version}"` shows it. npm writes text or leaves it out.
-fn shown(version: &Json) -> String {
-    match version {
-        Json::Null => "None".to_owned(),
-        Json::Str(text) => text.clone(),
-        other => dumps(other, PYTHON).unwrap_or_default(),
-    }
 }
 
 /// `bool(value)`.

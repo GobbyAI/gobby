@@ -37,6 +37,70 @@ const ACTIVE: &str = "SELECT id FROM agent_runs
     ORDER BY started_at ASC, id ASC
     LIMIT 100";
 
+/// Live run identifiers and liveness for the daemon's operator status report.
+pub struct ReportRun {
+    pub id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub child_session_id: Option<Uuid>,
+    pub task_id: Option<Uuid>,
+    pub worktree_id: Option<Uuid>,
+    pub stalled: bool,
+}
+
+/// Read oldest active runs first, with the same wait-aware liveness as the running-agent list.
+pub async fn report_runs(
+    pool: &Pool,
+    now: chrono::DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<ReportRun>, TransactionError> {
+    pool.read_snapshot(async |tx| {
+        let scopes = tx
+            .query(
+                "SELECT ar.id, CASE WHEN ar.child_session_id IS NULL THEN parent.project_id
+                                    ELSE child.project_id END
+                 FROM agent_runs ar
+                 LEFT JOIN sessions parent ON parent.id = ar.parent_session_id
+                 LEFT JOIN sessions child ON child.id = ar.child_session_id
+                 WHERE ar.status IN ('queued', 'pending', 'running')
+                 ORDER BY ar.started_at ASC, ar.id ASC LIMIT $1",
+                &[&limit],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<_, Uuid>(0)?,
+                    row.try_get::<_, Option<Uuid>>(1)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
+        let ids: Vec<_> = scopes.iter().map(|(id, _)| *id).collect();
+        let mut rows = tx
+            .query(LISTED, &[&ids])
+            .await?
+            .into_iter()
+            .map(|row| Ok((row.try_get::<_, Uuid>(0)?, row)))
+            .collect::<Result<HashMap<_, _>, tokio_postgres::Error>>()?;
+        scopes
+            .into_iter()
+            .filter_map(|(id, project_id)| rows.remove(&id).map(|row| (id, project_id, row)))
+            .map(|(id, project_id, row)| {
+                let run = projection(&row, now)?;
+                let uuid = |key: &str| run[key].as_str().and_then(|id| Uuid::parse_str(id).ok());
+                Ok(ReportRun {
+                    id,
+                    project_id,
+                    child_session_id: uuid("child_session_id"),
+                    task_id: uuid("task_id"),
+                    worktree_id: uuid("worktree_id"),
+                    stalled: run["stall_suspected"] == true,
+                })
+            })
+            .collect()
+    })
+    .await
+}
+
 /// The detail columns `AgentRun.to_list_dict` adds to the run list's.
 const DETAIL: &str = "SELECT id, prompt, result, error, continuation_prompt, resume_metadata_json
     FROM agent_runs WHERE id = ANY($1)";

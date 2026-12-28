@@ -221,7 +221,7 @@ fn latest_run(seat: &ResumeSeatFacts) -> Option<&crate::spawn_resume_facts::Resu
 }
 
 /// Python truthiness for a JSON value.
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(value) => *value,

@@ -184,6 +184,7 @@ impl Rig {
             let control = Arc::new(RunControl::new(
                 Arc::clone(&hub.pool),
                 RunPorts {
+                    machine_id: MACHINE,
                     executor,
                     loader,
                     sessions,
@@ -208,7 +209,7 @@ impl Rig {
         });
         let fixture = hub
             .runtime
-            .block_on(Fixture::serving(&hub, SERVER, families));
+            .block_on(Fixture::serving(&hub, SERVER, families, USER, MACHINE));
         Self {
             hub,
             fixture,

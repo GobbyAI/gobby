@@ -326,8 +326,8 @@ fn attach_grant(context: &mut AiContext, ctx: &Context) {
 fn effective_ai_source<T>(source: anyhow::Result<T>) -> Option<T> {
     match source {
         Ok(source) => Some(source),
-        Err(error) => {
-            log::warn!("failed to resolve effective AI config: {error}");
+        Err(_) => {
+            tracing::warn!("failed to resolve effective AI config");
             None
         }
     }

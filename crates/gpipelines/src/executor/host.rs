@@ -197,6 +197,11 @@ pub trait PipelineSessions: Send + Sync {
 
     fn register(&self, request: RegisterSession) -> BoxFuture<'_, Result<SessionRecord, String>>;
 
+    /// Registers the cron parent session under the daemon's system session.
+    fn register_cron(&self, _: RegisterSession) -> BoxFuture<'_, Result<SessionRecord, String>> {
+        Box::pin(async { Err("Cron session registration is unavailable".to_owned()) })
+    }
+
     /// Sets the session variable `_agent_type` to `pipeline` (best effort).
     fn mark_pipeline_agent_type(&self, session_id: Uuid) -> BoxFuture<'_, Result<(), String>>;
 
@@ -207,7 +212,7 @@ pub trait PipelineSessions: Send + Sync {
 /// The project checkout the run executes for (`pipeline_executor.py:520-538`). Missing
 /// values and errors fall back to no project path and the branch `main`.
 pub trait ProjectContext: Send + Sync {
-    fn project_path(&self) -> Option<String>;
+    fn project_path(&self, project_id: Uuid) -> BoxFuture<'_, Option<String>>;
 
     fn current_branch<'a>(&'a self, project_path: &'a str) -> BoxFuture<'a, Option<String>>;
 }

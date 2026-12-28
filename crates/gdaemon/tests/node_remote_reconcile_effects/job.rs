@@ -2,7 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
 use gobby_agents::runs::completion::CompletionDelivery;
+use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::node_commands::{
@@ -11,14 +16,17 @@ use gobby_daemon::node_commands::{
     StopExactResult, StopExactStatus, TrueFlag,
 };
 use gobby_daemon::nodes::HubNodes;
+use gobby_daemon::nodes::remote_release::{self, ReleaseServices};
 use gobby_daemon::nodes::report_inbox::NodeReportInbox;
 use gobby_daemon::periodic::natives::{NativeContext, registered};
 use gobby_daemon::periodic::{NativeOutcome, NativeStep, NativeStop};
+use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{
-    CleanExitOwners, DEPLOYMENT, Fixture, HOST_EPOCH, HUB, NODE, RUN, SpawnRows, TERM, agent,
-    assert_untouched_sibling, exit, remote_stop_marker, spawn_failure, spawn_fixture,
+    CHILD, CleanExitOwners, DEPLOYMENT, Fixture, HOST_EPOCH, HUB, NODE, OWNER, PROJECT, RUN,
+    SpawnRows, TERM, agent, assert_untouched_sibling, exit, remote_stop_marker, spawn_failure,
+    spawn_fixture,
 };
 
 const JOB: &str = "remote-run-reconcile";
@@ -290,21 +298,21 @@ async fn job_leaves_recovery_protected_runs_untouched() -> Result<()> {
 }
 
 enum FenceReply {
-    Exact(StopExactStatus),
+    Exact(StopExactStatus, Option<u64>),
     Error(&'static str),
 }
 
 impl FenceReply {
     fn frame(self, request_id: String) -> ReplyFrame {
         match self {
-            Self::Exact(status) => ReplyFrame::Ok(OkReply {
+            Self::Exact(status, observed_epoch) => ReplyFrame::Ok(OkReply {
                 frame_type: ReplyTag,
                 v: CONTRACT_VERSION,
                 request_id,
                 ok: TrueFlag,
                 result: ReplyResult::StopExact(StopExactResult {
                     status,
-                    observed_host_epoch: Some(HOST_EPOCH.to_string()),
+                    observed_host_epoch: observed_epoch.map(|epoch| epoch.to_string()),
                 }),
             }),
             Self::Error(code) => ReplyFrame::Err(ErrReply {
@@ -322,13 +330,14 @@ impl FenceReply {
     }
 }
 
-async fn observe_in_doubt(reply: FenceReply) -> Result<Option<SpawnRows>> {
+async fn observe_in_doubt(reply: FenceReply) -> Result<Option<(Fixture, SpawnRows)>> {
     let Some(fixture) = spawn_fixture("pending", "{}", "pending").await? else {
         return Ok(None);
     };
     fixture
         .setup(&format!(
-            "UPDATE terminals SET attempt_started_at = now() - interval '2 days' WHERE id = '{TERM}'"
+            "UPDATE terminals SET attempt_started_at = now() - interval '2 days' WHERE id = '{TERM}';
+             UPDATE agent_runs SET terminal_id = '{TERM}' WHERE id = '{RUN}'"
         ))
         .await?;
     let inbox = Arc::new(NodeReportInbox::new());
@@ -347,6 +356,7 @@ async fn observe_in_doubt(reply: FenceReply) -> Result<Option<SpawnRows>> {
     assert!(first.ok, "{first:?}");
     assert_eq!(first.count, Some(0));
     assert_eq!(fixture.spawn_rows().await?, before);
+    assert!(remote_stop_marker(&fixture).await?.is_none());
 
     submit(&inbox, 2, Vec::new(), Vec::new()).await?;
     let answer = async {
@@ -369,12 +379,27 @@ async fn observe_in_doubt(reply: FenceReply) -> Result<Option<SpawnRows>> {
     assert_eq!(outcome.count, Some(0));
     let observed = fixture.spawn_rows().await?;
     assert_eq!(observed, before);
-    Ok(Some(observed))
+    let held = remote_stop_marker(&fixture)
+        .await?
+        .context("the in-doubt attempt has an exact remote stop hold")?;
+    assert_eq!(held["machine_id"], NODE.to_string());
+    assert_eq!(held["run_id"], RUN.to_string());
+    assert_eq!(held["terminal_id"], TERM.to_string());
+    assert_eq!(
+        held["attempt_generation"],
+        fixture.attempt_generation().await?
+    );
+    assert_eq!(held.get("expected_host_epoch"), Some(&Value::Null));
+    assert_eq!(held["workspace_held"], true);
+    assert_eq!(held["terminal_stop_pending"], true);
+    Ok(Some((fixture, observed)))
 }
 
 #[tokio::test]
 async fn job_refuses_stopped_reply_without_an_original_epoch() -> Result<()> {
-    if let Some(observed) = observe_in_doubt(FenceReply::Exact(StopExactStatus::Stopped)).await? {
+    if let Some((_, observed)) =
+        observe_in_doubt(FenceReply::Exact(StopExactStatus::Stopped, None)).await?
+    {
         assert_eq!(
             (observed.terminal_state.as_str(), observed.host_epoch),
             ("pending", None)
@@ -385,7 +410,7 @@ async fn job_refuses_stopped_reply_without_an_original_epoch() -> Result<()> {
 
 #[tokio::test]
 async fn job_refuses_an_in_doubt_not_found_reply() -> Result<()> {
-    if let Some(observed) = observe_in_doubt(FenceReply::Error("not_found")).await? {
+    if let Some((_, observed)) = observe_in_doubt(FenceReply::Error("not_found")).await? {
         assert_eq!(observed.terminal_state, "pending");
     }
     Ok(())
@@ -393,7 +418,12 @@ async fn job_refuses_an_in_doubt_not_found_reply() -> Result<()> {
 
 #[tokio::test]
 async fn job_refuses_an_unproven_stop_reply() -> Result<()> {
-    if let Some(observed) = observe_in_doubt(FenceReply::Exact(StopExactStatus::Unproven)).await? {
+    if let Some((_, observed)) = observe_in_doubt(FenceReply::Exact(
+        StopExactStatus::Unproven,
+        Some(HOST_EPOCH),
+    ))
+    .await?
+    {
         assert_eq!(observed.terminal_state, "pending");
     }
     Ok(())
@@ -401,8 +431,85 @@ async fn job_refuses_an_unproven_stop_reply() -> Result<()> {
 
 #[tokio::test]
 async fn job_refuses_an_in_doubt_timeout_reply() -> Result<()> {
-    if let Some(observed) = observe_in_doubt(FenceReply::Error("node_timeout")).await? {
+    if let Some((_, observed)) = observe_in_doubt(FenceReply::Error("node_timeout")).await? {
         assert_eq!(observed.terminal_state, "pending");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_settles_a_held_attempt_without_an_original_epoch() -> Result<()> {
+    let Some((fixture, pending)) = observe_in_doubt(FenceReply::Exact(
+        StopExactStatus::Stopped,
+        Some(HOST_EPOCH),
+    ))
+    .await?
+    else {
+        return Ok(());
+    };
+    let held = remote_stop_marker(&fixture).await?;
+    let nodes = hub_nodes(&fixture);
+    let services = ReleaseServices {
+        pool: &fixture.pool,
+        nodes: &nodes,
+        sessions: Arc::new(|_| {}),
+    };
+    let body = json!({
+        "run_id": RUN,
+        "machine_id": NODE,
+        "terminal_id": TERM,
+        "attempt_generation": fixture.attempt_generation().await?,
+        "expected_host_epoch": null,
+        "reason": "the original machine was retired",
+    });
+    let request = |caller| {
+        Request::post("/api/nodes/runs/release")
+            .extension(Admission::Admitted(caller))
+            .body(Body::from(body.to_string()))
+    };
+    for caller in [
+        Caller::ApiKey {
+            user_id: OWNER.to_string(),
+            machine_id: NODE.to_string(),
+            key_id: "node".into(),
+        },
+        Caller::Agent(AgentClaims {
+            kind: "session".into(),
+            session_id: CHILD.to_string(),
+            project_id: PROJECT.to_string(),
+            machine_id: NODE.to_string(),
+            agent_run_id: Some(RUN.to_string()),
+            managed_execution_id: None,
+            iat: 0,
+            exp: i64::MAX,
+        }),
+    ] {
+        let response =
+            remote_release::serve(request(caller)?, &HUB.to_string(), Some(&services)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(fixture.spawn_rows().await?, pending);
+        assert_eq!(remote_stop_marker(&fixture).await?, held);
+    }
+
+    let operator = Caller::Browser {
+        user_id: OWNER.to_string(),
+    };
+    let response =
+        remote_release::serve(request(operator)?, &HUB.to_string(), Some(&services)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        fixture.spawn_rows().await?,
+        SpawnRows {
+            run_status: "error".into(),
+            ..pending
+        }
+    );
+    let kept = remote_stop_marker(&fixture)
+        .await?
+        .context("the operator leaves the exact stop pending")?;
+    assert_eq!(kept.get("expected_host_epoch"), Some(&Value::Null));
+    assert_eq!(kept["terminal_stop_pending"], true);
+    assert_eq!(kept["released"]["by"], OWNER.to_string());
+    assert_eq!(kept["released"]["reason"], body["reason"]);
     Ok(())
 }

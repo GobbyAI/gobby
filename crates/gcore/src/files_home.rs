@@ -257,6 +257,30 @@ pub enum FilesHomeError {
     Io(#[from] std::io::Error),
 }
 
+impl FilesHomeError {
+    /// A diagnostic class that carries no file names or underlying error text.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Untrusted(_) => "untrusted",
+            Self::IdentityChanged => "identity_changed",
+            Self::InvalidPath => "invalid_path",
+            Self::Symlink => "symlink",
+            Self::NotRegular => "not_regular",
+            Self::HardLinked => "hard_linked",
+            Self::Range => "range",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::Cancelled => "cancelled",
+            Self::Replaced => "replaced",
+            Self::Moved { .. } => "moved",
+            Self::CaptureUnavailable => "capture_unavailable",
+            Self::AfterCapture { .. } => "after_capture",
+            Self::StageCleanup { .. } => "stage_cleanup",
+            Self::Io(_) => "io",
+        }
+    }
+}
+
 /// The per-instance test hook slot; nothing outside tests.
 #[cfg(all(test, any(unix, windows)))]
 type Hooks = hook::Slot;

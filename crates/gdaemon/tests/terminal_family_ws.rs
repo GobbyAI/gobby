@@ -322,6 +322,7 @@ mod effects {
     impl TerminalEffects for FixtureEffects {
         fn operator_write<'a>(
             &'a self,
+            _: &'a tokio::sync::OwnedMutexGuard<()>,
             _terminal: &'a Terminal,
             _request: &'a gobby_terminals::ws::OperatorWrite,
         ) -> BoxFuture<

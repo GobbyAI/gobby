@@ -1,14 +1,16 @@
 //! An explicit-file index run repairs vectors through `run_index_locked`, the entry point the
 //! CLI and trigger paths share. The repair stays scoped to the files the run names.
 
-use super::{IndexRunStatus, run_index_locked, run_with_lock_policy};
-use crate::config::{CodeVectorSettings, Context, ProjectIndexScope, QdrantConfig};
+use super::{IndexRunStatus, RunIndexLockedOutput, run_index_locked, run_with_lock_policy};
+use crate::config::{CodeVectorSettings, Context, GrantAiRuntime, ProjectIndexScope, QdrantConfig};
 use crate::db;
 use crate::index::indexer::{IndexOptions, IndexRequest, IndexTimings, index_files};
 use crate::index_lock::{self, IndexLockPolicy};
 use crate::index_pending;
+use crate::node::hub::job_sync::{Pending, pending_files};
 use crate::output::Format;
 use crate::vector::code_symbols::tests::{accept_with_timeout, read_http_request};
+use gobby_core::grant::{DirectConnections, PrincipalKind, managed_direct_grant};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -130,6 +132,98 @@ fn explicit_run_repairs_only_the_files_it_names(sync_projections: bool) {
         vectors_synced(&mut conn, &project_id, OTHER),
         "a file the run does not name keeps its vectors"
     );
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires a PostgreSQL test database URL"
+)]
+#[serial_test::serial(serial_db)]
+fn managed_incremental_replay_keeps_a_committed_file_and_indexes_the_tail() {
+    let (mut conn, database_url) = connect_test_db();
+    let root = project_tempdir();
+    let gobby_home = project_tempdir();
+    let project_id = unique_test_project_id("gcode-explicit-run-replay");
+    let _cleanup = ProjectCleanup {
+        database_url: database_url.clone(),
+        project_id: project_id.clone(),
+    };
+    write_file(root.path(), KEPT, b"pub fn kept() -> u8 { 1 }\n");
+    write_file(root.path(), OTHER, b"pub fn other() -> u8 { 2 }\n");
+    let mut ctx = test_context(database_url, root.path().to_path_buf(), project_id.clone());
+    let mut grant = managed_direct_grant(
+        &project_id,
+        &ctx.machine_id,
+        &DirectConnections::postgres(&ctx.database_url),
+    );
+    grant.principal.kind = PrincipalKind::Maintenance;
+    ctx.grant_ai = Some(GrantAiRuntime {
+        capabilities: grant.capabilities.clone(),
+        daemon_reachable: true,
+        unexpired: true,
+        bundle: grant.with_checksum(),
+    });
+    let request = IndexRequest {
+        project_root: root.path().to_path_buf(),
+        path_filter: None,
+        explicit_files: vec![root.path().join(KEPT), root.path().join(OTHER)],
+        full: false,
+        require_cpp_semantics: false,
+        sync_projections: false,
+    };
+
+    // Hold the tail's lock so the first attempt commits only the first file.
+    let policy = IndexLockPolicy::maintenance_try();
+    let holder = index_lock::lock_project_files(&ctx, &[PathBuf::from(OTHER)], policy)
+        .expect("hold the tail's file lock");
+    assert_eq!(holder.acquired_files, vec![PathBuf::from(OTHER)]);
+    let first = temp_env::with_var("GOBBY_HOME", Some(gobby_home.path()), || {
+        run_with_lock_policy(
+            &ctx,
+            request.clone(),
+            policy,
+            true,
+            Format::Json,
+            &mut IndexTimings::new("command.context"),
+        )
+    });
+    assert_eq!(
+        first.expect("commit the available path"),
+        IndexRunStatus::Completed
+    );
+    assert!(file_indexed(&mut conn, &project_id, KEPT));
+    assert!(!file_indexed(&mut conn, &project_id, OTHER));
+    drop(holder);
+
+    let outcome = index_files(request.clone(), &ctx, IndexOptions::default())
+        .expect("replay the same explicit file batch");
+    assert_eq!(outcome.indexed_file_paths, [OTHER]);
+    assert!(file_indexed(&mut conn, &project_id, OTHER));
+    let queued = pending_files(
+        &mut conn,
+        &ctx.machine_id,
+        &project_id,
+        Pending {
+            limit: 2,
+            vectors: true,
+            graph: true,
+        },
+    )
+    .expect("read the projection worker's pending files");
+    let kept = queued
+        .iter()
+        .find(|file| file.file_path == KEPT)
+        .expect("the skipped file is still eligible for projection sync");
+    assert_eq!((kept.graph_synced, kept.vectors_synced), (false, false));
+
+    write_file(root.path(), KEPT, b"pub fn kept() -> u8 { 3 }\n");
+    let RunIndexLockedOutput::IndexOnly(changed) =
+        run_index_locked(&ctx, request).expect("index the changed content")
+    else {
+        panic!("plain index request returned a projection report");
+    };
+    assert_eq!(changed.indexed_file_paths, [KEPT]);
 }
 
 #[test]
