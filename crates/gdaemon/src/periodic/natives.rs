@@ -440,7 +440,6 @@ impl NativeStep for CompactWorkflowPrune {
 
 /// Every native step that overlays a step of the loop inventory, in the order they bind.
 pub static NATIVE_STEPS: &[NativeEntry] = &[
-    crate::nodes::remote_reconcile_job::ENTRY,
     oauth_keepalive::ENTRY,
     NativeEntry::existing(SWEEP_GROUP, SWEEP_STEP, None, false, sweep_step),
     observability::TOOL_CLEANUP,
@@ -769,6 +768,7 @@ pub static GENERATION_STEPS: &[NativeEntry] = &[
     )
     .cut(code_index::CUT, code_index::cut_active),
     code_index_prune::ENTRY,
+    crate::nodes::remote_reconcile_job::ENTRY,
 ];
 
 /// Every registered native step: [`NATIVE_STEPS`], then [`GENERATION_STEPS`].

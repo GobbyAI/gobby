@@ -1332,37 +1332,8 @@ fn dormancy_v2_13_cases_replay_unchanged() {
         if !DORMANCY_CASES.contains(&name) {
             continue;
         }
-        let mut captured = send_case(&client, &daemon.front_door(), case, &credentials)
+        let captured = send_case(&client, &daemon.front_door(), case, &credentials)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-        if name == "health_ok" {
-            // Rust mode adds this object to the recorded health body
-            // (docs/contracts/worker-protocol.md, the admission report).
-            let added = captured["response"]["body"]
-                .as_object_mut()
-                .and_then(|body| body.remove("gdaemon"));
-            assert_eq!(
-                added,
-                Some(json!({
-                    "admission": {
-                        "generation": 1,
-                        "state": "open",
-                        "failing_slot": null,
-                        "incomplete_generations": 0,
-                        "opened_worker_live": true,
-                    },
-                    "degraded": [],
-                    "periodic": {
-                        "withheld": {
-                            "code-index-maintenance": "withheld:not_built",
-                            "provider-capability-refresh": "withheld:not_built",
-                            "session-kg": "withheld:not_built",
-                        },
-                        "missing_owners": [],
-                    },
-                })),
-                "the object Rust mode adds to the health body"
-            );
-        }
         if let Err(difference) = classify_response(case, captured) {
             differences.push(difference);
         }

@@ -659,10 +659,19 @@ async fn expired_worktrees_keep_unproven_work_and_remove_the_safe_checkout() -> 
         "unproven worktrees were deleted: {removed:?}"
     );
     for (path, outcome) in refusals {
+        let (expected_code, expected_dirty) = match path.file_name().and_then(|name| name.to_str())
+        {
+            Some("dirty" | "ignored") => (None, true),
+            Some("unmerged" | "detached-head") => (Some("branch_not_merged_into_target"), false),
+            _ => panic!("unexpected worktree fixture: {}", path.display()),
+        };
         assert!(
-            matches!(&outcome, LocalRemoveOutcome::Refused { error_code: Some(code), .. }
-                if code == "checkout_expiry_unproven"),
-            "{}: {outcome:?}",
+            matches!(&outcome, LocalRemoveOutcome::Refused {
+                error_code,
+                uncommitted_changes,
+                ..
+            } if error_code.as_deref() == expected_code && *uncommitted_changes == expected_dirty),
+            "{}: expected code {expected_code:?}, uncommitted changes {expected_dirty}, got {outcome:?}",
             path.display()
         );
     }
@@ -1730,6 +1739,11 @@ async fn missing_sweep_leaves_absent_deleting_worktree_for_recovery() -> Result<
         Some(branch),
         Some("main"),
     )?;
+    // A surviving branch may only be deleted at the OID recorded in the receipt.
+    git(
+        &checkout,
+        &["commit", "--allow-empty", "-m", "advance after the witness"],
+    )?;
     git(&fixture.source, &["worktree", "remove", path(&checkout)?])?;
     let target = fixture
         .home
@@ -1839,7 +1853,7 @@ async fn missing_sweep_leaves_absent_deleting_worktree_for_recovery() -> Result<
     let recovery = recover_deleting(&fixture.family).await;
     assert_eq!(recovery.completed, 0, "{recovery:?}");
     assert!(target.join("keep").is_file());
-    git(&fixture.source, &["branch", "-d", branch])?;
+    git(&fixture.source, &["branch", "-D", branch])?;
     let recovery = recover_deleting(&fixture.family).await;
     assert_eq!(recovery.completed, 1, "{recovery:?}");
     assert_eq!(
