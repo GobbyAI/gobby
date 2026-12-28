@@ -63,11 +63,25 @@ pub(crate) const UNSHADOWED: &str = "NOT EXISTS (
 )";
 
 pub(crate) fn begin_vector_attempt(
-    conn: &mut impl GenericClient,
-    overlay_project_id: &str,
+    tx: &mut postgres::Transaction<'_>,
+    ctx: &Context,
     file_path: &str,
 ) -> anyhow::Result<Option<PinAttempt>> {
-    begin_attempt(conn, Stage::Vector, overlay_project_id, file_path)
+    let attempt = begin_attempt(tx, Stage::Vector, &ctx.project_id, file_path)?;
+    if attempt.is_some() {
+        let machine = db::id_param(&gobby_core::machine::read_local_machine_id()?)?;
+        let overlay = db::id_param(&ctx.project_id)?;
+        tx.execute(
+            "INSERT INTO code_indexed_projects (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
+            &[&overlay],
+        )?;
+        tx.execute(
+            "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path)
+             VALUES ($1, $2, $3) ON CONFLICT (machine_id, project_id) DO NOTHING",
+            &[&machine, &overlay, &ctx.project_root.to_string_lossy()],
+        )?;
+    }
+    Ok(attempt)
 }
 
 pub(crate) fn begin_graph_attempt(
