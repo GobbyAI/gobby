@@ -1,7 +1,7 @@
 //! PostgreSQL persistence shared with the Python review evidence store.
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
@@ -17,7 +17,7 @@ pub async fn list_recent(
     path: Option<&str>,
     live: bool,
     limit: i64,
-) -> Result<Vec<Value>, tokio_postgres::Error> {
+) -> Result<Vec<Value>, TransactionError> {
     tx.query(
         "SELECT evidence_id, plan_path, round_number, session_id, task_id, stage,
                 CASE WHEN expired_at IS NOT NULL THEN 'expired'
