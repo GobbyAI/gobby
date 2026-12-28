@@ -7,8 +7,10 @@ use gobby_ai::AiState;
 use gobby_chat::hosts::ChatHosts;
 use gobby_chat::lifecycle::LifecyclePort;
 use gobby_chat::ws_heartbeat::ChatRuntime;
+use gobby_core::bootstrap::read_files_home_view_at;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
 use gobby_core::machine::read_machine_id_from_home;
+use gobby_projects::attachments::namespace::AttachmentNamespace;
 use gobby_terminals::ws::TerminalHandle;
 use uuid::Uuid;
 
@@ -58,14 +60,22 @@ fn build(ctx: &FamilyContext, extensions: &Extensions) -> io::Result<BuiltChat> 
     let ports = extensions
         .get::<crate::mcp::StatusPorts>()
         .map_or((0, 0), |ports| (ports.http, ports.websocket));
-    let hosts = Arc::new(ChatHosts::new(Arc::new(StoredPorts::new(
+    let files_home = read_files_home_view_at(&ctx.home().join("bootstrap.yaml"))
+        .ok()
+        .and_then(|view| view.files_home);
+    let namespace = extensions
+        .get::<AttachmentNamespace>()
+        .map_or_else(AttachmentNamespace::default, |namespace| *namespace);
+    let stored = StoredPorts::new(
         pool.clone(),
         machine,
         config.clone(),
         status.clone(),
         ai,
         ports,
-    ))));
+    )
+    .with_attachment_cleanup(files_home, namespace);
+    let hosts = Arc::new(ChatHosts::new(Arc::new(stored)));
     let wake = extensions.get::<NativeAttentionHost>();
     let handles = wake
         .as_deref()

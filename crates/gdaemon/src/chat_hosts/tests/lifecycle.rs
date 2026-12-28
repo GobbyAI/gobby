@@ -196,8 +196,8 @@ impl ChatFixture {
     }
 }
 
-async fn store_answer(pool: &Pool, conversation: &str, content: &str) -> Result<()> {
-    save(
+async fn store_answer(pool: &Pool, conversation: &str, content: &str) -> Result<Uuid> {
+    Ok(save(
         pool,
         &NewMessage {
             conversation_id: conversation,
@@ -209,8 +209,7 @@ async fn store_answer(pool: &Pool, conversation: &str, content: &str) -> Result<
             metadata: None,
         },
     )
-    .await?;
-    Ok(())
+    .await?)
 }
 
 async fn owner_batch(owner_url: &str, sql: &'static str) -> Result<()> {
@@ -233,6 +232,30 @@ fn websocket_clear_removes_stored_messages_before_marker_consumption() -> Result
         store_answer(&pool, &other, "other answer").await?;
         let (attachment, path) = chat.attachment(&pool, conversation, PROJECT).await?;
         let (_, other_path) = chat.attachment(&pool, &other, OTHER_PROJECT).await?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE chat_attachment_cleanup_fences
+                 SET state = 'active', token = $2, owner = 'clear_chat', claimed_at = clock_timestamp()
+                 WHERE scope_kind = 'conversation' AND scope_id = $1",
+                &[&conversation, &Uuid::new_v4()],
+            )
+            .await?;
+        assert_eq!(
+            chat.send("clear_chat", conversation).await?["type"],
+            "error"
+        );
+        assert_eq!(history(&pool, conversation, 0, 10).await?.messages.len(), 1);
+        assert!(path.is_file());
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE chat_attachment_cleanup_fences
+                 SET claimed_at = clock_timestamp() - interval '61 seconds'
+                 WHERE scope_kind = 'conversation' AND scope_id = $1",
+                &[&conversation],
+            )
+            .await?;
         assert_eq!(
             chat.send("clear_chat", conversation).await?,
             json!({"type": "chat_cleared", "conversation_id": conversation})
@@ -295,7 +318,15 @@ fn websocket_clear_rolls_back_history_when_the_marker_write_fails() -> Result<()
     database_with_owner(async |pool, owner_url| {
         let conversation = CHAT.to_string();
         let chat = ChatFixture::new(&pool)?;
-        store_answer(&pool, &conversation, "old answer").await?;
+        let message = store_answer(&pool, &conversation, "old answer").await?;
+        let (attachment, path) = chat.attachment(&pool, &conversation, PROJECT).await?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE chat_attachments SET conversation_id = NULL, message_id = $2 WHERE id = $1",
+                &[&attachment, &message.to_string()],
+            )
+            .await?;
         owner_batch(
             &owner_url,
             "CREATE FUNCTION reject_clear_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -317,6 +348,17 @@ fn websocket_clear_rolls_back_history_when_the_marker_write_fails() -> Result<()
             .map_err(anyhow::Error::msg)?
             .context("the original session remains")?;
         assert!(row.cleared_external_id.is_none());
+        assert!(path.is_file());
+        let binding: Option<String> = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT conversation_id FROM chat_attachments WHERE id = $1",
+                &[&attachment],
+            )
+            .await?
+            .try_get(0)?;
+        assert!(binding.is_none(), "the attachment binding must roll back");
         assert_eq!(
             history(&pool, &conversation, 0, 10).await?.messages.len(),
             1
@@ -336,6 +378,17 @@ fn websocket_clear_rolls_back_history_when_the_marker_write_fails() -> Result<()
                 .await?
                 .messages
                 .is_empty()
+        );
+        assert!(!path.exists());
+        assert!(
+            pool.get()
+                .await?
+                .query_opt(
+                    "SELECT id FROM chat_attachments WHERE id = $1",
+                    &[&attachment],
+                )
+                .await?
+                .is_none()
         );
         Ok(())
     })

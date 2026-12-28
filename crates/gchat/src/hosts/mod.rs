@@ -203,7 +203,12 @@ impl Registry {
                 self.stop_after_interrupt(&session).await?;
             }
         }
-        if reason == TurnEnd::Clear && !self.ports.clear(target).await.map_err(|_| UNAVAILABLE)? {
+        let persisted = match reason {
+            TurnEnd::Clear => self.ports.clear(target).await,
+            TurnEnd::Delete => self.ports.expire(target).await,
+            _ => Ok(true),
+        };
+        if !persisted.map_err(|_| UNAVAILABLE)? {
             return Err(UNAVAILABLE.into());
         }
         Ok(())

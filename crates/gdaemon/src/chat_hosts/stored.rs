@@ -5,16 +5,21 @@ use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy};
 use gobby_chat::hosts::ports::{HostPorts, StoredChat};
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
 use gobby_chat::ws_turn::{TurnIdentity, TurnRequest};
+use gobby_chat::{ChatAttachmentMutation, clear_history_in};
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, mutate_in};
+use gobby_projects::attachments::cleanup::{
+    AttachmentOwner, CleanupScope, remove_owned_attachment,
+};
+use gobby_projects::attachments::namespace::AttachmentNamespace;
 use gobby_sessions::approval_policy::{
     normalize_approved_tool_keys, normalize_stored_approval_key,
 };
 use gobby_sessions::chat_rows;
 use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES, session_ref};
-use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::mutate::{StatusSink, update_status_in};
 use gobby_sessions::register::is_web_chat_bootstrap_id;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -30,6 +35,8 @@ pub(super) struct StoredPorts {
     status: StatusSink,
     ai: Option<Arc<AiState>>,
     launch_ports: (u16, u16),
+    files_home: Option<PathBuf>,
+    attachment_namespace: AttachmentNamespace,
 }
 
 impl StoredPorts {
@@ -48,7 +55,19 @@ impl StoredPorts {
             status,
             ai,
             launch_ports,
+            files_home: None,
+            attachment_namespace: AttachmentNamespace::default(),
         }
+    }
+
+    pub(super) fn with_attachment_cleanup(
+        mut self,
+        files_home: Option<PathBuf>,
+        namespace: AttachmentNamespace,
+    ) -> Self {
+        self.files_home = files_home;
+        self.attachment_namespace = namespace;
+        self
     }
 
     async fn read_chat(&self, session: Uuid) -> Result<Option<StoredChat>, TransactionError> {
@@ -337,12 +356,77 @@ impl HostPorts for StoredPorts {
             if !fence.is_armed_for(&self.pool) {
                 return Err(UNAVAILABLE.into());
             }
+            // Attachment mutation (900) precedes the session lock (950).
+            // History writers also lock the session before the conversation fence.
+            let clear = self
+                .pool
+                .fenced_transaction(Some(&ChatAttachmentMutation), async |tx| {
+                    let Some(row) = owner.lock(tx).await? else {
+                        return Ok(None);
+                    };
+                    let status: Option<String> = row.try_get("status")?;
+                    if matches!(status.as_deref(), None | Some("deleted")) {
+                        return Ok(None);
+                    }
+                    let Some(attachments) =
+                        clear_history_in(tx, owner.session, owner.project).await?
+                    else {
+                        return Ok(None);
+                    };
+                    if !chat_rows::clear(tx, owner.session, owner.project, self.status.clone())
+                        .await?
+                    {
+                        return Err(TransactionError::Aborted);
+                    }
+                    Ok(Some(attachments))
+                });
+            let attachments = fence
+                .clone()
+                .scope(clear)
+                .await
+                .map_err(|_: TransactionError| UNAVAILABLE.to_owned())?;
+            let Some(attachments) = attachments else {
+                return Ok(false);
+            };
+            fence.scope(async {
+                let attachment_owner = AttachmentOwner {
+                    pool: &self.pool,
+                    files_home: self.files_home.as_deref(),
+                    namespace: self.attachment_namespace,
+                };
+                let conversation_id = owner.session.to_string();
+                for id in attachments {
+                    let scope = CleanupScope::Clear {
+                        conversation_id: &conversation_id,
+                        target_session_id: Some(owner.session),
+                    };
+                    if remove_owned_attachment(&attachment_owner, id, owner.project, scope).await.is_err() {
+                        tracing::warn!(attachment_id = %id, "Chat clear could not remove an attachment");
+                    }
+                }
+                Ok(true)
+            }).await
+        })
+    }
+
+    fn expire<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let Some(owner) = ChatOwner::from_turn(target, self.machine) else {
+                return Ok(false);
+            };
+            let fence = self.pool.capture_fence();
+            if !fence.is_armed_for(&self.pool) {
+                return Err(UNAVAILABLE.into());
+            }
             fence
                 .scope(self.pool.fenced_transaction(None, async |tx| {
                     if owner.lock(tx).await?.is_none() {
                         return Ok(false);
                     }
-                    chat_rows::clear(tx, owner.session, owner.project, self.status.clone()).await
+                    update_status_in(tx, owner.session, "expired", None, self.status.clone())
+                        .await
+                        .map(|row| row.is_some())
+                        .map_err(|_| TransactionError::Aborted)
                 }))
                 .await
                 .map_err(|_: TransactionError| UNAVAILABLE.into())

@@ -4705,6 +4705,7 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 
 <!-- gport:kept debt:CHAT-2 -->
 - Continuing a spawned agent session as chat requires the operator to stop the agent first. Native Observe refuses a terminal row with an `agent_run_id`, while Python stops the agent run before continuing.
+- Native `clear_chat` also clears stored conversations without a live provider. History removal, attachment binding, and the session marker and status commit together. A database failure returns an error and preserves the chat, where Python warns and acknowledges. After commit, the existing attachment cleanup removes files inside the files home. Repeating clear retries retained attachment rows. Remote files run in Node mode without a native serve pool, and the front door forwards WebSockets to the hub (`gcore/src/bootstrap/run_mode.rs`, `gdaemon/src/serve/start.rs`).
 <!-- gport:end debt:CHAT-2 -->
 
 ### VOICE: Voice
