@@ -70,9 +70,6 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
     )
     .await?;
     let (_lease, receiver) = tokio::sync::watch::channel(LeaseState::Active);
-    let home = tempfile::tempdir()?;
-    let bootstrap = home.path().join("bootstrap.yaml");
-    std::fs::write(home.path().join("machine_id"), Uuid::new_v4().to_string())?;
     let local = format!(
         "datastore_mode: local\nhub: {hub}\ndatabase_url: {}\n",
         fixture.url()
@@ -89,7 +86,11 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
         .map(|entry| entry.backend)
         .collect();
     assert_eq!(default_owners, [RouteBackend::Proxy; 2]);
-    let supervisor = |routes: &BTreeMap<String, RouteBackend>, epoch| -> Result<_> {
+    let supervisor = |config: &str, routes: &BTreeMap<String, RouteBackend>, epoch| -> Result<_> {
+        // Each supervisor claims an exclusive PID file in its own daemon home.
+        let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join("bootstrap.yaml"), config)?;
+        std::fs::write(home.path().join("machine_id"), Uuid::new_v4().to_string())?;
         let fence = WriteFence::new(deployment, epoch);
         let pool = Pool::build(
             fixture.url(),
@@ -121,7 +122,7 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
                 .with_native_families(&family, &activation)
                 .with_worker_owners(&family, &activation)?;
         supervisor.fence = Some(fence);
-        Ok(supervisor)
+        Ok((home, supervisor))
     };
 
     for (config, routes, native_cron) in [
@@ -131,8 +132,7 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
         (local.as_str(), &proxy_cron, false),
         (local.as_str(), &native, false),
     ] {
-        std::fs::write(&bootstrap, config)?;
-        let supervisor = supervisor(routes, 2)?;
+        let (_home, supervisor) = supervisor(config, routes, 2)?;
         let (registry, _) = supervisor.production_lease(native_cron);
         supervisor.handoff_code_index_prune(&registry).await?;
         assert!(
@@ -151,8 +151,7 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
         );
     }
 
-    std::fs::write(&bootstrap, &local)?;
-    let stale = supervisor(&native, 1)?;
+    let (_stale_home, stale) = supervisor(&local, &native, 1)?;
     let (registry, _) = stale.production_lease(true);
     assert!(stale.handoff_code_index_prune(&registry).await.is_err());
     assert!(
@@ -166,7 +165,7 @@ async fn check_prune_handoff(hub: bool) -> Result<()> {
     assert!(current.enabled);
     assert_eq!(current.next_run_at, Some(due));
 
-    let active = supervisor(&native, 2)?;
+    let (_active_home, active) = supervisor(&local, &native, 2)?;
     let (registry, _) = active.production_lease(true);
     active.handoff_code_index_prune(&registry).await?;
     active.handoff_code_index_prune(&registry).await?;
