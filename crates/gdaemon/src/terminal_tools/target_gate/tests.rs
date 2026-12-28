@@ -49,6 +49,55 @@ fn run_owned_target_binding_locks_terminal_before_session() -> Result<()> {
     })
 }
 
+#[test]
+fn run_owned_cross_project_locks_terminal_before_ancestry() -> Result<()> {
+    with_bound_terminal_dispatch(|pool, mut context, dispatch| async move {
+        context.dispatch_authority = Some(dispatch.authority().clone());
+        context.project_id = Some(OTHER_PROJECT.into());
+        change(
+            &pool,
+            &format!(
+                "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Other');
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, parent_session_id)
+                 VALUES ('{ANCESTRY_BRIDGE}', 'lock-order-ancestor', '{MACHINE}', 'codex',
+                         '{PROJECT}', 'active', '{CALLER}');
+                 UPDATE sessions SET project_id = '{OTHER_PROJECT}', parent_session_id = '{ANCESTRY_BRIDGE}'
+                 WHERE id = '{TARGET}';
+                 UPDATE terminals SET project_id = '{OTHER_PROJECT}' WHERE id = '{TERMINAL}'"
+            ),
+        )
+        .await?;
+        let terminal = Uuid::parse_str(TERMINAL)?;
+        let bound = seed_run_owned_terminal(
+            &pool,
+            Uuid::parse_str(CALLER)?,
+            Uuid::parse_str(TARGET)?,
+            terminal,
+        )
+        .await?;
+        assert_eq!(bound.project_id, Uuid::parse_str(OTHER_PROJECT)?);
+        let gate = NativeTargetGate::new(pool.clone(), TerminalRouteSlot::default());
+        let admission = async {
+            Ok(gate
+                .api_key_admits(&context, &bound, Duration::from_secs(10))
+                .await)
+        };
+        let ancestor = Uuid::parse_str(ANCESTRY_BRIDGE)?;
+        let (pane_locked, admitted) =
+            with_session_held(&pool, ancestor, terminal, admission).await?;
+        assert!(
+            admitted,
+            "the owner API key must retain cross-project authority"
+        );
+        assert!(
+            pane_locked,
+            "the run-owned pane must be locked before ancestry"
+        );
+        drop(dispatch);
+        Ok(())
+    })
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Counts {
     foreground: usize,
