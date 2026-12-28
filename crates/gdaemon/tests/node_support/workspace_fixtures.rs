@@ -55,6 +55,15 @@ pub fn source_repo(root: &Path) -> Result<PathBuf> {
     Ok(source)
 }
 
+/// Leaves the evidence of an interrupted project update in `root`.
+pub fn pending_recovery(root: &Path) -> Result<()> {
+    let recovery = root.join(".gobby/.project-update-recovery");
+    fs::create_dir(&recovery)?;
+    fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700))?;
+    fs::write(recovery.join("pending.json"), "{}")?;
+    Ok(())
+}
+
 /// Clones `source` to `dest`, the starting shape of a clone-mode workspace.
 pub fn clone_of(source: &Path, dest: &Path) -> Result<PathBuf> {
     if let Some(parent) = dest.parent() {

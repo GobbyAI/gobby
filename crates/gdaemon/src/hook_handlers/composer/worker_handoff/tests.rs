@@ -530,7 +530,7 @@ async fn a_queued_handoff_rechecks_its_lease_before_writing() {
             Instant::now() + HOP_DEADLINE,
         )
         .await;
-    assert_eq!(first, Err(OpError::Deadline));
+    assert_eq!(first, Err((OpError::Deadline, "deadline_after_frame")));
     let preceding = h.worker.ops();
     assert_eq!(preceding.len(), 1, "the timed-out frame is on the wire");
     let port = h.hop();

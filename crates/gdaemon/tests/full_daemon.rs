@@ -339,6 +339,48 @@ fn teardown_fails_and_stops_a_process_left_in_the_run_root() {
     assert!(!pid_alive(pid), "teardown must stop the stray {pid}");
 }
 
+/// A stored worker queue size outside its range refuses the start, naming the key and the
+/// range.
+#[test]
+fn a_worker_queue_size_out_of_range_refuses_the_start() {
+    let Some(_) = test_hub() else {
+        return;
+    };
+    let started = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
+        .seed(|context| {
+            let operator_key = python_seed(context)?;
+            gobby_core::postgres::connect_readwrite_without_grant(context.database_url)
+                .map_err(|error| error.to_string())?
+                .execute(
+                    "INSERT INTO config_store (key, value) VALUES ($1, $2)",
+                    &[&"python_worker.queue_capacity", &"65"],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(operator_key)
+        })
+        .start();
+    match started {
+        Err(FullDaemonError::FailedStart {
+            reason, teardown, ..
+        }) => {
+            assert_eq!(teardown, None, "the failed start's teardown must complete");
+            assert!(
+                reason.contains(
+                    "Invalid worker setting python_worker.queue_capacity: \
+                     use a whole number from 1 to 64"
+                ),
+                "the refusal must name the key and its range; the log lines naming the key: {:?}",
+                reason
+                    .lines()
+                    .filter(|line| line.contains("python_worker.queue_capacity"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        Err(other) => panic!("the start must be refused by the queue size, got {other}"),
+        Ok(_) => panic!("a queue size of 65 must not start"),
+    }
+}
+
 /// A start whose readiness never passes tears down the worker it had started, and reports
 /// the pids it held. The worker must be running when readiness fails, so the test proves the
 /// teardown reached a live worker and not an empty launch.

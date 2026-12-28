@@ -15,7 +15,9 @@ pub(super) use claude_config::{
 #[cfg(unix)]
 use super::workspace::git_output;
 #[cfg(unix)]
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+#[cfg(unix)]
+use gobby_core::project_metadata::{self, Metadata, MetadataRefusal};
 use serde_json::Value;
 #[cfg(unix)]
 use serde_json::{Map, json};
@@ -63,10 +65,13 @@ pub(crate) const DROID_HOOK_NAMES: [&str; 9] = [
 ];
 const GOBBY_OWNED: &str = "--gobby-owned";
 const HOOK_PLACEHOLDER: &str = "__GOBBY_HOOK_COMMAND__";
+/// The copied `project.json` limit, the same as for a new clone's.
+#[cfg(unix)]
+const MAX_PROJECT_BYTES: u64 = 1024 * 1024;
 
 /// Runs the five repair steps for `provider` in `path`, copying hooks from
-/// `source_root`. Steps the Python oracle warns on only warn here. Malformed
-/// project metadata or MCP config fails the call, as it aborts spawn there.
+/// `source_root`. Steps the Python oracle warns on only warn here. Refused project
+/// metadata fails the call before anything is written; malformed MCP config fails it too.
 #[cfg(unix)]
 pub async fn repair(
     source_root: &Path,
@@ -74,11 +79,14 @@ pub async fn repair(
     provider: &str,
     env: &RepairEnv<'_>,
 ) -> Result<()> {
+    let source = source_project(source_root).await?;
     match provider {
         "droid" => warn_on_error("droid isolation hooks", write_droid_hooks(env.home, path)),
         _ => copy_provider_hooks(source_root, path, provider).await?,
     }
-    project_marker(source_root, path).await?;
+    if let Some(source) = source {
+        project_marker(&source, source_root, path).await?;
+    }
     warn_on_error(
         "python environment seed",
         seed::preseed(path, env.uv, env.seed_timeout).await,
@@ -150,19 +158,45 @@ fn copy_tree(
     Ok(())
 }
 
+/// The source checkout's `project.json`: the bytes repair copies and the object they hold.
+#[cfg(unix)]
+struct SourceProject {
+    bytes: Vec<u8>,
+    data: Metadata,
+}
+
+/// Reads the source's project metadata under its guard, or `None` when it has none. The lock
+/// is released before this returns, so no git call runs under it.
+#[cfg(unix)]
+async fn source_project(source_root: &Path) -> Result<Option<SourceProject>> {
+    let root = source_root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let guard = match project_metadata::lock(&root, project_metadata::MAX_LOCK_WAIT) {
+            Err(MetadataRefusal::Unreadable(ErrorKind::NotFound)) => return Ok(None),
+            guard => guard?,
+        };
+        let Some(data) = guard.read()? else {
+            return Ok(None);
+        };
+        let bytes = guard.read_raw_bounded(MAX_PROJECT_BYTES)?;
+        Ok(bytes.map(|bytes| SourceProject { bytes, data }))
+    })
+    .await
+    .context("project metadata task")?
+    .map_err(|refusal: MetadataRefusal| {
+        anyhow!(
+            "project metadata of {} refused: {refusal:?}",
+            source_root.display()
+        )
+    })
+}
+
 /// Writes `.gobby/project.json` when missing and the isolation marker that pins
 /// the parent checkout. The marker's base is the workspace's selected HEAD.
 #[cfg(unix)]
-async fn project_marker(source_root: &Path, path: &Path) -> Result<()> {
-    let source_project = source_root.join(".gobby/project.json");
-    if !source_project.exists() {
-        return Ok(());
-    }
-    let source_bytes =
-        fs::read(&source_project).with_context(|| format!("read {}", source_project.display()))?;
-    let source_data: Value = serde_json::from_slice(&source_bytes)
-        .with_context(|| format!("parse {}", source_project.display()))?;
-    let parent_id = source_data
+async fn project_marker(source: &SourceProject, source_root: &Path, path: &Path) -> Result<()> {
+    let parent_id = source
+        .data
         .get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
@@ -199,7 +233,7 @@ async fn project_marker(source_root: &Path, path: &Path) -> Result<()> {
 
     let target_project = path.join(".gobby/project.json");
     if !target_project.exists() {
-        write_atomic(&target_project, &source_bytes)?;
+        write_atomic(&target_project, &source.bytes)?;
     }
     write_atomic(&marker_path, &pretty(&Value::Object(marker))?)
 }

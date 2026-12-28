@@ -108,6 +108,64 @@ fn recheck_accepts_real_grants_the_rendered_policy_carries() -> Result<()> {
     recheck_cache_grants(layout, &grants)
 }
 
+/// The declared write roots come from project metadata read under its guard.
+#[test]
+fn project_write_paths_refuse_unreadable_project_metadata() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for refusal in ["PendingRecovery", "LockDeadline", "Malformed", "NotObject"] {
+        let root = tempfile::tempdir()?;
+        let gobby = root.path().join(".gobby");
+        fs::create_dir(&gobby)?;
+        let project = gobby.join("project.json");
+        fs::write(&project, r#"{"sandbox":{"extra_write_paths":["build"]}}"#)?;
+        let mut held = None;
+        match refusal {
+            "PendingRecovery" => {
+                let recovery = gobby.join(".project-update-recovery");
+                fs::create_dir(&recovery)?;
+                fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700))?;
+                fs::write(recovery.join("pending.json"), "{}")?;
+            }
+            "LockDeadline" => {
+                held = Some(
+                    gobby_core::project_metadata::lock(root.path(), std::time::Duration::ZERO)
+                        .map_err(|refusal| anyhow!("{refusal:?}"))?,
+                );
+            }
+            "Malformed" => fs::write(&project, "{")?,
+            _ => fs::write(&project, "[]")?,
+        }
+
+        let outcome = project_write_paths(root.path());
+        drop(held);
+
+        let error = outcome.err().context(refusal)?;
+        assert!(error.to_string().contains(refusal), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn project_write_paths_read_declared_roots_and_absent_metadata() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    assert!(project_write_paths(root.path())?.is_empty(), "no .gobby");
+    fs::create_dir(root.path().join(".gobby"))?;
+    assert!(
+        project_write_paths(root.path())?.is_empty(),
+        "no project.json"
+    );
+    fs::write(
+        root.path().join(".gobby/project.json"),
+        r#"{"sandbox":{"extra_write_paths":["build"]}}"#,
+    )?;
+    assert_eq!(
+        project_write_paths(root.path())?,
+        [granted(&root.path().join("build"))]
+    );
+    Ok(())
+}
+
 fn inputs_with_build_root(gobby_home: &Path, build_root: &Path, workspace: &Path) -> PolicyInputs {
     PolicyInputs {
         provider: "claude".into(),
@@ -286,15 +344,10 @@ fn a_compiled_native_policy_builds_plain_incremental() -> Result<()> {
         let mut inputs = native_inputs(&gobby_home, &workspace);
         inputs.build_root = build_root.canonicalize()?;
         inputs.allow_run_unix_sockets = socket_granted;
-        let run_tmp = text(&resolve_nonstrict(
-            &gobby_home
-                .join("run")
-                .join("sandbox")
-                .join("r1")
-                .join("tmp"),
-        ));
+        let _short_tmp = ShortTmp(gobby_home.join("run/sandbox/r1/tmp-path"));
 
         let policy = compile_policy(&inputs, &[], &[])?;
+        let run_tmp = text(&resolve_nonstrict(Path::new(&policy.env["TMPDIR"])));
 
         for key in [
             "CARGO_INCREMENTAL",
@@ -315,6 +368,112 @@ fn a_compiled_native_policy_builds_plain_incremental() -> Result<()> {
             policy.sandbox.allow_unix_sockets.contains(&run_tmp),
             socket_granted && cfg!(target_os = "macos")
         );
+    }
+    Ok(())
+}
+
+/// Removes the short run tmp a layout registered in this `tmp-path` file.
+struct ShortTmp(PathBuf);
+
+impl Drop for ShortTmp {
+    fn drop(&mut self) {
+        if let Ok(path) = fs::read_to_string(&self.0) {
+            // Only an empty folder goes, so a wrong registration cannot remove anything else.
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+/// Native inputs over real folders, with the socket grant.
+fn short_tmp_inputs(dir: &Path) -> Result<PolicyInputs> {
+    let (gobby_home, workspace) = (dir.join("gobby"), dir.join("checkout"));
+    let build_root = dir.join("GobbyBuild");
+    for path in [&gobby_home, &workspace, &build_root] {
+        fs::create_dir_all(path)?;
+    }
+    let mut inputs = native_inputs(&gobby_home, &workspace);
+    inputs.build_root = build_root.canonicalize()?;
+    Ok(inputs)
+}
+
+/// `prepare_short_run_tmp`: a Unix socket path is limited to about 100 bytes, so a run with the
+/// socket grant gets a short folder outside the Gobby home, whatever that home's length.
+#[test]
+fn a_socket_granted_run_keeps_one_registered_short_tmp() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let inputs = short_tmp_inputs(dir.path())?;
+    let registration = inputs.gobby_home.join("run/sandbox/r1/tmp-path");
+    let _short_tmp = ShortTmp(registration.clone());
+    let mode = |path: &Path| -> Result<u32> {
+        Ok(fs::symlink_metadata(path)?.permissions().mode() & 0o777)
+    };
+
+    let tmp = run_layout(&inputs, &BTreeMap::new())?.tmp;
+
+    let temp_root = std::env::temp_dir().canonicalize()?;
+    assert_eq!(tmp.parent(), Some(temp_root.as_path()));
+    let name = text(Path::new(tmp.file_name().context("a folder name")?));
+    assert!(name.starts_with("gobby-") && name.len() == 14, "{name}");
+    assert_eq!(fs::read_to_string(&registration)?, text(&tmp));
+    assert_eq!((mode(&tmp)?, mode(&registration)?), (0o700, 0o600));
+
+    // A launch lays out twice, and a resumed run finds its folder already removed.
+    assert_eq!(run_layout(&inputs, &BTreeMap::new())?.tmp, tmp);
+    fs::remove_dir(&tmp)?;
+    assert_eq!(run_layout(&inputs, &BTreeMap::new())?.tmp, tmp);
+    assert_eq!(mode(&tmp)?, 0o700);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_run_without_the_socket_grant_keeps_its_tmp_under_the_root() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut inputs = short_tmp_inputs(dir.path())?;
+    inputs.allow_run_unix_sockets = false;
+
+    let layout = run_layout(&inputs, &BTreeMap::new())?;
+
+    assert_eq!(layout.tmp, layout.root.join("tmp"));
+    assert!(!layout.root.join("tmp-path").exists());
+    Ok(())
+}
+
+#[test]
+fn a_foreign_tmp_registration_refuses_the_layout() -> Result<()> {
+    for linked in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let inputs = short_tmp_inputs(dir.path())?;
+        let root = inputs.gobby_home.join("run/sandbox/r1");
+        fs::create_dir_all(&root)?;
+        let foreign = dir.path().join("foreign");
+        fs::create_dir(&foreign)?;
+        fs::write(foreign.join("kept.txt"), b"kept")?;
+        let registration = root.join("tmp-path");
+        // A path the layout would accept, free again once its folder is dropped, so only the
+        // link itself can refuse.
+        let valid = tempfile::Builder::new()
+            .prefix("gobby-")
+            .rand_bytes(8)
+            .tempdir_in(std::env::temp_dir().canonicalize()?)?
+            .path()
+            .to_path_buf();
+        let _short_tmp = ShortTmp(registration.clone());
+        if linked {
+            let target = dir.path().join("registration");
+            fs::write(&target, text(&valid))?;
+            symlink(&target, &registration)?;
+        } else {
+            fs::write(&registration, text(&foreign))?;
+        }
+
+        let layout = run_layout(&inputs, &BTreeMap::new());
+
+        assert!(layout.is_err(), "linked {linked}: the layout must refuse");
+        assert!(!valid.exists(), "linked {linked}: the folder was created");
+        assert_eq!(fs::read(foreign.join("kept.txt"))?, b"kept");
     }
     Ok(())
 }

@@ -1411,6 +1411,41 @@ async fn preparation_failures_report_exits() -> Result<()> {
     Ok(())
 }
 
+/// An interrupted project update stops a launch in a new worktree and in the checkout itself.
+#[tokio::test]
+async fn pending_project_recovery_refuses_the_launch() -> Result<()> {
+    for mode in [SpawnMode::Worktree, SpawnMode::None] {
+        let mut fixture = CommandsFixture::new(false).await?;
+        if mode == SpawnMode::None {
+            fixture.launch.payload.workspace = SpawnWorkspace {
+                mode,
+                path: None,
+                branch_name: None,
+                base_branch: None,
+            };
+        }
+        pending_recovery(Path::new(&fixture.launch.payload.source_root))?;
+        let id = fixture.launch.payload.run_id.clone();
+        ok(
+            &fixture.call(fixture.spawn("recovery")).await,
+            "recovery",
+            json!({"accepted":true}),
+        );
+        fixture
+            .wait_state(|state| {
+                state.exits.iter().any(|entry| entry.exit.run_id == id)
+                    || state
+                        .runs
+                        .get(&id)
+                        .is_some_and(|run| run.phase == RunPhase::Launched)
+            })
+            .await;
+        assert_eq!(count(&fixture.launch.host, "spawn"), 0, "{mode:?}");
+        fixture.exit(ExitReason::PrepareFailed, false).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn terminal_write_dispositions() -> Result<()> {
     let fixture = CommandsFixture::new(false).await?;

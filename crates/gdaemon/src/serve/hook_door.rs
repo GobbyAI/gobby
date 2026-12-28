@@ -424,8 +424,17 @@ fn terminal_handles(
         "TerminalRouteSlot",
     )?;
     let observer = focus_observer(host, Arc::clone(&handles.wake), Arc::new(NativeWebChatWake));
-    let (receiver, ledger, probe) =
-        ComposerFeed::start(handles.home.clone(), Arc::clone(&handles.pool), handles.hub);
+    let (ledger, probe) =
+        if let Some(owner) = ctx.extension::<crate::wake_host::NativeComposerLedger>() {
+            let ledger = Arc::clone(&owner.0);
+            let probe = Arc::new(crate::wake_host::LedgerProbe(Arc::clone(&ledger)));
+            (ledger, probe)
+        } else {
+            let (receiver, ledger, probe) =
+                ComposerFeed::start(handles.home.clone(), Arc::clone(&handles.pool), handles.hub);
+            *feed = Some(receiver);
+            (ledger, probe)
+        };
     #[cfg(unix)]
     if let Some(gate) = ctx.extension::<crate::terminal_tools::target_gate::NativeTargetGate>()
         && !gate.attach_ledger(Arc::clone(&ledger))
@@ -433,7 +442,6 @@ fn terminal_handles(
         tracing::error!(target: TARGET, "Composer ledger already attached");
         return None;
     }
-    *feed = Some(receiver);
     Some(TerminalHandles {
         route: Arc::new(SlotRoute::new(slot, observer)),
         ledger,

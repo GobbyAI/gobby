@@ -47,7 +47,9 @@ use crate::hook_deferred_activation::StartupAdmission;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_dispatch_composition::LaneHookOwners;
 use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
+use crate::hook_handlers::session_start::terminal_owner::native::reported_pane::PaneProbe;
 use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
+use crate::native_seat_repair::SystemProbe;
 
 /// The help routing of a delivery that carries no prompt: the deferred start consults routing
 /// only for a prompt, so nothing here is ever asked.
@@ -615,6 +617,10 @@ impl Lanes {
         let pane = ProvenPane::new(
             self.session_start()
                 .terminal_store(status, self.turns_arc()),
+            PaneProbe::configured(
+                Arc::new(SystemProbe),
+                &handles.config.borrow().active_values,
+            ),
             peer.clone(),
             delivery.caller().revived,
         );

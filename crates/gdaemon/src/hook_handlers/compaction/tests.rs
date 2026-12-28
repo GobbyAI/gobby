@@ -241,7 +241,7 @@ impl CompactionSessions for Recorder {
 }
 
 impl CompactionTerminal for Recorder {
-    fn record_submit(&self, target: CompactionTarget) -> CompactionEffect<'_> {
+    fn record_submit(&self, target: CompactionTarget, _: DateTime<Utc>) -> CompactionEffect<'_> {
         Box::pin(ready(self.record(Submit, target)))
     }
 

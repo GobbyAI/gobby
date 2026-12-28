@@ -23,7 +23,7 @@ async fn a_composer_op_sends_no_frame_after_the_lease_is_lost() -> Result<()> {
         let current = watch::channel(Some(rig.ops.clone())).1;
         let composer = composer_over(Arc::clone(&pool), current);
 
-        let call = composer.submitted(binding()?);
+        let call = composer.submitted(binding()?, at(5));
         let (answer, sent) = call_around_loss(&rig, (&pool, &fence), loss, call).await;
 
         answer?;

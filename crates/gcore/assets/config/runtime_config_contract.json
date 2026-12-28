@@ -3627,6 +3627,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 120.0,
+      "description": "Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item.",
+      "key": "hooks.composer_submit_wait_seconds",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 16,
       "description": "Maximum pending inter-session messages considered for one Native Grok briefing.",
       "key": "hooks.grok_pending_message_selection",
@@ -3750,6 +3762,30 @@
       "default": 120,
       "description": "Provider hook timeout in seconds emitted by supported installers.",
       "key": "hooks.provider_timeout",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 4,
+      "description": "Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it.",
+      "key": "hooks.terminal_probe_max_threads",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 100,
+      "description": "Milliseconds a native hook may spend proving that its CLI runs in the pane it reports. Over it the stored pane stays as it is. Python does not read it.",
+      "key": "hooks.terminal_probe_timeout_ms",
       "machineExport": false,
       "namespace": "hooks",
       "secrecy": "none",
@@ -5131,6 +5167,18 @@
       "visibility": "public"
     },
     {
+      "activation": "restart_required",
+      "daemonKey": false,
+      "default": 4,
+      "description": "Calls that can wait for the Python worker, from 1 to 64. The worker serves one call at a time, so a longer queue adds waiting.",
+      "key": "python_worker.queue_capacity",
+      "machineExport": false,
+      "namespace": "python_worker",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
       "activation": "live",
       "daemonKey": true,
       "default": [
@@ -5979,6 +6027,18 @@
       "namespace": "terminal_host",
       "secrecy": "none",
       "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 1.0,
+      "description": "Seconds between native composer ledger save attempts.",
+      "key": "terminal_host.composer_ledger_save_interval_seconds",
+      "machineExport": false,
+      "namespace": "terminal_host",
+      "secrecy": "none",
+      "type": "number",
       "visibility": "public"
     },
     {

@@ -176,6 +176,8 @@ pub(super) fn spawn_plan(
             &owned_payload,
             &owned_cwd,
         )
+        // Only a launch on the hub's own machine records the socket root.
+        .map(|(argv, env, _)| (argv, env))
     })
 }
 
@@ -230,6 +232,10 @@ async fn abort_cancelled(agents: &NodeAgents, host_terminal_id: &str) -> LaunchF
     )
 }
 
+/// A prepared launch: the argv, the env, and the run's granted Unix socket root.
+#[cfg(unix)]
+type Prepared = (Vec<String>, BTreeMap<String, String>, Option<String>);
+
 /// The blocking half of a launch: the agy gate, trust, the prompt file, the chokepoint, and the
 /// provider's argv and env.
 #[cfg(unix)]
@@ -239,17 +245,7 @@ pub(crate) fn prepare(
     run_id: &str,
     payload: &SpawnPayload,
     cwd: &Path,
-) -> Result<(Vec<String>, BTreeMap<String, String>), LaunchFailure> {
-    let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
-    if private_prompt
-        && payload.provider == "droid"
-        && payload.droid_mode == crate::node_commands::DroidMode::Exec
-    {
-        return Err(LaunchFailure::new(
-            ExitReason::PrepareFailed,
-            "droid_exec_stdin_unverified",
-        ));
-    }
+) -> Result<Prepared, LaunchFailure> {
     if matches!(
         payload.workspace.mode,
         SpawnMode::Worktree | SpawnMode::Clone
@@ -261,6 +257,16 @@ pub(crate) fn prepare(
             &context.home.join(".claude.json"),
         )
         .map_err(prepare_error)?;
+    }
+    let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
+    if private_prompt
+        && payload.provider == "droid"
+        && payload.droid_mode == crate::node_commands::DroidMode::Exec
+    {
+        return Err(LaunchFailure::new(
+            ExitReason::PrepareFailed,
+            "droid_exec_stdin_unverified",
+        ));
     }
     if payload.provider == "agy" {
         ensure_agy_support(&context.path_env, cwd)
@@ -333,7 +339,7 @@ pub(crate) fn prepare(
         prefix.extend(argv);
         argv = prefix;
     }
-    Ok((argv, provider_env.env))
+    Ok((argv, provider_env.env, sandbox.run_socket_root))
 }
 
 #[cfg(unix)]

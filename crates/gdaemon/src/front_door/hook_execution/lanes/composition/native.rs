@@ -422,6 +422,7 @@ impl DoorHandlers<'_> {
                 status: &status,
                 projects: &PinnedProject,
                 turns: lanes.turns_arc(),
+                raised_at: crate::hook_handlers::event_time(event),
                 owner_context: &owner_context,
                 caller: local_caller,
                 clear,

@@ -614,6 +614,7 @@ def is_removed_config_store_key(key: str) -> bool:
 _RESTART_PATHS = frozenset(
     {
         "cors_origins",
+        "hooks.terminal_probe_max_threads",
         "http_body_drain_timeout_ms",
         "mcp_allowed_hosts",
         "test_mode",
@@ -636,6 +637,7 @@ _RESTART_NESTED_PATHS = frozenset(
         "ui.enabled",
         "ui.mode",
         "ui.web_dir",
+        "terminal_host.composer_ledger_save_interval_seconds",
         "terminal_host.wake_dispatch_timeout_ms",
         # Read once, when the periodic refresh task starts.
         "provider_capabilities.refresh_enabled",
@@ -793,6 +795,16 @@ def _supplemental_key_specs() -> tuple[ConfigKeySpec, ...]:
             Annotated[int, Field(ge=1)],
             8192,
             description="Maximum UTF-8 bytes in the native MCP description prompts combined.",
+        ),
+        ConfigKeySpec(
+            "python_worker.queue_capacity",
+            Annotated[int, Field(ge=1, le=64)],
+            4,
+            activation=ActivationPolicy.RESTART_REQUIRED,
+            description=(
+                "Calls that can wait for the Python worker, from 1 to 64. The worker serves one "
+                "call at a time, so a longer queue adds waiting."
+            ),
         ),
     )
     machine = (

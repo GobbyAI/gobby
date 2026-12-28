@@ -1,5 +1,9 @@
 //! The Native write runtime over its own authenticated host connection.
 
+#[cfg(unix)]
+#[path = "write_runtimes/composer_persistence.rs"]
+mod composer_persistence;
+
 use super::common;
 
 #[cfg(unix)]
@@ -353,6 +357,7 @@ async fn serve(
                     Some("hello") if request["control_token"] == TOKEN => json!({
                         "ok": true, "protocol_version": PROTOCOL_VERSION,
                         "host_epoch": current, "version": "fixture", "capabilities": [],
+                        "connection_id": format!("fixture:{connection}"),
                     }),
                     Some("hello") => json!({"ok": false, "error": "invalid_token"}),
                     Some("ping") => json!({

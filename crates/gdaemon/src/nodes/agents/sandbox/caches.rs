@@ -10,9 +10,12 @@ use super::{
 };
 use crate::node_commands::{Sandbox, SandboxBackend};
 use anyhow::{Result, anyhow, bail};
+use gobby_core::project_metadata;
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -182,15 +185,9 @@ fn sandbox_write_paths(env: &BTreeMap<String, String>, inputs: &PolicyInputs) ->
 /// `get_project_sandbox_config(root).extra_write_paths`: the checkout's declared write
 /// roots, each resolved and required to be a strict descendant of the checkout.
 pub(super) fn project_write_paths(root: &Path) -> Result<Vec<String>> {
-    let config_path = root.join(".gobby").join("project.json");
-    if !config_path.is_file() {
-        return Ok(Vec::new());
-    }
-    let bytes = fs::read(&config_path)
-        .map_err(|error| anyhow!("cannot read {}: {error}", config_path.display()))?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| anyhow!("cannot parse {}: {error}", config_path.display()))?;
-    let Some(section) = value.get("sandbox") else {
+    let metadata = project_metadata::read(root, project_metadata::MAX_LOCK_WAIT)
+        .map_err(|refusal| anyhow!("project metadata of {} refused: {refusal:?}", text(root)))?;
+    let Some(section) = metadata.as_ref().and_then(|data| data.get("sandbox")) else {
         return Ok(Vec::new());
     };
     let invalid = || {
@@ -261,11 +258,14 @@ pub(super) fn native_cargo_grants(
     inputs: &PolicyInputs,
     layout: &RunLayout,
 ) -> (Option<String>, BTreeMap<String, String>) {
-    let run_sockets = inputs.allow_run_unix_sockets
-        && inputs.sandbox.backend == SandboxBackend::Srt
-        && inputs.platform == "darwin";
-    let socket_root = run_sockets.then(|| text(&resolve_nonstrict(&layout.tmp)));
+    let socket_root = grants_run_sockets(inputs).then(|| text(&resolve_nonstrict(&layout.tmp)));
     (socket_root, cargo_environment())
+}
+
+fn grants_run_sockets(inputs: &PolicyInputs) -> bool {
+    inputs.allow_run_unix_sockets
+        && inputs.sandbox.backend == SandboxBackend::Srt
+        && inputs.platform == "darwin"
 }
 
 /// Mirrors `cargo_environment.cargo_environment`: agent builds are plain incremental builds,
@@ -360,6 +360,41 @@ fn secure_policy_directory(gobby: &Path, run_id: &str) -> Result<PathBuf> {
         bail!("agent run ID has no safe policy-directory characters");
     }
     Ok(gobby.join("run").join("sandbox").join(safe))
+}
+
+/// `prepare_short_run_tmp`: the run's short temporary directory outside the Gobby home, so its
+/// Unix socket paths stay within the length limit. The run root registers it, so a later layout
+/// uses the same one and the reaper removes it.
+fn prepare_short_run_tmp(root: &Path) -> Result<PathBuf> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)?;
+    if let Some(path) = super::reaper::registered_run_tmp(root)? {
+        // The reaper check above refused anything but this user's real directory here.
+        if !path.exists() {
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+        }
+        return Ok(path);
+    }
+    let path = tempfile::Builder::new()
+        .prefix("gobby-")
+        .rand_bytes(8)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?
+        .keep();
+    let registered = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join(super::reaper::RUN_TMP_REGISTRATION))
+        .and_then(|mut file| file.write_all(text(&path).as_bytes()));
+    if let Err(error) = registered {
+        // Only the empty directory made above goes.
+        let _ = fs::remove_dir(&path);
+        return Err(anyhow!("register the run temp directory: {error}"));
+    }
+    Ok(path)
 }
 
 /// `sandbox_cache_path`: refuse a cache path reached through a link, because a run
@@ -513,9 +548,15 @@ pub(super) fn run_layout(
     check_cache_path(&shared_cache, &shared_cache.join("cargo-home"))?;
     check_cache_path(&build_sandbox, &cargo_target)?;
     check_cache_path(&shared_cache, &shared_cache.join(ZIG_CACHE))?;
+    let srt_on_linux = inputs.sandbox.backend == SandboxBackend::Srt && inputs.platform == "linux";
+    let tmp = if grants_run_sockets(inputs) || srt_on_linux {
+        prepare_short_run_tmp(&root)?
+    } else {
+        root.join("tmp")
+    };
     Ok(RunLayout {
         root: root.clone(),
-        tmp: root.join("tmp"),
+        tmp,
         hooks: root.join("hooks"),
         logs: root.join("logs"),
         cache: root.join("cache"),

@@ -348,6 +348,7 @@ impl SpawnIo for HostIo {
                 .ok()?;
             }
             let run = payload.run_id.parse().ok()?;
+            let child = payload.session_id.parse().ok()?;
             let runtime = issue_spawn_grant(
                 &self.pool,
                 &self.credentials,
@@ -358,7 +359,7 @@ impl SpawnIo for HostIo {
                     workspace: cwd.to_str()?,
                     machine: self.machine,
                     project: payload.project_id.parse().ok()?,
-                    child: payload.session_id.parse().ok()?,
+                    child,
                     run,
                 },
             )
@@ -396,21 +397,24 @@ impl SpawnIo for HostIo {
             let prompt_path = super::launch_prompt_source(&payload)
                 .and_then(|_| runtime.grant_path.parent())
                 .map(|root| root.join("assets/prompt.md"));
-            tokio::task::spawn_blocking(move || {
-                let (argv, mut env) =
+            let (plan, socket_root) = tokio::task::spawn_blocking(move || {
+                let (argv, mut env, socket_root) =
                     prepare(&home, &context, &payload.run_id, &payload, &cwd).ok()?;
                 env.extend(runtime.env);
                 let cwd = cwd.into_os_string().into_string().ok()?;
-                Some(LaunchPlan {
+                let plan = LaunchPlan {
                     argv,
                     env,
                     cwd,
                     prompt_path,
-                })
+                };
+                Some((plan, socket_root))
             })
             .await
             .ok()
-            .flatten()
+            .flatten()?;
+            record_socket_root(&self.pool, child, socket_root.as_deref()).await?;
+            Some(plan)
         })
     }
 
@@ -489,6 +493,18 @@ impl SpawnIo for HostIo {
             }
         })
     }
+}
+
+/// `record_run_socket_root`: the child session carries the socket root this launch was granted.
+/// A launch without one withdraws an earlier root. `None` when the write fails, so the launch
+/// is refused.
+async fn record_socket_root(pool: &Pool, child: Uuid, root: Option<&str>) -> Option<()> {
+    gobby_sessions::variables::set_srt_run_socket_root(pool, child, root)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(session_id = %child, %error, "Run socket root not recorded; launch refused");
+        })
+        .ok()
 }
 
 #[cfg(test)]

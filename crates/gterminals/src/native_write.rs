@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout_at};
 
 #[cfg(unix)]
-use crate::composer_ledger::{BlockReason, ComposerLedger};
+use crate::composer_ledger::{BlockReason, ComposerLedger, WriteGuard, saver::ComposerSaver};
 #[cfg(unix)]
 use crate::control::{
     ControlClient, ControlError, WriteBatchOp, WriteBatchTarget, WriteKind, WriteLimits,
@@ -64,6 +64,8 @@ pub struct NativeWrite {
     options: HostOptions,
     #[cfg(unix)]
     connection: Mutex<Option<Connection>>,
+    #[cfg(unix)]
+    saver: Option<Arc<ComposerSaver>>,
 }
 
 impl NativeWrite {
@@ -72,7 +74,15 @@ impl NativeWrite {
         Self {
             options,
             connection: Mutex::new(None),
+            saver: None,
         }
+    }
+
+    /// Bind this runtime to the active native terminal owner.
+    #[cfg(unix)]
+    pub fn with_composer_saver(mut self, saver: Arc<ComposerSaver>) -> Self {
+        self.saver = Some(saver);
+        self
     }
 
     #[cfg(not(unix))]
@@ -112,14 +122,21 @@ impl NativeWrite {
         terminal: &Terminal,
         request: WriteRequest,
         stage: Stage,
+        guard: Option<(&WriteGuard, &str)>,
+        admission: Instant,
     ) -> Result<Delivery, WriteFailure> {
         let limits = WriteLimits {
-            admission: Instant::now() + self.options.write_ack_timeout,
+            admission,
             acknowledgement: self.options.write_ack_timeout,
         };
         let mut slot = timeout_at(limits.admission, self.connection.lock())
             .await
             .map_err(|_| admission_failure(stage))?;
+        if guard.is_some() {
+            // The host event has a connection ID, but no operation sequence.
+            // An earlier write's late event cannot settle a write on a fresh connection.
+            *slot = None;
+        }
         discard_stale(&mut slot, terminal.host_epoch.as_deref().into_iter());
         let mut retried = false;
         loop {
@@ -127,9 +144,15 @@ impl NativeWrite {
             if terminal.host_epoch.as_deref() != Some(connection.epoch.as_str()) {
                 return Err(refused(stage, "host_epoch_changed", "host epoch changed"));
             }
+            self.check_guard_owner(stage)?;
+            if let Some((guard, terminal_id)) = guard {
+                guard.start(terminal_id, connection.client.connection_id(), 1);
+            }
             match connection.client.write_bounded(&request, limits).await {
                 Ok(reply) if confirmed_write(&reply) => {
-                    *slot = Some(connection);
+                    if guard.is_none() {
+                        *slot = Some(connection);
+                    }
                     return Ok(Delivery::Delivered);
                 }
                 Ok(_) => {
@@ -138,6 +161,9 @@ impl NativeWrite {
                     });
                 }
                 Err(ControlError::NotSent(_)) if !retried => {
+                    if let Some((guard, terminal_id)) = guard {
+                        guard.not_sent(terminal_id, connection.client.connection_id());
+                    }
                     retried = true;
                 }
                 Err(error) => {
@@ -147,6 +173,115 @@ impl NativeWrite {
                     };
                 }
             }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn begin_guard(
+        &self,
+        targets: Vec<(String, String, usize)>,
+        deadline: Instant,
+    ) -> Result<Option<WriteGuard>, WriteFailure> {
+        match &self.saver {
+            Some(saver) => saver
+                .guard(targets, deadline)
+                .await
+                .map(Some)
+                .map_err(|_| guard_failure(Stage::None)),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(unix)]
+    fn check_guard_owner(&self, stage: Stage) -> Result<(), WriteFailure> {
+        if self.saver.as_ref().is_some_and(|saver| !saver.is_open()) {
+            return Err(guard_failure(stage));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn send_batch(
+        &self,
+        slot: &mut Option<Connection>,
+        mut connection: Connection,
+        sent: &[WriteBatchTarget],
+        terminals: &[String],
+        deadline: Instant,
+    ) -> Vec<Result<Delivery, WriteFailure>> {
+        let targets = terminals
+            .iter()
+            .zip(sent)
+            .map(|(terminal, wire)| {
+                (
+                    terminal.clone(),
+                    connection.epoch.clone(),
+                    wire.operations.len(),
+                )
+            })
+            .collect();
+        let guard = match self.begin_guard(targets, deadline).await.and_then(|guard| {
+            self.check_guard_owner(Stage::None)?;
+            Ok(guard)
+        }) {
+            Ok(guard) => guard,
+            Err(failure) => return sent.iter().map(|_| Err(failure.clone())).collect(),
+        };
+        if let Some(guard) = &guard {
+            for (terminal, wire) in terminals.iter().zip(sent) {
+                guard.start(
+                    terminal,
+                    connection.client.connection_id(),
+                    wire.operations.len(),
+                );
+            }
+        }
+        let limits = WriteLimits {
+            admission: deadline,
+            acknowledgement: self.options.write_ack_timeout + batch_delay(sent),
+        };
+        let results = match connection.client.write_batch_bounded(sent, limits).await {
+            Ok(reply) => match decode(&reply, sent) {
+                Some(results) => {
+                    if guard.is_none() {
+                        *slot = Some(connection);
+                    }
+                    results
+                }
+                None => uncertain(sent, "write_batch reply does not account for every target"),
+            },
+            Err(error) => match settle(slot, connection, Stage::None, error) {
+                Ok(failure) => sent.iter().map(|_| Err(failure.clone())).collect(),
+                Err(detail) => uncertain(sent, &detail),
+            },
+        };
+        for (terminal, outcome) in terminals.iter().zip(&results) {
+            settle_guard(guard.as_ref(), terminal, outcome);
+        }
+        results
+    }
+}
+
+#[cfg(unix)]
+fn guard_failure(stage: Stage) -> WriteFailure {
+    let detail = match stage {
+        Stage::None => "the composer guard could not be saved; nothing was typed",
+        Stage::Partial => "the composer guard owner stopped before the remaining input was typed",
+    };
+    refused(stage, "composer_guard_unavailable", detail)
+}
+
+#[cfg(unix)]
+fn settle_guard(
+    guard: Option<&WriteGuard>,
+    terminal: &str,
+    outcome: &Result<Delivery, WriteFailure>,
+) {
+    if let Some(guard) = guard {
+        match outcome {
+            Ok(Delivery::Delivered) => guard.confirmed(terminal),
+            Err(failure) if failure.stage == Stage::None => guard.settle(terminal),
+            _ => {}
         }
     }
 }
@@ -186,19 +321,45 @@ impl Runtime for NativeWrite {
                 submit,
             };
             let data = step_bytes(step.kind, &step.payload)?;
-            if step.kind == Kind::Text && step.submit {
-                let text = request(WriteKind::Text, &data, Some(false));
-                let delivery = self.send(terminal, text, Stage::None).await?;
-                if delivery != Delivery::Delivered {
-                    return Ok(delivery);
-                }
-                tokio::time::sleep(ENTER_DELAY).await;
-                let enter = request(WriteKind::Key, b"enter", None);
-                return self.send(terminal, enter, Stage::Partial).await;
-            }
+            let admission = Instant::now() + self.options.write_ack_timeout;
+            let terminal_id = terminal.id.to_string();
+            let submit_text = step.kind == Kind::Text && step.submit;
+            let guard = self
+                .begin_guard(
+                    vec![(
+                        terminal_id.clone(),
+                        terminal.host_epoch.clone().unwrap_or_default(),
+                        if submit_text { 2 } else { 1 },
+                    )],
+                    admission,
+                )
+                .await?;
+            let guarded = guard.as_ref().map(|guard| (guard, terminal_id.as_str()));
             let submit = (step.kind == Kind::Text).then_some(false);
-            let single = request(write_kind(step.kind), &data, submit);
-            self.send(terminal, single, Stage::None).await
+            let first = self
+                .send(
+                    terminal,
+                    request(write_kind(step.kind), &data, submit),
+                    Stage::None,
+                    guarded,
+                    admission,
+                )
+                .await;
+            let outcome = if submit_text && first == Ok(Delivery::Delivered) {
+                tokio::time::sleep(ENTER_DELAY).await;
+                self.send(
+                    terminal,
+                    request(WriteKind::Key, b"enter", None),
+                    Stage::Partial,
+                    guarded,
+                    Instant::now() + self.options.write_ack_timeout,
+                )
+                .await
+            } else {
+                first
+            };
+            settle_guard(guard.as_ref(), &terminal_id, &outcome);
+            outcome
         })
     }
 
@@ -261,16 +422,40 @@ impl NativeWrite {
                 "host epoch changed",
             ));
         }
-        Self::exchange_receipted(
+        let terminal_id = terminal.id.to_string();
+        let guard = self
+            .begin_guard(
+                vec![(terminal_id.clone(), info.epoch.clone(), 1)],
+                limits.admission,
+            )
+            .await?;
+        self.check_guard_owner(Stage::None)?;
+        if let Some(guard) = &guard {
+            guard.start(&terminal_id, None, 1);
+        }
+        let outcome = Self::exchange_receipted(
             client,
             &info.epoch,
-            terminal.id.to_string(),
+            terminal_id.clone(),
             step,
             request,
             composer,
             limits,
         )
-        .await
+        .await;
+        if let Some(guard) = &guard
+            && matches!(
+                &outcome,
+                Ok(Delivery::Delivered)
+                    | Err(WriteFailure {
+                        stage: Stage::None,
+                        ..
+                    })
+            )
+        {
+            guard.settle(&terminal_id);
+        }
+        outcome
     }
 
     async fn exchange_receipted<S: AsyncRead + AsyncWrite + Unpin>(
@@ -347,13 +532,16 @@ impl BatchRuntime for NativeWrite {
                 Ok(slot) => slot,
                 Err(_) => return Ok(refuse_batch(targets, admission_failure(Stage::None))),
             };
+            if self.saver.is_some() {
+                *slot = None;
+            }
             discard_stale(
                 &mut slot,
                 targets
                     .iter()
                     .filter_map(|target| target.terminal.host_epoch.as_deref()),
             );
-            let mut connection = match self.open(&mut slot, deadline, Stage::None).await {
+            let connection = match self.open(&mut slot, deadline, Stage::None).await {
                 Ok(connection) => connection,
                 Err(failure) => return Ok(refuse_batch(targets, failure)),
             };
@@ -395,26 +583,14 @@ impl BatchRuntime for NativeWrite {
                 *slot = Some(connection);
                 Vec::new()
             } else {
-                let limits = WriteLimits {
-                    admission: deadline,
-                    acknowledgement: self.options.write_ack_timeout + batch_delay(&sent),
-                };
-                let reply = connection.client.write_batch_bounded(&sent, limits).await;
-                match reply {
-                    Ok(reply) => match decode(&reply, &sent) {
-                        Some(results) => {
-                            *slot = Some(connection);
-                            results
-                        }
-                        None => {
-                            uncertain(&sent, "write_batch reply does not account for every target")
-                        }
-                    },
-                    Err(error) => match settle(&mut slot, connection, Stage::None, error) {
-                        Ok(failure) => sent.iter().map(|_| Err(failure.clone())).collect(),
-                        Err(detail) => uncertain(&sent, &detail),
-                    },
-                }
+                let guarded: Vec<_> = outcomes
+                    .iter()
+                    .zip(&targets)
+                    .filter(|(local, _)| local.is_none())
+                    .map(|(_, target)| target.terminal.id.to_string())
+                    .collect();
+                self.send_batch(&mut slot, connection, &sent, &guarded, deadline)
+                    .await
             };
             let mut fates = fates.into_iter();
             Ok(targets

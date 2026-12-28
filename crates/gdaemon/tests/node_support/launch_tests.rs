@@ -160,6 +160,7 @@ impl CommandCase {
             read_paths: vec![],
             write_paths: vec![],
             deny_paths: vec![],
+            run_socket_root: None,
         };
         Ok(Self {
             _root: root,
