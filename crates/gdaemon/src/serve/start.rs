@@ -163,6 +163,10 @@ where
     let adopted = adopt_inherited_claim(&pid_file, inherited)?;
     let bootstrap = load_enabled_bootstrap(&path)?;
     #[cfg(unix)]
+    if adopted.is_none() {
+        super::service_recovery::recover_before_service_start(&pid_file)?;
+    }
+    #[cfg(unix)]
     match raise_nofile_limit(NOFILE_TARGET) {
         Ok((before, after)) => {
             tracing::warn!(target: TARGET, "gdaemon serve: fd soft limit {before} -> {after}");
