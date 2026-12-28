@@ -245,7 +245,9 @@ impl<'a> AgyAdapter<'a> {
                 .metadata
                 .insert("original_tool_name".into(), name.clone());
             // Path readers that use file_paths directly need the same complete target set.
-            if matches!(name.as_str(), Some("read_file" | "write_file"))
+            if name
+                .as_str()
+                .is_some_and(|name| contract::NATIVE_PATH_TOOLS.contains(&name))
                 && let Some(paths) = event
                     .data
                     .get("canonical_file_paths")
