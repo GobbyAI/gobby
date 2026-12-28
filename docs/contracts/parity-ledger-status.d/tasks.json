@@ -192,20 +192,20 @@
     "note": "Blocked on #21560 Tasks family: implement native DELETE /api/tasks/{task_id}/dependencies/{depends_on_id}; Python handler `src/gobby/servers/routes/tasks_dependency_routes.py:174`; Rust front-door dispatch currently proxies this family."
   },
   "HTTP GET /api/tasks": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: implement native GET /api/tasks; Python handler `src/gobby/servers/routes/tasks.py:294`; Rust front-door dispatch currently proxies this family."
+    "status": "delegated",
+    "note": "Native for admitted Tasks reads. Recording: `tasks_http_list_default` in `tests/contracts/fixtures/b0_read/matrix.json`."
   },
   "HTTP GET /api/tasks/{task_id}": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: implement native GET /api/tasks/{task_id}; Python handler `src/gobby/servers/routes/tasks.py:421`; Rust front-door dispatch currently proxies this family."
+    "status": "delegated",
+    "note": "Native for admitted Tasks reads. Recording: `tasks_http_get_uuid` in `tests/contracts/fixtures/b0_read/matrix.json`. D84 `tasks.http-detail.foreign-object`: HTTP 404 with {\"detail\":\"Not Found\"} for the foreign task. Isolated variant: `tests/contracts/fixtures/b0_read/confinement.json`."
   },
   "HTTP GET /api/tasks/{task_id}/comments": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: implement native GET /api/tasks/{task_id}/comments; Python handler `src/gobby/servers/routes/tasks_comment_routes.py:40`; Rust front-door dispatch currently proxies this family."
+    "status": "delegated",
+    "note": "Native for admitted Tasks reads. Recording: `tasks_http_comments_list_paged_thread` in `tests/contracts/fixtures/b0_read/matrix.json`. D84 `tasks.http-comments.foreign-object`: HTTP 404 with {\"detail\":\"Not Found\"} for the foreign task. Isolated variant: `tests/contracts/fixtures/b0_read/confinement.json`."
   },
   "HTTP GET /api/tasks/{task_id}/dependencies": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: implement native GET /api/tasks/{task_id}/dependencies; Python handler `src/gobby/servers/routes/tasks_dependency_routes.py:138`; Rust front-door dispatch currently proxies this family."
+    "status": "delegated",
+    "note": "Native for admitted Tasks reads. Recording: `tasks_http_dependencies_list_both` in `tests/contracts/fixtures/b0_read/matrix.json`. D84 `tasks.http-dependencies.foreign-root`: HTTP 404 with {\"detail\":\"Not Found\"} for the foreign root. Isolated variant: `tests/contracts/fixtures/b0_read/confinement.json`. D84 `tasks.http-dependencies.foreign-branch`: HTTP 200 with the local root and the locally reachable nodes. Foreign nodes and their incident edges are excluded before traversal. Isolated variant: `tests/contracts/fixtures/b0_read/confinement.json`."
   },
   "HTTP PATCH /api/tasks/{task_id}": {
     "status": "proxied",
@@ -264,16 +264,16 @@
     "note": "Blocked on #21560 Tasks family: port `clear_isolation_pair` from Python handler `src/gobby/mcp_proxy/tools/tasks/_artifacts.py:205`; #21570 MCP front door flip must re-front `gobby-tasks-ops` onto Rust."
   },
   "MCP gobby-tasks-ops:find_file_overlaps": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `find_file_overlaps` from Python handler `src/gobby/mcp_proxy/tools/tasks/_affected_files.py:283`; #21570 MCP front door flip must re-front `gobby-tasks-ops` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/ops.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_ops_find_file_overlaps_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks-ops:get_affected_files": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `get_affected_files` from Python handler `src/gobby/mcp_proxy/tools/tasks/_affected_files.py:250`; #21570 MCP front door flip must re-front `gobby-tasks-ops` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/ops.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_ops_get_affected_files_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks-ops:get_artifacts": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `get_artifacts` from Python handler `src/gobby/mcp_proxy/tools/tasks/_artifacts.py:298`; #21570 MCP front door flip must re-front `gobby-tasks-ops` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/ops.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_ops_get_artifacts_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks-ops:get_expansion_run": {
     "status": "proxied",
@@ -356,8 +356,8 @@
     "note": "Blocked on #21560 Tasks family: port `backup_tasks` from Python handler `src/gobby/mcp_proxy/tools/tasks/_backup.py:17`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
   },
   "MCP gobby-tasks:check_dependency_cycles": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `check_dependency_cycles` from Python handler `src/gobby/mcp_proxy/tools/task_dependencies.py:196`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/tools.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_mcp_check_dependency_cycles_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks:claim_task": {
     "status": "proxied",
@@ -388,24 +388,24 @@
     "note": "Blocked on #21560 Tasks family: port `escalate_task` from Python handler `src/gobby/mcp_proxy/tools/tasks/_lifecycle_status.py:144`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
   },
   "MCP gobby-tasks:get_dependency_tree": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `get_dependency_tree` from Python handler `src/gobby/mcp_proxy/tools/task_dependencies.py:156`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/tools.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_mcp_get_dependency_tree_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks:get_session_tasks": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `get_session_tasks` from Python handler `src/gobby/mcp_proxy/tools/tasks/_session.py:244`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/tools.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_mcp_get_session_tasks_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks:get_task": {
     "status": "proxied",
     "note": "Blocked on #21560 Tasks family: port `get_task` from Python handler `src/gobby/mcp_proxy/tools/tasks/_crud.py:477`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
   },
   "MCP gobby-tasks:get_task_diff": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `get_task_diff` from Python handler `src/gobby/mcp_proxy/tools/task_commits.py:462`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/tools.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_mcp_get_task_diff_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks:get_task_sessions": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `get_task_sessions` from Python handler `src/gobby/mcp_proxy/tools/tasks/_session.py:289`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/tools.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_mcp_get_task_sessions_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks:get_team": {
     "status": "dropped by decision #26032",
@@ -424,12 +424,12 @@
     "note": "Blocked on #21560 Tasks family: port `link_task_to_session` from Python handler `src/gobby/mcp_proxy/tools/tasks/_session.py:125`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
   },
   "MCP gobby-tasks:list_blocked_tasks": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `list_blocked_tasks` from Python handler `src/gobby/mcp_proxy/tools/task_readiness.py:499`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/tools.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_mcp_list_blocked_tasks_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks:list_ready_tasks": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `list_ready_tasks` from Python handler `src/gobby/mcp_proxy/tools/task_readiness.py:433`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/tools.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_mcp_list_ready_tasks_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks:list_tasks": {
     "status": "proxied",
@@ -484,12 +484,12 @@
     "note": "Blocked on #21560 Tasks family: port `repair_closed_candidate` from Python handler `src/gobby/mcp_proxy/tools/tasks/_lifecycle_candidate_repair.py:17`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
   },
   "MCP gobby-tasks:search_tasks": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `search_tasks` from Python handler `src/gobby/mcp_proxy/tools/tasks/_search.py:29`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/tools.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_mcp_search_tasks_ok.json` supplies the recorded answer."
   },
   "MCP gobby-tasks:suggest_next_task": {
-    "status": "proxied",
-    "note": "Blocked on #21560 Tasks family: port `suggest_next_task` from Python handler `src/gobby/mcp_proxy/tools/task_readiness.py:587`; #21570 MCP front door flip must re-front `gobby-tasks` onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/tools.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_mcp_suggest_next_task_ok.json` supplies the recorded answer. The compatibility route retains the Python leg for session-specific suggestions."
   },
   "MCP gobby-tasks:unlink_commit": {
     "status": "proxied",

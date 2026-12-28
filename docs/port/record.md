@@ -3134,6 +3134,15 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:A1-RUNTIME -->
+- #25977 reads activation ledger. A1-RUNTIME's D106 approval is attestation
+  `24033496-a577-46ef-89a2-daf858558760` on
+  `e4970b4cdfc9a96e3a3880bd50326f15102bc0b1`. The delegated rows describe
+  the reviewed candidate's compiled routes. Keep the accepted A1 config
+  answers in `tests/contracts/a1_config_parity_waivers.json` with their
+  decisions and keep the below-surface vectors in
+  `tests/contracts/config_known_bad.json`. The cut still needs exact corpus
+  citations and native answers for the approved public differences before
+  the fixture waiver entries move to the live manifest.
 <!-- gport:end debt:A1-RUNTIME -->
 
 ### A1-CONFIG: A1-CONFIG: config model, reads and writes (#21559 P5a)
