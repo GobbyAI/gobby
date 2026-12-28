@@ -126,7 +126,11 @@ async fn operator_channel(rig: &Rig, name: &str) -> Result<ChannelConfig> {
     .await
 }
 
-async fn pipeline_step(rig: &Rig, parent: Option<Uuid>, grant: bool) -> Result<(Uuid, ToolContext)> {
+async fn pipeline_step(
+    rig: &Rig,
+    parent: Option<Uuid>,
+    grant: bool,
+) -> Result<(Uuid, ToolContext)> {
     let run = Uuid::new_v4();
     let project = Uuid::parse_str(PROJECT)?;
     let db = rig.pool.get().await?;

@@ -5,7 +5,110 @@ const PYTHON_COMPOSE: &str =
     include_str!("../../../../tests/contracts/v3/comms_mcp_compose_status_report.json");
 const PYTHON_SNAPSHOT: &str = include_str!("operator_report_snapshot.json");
 
+fn pause_after_capture(rig: &Rig) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    // Initial admission reads the directory's configured channel, active channel, and operator.
+    let at = rig.directory.lookups.load(Ordering::SeqCst) + 3;
+    *rig.directory.pause.lock().unwrap() = Some(LookupPause {
+        at,
+        started: started.clone(),
+        resume: resume.clone(),
+    });
+    (started, resume)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stopped_after_capture_refuses_a_report_without_side_effects() -> Result<()> {
+    let rig = Rig::open().await?;
+    let caller = report_step(&rig, true).await?;
+    let Some(ToolCaller::DaemonOwned { launcher }) = &caller.caller else {
+        anyhow::bail!("fixture caller is not daemon-owned");
+    };
+    let fact = launcher.run_fact().context("fixture run fact")?;
+    let run = Uuid::parse_str(fact.run_id())?;
+    let payload = b"captured before the run stops";
+    let path = rig
+        .file(".gobby/reports/stop.md", payload)?
+        .canonicalize()?;
+    let report = record_report(
+        &rig,
+        Uuid::parse_str(&rig.project)?,
+        &operator_key(),
+        &path,
+        &format!("{:x}", Sha256::digest(payload)),
+    )
+    .await?;
+    let mark = rig.mark().await?;
+    let (started, resume) = pause_after_capture(&rig);
+    let call = rig.tool(
+        OPERATOR,
+        caller,
+        json!({"channel": OPERATOR_CHANNEL, "file_path": text(&path)}),
+    );
+    tokio::pin!(call);
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(3), started.notified()) => result?,
+        answer = &mut call => anyhow::bail!("send answered before the post-capture check: {answer:?}"),
+    }
+    rig.pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE pipeline_executions SET status = 'cancelled' WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    resume.notify_one();
+    let answer = tokio::time::timeout(Duration::from_secs(3), call).await??;
+    assert_eq!(answer["success"], false, "{answer}");
+    rig.unchanged(&mark, "post-capture run stop").await?;
+    assert_eq!(acknowledgement(&rig, report).await?, (false, None));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_uncertain_report_send_stays_unacknowledged_and_is_not_repeated() -> Result<()> {
+    let rig = Rig::open().await?;
+    let caller = report_step(&rig, true).await?;
+    let payload = b"uncertain report payload";
+    let path = rig
+        .file(".gobby/reports/uncertain.md", payload)?
+        .canonicalize()?;
+    let report = record_report(
+        &rig,
+        Uuid::parse_str(&rig.project)?,
+        &operator_key(),
+        &path,
+        &format!("{:x}", Sha256::digest(payload)),
+    )
+    .await?;
+    rig.adapter
+        .during_next(|| panic!("synthetic adapter stopped during delivery"));
+    let answer = rig
+        .tool(
+            OPERATOR,
+            caller,
+            json!({"channel": OPERATOR_CHANNEL, "file_path": text(&path)}),
+        )
+        .await?;
+    assert_eq!(
+        answer,
+        refusal(gobby_comms::attachment_send::OUTCOME_UNKNOWN)
+    );
+    assert_eq!(
+        rig.adapter.sent(),
+        vec![(OPERATOR_CHAT.to_owned(), payload.to_vec())]
+    );
+    assert_eq!(acknowledgement(&rig, report).await?, (false, None));
+    Ok(())
+}
+
 async fn report_step(rig: &Rig, grant: bool) -> Result<ToolContext> {
+    report_step_in(rig, grant, None).await
+}
+
+async fn report_step_in(rig: &Rig, grant: bool, parent: Option<Uuid>) -> Result<ToolContext> {
     let run = Uuid::new_v4();
     let project = Uuid::parse_str(&rig.project)?;
     let machine = Uuid::parse_str(&rig.machine)?;
@@ -20,9 +123,15 @@ async fn report_step(rig: &Rig, grant: bool) -> Result<ToolContext> {
     .await?;
     db.execute(
         "INSERT INTO pipeline_executions
-         (id, pipeline_name, project_id, status, session_id, definition_json)
-         VALUES ($1, 'synthetic-file-report', $2, 'running', $3, $4)",
-        &[&run, &project, &session, &json!({"operator_messaging": grant})],
+         (id, pipeline_name, project_id, status, session_id, parent_execution_id, definition_json)
+         VALUES ($1, 'synthetic-file-report', $2, 'running', $3, $4, $5)",
+        &[
+            &run,
+            &project,
+            &session,
+            &parent,
+            &json!({"operator_messaging": grant}),
+        ],
     )
     .await?;
     let step: i64 = db
@@ -43,6 +152,58 @@ async fn report_step(rig: &Rig, grant: bool) -> Result<ToolContext> {
         }),
         ..rig.seat()
     })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn report_tools_require_the_invoking_steps_own_grant() -> Result<()> {
+    let rig = Rig::open().await?;
+    let parent = report_step(&rig, true).await?;
+    let Some(ToolCaller::DaemonOwned { launcher }) = &parent.caller else {
+        anyhow::bail!("fixture caller is not daemon-owned");
+    };
+    let parent_id = Uuid::parse_str(launcher.run_fact().context("fixture run fact")?.run_id())?;
+    let nested = report_step_in(&rig, false, Some(parent_id)).await?;
+    let ungranted = report_step(&rig, false).await?;
+    let missing = ToolContext {
+        caller: Some(ToolCaller::DaemonOwned {
+            launcher: LauncherScope::unbound(),
+        }),
+        ..rig.seat()
+    };
+    let path = rig.file(
+        ".gobby/reports/unsafe.md",
+        b"this report must remain unsent",
+    )?;
+    let mark = rig.mark().await?;
+    for caller in [missing, ungranted, nested] {
+        let compose = rig
+            .tool("compose_status_report", caller.clone(), compose_arguments())
+            .await?;
+        assert_eq!(compose["success"], false, "{compose}");
+        let send = rig
+            .tool(
+                OPERATOR,
+                caller,
+                json!({"channel": OPERATOR_CHANNEL, "file_path": text(&path)}),
+            )
+            .await?;
+        assert_eq!(send["success"], false, "{send}");
+    }
+    rig.unchanged(&mark, "report caller refused before effects")
+        .await?;
+    assert_eq!(
+        std::fs::read_dir(path.parent().context("reports path")?)?.count(),
+        1
+    );
+    let count: i64 = rig
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT count(*) FROM status_report_runs", &[])
+        .await?
+        .try_get(0)?;
+    assert_eq!(count, 0);
+    Ok(())
 }
 
 async fn record_report(
@@ -107,7 +268,8 @@ async fn compose_refuses_an_ordinary_caller_before_effects() -> Result<()> {
             fixture["invocation"]["arguments"].clone(),
         )
         .await;
-    rig.unchanged(&mark, "ordinary caller cannot compose").await?;
+    rig.unchanged(&mark, "ordinary caller cannot compose")
+        .await?;
     assert!(!rig.checkout.join(".gobby/reports").exists());
     assert_eq!(
         answer.as_ref().ok(),
@@ -183,7 +345,8 @@ async fn daemon_compose_publishes_a_full_report_without_a_delivered_baseline() -
         &local_ref[..8]
     )));
     assert!(
-        !markdown.contains(&foreign_ref[..8]) && !markdown.contains("Synthetic foreign stalled task")
+        !markdown.contains(&foreign_ref[..8])
+            && !markdown.contains("Synthetic foreign stalled task")
     );
     let id = answer["run_id"].as_i64().context("published run id")?;
     let row = rig
@@ -198,7 +361,10 @@ async fn daemon_compose_publishes_a_full_report_without_a_delivered_baseline() -
         .await?;
     assert_eq!(row.get::<_, String>(0), operator_key());
     assert_eq!(row.get::<_, String>(1), text(&path.canonicalize()?));
-    assert_eq!(row.get::<_, String>(2), format!("{:x}", Sha256::digest(&bytes)));
+    assert_eq!(
+        row.get::<_, String>(2),
+        format!("{:x}", Sha256::digest(&bytes))
+    );
     assert!(row.get::<_, Value>(3).is_object());
     assert_eq!(acknowledgement(&rig, id).await?, (false, None));
     assert!(rig.adapter.sent().is_empty());
@@ -350,7 +516,10 @@ async fn daemon_compose_refuses_a_malformed_delivered_baseline() -> Result<()> {
         .tool("compose_status_report", caller, compose_arguments())
         .await;
     rig.unchanged(&mark, "malformed baseline refusal").await?;
-    assert_eq!(std::fs::read_dir(path.parent().context("reports path")?)?.count(), 1);
+    assert_eq!(
+        std::fs::read_dir(path.parent().context("reports path")?)?.count(),
+        1
+    );
     let answer = answer?;
     assert_eq!(answer["success"], false, "{answer}");
     let runs: i64 = rig
@@ -380,7 +549,10 @@ async fn regular_daemon_attachment_requires_the_invoking_execution_grant() -> Re
 
     let admitted = rig.tool(SEND, granted, arguments).await?;
     assert_eq!(admitted["message"]["status"], "sent", "{admitted}");
-    assert_eq!(rig.adapter.sent(), vec![(DEST_B.to_owned(), payload.to_vec())]);
+    assert_eq!(
+        rig.adapter.sent(),
+        vec![(DEST_B.to_owned(), payload.to_vec())]
+    );
     Ok(())
 }
 
@@ -389,17 +561,28 @@ async fn recorded_operator_report_sends_the_captured_bytes_and_acknowledges() ->
     let rig = Rig::open().await?;
     let caller = report_step(&rig, true).await?;
     let payload = b"# Synthetic report\n";
-    let report = rig.file(".gobby/reports/report.md", payload)?.canonicalize()?;
+    let report = rig
+        .file(".gobby/reports/report.md", payload)?
+        .canonicalize()?;
     let project = Uuid::parse_str(&rig.project)?;
     let digest = format!("{:x}", Sha256::digest(payload));
     let run = record_report(&rig, project, &operator_key(), &report, &digest).await?;
-    let answer = rig
-        .tool(
-            OPERATOR,
-            caller,
-            json!({"channel": OPERATOR_CHANNEL, "file_path": text(&report)}),
-        )
-        .await?;
+    let (started, resume) = pause_after_capture(&rig);
+    let call = rig.tool(
+        OPERATOR,
+        caller,
+        json!({"channel": OPERATOR_CHANNEL, "file_path": text(&report)}),
+    );
+    tokio::pin!(call);
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(3), started.notified()) => result?,
+        answer = &mut call => anyhow::bail!("send answered before the post-capture check: {answer:?}"),
+    }
+    let replacement = report.with_extension("replacement");
+    std::fs::write(&replacement, b"these bytes were never admitted")?;
+    std::fs::rename(replacement, &report)?;
+    resume.notify_one();
+    let answer = tokio::time::timeout(Duration::from_secs(3), call).await??;
     assert_eq!(answer["message"]["status"], "sent", "{answer}");
     let sent = Uuid::parse_str(answer["message"]["id"].as_str().context("message id")?)?;
     assert_eq!(acknowledgement(&rig, run).await?, (true, Some(sent)));
@@ -415,16 +598,24 @@ async fn failed_send_and_failed_acknowledgement_leave_no_delivered_baseline() ->
     let rig = Rig::open().await?;
     let caller = report_step(&rig, true).await?;
     let payload = b"# Undelivered report\n";
-    let report = rig.file(".gobby/reports/failed.md", payload)?.canonicalize()?;
+    let report = rig
+        .file(".gobby/reports/failed.md", payload)?
+        .canonicalize()?;
     let project = Uuid::parse_str(&rig.project)?;
     let digest = format!("{:x}", Sha256::digest(payload));
     let run = record_report(&rig, project, &operator_key(), &report, &digest).await?;
     let arguments = json!({"channel": OPERATOR_CHANNEL, "file_path": text(&report)});
 
     rig.adapter.refuse_next("synthetic-private-provider-detail");
-    let failed = rig.tool(OPERATOR, caller.clone(), arguments.clone()).await?;
+    let failed = rig
+        .tool(OPERATOR, caller.clone(), arguments.clone())
+        .await?;
     assert_eq!(failed["message"]["status"], "failed", "{failed}");
-    assert!(!failed.to_string().contains("synthetic-private-provider-detail"));
+    assert!(
+        !failed
+            .to_string()
+            .contains("synthetic-private-provider-detail")
+    );
     assert_eq!(acknowledgement(&rig, run).await?, (false, None));
     assert_eq!(rig.adapter.sent().len(), 1);
 
@@ -454,7 +645,9 @@ async fn a_started_report_send_acknowledges_after_the_call_is_dropped() -> Resul
     let rig = Rig::open().await?;
     let caller = report_step(&rig, true).await?;
     let payload = b"# Cancellation report\n";
-    let report = rig.file(".gobby/reports/cancel.md", payload)?.canonicalize()?;
+    let report = rig
+        .file(".gobby/reports/cancel.md", payload)?
+        .canonicalize()?;
     let project = Uuid::parse_str(&rig.project)?;
     let digest = format!("{:x}", Sha256::digest(payload));
     let run = record_report(&rig, project, &operator_key(), &report, &digest).await?;
@@ -488,7 +681,10 @@ async fn a_started_report_send_acknowledges_after_the_call_is_dropped() -> Resul
     })
     .await??;
     assert!(written.1.is_some());
-    assert_eq!(rig.adapter.sent(), vec![(OPERATOR_CHAT.to_owned(), payload.to_vec())]);
+    assert_eq!(
+        rig.adapter.sent(),
+        vec![(OPERATOR_CHAT.to_owned(), payload.to_vec())]
+    );
     Ok(())
 }
 
@@ -507,7 +703,11 @@ async fn report_admission_rejects_unsafe_paths_and_the_generic_operator_send() -
     symlink(&outside, &link)?;
     let mark = rig.mark().await?;
     for (tool, channel, path) in [
-        (OPERATOR, OPERATOR_CHANNEL, PathBuf::from(".gobby/reports/report.md")),
+        (
+            OPERATOR,
+            OPERATOR_CHANNEL,
+            PathBuf::from(".gobby/reports/report.md"),
+        ),
         (OPERATOR, OPERATOR_CHANNEL, outside),
         (OPERATOR, OPERATOR_CHANNEL, reports.to_owned()),
         (OPERATOR, OPERATOR_CHANNEL, reports.join("../outside.md")),
@@ -558,17 +758,42 @@ async fn recorded_report_refuses_mismatched_scope_and_digest_even_under_a_checko
     let mark = rig.mark().await?;
     for (file, run_project, run_destination, run_digest) in [
         ("project.md", foreign, destination.as_str(), digest.as_str()),
-        ("destination.md", project, "[\"other\", \"123\"]", digest.as_str()),
-        ("digest.md", project, destination.as_str(), wrong_digest.as_str()),
-        ("alias.md", project, destination.as_str(), wrong_digest.as_str()),
+        (
+            "destination.md",
+            project,
+            "[\"other\", \"123\"]",
+            digest.as_str(),
+        ),
+        (
+            "digest.md",
+            project,
+            destination.as_str(),
+            wrong_digest.as_str(),
+        ),
+        (
+            "alias.md",
+            project,
+            destination.as_str(),
+            wrong_digest.as_str(),
+        ),
+        (
+            "hard-link.md",
+            project,
+            destination.as_str(),
+            wrong_digest.as_str(),
+        ),
     ] {
         let relative = format!(".gobby/reports/{file}");
         let report = rig.file(&relative, payload)?;
         let run = record_report(&rig, run_project, run_destination, &report, run_digest).await?;
-        let supplied = if file == "alias.md" {
-            alias.join(relative)
-        } else {
-            report
+        let supplied = match file {
+            "alias.md" => alias.join(relative),
+            "hard-link.md" => {
+                let second_name = report.with_extension("alternate");
+                std::fs::hard_link(report, &second_name)?;
+                second_name
+            }
+            _ => report,
         };
         let answer = rig
             .tool(

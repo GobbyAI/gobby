@@ -12,6 +12,7 @@ pub mod ingress;
 mod native_actions;
 pub mod operator_directory;
 mod operator_io;
+pub mod operator_reports;
 pub mod outbound;
 pub mod providers;
 pub mod telegram;
