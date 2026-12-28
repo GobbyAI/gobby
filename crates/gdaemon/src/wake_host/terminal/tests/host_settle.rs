@@ -17,7 +17,7 @@ use gobby_terminals::reconcile::{Effects, ProcessStatus};
 use gobby_terminals::repository::{self, State, Terminal};
 use gobby_terminals::settler::{HostEffects, Ready, Settler};
 use serde_json::json;
-use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -34,8 +34,8 @@ const SEQ: u64 = 8;
 const BOUND: Duration = Duration::from_secs(5);
 
 struct Host {
-    /// Each reconcile's hook takes one permit.
-    permits: Semaphore,
+    /// The hook of the nth reconcile waits until this reaches n.
+    released: watch::Sender<usize>,
     hooks: AtomicUsize,
     reaped: StdMutex<Vec<Uuid>>,
 }
@@ -61,8 +61,9 @@ impl Effects for Host {
 
 impl HostEffects for Host {
     async fn reconciled(&self, _ready: &Ready) -> Result<()> {
-        self.hooks.fetch_add(1, Ordering::SeqCst);
-        self.permits.acquire().await?.forget();
+        let call = self.hooks.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut released = self.released.subscribe();
+        released.wait_for(|calls| *calls >= call).await?;
         Ok(())
     }
 
@@ -115,10 +116,10 @@ impl Drop for Case {
 
 impl Case {
     async fn new() -> Result<(Self, HostForward)> {
-        Self::with_permits(100).await
+        Self::released(usize::MAX).await
     }
 
-    async fn with_permits(permits: usize) -> Result<(Self, HostForward)> {
+    async fn released(calls: usize) -> Result<(Self, HostForward)> {
         let hub = Hub::with(|_| None).await?;
         let terminal = Uuid::new_v4();
         hub.terminal(terminal, LOCAL, PROJECT, "live", None).await?;
@@ -142,7 +143,7 @@ impl Case {
             fence,
             Duration::from_secs(30),
             Host {
-                permits: Semaphore::new(permits),
+                released: watch::Sender::new(calls),
                 hooks: AtomicUsize::new(0),
                 reaped: StdMutex::default(),
             },
@@ -182,6 +183,11 @@ impl Case {
             job,
         };
         Ok((case, forward))
+    }
+
+    /// Lets the hooks of the first `calls` reconciles finish.
+    fn release(&self, calls: usize) {
+        self.settler.effects().released.send_replace(calls);
     }
 
     async fn wait_ready(&mut self, ready: bool) -> Result<()> {
@@ -233,7 +239,7 @@ async fn eventually(what: &str, done: impl Fn() -> bool) -> Result<()> {
 
 #[tokio::test]
 async fn the_ledger_advances_while_a_reconcile_waits_and_a_new_stream_voids_it() -> Result<()> {
-    let (mut case, mut forward) = Case::with_permits(0).await?;
+    let (mut case, mut forward) = Case::released(0).await?;
     let ledger = Arc::new(Mutex::new(ledger()));
     let (mut client, host) = connection(
         json!({"epoch": EPOCH, "seq": 20, "gap": false, "composer_floor": 0}),
@@ -255,13 +261,18 @@ async fn the_ledger_advances_while_a_reconcile_waits_and_a_new_stream_voids_it()
     host.abort();
     let mut forward = tokio::time::timeout(BOUND, reader).await??;
     forward.subscribed(EPOCH);
-    case.settler.effects().permits.add_permits(2);
-    case.wait_ready(true).await?;
-    assert_eq!(
-        case.settler.effects().hooks.load(Ordering::SeqCst),
-        2,
-        "only the reconcile of the new stream counts"
+    // Watched as a change, so readiness that the second reconcile withdraws again still shows.
+    assert!(case.ready.borrow_and_update().is_none());
+    case.release(1);
+    let hooks = &case.settler.effects().hooks;
+    eventually("the second reconcile", || hooks.load(Ordering::SeqCst) == 2).await?;
+    assert!(
+        !case.ready.has_changed()?,
+        "the voided reconcile published readiness"
     );
+
+    case.release(2);
+    case.wait_ready(true).await?;
     Ok(())
 }
 
@@ -290,12 +301,18 @@ async fn a_lost_or_overfull_stream_withdraws_readiness_until_the_next_recovery()
     // The settler cannot run between these sends, so the last one finds the stream full.
     let last = SEQ + 1 + u64::try_from(STREAM_EVENTS)?;
     case.view.inventory.lock().expect("inventory").seq = last;
-    let lists = case.view.lists.load(Ordering::SeqCst);
+    let effects = case.settler.effects();
+    let hooks = effects.hooks.load(Ordering::SeqCst);
+    case.release(hooks);
     for seq in SEQ + 1..=last {
         forward.event(&Case::event(seq, HostEventKind::HostUpgradeFailed));
     }
-    let view = Arc::clone(&case.view);
-    eventually("a new list", || view.lists.load(Ordering::SeqCst) > lists).await?;
+    eventually("the replacement reconcile", || {
+        effects.hooks.load(Ordering::SeqCst) > hooks
+    })
+    .await?;
+    assert!(case.ready.borrow().is_none(), "the overflow kept readiness");
+    case.release(usize::MAX);
     case.wait_ready(true).await?;
 
     forward.event(&case.exit(last + 1));
