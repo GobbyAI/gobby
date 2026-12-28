@@ -129,7 +129,9 @@ class MCPServerTemplate:
         runtime_hook = _optional_str(data.get("runtime_hook"), field="runtime_hook")
         override = _optional_bool(data.get("override"), field="override", default=False)
         enabled = _optional_bool(data.get("enabled"), field="enabled", default=True)
-        output_repair = _optional_bool(data.get("output_repair"), field="output_repair", default=False)
+        output_repair = _optional_bool(
+            data.get("output_repair"), field="output_repair", default=False
+        )
         return cls(
             name=name,
             description=description,

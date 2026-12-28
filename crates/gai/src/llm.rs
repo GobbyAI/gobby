@@ -21,7 +21,9 @@ pub mod tool_chat;
 pub mod tool_lease;
 pub mod tools;
 
-pub use candidates::{ChatCandidate, FeatureRoutingError, chat_candidates, validate_feature_routing};
+pub use candidates::{
+    ChatCandidate, FeatureRoutingError, chat_candidates, validate_feature_routing,
+};
 pub(crate) use endpoint::vllm_origin;
 pub use generate::generation_router;
 pub use generation::{
