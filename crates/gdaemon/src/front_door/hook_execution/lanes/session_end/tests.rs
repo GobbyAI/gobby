@@ -277,20 +277,28 @@ pub(super) fn with_step_lock_lanes(
         HookMutationScope,
     ) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    const DEPLOYMENT: &str = "end-lane-lock-fixture";
     let homes = homes()?;
     let db = database(&homes.transcript)?;
+    connect_readwrite_without_grant(db.url())?.execute(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ($1, 1, 'fixture')",
+        &[&DEPLOYMENT],
+    )?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let pool = Arc::new(Pool::build(
+            let pool = Pool::build(
                 db.url(),
                 PoolSettings {
                     max_size: 3,
                     application_name: "gobby-gdaemon-end-locks".into(),
                     acquire_timeout: Duration::from_secs(5),
                 },
-            )?);
+            )?
+            .with_fence(WriteFence::new(DEPLOYMENT, 1));
+            let pool = Arc::new(pool);
             let lane = super::services::LaneEnd::new(&handles(Arc::clone(&pool), &homes));
             let scope = HookMutationScope {
                 machine_id: uuid(HUB),
