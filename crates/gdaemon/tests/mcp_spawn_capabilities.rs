@@ -63,19 +63,22 @@ impl CapabilityCollector for ListedModels {
     }
 }
 
-/// Publish an authoritative Claude and Codex catalog. The coordinator's clock stands
-/// still, so each provider can be refreshed on demand once.
+/// Publish two authoritative provider catalogs and return the first one's list. The
+/// coordinator's clock stands still, so each provider can be refreshed on demand once.
 pub(crate) async fn published(
     pool: &Arc<Pool>,
-    claude: &[&'static str],
-    codex: &[&'static str],
+    (provider, models): (&str, &[&'static str]),
+    (other, other_models): (&str, &[&'static str]),
 ) -> (CapabilityCoordinator, Arc<ListedModels>) {
-    let listed = ListedModels::new(claude);
-    let claude: Arc<dyn CapabilityCollector> = listed.clone();
-    let codex: Arc<dyn CapabilityCollector> = ListedModels::new(codex);
+    let listed = ListedModels::new(models);
+    let collector: Arc<dyn CapabilityCollector> = listed.clone();
+    let other_collector: Arc<dyn CapabilityCollector> = ListedModels::new(other_models);
     let coordinator = CapabilityCoordinator::new(
         Arc::clone(pool),
-        CollectorRegistry::from([("claude".into(), claude), ("codex".into(), codex)]),
+        CollectorRegistry::from([
+            (provider.into(), collector),
+            (other.into(), other_collector),
+        ]),
         Arc::new(Utc::now),
         Arc::new(|| Duration::ZERO),
         None,

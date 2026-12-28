@@ -3,7 +3,20 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
-use crate::mcp_spawn_capabilities::published;
+use crate::mcp_spawn_capabilities::{ListedModels, published};
+
+/// Codex, the fixture's provider, starts without the requested model.
+async fn catalogs(
+    pool: &Arc<Pool>,
+    claude_model: &'static str,
+) -> (CapabilityCoordinator, Arc<ListedModels>) {
+    published(
+        pool,
+        ("codex", &["older-model"]),
+        ("claude", &[claude_model]),
+    )
+    .await
+}
 
 fn install(io: &FakeIo, coordinator: CapabilityCoordinator) {
     assert!(
@@ -15,16 +28,16 @@ fn install(io: &FakeIo, coordinator: CapabilityCoordinator) {
 #[test]
 fn a_model_published_by_the_refresh_launches() -> Result<()> {
     fixture_with_binding(FakeIo::default(), async |pool, registry, io, _, _| {
-        let (coordinator, claude) = published(pool, &["older-model"], &["codex-model"]).await;
+        let (coordinator, codex) = catalogs(pool, "claude-model").await;
         install(io, coordinator);
-        claude.list(&["older-model", "synthetic-model"]);
+        codex.list(&["older-model", "synthetic-model"]);
 
         let answer = call(registry, PARENT, spawn_arguments()).await?;
 
         assert_eq!(answer["success"], true, "{answer}");
         wait_for_status(pool, read_id(&answer, "run_id"), "running").await?;
         assert_eq!(io.hub.load(Ordering::SeqCst), 1);
-        assert_eq!(claude.refreshes(), 1);
+        assert_eq!(codex.refreshes(), 1);
         Ok(())
     })
 }
@@ -32,7 +45,7 @@ fn a_model_published_by_the_refresh_launches() -> Result<()> {
 #[test]
 fn a_model_still_missing_after_the_refresh_is_refused_without_a_launch() -> Result<()> {
     fixture_with_binding(FakeIo::default(), async |pool, registry, io, _, _| {
-        let (coordinator, claude) = published(pool, &["older-model"], &["codex-model"]).await;
+        let (coordinator, codex) = catalogs(pool, "claude-model").await;
         install(io, coordinator);
         let before = launch_rows(pool).await?;
 
@@ -43,14 +56,14 @@ fn a_model_still_missing_after_the_refresh_is_refused_without_a_launch() -> Resu
             json!({
                 "success": false,
                 "error_code": "incompatible_model_provider",
-                "error": "Model 'synthetic-model' is not supported by provider 'claude'.",
+                "error": "Model 'synthetic-model' is not supported by provider 'codex'.",
                 "model": "synthetic-model",
-                "provider": "claude",
+                "provider": "codex",
             })
         );
         assert_eq!(launch_rows(pool).await?, before);
         assert_eq!(io.hub.load(Ordering::SeqCst), 0);
-        assert_eq!(claude.refreshes(), 1);
+        assert_eq!(codex.refreshes(), 1);
         Ok(())
     })
 }
@@ -58,11 +71,11 @@ fn a_model_still_missing_after_the_refresh_is_refused_without_a_launch() -> Resu
 #[test]
 fn a_declined_refresh_keeps_the_refusal_and_names_the_serving_provider() -> Result<()> {
     fixture_with_binding(FakeIo::default(), async |pool, registry, io, _, _| {
-        let (coordinator, claude) = published(pool, &["older-model"], &["synthetic-model"]).await;
+        let (coordinator, codex) = catalogs(pool, "synthetic-model").await;
         // This refresh starts the cooldown, so the launch cannot get another one.
-        assert!(coordinator.refresh_provider("claude").await);
+        assert!(coordinator.refresh_provider("codex").await);
         install(io, coordinator);
-        claude.list(&["older-model", "synthetic-model"]);
+        codex.list(&["older-model", "synthetic-model"]);
         let before = launch_rows(pool).await?;
 
         let answer = call(registry, PARENT, spawn_arguments()).await?;
@@ -72,17 +85,17 @@ fn a_declined_refresh_keeps_the_refusal_and_names_the_serving_provider() -> Resu
             json!({
                 "success": false,
                 "error_code": "incompatible_model_provider",
-                "error": "Model 'synthetic-model' is not supported by provider 'claude'. \
-                          Providers that serve this model: codex.",
+                "error": "Model 'synthetic-model' is not supported by provider 'codex'. \
+                          Providers that serve this model: claude.",
                 "model": "synthetic-model",
-                "provider": "claude",
-                "compatible_providers": ["codex"],
+                "provider": "codex",
+                "compatible_providers": ["claude"],
             })
         );
         assert_eq!(launch_rows(pool).await?, before);
         assert_eq!(io.hub.load(Ordering::SeqCst), 0);
         assert_eq!(io.recollections.load(Ordering::SeqCst), 1);
-        assert_eq!(claude.refreshes(), 1);
+        assert_eq!(codex.refreshes(), 1);
         Ok(())
     })
 }
@@ -90,11 +103,11 @@ fn a_declined_refresh_keeps_the_refusal_and_names_the_serving_provider() -> Resu
 #[test]
 fn a_model_changed_during_the_refresh_is_not_launched_unchecked() -> Result<()> {
     fixture_with_binding(FakeIo::default(), async |pool, registry, io, _, _| {
-        let (coordinator, claude) = published(pool, &["older-model"], &["codex-model"]).await;
+        let (coordinator, codex) = catalogs(pool, "claude-model").await;
         install(io, coordinator);
         let switch = (Arc::clone(pool), "unchecked-model");
         assert!(io.model_switch.set(switch).is_ok());
-        claude.list(&["older-model", "synthetic-model"]);
+        codex.list(&["older-model", "synthetic-model"]);
         let before = launch_rows(pool).await?;
 
         let answer = call(registry, PARENT, spawn_arguments()).await?;

@@ -188,8 +188,12 @@ fn spawn_preview_refreshes_the_catalog_once_before_refusing_a_model() {
             seed(&pool).await;
             let before = spawn_state(&pool).await;
             for served in [true, false] {
-                let (coordinator, claude) =
-                    published(&pool, &["claude-sonnet-4-5"], &["codex-model"]).await;
+                let (coordinator, claude) = published(
+                    &pool,
+                    ("claude", &["claude-sonnet-4-5"]),
+                    ("codex", &["codex-model"]),
+                )
+                .await;
                 if served {
                     claude.list(&["claude-sonnet-4-5", "newer-model"]);
                 }
