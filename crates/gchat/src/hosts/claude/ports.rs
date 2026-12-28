@@ -92,6 +92,10 @@ pub trait ClaudePort: Send + Sync {
         source_session_id: Option<&'a str>,
     ) -> BoxFut<'a, LaunchHistory>;
 
+    /// Whether this text can reach Claude at all, in one answer or in pages. It depends on the
+    /// text alone, so what is refused once is always refused.
+    fn deliverable(&self, text: &str) -> bool;
+
     /// The daemon's write lease as it is now. An error when the daemon holds none.
     fn lease(&self) -> Result<FenceCapture, String>;
 

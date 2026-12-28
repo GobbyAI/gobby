@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::context_route::{self, ChatOwner};
+use crate::chat_launch::load_launch_history;
 use crate::nodes::agents::executable::find_on_path;
 use crate::nodes::agents::provider_env::allowed_ambient;
 
@@ -506,13 +507,16 @@ impl ClaudePort for ClaudeChatPort {
         Box::pin(async move { self.start(target, launch).await.map_err(refused) })
     }
 
-    /// The function that reads history does not exist yet. Until then the chat owes it.
     fn history<'a>(
         &'a self,
-        _target: &'a TurnIdentity,
-        _source_session_id: Option<&'a str>,
+        target: &'a TurnIdentity,
+        source_session_id: Option<&'a str>,
     ) -> BoxFut<'a, LaunchHistory> {
-        Box::pin(async { LaunchHistory::Unreadable })
+        Box::pin(load_launch_history(&self.pool, target, source_session_id))
+    }
+
+    fn deliverable(&self, text: &str) -> bool {
+        deliverable(text)
     }
 
     fn lease(&self) -> Result<FenceCapture, String> {
