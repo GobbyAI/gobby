@@ -880,6 +880,9 @@ fn stopped_pane_stays_listed_until_its_leader_exits() {
     );
     let written = host_support::write_text(&mut stream, 2, &pane.host_terminal_id, "stop\n");
     assert_eq!(written["ok"], true, "{written}");
+    let input = recv_json(&mut events);
+    assert_eq!(input["event"], "control_write", "{input}");
+    assert_eq!(input["host_terminal_id"], pane.host_terminal_id, "{input}");
     wait_until_host(dir.path(), "pane leader stopped", || {
         let state = std::process::Command::new("/bin/ps")
             .args(["-o", "stat=", "-p", &pane.pgid.to_string()])
