@@ -12,8 +12,9 @@ use anyhow::{Context, Result};
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request};
 use gobby_agents::CheckoutsFamily;
+use gobby_agents::effects::MachineEffects;
 use gobby_core::admission::{Admission, Caller};
-use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
@@ -356,6 +357,11 @@ impl Fixture {
 
 fn context(pool: &Arc<Pool>, home: PathBuf) -> FamilyContext {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let effects: Arc<dyn MachineEffects> = Arc::new(
+        gobby_daemon::agent_effects::AgentEffects::new(home.clone(), None, Arc::clone(pool)),
+    );
+    let mut extensions = Extensions::new();
+    extensions.insert(effects);
     FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,
@@ -367,7 +373,7 @@ fn context(pool: &Arc<Pool>, home: PathBuf) -> FamilyContext {
         degraded: Default::default(),
         config_publisher,
         startup: None,
-        extensions: Default::default(),
+        extensions,
     })
 }
 
