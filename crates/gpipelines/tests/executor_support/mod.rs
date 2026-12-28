@@ -124,6 +124,10 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    #[allow(
+        clippy::print_stderr,
+        reason = "isolated database fixtures report when DATABASE_URL is unset"
+    )]
     pub fn new() -> Option<Self> {
         let url = database_url_for_tests().expect("valid test database settings");
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)

@@ -197,6 +197,11 @@ pub trait PipelineSessions: Send + Sync {
 
     fn register(&self, request: RegisterSession) -> BoxFuture<'_, Result<SessionRecord, String>>;
 
+    /// Registers the cron parent session under the daemon's system session.
+    fn register_cron(&self, _: RegisterSession) -> BoxFuture<'_, Result<SessionRecord, String>> {
+        Box::pin(async { Err("Cron session registration is unavailable".to_owned()) })
+    }
+
     /// Sets the session variable `_agent_type` to `pipeline` (best effort).
     fn mark_pipeline_agent_type(&self, session_id: Uuid) -> BoxFuture<'_, Result<(), String>>;
 
