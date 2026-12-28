@@ -527,12 +527,12 @@ fn code_graph_adoption_warning_reaches_daemon_logs() {
 #[cfg(unix)]
 #[test]
 fn code_index_breaker_warning_reaches_daemon_logs() {
-    const NAME: &str = "untrusted-breaker-name-marker";
-    const OPERATION: &str = "untrusted-breaker-operation-marker";
+    const NAME: &str = "Vector sync";
+    const OPERATION: &str = "vector sync";
     assert_family_warning(
         "logging::tests::routing::code_index_breaker_warning_reaches_daemon_logs",
-        "breaker open",
-        &[NAME, OPERATION],
+        "Vector sync breaker open (1 consecutive transport failures): pausing vector sync for 30s",
+        &[],
         |_| async {
             use gobby_codeindex::jobs::breaker::{BreakerLimits, BreakerState, SyncCircuitBreaker};
 
@@ -540,7 +540,8 @@ fn code_index_breaker_warning_reaches_daemon_logs() {
                 failure_threshold: 1,
                 ..BreakerLimits::default()
             };
-            let mut breaker = SyncCircuitBreaker::new(NAME, "fixture", OPERATION, limits);
+            let mut breaker =
+                SyncCircuitBreaker::new(NAME, "embedding endpoint", OPERATION, limits);
             breaker.record_failure();
             assert_eq!(breaker.state(), BreakerState::Open);
         },
