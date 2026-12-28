@@ -5,7 +5,7 @@ use super::operator_dispatch::OperatorContext;
 
 #[cfg(unix)]
 use {
-    super::daemon_probe::{wait_until_ready, StartupFailure},
+    super::daemon_probe::{listener_owner, wait_until_ready, ListenerOwner, StartupFailure},
     super::operator::{escape_terminal_multiline, OperatorClient},
     super::service,
     gobby_core::bootstrap::{HubDatabaseBootstrap, RunMode},
@@ -17,7 +17,6 @@ use {
         collect_dependency_report, required_dependency_errors, DependencyOptions,
     },
     gobby_core::pid_file::{probe_daemon_lock, read_checked_daemon, ProbeState},
-    gobby_core::process_identity::table::listening_on,
     gobby_core::tailscale::serve::{reconcile_exposures, McpMode},
     serde::Deserialize,
     std::ffi::OsStr,
@@ -371,13 +370,13 @@ async fn readiness(
 
 #[cfg(unix)]
 async fn has_readiness_listener(pid: u32, port: u16) -> Result<bool, ReadinessError> {
-    let owners = tokio::task::spawn_blocking(move || listening_on(port))
+    let owner = listener_owner(pid, port)
         .await
         .map_err(|_| ReadinessError::Local("Could not inspect the readiness listener".into()))?;
-    match owners.as_slice() {
-        [owner] if *owner == pid => Ok(true),
-        [] => Ok(false),
-        _ => Err(ReadinessError::Local(format!(
+    match owner {
+        ListenerOwner::Daemon => Ok(true),
+        ListenerOwner::Unobserved => Ok(false),
+        ListenerOwner::Foreign => Err(ReadinessError::Local(format!(
             "The readiness listener on port {port} does not belong exclusively to daemon PID {pid}"
         ))),
     }
