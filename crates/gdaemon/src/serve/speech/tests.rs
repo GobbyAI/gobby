@@ -41,6 +41,61 @@ fn only_a_native_voice_route_installs_speech() {
     );
 }
 
+/// Records each text it is given and answers without audio.
+struct RecordingEngine(UnboundedSender<String>);
+
+impl SpeechEngine for RecordingEngine {
+    fn ready(&self) -> BoxFut<'_, Result<(), EngineError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn synthesize<'a>(&'a self, text: &'a str) -> BoxFut<'a, Result<SpeechStream, EngineError>> {
+        self.0.send(text.to_owned()).expect("the test reads texts");
+        Box::pin(async { Ok(stream::empty().boxed()) })
+    }
+
+    fn unload(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn replies_reach_the_engine_in_chunks_of_the_configured_length() {
+    let mut epoch = ConfigEpoch::unpublished();
+    assert_eq!(max_chunk_chars(&epoch), 180);
+    epoch.active_values = Arc::new(
+        [("voice.tts_clause_max_chars".to_owned(), Value::from(80))]
+            .into_iter()
+            .collect(),
+    );
+
+    let (spoken, mut texts) = unbounded_channel();
+    let engine: Arc<dyn SpeechEngine> = Arc::new(RecordingEngine(spoken));
+    let attached = attached_speech(BroadcastBroker::default(), move || {
+        Some(ReplyEngine {
+            engine: Arc::clone(&engine),
+            max_chunk_chars: max_chunk_chars(&epoch),
+        })
+    });
+    attached
+        .set_speech(WsConnectionId::new(1), "session", true)
+        .await;
+    // 149 characters: one chunk by default, two at 80.
+    let reply = format!("{}.", ["spoken word"; 12].join(" ") + " plus");
+    attached
+        .speak_final_reply("session", "reply", &reply)
+        .await
+        .expect("reply speech");
+
+    drop(attached);
+    let mut lengths = Vec::new();
+    while let Some(text) = texts.recv().await {
+        lengths.push(text.chars().count());
+    }
+    assert_eq!(lengths.len(), 2, "{lengths:?}");
+    assert!(lengths.iter().all(|length| *length <= 80), "{lengths:?}");
+}
+
 /// Starts a reply whose audio never comes.
 struct SilentEngine(UnboundedSender<()>);
 

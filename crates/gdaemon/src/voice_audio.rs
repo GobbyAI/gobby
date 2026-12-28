@@ -63,12 +63,25 @@ pub async fn active_voice_audio_status(
     .await
 }
 
-/// Project Voice audio status, invoking the probe only when Voice and STT are enabled.
+/// Project Voice audio status. The probe searches the file system, so it runs off the
+/// async executor, and only when Voice and STT are enabled.
 pub async fn probed_voice_audio_status(
     active: Option<&ActiveState>,
     probe: impl Fn() -> bool + Send + 'static,
 ) -> Result<VoiceAudioStatus, AudioConfigError> {
-    project_voice_audio_status(active, &probe)
+    let lookup = {
+        let asked = std::cell::Cell::new(false);
+        let status = project_voice_audio_status(active, &|| {
+            asked.set(true);
+            false
+        })?;
+        if !asked.get() {
+            return Ok(status);
+        }
+        tokio::task::spawn_blocking(probe)
+    };
+    let available = lookup.await.map_err(|_| AudioConfigError::Unavailable)?;
+    project_voice_audio_status(active, &|| available)
 }
 
 fn project_voice_audio_status(
