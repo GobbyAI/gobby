@@ -181,7 +181,8 @@ impl<'a> Reader<'a> {
         let table = table(kind);
         let conn = self.pool.get().await.map_err(DomainError::internal)?;
         let rows = conn.query(
-            &format!("SELECT to_jsonb(c) FROM {table} c WHERE machine_id=$1 AND ($2::uuid IS NULL OR project_id=$2) AND ($3::text IS NULL OR status=$3) AND ($4::uuid IS NULL OR agent_session_id=$4) AND ($6::uuid IS NULL OR EXISTS (SELECT 1 FROM machines m WHERE m.id=$1 AND m.owner_user_id=$6)) ORDER BY created_at DESC, id LIMIT $5"),
+            &format!("SELECT to_jsonb(c) - 'base_commit_sha' - 'cleanup_target_branch'
+                FROM {table} c WHERE machine_id=$1 AND ($2::uuid IS NULL OR project_id=$2) AND ($3::text IS NULL OR status=$3) AND ($4::uuid IS NULL OR agent_session_id=$4) AND ($6::uuid IS NULL OR EXISTS (SELECT 1 FROM machines m WHERE m.id=$1 AND m.owner_user_id=$6)) ORDER BY created_at DESC, id LIMIT $5"),
             &[&machine, &project, &status, &session, &limit, &self.owner],
         ).await.map_err(DomainError::internal)?;
         Ok(rows.into_iter().map(|row| row.get(0)).collect())

@@ -7,14 +7,16 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use gobby_core::config::landing_worktree_limits as limits;
 use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::postgres_pool::{DedicatedSession, RowError, Transaction, TransactionError};
 use serde_json::{Map, Value, json};
+use tokio::time::{Instant, timeout_at};
 use tokio_postgres::{Error, Row};
 use uuid::Uuid;
 
-use super::git::{Git, GitError};
-use super::{Landing, Task};
+use super::git::GitError;
+use super::{Landing, Task, full_sha};
 
 /// The task's receipts, oldest first, for task `$1`.
 pub(super) const RECEIPTS: &str = "SELECT id::text, author, body FROM task_comments
@@ -244,27 +246,63 @@ async fn notify(landing: &Landing, task: &Task, answer: &Map<String, Value>) -> 
     unreached
 }
 
-/// `_mark_task_worktree`: marks the task's tree merged once its HEAD holds the candidate and
-/// the landed tip holds its HEAD, and says so in `answer`.
+/// Mark contained worktrees independently while preserving the landed task's reply fields.
 pub(super) async fn mark_worktree(
     landing: &Landing,
     lock: &mut DedicatedSession,
     answer: &mut Map<String, Value>,
 ) {
-    let merged = match worktree(landing, lock).await {
-        Ok(Some(tree)) => {
+    if landing.services.checkout_expiry_owner != limits::CheckoutExpiryOwner::Native {
+        answer.insert("worktree_merged".to_owned(), json!(false));
+        return;
+    }
+    let (mut remaining, duration) = {
+        let config = landing.services.config.borrow();
+        let values = &config.active_values;
+        (
+            limits::rows(values.get(limits::ROWS_KEY)),
+            limits::time(values.get(limits::TIME_KEY)),
+        )
+    };
+    let deadline = Instant::now() + duration;
+    let mut own_id = None;
+    let merged = match timeout_at(deadline, worktree(landing, lock)).await {
+        Ok(Ok(Some(tree))) => {
             answer.insert("worktree_id".to_owned(), json!(tree.id));
+            own_id = Some(tree.id);
             let markable = matches!(tree.status.as_deref(), Some("active" | "stale"));
-            tree.status.as_deref() == Some("merged")
-                || (markable && mark(landing, lock, &tree, answer).await)
+            if markable {
+                remaining -= 1;
+                mark(landing, lock, &tree, answer, true, deadline).await
+            } else {
+                tree.status.as_deref() == Some("merged")
+            }
         }
-        Ok(None) => false,
-        Err(_) => {
+        Ok(Ok(None)) => false,
+        _ => {
             unmarked(landing);
             false
         }
     };
     answer.insert("worktree_merged".to_owned(), json!(merged));
+    if remaining == 0 || Instant::now() >= deadline {
+        return;
+    }
+    let Ok(Ok(members)) = timeout_at(deadline, members(landing, lock, own_id, remaining)).await
+    else {
+        unmarked(landing);
+        return;
+    };
+    for row in members {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Ok(tree) = Tree::read(&row) {
+            mark(landing, lock, &tree, answer, false, deadline).await;
+        } else {
+            unmarked(landing);
+        }
+    }
 }
 
 /// A storage error can name the hub's endpoint, so it is not logged.
@@ -272,7 +310,7 @@ fn unmarked(landing: &Landing) {
     tracing::warn!(
         target: "gobby.tasks",
         task_id = %landing.task,
-        "a landed task's worktree was not marked"
+        "a worktree could not be marked after landing"
     );
 }
 
@@ -280,6 +318,33 @@ struct Tree {
     id: Uuid,
     status: Option<String>,
     path: String,
+    stored_base: Option<String>,
+    artifact_base: Option<String>,
+    artifact_matches: bool,
+}
+
+impl Tree {
+    fn read(row: &Row) -> Result<Self, Error> {
+        Ok(Self {
+            id: row.try_get(0)?,
+            status: row.try_get(1)?,
+            path: row.try_get(2)?,
+            stored_base: row.try_get(3)?,
+            artifact_base: row.try_get(4)?,
+            artifact_matches: row.try_get(5)?,
+        })
+    }
+
+    fn base(&self) -> Option<&str> {
+        let stored = self.stored_base.as_deref();
+        let artifact = self.artifact_base.as_deref();
+        if !self.artifact_matches
+            || matches!((stored, artifact), (Some(left), Some(right)) if !left.eq_ignore_ascii_case(right))
+        {
+            return None;
+        }
+        stored.or(artifact).filter(|sha| full_sha(sha))
+    }
 }
 
 /// `LocalWorktreeManager.get_by_task`.
@@ -287,23 +352,44 @@ async fn worktree(landing: &Landing, lock: &DedicatedSession) -> Result<Option<T
     let row = lock
         .client()
         .query_opt(
-            "SELECT id, status, worktree_path FROM worktrees
-             WHERE task_id = $1 AND machine_id = $2 AND status IS DISTINCT FROM 'deleting'
-             ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'stale' THEN 1 WHEN 'merged' THEN 2
+            "SELECT w.id, w.status, w.worktree_path, w.base_commit_sha, a.base_commit_sha,
+                 (a.worktree_id IS NULL AND a.base_commit_sha IS NULL)
+                     OR (a.worktree_id IS NOT DISTINCT FROM w.id
+                         AND a.worktree_path IS NOT DISTINCT FROM w.worktree_path)
+             FROM worktrees w LEFT JOIN task_artifacts a ON a.task_id = w.task_id
+             WHERE w.task_id = $1 AND w.machine_id = $2 AND w.project_id = $3
+                 AND w.status IS DISTINCT FROM 'deleting'
+             ORDER BY CASE w.status WHEN 'active' THEN 0 WHEN 'stale' THEN 1 WHEN 'merged' THEN 2
                                   WHEN 'abandoned' THEN 3 ELSE 4 END,
-                      updated_at DESC, created_at DESC
+                      w.updated_at DESC, w.created_at DESC
              LIMIT 1",
-            &[&landing.task, &landing.caller.machine],
+            &[&landing.task, &landing.caller.machine, &landing.project],
         )
         .await?;
-    row.map(|row| {
-        Ok(Tree {
-            id: row.try_get(0)?,
-            status: row.try_get(1)?,
-            path: row.try_get(2)?,
-        })
-    })
-    .transpose()
+    row.as_ref().map(Tree::read).transpose()
+}
+
+async fn members(
+    landing: &Landing,
+    lock: &DedicatedSession,
+    own_id: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<Row>, Error> {
+    lock.client()
+        .query(
+            "SELECT w.id, w.status, w.worktree_path, w.base_commit_sha, a.base_commit_sha,
+                 (a.worktree_id IS NULL AND a.base_commit_sha IS NULL)
+                     OR (a.worktree_id IS NOT DISTINCT FROM w.id
+                         AND a.worktree_path IS NOT DISTINCT FROM w.worktree_path)
+             FROM worktrees w LEFT JOIN task_artifacts a ON a.task_id = w.task_id
+             WHERE w.project_id = $1 AND w.machine_id = $2
+                 AND w.id IS DISTINCT FROM $3 AND w.status IN ('active', 'stale')
+                 AND (w.base_commit_sha IS NOT NULL OR (a.base_commit_sha IS NOT NULL
+                     AND a.worktree_id = w.id AND a.worktree_path = w.worktree_path))
+             ORDER BY w.created_at, w.id LIMIT $4",
+            &[&landing.project, &landing.caller.machine, &own_id, &limit],
+        )
+        .await
 }
 
 async fn mark(
@@ -311,24 +397,72 @@ async fn mark(
     lock: &mut DedicatedSession,
     tree: &Tree,
     answer: &Map<String, Value>,
+    own: bool,
+    deadline: Instant,
 ) -> bool {
-    let field = |key: &str| answer[key].as_str().unwrap_or_default();
-    let (commit, tip) = (field("commit_sha"), field("landed_tip"));
-    let path = Path::new(&tree.path);
-    // A tree Git cannot read stays unmarked for the sweeper to judge.
-    let Ok(Some(branch)) = contained(&landing.git, &landing.main, path, commit, tip).await else {
+    let (Some(base), Some(tip), Some(target)) = (
+        tree.base(),
+        answer["landed_tip"].as_str().filter(|sha| full_sha(sha)),
+        answer["branch"].as_str(),
+    ) else {
         return false;
     };
+    let branch = match timeout_at(
+        deadline,
+        contained(landing, Path::new(&tree.path), base, tip, own),
+    )
+    .await
+    {
+        Ok(Ok(Some(branch))) => branch,
+        Ok(Ok(None)) => return false,
+        _ => {
+            unmarked(landing);
+            return false;
+        }
+    };
+    if branch.as_deref() == Some(target) || Instant::now() >= deadline {
+        return false;
+    }
     let marked: Result<u64, TransactionError> = landing
         .pool
         .fenced_transaction_on(lock, async |tx| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(0);
+            }
+            let timeout = format!("{}ms", remaining.as_millis().max(1));
+            tx.query_one(
+                "SELECT set_config('statement_timeout', $1, true)",
+                &[&timeout],
+            )
+            .await?;
             // The branch is Git's: the registry's label can be stale.
             tx.execute(
-                "UPDATE worktrees
+                "WITH candidate AS (
+                     SELECT w.id FROM worktrees w LEFT JOIN task_artifacts a ON a.task_id = w.task_id
+                     WHERE w.id = $1 AND w.machine_id = $2 AND w.project_id = $4
+                         AND w.worktree_path = $5 AND w.status IN ('active', 'stale')
+                         AND lower(COALESCE(w.base_commit_sha, a.base_commit_sha)) = lower($6)
+                         AND ((a.worktree_id IS NULL AND a.base_commit_sha IS NULL)
+                             OR (a.worktree_id = w.id AND a.worktree_path = w.worktree_path
+                                 AND (a.base_commit_sha IS NULL OR lower(a.base_commit_sha) = lower($6))))
+                     FOR UPDATE OF w SKIP LOCKED
+                 ) UPDATE worktrees
                  SET status = 'merged', merged_at = now(), cleanup_after = now(),
-                     updated_at = now(), branch_name = COALESCE($3, branch_name)
-                 WHERE id = $1 AND machine_id = $2 AND status IN ('active', 'stale')",
-                &[&tree.id, &landing.caller.machine, &branch],
+                     updated_at = now(), branch_name = COALESCE($3, branch_name),
+                     base_commit_sha = CASE WHEN $3 IS NULL OR branch_name IS NOT DISTINCT FROM $3
+                         THEN base_commit_sha END,
+                     cleanup_target_branch = $7
+                 WHERE id IN (SELECT id FROM candidate)",
+                &[
+                    &tree.id,
+                    &landing.caller.machine,
+                    &branch,
+                    &landing.project,
+                    &tree.path,
+                    &base,
+                    &target,
+                ],
             )
             .await
         })
@@ -339,21 +473,36 @@ async fn mark(
     marked.is_ok_and(|rows| rows > 0)
 }
 
-/// The tree's branch, once its HEAD lies between the candidate and the landed tip.
+/// The tree's branch, once its nonfresh HEAD is contained in the landed tip.
 async fn contained(
-    git: &Git,
-    main: &Path,
+    landing: &Landing,
     path: &Path,
-    commit: &str,
+    base: &str,
     tip: &str,
+    own: bool,
 ) -> Result<Option<Option<String>>, GitError> {
     if !path.is_dir() {
+        return Ok(None);
+    }
+    let git = &landing.git;
+    let root = git.text(path, &["rev-parse", "--show-toplevel"]).await?;
+    let common = git
+        .text(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .await?;
+    if Path::new(&root) != path || Path::new(&common) != landing.common {
         return Ok(None);
     }
     let Some(head) = git.resolve(path, "HEAD").await else {
         return Ok(None);
     };
-    if !git.ancestor(main, commit, &head).await? || !git.ancestor(main, &head, tip).await? {
+    if head.eq_ignore_ascii_case(base)
+        || !git.ancestor(&landing.main, base, &head).await?
+        || (own && !git.ancestor(&landing.main, &landing.sha, &head).await?)
+        || !git.ancestor(&landing.main, &head, tip).await?
+    {
         return Ok(None);
     }
     git.branch(path).await.map(Some)

@@ -61,6 +61,7 @@ pub(crate) struct Candidate {
     pub(super) machine: Uuid,
     path: String,
     source: Option<String>,
+    branch: Option<String>,
     pub(super) version: String,
     cleanup_after: Option<DateTime<Utc>>,
 }
@@ -170,6 +171,10 @@ async fn candidates(
 ) -> Result<Vec<Candidate>> {
     let table = kind.table();
     let path = kind.path_column();
+    let branch = match kind {
+        Kind::Worktree => "w.branch_name",
+        Kind::Clone => "NULL::text",
+    };
     let (predicate, order) = match selection {
         Selection::Missing => match kind {
             Kind::Worktree => (MISSING_STATUS.to_owned(), "w.created_at DESC, w.id"),
@@ -194,7 +199,7 @@ async fn candidates(
         .query(
             &format!(
                 "SELECT w.id, w.project_id, w.machine_id, w.{path}, pc.root_path, w.xmin::text,
-                        w.cleanup_after
+                        w.cleanup_after, {branch}
                  FROM {table} w LEFT JOIN project_checkouts pc
                       ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
                  WHERE w.machine_id=$1 {predicate}
@@ -215,6 +220,7 @@ async fn candidates(
                 source: row.try_get(4)?,
                 version: row.try_get(5)?,
                 cleanup_after: row.try_get(6)?,
+                branch: row.try_get(7)?,
             })
         })
         .collect()
@@ -445,13 +451,21 @@ async fn cleanup_absent_targets(effects: &dyn MachineEffects, candidate: &Candid
     if !provably_absent(Path::new(&candidate.path)).await {
         return false;
     }
+    let source_root = match candidate.kind {
+        Kind::Worktree => candidate
+            .source
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        Kind::Clone => PathBuf::new(),
+    };
     let outcome = effects
         .local_workspace_remove(LocalWorkspaceRemove {
             project_id: candidate.project,
             mode: candidate.kind.mode(),
             path: PathBuf::from(&candidate.path),
-            branch_name: None,
-            source_root: PathBuf::new(),
+            branch_name: candidate.branch.clone(),
+            source_root,
             base_branch: None,
             force: false,
             force_delete_branch: false,
@@ -462,11 +476,15 @@ async fn cleanup_absent_targets(effects: &dyn MachineEffects, candidate: &Candid
             admission: None,
         })
         .await;
-    if !matches!(outcome, LocalRemoveOutcome::Removed) {
-        tracing::warn!(checkout_id = %candidate.id, error_kind = "target_cleanup", "Could not clean targets for absent checkout");
-        return false;
-    }
-    true
+    let error_kind = match &outcome {
+        LocalRemoveOutcome::Removed => return true,
+        LocalRemoveOutcome::Refused { error_code, .. } => {
+            error_code.as_deref().unwrap_or("target_cleanup")
+        }
+        LocalRemoveOutcome::Incomplete { error_code, .. } => error_code,
+    };
+    tracing::warn!(checkout_id = %candidate.id, error_kind, "Could not clean targets for absent checkout");
+    false
 }
 
 async fn purge_missing(

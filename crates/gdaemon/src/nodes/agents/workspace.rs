@@ -249,7 +249,7 @@ fn existing_record(
 }
 
 #[cfg(unix)]
-pub(crate) async fn create(record: &WorkspaceRecord) -> Result<()> {
+pub(crate) async fn create(record: &WorkspaceRecord) -> Result<String> {
     create_for_retirement(
         record,
         crate::periodic::natives::checkout_isolation_active(),
@@ -258,7 +258,10 @@ pub(crate) async fn create(record: &WorkspaceRecord) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn create_for_retirement(record: &WorkspaceRecord, retirement_active: bool) -> Result<()> {
+async fn create_for_retirement(
+    record: &WorkspaceRecord,
+    retirement_active: bool,
+) -> Result<String> {
     let git = DaemonGit::new();
     let base = record
         .base_branch
@@ -322,7 +325,7 @@ async fn create_for_retirement(record: &WorkspaceRecord, retirement_active: bool
             .await?;
         }
     }
-    Ok(())
+    Ok(commit)
 }
 
 #[cfg(unix)]

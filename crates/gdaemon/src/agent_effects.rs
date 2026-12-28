@@ -309,15 +309,25 @@ fn remove_local(
     build_root: impl FnOnce(&Path, &Pool) -> anyhow::Result<PathBuf>,
 ) -> LocalRemoveOutcome {
     if request.surface == LocalRemovalSurface::MissingRegistry {
-        return match request.path.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                cleanup_targets(home, request, &pool, build_root)
-            }
-            _ => refused(
+        if !matches!(request.path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return refused(
                 "Checkout path is no longer absent",
                 "checkout_cleanup_changed",
-            ),
-        };
+            );
+        }
+        if request.mode == WorkspaceMode::Worktree
+            && !expiry_safety::recorded_branch_absent(
+                request,
+                Instant::now() + Duration::from_secs(15),
+            )
+        {
+            return refused(
+                "Cannot prove the recorded branch is absent from the source checkout",
+                "worktree_cleanup_branch_unproven",
+            );
+        }
+        return cleanup_targets(home, request, &pool, build_root);
     }
     if !RemovalLock::supported() {
         return refused(
@@ -372,18 +382,29 @@ fn remove_local(
         Ok(guard) => guard,
         Err(outcome) => return outcome,
     };
-    let hourly = request.surface == LocalRemovalSurface::HourlyExpiry;
+    let expiry_surface = request.surface.requires_expiry_proof();
     #[cfg(unix)]
-    let expiry = hourly
+    let expiry = expiry_surface
         || guard
             .as_ref()
             .is_some_and(retirement::Guard::expires_checkout);
     #[cfg(not(unix))]
-    let expiry = hourly;
+    let expiry = expiry_surface;
     let deadline = expiry.then(|| Instant::now() + Duration::from_secs(60));
+    #[cfg(unix)]
+    if request.surface == LocalRemovalSurface::Recovery
+        && expiry
+        && let Some(guard) = guard.as_ref()
+        && matches!(request.path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return match guard.completed_expiry(request) {
+            Ok(()) => cleanup_targets(home, request, &pool, build_root),
+            Err(outcome) => outcome,
+        };
+    }
+    // Admit the expiry Git view before running any ordinary Git command.
     if let Some(deadline) = deadline
-        && (hourly || request.path.exists())
-        && !expiry_safety::all_work_merged(request, deadline)
+        && expiry_safety::merge_proof(request, deadline).is_none()
     {
         return refused(
             "Cannot prove that all checkout work is saved and merged",
@@ -393,6 +414,7 @@ fn remove_local(
     let outcome = if request.mode == WorkspaceMode::Clone {
         remove_clone(
             request,
+            deadline,
             #[cfg(unix)]
             guard.as_ref(),
         )
@@ -453,12 +475,19 @@ fn cleanup_targets(
 
 fn remove_clone(
     request: &LocalWorkspaceRemove,
+    deadline: Option<Instant>,
     #[cfg(unix)] guard: Option<&retirement::Guard>,
 ) -> LocalRemoveOutcome {
     if !request.path.exists() {
-        return LocalRemoveOutcome::Removed;
+        return if deadline.is_some() {
+            refused("Checkout path is absent", "checkout_expiry_unproven")
+        } else {
+            LocalRemoveOutcome::Removed
+        };
     }
-    let top = git_text(&request.path, &["rev-parse", "--show-toplevel"]);
+    let top = worktree_git(&request.path, &["rev-parse", "--show-toplevel"], deadline)
+        .filter(|output| output.status == GitExit::Code(0))
+        .and_then(|output| String::from_utf8(output.stdout).ok());
     if top.as_deref().map(str::trim).map(Path::new) != Some(request.path.as_path()) {
         return refused("Refusing to delete invalid clone", "invalid_clone_path");
     }
@@ -474,6 +503,11 @@ fn remove_clone(
             }
         }
     }
+    if let Some(deadline) = deadline
+        && let Err(outcome) = expiry_removal_guard(request, deadline)
+    {
+        return outcome;
+    }
     #[cfg(unix)]
     if let Some(guard) = guard
         && let Err(outcome) = guard.before_tree_effect()
@@ -486,13 +520,35 @@ fn remove_clone(
     }
 }
 
+fn expiry_removal_guard(
+    request: &LocalWorkspaceRemove,
+    deadline: Instant,
+) -> Result<expiry_safety::MergeProof, LocalRemoveOutcome> {
+    let Some(proof) = expiry_safety::merge_proof(request, deadline) else {
+        return Err(refused(
+            "Cannot prove that all checkout work is saved and merged",
+            "checkout_expiry_unproven",
+        ));
+    };
+    if !expiry_safety::cwd_unoccupied(&request.path, deadline) {
+        return Err(refused(
+            "A live process is using the worktree",
+            "worktree_in_use",
+        ));
+    }
+    Ok(proof)
+}
+
 fn remove_worktree(
     request: &LocalWorkspaceRemove,
-    deadline: Option<Instant>,
+    expiry_deadline: Option<Instant>,
     #[cfg(unix)] guard: Option<&retirement::Guard>,
 ) -> LocalRemoveOutcome {
     #[cfg(unix)]
-    let deadline = deadline.or_else(|| guard.map(|_| Instant::now() + Duration::from_secs(60)));
+    let deadline =
+        expiry_deadline.or_else(|| guard.map(|_| Instant::now() + Duration::from_secs(60)));
+    #[cfg(not(unix))]
+    let deadline = expiry_deadline;
     #[cfg(unix)]
     let retains_branch = guard.is_some_and(retirement::Guard::retains_branch);
     #[cfg(not(unix))]
@@ -546,6 +602,26 @@ fn remove_worktree(
         .split("\0\0")
         .find(|entry| entry.split('\0').any(|field| field == registration));
     let exists = request.path.exists();
+    if expiry_deadline.is_some() && !exists {
+        return refused(
+            "Checkout path is absent. Use ordinary worktree deletion to resolve a partially removed checkout.",
+            "checkout_expiry_unproven",
+        );
+    }
+    if expiry_deadline.is_some()
+        && registered.is_some_and(|entry| {
+            entry
+                .split('\0')
+                .any(|field| field == "locked" || field.starts_with("locked "))
+        })
+    {
+        return refused("Worktree is locked", "worktree_locked");
+    }
+    if expiry_deadline.is_some()
+        && (request.merged_into.is_none() || request.force || request.force_delete_branch)
+    {
+        return refused("Landing branch unavailable", "merge_target_unresolvable");
+    }
     // Ruling b4b9a036 B: a clean detached HEAD is accepted only when a local landing branch is
     // named, force is off, git reports HEAD detached and the registration records it detached.
     let mut detached_head = None;
@@ -745,6 +821,28 @@ fn remove_worktree(
             );
         }
     }
+    let expiry_branch = if let Some(deadline) = expiry_deadline {
+        match expiry_removal_guard(request, deadline) {
+            Ok(expiry_safety::MergeProof(Some(proof))) => {
+                if !proof.branch_available(source, Some(&registration), deadline) {
+                    return refused(
+                        "Cannot prove the branch is unused by other checkouts",
+                        "worktree_branch_in_use",
+                    );
+                }
+                Some((proof, deadline))
+            }
+            Ok(expiry_safety::MergeProof(None)) => {
+                return refused(
+                    "Worktree branch proof is unavailable",
+                    "checkout_expiry_unproven",
+                );
+            }
+            Err(outcome) => return outcome,
+        }
+    } else {
+        None
+    };
     if exists {
         #[cfg(unix)]
         if let Some(guard) = guard
@@ -765,6 +863,18 @@ fn remove_worktree(
             );
         }
     }
+    if let Some((proof, deadline)) = expiry_branch {
+        #[cfg(unix)]
+        if let Some(guard) = guard
+            && let Err(outcome) = guard.before_target_cleanup()
+        {
+            return outcome;
+        }
+        if let Err(outcome) = proof.remove(source, deadline) {
+            return outcome;
+        }
+        return LocalRemoveOutcome::Removed;
+    }
     #[cfg(unix)]
     if let Some(guard) = guard {
         return match guard.finish_worktree() {
@@ -772,14 +882,7 @@ fn remove_worktree(
             Err(outcome) => outcome,
         };
     }
-    // Interactive deletion uses its explicit merge proof or force option. Unattended
-    // expiry also honors Git's own branch deletion check.
-    let branch_delete = if request.surface == LocalRemovalSurface::HourlyExpiry {
-        "-d"
-    } else {
-        "-D"
-    };
-    if !git_ok(source, &["branch", branch_delete, "--", branch]) {
+    if !git_ok(source, &["branch", "-D", "--", branch]) {
         return incomplete(
             "Git branch deletion failed",
             "worktree_removal_incomplete",
@@ -809,9 +912,7 @@ fn remove_worktree(
 
 fn worktree_git(root: &Path, args: &[&str], deadline: Option<Instant>) -> Option<GitOutput> {
     if let Some(deadline) = deadline {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let args = args.iter().copied().map(Into::into).collect::<Vec<_>>();
-        return run_git_for_local_removal(root, &args, remaining.min(Duration::from_secs(30))).ok();
+        return removal_git(root, args, None, deadline);
     }
     let output = git(root, args).ok()?;
     Some(GitOutput {
@@ -822,6 +923,17 @@ fn worktree_git(root: &Path, args: &[&str], deadline: Option<Instant>) -> Option
         stdout: output.stdout,
         stderr: output.stderr,
     })
+}
+
+fn removal_git(
+    root: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    deadline: Instant,
+) -> Option<GitOutput> {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    let args = args.iter().copied().map(Into::into).collect::<Vec<_>>();
+    run_git_for_local_removal(root, &args, stdin, remaining.min(Duration::from_secs(30))).ok()
 }
 
 /// Remove only the admitted relative entry, using no-follow directory descriptors for every

@@ -72,10 +72,20 @@ impl Guard {
         };
         if receipt.intent == ReceiptIntent::Unknown
             || receipt.intent == ReceiptIntent::Abandon && reservation.kind != Kind::Worktree
+            || request.surface.requires_expiry_proof() && receipt.intent != ReceiptIntent::Expire
         {
             return Err(refused(
                 "Checkout receipt does not prove the retirement intent",
                 "receipt_intent_unproven",
+            ));
+        }
+        if receipt.intent == ReceiptIntent::Expire
+            && reservation.kind == Kind::Worktree
+            && request.merged_into.is_none()
+        {
+            return Err(refused(
+                "Landing branch unavailable",
+                "merge_target_unresolvable",
             ));
         }
         if capture
@@ -154,6 +164,26 @@ impl Guard {
 
     pub(super) fn expires_checkout(&self) -> bool {
         self.receipt.intent == ReceiptIntent::Expire
+    }
+
+    pub(super) fn completed_expiry(
+        &self,
+        request: &LocalWorkspaceRemove,
+    ) -> Result<(), LocalRemoveOutcome> {
+        let reservation = &self.receipt.reservation;
+        if reservation.kind == Kind::Worktree
+            && !request.branch_name.as_deref().is_some_and(|branch| {
+                legacy_worktree_removed(&reservation.path, &reservation.source, branch)
+                    .unwrap_or(false)
+            })
+        {
+            return Err(incomplete(
+                "Checkout expiry cannot prove that the Git removal completed",
+                "checkout_expiry_unproven",
+                true,
+            ));
+        }
+        self.before_target_cleanup()
     }
 
     pub(super) fn finish_worktree(&self) -> Result<(), LocalRemoveOutcome> {

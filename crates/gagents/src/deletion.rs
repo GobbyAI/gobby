@@ -21,7 +21,6 @@ use gobby_core::{
     family::FamilyContext,
     machine::read_machine_id_from_home,
     postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
-    project_metadata,
 };
 use serde_json::{Value, json};
 use std::{
@@ -259,6 +258,7 @@ struct Reservation {
     path: String,
     base: Option<String>,
     source: String,
+    cleanup_target: Option<String>,
     prior: String,
     version: String,
     #[cfg(unix)]
@@ -334,8 +334,15 @@ async fn remove_with_services(
         hook,
     } = services;
     let (kind, id) = target;
+    let expired = matches!(removal, Removal::Cleanup(Cleanup::ExpiredWorktree(_)));
     let (surface, cleanup, hourly, captured) = match removal {
         Removal::Direct(surface) => (surface, None, None, None),
+        Removal::Cleanup(cleanup) if expired => (
+            LocalRemovalSurface::ExpiredWorktree,
+            Some(cleanup),
+            None,
+            None,
+        ),
         Removal::Cleanup(cleanup) => (LocalRemovalSurface::Mcp, Some(cleanup), None, None),
         Removal::Hourly(candidate) => (
             LocalRemovalSurface::HourlyExpiry,
@@ -351,9 +358,16 @@ async fn remove_with_services(
         ),
     };
     let recovery = captured.is_some();
+    let expiry = expired || hourly.is_some();
+    let needs_target = expiry && matches!(kind, Kind::Worktree);
+    let target_column = if needs_target || recovery && matches!(kind, Kind::Worktree) {
+        "w.cleanup_target_branch"
+    } else {
+        "NULL::text"
+    };
     let table = kind.table();
     let path_column = kind.path_column();
-    let Some(selected) = local::select(pool, kind, id).await? else {
+    let Some(selected) = local::select(pool, kind, id, target_column).await? else {
         return Ok(Outcome::Missing);
     };
     if project.is_some_and(|project| project != selected.project)
@@ -375,6 +389,9 @@ async fn remove_with_services(
     );
     if selected.machine == local {
         local::require_current(pool, &capture)?;
+    }
+    if needs_target && selected.cleanup_target.is_none() {
+        return Ok(Outcome::Refused(refusal("merge_target_unresolvable")));
     }
     #[cfg(unix)]
     let witness = if selected.machine == local && !recovery {
@@ -399,7 +416,7 @@ async fn remove_with_services(
     #[cfg(unix)]
     let intent = if retain {
         ReceiptIntent::Abandon
-    } else if hourly.is_some() || matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
+    } else if expiry {
         ReceiptIntent::Expire
     } else {
         ReceiptIntent::Delete
@@ -423,7 +440,7 @@ async fn remove_with_services(
                         return Ok(Err(Outcome::Refused(refusal("checkout_busy"))));
                     }
                 }
-                if hourly.is_some() {
+                if expiry {
                     tx.query_one(
                         "SELECT set_config('lock_timeout', '5s', true),
                             set_config('statement_timeout', '10s', true)",
@@ -441,7 +458,7 @@ async fn remove_with_services(
                         &format!(
                             "SELECT w.project_id, w.machine_id, w.branch_name, w.{path_column},
                                 w.base_branch, w.status, m.owner_user_id, pc.root_path,
-                                w.agent_session_id, w.xmin::text
+                                w.agent_session_id, w.xmin::text, {target_column}
                          FROM {table} w JOIN machines m ON m.id=w.machine_id
                          LEFT JOIN project_checkouts pc
                            ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
@@ -496,7 +513,7 @@ async fn remove_with_services(
                     ))));
                 }
                 let remote = machine != local;
-                if (remote || hourly.is_some())
+                if (remote || expiry)
                     && matches!(kind, Kind::Worktree)
                     && crate::remote_stop::workspace_held_in(tx, id, machine)
                         .await
@@ -544,6 +561,10 @@ async fn remove_with_services(
                 if !remote {
                     local::require_current(pool, &capture)?;
                 }
+                let cleanup_target: Option<String> = row.get(10);
+                if needs_target && cleanup_target.is_none() {
+                    return Ok(Err(Outcome::Refused(refusal("merge_target_unresolvable"))));
+                }
                 let version = if recovery {
                     selected.version.clone()
                 } else {
@@ -582,6 +603,7 @@ async fn remove_with_services(
                     path,
                     base,
                     source,
+                    cleanup_target,
                     prior,
                     version,
                     #[cfg(unix)]
@@ -589,7 +611,7 @@ async fn remove_with_services(
                 }))
             }
         };
-    let reserved = if hourly.is_some() {
+    let reserved = if expiry {
         // This transaction reserves. The separate Git effect cannot hold its row locks.
         pool.fenced_transaction_until(Instant::now() + Duration::from_secs(10), None, reserve)
             .await?
@@ -603,6 +625,7 @@ async fn remove_with_services(
         path,
         base,
         source,
+        cleanup_target,
         prior,
         version: reservation,
         #[cfg(unix)]
@@ -622,6 +645,19 @@ async fn remove_with_services(
         path: PathBuf::from(&path),
         source: PathBuf::from(&source),
     };
+    #[cfg(unix)]
+    let receipt = if recovery && !remote {
+        local::load_receipt(home, checkout.clone()).await
+    } else {
+        receipt
+    };
+    #[cfg(unix)]
+    let recovery_expiry = recovery
+        && receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.intent == ReceiptIntent::Expire);
+    #[cfg(not(unix))]
+    let recovery_expiry = false;
     let local_request = || LocalWorkspaceRemove {
         project_id: row_project,
         mode: kind.mode(),
@@ -629,9 +665,13 @@ async fn remove_with_services(
         branch_name: branch.clone(),
         source_root: PathBuf::from(&source),
         base_branch: base.clone(),
-        force: options.force,
-        force_delete_branch: options.force_delete_branch,
-        merged_into: options.merged_into.clone(),
+        force: !expiry && options.force,
+        force_delete_branch: !expiry && options.force_delete_branch,
+        merged_into: if expiry || recovery_expiry {
+            cleanup_target.clone()
+        } else {
+            options.merged_into.clone()
+        },
         surface,
         leaving_session,
         #[cfg(unix)]
@@ -639,12 +679,6 @@ async fn remove_with_services(
             reservation: checkout.clone(),
             authority: capture.clone(),
         }),
-    };
-    #[cfg(unix)]
-    let receipt = if recovery && !remote {
-        local::load_receipt(home, checkout.clone()).await
-    } else {
-        receipt
     };
     #[cfg(unix)]
     let retain = retain
@@ -783,33 +817,6 @@ fn project_mismatch(kind: Kind, path: &str) -> String {
     format!("{label} path belongs to another project: {path}")
 }
 
-fn validate_adoption_project_path(
-    project: Uuid,
-    project_path: &str,
-    source_root: &Path,
-) -> Result<Option<String>, DomainError> {
-    let requested = Path::new(project_path);
-    if !requested.exists() {
-        return Ok(Some(format!("Project path does not exist: {project_path}")));
-    }
-    let canonical = resolve_links(requested).map_err(|_| forbidden())?;
-    if resolve_links(source_root).ok().as_ref() != Some(&canonical) {
-        return Err(forbidden());
-    }
-    // A marker confirms the authorized registered root; it cannot select a new project.
-    let marker_id = project_metadata::read(&canonical, project_metadata::MAX_LOCK_WAIT)
-        .ok()
-        .flatten()
-        .and_then(|marker| marker.get("id")?.as_str()?.trim().parse::<Uuid>().ok());
-    match marker_id {
-        Some(id) if id == project => Ok(None),
-        Some(_) => Err(forbidden()),
-        None => Ok(Some(format!(
-            "No .gobby/project.json found in {project_path}"
-        ))),
-    }
-}
-
 async fn adopt_path(
     ctx: &FamilyContext,
     pool: &Pool,
@@ -849,7 +856,7 @@ async fn adopt_path(
         let project_path = project_path.to_owned();
         let root = source_root.clone();
         let refused = tokio::task::spawn_blocking(move || {
-            validate_adoption_project_path(project, &project_path, &root)
+            local::validate_adoption_project_path(project, &project_path, &root)
         })
         .await
         .map_err(DomainError::internal)??;
