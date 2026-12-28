@@ -318,21 +318,17 @@ impl Maintenance {
     }
 
     async fn project(&self, reference: &str) -> Result<Uuid> {
-        let absent = || StoreError::Rejected(format!("Project {reference} is absent or deleted"));
-        let id = Uuid::parse_str(reference).map_err(|_| absent())?;
+        let id = Uuid::parse_str(reference).map_err(|_| absent_project(reference))?;
         let connection = self.store.pool().get().await?;
-        if connection
+        connection
             .query_opt(
                 "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL",
                 &[&id],
             )
             .await?
             .is_some()
-        {
-            Ok(id)
-        } else {
-            Err(absent())
-        }
+            .then_some(id)
+            .ok_or_else(|| absent_project(reference))
     }
 
     async fn invalidate(
@@ -440,6 +436,10 @@ impl Maintenance {
         }));
         Ok(report)
     }
+}
+
+fn absent_project(reference: &str) -> StoreError {
+    StoreError::Rejected(format!("Project {reference} is absent or deleted"))
 }
 
 fn row_ids(rows: &[Value]) -> BTreeSet<String> {

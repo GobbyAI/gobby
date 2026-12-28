@@ -127,11 +127,7 @@ fn memory_maintenance_missing_project_refuses_native_invalidate() {
         } else {
             worker_status == native_status && worker_body == native_body
         };
-        if !worker_expected
-            || !native_expected
-            || !worker_relayed[index]
-            || native_relayed[index] != (*path != "/api/memories/invalidate")
-        {
+        if !worker_expected || !native_expected || !worker_relayed[index] || native_relayed[index] {
             differences.push(*path);
         }
     }
@@ -140,6 +136,36 @@ fn memory_maintenance_missing_project_refuses_native_invalidate() {
         "differing routes: {differences:?}\n{}",
         observations.join("\n"),
     );
+}
+
+#[test]
+fn crossref_rebuild_with_absent_project_preserves_global_memories() {
+    const REBUILD: &str = "/api/memories/crossrefs/rebuild";
+    let missing = uuid::Uuid::new_v4();
+    let global = uuid::Uuid::new_v4().to_string();
+    for native in [false, true] {
+        let daemon = memory_serve(native, &[]);
+        seed_backup_memory(&daemon, &global, SEED_PROJECT_ID, true);
+        let (status, memory) = daemon.get(&format!("/api/memories/{global}"));
+        assert_eq!(
+            (status, &memory["id"], &memory["is_global"]),
+            (200, &json!(global), &json!(true))
+        );
+        let (status, body) = daemon.request(
+            "POST",
+            &format!("{REBUILD}?project_id={missing}"),
+            operator(&daemon),
+            json!({}),
+        );
+        let relayed = daemon.backend_log().iter().any(|event| {
+            event["event"] == "request" && event["method"] == "POST" && event["path"] == REBUILD
+        });
+        daemon.teardown();
+        assert_eq!(
+            (status, &body["memories_processed"], relayed),
+            (200, &json!(1), !native)
+        );
+    }
 }
 
 fn missing_project_fields(path: &str, body: &Value, missing: uuid::Uuid) -> Value {

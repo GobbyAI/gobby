@@ -12,7 +12,10 @@ use gobby_core::admission::{self as caller_admission, Admission, Caller};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{InvalidateError, Maintenance, MaintenanceBinding, graph_jobs, jobs::idle_snapshot};
+use super::{
+    InvalidateError, Maintenance, MaintenanceBinding, absent_project, graph_jobs,
+    jobs::idle_snapshot,
+};
 use crate::{
     graph::prompts::PromptError,
     http::{ReadyState, admission, admit_ready, not_ready},
@@ -129,6 +132,9 @@ async fn reindex(
     Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
+    if !service.store.settings().reindex_configured() {
+        return Ok(Json(super::reindex::unconfigured()));
+    }
     let project = if let Some(project) = query.project_id.as_deref() {
         Some(
             service
@@ -147,10 +153,8 @@ async fn rebuild_crossrefs(
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
     if let Some(project) = query.project_id.as_deref() {
-        service
-            .project(project)
-            .await
-            .map_err(|error| failure("Cross-reference rebuild failed", error))?;
+        uuid::Uuid::parse_str(project)
+            .map_err(|_| failure("Cross-reference rebuild failed", absent_project(project)))?;
     }
     service
         .rebuild_crossrefs(query.project_id.as_deref(), None)
