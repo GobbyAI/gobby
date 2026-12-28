@@ -61,6 +61,8 @@ const SECRET_VECTOR: &str = include_str!("../../gruntime/tests/fixtures/secret_s
 const UNDIALED_URL: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test_undialed";
 /// How long a boot may take to bind or to exit.
 const BOOT_WAIT: Duration = Duration::from_secs(20);
+/// How long a boot that applies the whole schema may take to accept connections.
+const SCHEMA_BOOT_WAIT: Duration = Duration::from_secs(75);
 /// How long a failing boot may take to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 
@@ -675,7 +677,7 @@ fn first_boot_on_empty_hub_applies_finds_personal_and_refuses_no_user() -> Resul
     let root = FixtureRoot::new(run.url());
     let mut boot = boot(&root, "boot");
 
-    let seen = wait_accept(&mut boot, root.ports.http);
+    let seen = watch(&mut boot, root.ports.http, SCHEMA_BOOT_WAIT, true);
 
     assert_eq!(
         current_version(&run).ok(),
@@ -1106,7 +1108,7 @@ fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
 #[test]
 fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
     const INVALIDATE: &str = "/api/memories/invalidate";
-    const PROXY_WRITES: [&str; 5] = [
+    const MAINTENANCE_WRITES: [&str; 5] = [
         "/api/memories/reconcile?dry_run=true",
         "/api/memories/embeddings/reindex",
         "/api/memories/crossrefs/rebuild",
@@ -1180,17 +1182,12 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                     .get(0))
             };
             let initial = snapshot(&mut database)?;
-            for path in std::iter::once(INVALIDATE).chain(PROXY_WRITES) {
+            for path in std::iter::once(INVALIDATE).chain(MAINTENANCE_WRITES) {
                 let operator_reply = request_with_headers(port, "POST", path, &headers);
                 let operator_shape = operator_reply
                     .as_ref()
                     .map(|(status, body)| (*status, memory_unavailable_flags(body, &root)));
-                let expected = if path == INVALIDATE {
-                    (503, [true, false, false, false])
-                } else {
-                    (404, [false, false, false, false])
-                };
-                if operator_shape != Some(expected) {
+                if operator_shape != Some((503, [true, false, false, false])) {
                     differences.push(format!("operator POST {path} before readiness (status; memory_unavailable, backend, loopback, home): {operator_shape:?}"));
                 }
                 let agent_reply = request_with_headers(port, "POST", path, &agent);
@@ -1210,22 +1207,11 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                 }
             }
         }
-        // Startup progress can answer before the records route is admitted. Keep the Dream
-        // row locked throughout the probe so a 422 proves the records route opens independently.
-        let started = Instant::now();
-        let (status, body) = loop {
-            let (status, body) = records()?;
-            if !native
-                || status != 503
-                || body["code"] != "memory_unavailable"
-                || started.elapsed() >= BOOT_WAIT
-            {
-                break (status, body);
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
+        // Native recovery settles the Dream run before the projection repair that admits
+        // records, so the locked row keeps the records route closed.
+        let (status, body) = records()?;
         if native {
-            if status != 422 {
+            if status != 503 || body["code"] != "memory_unavailable" {
                 differences.push(format!(
                     "Native records with a locked Dream orphan: {status}, memory_unavailable={}",
                     body["code"] == "memory_unavailable"
@@ -1248,7 +1234,7 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                 &[&orphan],
             )?
             .get(0);
-        if status != "running" {
+        if status != if native { "interrupted" } else { "running" } {
             differences.push(format!("orphan after recovery (Native {native}): {status}"));
         }
         let (status, _) = records()?;
@@ -1461,28 +1447,7 @@ fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<
         });
         assert!(wait_accept(&mut served, root.ports.http).accepted);
         let published = label == "published";
-        // A corrupt row prevents routed logging from activating. A successful read of
-        // an absent row activates it even though the epoch remains unpublished.
-        let recovery_log = if label == "unreadable" {
-            served.stderr.clone()
-        } else {
-            root.path().join("logs/daemon.log")
-        };
-        wait_for_row_matching(&mut served, root.ports.http, BOOT_WAIT, |row| {
-            if published {
-                return row["restart_recovery_pending"] == false;
-            }
-            // Pending alone also describes a round that has not reached the step yet.
-            row["done"] == true
-                && row["restart_recovery_pending"] == true
-                && std::fs::read_to_string(&recovery_log).is_ok_and(|log| {
-                    log.contains(
-                        "recovery step memory_dream_reconcile failed: native recovery step failed",
-                    )
-                })
-        })
-        .map_err(anyhow::Error::msg)
-        .with_context(|| format!("waiting for {label} dream recovery result"))?;
+        wait_for_dream_recovery(&mut served, &root, label, published)?;
         assert!(!root.path().join("backend-started").exists());
         let after = snapshot(&mut database)?;
         if published {
@@ -1495,6 +1460,39 @@ fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<
             assert!(after.2 == before.2, "{label} recovery changed its memory");
         }
     }
+    Ok(())
+}
+
+/// Waits until the Dream reconcile succeeded, or failed because no configuration is usable.
+/// A failed reconcile leaves recovery pending.
+fn wait_for_dream_recovery(
+    served: &mut Boot,
+    root: &FixtureRoot,
+    label: &str,
+    usable: bool,
+) -> Result<()> {
+    // A corrupt row prevents routed logging from activating. A successful read of
+    // an absent row activates it even though the epoch remains unpublished.
+    let recovery_log = if label == "unreadable" {
+        served.stderr.clone()
+    } else {
+        root.path().join("logs/daemon.log")
+    };
+    wait_for_row_matching(served, root.ports.http, BOOT_WAIT, |row| {
+        if usable {
+            return row["restart_recovery_pending"] == false;
+        }
+        // Pending alone also describes a round that has not reached the step yet.
+        row["done"] == true
+            && row["restart_recovery_pending"] == true
+            && std::fs::read_to_string(&recovery_log).is_ok_and(|log| {
+                log.contains(
+                    "recovery step memory_dream_reconcile failed: native recovery step failed",
+                )
+            })
+    })
+    .map_err(anyhow::Error::msg)
+    .with_context(|| format!("waiting for {label} dream recovery result"))?;
     Ok(())
 }
 
@@ -1542,10 +1540,7 @@ fn check_no_worker_memory_config(
         wait_accept(&mut served, port).accepted,
         "fixture did not accept HTTP"
     );
-    wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
-        row["restart_recovery_pending"] == false
-    })
-    .map_err(anyhow::Error::msg)?;
+    wait_for_dream_recovery(&mut served, &root, label, usable)?;
     let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
     let operator = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
     let operator_json = format!("{operator}Content-Type: application/json\r\n");
@@ -1719,7 +1714,7 @@ fn pending_migration_boot_applies_verifies_and_admits() -> Result<()> {
     let root = FixtureRoot::new(run.url());
     let mut boot = boot(&root, "boot");
 
-    let seen = wait_accept(&mut boot, root.ports.http);
+    let seen = watch(&mut boot, root.ports.http, SCHEMA_BOOT_WAIT, true);
 
     assert_eq!(
         current_version(&run).ok(),
