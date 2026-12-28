@@ -531,6 +531,100 @@ fn liveness_stale_expiry_cleanup_preserves_revived_session_resources() -> Result
 }
 
 #[test]
+fn liveness_terminal_settlement_locks_run_owned_terminal_before_session() -> Result<()> {
+    with_fixture(async |fixture| {
+        let id = Uuid::from_u128(40);
+        let terminal = Uuid::from_u128(41);
+        let run = Uuid::from_u128(42);
+        let parent = Uuid::from_u128(43);
+        fixture
+            .session(parent, MACHINE, "active", json!({}))
+            .await?;
+        fixture
+            .session(id, MACHINE, "active", json!({"parent_pid": 321}))
+            .await?;
+        fixture.terminal(terminal, id, "live", "gobby").await?;
+        let pool = &fixture.monitor.pool;
+        let db = pool.get().await?;
+        db.execute(
+            "INSERT INTO agent_runs (id, parent_session_id, child_session_id, terminal_id,
+                                     machine_id, provider, prompt, status)
+             VALUES ($1, $2, $3, $4, $5, 'codex', 'fixture', 'success')",
+            &[&run, &parent, &id, &terminal, &MACHINE],
+        )
+        .await?;
+        db.execute(
+            "UPDATE terminals SET agent_run_id = $1 WHERE id = $2",
+            &[&run, &terminal],
+        )
+        .await?;
+        let updated_at: DateTime<Utc> = db
+            .query_one(
+                "UPDATE sessions SET agent_run_id = $1 WHERE id = $2 RETURNING updated_at",
+                &[&run, &id],
+            )
+            .await?
+            .try_get(0)?;
+        drop(db);
+        let expired = expire_if_active(pool, id, MACHINE, updated_at, &fixture.monitor.status_sink)
+            .await?
+            .expect("the observed session expires before terminal settlement");
+
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let witness = pool.transaction(None, async |tx| -> Result<bool> {
+            tx.query_one("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&id])
+                .await?;
+            locked
+                .send(())
+                .map_err(|()| anyhow::anyhow!("terminal settlement stopped before the lock"))?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    poll.tick().await;
+                    let waiting: bool = tx
+                        .query_one(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks
+                             WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            &[],
+                        )
+                        .await?
+                        .try_get(0)?;
+                    if waiting {
+                        return Ok::<_, TransactionError>(());
+                    }
+                }
+            })
+            .await??;
+            // The observer never waits on the terminal, so it cannot form a lock cycle.
+            match pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT id FROM terminals WHERE id = $1 FOR UPDATE NOWAIT",
+                    &[&terminal],
+                )
+                .await
+            {
+                Ok(_) => Ok(false),
+                Err(error) if error.code().is_some_and(|code| code.code() == "55P03") => Ok(true),
+                Err(error) => Err(error.into()),
+            }
+        });
+        let settle = async {
+            ready.await?;
+            fixture.monitor.settle_terminal(&expired).await
+        };
+        let (terminal_was_locked, settled) = tokio::join!(witness, settle);
+        assert!(settled?);
+        assert!(
+            terminal_was_locked?,
+            "settlement must hold the run-owned terminal lock while waiting for the session row",
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn liveness_spares_live_unknown_remote_managed_and_changed_sessions() -> Result<()> {
     with_fixture(async |fixture| {
         let owned = Uuid::from_u128(31);

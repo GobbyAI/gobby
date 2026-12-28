@@ -300,22 +300,41 @@ impl Monitor {
 
     async fn settle_terminal(&self, row: &SessionRow) -> anyhow::Result<bool> {
         self.pool
-            .transaction(None, async |tx| {
-                if !lock_expired_version(tx, row).await? {
+            .transaction(None, async |tx| -> anyhow::Result<bool> {
+                let observed = tx
+                    .query_opt(
+                        "SELECT id, agent_run_id
+                         FROM terminals WHERE session_id = $1 AND machine_id = $2 AND project_id = $3
+                           AND state IN ('pending', 'live')
+                         ORDER BY updated_at DESC LIMIT 1",
+                        &[&row.id, &row.machine_id, &row.project_id],
+                    )
+                    .await?;
+                let Some(observed) = observed else {
+                    return Ok(lock_expired_version(tx, row).await?);
+                };
+                let id: Uuid = observed.try_get(0)?;
+                let run_id: Option<Uuid> = observed.try_get(1)?;
+
+                // Seat binding locks the session first. Run termination locks its pane first.
+                if run_id.is_none() && !lock_expired_version(tx, row).await? {
                     return Ok(false);
                 }
                 let bound = tx
                     .query_opt(
-                        "SELECT id, ownership = 'gobby' AND agent_run_id IS NULL
-                         FROM terminals WHERE session_id = $1 AND machine_id = $2 AND project_id = $3
-                           AND state IN ('pending', 'live')
-                         ORDER BY updated_at DESC LIMIT 1 FOR UPDATE",
-                        &[&row.id, &row.machine_id, &row.project_id],
+                        "SELECT ownership = 'gobby' AND agent_run_id IS NULL
+                         FROM terminals WHERE id = $1 AND session_id = $2
+                           AND machine_id = $3 AND project_id = $4
+                           AND agent_run_id IS NOT DISTINCT FROM $5
+                           AND state IN ('pending', 'live') FOR UPDATE",
+                        &[&id, &row.id, &row.machine_id, &row.project_id, &run_id],
                     )
                     .await?;
+                if run_id.is_some() && !lock_expired_version(tx, row).await? {
+                    return Ok(false);
+                }
                 if let Some(bound) = bound {
-                    let id: Uuid = bound.try_get(0)?;
-                    if bound.try_get(1)? {
+                    if bound.try_get(0)? {
                         tx.execute(
                             "UPDATE terminals SET session_id = NULL, updated_at = now() WHERE id = $1",
                             &[&id],

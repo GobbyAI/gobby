@@ -1,7 +1,7 @@
 //! A queued session end whose transcript flush or count does not finish (#27453).
 //!
 //! The replay bounds both transcript waits so it can settle the run. If the replay deadline
-//! interrupts post-commit cleanup, the next pass finishes the recorded end without counting again.
+//! interrupts cleanup or acknowledgement, the next pass retires the envelope without counting again.
 //! A count that was cut says nothing about the run's activity.
 
 use std::time::Instant;
@@ -164,7 +164,7 @@ fn logged(logs: &tempfile::NamedTempFile) -> anyhow::Result<String> {
     Ok(logs)
 }
 
-/// The first pass settles the run. One later pass may finish durable cleanup for a cut wait.
+/// The first pass settles the run. One later pass may finish cleanup or archive the envelope.
 /// Check one warning per cut wait and return the settled run.
 async fn settles_after_bounded_waits(
     fixture: &Fixture,
@@ -173,39 +173,51 @@ async fn settles_after_bounded_waits(
 ) -> anyhow::Result<Value> {
     let logs = logs()?;
     let queued = spool(fixture)?;
+    let envelope = std::fs::read(&queued)?;
     let (lifetime, _driver) = queued_lifetime(fixture, hangs, reserve).await?;
     let first = lifetime.pass().await?;
-    let committed_run = if (hangs.flush || hangs.count) && first == (0, 1) {
+    let (committed_run, archive_superseded) = if (hangs.flush || hangs.count) && first == (0, 1) {
         assert!(queued.exists(), "the original end remains queued");
         let committed = rows(fixture).await?;
         assert_eq!(committed["session"]["status"], "expired");
-        assert_eq!(
-            committed["session"]["pending_session_end"]["spool_key"],
-            ENVELOPE
-        );
+        let pending = &committed["session"]["pending_session_end"];
+        if !pending.is_null() {
+            assert_eq!(pending["spool_key"], ENVELOPE);
+        }
         assert!(matches!(
             committed["run"]["status"].as_str(),
             Some("success" | "error")
         ));
-        Some(committed["run"].clone())
+        (Some(committed["run"].clone()), pending.is_null())
     } else {
         assert_eq!(first, (1, 0), "the first pass settles the end");
-        None
+        (None, false)
     };
     if committed_run.is_some() {
         assert_eq!(
             lifetime.pass().await?,
             (1, 0),
-            "one more pass finishes cleanup"
+            "one more pass retires the envelope"
         );
     }
     let logs = logged(&logs)?;
     assert_eq!(lifetime.end.decisions_started.load(Ordering::Relaxed), 1);
     assert!(!queued.exists());
-    assert!(
-        !inbox(fixture).join("quarantine").exists(),
-        "nothing is archived"
-    );
+    let quarantine = inbox(fixture).join("quarantine");
+    if archive_superseded {
+        assert_eq!(quarantined(fixture)?, [json!("superseded_hook")]);
+        let mut payloads = 0;
+        for entry in std::fs::read_dir(quarantine)? {
+            let path = entry?.path();
+            if !path.to_string_lossy().ends_with(".meta.json") {
+                assert_eq!(std::fs::read(path)?, envelope);
+                payloads += 1;
+            }
+        }
+        assert_eq!(payloads, 1, "only the original envelope is archived");
+    } else {
+        assert!(!quarantine.exists(), "nothing is archived");
+    }
 
     let settled = rows(fixture).await?;
     assert_eq!(settled["session"]["status"], "expired");

@@ -88,6 +88,14 @@ pub trait UnhealthyPorts: Send + Sync {
         run_id: Uuid,
         unsettled: bool,
     ) -> BoxFut<'_, Result<DeadTerminal, RunReadError>>;
+
+    /// Capture the current registration for retirement after this sweep settles the run.
+    fn prepare_session_retirement(
+        &self,
+        _session_id: Uuid,
+    ) -> Option<Box<dyn FnOnce() + Send + '_>> {
+        None
+    }
 }
 
 /// What one pass works with.
@@ -364,6 +372,10 @@ impl UnhealthySweep {
             sandbox_violations: None,
             held_terminals: &held,
         };
+        let retire = run
+            .attempt
+            .child
+            .and_then(|session_id| sweep.ports.prepare_session_retirement(session_id));
         let (ended, _) = end_bound_run(
             sweep.pool,
             sweep.sessions.clone(),
@@ -378,6 +390,9 @@ impl UnhealthySweep {
         )
         .await?;
         Ok(if ended.ended_here {
+            if let Some(retire) = retire {
+                retire();
+            }
             Checked::Ended
         } else {
             Checked::Left

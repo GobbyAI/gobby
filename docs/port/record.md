@@ -11860,3 +11860,9 @@ Native memory reads over REST still depend on Python for verified Session caller
 - The production switch uses the native memory and tool rebuild seams when `ai-embedding-switch` is configured as `Native`.
 - Both implementations skip graph vectors when the active FalkorDB password is empty or absent.
 - On a restart in `Building`, Rust keeps the journal's replay watermark for retained staging collections. Python takes a fresh watermark on every entry to `Building`. Keeping the older bound lets Rust replay deletions that occurred while the switch was down and remove staged points whose source rows are already gone. Pruning `embedding_projection_changes` must retain every change after the oldest open `Building` watermark.
+
+### #27502 Native terminal session liveness
+
+- The `terminal_ws` family reserves the existing `session_liveness_monitor` lifespan entry. The native monitor waits for startup and recovery readiness and stops with the admitted daemon lease. Python owns the entry until the terminal-host cut in #26036. The native poll interval is `session_lifecycle.liveness_poll_interval_seconds`, default 30 seconds.
+- The monitor expires only the observed local session, using the named exited native terminal for turn-ended sessions or a definite ownerless foreground probe for other sessions. Both guarded writes preserve sessions with a pending or running agent run. The winning write retires hook effects, settles its bound terminal, and schedules the session summary.
+- #26029 requires exact native processor retirement at activation. Capture the registration before the expiry write and remove it after commit only if it is still current. A newer registration survives, including one whose registration is still in flight.

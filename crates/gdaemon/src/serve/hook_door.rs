@@ -185,6 +185,8 @@ async fn install_with_processor(
     served.replay = replay;
     let hold_open_interactions = interactions(ctx, parts).await;
     served.holds = parts.extensions.get::<WebChatStart>();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let has_lane_handles = handles.is_some();
     if let Some(handles) = handles {
         parts
             .extensions
@@ -195,16 +197,17 @@ async fn install_with_processor(
             ..handles
         });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            crate::unhealthy_ports::install(&mut parts.extensions);
-            crate::codex_window_code::install::install(&mut parts.extensions);
-        }
+        crate::codex_window_code::install::install(&mut parts.extensions);
     }
     if let Some(door) = &served.door {
         lifecycle_feeds(ctx, parts, door);
     }
     publish_waits(&mut served, parts, hub, waits);
     publish_door(served, parts, native).await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if has_lane_handles {
+        crate::unhealthy_ports::install(&mut parts.extensions);
+    }
 }
 
 /// Starts the generation's coordination wait delivery before publishing its owner.
