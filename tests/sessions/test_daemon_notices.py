@@ -93,12 +93,15 @@ async def test_notice_is_a_system_global_that_wakes_active_seats(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("notice", [HOLD_NOTICE, BACK_NOTICE], ids=["hold", "back"])
-async def test_restart_notices_wake_every_recipient_under_the_fanout_rule(
+@pytest.mark.parametrize(
+    ("notice", "wakes"), [(HOLD_NOTICE, False), (BACK_NOTICE, True)], ids=["hold", "back"]
+)
+async def test_restart_notices_reach_every_recipient_and_only_back_wakes(
     temp_db: HubDatabase,
     session_manager: SessionManager,
     sample_project: dict[str, Any],
     notice: str,
+    wakes: bool,
 ) -> None:
     project_id = sample_project["id"]
     active = session_manager.register(
@@ -133,17 +136,25 @@ async def test_restart_notices_wake_every_recipient_under_the_fanout_rule(
         title="Held through the restart",
         claimed_by_session_id=claimed,
         category="code",
-        validation_criteria="The restart notice still wakes the claimed seat.",
+        validation_criteria="The restart notices still reach the claimed seat.",
         implementation_domain="backend",
     )
     dispatcher = RecordingWakeDispatcher()
-    runner = _runner(database=temp_db, session_manager=session_manager, wake_dispatcher=dispatcher)
+    runner = _runner(
+        database=temp_db,
+        session_manager=session_manager,
+        wake_dispatcher=dispatcher,
+        _shutdown_intent=ShutdownIntent.RESTART,
+    )
 
-    await send_daemon_notice(runner, notice)
+    if notice == HOLD_NOTICE:
+        await send_hold_notice_if_restarting(runner)
+    else:
+        await send_daemon_notice(runner, notice)
 
-    # The fanout rule applies to every live recipient with no claimed-task filter: each one
-    # owes a wake, and the dispatcher decides per seat what that wake does.
-    assert sorted(dispatcher.calls) == sorted([active, claimed, *parked])
+    # BACK owes every live recipient a wake, with no claimed-task filter, and the dispatcher
+    # decides per seat what that wake does. HOLD stays queued for each seat's next hook.
+    assert sorted(dispatcher.calls) == (sorted([active, claimed, *parked]) if wakes else [])
     rows = temp_db.fetchall("SELECT to_session, content, metadata_json FROM inter_session_messages")
     assert sorted(row["to_session"] for row in rows) == sorted([active, claimed, *parked])
     for row in rows:
@@ -151,7 +162,7 @@ async def test_restart_notices_wake_every_recipient_under_the_fanout_rule(
         metadata = row["metadata_json"]
         if isinstance(metadata, str):
             metadata = json.loads(metadata)
-        assert metadata["wake_requested"] is True
+        assert metadata["wake_requested"] is wakes
 
 
 @pytest.mark.asyncio
@@ -240,7 +251,7 @@ async def test_slow_wake_is_bounded_after_the_notice_commits(
     dispatcher = SlowWakeDispatcher()
     runner = _runner(database=temp_db, session_manager=session_manager, wake_dispatcher=dispatcher)
 
-    notice = asyncio.create_task(send_daemon_notice(runner, HOLD_NOTICE, timeout_seconds=0.2))
+    notice = asyncio.create_task(send_daemon_notice(runner, BACK_NOTICE, timeout_seconds=0.2))
     # The 30 s guard only turns a hang into a failure; no assertion bounds how long the notice takes.
     async with asyncio.timeout(30):
         # The wake runs only after the notice commits, so entry proves the commit happened.
@@ -249,7 +260,7 @@ async def test_slow_wake_is_bounded_after_the_notice_commits(
 
     assert dispatcher.calls == [recipient]
     rows = temp_db.fetchall("SELECT to_session, content FROM inter_session_messages")
-    assert [(row["to_session"], row["content"]) for row in rows] == [(recipient, HOLD_NOTICE)]
+    assert [(row["to_session"], row["content"]) for row in rows] == [(recipient, BACK_NOTICE)]
     assert "Daemon notice exceeded" in caplog.text
 
 

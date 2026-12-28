@@ -306,11 +306,14 @@ mod compaction_ports {
     const COLLIDING: &str = "5a000000-0000-4000-8000-000000000005";
     const FOREIGN_PROJECT: &str = "5a000000-0000-4000-8000-0000000000f0";
     const STAMP: &str = "compact_notification_started_at";
+    /// Long before the delivery, as a replayed hook's is.
+    const RAISED_AT: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
     /// Counts every call to a cross-lane double.
     #[derive(Default)]
     pub(super) struct Calls {
         pub(super) submits: AtomicUsize,
+        pub(super) submitted_at: std::sync::Mutex<Vec<DateTime<Utc>>>,
         pub(super) boundaries: AtomicUsize,
         pub(super) watches: AtomicUsize,
     }
@@ -322,8 +325,13 @@ mod compaction_ports {
     // UNVERIFIED: that CompactionTerminal::record_submit reaches TurnComposer as one call; the
     // double counts any composer call so the row pins one submit, whichever method L4b uses.
     impl TurnComposer for Calls {
-        fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+        fn submitted<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            at: DateTime<Utc>,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
             self.submits.fetch_add(1, Ordering::Relaxed);
+            self.submitted_at.lock().expect("submit times").push(at);
             done(())
         }
         fn queued_submitted<'a>(
@@ -334,7 +342,11 @@ mod compaction_ports {
             self.submits.fetch_add(1, Ordering::Relaxed);
             done(())
         }
-        fn clear_submit<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+        fn clear_submit<'a>(
+            &'a self,
+            _: WakeBinding<'a>,
+            _: DateTime<Utc>,
+        ) -> BoxFut<'a, anyhow::Result<()>> {
             done(())
         }
         fn open_wait<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
@@ -540,7 +552,7 @@ mod compaction_ports {
             event_type: kind,
             session_id: external(id),
             source,
-            timestamp: OffsetDateTime::now_utc(),
+            timestamp: RAISED_AT,
             data,
             machine_id: Some(HUB.to_owned()),
             cwd: None,
@@ -599,6 +611,11 @@ mod compaction_ports {
             PROJECT,
         )?;
         assert_eq!(lane.calls.submits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *lane.calls.submitted_at.lock().expect("submit times"),
+            [DateTime::<Utc>::UNIX_EPOCH],
+            "the record carries the time of the hook, not of its delivery"
+        );
         Ok(())
     }
 

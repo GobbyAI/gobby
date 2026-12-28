@@ -3227,6 +3227,16 @@
           "default": 5.0,
           "description": "Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it."
         },
+        "hooks.composer_submit_wait_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 120.0,
+          "description": "Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item."
+        },
         "hooks.grok_pending_message_selection": {
           "type": "integer",
           "namespace": "hooks",

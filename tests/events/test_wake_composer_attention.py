@@ -6,6 +6,7 @@ import asyncio
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -567,3 +568,90 @@ async def test_submit_acknowledgement_wait_never_blocks_the_host_reader_loop(
     handlers._record_composer_submit("seat-session")
     terminals.resolve_live_for_session_id.assert_called_once_with("seat-session")
     assert composer_ledger.read(TERMINAL_ID) == LedgerRead("empty")
+
+
+WAKE_TEXT = "[Gobby] Check messages"
+
+
+def _type_wake(ledger: ComposerLedger) -> None:
+    ledger.observe_write(TERMINAL_ID, origin="automatic", kind="text", payload=WAKE_TEXT)
+    ledger.observe_write(TERMINAL_ID, origin="automatic", kind="key", payload="enter")
+
+
+def _restart(ledger: ComposerLedger, path: Path) -> ComposerLedger:
+    """The next daemon's ledger: nothing was typed at this seat while no daemon ran."""
+    write_ledger(ledger, path)
+    restored = load_ledger(path)
+    bind_composer_ledger(restored)
+    restored.resume_host(
+        HOST_EPOCH,
+        300,
+        since=0,
+        gap=True,
+        composer_gap=frozenset({"other"}),
+        composer_floor=0,
+    )
+    return restored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer_draft", [False, True])
+async def test_a_late_submit_record_admits_the_next_wake_unless_a_draft_followed(
+    seat: Seat, composer_ledger: ComposerLedger, tmp_path: Path, newer_draft: bool
+) -> None:
+    composer_ledger.record_spawn(TERMINAL_ID, HOST_EPOCH)
+    _type_wake(composer_ledger)
+    submitted_at = datetime.now(UTC)
+    restored = _restart(composer_ledger, tmp_path / "ledger.json")
+    held = await seat.dispatcher.dispatch_live_wake(seat.session.id)
+    assert held["skipped"] == "composer_unconfirmed"
+    if newer_draft:
+        restored.observe_write(TERMINAL_ID, origin="operator", kind="text", payload="my draft")
+
+    restored.record_late_submit(TERMINAL_ID, submitted_at=submitted_at)
+    result = await seat.dispatcher.dispatch_live_wake(seat.session.id)
+
+    if newer_draft:
+        assert result["skipped"] == "composer_occupied"
+        assert restored.read(TERMINAL_ID) == LedgerRead("draft")
+        seat.pane_sender.assert_not_awaited()
+    else:
+        assert result["delivered"] is True
+        seat.pane_sender.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age", [timedelta(seconds=1), timedelta(hours=1)])
+async def test_a_wake_whose_submit_was_never_recorded_raises_the_seats_item(
+    seat: Seat,
+    composer_ledger: ComposerLedger,
+    monkeypatch: pytest.MonkeyPatch,
+    age: timedelta,
+) -> None:
+    """Past the wait for a late record nothing else will settle the seat; before it, one may."""
+    composer_ledger.record_spawn(TERMINAL_ID, HOST_EPOCH)
+    typed_at = datetime.now(UTC) - age
+    with monkeypatch.context() as clock:
+        clock.setattr("gobby.terminals.composer_ledger.utc_now", lambda: typed_at)
+        _type_wake(composer_ledger)
+
+    result = await seat.dispatcher.dispatch_live_wake(seat.session.id)
+
+    assert result["skipped"] == "composer_unconfirmed"
+    seat.pane_sender.assert_not_awaited()
+    item = seat.attention.get(seat.entry_id)
+    if age < timedelta(minutes=1):
+        assert item is None
+        return
+    assert item is not None
+    assert item.state == "blocked"
+    assert item.reason == "composer_blocked"
+    assert "release_composer" in str(item.payload["message"])
+
+    composer_ledger.record_late_submit(TERMINAL_ID, submitted_at=datetime.now(UTC))
+    delivered = await seat.dispatcher.dispatch_live_wake(seat.session.id)
+
+    assert delivered["delivered"] is True
+    cleared = seat.attention.get(seat.entry_id)
+    assert cleared is not None
+    assert cleared.state is None

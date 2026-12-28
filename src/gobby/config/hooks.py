@@ -207,6 +207,15 @@ class HookTimeoutConfig(BaseModel):
             "code. Python does not read it."
         ),
     )
+    composer_submit_wait_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        le=600,
+        description=(
+            "Seconds a prompt's submit record waits for a Python worker while none is serving. "
+            "A typed wake with no submit record for this long raises the seat's attention item."
+        ),
+    )
 
     @field_validator("additional_context_limit")
     @classmethod

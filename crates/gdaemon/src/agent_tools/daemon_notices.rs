@@ -130,7 +130,8 @@ impl MailboxNotices {
             from_session: self.sender,
             target: Target::Global,
             content: content.into(),
-            wake: Some(true),
+            // An idle seat has nothing to pause; BACK wakes it once the daemon is healthy.
+            wake: Some(matches!(notice, Notice::Back)),
             priority: "normal".into(),
             message_type: "daemon_notice".into(),
             metadata: None,
@@ -165,7 +166,9 @@ impl MailboxNotices {
         };
         let wakes: HashMap<_, _> = wakes.iter().map(|wake| (wake.message_id, wake)).collect();
         for recipient in progress.recipients() {
-            let reason = if recipient.mailbox_consumed {
+            let reason = if matches!(notice, Notice::Hold) {
+                "queued"
+            } else if recipient.mailbox_consumed {
                 "mailbox_consumed"
             } else {
                 wakes

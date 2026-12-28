@@ -166,13 +166,22 @@ pub struct LaneHandles {
 /// The turn reducer and composer ledger half of each turn transition. Every write takes the
 /// admitted binding; a reducer error is logged and swallowed by the owner.
 pub trait TurnComposer: Send + Sync {
-    fn submitted<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
+    /// `at` is the hook's own time, for a record that must wait for a worker.
+    fn submitted<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        at: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>>;
     fn queued_submitted<'a>(
         &'a self,
         binding: WakeBinding<'a>,
         consumed_at: DateTime<Utc>,
     ) -> BoxFut<'a, anyhow::Result<()>>;
-    fn clear_submit<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
+    fn clear_submit<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        at: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>>;
     fn open_wait<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
     fn close_wait<'a>(
         &'a self,
