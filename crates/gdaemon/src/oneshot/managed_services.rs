@@ -42,6 +42,9 @@ enum Action {
         /// Fail, instead of skipping the hub's migration, when a daemon holds the singleton.
         #[arg(long)]
         require_schema_owner: bool,
+        /// Verify the enabled daemon sandbox after managed services start.
+        #[arg(long)]
+        verify_start_srt: bool,
     },
     /// Stop every service and keep its container.
     Stop {
@@ -147,10 +150,22 @@ fn perform(action: Action) -> Result<Option<String>, String> {
             Action::Start {
                 assets,
                 require_schema_owner,
-            } => services(assets.assets)
-                .start(&hub, require_schema_owner, &cancel)
-                .await
-                .map(Some),
+                verify_start_srt,
+            } => {
+                let message = services(assets.assets)
+                    .start(&hub, require_schema_owner, &cancel)
+                    .await?;
+                if verify_start_srt {
+                    let url = hub.database_url()?;
+                    let srt_home = home.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::lifecycle::start_proof::verify_enabled_start_srt(&srt_home, &url)
+                    })
+                    .await
+                    .map_err(|_| "Managed SRT sandbox preflight failed")??;
+                }
+                Ok(Some(message))
+            }
             Action::Stop { assets } => services(assets.assets).stop(&cancel).await.map(|()| None),
             Action::Refusal { install: true } => services(PathBuf::new())
                 .install_preflight()

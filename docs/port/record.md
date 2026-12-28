@@ -11688,6 +11688,11 @@ Native related-memory lookup requires the resolved dispatch project to match the
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
 
+### #27367 Native start readiness
+
+- A readiness timeout after the daemon adopts its singleton returns exit 1 and leaves the daemon running. The diagnostic prints its PID and directs the operator to `gobby status`.
+- The startup-progress probe uses the local bind configuration and verifies the listening PID against the adopted daemon. The probe sends no Authorization header.
+
 ### #27396 Native plan review manifest recovery
 
 - Migration 472 requires both static seat IDs and a reviewer session for a bound review. A manual review row has no static seat IDs. Rust and Python check the binding before the review mode, so applying repairs to an unbound manual row returns retryable `binding_pending`.
