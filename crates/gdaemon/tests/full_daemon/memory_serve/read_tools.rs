@@ -371,6 +371,35 @@ fn native_graph_search_uses_embedding_and_substring_fallback() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn native_graph_search_without_project_returns_only_global_entities() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let project = Uuid::parse_str(SEED_PROJECT_ID)?;
+    let mut graph = ReadGraph::seed(project, Uuid::new_v4())?;
+    graph.client.query(
+        "CREATE (:_Entity {entity_key: 'shared', name: 'Archive Commons',
+            is_global: true, entity_type: 'concept'})",
+        None,
+    )?;
+    let daemon = memory_serve_seeded(true, &NATIVE_KEYS, {
+        let config = graph.config.clone();
+        let name = graph.name.clone();
+        move |context| {
+            configure_graph(context, Some((&config, &name, config.port)), None, &runtime)
+                .map_err(|error| error.to_string())
+        }
+    });
+    let headers = [("authorization", format!("Bearer {}", daemon.operator_key()))];
+    let reply = native_read(&daemon, &headers, GRAPH, json!({"query": "Archive"}));
+    // Python search_graph with no project and include_global=True selects only global entities.
+    assert_graph_keys(&reply, &["shared"])?;
+    assert_eq!(reply.1["success"], true, "{reply:?}");
+    assert_eq!(reply.1["result"]["results"][0]["name"], "Archive Commons");
+    assert!(reply.1["result"]["results"][0]["project_id"].is_null());
+    daemon.teardown();
+    Ok(())
+}
+
 fn assert_graph_keys(reply: &(u16, Value), expected: &[&str]) -> Result<()> {
     assert_eq!(reply.0, 200, "{reply:?}");
     let keys: Vec<_> = reply.1["result"]["results"]
