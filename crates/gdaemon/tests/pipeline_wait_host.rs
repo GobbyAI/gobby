@@ -31,7 +31,7 @@ use super::fixture_database::ready_database;
 mod expansions;
 
 pub(crate) const PROJECT: Uuid = Uuid::from_u128(0x7a01);
-const OTHER_PROJECT: Uuid = Uuid::from_u128(0x7a02);
+pub(crate) const OTHER_PROJECT: Uuid = Uuid::from_u128(0x7a02);
 const USER: Uuid = Uuid::from_u128(0x7a03);
 const MACHINE: Uuid = Uuid::from_u128(0x7a04);
 /// Two sessions that can subscribe to a run.

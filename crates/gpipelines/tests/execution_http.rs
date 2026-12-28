@@ -15,7 +15,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::route_family::RouteFamily;
 use gobby_core::write_fence::WriteFence;
 use gobby_pipelines::executions::ExecutionStatus;
-use gobby_pipelines::executor::{BoxFuture, PipelineLoader};
+use gobby_pipelines::executor::{BoxFuture, PipelineLoader, ToolHost};
 use gobby_pipelines::http::executions::PipelineExecutions;
 use gobby_pipelines::runs::{ChildRun, RunControl, RunHost, RunPorts};
 use gobby_pipelines::store::{CreateDefinition, DefinitionSource, PipelineStore};
@@ -27,10 +27,15 @@ const ROOT: &str = "/api/pipelines";
 const SUCCESS: &str = "synthetic-runtime-success";
 const APPROVAL: &str = "synthetic-runtime-approval";
 const FOREIGN: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0099);
+const OPERATOR: Uuid = Uuid::from_u128(0x7731_0000_0000_4000_8000_0000_0000_0080);
+
+#[path = "execution_http/launch_scope.rs"]
+mod launch_scope;
 
 struct Surface {
     fx: Fixture,
     family: PipelineExecutions,
+    control: Arc<RunControl>,
     oracle: Value,
     runner: Arc<Runner>,
 }
@@ -75,7 +80,15 @@ impl RunHost for NoRunHost {
 
 impl Surface {
     fn new() -> Option<Self> {
+        Self::with_tools(None)
+    }
+
+    fn with_tools(tools: Option<Arc<dyn ToolHost>>) -> Option<Self> {
         let fx = Fixture::new()?;
+        fx.sql(&format!(
+            "INSERT INTO users (id, email, name, password_hash)
+             VALUES ('{OPERATOR}', 'operator@example.invalid', 'Test operator', 'unused')"
+        ));
         let loader = Arc::new(StoredLoader(PipelineStore::from_shared_pool(fx.pool())));
         let runner = Runner::with(&[
             (
@@ -89,12 +102,15 @@ impl Surface {
         let delivery = Arc::new(Delivery {
             log: Arc::new(Log::default()),
         });
-        let executor = fx
+        let mut executor = fx
             .executor(runner.clone(), Arc::new(fx.manager()))
             .with_loader(loader.clone())
             .with_sessions(sessions.clone())
             .with_delivery(delivery.clone());
-        let control = RunControl::new(
+        if let Some(tools) = tools {
+            executor = executor.with_tool_host(tools);
+        }
+        let control = Arc::new(RunControl::new(
             fx.pool(),
             RunPorts {
                 executor,
@@ -103,8 +119,8 @@ impl Surface {
                 delivery,
                 host: Arc::new(NoRunHost),
             },
-        );
-        let family = PipelineExecutions::new(fx.pool(), Arc::new(control));
+        ));
+        let family = PipelineExecutions::new(fx.pool(), Arc::clone(&control));
         let oracle = serde_json::from_str(include_str!(
             "../../../tests/contracts/pipeline_execution/runtime.json"
         ))
@@ -112,17 +128,22 @@ impl Surface {
         Some(Self {
             fx,
             family,
+            control,
             oracle,
             runner,
         })
     }
 
     fn seed_definition(&self, case: &Value) {
+        self.seed_definition_in(case, PROJECT);
+    }
+
+    fn seed_definition_in(&self, case: &Value, project: Uuid) {
         let definition = json_text(&case["definition_json"]);
         let store = PipelineStore::from_shared_pool(self.fx.pool());
         self.fx
             .run(store.create(CreateDefinition {
-                project_id: Some(PROJECT),
+                project_id: Some(project),
                 name: definition["name"].as_str().unwrap().to_owned(),
                 description: None,
                 enabled: true,
@@ -236,7 +257,7 @@ impl Surface {
 
 fn operator() -> Admission {
     Admission::Admitted(Caller::Browser {
-        user_id: "operator".into(),
+        user_id: OPERATOR.to_string(),
     })
 }
 
@@ -582,6 +603,82 @@ fn approval(surface: &Surface, decision: &str) -> (Uuid, String) {
     replay(reply, &case["run"]);
     surface.assert_persisted(id, &case["waiting_database"]);
     (id, token)
+}
+
+#[test]
+fn execution_http_approve_uses_the_project_of_each_waiting_run() {
+    assert_http_decision_uses_run_project("approve");
+}
+
+#[test]
+fn execution_http_reject_uses_the_project_of_each_waiting_run() {
+    assert_http_decision_uses_run_project("reject");
+}
+
+fn assert_http_decision_uses_run_project(decision: &str) {
+    let Some(surface) = Surface::new() else {
+        return;
+    };
+    surface.fx.sql(&format!(
+        "INSERT INTO projects (id, name) VALUES ('{FOREIGN}', 'second execution project')"
+    ));
+    surface.seed_definition(
+        &surface.oracle["approvals"]["http_approve"]["waiting_database"]["execution"],
+    );
+
+    for project in [PROJECT, FOREIGN] {
+        let expected = &surface.oracle["approvals"][format!("http_{decision}")];
+        if project != PROJECT {
+            surface.seed_definition_in(&expected["waiting_database"]["execution"], project);
+        }
+        let reply = surface.request(
+            Method::POST,
+            "/run",
+            Body::from(json!({"name": APPROVAL, "project_id": project}).to_string()),
+        );
+        let id = execution_id(&reply.1);
+        let token = reply.1["token"]
+            .as_str()
+            .expect("approval token")
+            .to_owned();
+        replay(reply, &expected["run"]);
+        let store = surface.fx.store_for(Some(project));
+        let path = format!("/{decision}/{token}");
+        let before = (
+            surface.fx.run(store.get_execution(id)).unwrap(),
+            surface.fx.run(store.get_steps_for_execution(id)).unwrap(),
+        );
+        let confined_request = surface.send(Method::POST, &path, confined(), Body::empty());
+        let refused = surface.fx.run(confined_request);
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+        let missing_path = format!("/{decision}/unknown-token");
+        let missing_request = surface.send(Method::POST, &missing_path, confined(), Body::empty());
+        assert_eq!(refused, surface.fx.run(missing_request));
+        assert_eq!(
+            (
+                surface.fx.run(store.get_execution(id)).unwrap(),
+                surface.fx.run(store.get_steps_for_execution(id)).unwrap(),
+            ),
+            before
+        );
+
+        let reply = surface.request(Method::POST, &path, Body::empty());
+        assert_eq!(reply.0, StatusCode::OK, "{decision} in project {project}");
+        replay(reply, &expected["decision"]);
+        let row = surface.fx.run(store.get_execution(id)).unwrap().unwrap();
+        assert_eq!(row.project_id, project);
+        assert_eq!(
+            row.status.as_str(),
+            expected["decided_database"]["execution"]["status"]
+        );
+        assert!(
+            surface
+                .fx
+                .run(store.get_step_by_approval_token(&token))
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[test]

@@ -36,20 +36,20 @@ use super::pipeline_wait_host::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Wake {
+pub(crate) enum Wake {
     Delivered,
     Declined,
     Failed,
 }
 
 /// A live wake that records the sessions of each dispatch.
-struct Dispatcher {
+pub(crate) struct Dispatcher {
     reply: Wake,
     batches: Mutex<Vec<Vec<Uuid>>>,
 }
 
 impl Dispatcher {
-    fn new(reply: Wake) -> Arc<Self> {
+    pub(crate) fn new(reply: Wake) -> Arc<Self> {
         Arc::new(Self {
             reply,
             batches: Mutex::default(),
@@ -88,7 +88,7 @@ impl WakeDispatcher for Dispatcher {
     }
 }
 
-fn completions(
+pub(crate) fn completions(
     fx: &Fixture,
     waiter: &Arc<CompletionWaiter>,
     wake: &Arc<Dispatcher>,
@@ -333,19 +333,22 @@ fn a_notice_that_cannot_be_written_keeps_its_row() {
     subscribe(&fx, id, &[FIRST, SECOND]);
     let result = object(failed("synthetic"));
     let expected = [notice(id, failed("synthetic"))];
-    let completions = plain(&fx);
+    let wake = Dispatcher::new(Wake::Delivered);
+    let completions = completions(&fx, &Arc::default(), &wake);
 
     refuse_notices(&fx, FIRST, "synthetic refusal");
     fx.run(completions.deliver(id, &result, ""));
     assert_eq!(notices(&fx, SECOND), expected);
     assert!(notices(&fx, FIRST).is_empty());
     assert_eq!(subscribers(&fx, id), [FIRST]);
+    assert_eq!(wake.batches(), [[SECOND]]);
 
     fx.sql("DROP TRIGGER refuse_notice ON inter_session_messages");
     fx.run(completions.deliver(id, &result, ""));
     assert_eq!(notices(&fx, FIRST), expected);
     assert_eq!(notices(&fx, SECOND), expected);
     assert!(subscribers(&fx, id).is_empty());
+    assert_eq!(wake.batches(), [[SECOND], [FIRST]]);
 }
 
 /// A delivery that stopped between the notice and the removal is made again.
@@ -385,7 +388,7 @@ fn a_resumed_run_notifies_its_second_ending() {
 }
 
 /// Forwards a run's ending to the completions. The webhooks belong to a later adapter.
-struct Forward(ExecutionCompletions);
+pub(crate) struct Forward(pub(crate) ExecutionCompletions);
 
 impl CompletionDelivery for Forward {
     fn webhook_approval_pending<'a>(

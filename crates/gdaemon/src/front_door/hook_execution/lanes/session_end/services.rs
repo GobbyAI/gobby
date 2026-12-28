@@ -11,9 +11,9 @@ use gobby_agents::turn::current_turn;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction};
 use gobby_core::route_family::BoxFut;
-use gobby_core::session_variables::{SessionVariableMutation, mutate_in};
+use gobby_core::session_variables::{SessionVariableMutation, mutate_locked_in};
 use gobby_ingress::seams::HandlerError;
-use gobby_sessions::transcript_service::TranscriptHost;
+use gobby_sessions::{transcript_service::TranscriptHost, variables::StepInstanceMutation};
 use gobby_tasks::commits::{AutoLinkRequest, auto_link_commits};
 use gobby_terminals::repository::mark_exited_in;
 use tokio::sync::watch;
@@ -24,9 +24,12 @@ use super::super::{LaneHandles, SummaryScheduler, compaction};
 use super::decision::{FactSources, decide};
 use crate::front_door::hook_execution::replay::{detached_replay, replay_deadline};
 use crate::hook_handlers::compaction::CompactionTarget;
-use crate::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
+use crate::hook_handlers::composer::end_ports::{
+    EndDecision, EndDecisionError, EndRun, EndServices,
+};
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 use crate::hook_handlers::session_end::{SessionEndStep, SessionEndTerminal};
+use crate::hook_session_end::durable;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
@@ -127,14 +130,16 @@ impl LaneEnd {
 
     async fn unbind_epic_workspace(&self, owner: WakeBinding<'_>) -> anyhow::Result<()> {
         self.pool
-            .transaction(None, async |txn| {
+            .fenced_transaction(None, async |txn| {
                 // Status mutations lock session variables before taking the session row.
-                txn.acquire_lock(&SessionVariableMutation {
-                    session_id: owner.session,
-                })
-                .await?;
-                require_scope(txn, owner).await?;
-                mutate_in(txn, owner.session, &[EPIC_DIR], false, |variables| {
+                if !durable::guard(txn, owner).await? {
+                    txn.acquire_lock(&SessionVariableMutation {
+                        session_id: owner.session,
+                    })
+                    .await?;
+                    require_scope(txn, owner).await?;
+                }
+                mutate_locked_in(txn, owner.session, &[EPIC_DIR], false, |variables| {
                     ((), variables.remove(EPIC_DIR).is_some())
                 })
                 .await?;
@@ -145,8 +150,12 @@ impl LaneEnd {
 
     async fn delete_step_instances(&self, owner: WakeBinding<'_>) -> anyhow::Result<()> {
         self.pool
-            .transaction(None, async |txn| {
-                require_scope(txn, owner).await?;
+            .fenced_transaction(None, async |txn| {
+                txn.acquire_lock(&StepInstanceMutation::new(owner.session))
+                    .await?;
+                if !durable::guard(txn, owner).await? {
+                    require_scope(txn, owner).await?;
+                }
                 delete_step_instances(txn, owner.session).await?;
                 Ok(())
             })
@@ -156,7 +165,31 @@ impl LaneEnd {
     async fn release_planning_locks(&self, owner: WakeBinding<'_>) -> anyhow::Result<()> {
         let label = format!("interactive:planning-in-progress:{}", owner.session);
         self.pool
-            .transaction(None, async |txn| {
+            .fenced_transaction(None, async |txn| {
+                if durable::END_DEBT.try_with(|_| ()).is_ok() {
+                    let rows = txn
+                        .query(
+                            "SELECT id, claimed_by_session_id FROM tasks
+                         WHERE project_id = $1 AND labels @> jsonb_build_array($2::text)
+                         ORDER BY id FOR UPDATE",
+                            &[&owner.scope.project_id, &label],
+                        )
+                        .await?;
+                    durable::guard(txn, owner).await?;
+                    for row in rows {
+                        let id: Uuid = row.try_get(0)?;
+                        let claim: Option<Uuid> = row.try_get(1)?;
+                        txn.execute(
+                            "UPDATE tasks SET labels = labels - $1::text, updated_at = now()
+                             WHERE id = $2 AND project_id = $3
+                               AND claimed_by_session_id IS NOT DISTINCT FROM $4
+                               AND labels @> jsonb_build_array($1::text)",
+                            &[&label, &id, &owner.scope.project_id, &claim],
+                        )
+                        .await?;
+                    }
+                    return Ok(());
+                }
                 require_scope(txn, owner).await?;
                 txn.execute(
                     "UPDATE tasks SET labels = labels - $1::text, updated_at = now()
@@ -176,7 +209,8 @@ impl LaneEnd {
         terminal_id: Uuid,
     ) -> anyhow::Result<()> {
         self.pool
-            .transaction(None, async |txn| {
+            .fenced_transaction(None, async |txn| {
+                durable::guard_with_terminal(txn, owner, Some(terminal_id)).await?;
                 txn.execute(
                     "UPDATE terminals SET session_id = NULL, updated_at = now()
                      WHERE id = $1 AND session_id = $2 AND machine_id = $3 AND project_id = $4
@@ -200,7 +234,8 @@ impl LaneEnd {
         terminal_id: Uuid,
     ) -> anyhow::Result<()> {
         self.pool
-            .transaction(None, async |txn| {
+            .fenced_transaction(None, async |txn| {
+                durable::guard_with_terminal(txn, owner, Some(terminal_id)).await?;
                 let held = txn
                     .query_opt(
                         "SELECT id FROM terminals WHERE id = $1 AND session_id = $2
@@ -348,7 +383,7 @@ impl EndServices for LaneEnd {
         owner: WakeBinding<'a>,
         run_id: Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
         Box::pin(async move {
             let config = self.config.borrow().clone();
             let sources = FactSources {
@@ -362,7 +397,11 @@ impl EndServices for LaneEnd {
             };
             decide(sources, owner, run_id, attested_turns.unwrap_or(0))
                 .await
-                .map_err(|_| failed("decide how the run ended"))
+                .map_err(|error| {
+                    error
+                        .downcast::<EndDecisionError>()
+                        .unwrap_or(EndDecisionError::Unavailable)
+                })
         })
     }
 

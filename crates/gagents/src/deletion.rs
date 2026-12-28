@@ -296,8 +296,15 @@ async fn remove(
         .ok()
         .and_then(|id| id.parse::<Uuid>().ok())
         .ok_or_else(|| unavailable("machine identity unavailable"))?;
+    let expired = matches!(removal, Removal::Cleanup(Cleanup::ExpiredWorktree(_)));
     let (surface, cleanup, captured, hourly) = match removal {
         Removal::Direct(surface) => (surface, None, None, None),
+        Removal::Cleanup(cleanup) if expired => (
+            LocalRemovalSurface::ExpiredWorktree,
+            Some(cleanup),
+            None,
+            None,
+        ),
         Removal::Cleanup(cleanup) => (LocalRemovalSurface::Mcp, Some(cleanup), None, None),
         Removal::Hourly(candidate) => (
             LocalRemovalSurface::HourlyExpiry,
@@ -315,30 +322,22 @@ async fn remove(
     let recovery = captured.is_some();
     let table = kind.table();
     let path_column = kind.path_column();
-    let retained_removal = if matches!(cleanup, Some(Cleanup::StaleWorktree(_))) {
-        Some(
-            effects
-                .prepare_local_workspace_removal()
-                .await
-                .ok_or_else(|| unavailable("retained checkout removal unavailable"))?,
-        )
-    } else {
-        None
-    };
-    let retain = retained_removal.is_some();
-    let hourly_local_removal = if hourly.is_some_and(|candidate| candidate.machine == local) {
-        Some(
-            effects
-                .prepare_local_workspace_removal()
-                .await
-                .ok_or_else(|| unavailable("hourly checkout removal unavailable"))?,
-        )
-    } else {
-        None
-    };
+    let locked_expiry = expired || hourly.is_some();
+    let retain = matches!(cleanup, Some(Cleanup::StaleWorktree(_)));
+    let mut prepared_removal =
+        if retain || expired || hourly.is_some_and(|candidate| candidate.machine == local) {
+            Some(
+                effects
+                    .prepare_local_workspace_removal()
+                    .await
+                    .ok_or_else(|| unavailable("prepared checkout removal unavailable"))?,
+            )
+        } else {
+            None
+        };
     let reserve = {
         async |tx: &Transaction<'_>| -> Result<_, WriteError> {
-            if hourly.is_some() {
+            if locked_expiry {
                 tx.query_one(
                     "SELECT set_config('lock_timeout', '5s', true),
                             set_config('statement_timeout', '10s', true)",
@@ -346,17 +345,23 @@ async fn remove(
                 )
                 .await?;
             }
-            let expiry = if matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
+            let expiry = if expired {
                 format!(" AND w.cleanup_after < now() AND {CLEANUP_TASK_CLOSED}")
             } else {
                 String::new()
+            };
+            let needs_target = locked_expiry && matches!(kind, Kind::Worktree);
+            let target_column = if needs_target {
+                "w.cleanup_target_branch"
+            } else {
+                "NULL::text"
             };
             let row = tx
                 .query_opt(
                     &format!(
                         "SELECT w.project_id, w.machine_id, w.branch_name, w.{path_column},
                                 w.base_branch, w.status, m.owner_user_id, pc.root_path,
-                                w.agent_session_id, w.xmin::text
+                                w.agent_session_id, w.xmin::text, {target_column}
                          FROM {table} w JOIN machines m ON m.id=w.machine_id
                          LEFT JOIN project_checkouts pc
                            ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
@@ -395,7 +400,7 @@ async fn remove(
                 ))));
             }
             let remote = machine != local;
-            if (remote || hourly.is_some())
+            if (remote || locked_expiry)
                 && crate::remote_stop::checkout_blocked_in(tx, machine, &path)
                     .await
                     .map_err(|_| unavailable("remote workspace hold unavailable"))?
@@ -445,12 +450,20 @@ async fn remove(
             if let Some((_, authority)) = captured {
                 require_current(authority)?;
             }
-            if let Some(candidate) = hourly {
-                let Some(remove) = hourly_local_removal else {
+            if locked_expiry {
+                let Some(remove) = prepared_removal.take() else {
                     return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
                 };
-                if !hourly_isolation::expiry_candidate_is_current(&pool, tx, candidate).await? {
+                if let Some(candidate) = hourly
+                    && !hourly_isolation::expiry_candidate_is_current(&pool, tx, candidate).await?
+                {
                     return Ok(Err(Outcome::Refused(refusal("checkout_cleanup_changed"))));
+                }
+                let merged_into: Option<String> = row.get(10);
+                if needs_target && merged_into.is_none() {
+                    return Ok(Err(Outcome::Refused(
+                        json!({"error":"Landing branch unavailable", "error_code":"merge_target_unresolvable"}),
+                    )));
                 }
                 // Keep the row locked through local Git removal. If the daemon stops, the
                 // missing-path sweep can finalize a removed checkout without retrying Git.
@@ -463,12 +476,18 @@ async fn remove(
                     base_branch: base,
                     force: false,
                     force_delete_branch: false,
-                    merged_into: None,
+                    merged_into,
                     surface,
                     recovery: None,
                 };
-                let outcome =
-                    hourly_isolation::finish_local_expiry(tx, candidate, request, remove).await?;
+                let checkout = RemovalIdentity {
+                    kind,
+                    id,
+                    project: row_project,
+                    machine,
+                    path: &path,
+                };
+                let outcome = finalize::finish_local_expiry(tx, checkout, request, remove).await?;
                 return Ok(Err(outcome));
             }
             let version = if retain {
@@ -498,7 +517,7 @@ async fn remove(
             }))
         }
     };
-    let reserved = if hourly.is_some() {
+    let reserved = if locked_expiry {
         // Do not cancel an in-flight local mutation and release its row locks.
         // The SQL waits and local Git commands have separate bounds.
         pool.fenced_transaction_until(Instant::now() + Duration::from_secs(10), None, reserve)
@@ -542,7 +561,7 @@ async fn remove(
     };
     let Some(reservation) = version else {
         let remove =
-            retained_removal.ok_or_else(|| unavailable("retained checkout removal unavailable"))?;
+            prepared_removal.ok_or_else(|| unavailable("retained checkout removal unavailable"))?;
         // Retain the abandoned registration even if the daemon stops during Git
         // removal. Explicit deletion recovery only owns durable deleting rows.
         let outcome = remove(local_request()).await;
@@ -572,34 +591,7 @@ async fn remove(
             })),
         });
     };
-    let index_root = if matches!(kind, Kind::Worktree) {
-        let root = Path::new(&path);
-        if remote {
-            root.is_absolute().then(|| root.to_path_buf())
-        } else {
-            match tokio::fs::canonicalize(root).await {
-                Ok(canonical)
-                    if root.is_absolute() && canonical.as_os_str() == root.as_os_str() =>
-                {
-                    Some(canonical)
-                }
-                Ok(_) => {
-                    tracing::warn!(
-                        target: "gobby",
-                        worktree_id = %id,
-                        "Skipping code index selector retirement because the canonical path differs from the registered path"
-                    );
-                    None
-                }
-                Err(error) if recovery && error.kind() == std::io::ErrorKind::NotFound => {
-                    root.is_absolute().then(|| root.to_path_buf())
-                }
-                Err(_) => None,
-            }
-        }
-    } else {
-        None
-    };
+    let index_root = finalize::retirement_root(kind, id, &path, remote, recovery).await;
     let result = if remote {
         let request = WorkspaceRemove {
             project_id: row_project.to_string(),

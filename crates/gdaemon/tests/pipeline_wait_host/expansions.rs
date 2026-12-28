@@ -102,6 +102,56 @@ fn expansion_slot_reads_only_durable_terminal_outcomes() {
 }
 
 #[test]
+fn one_native_wait_host_resolves_all_durable_kinds_and_releases_entries() {
+    let Some(fx) = Fixture::new() else { return };
+    fx.sql(&format!(
+        "INSERT INTO tasks (id, project_id, title, seq_num)
+         VALUES ('{ROOT}', '{PROJECT}', 'Expansion root', 1)"
+    ));
+    let agent = Uuid::new_v4();
+    fx.query(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt, status)
+         VALUES ($1, $2, $3, 'codex', 'fixture', 'success') RETURNING id",
+        &[&agent, &MACHINE, &FIRST],
+    );
+    let pipeline = fx.execution("completed", Some(json!({"finished": true})), None);
+    let expansion = run(&fx, "completed", 0, true);
+    let waiter = Arc::default();
+    let host = host(&waiter, CompletionReads::native(Arc::clone(&fx.pool)));
+
+    for (id, status) in [
+        (agent, "success"),
+        (pipeline, "completed"),
+        (expansion, "completed"),
+    ] {
+        let result = fx
+            .run(host.wait(request(id, None)))
+            .expect("durable result");
+        assert_eq!(result["status"], status);
+        assert_eq!(waiter.notify(id, &delivered()), 0, "settled {id}");
+    }
+    assert_eq!(
+        fx.run(host.wait(request(DONE, None))),
+        Err(WaitFailure::NotRegistered)
+    );
+    assert_eq!(waiter.notify(DONE, &delivered()), 0);
+
+    fx.sql("ALTER TABLE agent_runs RENAME TO unavailable_agent_runs");
+    let unreadable = Uuid::new_v4();
+    assert_eq!(
+        fx.run(host.wait(request(unreadable, Some(Duration::ZERO)))),
+        Err(WaitFailure::TimedOut)
+    );
+    let pending = fx.execution("running", None, None);
+    fx.run(async {
+        let mut wait = Box::pin(host.wait(request(pending, None)));
+        assert_pending(wait.as_mut());
+        drop(wait);
+    });
+    assert_eq!(waiter.notify(pending, &delivered()), 0, "cancelled wait");
+}
+
+#[test]
 fn expansion_cleanup_publishes_once_and_leaves_other_runs_alone() {
     let fixture = fixture();
     let stale = run(&fixture, "running", 60, true);

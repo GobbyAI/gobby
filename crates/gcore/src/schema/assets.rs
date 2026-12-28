@@ -655,6 +655,24 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
         sql: include_str!("../../assets/schema/migrations/517_loop_progress_call_index.sql"),
     },
     EmbeddedMigration {
+        version: 518,
+        filename: "518_pending_session_end.sql",
+        checksum: "17a13817a3c16a8841c724f570071e15a1a6f6e50e254335cf0fa602921cff5d",
+        sql: include_str!("../../assets/schema/migrations/518_pending_session_end.sql"),
+    },
+    EmbeddedMigration {
+        version: 519,
+        filename: "519_worktree_cleanup_proof.sql",
+        checksum: "b40d6ebaa6ffc046ca3ac275fe894925712ee5ae604e82d90fa5ead00b4bcec6",
+        sql: include_str!("../../assets/schema/migrations/519_worktree_cleanup_proof.sql"),
+    },
+    EmbeddedMigration {
+        version: 520,
+        filename: "520_pipeline_execution_launch_scope.sql",
+        checksum: "fc068d034ec37b153547b51ebdfd924faed6ad8604b1a42fe1af5eeb1717e2d7",
+        sql: include_str!("../../assets/schema/migrations/520_pipeline_execution_launch_scope.sql"),
+    },
+    EmbeddedMigration {
         version: 521,
         filename: "521_fence_agent_run_credentials.sql",
         checksum: "a17781e410618839cedcd87555cc39958822dac7ded65cf53a973b9413d37f0e",

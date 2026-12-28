@@ -486,6 +486,7 @@ pub struct Lanes {
     remaining_preparation: Arc<dyn PreparationOwner + Send + Sync>,
     observation: ObservationLane,
     end_services: Arc<dyn EndServices + Send + Sync>,
+    end_admissions: crate::hook_session_end::durable::Admissions,
     compaction: Arc<dyn CompactionPart>,
     stop_runtime: Option<Arc<StopRuntime>>,
     receipt_inbox: Option<PathBuf>,
@@ -561,6 +562,7 @@ impl Lanes {
             end_services: swap
                 .and_then(LaneOverrides::end_services)
                 .unwrap_or_else(|| session_end::end_services(&handles)),
+            end_admissions: Default::default(),
             compaction: swap.and_then(LaneOverrides::compaction).unwrap_or_else(|| {
                 compaction::part(&handles, Arc::clone(&turns), Arc::clone(&worker_handoff))
             }),

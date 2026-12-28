@@ -29,7 +29,7 @@ fn embedded_assets_publish_a_complete_schema_identity() {
     );
     assert_eq!(
         identity.root_hash,
-        "6e29c86c71b9ba82e3e36aa8c2ecaebebbb19e69a7b15b51861661e543f75042"
+        "e651569bc39c4c55006f84c0b7873c96e507de22424ee29c4df318f811a0ab8c"
     );
 
     let _public_runner_type = std::any::type_name::<SchemaRunner<'static>>();
