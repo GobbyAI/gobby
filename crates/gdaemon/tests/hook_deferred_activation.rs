@@ -705,6 +705,7 @@ fn materialized_activation_binds_the_admitted_definition() -> Result<()> {
     )?;
     let session = uuid(SESSION)?;
     let project = uuid(PROJECT)?;
+    let machine = uuid(HUB)?;
     let definition = Uuid::new_v4();
     let name = "fixture-materialized-definition";
     let body = json!({
@@ -723,11 +724,21 @@ fn materialized_activation_binds_the_admitted_definition() -> Result<()> {
         "INSERT INTO config_store (key, value) VALUES ('default_agent', $1)",
         &[&json!(name).to_string()],
     )?;
+    admin.execute(
+        "INSERT INTO code_indexed_projects (id) VALUES ($1) ON CONFLICT DO NOTHING",
+        &[&project],
+    )?;
+    admin.execute(
+        "INSERT INTO code_indexed_project_states (machine_id, project_id, root_path, total_symbols)
+         VALUES ($1, $2, '/fixture/project', 1)",
+        &[&machine, &project],
+    )?;
     let workspace = tempfile::tempdir()?;
     world.service.body = Arc::new(HubMaterializedActivation::new(
         Arc::clone(&world.hub.pool),
         AgentWorkspaceBinding::new(workspace.path().to_owned()),
-        uuid(HUB)?,
+        machine,
+        Arc::clone(&world.service.status),
     ));
     let mut work = event(
         HookEventType::BeforeAgent,
@@ -749,6 +760,9 @@ fn materialized_activation_binds_the_admitted_definition() -> Result<()> {
         "the deferred activation persists the admitted definition binding: {activated:?}"
     );
     assert_eq!(activated, Ok(None));
+    let variables = world.variables()?;
+    assert_eq!(variables["code_index_available"], json!(true));
+    assert_eq!(variables["parent_turn_seq"], json!(0));
     let passes = world.rules.seen();
     assert_eq!(passes.len(), 1);
     assert_eq!(passes[0].event.event_type, HookEventType::SessionStart);

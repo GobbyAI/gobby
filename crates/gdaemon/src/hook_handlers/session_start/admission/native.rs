@@ -348,7 +348,7 @@ impl NativeStartAdmission<'_> {
     }
 }
 
-pub(in crate::hook_handlers) fn start_row(row: SessionRow) -> Option<StartRow> {
+pub(crate) fn start_row(row: SessionRow) -> Option<StartRow> {
     Some(StartRow {
         id: row.id,
         external_id: row.external_id,

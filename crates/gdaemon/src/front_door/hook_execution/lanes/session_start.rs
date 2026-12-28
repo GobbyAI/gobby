@@ -274,8 +274,10 @@ pub(super) fn deferred_startup(
                 Arc::clone(&handles.pool),
                 AgentWorkspaceBinding::new(handles.home.join("agents_workspaces")),
                 handles.hub,
+                Arc::clone(&status),
             )
             .with_caller_terminal(terminal)
+            .with_profile_home(handles.home.clone())
             .with_processor(processor),
         ),
         transcript: Arc::new(HubTranscriptRederive::new(

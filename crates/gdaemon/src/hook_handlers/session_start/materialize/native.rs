@@ -389,7 +389,7 @@ fn lifecycle_row(mut row: SessionRow) -> Option<LifecycleRow> {
     })
 }
 
-async fn register_current_transcript(
+pub(crate) async fn register_current_transcript(
     pool: &Pool,
     processor: &Processor,
     identity: &StartRow,
@@ -413,18 +413,6 @@ async fn register_current_transcript(
         .register(identity.id, Path::new(path), identity.source.as_str())
         .await
         .map_err(|_| unavailable())
-}
-
-pub(crate) async fn register_deferred_transcript(
-    pool: &Pool,
-    processor: &Processor,
-    session: &SessionRow,
-    path: &str,
-) -> Result<(), HandlerError> {
-    let Some(identity) = start_row(session.clone()) else {
-        return Ok(());
-    };
-    register_current_transcript(pool, processor, &identity, path).await
 }
 
 /// The terminal effects a deferred start owes its session on the first work prompt, in
@@ -473,7 +461,7 @@ pub(super) fn expire_terminal<'a>(
     terminal.expire_stale(row, current_terminal_context(event), initial.into())
 }
 
-fn start_target(row: &StartRow) -> HookStartTarget<'_> {
+pub(crate) fn start_target(row: &StartRow) -> HookStartTarget<'_> {
     HookStartTarget {
         session_id: row.id,
         scope: mutation_scope(row.machine_id, row.project_id),
