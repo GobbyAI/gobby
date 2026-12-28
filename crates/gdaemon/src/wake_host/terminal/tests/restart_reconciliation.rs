@@ -1,12 +1,27 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use gobby_agents::runs::RunReadError;
+use gobby_core::bootstrap::RunMode;
+use gobby_core::family::lifecycle::{HookError, SpawnKind};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::postgres_pool::TransactionError;
+use gobby_core::recovery_step::{
+    BarrierOutcome, BarrierProvenance, DrainFields, NativeRecoveryStep, RecoveryProgress,
+    RecoveryRegistry, RecoverySlot, Registration, StepInput, StepOutput, StepTiming,
+};
+use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Interrupt, LOCAL, PROJECT, Rig, UNSETTLED, active_seat, before_restart};
+use super::{
+    Interrupt, LOCAL, NativeAttentionHost, PROJECT, Rig, UNSETTLED, active_seat, before_restart,
+};
+use crate::lifecycle::recovery::RECOVERY_ORDER;
+use crate::lifecycle::recovery::driver::RecoveryDriver;
+use crate::wake_host::install_restart_reconciliation;
 
 const DEPLOYMENT: &str = "restart-reconcile-test";
 
@@ -527,5 +542,180 @@ async fn restart_run_and_session_steps_refuse_revoked_or_replaced_authority() ->
     assert_eq!(run_state(&rig, run).await?, before);
     assert_eq!(session_status(&rig, session).await?, "active");
     assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
+
+/// A barrier ID that is no UUID.
+const MALFORMED: &str = "not-a-uuid";
+
+/// A settled, safe barrier that holds back `runs` and `sessions`.
+fn barrier(runs: &[String], sessions: &[String]) -> BarrierOutcome {
+    BarrierOutcome {
+        settled: true,
+        session_recovery_safe: true,
+        excluded_session_ids: sessions.to_vec(),
+        queued_run_ids: runs.to_vec(),
+        queued_session_ids: Vec::new(),
+    }
+}
+
+/// The drain and the classification of a hook barrier that ended in this outcome.
+struct Barrier(BarrierOutcome);
+
+impl NativeRecoveryStep for Barrier {
+    fn run<'a>(
+        &'a self,
+        _: &'a FamilyContext,
+        input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async move {
+            Ok(match input.drain {
+                Some(_) => StepOutput::Outcome(self.0.clone()),
+                None => StepOutput::Drain(DrainFields {
+                    replayed: 0,
+                    timed_out: false,
+                    unresolved_run_ids: Vec::new(),
+                    unresolved_session_ids: Vec::new(),
+                    residue_hook_count: 0,
+                    live_hook_count: 0,
+                    receipt_count: 0,
+                }),
+            })
+        })
+    }
+}
+
+/// The installed restart steps beside a barrier that ends in `outcome`, over the rig's hub.
+fn recovery(rig: &Rig, outcome: &BarrierOutcome) -> (FamilyContext, Vec<Registration>) {
+    let registry = RecoveryRegistry::default();
+    for slot in [
+        RecoverySlot::HookInboxDrain,
+        RecoverySlot::HookBarrierClassification,
+    ] {
+        registry
+            .register(
+                "probe_family",
+                slot,
+                StepTiming::EveryStart,
+                Arc::new(Barrier(outcome.clone())),
+            )
+            .expect("each slot takes one registration");
+    }
+    let mut extensions = Extensions::new();
+    extensions.insert(registry.clone());
+    extensions.insert(NativeAttentionHost::new(
+        Arc::clone(&rig.hub.pool),
+        LOCAL,
+        None,
+        Arc::new(|_| {}),
+    ));
+    install_restart_reconciliation(&extensions);
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let ctx = FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&rig.hub.pool)),
+        config,
+        home: std::path::PathBuf::new(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    (ctx, registry.freeze())
+}
+
+/// Runs the installed step of `slot` after a barrier that ended in `outcome`.
+async fn restart_step(
+    rig: &Rig,
+    slot: RecoverySlot,
+    outcome: &BarrierOutcome,
+) -> Result<StepOutput, HookError> {
+    let (ctx, steps) = recovery(rig, outcome);
+    let step = steps
+        .iter()
+        .find(|entry| entry.slot == slot)
+        .expect("the restart step is installed");
+    step.step
+        .run(
+            &ctx,
+            StepInput {
+                spawn: SpawnKind::FirstStart,
+                restart_horizon_ms: Utc::now().timestamp_millis(),
+                drain: None,
+                outcome: Some(outcome),
+                barrier: Some(BarrierProvenance::Succeeded),
+                barrier_complete: Some(true),
+            },
+        )
+        .await
+}
+
+/// The periodic recheck of the fenced runs after a barrier that ended in `outcome`.
+async fn reclassify(rig: &Rig, outcome: &BarrierOutcome) -> Result<u64, HookError> {
+    let (ctx, steps) = recovery(rig, outcome);
+    RecoveryDriver::new(
+        RECOVERY_ORDER,
+        steps,
+        Vec::new(),
+        ctx,
+        RecoveryProgress::new(),
+        RunMode::Standalone,
+        Utc::now().timestamp_millis(),
+    )
+    .reclassify_native_fenced_runs()
+    .await
+}
+
+/// `result` failed, and its error does not repeat the malformed ID.
+fn assert_refused<T: std::fmt::Debug>(result: Result<T, HookError>) {
+    let error = result.expect_err("a malformed barrier ID fails the step");
+    assert!(!format!("{error:?}").contains(MALFORMED), "{error:?}");
+}
+
+/// A held-back run whose ID cannot be read must not be settled as if nothing were queued for it.
+/// RED: the ID is dropped, and the run is cancelled.
+#[tokio::test]
+async fn restart_steps_change_nothing_after_a_malformed_barrier_id() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (run, _) = terminal_run(&rig, "exited", false).await?;
+    let before = run_state(&rig, run).await?;
+    let slot = RecoverySlot::AgentRunReconciliation;
+    let malformed = [MALFORMED.to_owned()];
+    assert_refused(restart_step(&rig, slot, &barrier(&malformed, &[])).await);
+    assert_eq!(run_state(&rig, run).await?, before);
+    assert_refused(
+        restart_step(
+            &rig,
+            RecoverySlot::RestartSessionReconciliation,
+            &barrier(&[], &malformed),
+        )
+        .await,
+    );
+
+    let held = barrier(&[run.to_string()], &[]);
+    assert_eq!(
+        restart_step(&rig, slot, &held).await,
+        Ok(StepOutput::Done),
+        "a readable ID holds its run back"
+    );
+    assert_eq!(run_state(&rig, run).await?, before);
+    Ok(())
+}
+
+/// The periodic recheck reads the same IDs. RED: the ID is dropped, and the run is cancelled.
+#[tokio::test]
+async fn the_fenced_recheck_changes_nothing_after_a_malformed_barrier_id() -> Result<()> {
+    let rig = fenced_rig().await?;
+    let (run, _) = terminal_run(&rig, "exited", true).await?;
+    let before = run_state(&rig, run).await?;
+    assert_refused(reclassify(&rig, &barrier(&[MALFORMED.to_owned()], &[])).await);
+    assert_eq!(run_state(&rig, run).await?, before);
+
+    let held = barrier(&[run.to_string()], &[]);
+    assert_eq!(reclassify(&rig, &held).await, Ok(0));
+    assert_eq!(run_state(&rig, run).await?, before);
     Ok(())
 }
