@@ -115,9 +115,9 @@ impl Fixture {
         let client = self.pool.get().await?;
         client
             .execute(
-                "INSERT INTO pipeline_executions (id, pipeline_name, project_id, status)
-                 VALUES ($1, $2, $3, 'waiting_approval')",
-                &[&id, &name, &PROJECT],
+                "INSERT INTO pipeline_executions (id, pipeline_name, project_id, status, created_at)
+                 VALUES ($1, $2, $3, 'waiting_approval', $4)",
+                &[&id, &name, &PROJECT, &started],
             )
             .await?;
         client
@@ -272,6 +272,27 @@ async fn approval_expiry_replays_python_cutoff_and_continues_after_row_failure()
     Ok(())
 }
 
+async fn wait_for_row_lock_waiter(fixture: &Fixture, blocker: i32) -> Result<()> {
+    let monitor = fixture.pool.get().await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let blocked: bool = monitor
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&blocker],
+                )
+                .await?
+                .try_get(0)?;
+            if blocked {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .context("no transaction reached the held row lock")?
+}
+
 #[tokio::test]
 async fn stop_during_expiry_closes_the_committed_child_and_leaves_the_next_row() -> Result<()> {
     let fixture = Fixture::open().await?;
@@ -296,25 +317,9 @@ async fn stop_during_expiry_closes_the_committed_child_and_leaves_the_next_row()
     let (pass, drain) = tokio::join!(
         fixture.maintenance.expire(fixture.at, Some(&stop), &sink),
         async {
-            let monitor = fixture.pool.get().await?;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let blocked: bool = monitor
-                        .query_one(
-                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
-                            &[&blocker],
-                        )
-                        .await?
-                        .try_get(0)?;
-                    if blocked {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .context("expiry did not reach the held step row")??;
+            wait_for_row_lock_waiter(&fixture, blocker)
+                .await
+                .context("expiry did not reach the held step row")?;
             signal.send(true)?;
             held.commit().await?;
             Ok::<_, anyhow::Error>(())
@@ -364,22 +369,23 @@ async fn restart_closes_the_child_after_lease_loss_between_expiry_and_close() ->
     let child = fixture.seed_pipeline_child(execution).await?;
     let mut client = fixture.pool.get().await?;
     let held = client.transaction().await?;
+    let blocker: i32 = held
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .try_get(0)?;
     held.query_one(
         "SELECT id FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
         &[&child],
     )
     .await?;
     let (pass, revoke) = tokio::join!(run_expiry(&fixture.maintenance, fixture.at), async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if fixture.expiry_row(execution).await?["execution"] == "cancelled" {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .context("expiry must commit before the lease is revoked")??;
+        wait_for_row_lock_waiter(&fixture, blocker)
+            .await
+            .context("child close did not reach the held session row")?;
+        assert_eq!(
+            fixture.expiry_row(execution).await?["execution"],
+            "cancelled"
+        );
         fixture.pool.revoke_fence();
         held.commit().await?;
         Ok::<_, anyhow::Error>(())
