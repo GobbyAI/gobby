@@ -53,6 +53,25 @@ fn restart_recovers_an_approved_undispatched_step_under_the_original_launcher() 
     let live = steps(NAME, json!([tool_step("gate", "changed-tool")]));
     let restarted = rig(&fx, live, Runner::new(), Arc::clone(&tools));
 
+    let created_at = fx
+        .query_one(
+            "SELECT created_at FROM pipeline_executions WHERE id = $1",
+            &[&id],
+        )
+        .get(0);
+    let before = fx.executions();
+    assert!(
+        !fx.run(restarted.control.recover_approved(id, created_at))
+            .expect("an execution created at the startup cutoff is ineligible")
+    );
+    assert_eq!(fx.executions(), before);
+    assert_eq!(
+        step_states(&fx, id),
+        [("gate".to_owned(), StepStatus::Pending)]
+    );
+    assert!(!restarted.control.is_active(id));
+    assert!(tools.called.lock().unwrap().is_empty());
+
     assert!(
         fx.run(restarted.control.recover_approved(id, cutoff))
             .expect("recovery admission")
