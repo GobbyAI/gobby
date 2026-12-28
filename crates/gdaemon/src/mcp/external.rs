@@ -1,6 +1,6 @@
 //! External MCP dispatch and lifecycle owned by the gateway.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -37,15 +37,18 @@ use super::preflight::Served;
 use super::proxy_backend::{RestAnswer, RestForm, legacy_tool_result};
 use super::registry::lifecycle::lock_matching_connection;
 use super::registry::spec::{ResolvedSpec, SpecError, build_spec_in, build_spec_with_bearer};
-use super::registry::write::{CachedTool, replace_tools};
+use super::registry::write::{CachedTool, ToolChanges, replace_tools};
 use super::registry::{self, ServerRow};
 use super::rest_shapes;
 use super::session::{SessionTable, Ticket};
 
+mod connections;
 mod lifecycle;
 mod repair;
 
+pub(in crate::mcp) use connections::failure_text;
 pub(crate) use lifecycle::RegistryEffectContext;
+pub(in crate::mcp) use lifecycle::refresh_budget;
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_OPEN: u8 = 0;
@@ -54,7 +57,8 @@ const CALL_ANSWERED: u8 = 2;
 
 /// Writes the search vector of one stored external tool, behind the daemon-wide write permit.
 pub trait ToolVectors: Send + Sync {
-    /// Succeeds only once the vector is stored.
+    /// Succeeds only once the vector is stored. Run it to its end: dropping it frees the
+    /// permit while its write may still go on.
     fn write(&self, project: Uuid, tool: Uuid) -> BoxFut<'_, anyhow::Result<()>>;
 }
 
@@ -68,6 +72,8 @@ pub struct ExternalBackend {
     config: OnceLock<tokio::sync::watch::Receiver<ConfigEpoch>>,
     description_model: OnceLock<Arc<TextGenerationService>>,
     seen: Mutex<HashMap<(Uuid, String), Uuid>>,
+    /// Servers whose last preparation lacked a secret or an authorization.
+    unconfigured: Mutex<HashSet<Uuid>>,
 }
 
 pub(super) struct Attempt {
@@ -221,6 +227,7 @@ impl ExternalBackend {
             config: OnceLock::new(),
             description_model: OnceLock::new(),
             seen: Mutex::default(),
+            unconfigured: Mutex::default(),
         }
     }
 
@@ -361,13 +368,27 @@ impl ExternalBackend {
         project: Uuid,
         server: &str,
         budget: Duration,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<ToolChanges> {
+        self.refresh_as(project, server, budget, false).await
+    }
+
+    /// `oauth_operator` admits servers that need the operator's stored authorization.
+    pub(super) async fn refresh_as(
+        &self,
+        project: Uuid,
+        server: &str,
+        budget: Duration,
+        oauth_operator: bool,
+    ) -> anyhow::Result<ToolChanges> {
         let deadline = Instant::now()
             .checked_add(budget)
             .context("invalid inventory budget")?;
         let fence = self.capture();
-        let (row, resolved) =
-            timeout_at(deadline, self.prepare(project, server, None, &fence, false)).await??;
+        let (row, resolved) = timeout_at(
+            deadline,
+            self.prepare(project, server, None, &fence, oauth_operator),
+        )
+        .await??;
         let request = McpRequest {
             call_id: Uuid::new_v4().to_string(),
             op: McpOp::ListTools,
@@ -393,9 +414,9 @@ impl ExternalBackend {
                             bail!("external MCP server changed during discovery");
                         }
                         fence.with_current_binding(&self.db, || ())?;
-                        let count = replace_tools(tx, &self.journal, row.id, &inventory).await?;
+                        let changes = replace_tools(tx, &self.journal, row.id, &inventory).await?;
                         fence.with_current_binding(&self.db, || ())?;
-                        Ok(count)
+                        Ok(changes)
                     }),
             )
             .await
@@ -404,6 +425,10 @@ impl ExternalBackend {
     pub async fn shutdown(&self) {
         self.clients.shutdown().await;
         self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.unconfigured
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -481,8 +506,21 @@ impl ExternalBackend {
             return Err(REFUSED);
         }
         self.check_current(&row, fence, None).await?;
-        let bearer = self.bearer(&row, oauth_operator).await?;
-        let spec = match build_spec_with_bearer(&self.db, &self.secrets, &row, bearer).await {
+        let bearer = self
+            .bearer(&row, oauth_operator)
+            .await
+            .inspect_err(|failure| {
+                self.note_configuration(row.id, failure.auth_command.is_some());
+            })?;
+        let spec = build_spec_with_bearer(&self.db, &self.secrets, &row, bearer).await;
+        self.note_configuration(
+            row.id,
+            matches!(
+                spec,
+                Err(SpecError::NeedsConfiguration { .. } | SpecError::AuthorizationRequired { .. })
+            ),
+        );
+        let spec = match spec {
             Ok(spec) => spec,
             Err(error) => {
                 self.clients.disconnect(Some(&row.id.to_string())).await;

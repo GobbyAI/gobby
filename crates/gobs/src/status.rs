@@ -44,3 +44,44 @@ pub struct McpConnection {
     pub needs_configuration: bool,
     pub failed_connects: u32,
 }
+
+impl McpConnection {
+    /// Python's connection state name.
+    pub fn state(self) -> &'static str {
+        match self {
+            Self {
+                connected: true, ..
+            } => "connected",
+            Self {
+                needs_configuration: true,
+                ..
+            } => "needs_configuration",
+            Self {
+                failed_connects: 0, ..
+            } => "disconnected",
+            _ => "failed",
+        }
+    }
+
+    /// Python's health name, from its thresholds of three and five failures.
+    pub fn health(self) -> &'static str {
+        match self {
+            Self {
+                connected: true, ..
+            } => "healthy",
+            Self {
+                needs_configuration: true,
+                ..
+            } => "unknown",
+            Self {
+                failed_connects: 5..,
+                ..
+            } => "unhealthy",
+            Self {
+                failed_connects: 3..,
+                ..
+            } => "degraded",
+            _ => "unknown",
+        }
+    }
+}

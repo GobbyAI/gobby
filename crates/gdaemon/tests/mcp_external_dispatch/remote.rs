@@ -16,6 +16,12 @@ use tracing_subscriber::layer::SubscriberExt;
 
 use super::*;
 
+/// Refreshes the fixture server and counts the tools it now has.
+async fn refreshed_tools(world: &World) -> Result<usize> {
+    let changes = world.backend.refresh(PROJECT, SERVER, WAIT).await?;
+    Ok(changes.new.len() + changes.changed.len() + changes.unchanged.len())
+}
+
 const RAW_DETAIL: &str = "synthetic raw upstream error detail";
 const LATE_REPLY: &str = "reply for the retired fake request";
 const SYNTHETIC: &str = "synthetic-inventory-and-result-value";
@@ -358,7 +364,7 @@ async fn known_secret_values_are_removed_from_application_results_and_inventory(
         assert!(!rendered.contains(SYNTHETIC));
     }
 
-    assert_eq!(world.backend.refresh(PROJECT, SERVER, WAIT).await?, 1);
+    assert_eq!(refreshed_tools(&world).await?, 1);
     let row = world
         .db
         .get()
@@ -489,7 +495,7 @@ async fn discovery_rejects_old_lease(replace: bool) -> Result<()> {
         world.hold_epoch(2).await?;
     }
     peer.list_released.notify_one();
-    assert_eq!(world.backend.refresh(PROJECT, SERVER, WAIT).await?, 1);
+    assert_eq!(refreshed_tools(&world).await?, 1);
     world.backend.shutdown().await;
     server.abort();
     Ok(())

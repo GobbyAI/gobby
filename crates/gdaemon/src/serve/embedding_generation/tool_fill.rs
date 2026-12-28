@@ -26,7 +26,21 @@ use super::{
     production::active_qdrant,
     tool_writer::{TOOL_COLLECTION, WriteError, write_cached_tool},
 };
-use crate::mcp::registry;
+use crate::mcp::{external::ToolVectors, registry};
+
+/// A refresh writes its changed tools behind the same permit as the fills.
+impl ToolVectors for ToolEmbeddingFill {
+    fn write(&self, project: Uuid, tool: Uuid) -> BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move {
+            let _write = self.write.lock().await;
+            let (serving, qdrant) = self
+                .services()
+                .await
+                .map_err(|_| anyhow::anyhow!("the tool vector service is unavailable"))?;
+            write_cached_tool(Arc::clone(&self.pool), serving, qdrant, project, tool).await
+        })
+    }
+}
 
 /// What a search finds before it asks for ranked tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

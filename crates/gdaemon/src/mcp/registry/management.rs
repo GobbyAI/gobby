@@ -27,8 +27,9 @@ use crate::mcp::external::{ExternalBackend, RegistryEffectContext};
 use crate::mcp::registry_hook::NativeToolsSlot;
 
 pub(crate) use http::MCP_REGISTRY;
+pub(in crate::mcp) use http::{BODY_LIMIT, RequestScope, request_scope};
 
-const GLOBAL: Uuid = match Uuid::try_parse(GLOBAL_PROJECT_ID) {
+pub(in crate::mcp) const GLOBAL: Uuid = match Uuid::try_parse(GLOBAL_PROJECT_ID) {
     Ok(id) => id,
     Err(_) => panic!("invalid global project ID"),
 };
@@ -148,7 +149,7 @@ fn authorize(actor: Option<Actor>, operation: Operation) -> Result<Actor, Reply>
     Ok(actor)
 }
 
-fn scope_label(project: Uuid) -> &'static str {
+pub(in crate::mcp) fn scope_label(project: Uuid) -> &'static str {
     if project == GLOBAL {
         "global"
     } else {
