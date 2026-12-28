@@ -433,9 +433,17 @@ fn seed_dream_run(daemon: &GatewayHarness) -> String {
 #[test]
 fn compiled_proxy_memory_tool_still_reaches_the_worker() {
     let daemon = memory_serve(false, &[]);
-    let (status, stats) = tool(&daemon, RECORDS, STATS, json!({}));
-    assert_eq!(status, 200, "{stats}");
-    assert!(ran_in_python(&daemon, RECORDS, STATS));
+    let memory_id = uuid::Uuid::new_v4().to_string();
+    for (name, arguments) in [
+        (STATS, json!({})),
+        ("get_memory", json!({"memory_id": memory_id})),
+        ("get_related_memories", json!({"memory_id": memory_id})),
+        ("search_knowledge_graph", json!({"query": "fixture entity"})),
+    ] {
+        let (status, result) = tool(&daemon, RECORDS, name, arguments);
+        assert_eq!(status, 200, "{name}: {result}");
+        assert!(ran_in_python(&daemon, RECORDS, name), "{name} stayed native");
+    }
     daemon.teardown();
 }
 
