@@ -22,27 +22,64 @@ use crate::startup::StartForm;
 #[cfg(unix)]
 use crate::startup::readiness::ReadinessProbes;
 
-/// The individually reviewed Tasks MCP reads selected by production serve.
 #[cfg(any(unix, windows))]
-static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 15]> =
+pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 25] = [
+    ("gobby-tasks", "add_label"),
+    ("gobby-tasks", "backup_tasks"),
+    ("gobby-tasks", "claim_task"),
+    ("gobby-tasks", "create_task"),
+    ("gobby-tasks", "de_escalate_task"),
+    ("gobby-tasks", "delegate_task"),
+    ("gobby-tasks", "delete_task"),
+    ("gobby-tasks", "escalate_task"),
+    ("gobby-tasks", "hand_off_task_claim"),
+    ("gobby-tasks", "link_task_to_session"),
+    ("gobby-tasks", "release_task_claim"),
+    ("gobby-tasks", "remove_label"),
+    ("gobby-tasks", "reopen_task"),
+    ("gobby-tasks", "update_observed_files"),
+    ("gobby-tasks", "update_task"),
+    ("gobby-tasks-ops", "append_description_section"),
+    ("gobby-tasks-ops", "clear_isolation_pair"),
+    ("gobby-tasks-ops", "doctor_tasks"),
+    ("gobby-tasks-ops", "get_task_stats"),
+    ("gobby-tasks-ops", "get_validation_history"),
+    ("gobby-tasks-ops", "reindex_tasks"),
+    ("gobby-tasks-ops", "restore_tasks"),
+    ("gobby-tasks-ops", "set_affected_files"),
+    ("gobby-tasks-ops", "set_artifact"),
+    ("gobby-tasks-ops", "set_artifacts_atomic"),
+];
+
+/// The individually reviewed Tasks MCP reads and writes selected by production serve.
+#[cfg(any(unix, windows))]
+static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 15 + TASK_WRITE_TOOLS.len()]> =
     std::sync::LazyLock::new(|| {
-        [
-            ToolKey::new("gobby-hub", "list_cross_project_tasks"),
-            ToolKey::new("gobby-tasks-ops", "find_file_overlaps"),
-            ToolKey::new("gobby-tasks-ops", "get_affected_files"),
-            ToolKey::new("gobby-tasks-ops", "get_artifacts"),
-            ToolKey::new("gobby-tasks", "check_dependency_cycles"),
-            ToolKey::new("gobby-tasks", "get_dependency_tree"),
-            ToolKey::new("gobby-tasks", "get_session_tasks"),
-            ToolKey::new("gobby-tasks", "get_task"),
-            ToolKey::new("gobby-tasks", "get_task_diff"),
-            ToolKey::new("gobby-tasks", "get_task_sessions"),
-            ToolKey::new("gobby-tasks", "list_blocked_tasks"),
-            ToolKey::new("gobby-tasks", "list_ready_tasks"),
-            ToolKey::new("gobby-tasks", "list_tasks"),
-            ToolKey::new("gobby-tasks", "search_tasks"),
-            ToolKey::new("gobby-tasks", "suggest_next_task"),
-        ]
+        let reads = [
+            ("gobby-hub", "list_cross_project_tasks"),
+            ("gobby-tasks-ops", "find_file_overlaps"),
+            ("gobby-tasks-ops", "get_affected_files"),
+            ("gobby-tasks-ops", "get_artifacts"),
+            ("gobby-tasks", "check_dependency_cycles"),
+            ("gobby-tasks", "get_dependency_tree"),
+            ("gobby-tasks", "get_session_tasks"),
+            ("gobby-tasks", "get_task"),
+            ("gobby-tasks", "get_task_diff"),
+            ("gobby-tasks", "get_task_sessions"),
+            ("gobby-tasks", "list_blocked_tasks"),
+            ("gobby-tasks", "list_ready_tasks"),
+            ("gobby-tasks", "list_tasks"),
+            ("gobby-tasks", "search_tasks"),
+            ("gobby-tasks", "suggest_next_task"),
+        ];
+        std::array::from_fn(|index| {
+            let (server, tool) = if index < reads.len() {
+                reads[index]
+            } else {
+                TASK_WRITE_TOOLS[index - reads.len()]
+            };
+            ToolKey::new(server, tool)
+        })
     });
 
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.

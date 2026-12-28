@@ -417,14 +417,47 @@ where
             let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(memory_http_native)));
             extensions.insert(mcp::registry_hook::ServeMemory(memory));
         }
+        let worker_ops = supervisor.worker_ops();
+        extensions.insert(worker_ops.clone());
+        let task_writes = if native_tools.iter().any(|key| {
+            super::entry::TASK_WRITE_TOOLS.contains(&(key.server.as_str(), key.tool.as_str()))
+        }) {
+            let machine = machine_id
+                .as_deref()
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?
+                .parse()
+                .context("invalid machine ID")?;
+            let activation = crate::front_door::registry::activation_plan(
+                crate::front_door::registry::FAMILIES,
+                &bootstrap.front_door.routes,
+            );
+            if let Some(hooks) = activation
+                .iter()
+                .find(|entry| entry.family.name() == gobby_ingress::family::HOOKS_FAMILY)
+            {
+                crate::closure_evaluator::install(&mut extensions, hooks.backend);
+            }
+            let evaluator = extensions
+                .get::<gobby_tasks::closure::ClosureEvaluatorPort>()
+                .context("native task writes require a configured closure evaluator")?;
+            crate::task_candidates::production_write_fragments(
+                Arc::clone(&pool),
+                machine,
+                &mut extensions,
+                Arc::clone(&evaluator.0),
+            )
+        } else {
+            Vec::new()
+        };
         let mut deps = mcp::registry_hook::ServeDeps {
             pool: Arc::clone(&pool),
             services: &mut extensions,
             composer_release,
             #[cfg(unix)]
-            worker_ops: supervisor.worker_ops(),
+            worker_ops,
         };
-        let registry = mcp::registry_hook::registry_with_broker(&mut deps, broker.clone())?;
+        let registry =
+            mcp::registry_hook::registry_with_broker(&mut deps, broker.clone(), task_writes)?;
         let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
         let policy_http = InternalCaller::for_backend(target, Arc::clone(&auth), form);
         let policy_worker = || WorkerHandle::new(supervisor.exchange_watch())
@@ -561,7 +594,6 @@ where
                 browser_testing.clone(),
             ),
         );
-        extensions.insert(supervisor.worker_ops());
         // Dormant: the Tasks family claims POST /api/tasks/{id}/claim only once it is Native.
         crate::agent_tools::install_assignment_notifier(
             &mut extensions,

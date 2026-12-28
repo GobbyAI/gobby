@@ -178,15 +178,20 @@ async fn prepare_from(
             ),
         }
     }
-    if let Some(hooks) = activation
-        .iter()
-        .find(|entry| entry.family.name() == HOOKS_FAMILY)
+    if parts
+        .extensions
+        .get::<gobby_tasks::closure::ClosureEvaluatorPort>()
+        .is_none()
+        && let Some(hooks) = activation
+            .iter()
+            .find(|entry| entry.family.name() == HOOKS_FAMILY)
     {
         crate::closure_evaluator::install(&mut parts.extensions, hooks.backend);
     }
     #[cfg(unix)]
     let parts = crate::serve::install_mcp_runtime(parts, &activation).await;
     let ctx = FamilyContext::new(parts);
+    crate::task_candidates::bind_task_candidates(&ctx);
     #[cfg(unix)]
     bind_terminal_transcripts(&ctx);
     #[cfg(not(unix))]
