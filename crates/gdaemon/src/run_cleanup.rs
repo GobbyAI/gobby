@@ -121,7 +121,8 @@ impl RunCleanup {
                 let rows = tx
                     .query(
                         "SELECT id FROM agent_runs
-                         WHERE status IN ('pending', 'running') AND machine_id = $1",
+                         WHERE status IN ('queued', 'pending', 'running')
+                           AND machine_id = $1",
                         &[&machine_id],
                     )
                     .await?;
