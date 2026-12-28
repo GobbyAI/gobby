@@ -223,3 +223,22 @@ fn orphaned_runners_are_reaped_and_active_ones_kept() -> TestResult {
     assert!(active.running()?);
     Ok(())
 }
+
+/// The caller holds the deployment fence during the reap, so all orphans share one wait.
+#[test]
+fn orphaned_runners_share_one_wait() -> TestResult {
+    let home = TempDir::new()?;
+    let mut first = Runner::srt(IGNORES_TERM, &[managed_log(home.path(), RUN)])?;
+    let mut second = Runner::srt(IGNORES_TERM, &[managed_log(home.path(), OTHER)])?;
+    let runners = discover_runners(home.path());
+
+    let started = Instant::now();
+    let signalled = reap_orphaned_runner_trees(runners, &BTreeSet::new(), RunnerWaits::default());
+    let elapsed = started.elapsed();
+
+    assert_eq!(signalled, 4);
+    assert!(first.ended()?);
+    assert!(second.ended()?);
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    Ok(())
+}

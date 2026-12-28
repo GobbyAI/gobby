@@ -8,6 +8,7 @@ use gobby_agents::attention::{AttentionStore, AttentionTransition};
 use gobby_agents::runs::completion::{CompletionHandoff, CompletionRefusal};
 use gobby_agents::runs::restart::park_run_in;
 use gobby_agents::unhealthy::SweepPass;
+use gobby_core::deployment::terminal_fence_key;
 use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
 use gobby_core::periodic::NativeStop;
 use gobby_tasks::write::dispatch_mutex::{DispatchLease, acquire_dispatch_lease_in};
@@ -371,6 +372,30 @@ impl Runner {
         ))
     }
 
+    /// A runner that only SIGKILL ends. It creates `terminated` when it is sent SIGTERM, and
+    /// is returned once it would do so.
+    async fn ignoring_terminate(home: &Path, run: &str, terminated: &Path) -> anyhow::Result<Self> {
+        let settings = home
+            .join("run/sandbox")
+            .join(run)
+            .join("assets/settings.json");
+        let ready = home.join("ready");
+        let script = "trap ': > \"$2\"' TERM; : > \"$3\"; while :; do sleep 1 & wait; done";
+        let runner = Self(
+            Command::new("/bin/sh")
+                .args(["-c", script, "runner.mjs"])
+                .args([settings.as_path(), terminated, ready.as_path()])
+                .spawn()?,
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        Ok(runner)
+    }
+
     fn running(&mut self) -> anyhow::Result<bool> {
         Ok(self.0.try_wait()?.is_none())
     }
@@ -397,6 +422,90 @@ fn the_first_pass_reaps_runners_without_an_active_run() -> anyhow::Result<()> {
 
         assert!(!orphan.running()?, "the orphan is gone");
         assert!(active.running()?, "an active run's runner stays");
+        Ok(())
+    })
+}
+
+/// Whether a successor's gate would get the deployment fence now.
+async fn successor_admitted(fixture: &Fixture) -> anyhow::Result<bool> {
+    let row = fixture
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock($1)",
+            &[&terminal_fence_key(FENCE)],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+/// A deployment that was replaced signals no runner. The refused attempt is not counted as
+/// the one reap, so the next one still reaps.
+#[test]
+fn a_replaced_deployment_reaps_no_runner() -> anyhow::Result<()> {
+    run(async |fixture| {
+        seed_runs(&fixture).await?;
+        let mut orphan = Runner::spawn(&fixture.homes.home, ORIGINAL_RUN)?;
+        let extensions = installed(
+            handles(Arc::clone(&fixture.pool), &fixture.homes),
+            Arc::new(Deliveries::default()),
+        );
+        let cleanup = extensions.get::<RunCleanup>().context("the cleanup")?;
+        let machine_id = HUB.parse()?;
+
+        fixture
+            .sql("UPDATE deployment_runtime SET fencing_epoch = 2")
+            .await?;
+        cleanup.reap_orphans(machine_id).await;
+        assert!(orphan.running()?, "a replaced deployment signals nothing");
+
+        fixture
+            .sql("UPDATE deployment_runtime SET fencing_epoch = 1")
+            .await?;
+        cleanup.reap_orphans(machine_id).await;
+        assert!(!orphan.running()?, "the attempt was repeated");
+        Ok(())
+    })
+}
+
+/// The reap holds the deployment fence from its read of the active runs until the last
+/// signal, so a successor waits for it. That holds when the step that began it is cancelled.
+#[test]
+fn a_successor_waits_until_the_reap_has_ended() -> anyhow::Result<()> {
+    run(async |fixture| {
+        seed_runs(&fixture).await?;
+        let home = &fixture.homes.home;
+        let terminated = home.join("terminated");
+        let mut orphan = Runner::ignoring_terminate(home, ORIGINAL_RUN, &terminated).await?;
+        assert!(successor_admitted(&fixture).await?, "nothing holds it yet");
+
+        {
+            let mut step = Box::pin(run_step(&fixture, Arc::new(Deliveries::default())));
+            while !terminated.exists() {
+                tokio::select! {
+                    outcome = &mut step => {
+                        anyhow::bail!("the step ended before the reap: {outcome:?}")
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+            assert!(!successor_admitted(&fixture).await?, "the reap holds it");
+        }
+        assert!(
+            !successor_admitted(&fixture).await?,
+            "a cancelled step leaves the reap its fence"
+        );
+        assert!(orphan.running()?, "the reap was still waiting");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !successor_admitted(&fixture).await? {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
+        assert!(!orphan.running()?, "the fence outlived the last signal");
         Ok(())
     })
 }
