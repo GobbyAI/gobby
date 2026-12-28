@@ -2978,8 +2978,20 @@ fn discovery_fallback_is_scoped_and_runs_only_after_a_tool_failure() -> anyhow::
     let hub = Hub::start();
     hub.runtime.block_on(async {
         catalog(&hub).await?;
+        hub.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO tool_metrics
+                    (id, project_id, server_name, tool_name, call_count, success_count, failure_count)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'shared', 'inspect', 10, 10, 0),
+                        (gen_random_uuid(), $1::text::uuid, 'shared', 'less_reliable', 10, 0, 10)",
+                &[&CALLER_PROJECT],
+            )
+            .await?;
         let vectors = Vectors::new(vec![
             hit(FOREIGN, FOREIGN, "private", "foreign_tool", 0.99),
+            hit(LOCAL, LOCAL, "shared", "less_reliable", 0.9),
             hit(POINT, LOCAL, "shared", "inspect", 0.8),
         ])
         .await?;
@@ -3016,9 +3028,14 @@ fn discovery_fallback_is_scoped_and_runs_only_after_a_tool_failure() -> anyhow::
         let alternatives = result["fallback_suggestions"]
             .as_array()
             .expect("fallback suggestions");
-        assert_eq!(alternatives.len(), 1);
+        assert_eq!(alternatives.len(), 2);
         assert_eq!(alternatives[0]["server_name"], "shared");
         assert_eq!(alternatives[0]["tool_name"], "inspect");
+        assert_eq!(alternatives[0]["success_rate"], 1.0);
+        assert_eq!(alternatives[0]["score"], 0.86);
+        assert_eq!(alternatives[1]["tool_name"], "less_reliable");
+        assert_eq!(alternatives[1]["success_rate"], 0.0);
+        assert_eq!(alternatives[1]["score"], 0.63);
 
         *gateway.policy.decide.lock().expect("fixture policy") = Decide::Deny;
         let refused = Probe::call(4, "native_panic", json!({"message": "tool should not run"}));

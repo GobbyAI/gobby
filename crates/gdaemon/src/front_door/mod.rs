@@ -408,11 +408,12 @@ async fn serve_backend(
     backend_state: &FrontDoorState,
     table: &RouteTable,
     peer: SocketAddr,
-    request: Request<Body>,
+    mut request: Request<Body>,
 ) -> Response<Body> {
     if let Some(response) = table.hook_shutdown_refusal(backend_state, &request) {
         return response;
     }
+    crate::mcp::tool_discovery::mark_gateway_request(table, &backend_state.context, &mut request);
     let mut state = backend_state.clone();
     let mut request = match claims::run_claims(table, &mut state, peer, request).await {
         claims::Flow::Answer(response) => return response,

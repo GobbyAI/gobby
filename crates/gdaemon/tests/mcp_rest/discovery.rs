@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "discovery_models.rs"]
+mod discovery_models;
 #[path = "discovery_vectors.rs"]
 pub(crate) mod discovery_vectors;
 

@@ -120,6 +120,7 @@ impl ExternalCancel {
 pub(super) struct Failure {
     code: &'static str,
     message: &'static str,
+    connect_failed: bool,
 }
 
 impl fmt::Display for Failure {
@@ -131,22 +132,27 @@ impl fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 const REFUSED: Failure = Failure {
+    connect_failed: false,
     code: "SERVER_UNAVAILABLE",
     message: "External MCP server is unavailable in this project",
 };
 const FENCED: Failure = Failure {
+    connect_failed: false,
     code: "BACKEND_UNAVAILABLE",
     message: "External MCP dispatch authority is unavailable",
 };
 const TIMEOUT: Failure = Failure {
+    connect_failed: false,
     code: "TIMEOUT",
     message: "External MCP call timed out. If submitted, its outcome is unknown",
 };
 const PREPARE_TIMEOUT: Failure = Failure {
+    connect_failed: false,
     code: "TIMEOUT",
     message: "External MCP call timed out before submission",
 };
 const CANCELLED: Failure = Failure {
+    connect_failed: false,
     code: "CANCELLED",
     message: "External MCP call was cancelled",
 };
@@ -406,6 +412,7 @@ impl ExternalBackend {
                 self.clients.disconnect(Some(&row.id.to_string())).await;
                 return Err(match error {
                     SpecError::NeedsConfiguration { .. } => Failure {
+                        connect_failed: false,
                         code: "NEEDS_CONFIGURATION",
                         message: "External MCP server has a missing secret",
                     },
@@ -454,6 +461,7 @@ fn remaining_ms(deadline: Instant) -> u64 {
 }
 
 fn transport_failure(code: McpErrorCode) -> Failure {
+    let connect_failed = matches!(code, McpErrorCode::ConnectFailed);
     let (code, message) = match code {
         McpErrorCode::Timeout => return TIMEOUT,
         McpErrorCode::Cancelled => return CANCELLED,
@@ -476,7 +484,38 @@ fn transport_failure(code: McpErrorCode) -> Failure {
             "External MCP server could not be reached",
         ),
     };
-    Failure { code, message }
+    Failure {
+        code,
+        message,
+        connect_failed,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_fallback_only_accepts_a_confirmed_connection_failure() {
+    let call = CanonicalCall {
+        server: "fixture-server".into(),
+        tool: "fixture-tool".into(),
+        arguments: Default::default(),
+    };
+    let refused = transport_failure(McpErrorCode::ConnectFailed);
+    assert!(refused.connect_failed);
+    assert_eq!(refused.reply(&call)["error_code"], "BACKEND_UNAVAILABLE");
+
+    for code in [
+        McpErrorCode::Timeout,
+        McpErrorCode::TransportClosed,
+        McpErrorCode::Cancelled,
+        McpErrorCode::CircuitOpen,
+        McpErrorCode::Unauthorized,
+    ] {
+        let failure = transport_failure(code);
+        assert!(!failure.connect_failed, "{failure:?}");
+        assert_eq!(failure.reply(&call)["fallback_suggestions"], json!([]));
+    }
+    assert!(!FENCED.connect_failed);
+    assert!(!PREPARE_TIMEOUT.connect_failed);
 }
 
 fn redact(value: &mut Value, secrets: &[String]) {
@@ -542,6 +581,7 @@ pub(super) struct GatewayCall {
     pub(super) cli_internal: bool,
     pub(super) intent: Option<String>,
     pub(super) timeout: Option<f64>,
+    pub(super) discovery: Option<Arc<gobby_core::family::FamilyContext>>,
 }
 
 pub(super) async fn dispatch(
@@ -631,14 +671,41 @@ async fn dispatch_bound(
             result: rest_shapes::request_too_large(&call.server, &call.tool, argument_bytes),
         };
     }
+    let deadline = attempt.deadline;
     let value = match external
         .invoke(context, original, &call, attempt, cancel)
         .await
     {
         Ok(value) => value,
-        Err(failure) => return RestAnswer::plain(failure.reply(&call)),
+        Err(failure) => {
+            let mut result = failure.reply(&call);
+            if failure.connect_failed
+                && let Some(scope) = context.authorized_scope.get()
+                && let Some(suggestions) = super::tool_discovery::remote_suggestions(
+                    leg.discovery.as_deref(),
+                    scope,
+                    &call,
+                    deadline,
+                )
+                .await
+            {
+                result["fallback_suggestions"] = suggestions;
+            }
+            return RestAnswer::plain(result);
+        }
     };
     let scope = context.authorized_scope.get();
+    let mut value = legacy_tool_result(value);
+    if let Some(scope) = scope {
+        super::tool_discovery::enrich_remote_failure(
+            leg.discovery.as_deref(),
+            scope,
+            &call,
+            deadline,
+            &mut value,
+        )
+        .await;
+    }
     let result = completion::finish(
         &**tools.post_dispatch(),
         Finish {
@@ -656,7 +723,7 @@ async fn dispatch_bound(
             intent: leg.intent.as_deref(),
             form: ResultForm::CallToolResult,
         },
-        legacy_tool_result(value),
+        value,
     )
     .await;
     let form = if result.get("content").is_some_and(Value::is_array)

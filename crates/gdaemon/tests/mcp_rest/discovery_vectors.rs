@@ -185,7 +185,7 @@ fn discovery_search_uses_the_verified_project_and_rechecks_returned_scope() -> a
             SEARCH,
             &json!({
                 "query": "inspect", "cwd": root.path(), "project_id": OTHER_PROJECT,
-                "server": "shared", "top_k": 1, "min_similarity": 0.2
+                "server": "shared", "top_k": 2, "min_similarity": 0.2
             }),
         )
         .agent();
@@ -202,7 +202,7 @@ fn discovery_search_uses_the_verified_project_and_rechecks_returned_scope() -> a
         let searches = vectors.searches.lock().expect("observed searches");
         assert_eq!(searches.len(), 1);
         assert_eq!(searches[0]["vector"], json!([1.0, 0.0, 0.0]));
-        assert_eq!(searches[0]["limit"], 4);
+        assert_eq!(searches[0]["limit"], 8);
         let must = searches[0]["filter"]["must"]
             .as_array()
             .expect("scoped Qdrant filter");
@@ -276,6 +276,37 @@ fn discovery_returns_an_empty_read_without_promising_a_fill() -> anyhow::Result<
                 "success": true, "query": "missing tool", "results": [], "total_results": 0
             }))
         );
+        assert!(fixture.log.relays().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_refuses_unported_rerank_modes_before_searching() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        catalog(&hub).await?;
+        let vectors = Vectors::new(vec![hit(POINT, LOCAL, "shared", "inspect", 0.8)]).await?;
+        let (mut epoch, extensions) = vectors.context_parts(&hub).await?;
+        Arc::make_mut(&mut epoch.active_values)
+            .insert("decisions.tool_rerank.mode".into(), json!("shadow"));
+        let mut handles = ContextHandles::new(None, epoch);
+        handles.serve_pool = Some(Arc::clone(&hub.pool));
+        let context = handles
+            .install(extensions, GatewayMount::Native, no_node_name())
+            .await;
+        let fixture = Fixture::new(&hub).await;
+        let active = fixture.discovery_door_with_context(Some(context));
+        let request = Req::post(
+            RECOMMEND,
+            &json!({"task_description": "inspect", "search_mode": "hybrid"}),
+        )
+        .agent();
+        assert_eq!(
+            send(&active, &request).await,
+            ok(json!({"success": false, "error": "Native tool reranking is unavailable", "task": "inspect"})),
+        );
+        assert!(vectors.searches.lock().expect("observed searches").is_empty());
         assert!(fixture.log.relays().is_empty());
         Ok(())
     })

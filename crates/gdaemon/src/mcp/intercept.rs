@@ -228,6 +228,9 @@ impl Call<'_> {
             }
             "list_tools" => discovery::list_tools(self, &id, &parameters).await,
             "get_tool_schema" => discovery::get_tool_schema(self, &id, &parameters).await,
+            "search_tools" | "recommend_tools" => {
+                super::tool_discovery::gateway_read(self, &id, name, parameters).await
+            }
             _ => None,
         }
     }
@@ -321,6 +324,7 @@ impl Call<'_> {
                 cli_internal: false,
                 intent: read.intent,
                 timeout: guard.timeout,
+                discovery: super::tool_discovery::selected(self.parts),
             };
             let result = external::dispatch(
                 Arc::clone(self.tools),
@@ -496,9 +500,22 @@ impl Call<'_> {
                         metrics_pool.as_ref(),
                         direct,
                     );
-                    let (invoked, handler_reply) = dispatched.await;
+                    let DispatchOutcome {
+                        invoked,
+                        handler_reply,
+                        completed,
+                    } = dispatched.await;
                     let result = match invoked {
-                        Invoked::Dispatched(result) => {
+                        Invoked::Dispatched(mut result) => {
+                            if completed {
+                                super::tool_discovery::enrich_failure(
+                                    super::tool_discovery::selected(&inbound).as_deref(),
+                                    tools.registry(),
+                                    &finish,
+                                    &mut result,
+                                )
+                                .await;
+                            }
                             completion::finish_native(hook, finish, result, armed).await
                         }
                         Invoked::Refused(refusal) => refusal,
@@ -704,6 +721,12 @@ pub(super) fn authority_principal(authority: &EffectAuthority) -> Option<String>
     }
 }
 
+struct DispatchOutcome {
+    invoked: Invoked,
+    handler_reply: bool,
+    completed: bool,
+}
+
 /// Dispatches `call` with the handler's `tool_context`, holding the session `effect`, the
 /// cancel registration and the invocation's dispatch receipt while the tool runs. A guarded
 /// call is awaited for its timeout plus the wrapper's grace, after which the wrapper's timeout
@@ -717,11 +740,11 @@ async fn dispatch(
     effect: (EffectGuard, Running, Option<BoundDispatch>),
     metrics_pool: Option<&Arc<Pool>>,
     direct: bool,
-) -> (Invoked, bool) {
+) -> DispatchOutcome {
     let arguments = Value::Object(call.arguments.clone());
     let (Some(limit), Some(timeout)) = (guard.limit(), guard.timeout) else {
         let _effect = effect;
-        return invoke_with_result_shape(
+        let (invoked, handler_reply) = invoke_with_result_shape(
             tools.registry(),
             &call.server,
             &call.tool,
@@ -731,6 +754,11 @@ async fn dispatch(
             direct,
         )
         .await;
+        return DispatchOutcome {
+            invoked,
+            handler_reply,
+            completed: true,
+        };
     };
     let running = {
         let tools = Arc::clone(tools);
@@ -752,11 +780,21 @@ async fn dispatch(
         }))
     };
     let failure = match tokio::time::timeout(limit, running).await {
-        Ok(Ok(result)) => return result,
+        Ok(Ok((invoked, handler_reply))) => {
+            return DispatchOutcome {
+                invoked,
+                handler_reply,
+                completed: true,
+            };
+        }
         Ok(Err(error)) => no_result(&call.server, &call.tool, &error),
         Err(_) => call_tool::wrapper_timeout(&guard.tool, timeout),
     };
-    (Invoked::Dispatched(failure), false)
+    DispatchOutcome {
+        invoked: Invoked::Dispatched(failure),
+        handler_reply: false,
+        completed: false,
+    }
 }
 
 /// The tool's result, or Python's except-path payload for its error. Python checks the

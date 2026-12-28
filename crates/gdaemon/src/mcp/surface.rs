@@ -122,6 +122,7 @@ impl GatewayMount {
         let mut families = base.to_vec();
         if self == GatewayMount::Native {
             families.push(&GatewaySurface);
+            families.push(&super::tool_discovery::DiscoverySurface);
         }
         families
     }
