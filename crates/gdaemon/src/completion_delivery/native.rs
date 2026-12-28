@@ -355,25 +355,42 @@ impl NativeDelivery {
         .unwrap_or(Err(TransactionError::DeadlinePassed))
     }
 
-    /// Releases this process's waits on an ended run with its stored outcome. A failed read
-    /// is left to each wait's own recheck of the row.
-    async fn release_waiters(&self, run: Uuid) -> Result<(), TransactionError> {
+    /// Releases this process's waits on an ended run with its stored outcome. A failed or slow
+    /// read is left to each wait's own recheck of the row.
+    async fn release_waiters(&self, run: Uuid, deadline: Instant) -> Result<(), TransactionError> {
         self.check_binding()?;
-        if let Ok(DurableCompletion::Settled(outcome)) = RunOutcomes(&self.pool).read(run).await {
+        let limit = deadline.min(Instant::now() + RETRY);
+        if let Ok(Ok(DurableCompletion::Settled(outcome))) =
+            timeout_at(limit, RunOutcomes(&self.pool).read(run)).await
+        {
             self.capture()
                 .with_current_binding(&self.pool, || self.waiter.notify(run, &outcome))?;
         }
         Ok(())
     }
 
+    /// Releases the run's waits and settles its subscribers side by side, so neither holds up
+    /// the other.
     async fn settle_run(
         &self,
         run: Uuid,
         handoff: Option<&CompletionHandoff>,
         deadline: Instant,
     ) -> Result<(), TransactionError> {
-        self.release_waiters(run).await?;
-        let subscribers = self
+        let (released, settled) = tokio::join!(
+            self.release_waiters(run, deadline),
+            self.settle_subscribers(run, handoff, deadline),
+        );
+        released.and(settled)
+    }
+
+    async fn settle_subscribers(
+        &self,
+        run: Uuid,
+        handoff: Option<&CompletionHandoff>,
+        deadline: Instant,
+    ) -> Result<(), TransactionError> {
+        let read = self
             .pool
             .read_snapshot(async |tx| -> Result<_, TransactionError> {
                 let rows = tx
@@ -387,8 +404,10 @@ impl NativeDelivery {
                     .into_iter()
                     .map(|row| row.get(0))
                     .collect::<Vec<Uuid>>())
-            })
-            .await?;
+            });
+        let subscribers = timeout_at(deadline, read)
+            .await
+            .unwrap_or(Err(TransactionError::DeadlinePassed))?;
         let mut failed = Ok(());
         for subscriber in subscribers {
             self.check_binding()?;
