@@ -530,11 +530,11 @@ impl ChatRuntime {
         let _destination_guard = lock.lock().await;
         let existing_session_id = {
             let mut state = self.state();
-            if state
-                .conversations
-                .values()
-                .any(|(live, _)| live.session_id == id && live.project_id == source.project_id)
-            {
+            if state.conversations.iter().any(|(key, (live, _))| {
+                key != &conversation_id
+                    && live.session_id == id
+                    && live.project_id == source.project_id
+            }) {
                 return Err(ObserveError {
                     code: "RESUME_BLOCKED",
                     message: "Cannot resume session: session is active in another web chat".into(),
