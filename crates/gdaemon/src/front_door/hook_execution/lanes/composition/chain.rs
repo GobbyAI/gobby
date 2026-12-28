@@ -638,7 +638,7 @@ impl Lanes {
             self.startup_claim_commit(),
             self.turns_arc(),
         );
-        let deferral = startup.for_delivery(&held, &webhooks, &held);
+        let deferral = startup.for_delivery(&held, &webhooks, &held, rows);
         let mut composition = self.composition(DeliveryOwners {
             rows,
             project: PassProject::Project(project),
@@ -677,6 +677,7 @@ impl Lanes {
         };
         let mut carried = StagedEffects::default();
         let after_tool = event.event_type == HookEventType::AfterTool;
+        let own_start = event.event_type == HookEventType::SessionStart;
         let response = composition
             .dispatch_with_lane_owners(
                 manager,
@@ -704,6 +705,13 @@ impl Lanes {
             return Err(DispatchError::Rule(DriverError::SeamUnavailable));
         }
         let response = response?;
+        // The CLI's own start has finished once its rules ran, or once its handler blocked it.
+        if own_start
+            && (pass.session.is_some()
+                || matches!(response.decision, HookDecision::Block | HookDecision::Deny))
+        {
+            rows.finish_start();
+        }
         let session = receipt_session(pass.session, deferral.started(), &carried)?;
         Ok(Dispatched {
             response,

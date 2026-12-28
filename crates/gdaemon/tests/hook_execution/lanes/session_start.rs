@@ -925,8 +925,7 @@ fn posted(door: &Door, passes: &Arc<Passes>, delivery: Delivery) -> Result<(bool
 /// to the CLI that owns the session.
 ///
 /// Documented difference: Python answers an allow with a receipt (hook_manager.py:484-506). The
-/// next call does not repeat the start, as in Python: only the call that registers the session
-/// or a deferred prompt runs one.
+/// next calls run inside the first call's deadline, so they leave its start alone.
 #[test]
 fn deferred_start_gives_no_verdict_and_keeps_the_receipt_session() -> Result<()> {
     const MAIL: &str = "synthetic mail after a refused start";

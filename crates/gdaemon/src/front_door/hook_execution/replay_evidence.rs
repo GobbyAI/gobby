@@ -234,6 +234,7 @@ pub(super) fn receipt_request<'a>(
     staged_effects: &'a StagedEffects,
     tool_decision: bool,
     skipped_begin: bool,
+    finished_start: Option<&'a str>,
 ) -> Option<ReceiptRequest<'a>> {
     let (session_id, envelope_id) = ids?;
     if skipped_begin && *staged_effects == StagedEffects::default() {
@@ -246,5 +247,6 @@ pub(super) fn receipt_request<'a>(
         agy_turn_budget,
         staged_effects,
         skip_empty_receipt: tool_decision,
+        finished_start,
     })
 }
