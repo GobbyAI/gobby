@@ -49,7 +49,7 @@ use self::chat_sessions::{ChatSessionBackend, ChatSessionParts};
 use self::inbound_store::{Answers, HubInboundStore};
 use self::native_actions::NativeActions;
 use self::operator_io::NativeOperator;
-use self::outbound::{NativeSend, NativeSendParts, NoEvents};
+use self::outbound::{BrowserEvents, NativeSend, NativeSendParts};
 use self::telegram::decision_callbacks::native_context;
 
 /// The connect-time key that carries the trusted webhook base (as Telegram's does).
@@ -186,6 +186,7 @@ impl CommsActivation {
             .unwrap_or_default();
         let threads = Arc::new(Mutex::new(ThreadMap::new(MAX_THREADS)));
         let limiter = Arc::new(gobby_comms::rate_limiter::TokenBucketRateLimiter::default());
+        let events = Arc::new(BrowserEvents::new(operator.publisher.clone()));
         let sender = NativeSend::new(NativeSendParts {
             pool: Arc::clone(&inputs.pool),
             machine_id: inputs.machine_id,
@@ -193,7 +194,7 @@ impl CommsActivation {
             config: config.clone(),
             limiter: Arc::clone(&limiter),
             threads: Arc::clone(&threads),
-            events: Arc::new(NoEvents),
+            events: events.clone(),
         });
         let telegram = |context| {
             telegram::TelegramComms::new(
@@ -256,6 +257,7 @@ impl CommsActivation {
                     wakes,
                 ),
                 Arc::clone(&telegram),
+                events,
             ),
         };
         let store = Arc::new(HubInboundStore::new(
