@@ -502,6 +502,9 @@ fn plans_registry_manages_implementation_plans_outside_the_managed_folder() -> R
     assert!(manifest.starts_with(fixture.root().join(COVERAGE)));
     assert!(manifest.is_file());
 
+    let alias = Path::new(".gobby/plans").join(source);
+    fs::create_dir_all(fixture.root().join(alias.parent().context("alias parent")?))?;
+    fs::hard_link(&file, fixture.root().join(&alias))?;
     let archived = call("archive_plan", selector.clone())?;
     assert_eq!(archived["ok"], true, "{archived}");
     let destination = ".gobby/plans/completed/docs/task-1-synthetic.md";
@@ -513,10 +516,48 @@ fn plans_registry_manages_implementation_plans_outside_the_managed_folder() -> R
     );
     assert!(!file.exists());
     assert!(!manifest.exists());
-    // An indeterminate commit can leave the original hard link until the retry.
-    fs::hard_link(fixture.root().join(destination), &file)?;
-    assert_eq!(call("archive_plan", selector)?, archived);
+    let retried = call("archive_plan", selector)?;
+    assert_eq!(retried["plan"], archived["plan"]);
+    assert_eq!(retried["ok"], true, "{retried}");
+    assert_eq!(retried["retained_source_links"], json!([alias]));
+    assert_eq!(fs::read_to_string(fixture.root().join(alias))?, edited);
     assert!(!file.exists());
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn plans_registry_archives_missing_original_and_removes_coverage() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("archive_plan_ok")?;
+    let arguments = case["invocation"]["arguments"].clone();
+    let project = arguments["project"].as_str().context("fixture project")?;
+    let fixture = Fixture::seed(&hub.harness, project, &case)?;
+    let call = |tool| {
+        hub.runtime.block_on(registry.call(
+            SERVER,
+            tool,
+            fixture.context.clone(),
+            arguments.clone(),
+        ))
+    };
+    let regenerated = call("regenerate_coverage_manifest")?;
+    let manifest = PathBuf::from(
+        regenerated["manifest_path"]
+            .as_str()
+            .with_context(|| format!("regenerate coverage: {regenerated}"))?,
+    );
+    assert!(manifest.is_file());
+    fs::remove_file(fixture.root().join(FILE))?;
+    let archived = call("archive_plan")?;
+    assert_eq!(archived["ok"], true, "{archived}");
+    assert_eq!(archived["plan"]["state"], "archived");
+    let destination = ".gobby/plans/completed/task-1-synthetic.md";
+    assert_eq!(archived["plan"]["plan_path"], destination);
+    assert!(!fixture.root().join(destination).exists());
+    assert!(!manifest.exists());
+    assert_eq!(call("archive_plan")?, archived);
     hub.harness.teardown();
     Ok(())
 }
