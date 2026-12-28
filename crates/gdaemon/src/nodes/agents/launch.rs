@@ -4,9 +4,11 @@ use super::sandbox::runtime::SrtInstallation;
 use super::{
     NodeAgents,
     agy_gate::ensure_agy_support,
+    code_index,
     executable::find_on_path,
     provider_command::build_command,
     provider_env::{EnvInputs, build_env},
+    repair::require_mcp,
     sandbox::{
         PolicyInputs, operator_bootstrap_path,
         runtime::{SandboxLaunch, prepare_launch_with},
@@ -16,7 +18,7 @@ use super::{
     workspace,
 };
 #[cfg(unix)]
-use crate::node_commands::{ExitReason, ReportExit, SpawnPayload};
+use crate::node_commands::{ExitReason, ReportExit, SpawnMode, SpawnPayload};
 #[cfg(unix)]
 use gobby_terminals::control::{ControlError, EventCursor, HostEventKind, SpawnRequest};
 use std::{
@@ -118,6 +120,16 @@ async fn launch_steps(
     payload: &SpawnPayload,
     cwd: &Path,
 ) -> Result<(), LaunchFailure> {
+    let prepared = code_index::warning(&agents.home, context, payload, cwd)
+        .await
+        .map(|warning| SpawnPayload {
+            prompt: crate::nodes::code_index_warning::warning_prompt(
+                &payload.prompt,
+                &warning.message,
+            ),
+            ..payload.clone()
+        });
+    let payload = prepared.as_ref().unwrap_or(payload);
     let plan = spawn_plan(agents, context, run_id, payload, cwd);
     let (argv, env) = plan.await.map_err(|error| {
         LaunchFailure::new(ExitReason::PrepareFailed, format!("prepare task: {error}"))
@@ -218,6 +230,15 @@ pub(crate) fn prepare(
     payload: &SpawnPayload,
     cwd: &Path,
 ) -> Result<(Vec<String>, BTreeMap<String, String>), LaunchFailure> {
+    if matches!(payload.workspace.mode, SpawnMode::Worktree | SpawnMode::Clone) {
+        require_mcp(
+            cwd,
+            &payload.provider,
+            gobby_home,
+            &context.home.join(".claude.json"),
+        )
+        .map_err(prepare_error)?;
+    }
     if payload.provider == "agy" {
         ensure_agy_support(&context.path_env, cwd)
             .map_err(|refusal| LaunchFailure::new(ExitReason::PrepareFailed, refusal))?;

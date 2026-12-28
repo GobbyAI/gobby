@@ -15,7 +15,7 @@ pub(super) use claude_config::{
 #[cfg(unix)]
 use super::workspace::git_output;
 #[cfg(unix)]
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 #[cfg(unix)]
 use serde_json::{Map, json};
@@ -219,7 +219,7 @@ fn read_marker(path: &Path) -> Option<Map<String, Value>> {
 async fn mcp_config(path: &Path, provider: &str, env: &RepairEnv<'_>) -> Result<()> {
     let entry = json!({"command": env.home.join("bin/gmcp").display().to_string(), "args": []});
     let mcp_path = path.join(".mcp.json");
-    let mut selected = load_json_object(&mcp_path)?;
+    let mut selected = read_mcp_object(&mcp_path)?;
     let servers = selected
         .entry("mcpServers")
         .or_insert_with(|| json!({}))
@@ -231,10 +231,10 @@ async fn mcp_config(path: &Path, provider: &str, env: &RepairEnv<'_>) -> Result<
             target: "gobby.nodes.agents",
             "gdaemon node: writing .mcp.json failed: {error:#}"
         );
-        return Ok(());
+        return require_mcp(path, provider, env.home, env.claude_json);
     }
     if provider != "claude" {
-        return Ok(());
+        return require_mcp(path, provider, env.home, env.claude_json);
     }
 
     let config = env.claude_json.to_owned();
@@ -267,7 +267,62 @@ async fn mcp_config(path: &Path, provider: &str, env: &RepairEnv<'_>) -> Result<
             "gdaemon node: patching ~/.claude.json failed: {error:#}"
         );
     }
+    require_mcp(path, provider, env.home, env.claude_json)
+}
+
+#[cfg(unix)]
+pub(super) fn require_mcp(path: &Path, provider: &str, home: &Path, claude: &Path) -> Result<()> {
+    if provider == "droid" {
+        return Ok(());
+    }
+    let config = read_mcp_object(&path.join(".mcp.json"))?;
+    let entry = config
+        .get("mcpServers")
+        .and_then(|servers| servers.get("gobby"))
+        .context("provider MCP configuration is missing the managed Gobby server")?;
+    let managed = home.join("bin/gmcp");
+    ensure!(
+        entry["command"].as_str().map(Path::new) == Some(managed.as_path())
+            && entry
+                .get("args")
+                .is_none_or(|args| args.as_array().is_some_and(Vec::is_empty)),
+        "provider MCP configuration is missing the managed Gobby server"
+    );
+    if provider == "claude" {
+        let data = read_mcp_object(claude)?;
+        let projects = data.get("projects").and_then(Value::as_object);
+        let canonical = path.canonicalize()?;
+        let registered = [path, canonical.as_path()].into_iter().any(|key| {
+            key.to_str()
+                .and_then(|key| projects.and_then(|projects| projects.get(key)))
+                .and_then(|project| project["mcpServers"].get("gobby"))
+                .is_some()
+        });
+        ensure!(
+            registered,
+            "Claude project is missing the managed Gobby registration"
+        );
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn read_mcp_object(path: &Path) -> Result<Map<String, Value>> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) => return Err(error).context("open provider MCP configuration"),
+    };
+    ensure!(
+        file.metadata()?.is_file(),
+        "provider MCP configuration must be a regular file"
+    );
+    serde_json::from_reader(std::io::BufReader::new(file))
+        .context("parse provider MCP configuration")
 }
 
 /// Writes the droid hooks: the user's file with Gobby's groups replaced or appended.
