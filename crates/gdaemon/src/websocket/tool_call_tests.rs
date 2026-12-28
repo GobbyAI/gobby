@@ -511,7 +511,7 @@ async fn no_other_caller_class_runs_a_tool() {
         assert!(handled.is_ok(), "{class:?}: the port answers its refusal");
         assert_eq!(
             *sent.0.lock().expect("sent frames"),
-            [refused.clone()],
+            std::slice::from_ref(&refused),
             "{class:?}"
         );
     }
