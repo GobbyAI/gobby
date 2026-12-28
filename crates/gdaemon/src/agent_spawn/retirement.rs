@@ -561,10 +561,10 @@ impl SpawnHost {
         let id = &attempt.identity;
         self.pool.transaction(None, async |tx| {
             tx.acquire_lock(&SessionVariableTransfer::new([id.child_session_id])).await?;
-            tx.query_opt("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&id.child_session_id]).await?;
             if !settle::lock_recovered_terminal(tx, attempt, bound, None).await? {
                 return Ok(false);
             }
+            tx.query_opt("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", &[&id.child_session_id]).await?;
             let changed = tx.query_opt(
                 "UPDATE agent_runs SET status = 'error', completed_at = now(), updated_at = now(),
                        error = 'Live agent launch could not be finalized',

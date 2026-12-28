@@ -89,6 +89,7 @@ struct Fixture {
     homes: Homes,
     pool: Arc<Pool>,
     lanes: Lanes,
+    database_url: String,
 }
 
 impl Fixture {
@@ -311,7 +312,12 @@ fn run(test: impl AsyncFnOnce(Fixture) -> anyhow::Result<()>) -> anyhow::Result<
                 Pool::build(database.url(), settings)?.with_fence(WriteFence::new(FENCE, 1)),
             );
             let lanes = Lanes::build(handles(Arc::clone(&pool), &homes), None);
-            let fixture = Fixture { homes, pool, lanes };
+            let fixture = Fixture {
+                homes,
+                pool,
+                lanes,
+                database_url: database.url().to_owned(),
+            };
             fixture
                 .sql(&format!(
                     "INSERT INTO deployment_runtime

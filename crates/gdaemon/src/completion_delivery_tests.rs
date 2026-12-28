@@ -31,6 +31,7 @@ mod late_reply;
 mod lost_lease;
 #[path = "completion_delivery_tests/native.rs"]
 mod native;
+pub(crate) use native::recover_session_end_completion;
 #[path = "completion_delivery_tests/revoke.rs"]
 mod revoke;
 #[path = "completion_delivery_tests/revoke_hub.rs"]
