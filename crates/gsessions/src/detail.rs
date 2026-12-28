@@ -103,7 +103,10 @@ pub async fn session_detail(
 /// A count its owner could not answer is zero, and the others still answer.
 fn counted(name: &'static str, count: Result<i64, DomainError>) -> i64 {
     count.unwrap_or_else(|error| {
-        tracing::warn!(%error, "session {name} count failed");
+        tracing::warn!(
+            error_class = error.class().as_str(),
+            "session {name} count failed"
+        );
         0
     })
 }
@@ -186,7 +189,10 @@ async fn event_window(pool: &Pool, session_id: Uuid) -> Option<i32> {
         })
         .await;
     read.unwrap_or_else(|error: TransactionError| {
-        tracing::warn!(%error, "token event context window read failed");
+        tracing::warn!(
+            error_class = error.log_class(),
+            "token event context window read failed"
+        );
         None
     })
 }
@@ -259,7 +265,7 @@ fn model_override(model: &str, overrides: Overrides<'_>) -> Option<i32> {
 }
 
 /// The override, raised to one million for a model named with a long-context marker.
-fn marked_override(model: &str, overrides: Overrides<'_>) -> Option<i32> {
+pub fn marked_override(model: &str, overrides: Overrides<'_>) -> Option<i32> {
     let window = model_override(model, overrides)?;
     Some(match long_context_marker(model) {
         Some(_) => window.max(1_000_000),

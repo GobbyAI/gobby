@@ -22,7 +22,7 @@ impl DispatchFixture {
         let Some(db) = TestDb::open().await? else {
             return Ok(None);
         };
-        let mut writer = db.connect().await?;
+        let writer = db.connect().await?;
         let user = Uuid::new_v4();
         let machine = Uuid::new_v4();
         writer
@@ -55,7 +55,7 @@ impl DispatchFixture {
             )
             .await?;
         let mut scheduler = Scheduler::new(machine, Uuid::new_v4());
-        scheduler.reconcile(&mut writer, fixed_now()).await?;
+        scheduler.reconcile(&db.pool, fixed_now()).await?;
         Ok(Some(Self {
             db,
             writer,
@@ -69,7 +69,7 @@ impl DispatchFixture {
         let admission = self
             .scheduler
             .manual(
-                &mut self.writer,
+                &self.db.pool,
                 self.db.project,
                 self.job,
                 &SchedulerConfig::default(),

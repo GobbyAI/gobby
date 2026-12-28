@@ -8,14 +8,34 @@ use gobby_core::mcp::{
     LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer,
 };
 use gobby_core::postgres_pool::{FenceCapture, Pool};
-use gobby_pipelines::reload::{apply_reload, plan_reload, registered_checkouts};
+use gobby_pipelines::http::PipelineDefinitions;
+use gobby_pipelines::reload::{ReloadReport, apply_reload, plan_reload, registered_checkouts};
 use gobby_pipelines::store::PipelineStore;
+use gobby_templates::sync::pipelines::embedded_pipeline_templates;
 use gobby_templates::sync::startup::{BundledWorkflowSync, sync_embedded_workflow_content};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+use crate::websocket::broker::{Batch, BroadcastBroker};
+
+pub fn pipeline_definitions(pool: Arc<Pool>, broker: BroadcastBroker) -> PipelineDefinitions {
+    let store = Arc::new(PipelineStore::from_shared_pool(pool));
+    let observer = Arc::new(move |event, id| {
+        let value = json!({
+            "type": "workflow_event",
+            "event": event,
+            "definition_id": id,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        });
+        if let Ok(batch) = Batch::text(value.to_string().into()) {
+            broker.publish(&value, &batch);
+        }
+    });
+    PipelineDefinitions::new(store, observer).with_templates(embedded_pipeline_templates())
+}
 
 /// Workflow reload service shared by the native HTTP and MCP adapters.
 #[derive(Clone)]
@@ -73,16 +93,9 @@ impl WorkflowReload {
 
     async fn reload_scoped(&self, project: Option<Uuid>) -> Result<Value, DomainError> {
         let _serial = self.serial.lock().await;
-        let checkouts = registered_checkouts(&self.pool, self.machine_id, project).await?;
-        if project.is_some() && checkouts.is_empty() {
+        let Some(imported) = self.import_scoped(project).await? else {
             return Ok(selection_error("Project has no registered local checkout"));
-        }
-        let home = self.home.clone();
-        let plan = tokio::task::spawn_blocking(move || plan_reload(&home, &checkouts))
-            .await
-            .map_err(DomainError::internal)?;
-        let store = PipelineStore::from_shared_pool(Arc::clone(&self.pool));
-        let imported = apply_reload(&store, &plan).await?;
+        };
         let mut result = json!({
             "success": true,
             "message": "Workflow cache cleared",
@@ -107,6 +120,44 @@ impl WorkflowReload {
             result["detection_manifests_reloaded"] = json!(self.detection_count().await?);
         }
         Ok(result)
+    }
+
+    pub(super) async fn import_startup(&self) -> anyhow::Result<()> {
+        let _serial = self.serial.lock().await;
+        if let Some(report) = self.import_scoped(None).await? {
+            for issue in &report.errors {
+                tracing::warn!(
+                    target: "gobby.templates",
+                    path = ?issue.path,
+                    reason = %issue.message,
+                    "Landed workflow import skipped content"
+                );
+            }
+            tracing::info!(
+                target: "gobby.templates",
+                synced = report.synced,
+                orphaned = report.orphaned,
+                errors = report.errors.len(),
+                "Native landed workflow import completed"
+            );
+        }
+        Ok(())
+    }
+
+    async fn import_scoped(
+        &self,
+        project: Option<Uuid>,
+    ) -> Result<Option<ReloadReport>, DomainError> {
+        let checkouts = registered_checkouts(&self.pool, self.machine_id, project).await?;
+        if project.is_some() && checkouts.is_empty() {
+            return Ok(None);
+        }
+        let home = self.home.clone();
+        let plan = tokio::task::spawn_blocking(move || plan_reload(&home, &checkouts))
+            .await
+            .map_err(DomainError::internal)?;
+        let store = PipelineStore::from_shared_pool(Arc::clone(&self.pool));
+        apply_reload(&store, &plan).await.map(Some)
     }
 
     async fn detection_count(&self) -> Result<usize, DomainError> {
@@ -239,7 +290,7 @@ impl ToolFamily for WorkflowReload {
         let service = self.clone();
         ToolServer::new(
             "gobby-workflows",
-            "Workflow management - list, activate, status, transition, end",
+            gobby_templates::mcp::WORKFLOWS_SERVER_DESCRIPTION,
             vec![ToolDefinition::new(
                 "reload_cache",
                 "Clear the pipeline cache and re-sync imported and bundled definitions to DB. Use this after modifying YAML files.",

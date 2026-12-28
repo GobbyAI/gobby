@@ -51,6 +51,268 @@ static COPY_THEN_DESTRUCTIVE: &[EmbeddedMigration] = &[COPY_THEN_FENCE, DESTRUCT
 
 pub(super) static DATABASE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn worktree_cleanup_target_preserves_legacy_rows_and_python_writes() -> anyhow::Result<()> {
+    use crate::schema::catalog_manifest;
+    use uuid::Uuid;
+
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((database, mut owner)) = scratch_database()? else {
+        return Ok(());
+    };
+    let next = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 519)
+        .expect("embedded worktree cleanup proof migration");
+    let mut previous =
+        SchemaRunner::with_migrations_for_test(&mut owner, "public", &MIGRATIONS[..next])?;
+    previous.apply()?;
+    assert_eq!(previous.current_version()?, 518);
+    let before = catalog_manifest(&mut owner, "public")?;
+
+    let (user, project, machine, worktree, task) = (
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    owner.execute(
+        "INSERT INTO users (id, email, name, password_hash)
+         VALUES ($1, 'worktree-upgrade@example.invalid', 'Worktree upgrade', 'fixture')",
+        &[&user],
+    )?;
+    owner.execute(
+        "INSERT INTO machines (id, hostname, owner_user_id)
+         VALUES ($1, 'worktree-upgrade', $2)",
+        &[&machine, &user],
+    )?;
+    owner.execute(
+        "INSERT INTO projects (id, name) VALUES ($1, 'Worktree upgrade')",
+        &[&project],
+    )?;
+    owner.execute(
+        "INSERT INTO tasks (id, project_id, title) VALUES ($1, $2, 'Worktree upgrade')",
+        &[&task, &project],
+    )?;
+    let home = tempfile::tempdir()?;
+    let checkout = home.path().join("checkout");
+    let path = checkout.to_str().expect("UTF-8 fixture path");
+    owner.execute(
+        "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path, base_branch)
+         VALUES ($1, $2, $3, 'legacy', $4, 'original-base')",
+        &[&worktree, &project, &machine, &path],
+    )?;
+
+    let mut upgrade = database.connect()?;
+    let mut upgraded =
+        SchemaRunner::with_migrations_for_test(&mut upgrade, "public", &MIGRATIONS[..=next])?;
+    let report = upgraded.apply()?;
+    assert!(!report.baseline_applied);
+    assert_eq!(report.migrations_applied, 1);
+    assert_eq!(upgraded.current_version()?, 519);
+    let mut after = catalog_manifest(&mut owner, "public")?;
+    for column in [
+        "worktrees.base_commit_sha",
+        "worktrees.cleanup_target_branch",
+    ] {
+        let index = after
+            .columns
+            .iter()
+            .position(|item| item.name == column)
+            .expect("the upgrade creates the cleanup proof column");
+        assert_eq!(
+            after.columns.remove(index).definition,
+            "text|text|YES||NEVER"
+        );
+    }
+    assert_eq!(
+        after, before,
+        "the upgrade adds only the cleanup proof columns"
+    );
+    let row = owner.query_one(
+        "SELECT base_branch, cleanup_target_branch, base_commit_sha FROM worktrees WHERE id=$1",
+        &[&worktree],
+    )?;
+    assert_eq!(row.get::<_, String>(0), "original-base");
+    assert_eq!(row.get::<_, Option<String>>(1), None);
+    assert_eq!(row.get::<_, Option<String>>(2), None);
+
+    let base_commit = "0123456789abcdef0123456789abcdef01234567";
+    owner.execute(
+        "UPDATE worktrees SET cleanup_target_branch='landed', base_commit_sha=$2 WHERE id=$1",
+        &[&worktree, &base_commit],
+    )?;
+    python_updates_worktree(&database, home.path(), machine, worktree, task)?;
+    let row = owner.query_one(
+        "SELECT status, task_id, base_branch, cleanup_target_branch, base_commit_sha
+         FROM worktrees WHERE id=$1",
+        &[&worktree],
+    )?;
+    assert_eq!(row.get::<_, String>(0), "stale");
+    assert_eq!(row.get::<_, Uuid>(1), task);
+    assert_eq!(row.get::<_, String>(2), "original-base");
+    assert_eq!(row.get::<_, String>(3), "landed");
+    assert_eq!(row.get::<_, String>(4), base_commit);
+    Ok(())
+}
+
+fn python_updates_worktree(
+    database: &ScratchDatabase,
+    home: &std::path::Path,
+    machine: uuid::Uuid,
+    worktree: uuid::Uuid,
+    task: uuid::Uuid,
+) -> anyhow::Result<()> {
+    std::fs::write(home.join("machine_id"), machine.to_string())?;
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = std::process::Command::new("uv")
+        .current_dir(repository)
+        .env("GOBBY_HOME", home)
+        .args([
+            "run",
+            "--no-sync",
+            "--offline",
+            "python",
+            "-c",
+            r"
+import os
+import sys
+
+from psycopg.conninfo import make_conninfo
+
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.worktrees import LocalWorktreeManager
+
+dsn = make_conninfo(os.environ['DATABASE_URL'], dbname=sys.argv[1])
+db = PostgresHubDatabase(dsn, runtime_role='gobby_daemon_runtime')
+try:
+    db.open()
+    manager = LocalWorktreeManager(db)
+    row = manager.get(sys.argv[2])
+    assert row is not None and row.branch_name == 'legacy' and row.base_branch == 'original-base'
+    updated = manager.update(sys.argv[2], status='stale', task_id=sys.argv[3])
+    assert updated is not None and updated.status == 'stale' and str(updated.task_id) == sys.argv[3]
+finally:
+    db.close()
+",
+        ])
+        .arg(&database.name)
+        .arg(worktree.to_string())
+        .arg(task.to_string())
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Python worktree read/write probe {}",
+        output.status
+    );
+    Ok(())
+}
+
+#[test]
+fn code_index_write_fence_survives_upgrade_and_role_reuse() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_upgrading, mut upgrade)) = scratch_database()? else {
+        return Ok(());
+    };
+    let next = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 516)
+        .expect("embedded code-index fence migration");
+    let mut old_runner =
+        SchemaRunner::with_migrations_for_test(&mut upgrade, "public", &MIGRATIONS[..next])?;
+    old_runner.apply()?;
+    assert_eq!(old_runner.current_version()?, 515);
+    let runtime_default_grant: bool = upgrade
+        .query_one(
+            "SELECT EXISTS (
+            SELECT FROM pg_catalog.pg_default_acl AS defaults
+            CROSS JOIN LATERAL pg_catalog.aclexplode(defaults.defaclacl) AS acl
+            WHERE defaults.defaclrole = current_user::regrole
+              AND defaults.defaclnamespace = 'public'::regnamespace
+              AND defaults.defaclobjtype = 'f'
+              AND acl.grantee = 'gobby_daemon_runtime'::regrole
+              AND acl.privilege_type = 'EXECUTE'
+        )",
+            &[],
+        )?
+        .get(0);
+    assert!(runtime_default_grant);
+
+    let report = SchemaRunner::new(&mut upgrade, "public")?.apply()?;
+    assert!(!report.baseline_applied);
+    assert_eq!(report.migrations_applied, MIGRATIONS.len() - next);
+
+    let Some((_other, mut fresh)) = scratch_database()? else {
+        anyhow::bail!("isolated hub became unavailable");
+    };
+    let report = SchemaRunner::new(&mut fresh, "public")?.apply()?;
+    assert!(report.baseline_applied);
+    let execute_and_owner = "SELECT
+        pg_catalog.has_function_privilege('gobby_daemon_runtime', p.oid, 'EXECUTE'),
+        pg_catalog.has_function_privilege('gobby_gcode_capability', p.oid, 'EXECUTE'),
+        p.proowner
+        FROM pg_catalog.pg_proc AS p
+        WHERE p.oid = 'public.gobby_admit_code_index_write(text,bigint)'::regprocedure";
+    let upgraded = upgrade.query_one(execute_and_owner, &[])?;
+    let reused = fresh.query_one(execute_and_owner, &[])?;
+    for row in [&upgraded, &reused] {
+        assert!(!row.get::<_, bool>(0));
+        assert!(row.get::<_, bool>(1));
+    }
+    assert_eq!(upgraded.get::<_, u32>(2), reused.get::<_, u32>(2));
+    Ok(())
+}
+
+#[test]
+fn code_index_write_fence_refuses_an_existing_owner_with_the_wrong_shape() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        return Ok(());
+    };
+    SchemaRunner::new(&mut client, "public")?.apply()?;
+    let migration = MIGRATIONS
+        .iter()
+        .find(|migration| {
+            migration
+                .filename
+                .ends_with("_scoped_code_index_write_fence.sql")
+        })
+        .expect("embedded code-index fence migration");
+    let remove_function = "DROP FUNCTION public.gobby_admit_code_index_write(text, bigint)";
+
+    let mut control = client.transaction()?;
+    control.batch_execute(remove_function)?;
+    control.batch_execute(migration.sql)?;
+    control.rollback()?;
+
+    for tamper in [
+        "ALTER ROLE gobby_code_fence_reader LOGIN",
+        "GRANT gobby_code_fence_reader TO gobby_daemon_runtime",
+        "GRANT pg_read_all_settings TO gobby_code_fence_reader",
+    ] {
+        let mut tx = client.transaction()?;
+        tx.batch_execute(remove_function)?;
+        tx.batch_execute(tamper)?;
+        let error = tx
+            .batch_execute(migration.sql)
+            .expect_err("a tampered fence owner must be refused");
+        assert_eq!(
+            error.as_db_error().map(postgres::error::DbError::message),
+            Some("gobby_code_fence_reader exists with an unexpected role shape"),
+            "case: {tamper}",
+        );
+        tx.rollback()?;
+    }
+    Ok(())
+}
+
 fn native_only_terminals_fixture() -> anyhow::Result<Option<(ScratchDatabase, Client)>> {
     let Some((database, mut client)) = scratch_database()? else {
         return Ok(None);
@@ -447,14 +709,7 @@ fn database_url_comes_from_the_shared_entry() {
 }
 
 pub(super) fn scratch_database() -> anyhow::Result<Option<(ScratchDatabase, Client)>> {
-    let database_url = match database_url_from(&|name| env::var(name).ok()) {
-        Ok(url) => url,
-        Err(gobby_test_support::hub_guard::DbUrlError::Unset) => {
-            eprintln!("DATABASE_URL is unset; skipping PostgreSQL schema test");
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let database_url = gobby_test_support::hub_guard::database_url_for_tests()?;
     ScratchDatabase::create(&database_url).map(Some)
 }
 
@@ -1562,7 +1817,6 @@ fn reuse_with_an_earlier_expiry_is_not_reconciled_early() -> anyhow::Result<()> 
             std::time::Instant::now() < deadline,
             "the clock passes the earlier request"
         );
-        std::thread::sleep(StdDuration::from_millis(100));
     }
     client.execute(
         "SELECT gobby_agent_auth.reconcile_daemon($1)",
@@ -3676,7 +3930,7 @@ fn code_inheritance_has_gcode_project_policies() -> anyhow::Result<()> {
     let child_session_id = Uuid::new_v4();
     let agent_run_id = Uuid::new_v4();
     let worktree_id = Uuid::new_v4();
-    let execution_id = Uuid::new_v4();
+    let execution_id = agent_run_id;
     let password = format!("gobby-inheritance-rls-{}", Uuid::new_v4().simple());
 
     client.execute(
@@ -4587,5 +4841,47 @@ fn foreign_unmarked_derived_role_survives_a_colliding_issuance() -> anyhow::Resu
     assert_eq!(role_marker(&mut client, &derived)?, None);
     let mut foreign = database.connect_as(&derived, &password)?;
     foreign.query_one("SELECT 1", &[])?;
+    Ok(())
+}
+
+#[test]
+fn cron_output_columns_preserve_historical_runs() -> anyhow::Result<()> {
+    let _serial = DATABASE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_database, mut client)) = scratch_database()? else {
+        anyhow::bail!("cron migration requires an isolated test hub");
+    };
+    let prior = MIGRATIONS.partition_point(|migration| migration.version <= 513);
+    SchemaRunner::with_migrations_for_test(&mut client, "public", &MIGRATIONS[..prior])?.apply()?;
+    client.batch_execute(
+        "INSERT INTO users (id, email, name, password_hash) VALUES
+           ('20000000-0000-4000-8000-000000000001', 'cron@test.invalid', 'cron', 'test');
+         INSERT INTO machines (id, hostname, owner_user_id) VALUES
+           ('20000000-0000-4000-8000-000000000002', 'cron-test',
+            '20000000-0000-4000-8000-000000000001');
+         INSERT INTO projects (id, name) VALUES
+           ('20000000-0000-4000-8000-000000000003', 'cron-test');
+         INSERT INTO cron_jobs (id, project_id, name, schedule_type, action_type, action_config)
+         VALUES ('20000000-0000-4000-8000-000000000004',
+                 '20000000-0000-4000-8000-000000000003', 'historical', 'interval', 'shell', '{}');
+         INSERT INTO cron_runs (id, cron_job_id, machine_id, triggered_at, completed_at, status, output)
+         VALUES ('20000000-0000-4000-8000-000000000005',
+                 '20000000-0000-4000-8000-000000000004', '20000000-0000-4000-8000-000000000002',
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', 'completed', 'legacy output');",
+    )?;
+    let report = SchemaRunner::new(&mut client, "public")?.apply()?;
+    assert!(!report.baseline_applied);
+    let row = client.query_one(
+        "SELECT status, output, output_bytes_seen, output_raw_ref, output_truncated
+         FROM cron_runs WHERE id = '20000000-0000-4000-8000-000000000005'",
+        &[],
+    )?;
+    assert_eq!(row.get::<_, &str>(0), "completed");
+    assert_eq!(row.get::<_, &str>(1), "legacy output");
+    assert_eq!(row.get::<_, Option<i64>>(2), None);
+    assert_eq!(row.get::<_, Option<&str>>(3), None);
+    assert_eq!(row.get::<_, Option<bool>>(4), None);
+    SchemaRunner::new(&mut client, "public")?.verify()?;
     Ok(())
 }

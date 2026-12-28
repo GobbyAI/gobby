@@ -161,6 +161,7 @@ fn assembly(input: AssemblyInput) -> Vec<AssembledRun> {
                 event.result = event.result.map(expand);
                 TranscriptRecord::ToolEvent(event)
             }
+            TranscriptRecord::GroupEnd => TranscriptRecord::GroupEnd,
         };
         ParseEvent {
             raw_line_no: index,

@@ -21,6 +21,7 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use super::{NativeTemplateList, Requested, TEMPLATES_PATH, answer, requested};
+use crate::front_door::admission::agent::AuthorityUnavailable;
 use crate::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -1001,8 +1002,11 @@ fn claims() -> AgentClaims {
 struct AlwaysLive;
 
 impl CapabilityLiveness for AlwaysLive {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

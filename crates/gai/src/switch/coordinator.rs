@@ -4,7 +4,7 @@ use chrono::Utc;
 use gobby_core::{
     degradation::redact_terminal_output,
     embedding_generation::{EmbeddingGenerationSnapshot, SwitchJournal, SwitchPhase},
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool},
 };
 use gobby_runtime::{
     embedding_switch::{EmbeddingSwitchError, EmbeddingSwitchJournal},
@@ -364,7 +364,7 @@ impl EmbeddingSwitchCoordinator {
         let runner_control = control.clone();
         let (result, outcome) = watch::channel(None);
         // The coordinator observes the outcome independently of any individual abort waiter.
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             let run_id = journal.run_id.clone();
             let outcome = runner
                 .run(SwitchRunInput {
@@ -377,7 +377,7 @@ impl EmbeddingSwitchCoordinator {
                 tracing::error!(%run_id, "embedding switch runner stopped with an error");
             }
             result.send_replace(Some(outcome));
-        });
+        }));
         ActiveSwitch {
             run_id,
             control,

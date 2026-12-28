@@ -12,6 +12,8 @@ import pytest
 from gobby.terminals import host_client
 from gobby.terminals.host_client import (
     CommitTransportError,
+    HostBatchOperation,
+    HostBatchTarget,
     HostClient,
     HostCommandError,
     HostUnavailableError,
@@ -28,10 +30,10 @@ class _Writer:
         self.closed = False
 
     def write(self, data: bytes) -> object:
-        if self.write_error is not None:
-            raise self.write_error
         self.writes.append(data)
         self.write_queue.put_nowait(data)
+        if self.write_error is not None:
+            raise self.write_error
         return None
 
     async def drain(self) -> object:
@@ -48,6 +50,332 @@ class _Writer:
         decoded: object = json.loads(await asyncio.wait_for(self.write_queue.get(), timeout=1.0))
         assert isinstance(decoded, dict)
         return {str(key): value for key, value in decoded.items()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_failed_receipt_callback_prevents_dispatch(batch: bool) -> None:
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    client = HostClient(reader, writer)
+
+    def refuse() -> None:
+        raise RuntimeError("receipt unavailable")
+
+    try:
+        with pytest.raises(RuntimeError, match="receipt unavailable"):
+            if batch:
+                await client.write_batch([batch_target()], on_dispatch=refuse)
+            else:
+                await client.write(
+                    host_terminal_id="one", kind="key", data=b"enter", on_dispatch=refuse
+                )
+        assert not writer.writes and not client._pending
+        assert not client.closed and client.next_seq == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_write_deadline_includes_queue_without_fencing_active_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    client = HostClient(reader, writer)
+    first = asyncio.create_task(client.write(host_terminal_id="one", kind="text", data=b"first"))
+    try:
+        request = await writer.next_write()
+        monkeypatch.setattr(client, "write_ack_timeout_seconds", 0.05, raising=False)
+        with pytest.raises(HostUnavailableError):
+            await asyncio.wait_for(
+                client.write(host_terminal_id="two", kind="text", data=b"second"), 1
+            )
+        assert not client.closed
+        assert not first.done()
+        assert len(writer.writes) == 1
+        reader.feed_data(host_client.encode_control_line({"id": request["id"], "ok": True}))
+        await first
+        assert client.next_seq == 2
+    finally:
+        await client.close()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [False, True], ids=["write", "write_batch"])
+@pytest.mark.parametrize("boundary", ["reply", "drain", "cancel", "eof", "drain_error"])
+async def test_dispatched_write_fences_generation_before_unlock(
+    monkeypatch: pytest.MonkeyPatch, boundary: str, batch: bool
+) -> None:
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    client = HostClient(reader, writer)
+    generation = client._generation
+    pending = asyncio.create_task(client._roundtrip({"method": "ping"}))
+    await writer.next_write()
+    monkeypatch.setattr(client, "write_ack_timeout_seconds", 0.1, raising=False)
+    if boundary == "drain":
+        monkeypatch.setattr(writer, "drain", asyncio.Event().wait)
+    elif boundary == "drain_error":
+
+        async def broken_drain() -> None:
+            raise ConnectionResetError("synthetic socket failure")
+
+        monkeypatch.setattr(writer, "drain", broken_drain)
+    send = asyncio.create_task(
+        client.write_batch([batch_target()])
+        if batch
+        else client.write(host_terminal_id="one", kind="text", data=b"once")
+    )
+    try:
+        request = await writer.next_write()
+        if boundary == "eof":
+            reader.feed_eof()
+        if boundary == "cancel":
+            send.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await send
+        else:
+            with pytest.raises(ConnectionError):
+                await asyncio.wait_for(send, 1)
+        assert client.closed and writer.closed
+        assert client._generation != generation
+        assert not client._operation_lock.locked()
+        assert not client._pending
+        with pytest.raises(host_client.HostConnectionLost):
+            await asyncio.wait_for(pending, 1)
+        if boundary != "eof":
+            reader.feed_data(host_client.encode_control_line({"id": request["id"], "ok": True}))
+        await asyncio.sleep(0)
+        assert client.next_seq == 1
+        with pytest.raises(HostUnavailableError):
+            await client.write(host_terminal_id="two", kind="key", data=b"enter")
+        with pytest.raises(HostUnavailableError):
+            await client.write_batch([batch_target()])
+        assert len(writer.writes) == 2
+    finally:
+        await client.close()
+        await asyncio.gather(send, pending, return_exceptions=True)
+
+
+def batch_target(delay_ms: int = 0, count: int = 1) -> HostBatchTarget:
+    return HostBatchTarget(
+        recipient_id="seat",
+        host_terminal_id="one",
+        operations=(HostBatchOperation(kind="text", data=b"once", delay_ms=delay_ms),) * count,
+    )
+
+
+@pytest.mark.asyncio
+async def test_write_batch_ack_budget_includes_scheduled_delay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    client = HostClient(reader, writer)
+    monkeypatch.setattr(client, "write_ack_timeout_seconds", 0.05, raising=False)
+    task = asyncio.create_task(client.write_batch([batch_target(1_000, count=5)]))
+    try:
+        request = await writer.next_write()
+        done, _ = await asyncio.wait({task}, timeout=0.1)
+        assert not done
+        reader.feed_data(
+            host_client.encode_control_line(
+                {
+                    "id": request["id"],
+                    "ok": True,
+                    "results": [
+                        {
+                            "recipient_id": "seat",
+                            "host_terminal_id": "one",
+                            "ok": True,
+                            "written": True,
+                        }
+                    ],
+                }
+            )
+        )
+        assert (await task)[0]["written"]
+        assert client.next_seq == 2
+    finally:
+        await client.close()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb", ["kill", "spawn", "resize", "ping"])
+async def test_earlier_host_operation_cannot_hold_a_write_forever(
+    monkeypatch: pytest.MonkeyPatch, verb: str
+) -> None:
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    client = HostClient(reader, writer)
+    monkeypatch.setattr(client, "write_ack_timeout_seconds", 0.1, raising=False)
+    first: asyncio.Task[object]
+    if verb == "ping":
+        monkeypatch.setattr(writer, "drain", asyncio.Event().wait)
+        first = asyncio.create_task(client.ping())
+    else:
+        first = asyncio.create_task(client._mutating_roundtrip({"method": verb}))
+    try:
+        await writer.next_write()
+        with pytest.raises(HostUnavailableError):
+            await asyncio.wait_for(
+                client.write(host_terminal_id="two", kind="text", data=b"queued"), 1
+            )
+        outcomes = await asyncio.wait_for(asyncio.gather(first, return_exceptions=True), 1)
+        assert isinstance(outcomes[0], (ConnectionError, HostUnavailableError))
+        assert client.closed and not client._pending
+        assert not client._operation_lock.locked()
+        assert not client._lifecycle_lock.locked()
+        assert len(writer.writes) == 1
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("respond", [True, False], ids=["reaped", "unanswered"])
+async def test_kill_ack_budget_includes_grace_and_reaping(respond: bool) -> None:
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    client = HostClient(reader, writer, write_ack_timeout_seconds=0.05)
+    generation = client._generation
+    kill = asyncio.create_task(client.kill("one", grace_ms=100))
+    try:
+        request = await writer.next_write()
+        assert request["method"] == "kill" and request["grace_ms"] == 100
+        done, _ = await asyncio.wait({kill}, timeout=0.2)
+        assert not done, "the host still has time to reap after the grace period"
+        if respond:
+            reader.feed_data(host_client.encode_control_line({"id": request["id"], "ok": True}))
+            await kill
+            assert not client.closed and client._generation == generation and client.next_seq == 2
+        else:
+            with pytest.raises(HostUnavailableError):
+                await asyncio.wait_for(kill, 3)
+            assert client.closed and writer.closed and client._generation != generation
+            assert not client._pending and not client._operation_lock.locked()
+    finally:
+        await client.close()
+        await asyncio.gather(kill, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_admission_timeout_keeps_running_kill_active(tmp_path: Path) -> None:
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    client = HostClient(reader, writer, write_ack_timeout_seconds=0.05)
+    generation = client._generation
+    kill = asyncio.create_task(client.kill("one", grace_ms=100))
+    try:
+        request = await writer.next_write()
+        with pytest.raises(HostUnavailableError):
+            await asyncio.wait_for(client.reconnect(tmp_path / "control.sock"), 1)
+        assert not client.closed and client._generation == generation
+        assert not writer.closed and not kill.done()
+        reader.feed_data(host_client.encode_control_line({"id": request["id"], "ok": True}))
+        await kill
+        assert client.next_seq == 2
+    finally:
+        await client.close()
+        await asyncio.gather(kill, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["deadline", "cancel"])
+async def test_reconnect_retires_unanswered_hello_and_allows_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cancel: bool
+) -> None:
+    client = HostClient(asyncio.StreamReader(), _Writer(), write_ack_timeout_seconds=0.3)
+    client._control_token = "synthetic"
+    stalled_reader, fresh_reader = asyncio.StreamReader(), asyncio.StreamReader()
+    stalled_writer, fresh_writer = _Writer(), _Writer()
+    connections = iter(((stalled_reader, stalled_writer), (fresh_reader, fresh_writer)))
+
+    async def open_connection(*, path: str, limit: int) -> tuple[asyncio.StreamReader, _Writer]:
+        return next(connections)
+
+    monkeypatch.setattr(asyncio, "open_unix_connection", open_connection)
+    endpoint = tmp_path / "control.sock"
+    reconnect = asyncio.create_task(client.reconnect(endpoint, "epoch"))
+    fresh: asyncio.Task[str] | None = None
+    try:
+        stalled = await stalled_writer.next_write()
+        assert stalled["method"] == "hello"
+        generation = client._generation
+        assert client._operation_lock.locked() and client._lifecycle_lock.locked()
+        monkeypatch.setattr(client, "write_ack_timeout_seconds", 0.05)
+        dispatched = asyncio.Event()
+        with pytest.raises(HostUnavailableError):
+            await client.write(
+                host_terminal_id="one", kind="key", data=b"enter", on_dispatch=dispatched.set
+            )
+        assert not dispatched.is_set() and len(stalled_writer.writes) == 1
+        if cancel:
+            reconnect.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reconnect
+        else:
+            done, _ = await asyncio.wait({reconnect}, timeout=1)
+            assert reconnect in done, "the handshake must have its own deadline"
+            with pytest.raises(HostUnavailableError):
+                await reconnect
+
+        assert client.closed and stalled_writer.closed and client._generation != generation
+        assert not client._pending
+        assert not client._operation_lock.locked() and not client._lifecycle_lock.locked()
+
+        monkeypatch.setattr(client, "write_ack_timeout_seconds", 1.0)
+        fresh = asyncio.create_task(client.reconnect(endpoint, "epoch"))
+        for method in ("hello", "ping"):
+            request = await fresh_writer.next_write()
+            assert request["method"] == method
+            fresh_reader.feed_data(
+                host_client.encode_control_line(
+                    {
+                        "id": request["id"],
+                        "ok": True,
+                        "host_epoch": "epoch",
+                        "host_pid": 42,
+                        "version": "test",
+                        "protocol_version": host_client.CONTROL_PROTOCOL_VERSION,
+                    }
+                )
+            )
+        assert await fresh == "epoch"
+        assert not client.closed
+    finally:
+        reconnect.cancel()
+        if fresh is not None:
+            fresh.cancel()
+        await asyncio.gather(
+            reconnect, *([fresh] if fresh is not None else []), return_exceptions=True
+        )
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_write_timeout_does_not_shorten_spawn_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = asyncio.StreamReader()
+    writer = _Writer()
+    client = HostClient(reader, writer)
+    monkeypatch.setattr(client, "write_ack_timeout_seconds", 0.02, raising=False)
+    task = asyncio.create_task(client.spawn_commit("one", "spawn", 30_000))
+    try:
+        request = await writer.next_write()
+        done, _ = await asyncio.wait({task}, timeout=0.05)
+        assert not done
+        reader.feed_data(host_client.encode_control_line({"id": request["id"], "ok": True}))
+        await task
+        assert not client.closed
+    finally:
+        await client.close()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -308,13 +636,13 @@ async def test_reader_decodes_large_reply_and_fails_over_cap(
 
 @pytest.mark.asyncio
 async def test_commit_transport_error_reports_written_state() -> None:
-    write_client = HostClient(
-        asyncio.StreamReader(),
-        _Writer(write_error=BrokenPipeError("write failed")),
-    )
+    writer = _Writer()
+    write_client = HostClient(asyncio.StreamReader(), writer)
+    await write_client.close()
     with pytest.raises(CommitTransportError) as before_write:
         await write_client.spawn_commit("terminal-1", "spawn-1", 30_000)
     assert before_write.value.request_written is False
+    assert not writer.writes
 
     reader = asyncio.StreamReader()
     read_writer = _Writer()
@@ -332,6 +660,20 @@ async def test_commit_transport_error_reports_written_state() -> None:
     other_reader.feed_eof()
     with pytest.raises(HostUnavailableError):
         await HostClient(other_reader, _Writer()).ping()
+
+
+@pytest.mark.asyncio
+async def test_synchronous_commit_loss_is_marked_written() -> None:
+    writer = _Writer(write_error=BrokenPipeError("synthetic synchronous write failure"))
+    client = HostClient(asyncio.StreamReader(), writer)
+    try:
+        with pytest.raises(CommitTransportError) as error:
+            await client.spawn_commit("terminal-1", "spawn-1", 30_000)
+        assert (await writer.next_write())["method"] == "spawn_commit"
+        assert client.closed and not client._pending and not client._commit_write_states
+        assert error.value.request_written is True
+    finally:
+        await client.close()
 
 
 def test_raise_for_payload_preserves_structured_error() -> None:

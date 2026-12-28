@@ -1,6 +1,6 @@
 //! The tool host of pipeline `mcp` steps over a call entry with synthetic native tools.
 //!
-//! Every case seeds a run on an isolated migrated database and skips when `DATABASE_URL` is
+//! Every case seeds a run on an isolated migrated database and fails when `DATABASE_URL` is
 //! unset. The host checks the run, the launcher and the caller session before it calls; a
 //! refused call dispatches nothing. A dispatched call carries the launcher's scope and the
 //! verified run fact, its arguments filled as the tool proxy fills them, and its reply comes
@@ -8,7 +8,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use axum::http::request::Parts;
@@ -25,12 +25,17 @@ use gobby_daemon::mcp::intercept::{CallerSessions, NativeTools};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::pipeline_host::{LauncherUnread, PipelineToolHost, RunLaunchers};
 use gobby_pipelines::executor::{ToolCall, ToolCallFailure, ToolHost, ToolReply};
+use gobby_pipelines::runs::RunControl;
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use uuid::Uuid;
 
 use super::pipeline_wait_host::{FIRST, Fixture, PROJECT};
+
+#[path = "pipeline_tool_host/runtime.rs"]
+mod runtime;
 
 /// The synthetic server of the step tools.
 const SERVER: &str = "fixture-step-tools";
@@ -68,6 +73,10 @@ struct Seen {
 struct Shared {
     seen: Mutex<Vec<Seen>>,
     policy_calls: AtomicUsize,
+    control: OnceLock<Weak<RunControl>>,
+    cancels_answered: AtomicUsize,
+    hold_started: Notify,
+    release_hold: Notify,
 }
 
 impl Shared {
@@ -133,6 +142,8 @@ impl ToolFamily for StepTools {
             "Fixture step tools",
             vec![
                 tool(&self.0, "echo", taking(&["k"]), succeeds),
+                self.cancel_own_run(),
+                self.hold(),
                 tool(&self.0, "needs_ids", needs_ids, succeeds),
                 tool(
                     &self.0,
@@ -141,6 +152,59 @@ impl ToolFamily for StepTools {
                     |_| json!({"success": false, "error": "fixture refusal", "code": "forbidden"}),
                 ),
             ],
+        )
+    }
+}
+
+impl StepTools {
+    fn hold(&self) -> ToolDefinition {
+        let shared = Arc::clone(&self.0);
+        ToolDefinition::from_input_schema(
+            "hold",
+            "Fixture lease boundary",
+            taking(&[]),
+            move |_: ToolContext, _: Value| {
+                let shared = Arc::clone(&shared);
+                async move {
+                    shared.hold_started.notify_one();
+                    shared.release_hold.notified().await;
+                    Ok(answered())
+                }
+            },
+        )
+    }
+
+    fn cancel_own_run(&self) -> ToolDefinition {
+        let shared = Arc::clone(&self.0);
+        ToolDefinition::from_input_schema(
+            "cancel_own_run",
+            "Fixture inline cancellation",
+            taking(&[]),
+            move |ctx: ToolContext, _: Value| {
+                let shared = Arc::clone(&shared);
+                async move {
+                    let Some(ToolCaller::DaemonOwned {
+                        launcher:
+                            LauncherScope::Bound {
+                                run_fact: Some(run),
+                                ..
+                            },
+                    }) = ctx.caller
+                    else {
+                        panic!("cancellation must run inline with a verified execution");
+                    };
+                    let id = run.run_id().parse::<Uuid>().expect("UUID execution fact");
+                    let control = shared
+                        .control
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .expect("the fixture owns one controller");
+                    let result = control.cancel(id, None).await.expect("cancel reply");
+                    assert_eq!(result["success"], true);
+                    shared.cancels_answered.fetch_add(1, Ordering::SeqCst);
+                    Ok(result)
+                }
+            },
         )
     }
 }
@@ -214,12 +278,23 @@ struct Launchers {
 }
 
 impl RunLaunchers for Launchers {
-    fn launcher(&self, execution_id: Uuid) -> BoxFut<'_, Result<Caller, LauncherUnread>> {
+    fn launcher(
+        &self,
+        execution_id: Uuid,
+        _: Uuid,
+    ) -> BoxFut<'_, Result<LauncherScope, LauncherUnread>> {
         self.asked
             .lock()
             .expect("the asked runs")
             .push(execution_id);
-        let answer = self.answer.clone().ok_or(LauncherUnread);
+        let answer = match self
+            .answer
+            .as_ref()
+            .map(|caller| Caller::daemon_owned(Some(caller), None, None))
+        {
+            Some(Caller::DaemonOwned { launcher, .. }) => Ok(launcher),
+            _ => Err(LauncherUnread),
+        };
         Box::pin(async move { answer })
     }
 }
@@ -242,6 +317,24 @@ struct Gateway {
 
 impl Gateway {
     fn new(fx: &Fixture, launcher: Option<Caller>) -> Self {
+        let (entry, shared) = Self::entry();
+        let launchers = Arc::new(Launchers {
+            answer: launcher,
+            asked: Mutex::new(Vec::new()),
+        });
+        let host = PipelineToolHost::new(
+            entry,
+            Arc::clone(&fx.pool),
+            Arc::clone(&launchers) as Arc<dyn RunLaunchers>,
+        );
+        Self {
+            host,
+            shared,
+            launchers,
+        }
+    }
+
+    fn entry() -> (Arc<CallEntry>, Arc<Shared>) {
         let shared = Arc::new(Shared::default());
         let registry = ToolRegistry::new(vec![
             Box::new(StepTools(Arc::clone(&shared))) as Box<dyn ToolFamily>,
@@ -250,6 +343,8 @@ impl Gateway {
         .expect("the fixture families compose");
         let entries = [
             (SERVER, "echo"),
+            (SERVER, "cancel_own_run"),
+            (SERVER, "hold"),
             (SERVER, "needs_ids"),
             (SERVER, "refusing"),
             (SPAWNING, "spawn_agent"),
@@ -263,21 +358,7 @@ impl Gateway {
             Arc::new(Registry::new()),
             Arc::new(NoUpstream),
         ));
-        let launchers = Arc::new(Launchers {
-            answer: launcher,
-            asked: Mutex::new(Vec::new()),
-        });
-        let host = PipelineToolHost::new(
-            entry,
-            Arc::clone(&fx.pool),
-            Arc::clone(&launchers) as Arc<dyn RunLaunchers>,
-            None,
-        );
-        Self {
-            host,
-            shared,
-            launchers,
-        }
+        (entry, shared)
     }
 
     fn call(&self, fx: &Fixture, call: ToolCall) -> Result<ToolReply, ToolCallFailure> {
@@ -332,6 +413,7 @@ fn call(
         execution_id: execution,
         step_execution_id: Some(row),
         session_id: session,
+        launcher: LauncherScope::unbound(),
     }
 }
 

@@ -2,8 +2,8 @@
 //! Nothing calls it yet.
 
 use chrono::Utc;
-use gobby_core::domain_error::DomainError;
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_core::session_variables::SessionVariableMutation;
 use uuid::Uuid;
 
@@ -44,10 +44,22 @@ pub enum EndStatusOutcome {
     NotFoundInScope,
 }
 
+fn unwritten(error: TransactionError) -> DomainError {
+    if error.timed_out() {
+        DomainError::new(
+            DomainErrorClass::Unavailable,
+            "the session status write timed out",
+        )
+    } else {
+        DomainError::internal(error)
+    }
+}
+
 /// Writes the end status of `session_id` in the caller's transaction, under its variable
 /// lock and then its row lock, and only while the row has `scope`'s machine and project. The
 /// status is chosen from `disposition` and the locked row. The contested expiry marker is left as it is, as in
-/// Python. The status effects go to `sink` after the transaction commits.
+/// Python. The status effects go to `sink` after the transaction commits. A lock or statement
+/// that timed out is [`DomainErrorClass::Unavailable`].
 pub async fn end_session_status_in(
     transaction: &Transaction<'_>,
     session_id: Uuid,
@@ -59,14 +71,37 @@ pub async fn end_session_status_in(
     transaction
         .acquire_lock(&SessionVariableMutation { session_id })
         .await
-        .map_err(DomainError::internal)?;
+        .map_err(unwritten)?;
+    end_session_status_locked_in(transaction, session_id, scope, disposition, sink)
+        .await
+        .map_err(|error| match error {
+            EndStatusError::Transition(error) => error,
+            EndStatusError::Transaction(error) => unwritten(error),
+        })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EndStatusError {
+    #[error(transparent)]
+    Transaction(#[from] TransactionError),
+    #[error(transparent)]
+    Transition(#[from] DomainError),
+}
+
+/// Write an end after the caller has acquired the session's variable lock.
+pub async fn end_session_status_locked_in(
+    transaction: &Transaction<'_>,
+    session_id: Uuid,
+    scope: HookMutationScope,
+    disposition: EndDisposition,
+    sink: StatusSink,
+) -> Result<EndStatusOutcome, EndStatusError> {
     let current = session_rows(
         transaction,
         SessionSelector::SessionIds(&[session_id]),
         RowLock::ForUpdate,
     )
-    .await
-    .map_err(DomainError::internal)?
+    .await?
     .pop();
     let Some(current) = current.filter(|row| scope.matches(row)) else {
         return Ok(EndStatusOutcome::NotFoundInScope);
@@ -98,12 +133,8 @@ pub async fn end_session_status_in(
             "UPDATE sessions SET status = $2, updated_at = $3 WHERE id = $1",
             &[&session_id, &status, &now],
         )
-        .await
-        .map_err(DomainError::internal)?;
-    let Some(row) = session_row(transaction, session_id)
-        .await
-        .map_err(DomainError::internal)?
-    else {
+        .await?;
+    let Some(row) = session_row(transaction, session_id).await? else {
         return Ok(EndStatusOutcome::NotFoundInScope);
     };
     dispatch_after_commit(

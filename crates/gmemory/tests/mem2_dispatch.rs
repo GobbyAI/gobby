@@ -16,6 +16,7 @@ use gobby_core::{
     postgres_pool::{Pool, PoolSettings},
     route_family::RouteFamily,
     schema::{SchemaRunner, schema_identity},
+    write_fence::WriteFence,
 };
 use gobby_memory::{
     MEMORY, MemoryFamily,
@@ -112,6 +113,8 @@ impl FramePublisher for NoPublisher {
 }
 
 fn family(pool: Option<Arc<Pool>>, values: Value) -> FamilyContext {
+    let mut extensions = Extensions::new();
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let (config_publisher, config) = config_channel(ConfigEpoch {
         revision: 0,
         active_values: Arc::new(values.as_object().expect("fixture settings").clone()),
@@ -127,7 +130,7 @@ fn family(pool: Option<Arc<Pool>>, values: Value) -> FamilyContext {
         degraded: DegradedServices::default(),
         config_publisher,
         startup: None,
-        extensions: Extensions::new(),
+        extensions,
     })
 }
 
@@ -235,7 +238,8 @@ async fn graph_fixture() -> Graph {
                 acquire_timeout: Duration::from_secs(2),
             },
         )
-        .expect("build isolated pool"),
+        .expect("build isolated pool")
+        .with_fence(WriteFence::new("memory-dispatch-fixture", 1)),
     );
     {
         let connection = pool.get().await.expect("fixture database connection");
@@ -251,7 +255,9 @@ async fn graph_fixture() -> Graph {
         // The graph rebuild loads its extraction templates before reading memories; a
         // migrated database holds none until the bundled prompts sync.
         connection.batch_execute(
-            "INSERT INTO prompts (id, name, content, variables, scope) VALUES
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ('memory-dispatch-fixture', 1, 'fixture');
+             INSERT INTO prompts (id, name, content, variables, scope) VALUES
              (gen_random_uuid(), 'memory/extract_entities', '{{ content }}', '{}', 'global'),
              (gen_random_uuid(), 'memory/extract_relations', '{{ content }} {{ entities }}', '{}', 'global'),
              (gen_random_uuid(), 'memory/delete_relations', '{{ existing_relations }} {{ new_relations }}', '{}', 'global');"

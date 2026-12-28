@@ -199,9 +199,6 @@ export function useChatMessageHandlers(params: UseChatMessageHandlersParams) {
 
     setIsStreaming(false);
     setIsThinking(false);
-    if (import.meta.env.DEV && error.error_detail) {
-      console.error("Chat startup error detail:", error.error_detail);
-    }
     setMessages((prev) => [
       ...prev,
       {

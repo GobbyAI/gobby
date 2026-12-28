@@ -269,18 +269,17 @@ impl Processor {
         state.poll = Some(tokio::spawn(poll(self.inner.clone())));
     }
 
-    /// Ends the poll loop, then waits for running flushes and completions.
+    /// Closes admission, drains active passes and joins the poll loop.
     pub async fn stop(&self) {
-        let poll = {
-            let mut state = self.inner.state();
-            state.stopped = true;
-            state.poll.take()
-        };
+        self.inner.state().stopped = true;
+        // Close admission first. A poll already inside a pass must finish publishing
+        // before cancellation can interrupt its idle sleep or the next pass.
+        let _drained = self.inner.active.write().await;
+        let poll = self.inner.state().poll.take();
         if let Some(poll) = poll {
             poll.abort();
             let _ = poll.await;
         }
-        drop(self.inner.active.write().await);
         for registration in self.inner.registrations() {
             registration.progress().completion = None;
         }
@@ -325,6 +324,23 @@ impl Processor {
 
     pub fn unregister(&self, session_id: Uuid) {
         self.inner.state().unregister(session_id);
+    }
+
+    /// Capture the registration present before an external conditional update.
+    pub fn registration_snapshot(&self, session_id: Uuid) -> Option<RegistrationSnapshot> {
+        self.inner
+            .registration(session_id)
+            .map(RegistrationSnapshot)
+    }
+
+    /// Retire the observed registration without cancelling a pending replacement.
+    pub fn unregister_if_current(&self, snapshot: &RegistrationSnapshot) -> bool {
+        let mut state = self.inner.state();
+        if !state.is_current(&snapshot.0) {
+            return false;
+        }
+        state.registrations.remove(&snapshot.0.session_id);
+        true
     }
 
     /// Runs one bounded pass. False means a catch-up has bytes left.
@@ -454,6 +470,9 @@ impl Processor {
         self.flush(session_id).await
     }
 }
+
+/// An opaque snapshot of an installed processor registration.
+pub struct RegistrationSnapshot(Arc<Registration>);
 
 impl Drop for Processor {
     fn drop(&mut self) {

@@ -36,14 +36,17 @@ pub(crate) use connect::dial_control;
 #[cfg(unix)]
 pub use connect::open_control;
 
+mod record;
 #[cfg(unix)]
 mod recovery;
 #[cfg(unix)]
 use connect::{adopt_or_spawn, connect, handshake, read_pid, verify_pid};
 #[cfg(unix)]
 use process::{process_is_host, process_start_fingerprint};
+pub use record::HostRecord;
 
 pub const READY_DEADLINE: Duration = Duration::from_millis(2500);
+const DEFAULT_WRITE_ACK_TIMEOUT: Duration = Duration::from_secs(6);
 /// The pause between tries at a host that is not ready yet.
 pub(crate) const CONNECT_RETRY: Duration = Duration::from_millis(25);
 
@@ -56,6 +59,7 @@ pub struct HostOptions {
     pub health_interval: Duration,
     pub retry_ceiling: Duration,
     pub shutdown_grace: Duration,
+    pub write_ack_timeout: Duration,
     pub spawn_args: Vec<String>,
     /// `Some` starts the host as a launchd job (macOS); `None` is the plain spawn.
     #[cfg(unix)]
@@ -144,6 +148,19 @@ impl HostOptions {
                 .ok_or_else(|| anyhow::anyhow!("{key} must be a nonnegative integer"))?;
             spawn_args.extend([flag.to_owned(), value.to_string()]);
         }
+        let write_ack_timeout = values
+            .get("terminal_host.write_ack_timeout_seconds")
+            .map_or(Ok(DEFAULT_WRITE_ACK_TIMEOUT), |value| {
+                let seconds = value
+                    .as_f64()
+                    .filter(|seconds| *seconds > 0.0 && *seconds <= 30.0)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("invalid terminal_host.write_ack_timeout_seconds")
+                    })?;
+                Ok::<_, anyhow::Error>(
+                    Duration::try_from_secs_f64(seconds)?.max(Duration::from_nanos(1)),
+                )
+            })?;
         Ok(Some(Self {
             socket_dir: path("terminal_host.socket_dir", home.to_owned())?,
             binary_path: path("terminal_host.binary_path", home.join("bin/gterm"))?,
@@ -152,6 +169,7 @@ impl HostOptions {
             health_interval: seconds("terminal_host.health_interval_seconds", 5.0, false)?,
             retry_ceiling: seconds("terminal_host.restart_backoff_ceiling_seconds", 30.0, false)?,
             shutdown_grace: seconds("terminal_host.shutdown_grace_seconds", 10.0, true)?,
+            write_ack_timeout,
             spawn_args,
             #[cfg(unix)]
             launchctl: launchd::launchctl_from_config(values.get("terminal_host.launchd_job"))?,
@@ -169,6 +187,7 @@ impl Default for HostOptions {
             health_interval: Duration::from_secs(5),
             retry_ceiling: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(10),
+            write_ack_timeout: DEFAULT_WRITE_ACK_TIMEOUT,
             spawn_args: Vec::new(),
             #[cfg(unix)]
             launchctl: None,
@@ -367,6 +386,7 @@ struct Inner {
     task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(unix)]
     last_host: Mutex<Option<HostInfo>>,
+    record: Mutex<HostRecord>,
 }
 
 pub struct HostSupervisor {
@@ -393,6 +413,7 @@ impl HostSupervisor {
                 task: Mutex::new(None),
                 #[cfg(unix)]
                 last_host: Mutex::new(None),
+                record: Mutex::default(),
             }),
         }
     }
@@ -704,6 +725,7 @@ async fn supervise(inner: Arc<Inner>) {
                     if let Some(connected) = connected {
                         client = Some(connected);
                     }
+                    inner.record_ready(&info);
                     inner.status.send_replace(HostStatus::Ready(info));
                     backoff = Duration::from_secs(1);
                     inner.options.health_interval
@@ -718,6 +740,7 @@ async fn supervise(inner: Arc<Inner>) {
                         backoff.min(inner.options.retry_ceiling)
                     };
                     backoff = backoff.saturating_mul(2).min(inner.options.retry_ceiling);
+                    inner.record_backoff(delay);
                     delay
                 }
             }

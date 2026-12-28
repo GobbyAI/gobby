@@ -85,7 +85,7 @@ async fn nested_call(
     let bound_transcripts = TerminalTranscripts::default();
     let source: HubTranscriptsSource = Arc::new(move || transcripts.clone());
     bound_transcripts.bind(source);
-    let registry = ToolRegistry::new(vec![family(Arc::new(pool), ops, bound_transcripts)])
+    let registry = ToolRegistry::new(vec![family(Arc::new(pool), ops, bound_transcripts, None)])
         .expect("the terminal family registers");
     // Production gives every Native entry the gateway's rule pass (serve.rs `backend_table`);
     // a nested call never consults it, which `policy.runs()` below pins.

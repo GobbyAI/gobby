@@ -243,8 +243,11 @@ impl KeyResolver for Keys {
 struct Live;
 
 impl CapabilityLiveness for Live {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

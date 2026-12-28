@@ -15,31 +15,43 @@ use crate::{
     write::{
         policy::py_strip,
         projection,
-        store::{Restored, Scope},
+        store::{RestoreScope, Restored, Scope},
     },
 };
 
 use super::{Error, Result};
 
 pub(crate) async fn restore(state: Arc<OnceLock<MemoryStore>>, path: &Path) -> Result<usize> {
+    restore_with_scope(state, path, None).await
+}
+
+pub(crate) async fn restore_with_scope(
+    state: Arc<OnceLock<MemoryStore>>,
+    path: &Path,
+    scope: Option<RestoreScope>,
+) -> Result<usize> {
     let path = path.to_owned();
     // A dropped caller must not abandon reconciliation after the SQL commit.
-    tokio::spawn(async move {
-        let result = restore_owned(state, path).await;
-        if let Err(error) = &result {
-            log::warn!("Memory backup restore failed: {error}");
+    tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
+        let result = restore_owned(state, path, scope).await;
+        if result.is_err() {
+            tracing::warn!("Memory backup restore failed");
         }
         result
-    })
+    }))
     .await?
 }
 
-async fn restore_owned(state: Arc<OnceLock<MemoryStore>>, path: PathBuf) -> Result<usize> {
+async fn restore_owned(
+    state: Arc<OnceLock<MemoryStore>>,
+    path: PathBuf,
+    scope: Option<RestoreScope>,
+) -> Result<usize> {
     let store = state
         .get()
         .ok_or(StoreError::Projection("restore store unavailable"))?;
     let records = tokio::task::spawn_blocking(move || load(&path)).await??;
-    let (count, winners) = store.restore_records_with_outcomes(&records).await?;
+    let (count, winners) = store.restore_records_with_outcomes(&records, scope).await?;
 
     // Each projector can hold a memory lock session and a second pool connection.
     let concurrency = (store.pool().status().max_size / 2).clamp(1, 8);

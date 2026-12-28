@@ -84,9 +84,9 @@ async fn admitted_stop_projects_zero_count_and_agent_wait() {
 }
 
 #[tokio::test]
-async fn after_agent_reads_reconciled_task_wait_and_unavailable_count() {
+async fn stop_reads_reconciled_task_wait_and_unavailable_count() {
     let outcome = deliver(
-        HookEventType::AfterAgent,
+        HookEventType::Stop,
         "turn_end",
         Some(SESSION),
         Some(WaitFixture {

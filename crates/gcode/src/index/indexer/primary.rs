@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::Context as _;
-use postgres::Client;
+use postgres::{Client, GenericClient};
 
 use crate::config::Context;
 use crate::index::api;
@@ -39,6 +39,8 @@ pub(crate) enum RunScope {
     Filtered,
     /// Explicit files: each file is judged alone, never reconciled as a project.
     Explicit,
+    /// Managed explicit incremental files can retain a matching committed selector.
+    ManagedExplicitIncremental,
 }
 
 impl RunScope {
@@ -128,13 +130,15 @@ pub(crate) fn apply_primary(
     let project_id = ctx.project_id.as_str();
     let machine_id = ctx.machine_id.as_str();
     let root = ctx.project_root.as_path();
-    api::upsert_project_seed(
-        conn,
-        machine_id,
-        project_id,
-        root,
-        api::IndexWriteMode::Primary,
-    )?;
+    ctx.write_index(conn, |tx| {
+        api::upsert_project_seed(
+            tx,
+            machine_id,
+            project_id,
+            root,
+            api::IndexWriteMode::Primary,
+        )
+    })?;
     let Some(batch) = batch else {
         return apply_facts_only(conn, ctx, files);
     };
@@ -185,14 +189,16 @@ pub(crate) fn apply_primary(
             )
             .collect();
         for orphan in get_orphan_files(conn, machine_id, project_id, &present)? {
-            api::file_state::delete_file_state(
-                conn,
-                machine_id,
-                project_id,
-                &orphan,
-                root,
-                api::IndexWriteMode::Primary,
-            )?;
+            ctx.write_index(conn, |tx| {
+                api::file_state::delete_file_state(
+                    tx,
+                    machine_id,
+                    project_id,
+                    &orphan,
+                    root,
+                    api::IndexWriteMode::Primary,
+                )
+            })?;
         }
     }
 
@@ -265,55 +271,76 @@ pub(crate) fn apply_primary(
     }
     let mut adopted = Vec::new();
     for file in adopt {
-        if !api::file_state::adopt_file_state(
-            conn,
-            machine_id,
-            project_id,
-            &file.path,
-            &file.content_hash,
-            root,
-            api::IndexWriteMode::Primary,
-        )? {
-            anyhow::bail!(
-                "{} lost its adoptable facts under the project lock",
-                file.path
-            );
-        }
-        record_blob(conn, machine_id, project_id, file, &stored)?;
+        ctx.write_index(conn, |tx| {
+            if !api::file_state::adopt_file_state(
+                tx,
+                machine_id,
+                project_id,
+                &file.path,
+                &file.content_hash,
+                root,
+                api::IndexWriteMode::Primary,
+            )? {
+                anyhow::bail!(
+                    "{} lost its adoptable facts under the project lock",
+                    file.path
+                );
+            }
+            record_blob(tx, machine_id, project_id, file, &stored)
+        })?;
         adopted.push(file.path.clone());
         outcome.skipped_files += 1;
     }
+    let mut trigger_paths = outcome.indexed_file_paths.clone();
     for file in keep {
-        record_blob(conn, machine_id, project_id, file, &stored)?;
+        ctx.write_index(conn, |tx| {
+            record_blob(tx, machine_id, project_id, file, &stored)
+        })?;
         outcome.skipped_files += 1;
+        if scope == RunScope::ManagedExplicitIncremental {
+            trigger_paths.push(file.path.clone());
+        }
     }
 
     let post_started = Instant::now();
     outcome.scanned_files = batch.scanned_files;
     outcome.set_unsupported_file_types(batch.unsupported_file_types.clone());
     // A whole-project run also resolves rows an interrupted pass left on files it
-    // now skips as current; a narrower run resolves only what it wrote. Only this
-    // pass honors the deadline: the per-file apply above is shared with the hub and
-    // reconciles orphans over the whole present set, so it always runs to the end.
+    // now skips as current. A managed explicit retry also resolves pending rows
+    // on its retained files. This pass honors the deadline: the per-file apply
+    // above is shared with the hub and always runs to the end.
     if scope.reconciles_project() {
-        resolve_project_local_import_calls(conn, project_id, machine_id, deadline)?;
+        resolve_project_local_import_calls(
+            conn,
+            ctx.index_lease.as_ref(),
+            project_id,
+            machine_id,
+            deadline,
+        )?;
     } else {
         resolve_local_import_calls(
             conn,
+            ctx.index_lease.as_ref(),
             project_id,
             machine_id,
-            &outcome.indexed_file_paths,
+            &trigger_paths,
             deadline,
         )?;
     }
-    let mut trigger_paths = outcome.indexed_file_paths.clone();
     trigger_paths.extend(adopted.iter().cloned());
-    let owners = resolve_local_import_inheritance(conn, project_id, machine_id, &trigger_paths)?;
+    let owners = resolve_local_import_inheritance(
+        conn,
+        ctx.index_lease.as_ref(),
+        project_id,
+        machine_id,
+        &trigger_paths,
+    )?;
     outcome.record_promotion_owners(owners);
     outcome.durations.indexing_ms = started.elapsed().as_millis() as u64;
 
     let head_blobs = HeadBlobs::default();
     let target = IndexTarget {
+        lease: ctx.index_lease.as_ref(),
         project_id,
         root_path: root,
         mode: api::IndexWriteMode::Primary,
@@ -353,7 +380,14 @@ pub(crate) fn index_with_connection(
     options: &mut IndexOptions<'_>,
 ) -> anyhow::Result<IndexOutcome> {
     let started = Instant::now();
-    let scope = RunScope::of(request);
+    let scope = match RunScope::of(request) {
+        RunScope::Explicit
+            if ctx.is_managed_principal() && !request.full && !request.sync_projections =>
+        {
+            RunScope::ManagedExplicitIncremental
+        }
+        scope => scope,
+    };
     let mut scan = NodeScan::for_request(conn, request, ctx)?;
     let present = scan.file_hashes().to_vec();
     let plan = plan_primary(conn, ctx, scope, request.full, &present)?;
@@ -424,6 +458,8 @@ fn stale_paths(
     if scope == RunScope::Explicit {
         return Ok(present.iter().map(|file| file.path.clone()).collect());
     }
+    // A matching selector references committed facts through its foreign key.
+    // Only adoption of facts requires synced projections.
     let hashes: HashMap<String, String> = present
         .iter()
         .map(|file| (file.path.clone(), file.content_hash.clone()))
@@ -519,8 +555,8 @@ fn apply_file(
             git_blob,
             facts,
         } => {
-            let mut tx = conn
-                .transaction()
+            let mut tx = ctx
+                .index_transaction(conn)
                 .context("start indexed file transaction")?;
             let mut sink = PostgresCodeFactSink::new(
                 &mut tx,
@@ -556,8 +592,8 @@ fn apply_file(
             git_blob,
             chunks,
         } => {
-            let mut tx = conn
-                .transaction()
+            let mut tx = ctx
+                .index_transaction(conn)
                 .context("start content-only file transaction")?;
             let mut sink = PostgresCodeFactSink::new(
                 &mut tx,
@@ -589,27 +625,31 @@ fn apply_file(
         }
         FileFacts::Skipped => outcome.skipped_files += 1,
         FileFacts::Removed => {
-            api::file_state::delete_file_state(
-                conn,
-                machine_id,
-                project_id,
-                rel,
-                root,
-                api::IndexWriteMode::Primary,
-            )?;
+            ctx.write_index(conn, |tx| {
+                api::file_state::delete_file_state(
+                    tx,
+                    machine_id,
+                    project_id,
+                    rel,
+                    root,
+                    api::IndexWriteMode::Primary,
+                )
+            })?;
             outcome.skipped_files += 1;
         }
         // The file is present: its state stays and nothing is counted.
         FileFacts::Unhashed => {}
         FileFacts::Absent => {
-            api::file_state::delete_file_state(
-                conn,
-                machine_id,
-                project_id,
-                rel,
-                root,
-                api::IndexWriteMode::Primary,
-            )?;
+            ctx.write_index(conn, |tx| {
+                api::file_state::delete_file_state(
+                    tx,
+                    machine_id,
+                    project_id,
+                    rel,
+                    root,
+                    api::IndexWriteMode::Primary,
+                )
+            })?;
         }
     }
     Ok(())
@@ -618,7 +658,7 @@ fn apply_file(
 /// Records a file's Git blob when the stored selector differs. An unchanged selector is not
 /// written.
 fn record_blob(
-    conn: &mut Client,
+    conn: &mut impl GenericClient,
     machine_id: &str,
     project_id: &str,
     file: &FileHash,

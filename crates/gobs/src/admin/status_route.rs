@@ -5,8 +5,10 @@
 //! status reply, fetched for the verified caller through the internal caller (coordinator
 //! ruling cd29ae64). This handler computes `status`, `hook_runtime`, `postgres`,
 //! `status_collection` and `response_time_ms`, and takes `generation_endpoints` and the
-//! code index verification from their ports when bound. Every other reply key passes
-//! through unchanged, in Python's order.
+//! code index verification from their ports when bound. With the MCP port bound,
+//! `mcp_servers` lists the hub's external servers with their live connection state and
+//! keeps the reply's internal ones. Every other reply key passes through unchanged, in
+//! Python's order.
 //!
 //! With no usable reply the body is Python's empty status, and `status_collection` lists
 //! `python_backend` (ruling 3067013c): timed out when the reply missed the 2.25 s budget,
@@ -31,6 +33,7 @@
 //! - The hub reads and the Python call run concurrently under one 2.25 s deadline, each
 //!   hub statement bounded to 1.0 s.
 
+use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
@@ -44,10 +47,11 @@ use gobby_core::admission::{InternalCall, InternalCallError, OutboundRequest, Re
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 use tokio::time::{Instant, timeout, timeout_at};
+use uuid::Uuid;
 
 use super::{AdminState, Reach, STATUS, reply};
 use crate::hook_runtime;
-use crate::status::{CodeIndexVerification, GenerationEndpoints};
+use crate::status::{CodeIndexVerification, ExternalMcpStatus, GenerationEndpoints, McpConnection};
 
 const BUDGET: Duration = Duration::from_millis(2_250);
 const BUDGET_SECONDS: f64 = 2.25;
@@ -71,8 +75,14 @@ enum Miss {
     Failed(String),
 }
 
-/// A backend-down MCP row: name, enabled, transport and tool count.
-type McpRow = (String, bool, String, i64);
+/// One configured external MCP server.
+struct McpRow {
+    id: Uuid,
+    name: String,
+    enabled: bool,
+    transport: String,
+    tools: i64,
+}
 
 /// What the hub read found.
 struct Hub {
@@ -82,7 +92,7 @@ struct Hub {
     /// The hub's `shared_preload_libraries`, split as Python splits it, or `None` when the
     /// reader call failed.
     preload: Option<Vec<String>>,
-    /// The backend-down MCP rows, or `None` when that read failed.
+    /// The configured MCP rows, or `None` when that read failed.
     mcp: Option<Vec<McpRow>>,
 }
 
@@ -95,7 +105,7 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
     }
     let started = std::time::Instant::now();
     let deadline = Instant::now() + BUDGET;
-    let hook = hook_runtime::read(state.ctx.home());
+    let hook = hook_runtime::snapshot(&state.ctx);
     let internal = state.ctx.extension::<Arc<dyn InternalCall>>();
     let (python, hub) = join(
         python_reply(internal.as_deref().map(|call| &**call), parts, deadline),
@@ -118,7 +128,36 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
         }
     };
 
-    let verification = match state.ctx.extension::<Arc<dyn CodeIndexVerification>>() {
+    if let Some(port) = state.ctx.extension::<Arc<dyn ExternalMcpStatus>>() {
+        let rows = hub.as_ref().ok().and_then(|hub| hub.mcp.as_deref());
+        if rows.is_none() {
+            failed.insert("mcp_servers".to_owned(), json!("DatabaseError"));
+        }
+        let (mut servers, external_tools) =
+            mcp_servers(rows.unwrap_or_default(), Some(&port.connections()));
+        // Python's reply still knows its internal servers. Read in place: a removal reorders
+        // the reply.
+        if let Some(Value::Object(previous)) = body.get("mcp_servers") {
+            servers.extend(
+                previous
+                    .iter()
+                    .filter(|(_, row)| row["internal"] == Value::Bool(true))
+                    .map(|(name, row)| (name.clone(), row.clone())),
+            );
+        }
+        let internal_tools = body
+            .get("internal_tools_count")
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+        body.insert("mcp_servers".to_owned(), Value::Object(servers));
+        body.insert(
+            "mcp_tools_cached".to_owned(),
+            json!(internal_tools.saturating_add(external_tools)),
+        );
+    }
+
+    let verification_port = state.ctx.extension::<Arc<dyn CodeIndexVerification>>();
+    let verification = match &verification_port {
         Some(port) => port.verification().unwrap_or(Value::Null),
         None => body
             .get("postgres")
@@ -133,6 +172,20 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
     } else {
         Value::Null
     };
+    if verification_port.is_some() && verification["healthy"] == Value::Bool(false) {
+        let mut services = body
+            .remove("degraded_services")
+            .and_then(|value| match value {
+                Value::Array(services) => Some(services),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let service = json!("code_index_bm25");
+        if !services.contains(&service) {
+            services.push(service);
+        }
+        body.insert("degraded_services".to_owned(), Value::Array(services));
+    }
     let reply_postgres = body.get("postgres").and_then(Value::as_object);
     let dsn_host = reply_postgres
         .and_then(|postgres| postgres.get("dsn_host"))
@@ -325,7 +378,7 @@ async fn read_hub(pool: Option<&Pool>) -> Result<Hub, Miss> {
         .ok()
         .map(|row| split_preload(row.get::<_, Option<String>>(0).as_deref()));
     let mcp = bounded(client.query(
-        "SELECT s.name, COALESCE(s.enabled, false), s.transport,
+        "SELECT s.id, s.name, COALESCE(s.enabled, false), s.transport,
                 (SELECT count(*) FROM tools t WHERE t.mcp_server_id = s.id)
          FROM mcp_servers s ORDER BY s.name, s.id",
         &[],
@@ -334,7 +387,13 @@ async fn read_hub(pool: Option<&Pool>) -> Result<Hub, Miss> {
     .ok()
     .map(|rows| {
         rows.iter()
-            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .map(|row| McpRow {
+                id: row.get(0),
+                name: row.get(1),
+                enabled: row.get(2),
+                transport: row.get(3),
+                tools: row.get(4),
+            })
             .collect()
     });
     Ok(Hub {
@@ -435,19 +494,7 @@ fn defaults(state: &AdminState, started: std::time::Instant, mcp: &[McpRow]) -> 
         .get("test_mode")
         .and_then(Value::as_bool)
         == Some(true);
-    let mut servers = Map::new();
-    for (name, enabled, transport, tools) in mcp {
-        servers.insert(
-            name.clone(),
-            json!({
-                "connected": false, "status": "not_started", "enabled": enabled,
-                "transport": transport, "health": null, "consecutive_failures": 0,
-                "last_health_check": null, "response_time_ms": null, "last_error": null,
-                "tool_count": tools,
-            }),
-        );
-    }
-    let tools: i64 = mcp.iter().map(|(_, _, _, tools)| tools).sum();
+    let (servers, tools) = mcp_servers(mcp, None);
     let mut tasks = Map::new();
     for task_state in TASK_STATES {
         tasks.insert(task_state.to_owned(), json!(0));
@@ -501,6 +548,35 @@ fn defaults(state: &AdminState, started: std::time::Instant, mcp: &[McpRow]) -> 
         Value::Object(body) => body,
         _ => Map::new(),
     }
+}
+
+/// The `mcp_servers` rows and the sum of their tools. `connections` is `None` without the port.
+fn mcp_servers(
+    rows: &[McpRow],
+    connections: Option<&BTreeMap<Uuid, McpConnection>>,
+) -> (Map<String, Value>, i64) {
+    let mut servers = Map::new();
+    for row in rows {
+        let connection = connections.and_then(|live| live.get(&row.id)).copied();
+        let (status, health) = match (connections, connection) {
+            (None, _) => ("not_started", None),
+            _ if !row.enabled => ("disabled", None),
+            (_, None) => ("pending", Some("unknown")),
+            (_, Some(live)) => (live.state(), Some(live.health())),
+        };
+        let live = connection.filter(|_| row.enabled).unwrap_or_default();
+        servers.insert(
+            row.name.clone(),
+            json!({
+                "connected": live.connected, "status": status, "enabled": row.enabled,
+                "transport": row.transport, "health": health,
+                "consecutive_failures": live.failed_connects,
+                "last_health_check": null, "response_time_ms": null, "last_error": null,
+                "tool_count": row.tools,
+            }),
+        );
+    }
+    (servers, rows.iter().map(|row| row.tools).sum())
 }
 
 /// Python's truthiness of a JSON value.

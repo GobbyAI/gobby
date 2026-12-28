@@ -19,6 +19,7 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::effects::EffectFailure;
+use crate::release::{release_clone, release_session_worktrees};
 use crate::runs::completion::ComposedResult;
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
@@ -488,10 +489,30 @@ pub(crate) async fn end_admitted_run(
     composed: Option<&ComposedResult>,
     admitted: Option<&Admitted>,
 ) -> Result<(EndedRun, StoredEnding), StopFailure> {
-    end_bound_run(pool, sessions, request, stopped, composed, admitted, None).await
+    end_bound_run(
+        pool,
+        sessions,
+        request,
+        stopped,
+        composed,
+        admitted,
+        EndBinding::Run,
+    )
+    .await
 }
 
-/// [`end_admitted_run`], which with `expected` also leaves the run as it is once its terminal
+/// The sweep owns checkout release when it ends a run directly. Other callers
+/// handle their releases through session cleanup.
+pub(crate) enum EndBinding<'a> {
+    Run,
+    Terminal(&'a TerminalIncarnation),
+    Sweep {
+        machine_id: Uuid,
+        terminal: Option<&'a TerminalIncarnation>,
+    },
+}
+
+/// [`end_admitted_run`], which with a terminal binding also leaves the run as it is once its terminal
 /// row is gone or holds another attempt than the one admitted.
 pub(crate) async fn end_bound_run(
     pool: &Pool,
@@ -500,12 +521,12 @@ pub(crate) async fn end_bound_run(
     stopped: &StoppedTerminal,
     composed: Option<&ComposedResult>,
     admitted: Option<&Admitted>,
-    expected: Option<&TerminalIncarnation>,
+    binding: EndBinding<'_>,
 ) -> Result<(EndedRun, StoredEnding), StopFailure> {
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
     let (status, ended_here, stored) = pool
         .fenced_transaction(None, async |tx| {
-            end_run(tx, sessions, request, &error, composed, admitted, expected).await
+            end_run(tx, sessions, request, &error, composed, admitted, binding).await
         })
         .await
         .map_err(StopFailure::Ending)?
@@ -527,13 +548,13 @@ async fn end_run(
     error: &str,
     composed: Option<&ComposedResult>,
     admitted: Option<&Admitted>,
-    expected: Option<&TerminalIncarnation>,
+    binding: EndBinding<'_>,
 ) -> Result<Option<(RunStatus, bool, StoredEnding)>, RunReadError> {
     let intent = &request.intent;
     let Some(row) = tx
         .query_opt(
             "SELECT status, terminal_id, result, error, terminal_reason, task_id, child_session_id,
-                    started_at, termination_requested_at
+                    started_at, termination_requested_at, clone_id
              FROM agent_runs WHERE id = $1 FOR UPDATE",
             &[&intent.run_id],
         )
@@ -571,6 +592,11 @@ async fn end_run(
         Some(terminal_id) => get_for_update(tx, terminal_id).await?,
         None => None,
     };
+    let expected = match binding {
+        EndBinding::Run => None,
+        EndBinding::Terminal(terminal) => Some(terminal),
+        EndBinding::Sweep { terminal, .. } => terminal,
+    };
     if let Some(expected) = expected
         && locked.as_ref().is_none_or(|terminal| {
             terminal.id != expected.terminal_id
@@ -603,6 +629,14 @@ async fn end_run(
         composed,
     };
     store_ending(tx, sessions, &ending).await?;
+    if let EndBinding::Sweep { machine_id, .. } = binding
+        && let Some(session_id) = stored.child_session_id
+    {
+        release_session_worktrees(tx, machine_id, intent.run_id, session_id).await?;
+        if let Some(clone_id) = row.get("clone_id") {
+            release_clone(tx, machine_id, intent.run_id, clone_id, session_id).await?;
+        }
+    }
     // A cancelled run keeps its stored error.
     let stored = StoredEnding {
         error: if cancelled {

@@ -10,6 +10,7 @@ use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::telemetry::{Sample, SampleValue, Telemetry};
+use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::adapters::select;
 use gobby_ingress::envelope::Envelope;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
@@ -19,6 +20,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use super::super::failures::answered;
 use super::super::replay_evidence::DeliveryCaller;
 use super::super::session_codex_observations;
 use super::{CodexReads, Translator};
@@ -54,6 +56,50 @@ fn translator(source: &str, hook_type: &str, telemetry: &'static Telemetry) -> T
         caller: DeliveryCaller::default(),
         telemetry,
     }
+}
+
+/// Every error that a tool decision's answer can end in stops the tool: the hook client denies on
+/// `Unavailable`, and on the others it may let the tool run.
+#[tokio::test]
+async fn a_decision_whose_answer_fails_is_unavailable() -> anyhow::Result<()> {
+    let pool = Pool::build(
+        "postgresql://nobody@127.0.0.1:1/none",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-hook-answer-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let translator = translator("claude", "pre-tool-use", isolated());
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(60);
+    for raised in [
+        AdapterExecutionError::EvaluationTimedOut {
+            message: "late".to_owned(),
+        },
+        AdapterExecutionError::Failed {
+            message: "late".to_owned(),
+        },
+        AdapterExecutionError::InvalidRequest {
+            message: "late".to_owned(),
+        },
+    ] {
+        let name = raised.to_string();
+        let answer = pool
+            .capture_fence()
+            .with_cutoff(cutoff, Duration::from_secs(1))
+            .scope(answered(
+                &translator,
+                HookResponse::default(),
+                true,
+                async { Err(raised) },
+            ))
+            .await;
+        assert!(
+            matches!(answer, Err(AdapterExecutionError::Unavailable { .. })),
+            "{name}: {answer:?}"
+        );
+    }
+    Ok(())
 }
 
 /// A telemetry instance of the test's own, so no other test's counts reach it.
@@ -324,13 +370,58 @@ fn droid_paged_context_counts_its_paging() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A kind with no carried queue refuses the overflow before any page (degradation.py:196-199):
-/// the denial stands without its context, and nothing is counted as paged.
+/// Without a readable carried queue, overflow stays an error and a denial still denies.
 #[test]
 fn queueless_overflow_counts_no_paging() -> anyhow::Result<()> {
-    assert_eq!(
-        paged_render("claude", "pre-tool-use", two_pages(HookDecision::Deny))?,
-        (false, Vec::new())
+    let database = carrier_database()?;
+    connect_readwrite_without_grant(database.url())?
+        .batch_execute("ALTER TABLE session_variables RENAME TO fixture_unreadable_variables")?;
+    let telemetry = isolated();
+    let translator = Arc::new(translator("claude", "pre-tool-use", telemetry));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let pool = Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-hook-paging-test".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?;
+            for carrier in [None, Some((Uuid::new_v4(), &pool))] {
+                let overlong = translator
+                    .render_decision(two_pages(HookDecision::Allow), carrier)
+                    .await;
+                assert!(
+                    overlong.is_err_and(|error| error.to_string().contains("queue unavailable"))
+                );
+                let denial = translator
+                    .render_decision(two_pages(HookDecision::Deny), carrier)
+                    .await?;
+                assert!(!denial.context_shown);
+                assert_eq!(
+                    denial.response["hookSpecificOutput"]["permissionDecision"],
+                    "deny"
+                );
+                assert!(denial.queue.session_variables.is_none());
+            }
+            let mut short = two_pages(HookDecision::Allow);
+            short.context = Some("short context".into());
+            let short = translator.render_decision(short, None).await?;
+            assert_eq!(
+                short.response["hookSpecificOutput"]["additionalContext"],
+                "short context"
+            );
+            assert!(short.queue.session_variables.is_none());
+            anyhow::Ok(())
+        })?;
+    assert!(
+        !telemetry
+            .snapshot()
+            .iter()
+            .any(|sample| { sample.labels.contains(&("kind", "context_paged".into())) })
     );
     Ok(())
 }

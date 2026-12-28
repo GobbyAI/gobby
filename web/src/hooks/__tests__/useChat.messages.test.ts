@@ -267,7 +267,7 @@ describe("useChat message and conversation state", () => {
 
       act(() => {
         reconnectWs.simulateClose();
-        vi.advanceTimersByTime(2000);
+        vi.advanceTimersByTime(4_000);
       });
       act(() => mockWs.instances[2].simulateOpen());
 
@@ -931,6 +931,7 @@ describe("useChat message and conversation state", () => {
         chat_mode: "accept_edits",
         status: "active",
         session_type: "web_chat",
+        cwd: "/fixture/private/continued-session",
       });
     });
 
@@ -945,6 +946,11 @@ describe("useChat message and conversation state", () => {
     });
 
     expect(modeChanged).toHaveBeenCalledWith("normal");
+    const debugCalls: unknown[][] = context.consoleSpy.debug.mock.calls;
+    const continuationLogs = debugCalls.filter(
+      ([label]) => label === "Session continued:",
+    );
+    expect(continuationLogs.map((args) => args.length)).toEqual([1]);
   });
 
   it("ignores session_continued for a different active continuation", async () => {

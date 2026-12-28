@@ -9,6 +9,7 @@ import {
   saveDbSessionId,
 } from "./conversationPersistence";
 import { isRestorableSessionRecord } from "./sessionRecords";
+import { cancelStreamExpiry } from "./transportLifecycle";
 
 type UseChatLifecycleParams = Record<string, any>;
 
@@ -22,7 +23,8 @@ export function useChatLifecycle(params: UseChatLifecycleParams) {
     dbSessionIdRef,
     initialViewingSessionIdRef,
     lastSeqRef,
-    reconnectTimeoutRef,
+    backoff,
+    streamExpiryRef,
     setIsConnected,
     setIsReconnecting,
     setIsLoadingMessages,
@@ -132,10 +134,7 @@ export function useChatLifecycle(params: UseChatLifecycleParams) {
       if (document.visibilityState !== "visible") return;
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
         // WS dropped while backgrounded — reconnect immediately
-        if (reconnectTimeoutRef.current) {
-          clearTimeout(reconnectTimeoutRef.current);
-          reconnectTimeoutRef.current = null;
-        }
+        backoff.cancelReconnect();
         connect();
       } else if (conversationIdRef.current) {
         // Still connected — send immediate heartbeat to reset idle timer
@@ -168,10 +167,8 @@ export function useChatLifecycle(params: UseChatLifecycleParams) {
       cancelled = true;
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       clearInterval(heartbeatInterval);
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-        reconnectTimeoutRef.current = null;
-      }
+      backoff.reset();
+      cancelStreamExpiry(streamExpiryRef);
       const ws = wsRef.current;
       if (ws) {
         ws.onopen = null;
@@ -182,5 +179,11 @@ export function useChatLifecycle(params: UseChatLifecycleParams) {
         ws.close();
       }
     };
-  }, [applyMainSessionMeta, bindActiveSession, connect, connectionEnabled]);
+  }, [
+    applyMainSessionMeta,
+    backoff,
+    bindActiveSession,
+    connect,
+    connectionEnabled,
+  ]);
 }

@@ -781,6 +781,7 @@ mod serial_db {
         write_base_symbol(&mut conn, &project_id, "hash-b");
         let owners = resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/base.py".to_string()],
@@ -805,6 +806,7 @@ mod serial_db {
         write_derived_pending(&mut conn, &project_id, "hash-d");
         resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/derived.py".to_string()],
@@ -851,6 +853,7 @@ mod serial_db {
         );
         let owners = resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["pkg/__init__.py".to_string()],
@@ -890,9 +893,13 @@ mod serial_db {
                 source: b"pub trait Store {}\n",
             },
         );
-        let repair =
-            resolve_project_local_import_inheritance(&mut conn, &project_id, &local_machine_id())
-                .expect("promote rust reexport via repair");
+        let repair = resolve_project_local_import_inheritance(
+            &mut conn,
+            None,
+            &project_id,
+            &local_machine_id(),
+        )
+        .expect("promote rust reexport via repair");
         assert_eq!(repair.owners, vec!["src/store/client.rs".to_string()]);
         assert_eq!(repair.pending, 1);
         assert_eq!(repair.resolved, 1);
@@ -950,6 +957,7 @@ mod serial_db {
         );
         resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["pkg/__init__.py".to_string()],
@@ -997,6 +1005,7 @@ mod serial_db {
         );
         resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["pkg/api.py".to_string()],
@@ -1059,6 +1068,7 @@ mod serial_db {
         );
         resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["pkg/__init__.py".to_string()],
@@ -1086,6 +1096,7 @@ mod serial_db {
 
         let resolved = resolve_local_import_calls(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/app.rs".to_string()],
@@ -1116,6 +1127,7 @@ mod serial_db {
 
         let resolved = resolve_local_import_calls(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/app.rs".to_string()],
@@ -1147,6 +1159,7 @@ mod serial_db {
 
         let resolved = resolve_local_import_calls(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/app.rs".to_string()],
@@ -1206,6 +1219,7 @@ mod serial_db {
         let started = std::time::Instant::now();
         let resolved = resolve_local_import_calls(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &paths,
@@ -1220,9 +1234,15 @@ mod serial_db {
         );
 
         // A later run without a deadline finishes the rows the cut left behind.
-        let resolved =
-            resolve_local_import_calls(&mut conn, &project_id, &local_machine_id(), &paths, None)
-                .expect("resolve the remainder");
+        let resolved = resolve_local_import_calls(
+            &mut conn,
+            None,
+            &project_id,
+            &local_machine_id(),
+            &paths,
+            None,
+        )
+        .expect("resolve the remainder");
         assert_eq!(
             resolved, 2,
             "type member and helper resolve; missing does not"
@@ -1251,9 +1271,14 @@ mod serial_db {
         write_foo_symbols(&mut conn, &project_id, symbols);
         write_named_local_import_calls(&mut conn, &project_id, &names);
 
-        let repair =
-            resolve_project_local_import_calls(&mut conn, &project_id, &local_machine_id(), None)
-                .expect("resolve the shared candidate set");
+        let repair = resolve_project_local_import_calls(
+            &mut conn,
+            None,
+            &project_id,
+            &local_machine_id(),
+            None,
+        )
+        .expect("resolve the shared candidate set");
         assert_eq!(repair.resolved, 200);
         assert_eq!(
             repair.lookups, 1,
@@ -1331,9 +1356,14 @@ mod serial_db {
         };
         write_facts(&mut conn, &project_id, rel, "rust", hash, parse);
 
-        let repair =
-            resolve_project_local_import_calls(&mut conn, &project_id, &local_machine_id(), None)
-                .expect("resolve many candidate sets");
+        let repair = resolve_project_local_import_calls(
+            &mut conn,
+            None,
+            &project_id,
+            &local_machine_id(),
+            None,
+        )
+        .expect("resolve many candidate sets");
         assert_eq!(repair.resolved, 200);
         assert_eq!(
             repair.lookups, 1,
@@ -1392,9 +1422,14 @@ mod serial_db {
         let names = ["helper", "deep", "dup", "missing"].map(str::to_string);
         write_named_local_import_calls(&mut conn, &project_id, &names);
 
-        let repair =
-            resolve_project_local_import_calls(&mut conn, &project_id, &local_machine_id(), None)
-                .expect("resolve the mixed candidate set");
+        let repair = resolve_project_local_import_calls(
+            &mut conn,
+            None,
+            &project_id,
+            &local_machine_id(),
+            None,
+        )
+        .expect("resolve the mixed candidate set");
         assert_eq!(
             repair.resolved, 2,
             "helper exactly and deep by module prefix"
@@ -1439,6 +1474,7 @@ mod serial_db {
         let mut seen = Vec::new();
         let repair = resolve_pending_in_chunks(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             pending,
@@ -1479,6 +1515,7 @@ mod serial_db {
         let mut checks = 0;
         let repair = resolve_pending_in_chunks(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             pending,
@@ -1493,9 +1530,14 @@ mod serial_db {
         assert_eq!(repair.pending, 2);
         assert_eq!(pending_local_import_count(&mut conn, &project_id), 3);
 
-        let repair =
-            resolve_project_local_import_calls(&mut conn, &project_id, &local_machine_id(), None)
-                .expect("resolve the remainder");
+        let repair = resolve_project_local_import_calls(
+            &mut conn,
+            None,
+            &project_id,
+            &local_machine_id(),
+            None,
+        )
+        .expect("resolve the remainder");
         assert_eq!(repair.resolved, 3);
         assert_eq!(pending_local_import_count(&mut conn, &project_id), 0);
     }
@@ -1514,9 +1556,14 @@ mod serial_db {
         write_named_local_import_calls(&mut conn, &project_id, &names);
         mark_owner_fully_synced(&mut conn, &project_id, "src/app.rs", "hash-app");
 
-        let repair =
-            resolve_project_local_import_calls(&mut conn, &project_id, &local_machine_id(), None)
-                .expect("drain");
+        let repair = resolve_project_local_import_calls(
+            &mut conn,
+            None,
+            &project_id,
+            &local_machine_id(),
+            None,
+        )
+        .expect("drain");
         assert_eq!(repair.resolved, 1);
         let project_uuid = db::id_param(&project_id).expect("uuid");
         let row = conn
@@ -1604,6 +1651,7 @@ mod serial_db {
         write_type_symbol(&mut conn, &project_id);
         let owners = resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/type.rs".to_string()],
@@ -1629,6 +1677,7 @@ mod serial_db {
         write_derived_pending(&mut conn, &project_id, "hash-d");
         let owners = resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/derived.py".to_string()],
@@ -1652,6 +1701,7 @@ mod serial_db {
         write_impl_pending(&mut conn, &project_id);
         resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/impls.rs".to_string()],
@@ -1677,6 +1727,7 @@ mod serial_db {
         write_type_symbol(&mut conn, &project_id);
         resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/type.rs".to_string()],
@@ -1702,6 +1753,7 @@ mod serial_db {
         write_base_symbol(&mut conn, &project_id, "hash-b");
         resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/base.py".to_string()],
@@ -1737,6 +1789,7 @@ mod serial_db {
         write_base_symbol(&mut conn, &project_id, "hash-new");
         resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/base.py".to_string()],
@@ -1788,6 +1841,7 @@ mod serial_db {
         );
         let owners = resolve_local_import_inheritance(
             &mut conn,
+            None,
             &project_id,
             &local_machine_id(),
             &["src/base.py".to_string()],
@@ -2409,6 +2463,7 @@ mod serial_db {
             code_vectors: CodeVectorSettings::default(),
             machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing: gobby_core::config::IndexingConfig::default(),
             daemon_url: None,
             grant_ai: None,
@@ -2663,6 +2718,7 @@ mod serial_db {
             code_vectors: CodeVectorSettings::default(),
             machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing: gobby_core::config::IndexingConfig::default(),
             daemon_url: None,
             grant_ai: None,
@@ -2737,6 +2793,7 @@ mod serial_db {
             code_vectors: CodeVectorSettings::default(),
             machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing: gobby_core::config::IndexingConfig::default(),
             daemon_url: None,
             grant_ai: None,

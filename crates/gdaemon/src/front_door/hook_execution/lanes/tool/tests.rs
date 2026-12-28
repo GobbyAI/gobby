@@ -18,13 +18,14 @@ use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::event::{
-    HookDecision, HookEventType, SessionSource, TurnDisposition, WaitKind, WaitResolution,
+    HookDecision, HookEventType, HookResponse, SessionSource, TurnDisposition, WaitKind,
+    WaitResolution,
 };
 use gobby_workflows::seams::memory::ScriptedCheckout;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
-use super::super::super::failures::failed_pass;
+use super::super::super::failures;
 #[cfg(unix)]
 use super::super::tool_attribution::LaneShellLedger;
 use super::super::{TurnComposer, composer_without_worker};
@@ -41,7 +42,11 @@ use crate::hook_handlers::shell_receipts::{
 };
 use crate::hook_handlers::tool::{BeforeToolAdmission, BeforeToolPorts, BeforeToolTurn};
 
+#[cfg(unix)]
+mod checkout_waits;
 mod owner_failures;
+#[cfg(unix)]
+mod shell_cutoff;
 
 const HUB: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0001);
 const NODE: Uuid = Uuid::from_u128(0x81f6_1a00_0000_4000_8000_0000_0000_0002);
@@ -188,6 +193,17 @@ fn tool_event(kind: HookEventType, data: Value) -> HookEvent {
         metadata: Map::new(),
         lifecycle: Default::default(),
     }
+}
+
+/// The door's answer to `error` with time left in the delivery.
+async fn failed_pass(
+    pool: &Pool,
+    event: &HookEvent,
+    session: Option<Uuid>,
+    error: DriverError,
+) -> anyhow::Result<HookResponse> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    Ok(failures::failed_pass(pool, event, session, deadline, error).await?)
 }
 
 #[test]
@@ -378,7 +394,7 @@ fn task_binding_start_on_another_execution_machine_is_a_handler_error() -> anyho
             .task_binding(owner(), &before, true)
             .await
         {
-            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+            Err(BeforeToolOwnershipError::Handler(HandlerError::SeamUnavailable { message })) => {
                 assert_eq!(message, SNAPSHOT_UNAVAILABLE);
             }
             other => anyhow::bail!("expected the snapshot handler error, got {other:?}"),
@@ -416,7 +432,9 @@ fn task_binding_start_refuses_a_session_that_no_longer_matches_its_admission() -
                 .task_binding(owner(), &before, true)
                 .await
             {
-                Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+                Err(BeforeToolOwnershipError::Handler(HandlerError::SeamUnavailable {
+                    message,
+                })) => {
                     assert_eq!(message, SNAPSHOT_UNAVAILABLE, "{change}");
                 }
                 other => anyhow::bail!("{change}: expected the handler error, got {other:?}"),
@@ -475,7 +493,13 @@ fn store_failure_warns_once(kind: HookEventType, start: bool) -> anyhow::Result<
         drop(guard);
 
         match answer {
-            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+            // Only a call whose binding could not start is refused.
+            Err(BeforeToolOwnershipError::Handler(HandlerError::SeamUnavailable { message }))
+                if start =>
+            {
+                assert_eq!(message, STORE_UNAVAILABLE);
+            }
+            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) if !start => {
                 assert_eq!(message, STORE_UNAVAILABLE);
             }
             other => anyhow::bail!("expected the store handler error, got {other:?}"),
@@ -601,7 +625,11 @@ fn unexpected<'a, T: 'a>() -> BoxFut<'a, anyhow::Result<T>> {
 }
 
 impl TurnComposer for RecordedTurns {
-    fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+    fn submitted<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         unexpected()
     }
 
@@ -613,7 +641,11 @@ impl TurnComposer for RecordedTurns {
         unexpected()
     }
 
-    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>> {
+    fn clear_submit<'a>(
+        &'a self,
+        _: WakeBinding<'a>,
+        _: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>> {
         unexpected()
     }
 
@@ -697,19 +729,20 @@ async fn with_tools<T>(
         turns,
         binding,
         execution_id,
-        Instant::now() + Duration::from_secs(30),
+        (Instant::now() + Duration::from_secs(30), None),
         NoLedger,
         case,
     )
     .await
 }
 
+/// Run `case` over the tool ports, with the delivery's deadline and its shell settlement cutoff.
 async fn with_tools_at<T, L: ShellWriteLedger>(
     pool: &Arc<Pool>,
     turns: &dyn TurnComposer,
     binding: Option<WakeBinding<'_>>,
     execution_id: Option<&str>,
-    deadline: Instant,
+    (deadline, cutoff): (Instant, Option<Instant>),
     ledger: L,
     case: impl AsyncFnOnce(&NativeTools<'_, ScriptedCheckout, L>) -> T,
 ) -> T {
@@ -733,7 +766,8 @@ async fn with_tools_at<T, L: ShellWriteLedger>(
         deadline,
     );
     let services = services(pool, HUB);
-    let receipts = ShellReceiptOwner::new(Arc::clone(pool), ledger, owner().scope, HUB);
+    let receipts =
+        ShellReceiptOwner::new(Arc::clone(pool), ledger, owner().scope, HUB).with_cutoff(cutoff);
     let tools = NativeTools {
         pool,
         turns,
@@ -1044,24 +1078,21 @@ impl ShellWait {
         Ok(())
     }
 
-    fn waiting_lock(self) -> (&'static str, &'static str) {
+    /// The lock type, mode and statement a backend waits with. `None`: the hook tries the lock
+    /// again and again, and no backend waits.
+    fn waits_with(self) -> Option<(&'static str, &'static str, &'static str)> {
         match self {
-            Self::Registration => ("transactionid", "ShareLock"),
-            Self::Checkout | Self::Defer | Self::Adoption | Self::Binding => {
-                ("advisory", "ExclusiveLock")
-            }
-        }
-    }
-
-    fn statement(self) -> &'static str {
-        match self {
-            Self::Checkout => "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-            Self::Registration => {
-                "SELECT EXISTS (%FROM worktrees%FROM project_checkouts%FOR SHARE%FROM clones%"
-            }
-            Self::Defer | Self::Adoption | Self::Binding => {
-                "SELECT pg_advisory_xact_lock(hashtext($1))"
-            }
+            Self::Checkout => None,
+            Self::Registration => Some((
+                "transactionid",
+                "ShareLock",
+                "SELECT EXISTS (%FROM worktrees%FROM project_checkouts%FOR SHARE%FROM clones%",
+            )),
+            Self::Defer | Self::Adoption | Self::Binding => Some((
+                "advisory",
+                "ExclusiveLock",
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+            )),
         }
     }
 
@@ -1081,7 +1112,7 @@ impl ShellWait {
             &turns,
             Some(owner()),
             Some(SHELL_CALL),
-            deadline,
+            (deadline, None),
             LaneShellLedger,
             async |tools| {
                 let session = SESSION.to_string();
@@ -1124,7 +1155,19 @@ async fn shell_lock_witness(
         .query_one("SELECT pg_backend_pid()", &[])
         .await?
         .get(0);
-    let (lock_type, mode) = phase.waiting_lock();
+    let Some((lock_type, mode, statement)) = phase.waits_with() else {
+        tokio::time::sleep(SHELL_TEST_CUTOFF / 2).await;
+        let waiting: bool = holder
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+                &[&holder_pid],
+            )
+            .await?
+            .get(0);
+        anyhow::ensure!(!waiting, "a backend waits for the held checkout");
+        return Ok(());
+    };
     let blocked_pid: i32 = loop {
         anyhow::ensure!(
             Instant::now() < deadline,
@@ -1153,7 +1196,7 @@ async fn shell_lock_witness(
         .query_opt(
             "SELECT query LIKE $2 FROM pg_stat_activity
          WHERE pid = $1 AND datname = current_database()",
-            &[&blocked_pid, &phase.statement()],
+            &[&blocked_pid, &statement],
         )
         .await?;
     anyhow::ensure!(
@@ -1207,6 +1250,7 @@ fn shell_wait_respects_cutoff(phase: ShellWait) -> anyhow::Result<()> {
         let mut contender =
             tokio::spawn(async move { phase.invoke(&pool_for_call, deadline).await });
         let witness = shell_lock_witness(&holder, phase, deadline).await;
+        let early = contender.is_finished();
         // Taking a timeout on the join handle leaves the actual hook and its transaction alive.
         let observed = tokio::time::timeout_at(
             (deadline + Duration::from_millis(500)).into(),
@@ -1231,6 +1275,7 @@ fn shell_wait_respects_cutoff(phase: ShellWait) -> anyhow::Result<()> {
         };
         released?;
         witness?;
+        assert!(!early, "the hook ended before its cutoff: {outcome:?}");
         assert!(
             matches!(&outcome, Ok(Err(HandlerError::SeamUnavailable { message })) if message == "Scoped tool hook owner unavailable"),
             "the witnessed shell operation must return unavailable while its lock remains held: {outcome:?}"

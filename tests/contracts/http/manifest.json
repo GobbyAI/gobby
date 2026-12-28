@@ -63,6 +63,10 @@
       "parity": "proxy",
       "origin": "python"
     },
+    "feedback": {
+      "parity": "proxy",
+      "origin": "python"
+    },
     "voice": {
       "parity": "native",
       "origin": "python"
@@ -131,6 +135,10 @@
       "parity": "proxy",
       "origin": "python"
     },
+    "nodehub": {
+      "parity": "proxy",
+      "origin": "python"
+    },
     "sessions": {
       "parity": "native",
       "origin": "python"
@@ -160,10 +168,14 @@
       "origin": "python"
     },
     "pipelines": {
-      "parity": "proxy",
+      "parity": "native",
       "origin": "python"
     },
     "skills": {
+      "parity": "native",
+      "origin": "python"
+    },
+    "attention": {
       "parity": "native",
       "origin": "python"
     }

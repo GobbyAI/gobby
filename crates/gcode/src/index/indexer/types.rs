@@ -32,13 +32,22 @@ pub struct IndexOptions<'a> {
     /// When set, the run stops starting new overlay files and new local-import
     /// lookups once this passes, leaving the rest stale or pending for a later run.
     pub deadline: Option<std::time::Instant>,
+    /// Checkout-relative paths found stale by a whole-overlay scan.
+    pub(crate) overlay_stale_paths: &'a [String],
+    /// Maximum combined routing and provider paths when a read broadens preparation.
+    pub(crate) overlay_preparation_budget: Option<usize>,
 }
 
 impl<'a> IndexOptions<'a> {
+    pub(super) fn deadline_reached(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    }
+
     pub fn with_progress(progress: &'a mut dyn IndexProgressSink) -> Self {
         Self {
             progress: Some(progress),
-            deadline: None,
+            ..Self::default()
         }
     }
 }
@@ -129,6 +138,8 @@ pub struct IndexOutcome {
     /// they still hold the lock; the list is in-process routing, not part of the printed outcome.
     #[serde(skip)]
     pub deselected_paths: Vec<String>,
+    #[serde(skip)]
+    pub(crate) overlay_preparation_deferred: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +160,7 @@ pub struct OverlayIndexMetadata {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct IndexTarget<'a> {
+    pub lease: Option<&'a crate::db::IndexLease>,
     pub machine_id: &'a str,
     pub project_id: &'a str,
     pub root_path: &'a Path,
@@ -162,6 +174,11 @@ impl IndexOutcome {
             project_id: project_id.to_string(),
             ..Self::default()
         }
+    }
+
+    pub(super) fn defer_overlay_preparation(mut self) -> Self {
+        self.overlay_preparation_deferred = true;
+        self
     }
 
     pub(super) fn add_counts(&mut self, counts: FileIndexCounts) {

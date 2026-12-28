@@ -838,6 +838,7 @@ fn seen(calls: &StdMutex<Vec<Uuid>>) -> Vec<Uuid> {
 #[tokio::test]
 async fn focus_loss_tells_the_observer_once_the_last_viewer_unfocuses() -> anyhow::Result<()> {
     let (registry, _events) = Registry::new(32);
+    let mut changes = registry.subscribe_focus();
     let (observer, calls) = recording_observer();
     registry.set_focus_observer(observer);
     let terminal = Uuid::new_v4();
@@ -850,6 +851,12 @@ async fn focus_loss_tells_the_observer_once_the_last_viewer_unfocuses() -> anyho
         .await?;
     registry.set_focus(web, web_req, true).await?;
     registry.set_focus(gclient, gclient_req, true).await?;
+    let gained = changes.try_recv()?;
+    assert!(gained.focused);
+    assert_eq!(gained.terminal_id, terminal);
+    let snapshot = registry.focus_snapshot().await;
+    assert_eq!(snapshot.sequence, gained.sequence);
+    assert_eq!(snapshot.terminals, [terminal]);
 
     registry.set_focus(web, web_req, false).await?;
     assert!(seen(&calls).is_empty(), "gclient still holds focus");
@@ -861,9 +868,18 @@ async fn focus_loss_tells_the_observer_once_the_last_viewer_unfocuses() -> anyho
         seen(&calls).is_empty(),
         "a stale attachment changes nothing"
     );
+    assert!(matches!(
+        changes.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 
     registry.set_focus(gclient, gclient_req, false).await?;
     assert_eq!(seen(&calls), [terminal]);
+    let lost = changes.try_recv()?;
+    assert!(!lost.focused);
+    assert_eq!(lost.terminal_id, terminal);
+    assert_eq!(lost.sequence, gained.sequence + 1);
+    assert!(registry.focus_snapshot().await.terminals.is_empty());
     Ok(())
 }
 

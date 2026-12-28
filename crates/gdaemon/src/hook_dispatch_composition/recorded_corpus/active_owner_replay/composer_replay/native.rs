@@ -22,7 +22,9 @@ use crate::{
             start_authority::NativeStartAuthority,
             stop_ports::{NativeStop, StopBinding, StopRuntime},
             tool_ports::NativeTools,
-            worker_compact::{CompactContinuation, PostCompactTerminal, StartRuntime},
+            worker_compact::{
+                CatalogModels, CompactContinuation, PostCompactTerminal, StartRuntime,
+            },
             worktree_ports::NativeWorktrees,
         },
         session_end::SessionEndBinding,
@@ -167,12 +169,13 @@ impl ReplayNative<'_> {
         };
         let status: StatusSink = Arc::new(|_| {});
         let continuation = CompactContinuation {
+            pool,
             worker: self.composition.worker,
             deadline: self.deadline.into(),
         };
         let runtime = StartRuntime {
             continuation: &continuation,
-            resolve_model: &|_, _| None,
+            models: CatalogModels(pool),
         };
         let folders = TranscriptFolders::new(self.checkout, None);
         let marks = HookStartupRegistration::new(pool, rows);
@@ -237,6 +240,7 @@ impl ReplayNative<'_> {
                 status: status.clone(),
                 processor: Arc::clone(self.processor),
                 terminal: terminal_host.clone(),
+                attached_speech: None,
                 resume_wake: terminal_host,
             }),
             binding: binding.map(|binding| StopBinding {

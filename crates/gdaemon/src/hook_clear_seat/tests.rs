@@ -438,8 +438,8 @@ async fn windows_clear_seat_refuses_before_reading_rollout() -> anyhow::Result<(
     let pool = Pool::build(
         "postgresql://127.0.0.1:9/unused",
         PoolSettings {
-            max_size: 1,
-            application_name: "windows-clear-seat-refusal-test".to_owned(),
+            max_size: 2,
+            application_name: "gobby-gdaemon-windows-clear-seat-refusal-test".to_owned(),
             acquire_timeout: std::time::Duration::from_secs(1),
         },
     )?;

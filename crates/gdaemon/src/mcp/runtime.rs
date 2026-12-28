@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gobby_core::admission::InternalCall;
-use gobby_core::family::FamilyContext;
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::append_unlocked_tool;
@@ -32,11 +32,21 @@ use uuid::Uuid;
 use crate::startup::diagnostics::StartupDiagnostics;
 
 use super::cancel::Registry;
+use super::external::ExternalBackend;
 use super::guards::{Exposure, ExposureMode, HostPolicy, listener_hosts};
 use super::intercept::NativeTools;
 use super::leases::{LeaseError, LeaseStore, Leases};
 use super::session::{EffectBarrier, SessionTable};
-use super::surface::GatewayMount;
+use super::surface::{GatewayMount, McpTransport};
+
+/// Dispatch and registry operations share the explicitly supplied backend. The default
+/// composer leaves this extension absent until external native routing is enabled.
+pub(crate) fn attach_external(tools: NativeTools, extensions: &Extensions) -> NativeTools {
+    match extensions.get::<ExternalBackend>() {
+        Some(backend) => tools.with_external(backend),
+        None => tools,
+    }
+}
 
 /// Reads this node's Tailscale MagicDNS name, or none when it cannot be read. It blocks, so
 /// [`start`] runs it on a blocking thread.
@@ -85,6 +95,7 @@ impl LeaseStore for SharedHubLeases {
 
 /// The gateway state one listener built at start.
 pub struct NativeRuntime {
+    pub(super) status: Option<super::status::Status>,
     host_policy: Option<HostPolicy>,
     sessions: Option<Arc<SessionTable>>,
     tools: Option<Arc<NativeTools>>,
@@ -107,6 +118,16 @@ impl NativeRuntime {
         self.tools.as_ref()
     }
 
+    /// Drain the explicitly composed external backend before the owner drops its runtime.
+    pub(crate) async fn shutdown_external(&self) {
+        if let Some(sessions) = &self.sessions {
+            sessions.stop_native();
+        }
+        if let Some(external) = self.tools().and_then(|tools| tools.external()) {
+            external.shutdown().await;
+        }
+    }
+
     /// The Host and Origin allowance read at start, or none when the mount serves nothing
     /// natively or the bind is not loopback.
     pub fn host_policy(&self) -> Option<&HostPolicy> {
@@ -124,6 +145,9 @@ impl Drop for NativeRuntime {
     /// Stops the session table's cleanup task and the cancel registry's sweep, so no task
     /// outlives the runtime.
     fn drop(&mut self) {
+        if let Some(sessions) = &self.sessions {
+            sessions.stop_native();
+        }
         for task in [self.cleanup.take(), self.sweeper.take()]
             .into_iter()
             .flatten()
@@ -154,6 +178,7 @@ async fn start_with_epoch(
 ) -> NativeRuntime {
     if mount == GatewayMount::Proxy {
         return NativeRuntime {
+            status: None,
             host_policy: None,
             sessions: None,
             tools: None,
@@ -168,13 +193,21 @@ async fn start_with_epoch(
     let name = read_node_name(&epoch.active_values, node_name, diagnostics.as_deref()).await;
     let host_policy = listener_hosts(mount, &epoch.active_values, &mut || name.clone())
         .and_then(|admitted| HostPolicy::for_bind(bind_host, &admitted));
+    let barrier = ctx
+        .extension::<Arc<dyn EffectBarrier>>()
+        .map(|barrier| Arc::clone(&*barrier));
     let sessions = ctx.subscribe_backend().and_then(|backend| {
         ctx.extension::<Arc<dyn InternalCall>>().map(|internal| {
-            let barrier = ctx
-                .extension::<Arc<dyn EffectBarrier>>()
-                .map(|barrier| Arc::clone(&*barrier));
-            Arc::new(SessionTable::new(backend, Arc::clone(&*internal), barrier))
+            Arc::new(SessionTable::new(
+                backend,
+                Arc::clone(&*internal),
+                barrier.clone(),
+            ))
         })
+    });
+    let sessions = sessions.or_else(|| {
+        (ctx.extension::<McpTransport>().as_deref() == Some(&McpTransport::Native))
+            .then(|| Arc::new(SessionTable::native_only(barrier)))
     });
     let cleanup = sessions
         .as_ref()
@@ -182,6 +215,13 @@ async fn start_with_epoch(
     let cancel = Arc::new(Registry::new());
     let sweeper = tokio::spawn(Arc::clone(&cancel).sweeper());
     NativeRuntime {
+        status: ctx
+            .extension::<super::status::StatusPorts>()
+            .zip(ctx.extension::<gobby_obs::MetricsStarted>())
+            .map(|(ports, started)| super::status::Status {
+                ports: *ports,
+                started: started.0,
+            }),
         host_policy,
         sessions,
         tools: ctx.extension::<NativeTools>(),
@@ -211,10 +251,8 @@ async fn read_node_name(
             }
             name
         }
-        Err(error) => {
-            tracing::warn!(
-                "/mcp exposure host not admitted; Tailscale node name read failed: {error}"
-            );
+        Err(_) => {
+            tracing::warn!("/mcp exposure host not admitted; Tailscale node name read failed");
             None
         }
     }

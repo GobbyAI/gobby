@@ -56,7 +56,7 @@ use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::session::{
     DeleteAnswer, EffectBarrier, OwnerKey, SessionTable, Ticket, session_not_found,
 };
-use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp::surface::{GatewayMount, McpTransport};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
@@ -681,6 +681,23 @@ impl Gateway {
     /// [`Gateway::new`] with each `server:tool` in `native` also compiled Native, whether or
     /// not the fixture registers it.
     async fn with_native(native: &[(&str, &str)]) -> Self {
+        Self::with_transport(native, McpTransport::Proxy).await
+    }
+
+    async fn with_transport(native: &[(&str, &str)], transport: McpTransport) -> Self {
+        let mut extensions = ContextExtensions::new();
+        if transport == McpTransport::Native {
+            extensions.insert(transport);
+        }
+        Self::with_context(native, None, ConfigEpoch::unpublished(), extensions).await
+    }
+
+    async fn with_context(
+        native: &[(&str, &str)],
+        pool: Option<Arc<gobby_core::postgres_pool::Pool>>,
+        epoch: ConfigEpoch,
+        mut extensions: ContextExtensions,
+    ) -> Self {
         let delete = Arc::new(Mutex::new(200));
         let (backend, relayed) = stub_backend(Arc::clone(&delete)).await;
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
@@ -734,12 +751,13 @@ impl Gateway {
                 seen: Arc::clone(&hooked),
                 results: Arc::clone(&hook_results),
             }));
-        let mut extensions = ContextExtensions::new();
         extensions.insert(Arc::clone(&internal) as Arc<dyn InternalCall>);
         extensions.insert(Arc::clone(&gap) as Arc<dyn EffectBarrier>);
         extensions.insert(tools);
+        let mut handles = ContextHandles::new(Some(receiver), epoch);
+        handles.serve_pool = pool;
         let context = Arc::new(
-            ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
+            handles
                 .install(extensions, GatewayMount::Native, no_node_name())
                 .await,
         );
@@ -799,6 +817,16 @@ impl Gateway {
         key: &'static str,
         cookies: Option<Arc<SessionCookieVerifier>>,
     ) -> FrontDoor {
+        self.door_with_routes(mount, key, cookies, &BTreeMap::new())
+    }
+
+    fn door_with_routes(
+        &self,
+        mount: GatewayMount,
+        key: &'static str,
+        cookies: Option<Arc<SessionCookieVerifier>>,
+        routes: &BTreeMap<String, gobby_core::bootstrap::RouteBackend>,
+    ) -> FrontDoor {
         let mut state = FrontDoorState {
             context: Arc::clone(&self.context),
             ..FrontDoorState::new(
@@ -811,7 +839,7 @@ impl Gateway {
         if let Some(cookies) = cookies {
             state = state.with_session_cookies(cookies);
         }
-        let table = RouteTable::new(&mount.families(FAMILIES), &BTreeMap::new(), &state);
+        let table = RouteTable::new(&mount.families(FAMILIES), routes, &state);
         FrontDoor::new(state, table)
     }
 
@@ -1024,13 +1052,23 @@ pub(crate) fn native_headers() -> Vec<(String, String)> {
     headers
 }
 
-/// What a row expects: a native answer with this text, or a relay of the request whole,
-/// before or after a probe.
+/// What a row expects: a native answer with this text, a relay of the request whole,
+/// before or after a probe, or the SDK's 404 with nothing relayed.
 #[derive(Clone, Copy, Debug)]
 enum Expect {
     Native(&'static str),
     Relay,
     RelayAfterProbe,
+    NotFound,
+}
+
+impl Expect {
+    fn status(self) -> u16 {
+        match self {
+            Self::Native(_) | Self::Relay | Self::RelayAfterProbe => 200,
+            Self::NotFound => 404,
+        }
+    }
 }
 
 /// The answer body and effects `expect` means for `probe`.
@@ -1052,6 +1090,16 @@ fn expected(probe: &Probe, id: u64, expect: Expect) -> (String, Effects) {
                 passes: 0,
                 dispatched: 0,
                 relayed: 1,
+            },
+        ),
+        Expect::NotFound => (
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Session not found"}}"#
+                .to_owned(),
+            Effects {
+                probes: 0,
+                passes: 0,
+                dispatched: 0,
+                relayed: 0,
             },
         ),
     }
@@ -1101,7 +1149,7 @@ async fn only_a_request_meeting_every_interception_condition_is_served_natively(
             Prep::None,
             echo(5).without("authorization").set("x-gobby-break-glass", BREAK_GLASS),
             5,
-            Expect::Relay,
+            Expect::NotFound,
         ),
         (
             "class B cookie",
@@ -1265,7 +1313,7 @@ async fn only_a_request_meeting_every_interception_condition_is_served_natively(
         wanted.push((
             label,
             true,
-            200,
+            expect.status(),
             body,
             effects,
             !matches!(prep, Prep::PingNotFound),
@@ -1318,29 +1366,44 @@ async fn mcp_calls_without_native_authority_relay_the_entire_sessions_call() {
         },
     );
     let class_b = format!("gobby_session={cookie}");
-    for (id, probe) in [
-        (2, call(2).without("authorization").set("cookie", &class_b)),
+    for (id, probe, expect) in [
+        (
+            2,
+            call(2).without("authorization").set("cookie", &class_b),
+            Expect::Relay,
+        ),
         (
             3,
             call(3)
                 .without("authorization")
                 .set("x-gobby-break-glass", BREAK_GLASS),
+            Expect::NotFound,
         ),
     ] {
         let answer = send(&door, &probe).await;
-        let (body, effects) = expected(&probe, id, Expect::Relay);
-        assert_eq!(answer.status, 200, "request {id}");
+        let (body, effects) = expected(&probe, id, expect);
+        assert_eq!(answer.status, expect.status(), "request {id}");
         assert_eq!(answer.body, body, "request {id}");
-        assert_eq!(
-            gateway.relayed.lock().unwrap().as_slice(),
-            &[Relayed {
+        let relayed: Vec<_> = (effects.relayed > 0)
+            .then(|| Relayed {
                 method: probe.method.clone(),
                 target: probe.target.clone(),
                 body: Bytes::copy_from_slice(&probe.body),
-            }],
-            "request {id} reaches Python with the original method, target and body"
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(
+            gateway.relayed.lock().unwrap().as_slice(),
+            relayed.as_slice(),
+            "a relayed request {id} reaches Python with the original method, target and body"
         );
         assert_eq!(gateway.effects(), effects, "request {id}");
+        assert!(
+            gateway
+                .sessions()
+                .is_some_and(|sessions| sessions.entry(SESSION).is_some()),
+            "request {id} keeps the entry"
+        );
     }
 
     // The public POST relays under Python's browser owner. Check the native gateway
@@ -2184,8 +2247,9 @@ async fn fall_through_spellings_and_upgrades_are_never_served_natively() {
 }
 
 /// A class A cookie meeting every condition is served natively in the session its cookie
-/// session opened; an API key naming that session is relayed. The class A session lives in
-/// a run database on the test hub.
+/// session opened; an API key of another user naming that session is answered that the
+/// session is not found, with nothing relayed. The class A session lives in a run database
+/// on the test hub.
 #[test]
 fn a_class_a_cookie_meeting_every_condition_is_served_natively() {
     // A fixed fixture value with no secret in it.
@@ -2232,12 +2296,13 @@ fn a_class_a_cookie_meeting_every_condition_is_served_natively() {
                     dispatched: 1,
                     relayed: 0
                 },
-                key.relayed(),
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Session not found"}}"#
+                    .to_owned(),
                 Effects {
                     probes: 0,
                     passes: 0,
                     dispatched: 0,
-                    relayed: 1
+                    relayed: 0
                 }
             )
         );
@@ -2826,6 +2891,56 @@ async fn a_native_call_outlives_its_dropped_connection() {
 }
 
 #[tokio::test]
+async fn native_transport_delete_ends_a_streamed_call_before_its_result() {
+    let gateway = Gateway::with_transport(&[], McpTransport::Native).await;
+    let door = Arc::new(gateway.door(GatewayMount::Native, "key-1"));
+    let open = Probe::post(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": PROTOCOL, "capabilities": {},
+                   "clientInfo": {"name": "fixture", "version": "1"}}
+    }))
+    .without("mcp-session-id");
+    let opened = send(&door, &open).await;
+    assert_eq!(opened.status, 200, "open the workerless transport");
+    let id = opened
+        .headers
+        .iter()
+        .find_map(|(header, value)| (header == "mcp-session-id").then_some(value.as_str()))
+        .expect("issued transport ID");
+    let initialized = Probe::post(&json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized"
+    }))
+    .set("mcp-session-id", id);
+    assert_eq!(send(&door, &initialized).await.status, 202);
+
+    let probe = Probe::call(2, "native_stall", json!({})).set("mcp-session-id", id);
+    let request = tokio::spawn({
+        let door = Arc::clone(&door);
+        async move { send(&door, &probe).await }
+    });
+    assert!(
+        filled(&gateway.dispatched).await,
+        "the stalled handler started"
+    );
+    let delete = Probe::post(&Value::Null)
+        .raw(b"")
+        .method(Method::DELETE)
+        .set("mcp-session-id", id);
+    assert_eq!(send(&door, &delete).await.status, 200);
+    let ended = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("DELETE ends the POST before the handler is released")
+        .expect("request task completes");
+    assert_eq!(ended.status, 200);
+    assert!(!ended.body.lines().any(|line| line.starts_with("data:")));
+    gateway.release.notify_one();
+    let after = Probe::post(&json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}))
+        .set("mcp-session-id", id);
+    assert_eq!(send(&door, &after).await.status, 404);
+    assert_eq!(take(&gateway.relayed).len(), 0);
+}
+
+#[tokio::test]
 async fn a_panicking_tool_gets_pythons_wrapper_answer_with_or_without_the_wait_guard() {
     let gateway = Gateway::new().await;
     gateway.ensure_entry(api_key_owner("key-1"));
@@ -2902,6 +3017,91 @@ async fn a_panicking_tool_answers_the_error_code_pythons_classifier_gives_its_me
         expected.push((message, Some(200), want, guided));
     }
     assert_eq!(observed, expected);
+}
+
+#[test]
+fn discovery_fallback_is_scoped_and_runs_only_after_a_tool_failure() -> anyhow::Result<()> {
+    use crate::common::rest_fixture::Hub;
+    use crate::mcp_rest::discovery::discovery_vectors::{
+        FOREIGN, LOCAL, POINT, Vectors, catalog, hit,
+    };
+    use gobby_core::bootstrap::RouteBackend;
+
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        catalog(&hub).await?;
+        hub.pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO tool_metrics
+                    (id, project_id, server_name, tool_name, call_count, success_count, failure_count)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'shared', 'inspect', 10, 10, 0),
+                        (gen_random_uuid(), $1::text::uuid, 'shared', 'less_reliable', 10, 0, 10)",
+                &[&CALLER_PROJECT],
+            )
+            .await?;
+        let vectors = Vectors::new(vec![
+            hit(FOREIGN, FOREIGN, "private", "foreign_tool", 0.99),
+            hit(LOCAL, LOCAL, "shared", "less_reliable", 0.9),
+            hit(POINT, LOCAL, "shared", "inspect", 0.8),
+        ])
+        .await?;
+        let (epoch, extensions) = vectors.context_parts(&hub).await?;
+        let gateway =
+            Gateway::with_context(&[], Some(Arc::clone(&hub.pool)), epoch, extensions).await;
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let dormant = gateway.door(GatewayMount::Native, "key-1");
+        let dormant_failure = Probe::call(
+            2,
+            "native_panic",
+            json!({"message": "fixture execution refused"}),
+        );
+        assert_eq!(send(&dormant, &dormant_failure).await.status, 200);
+        assert_eq!(
+            take(&gateway.hook_results)[0]["fallback_suggestions"],
+            json!([])
+        );
+        assert_eq!(vectors.searches.lock().expect("observed searches").len(), 0);
+
+        let routes = BTreeMap::from([("mcp_discovery".to_owned(), RouteBackend::Native)]);
+        let door = gateway.door_with_routes(GatewayMount::Native, "key-1", None, &routes);
+        let private_error = "synthetic-private-error-sentinel";
+        let failure = Probe::call(
+            3,
+            "native_panic",
+            json!({"message": private_error}),
+        );
+
+        assert_eq!(send(&door, &failure).await.status, 200);
+        let captured = take(&gateway.hook_results);
+        assert_eq!(captured.len(), 1);
+        let result = &captured[0];
+        assert_eq!(result["error"], private_error);
+        {
+            let embeddings = vectors.embeddings.lock().expect("observed embeddings");
+            assert_eq!(embeddings.len(), 1);
+            assert!(embeddings[0]["input"].to_string().contains("native_panic"));
+            assert!(!embeddings[0].to_string().contains(private_error));
+        }
+        let alternatives = result["fallback_suggestions"]
+            .as_array()
+            .expect("fallback suggestions");
+        assert_eq!(alternatives.len(), 2);
+        assert_eq!(alternatives[0]["server_name"], "shared");
+        assert_eq!(alternatives[0]["tool_name"], "inspect");
+        assert_eq!(alternatives[0]["success_rate"], 1.0);
+        assert_eq!(alternatives[0]["score"], 0.86);
+        assert_eq!(alternatives[1]["tool_name"], "less_reliable");
+        assert_eq!(alternatives[1]["success_rate"], 0.0);
+        assert_eq!(alternatives[1]["score"], 0.63);
+
+        *gateway.policy.decide.lock().expect("fixture policy") = Decide::Deny;
+        let refused = Probe::call(4, "native_panic", json!({"message": "tool should not run"}));
+        assert_eq!(send(&door, &refused).await.status, 200);
+        assert_eq!(vectors.searches.lock().expect("observed searches").len(), 1);
+        Ok(())
+    })
 }
 
 // The cancel boundary on the native mount.

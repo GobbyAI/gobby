@@ -11,32 +11,32 @@ pub struct ManagedBinaryPin {
 pub const MANAGED_BIN_VERSION_PINS: &[ManagedBinaryPin] = &[
     ManagedBinaryPin {
         name: "ghook",
-        version: "0.9.114",
+        version: "0.9.116",
         published: true,
     },
     ManagedBinaryPin {
         name: "gcode",
-        version: "1.9.151",
+        version: "1.9.153",
         published: true,
     },
     ManagedBinaryPin {
         name: "gdaemon",
-        version: "0.4.203",
+        version: "0.4.205",
         published: true,
     },
     ManagedBinaryPin {
         name: "gterm",
-        version: "0.1.57",
+        version: "0.1.58",
         published: false,
     },
     ManagedBinaryPin {
         name: "gclient",
-        version: "0.1.174",
+        version: "0.1.176",
         published: false,
     },
     ManagedBinaryPin {
         name: "gmcp",
-        version: "0.1.78",
+        version: "0.1.80",
         published: false,
     },
 ];

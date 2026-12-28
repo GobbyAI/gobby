@@ -251,7 +251,7 @@ def test_backup_drain_preserves_live_run_and_drains_ended_run(
         with psycopg.connect(fixture.database_url, autocommit=True) as admin:
             admin.execute(
                 "UPDATE agent_runs SET status = 'success' WHERE id = %s",
-                (fixture.other_agent_run_id,),
+                (fixture.other_execution_id,),
             )
             drain_ephemeral_principals(fixture.database_url)
             live = admin.execute(

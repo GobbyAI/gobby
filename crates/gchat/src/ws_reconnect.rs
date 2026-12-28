@@ -76,7 +76,7 @@ impl ChatRuntime {
             let plan = snapshot
                 .plan
                 .filter(|plan| !plan.content.is_empty())
-                .map(|plan| plan_frame(&target.conversation_id, plan));
+                .map(|plan| plan_frame(&target.conversation_id, &plan));
             let interactions = snapshot
                 .interactions
                 .iter()
@@ -110,15 +110,15 @@ impl WsConversationIds for ChatRuntime {
     }
 }
 
-fn plan_frame(conversation_id: &str, plan: ReconnectPlan) -> Value {
+pub(crate) fn plan_frame(conversation_id: &str, plan: &ReconnectPlan) -> Value {
     let options = if plan
         .source
         .as_deref()
         .is_some_and(|source| !source.is_empty())
     {
-        plan.options
+        plan.options.as_slice()
     } else {
-        Vec::new()
+        &[]
     };
     json!({
         "type": "plan_pending_approval",

@@ -125,7 +125,7 @@ impl ProcessIdentity for ReceiptLifecyclePorts {
     }
 }
 
-pub(super) fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
+pub(crate) fn native_receipt_lifecycle() -> Arc<dyn DriverLifecycle> {
     let ports = Arc::new(ReceiptLifecyclePorts);
     Arc::new(NativeLifecycle::new(
         ports.clone(),
@@ -617,6 +617,7 @@ async fn execute_recorded_after_tool(
     let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
     extensions.insert(LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         hub: HUB,
         ..fixture_handles(Arc::clone(pool), publisher)
     });

@@ -20,7 +20,7 @@ use gobby_core::grant::{
     EXPECTED_API_CONTRACT, GRANT_VERSION, GrantBundle, GrantDeployment, GrantPrincipal,
     PostgresCapability, PrincipalKind, expected_schema_identity,
 };
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use uuid::Uuid;
 
 use crate::capabilities::capabilities_from_snapshot;
@@ -64,6 +64,7 @@ pub enum MaintenanceGrantError {
 /// Issues and revokes maintenance grants for the daemon's own machine.
 pub struct MaintenanceGrantIssuer {
     pool: Arc<Pool>,
+    authority: FenceCapture,
     home: PathBuf,
     hub_url: String,
     machine: Uuid,
@@ -114,6 +115,7 @@ impl MaintenanceGrantIssuer {
         deployment_token: String,
     ) -> Self {
         Self {
+            authority: FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence()),
             pool,
             home,
             hub_url,
@@ -140,6 +142,20 @@ impl MaintenanceGrantIssuer {
         project_id: &str,
         deadline: Duration,
     ) -> Result<IssuedMaintenance, MaintenanceGrantError> {
+        self.authority
+            .clone()
+            .scope(self.issue(project_id, deadline))
+            .await
+    }
+
+    async fn issue(
+        &self,
+        project_id: &str,
+        deadline: Duration,
+    ) -> Result<IssuedMaintenance, MaintenanceGrantError> {
+        if !self.authority.is_current() {
+            return Err(MaintenanceGrantError::Issuance);
+        }
         if !cfg!(unix) {
             return Err(MaintenanceGrantError::UnsupportedPlatform);
         }
@@ -153,6 +169,9 @@ impl MaintenanceGrantIssuer {
         // `_issue`'s lock (handshake.py:206-212): one issuance per (kind, machine, project).
         let lock = self.lock_for(project);
         let _held = lock.lock().await;
+        if !self.authority.is_current() {
+            return Err(MaintenanceGrantError::Issuance);
+        }
         let execution = Uuid::new_v4();
         let issued = credentials
             .issue_maintenance(MaintenanceRequest {
@@ -184,7 +203,7 @@ impl MaintenanceGrantIssuer {
             }),
             Err(error) => {
                 // The original failure is the answer; a failed revoke has already warned.
-                let _ = revoke_execution(&credentials, execution).await;
+                let _ = self.revoke_execution(&credentials, execution).await;
                 drop(dir);
                 Err(error)
             }
@@ -195,7 +214,12 @@ impl MaintenanceGrantIssuer {
     /// directory goes whether or not the revocation succeeded (maintenance.py:94-102).
     pub async fn revoke(&self, issued: IssuedMaintenance) -> Result<(), MaintenanceGrantError> {
         let revoked = match self.credentials() {
-            Ok(credentials) => revoke_execution(&credentials, issued.execution).await,
+            Ok(credentials) => {
+                self.authority
+                    .clone()
+                    .scope(self.revoke_execution(&credentials, issued.execution))
+                    .await
+            }
             Err(_) => {
                 warn_revocation_failed(issued.execution);
                 Err(MaintenanceGrantError::Revocation)
@@ -203,6 +227,18 @@ impl MaintenanceGrantIssuer {
         };
         drop(issued);
         revoked
+    }
+
+    async fn revoke_execution(
+        &self,
+        credentials: &ManagedCredentials,
+        execution: Uuid,
+    ) -> Result<(), MaintenanceGrantError> {
+        if !self.authority.is_current() {
+            warn_revocation_failed(execution);
+            return Err(MaintenanceGrantError::Revocation);
+        }
+        revoke_execution(credentials, execution).await
     }
 
     /// `maintenance_target_admitted` (servers.py:754-778): an indexed project, or a soft-deleted

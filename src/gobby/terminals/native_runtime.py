@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -25,6 +25,7 @@ from gobby.terminals.host_client import (
     CommitTransportError,
     HostBatchOperation,
     HostBatchTarget,
+    HostClient,
     HostCommandError,
     HostDecodeError,
     HostEpochChangedError,
@@ -328,6 +329,21 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
         if getattr(self._client, "closed", False):
             raise HostUnavailableError("gterm host unavailable")
 
+    def _write_guard(
+        self, terminal_ids: Sequence[str], on_dispatch: Callable[[], None] | None
+    ) -> dict[str, Any]:
+        """Defer the receipt until admission and invalidate uncertain writes before unlock."""
+        if not isinstance(self._client, (HostClient, HostManagerControl)):
+            if on_dispatch is not None:
+                on_dispatch()
+            return {}
+
+        def uncertain() -> None:
+            for terminal_id in terminal_ids:
+                self._composer_ledger.block(terminal_id, "gap")
+
+        return {"on_dispatch": on_dispatch, "on_uncertain": uncertain}
+
     async def spawn_refusal(self) -> HostUnavailableReason | None:
         """The supervisor's fail-closed reason; a bare control client has none."""
         refusal = getattr(self._client, "spawn_refusal", None)
@@ -580,10 +596,11 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
                 )
             )
 
-        # Every batch is a daemon write; record it before dispatch, so a write that
-        # turns out indeterminate still reads as held text.
-        for target in targets:
-            if target.result_id not in results:
+        admitted = [target for target in targets if target.result_id not in results]
+        terminal_ids = [str(target.terminal.id) for target in admitted]
+
+        def record_dispatch() -> None:
+            for target in admitted:
                 for operation in target.operations:
                     self._composer_ledger.observe_write(
                         str(target.terminal.id),
@@ -592,9 +609,11 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
                         payload=operation.payload,
                         submit=operation.kind == "text" and "\r" in operation.payload,
                     )
+
         if host_targets:
+            guard = self._write_guard(terminal_ids, record_dispatch)
             try:
-                host_results = await self._client.write_batch(host_targets)
+                host_results = await self._client.write_batch(host_targets, **guard)
             except HostCommandError as exc:
                 failure = NativeBatchFailure(stage="none", code=exc.code, detail=str(exc))
                 for host_target in host_targets:
@@ -602,6 +621,9 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
                         host_target.recipient_id, failure
                     )
             except (ConnectionError, HostDecodeError) as exc:
+                if not guard or isinstance(exc, HostDecodeError):
+                    for terminal_id in terminal_ids:
+                        self._composer_ledger.block(terminal_id, "gap")
                 for host_target in host_targets:
                     results[host_target.recipient_id] = NativeBatchResult(
                         host_target.recipient_id,
@@ -628,6 +650,10 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
         text: str,
         submit: bool,
         operation_seq: int | None = None,
+        *,
+        on_dispatch: Callable[[], None] | None = None,
+        on_paste_delivered: Callable[[], None] | None = None,
+        on_submit: Callable[[], None] | None = None,
     ) -> WriteOutcome:
         # One bracketed paste, not a typed stream: a long typed kickoff loses its head
         # in Claude Code (#23445). The host wraps the paste only if the child enabled mode 2004.
@@ -640,22 +666,33 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
             data=encoded,
             submit=submit,
             operation_seq=operation_seq,
+            on_dispatch=on_dispatch,
+            on_paste_delivered=on_paste_delivered,
+            on_submit=on_submit,
         )
 
-    async def write_key(self, terminal: Terminal, key: NamedKey) -> WriteOutcome:
+    async def write_key(
+        self, terminal: Terminal, key: NamedKey, *, on_dispatch: Callable[[], None] | None = None
+    ) -> WriteOutcome:
         # gterm passes unknown key names through as literal bytes, so encode here.
-        return await self._write(terminal, kind="key", data=encode_named_key(key))
+        return await self._write(
+            terminal, kind="key", data=encode_named_key(key), on_dispatch=on_dispatch
+        )
 
-    async def write_input(self, terminal: Terminal, data: bytes) -> WriteOutcome:
+    async def write_input(
+        self, terminal: Terminal, data: bytes, *, on_dispatch: Callable[[], None] | None = None
+    ) -> WriteOutcome:
         if len(data) > MAX_RAW_INPUT_PAYLOAD_BYTES:
             raise InputPayloadTooLargeError("input exceeds 64 KiB")
-        return await self._write(terminal, kind="input", data=data)
+        return await self._write(terminal, kind="input", data=data, on_dispatch=on_dispatch)
 
-    async def write_paste(self, terminal: Terminal, text: str) -> WriteOutcome:
+    async def write_paste(
+        self, terminal: Terminal, text: str, *, on_dispatch: Callable[[], None] | None = None
+    ) -> WriteOutcome:
         encoded = text.encode("utf-8")
         if len(encoded) > MAX_INPUT_PAYLOAD_BYTES:
             raise InputPayloadTooLargeError("paste exceeds 1 MiB UTF-8")
-        return await self._write(terminal, kind="paste", data=encoded)
+        return await self._write(terminal, kind="paste", data=encoded, on_dispatch=on_dispatch)
 
     async def _write(
         self,
@@ -665,12 +702,16 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
         data: bytes,
         submit: bool = False,
         operation_seq: int | None = None,
+        on_dispatch: Callable[[], None] | None = None,
+        on_paste_delivered: Callable[[], None] | None = None,
+        on_submit: Callable[[], None] | None = None,
     ) -> WriteOutcome:
         try:
             await self._ensure()
             host_id = self._host_id(terminal)
         except HostUnavailableError as exc:
             raise TerminalWriteError(stage="none") from exc
+        guard = self._write_guard((str(terminal.id),), on_dispatch)
         if kind in ("text", "paste") and submit and operation_seq is None:
             try:
                 await self._client.write(
@@ -678,6 +719,7 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
                     kind=kind,
                     data=data,
                     submit=False,
+                    **guard,
                 )
             except HostUnavailableError as exc:
                 raise TerminalWriteError(stage="none") from exc
@@ -685,13 +727,17 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
                 raise TerminalWriteError(stage="none") from exc
             except ConnectionError as exc:
                 return IndeterminateWrite(detail=str(exc))
+            if on_paste_delivered is not None:
+                on_paste_delivered()
             if TEXT_ENTER_DELAY_SECONDS > 0:
                 await asyncio.sleep(TEXT_ENTER_DELAY_SECONDS)
             try:
+                guard = self._write_guard((str(terminal.id),), on_submit)
                 await self._client.write(
                     host_terminal_id=host_id,
                     kind="key",
                     data=b"enter",
+                    **guard,
                 )
             except HostCommandError as exc:
                 raise TerminalWriteError(stage="partial") from exc
@@ -705,6 +751,7 @@ class NativeTerminalRuntime(NativeFrameStreamMixin, NativeHostProbeMixin):
                 data=data,
                 submit=submit,
                 operation_seq=operation_seq,
+                **guard,
             )
         except HostUnavailableError as exc:
             raise TerminalWriteError(stage="none") from exc

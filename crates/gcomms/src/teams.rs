@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
     InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, PlatformIdentity,
-    SecretLookup,
+    RateLimitReporter, RateLimitSink, SecretLookup,
 };
 use crate::model::ChannelConfig;
 use crate::platform_http::{Failure, PlatformHttp, PlatformHttpError};
@@ -65,6 +65,7 @@ struct Token {
 pub struct TeamsAdapter {
     loopback: Option<Loopback>,
     state: Mutex<ConnectionState>,
+    rate_limit: RateLimitReporter,
 }
 
 impl TeamsAdapter {
@@ -158,6 +159,14 @@ impl TeamsAdapter {
         let connection = self.connection()?;
         let segment = conversation_segment(&message.platform_destination)?;
         let root = connection.route(&message.platform_destination)?;
+        if let Some(origin) = message.metadata.get(TEAMS_REPLY_SERVICE_URL) {
+            let origin = origin.as_str().ok_or_else(|| {
+                AdapterError::Config("Teams reply has no originating route".into())
+            })?;
+            if service_root(origin)? != root {
+                return Err(AdapterError::Config("Teams reply route changed".into()));
+            }
+        }
         let activity = outgoing_activity(message)?;
         let local_root = self
             .loopback
@@ -180,9 +189,12 @@ impl TeamsAdapter {
         )?;
         let path = format!("v3/conversations/{segment}/activities");
         let answer = connector
-            .send(Method::POST, &path, &|_| {}, |request| {
-                request.json(&activity)
-            })
+            .send(
+                Method::POST,
+                &path,
+                &|wait| self.rate_limit.report(wait),
+                |request| request.json(&activity),
+            )
             .await?;
         response_id(&answer.json(PLATFORM)?)
     }
@@ -315,6 +327,9 @@ fn valid_bearer(token: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
 }
+
+/// Internal outbound metadata binding a chat reply to its verified inbound route.
+pub const TEAMS_REPLY_SERVICE_URL: &str = "teams_reply_service_url";
 
 fn service_root(raw: &str) -> Result<Url, AdapterError> {
     let refuse = || AdapterError::Config("invalid Teams service URL".into());
@@ -453,6 +468,10 @@ fn response_id(value: &Value) -> Result<Option<String>, AdapterError> {
 }
 
 impl ChannelAdapter for TeamsAdapter {
+    fn bind_rate_limit(&self, sink: RateLimitSink) {
+        self.rate_limit.bind(sink);
+    }
+
     fn supports_webhooks(&self) -> bool {
         true
     }

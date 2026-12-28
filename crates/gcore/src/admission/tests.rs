@@ -8,6 +8,7 @@ use axum::http::Request;
 use axum::http::header::CONTENT_TYPE;
 
 use super::*;
+use crate::mcp::UnboundOrigin;
 
 const PYTHON_LOGIN_GUIDANCE: &str = "Authentication required. CLI clients need an API key in \
      bootstrap.yaml and gdaemon (run 'gobby auth login'). Browsers: log in.";
@@ -301,10 +302,10 @@ fn bound(user_id: Option<&str>) -> Caller {
     }
 }
 
-fn unbound() -> Caller {
+fn unbound(origin: UnboundOrigin) -> Caller {
     Caller::DaemonOwned {
         pipeline_execution_id: Some("pe-1".into()),
-        launcher: LauncherScope::unbound(),
+        launcher: LauncherScope::unbound_from(origin),
     }
 }
 
@@ -352,17 +353,20 @@ fn daemon_owned_work_inherits_the_launching_callers_scope() {
     assert_eq!(
         actual,
         vec![
-            ("no launcher", unbound()),
-            ("no launcher, a machine owner", unbound()),
-            ("break-glass", unbound()),
-            ("internal", unbound()),
+            ("no launcher", unbound(UnboundOrigin::NoRequest)),
+            (
+                "no launcher, a machine owner",
+                unbound(UnboundOrigin::NoRequest),
+            ),
+            ("break-glass", unbound(UnboundOrigin::BreakGlass)),
+            ("internal", unbound(UnboundOrigin::Internal)),
             ("api key", bound(Some("user-1"))),
             ("browser", bound(Some("user-2"))),
             ("confined browser", bound(Some("user-4"))),
             ("agent, a machine owner", bound(Some("owner-9"))),
             ("agent, no machine owner", bound(None)),
             ("daemon-owned, bound", bound(Some("user-3"))),
-            ("daemon-owned, unbound", unbound()),
+            ("daemon-owned, unbound", unbound(UnboundOrigin::NoRequest)),
         ]
     );
     assert!(
@@ -468,7 +472,7 @@ fn runtime_grant_work_inherits_its_bearers_scope() {
         vec![
             ("operator", bound(Some("user-5"))),
             ("operator, no user", bound(None)),
-            ("break-glass", unbound()),
+            ("break-glass", unbound(UnboundOrigin::BreakGlass)),
             ("agent, a machine owner", bound(Some("owner-9"))),
             ("agent, no machine owner", bound(None)),
         ]

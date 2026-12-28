@@ -1,0 +1,20 @@
+{
+  "chunk": "AI-1C",
+  "rows": [
+    {
+      "row": "HTTP GET /api/providers",
+      "status": "done",
+      "evidence": "red 39450034f6378c35b282d6775b948d4b3722fbbe green 750967bafe72f16613b92c324d07d8144ee66b40 test cargo nextest run --locked -p gobby-daemon -p gobby-ai --lib --test suite (providers, ai_family_shells, serve::ai::providers and HTTP corpus). Provider health seam, list projection and catalog_ai_providers_auth_browser. Confined browser red 7ac1d6c7616fd3cd125541fc589931d64dca11db green 8c1005c921e1c06a7f94f3b52e6ef533d26a629f. Integrated replay at b0b17ded7f0b25e8cf38df45559230fe2bab023c, run f9385b07-93c6-44d9-9953-798671b82f8f (134/134). The route stays proxied pending native chat."
+    },
+    {
+      "row": "HTTP GET /api/providers/models",
+      "status": "done",
+      "evidence": "red 8749160fd353368dc484eda28f73d5533ab4616a green 87ea3e9921504c25c4141ff8eb0861fb686d1385 test cargo nextest run --locked -p gobby-daemon -p gobby-ai --lib --test suite (providers, maintenance, periodic and ai_family_shells). REC-CATALOG pending, snapshot, context precedence, Codex responses, LM Studio and Ollama groups. Scoped credentials and browser red 3b6705064a8f999332b6f6ba15e0d3fab2b45b92 green fd933340db29dde654c3401996978c1236b35699. Integrated replay at b0b17ded7f0b25e8cf38df45559230fe2bab023c, run f9385b07-93c6-44d9-9953-798671b82f8f (134/134) and local_context plus local_context_keyed run f3127984-eba6-4343-8c98-528a00273727 (9/9). Both daily native jobs replay families.json, including failed refreshes and coverage audits. The route stays proxied pending native chat."
+    },
+    {
+      "row": "HTTP GET /api/providers/{provider}/usage",
+      "status": "done",
+      "evidence": "red f4ce6dfe80e393ddcc8e19344a26b9a2d2ab6311 green 7f23fbfb082278a5872608aa3f46b58a921e7795 test cargo nextest run --locked -p gobby-daemon -p gobby-ai --lib --test suite (usage, usage_agy, quota_signals and ai_family_shells). Recorded empty, persisted, fresh, stale and transient responses, quota observations, concurrent writes and alert signals. Antigravity composition red a7790f4cf638fdc253d066329e446d784f7c90ce green d6bf0486f0ce70555f243e5596dc32dc7fa43f0e. Integrated replay at b0b17ded7f0b25e8cf38df45559230fe2bab023c, run f9385b07-93c6-44d9-9953-798671b82f8f (134/134 including browser admission). The route stays proxied pending native chat."
+    }
+  ]
+}

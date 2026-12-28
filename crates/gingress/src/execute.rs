@@ -28,11 +28,10 @@
 //! 8. A task the hook spawns without `FenceCapture::carry` runs outside the capture: its writes
 //!    use the pool binding and its refusals do not set the flag.
 
-use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -44,10 +43,8 @@ use gobby_core::family::FamilyContext;
 use gobby_core::hook_ledger::{EpochScope, Ledger};
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::FenceCapture;
-use gobby_core::session_credential::{SESSION_CREDENTIAL_FIELD, SessionCredential};
-use gobby_workflows::engine::driver::AdmissionRelease;
+use gobby_workflows::engine::eval_context::RuleConfig;
 use serde_json::{Map, Value, json};
-use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -59,8 +56,15 @@ use crate::adapters::capabilities::is_tool_decision;
 use crate::envelope::{Envelope, EnvelopeError};
 use crate::hook_responses as answer;
 
+mod admission;
+mod claim;
+mod live_answer;
 mod replay;
 
+use admission::AdmissionHandle;
+pub use admission::{SessionAdmission, SessionSlot};
+use claim::{Taken, claim_detached};
+use live_answer::processed;
 pub use replay::{REPLAYED_HOLD_REASON, Replay, ReplayOutcome};
 
 const ENVELOPE_HEADER: &str = "x-gobby-envelope-id";
@@ -72,8 +76,6 @@ const SUPPORTED_SOURCES: &str = "claude, grok, codex, droid, agy, git";
 const TIMEOUT_KEY: &str = "hooks.adapter_timeout";
 /// `HookTimeoutConfig.adapter_timeout`'s default.
 const DEFAULT_TIMEOUT_SECONDS: f64 = 26.0;
-/// A holder older than this many adapter timeouts is abandoned (`ADMISSION_ABANDON_TIMEOUTS`).
-const ABANDON_TIMEOUTS: u32 = 2;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
 const LOG: &str = "gobby.hooks";
@@ -181,7 +183,7 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
                 pending.hook_type.clone_from(&hook_type);
                 pending
             }
-            Ok(Taken::Answered(response)) => return answer::json(StatusCode::OK, &response),
+            Ok(Taken::Answered(response)) => return answer::saved(&source, &hook_type, response),
             Ok(Taken::Duplicate { status, reason }) => return answer::duplicate(&status, reason),
             Err(error) => {
                 tracing::warn!(target: LOG, "hook envelope claim failed: {error}");
@@ -220,10 +222,29 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
         .map(str::to_owned);
     let timeout = adapter_timeout(context);
     let deadline = Instant::now() + timeout;
+    // A tool decision leaves the queue while its refusal still reaches the client, which runs the
+    // tool on an adapter timeout in a session nobody spawned. A reserve as long as the timeout
+    // leaves no time to decide, so it is refused at once.
+    let decides = is_tool_decision(&source, &hook_type);
+    let reserve = decides.then(|| {
+        RuleConfig::from_values(&context.config_epoch().active_values).blocking_call_reserve
+    });
+    let queued_until = reserve.map_or(deadline, |reserve| {
+        deadline.checked_sub(reserve).unwrap_or_else(Instant::now)
+    });
     let slot = match &session {
         None => None,
-        Some(session) => match door.admission.acquire(session, timeout, deadline).await {
+        Some(session) => match door.admission.acquire(session, timeout, queued_until).await {
             Some(slot) => Some(slot),
+            None if decides => {
+                if reserve.is_some_and(|reserve| reserve >= timeout) {
+                    tracing::warn!(target: LOG, %session, %hook_type, "refusing every tool: hooks.blocking_call_reserve must be below hooks.adapter_timeout");
+                } else {
+                    tracing::warn!(target: LOG, %session, %hook_type, "refusing a tool still queued behind its session's previous hook");
+                }
+                pending.release().await;
+                return answer::manager_unavailable();
+            }
             None => {
                 pending.release().await;
                 tracing::warn!(target: LOG, stage = "session_admission", "retrying hook after adapter timeout");
@@ -270,10 +291,22 @@ pub async fn serve(context: &FamilyContext, door: &Door, request: Request) -> Re
             tracing::warn!(target: LOG, "retrying hook after its authority ended");
             return answer::retry(AUTHORITY_ENDED);
         }
-        tracing::warn!(target: LOG, stage = "worker_deadline", "retrying hook after adapter timeout");
-        return answer::retry("adapter_timeout");
+        tracing::warn!(target: LOG, stage = "worker_deadline", "hook answered at its adapter timeout");
+        return timed_out(decides);
     };
-    settle(result, pending, &source, critical, live.is_some()).await
+    settle(result, pending, &source, critical, live.is_some(), decides).await
+}
+
+/// The answer to a hook that ran out of time. The client of a session nobody spawned runs the
+/// tool on an adapter timeout, so a hook that decides on a tool is refused instead.
+///
+/// Documented difference: Python answers the adapter timeout for a tool decision too.
+fn timed_out(decides: bool) -> Response<Body> {
+    if decides {
+        answer::manager_unavailable()
+    } else {
+        answer::retry("adapter_timeout")
+    }
 }
 
 /// What a worker ends with. The claim's renewal comes back with the result, so it outlives the
@@ -419,6 +452,7 @@ async fn settle(
     source: &str,
     critical: bool,
     live: bool,
+    decides: bool,
 ) -> Response<Body> {
     // Ended authority outranks every result, a swallowed refusal's allow or block included.
     if let Some(retry) = pending.ended().await {
@@ -452,8 +486,13 @@ async fn settle(
                     return already_processing();
                 }
             }
-            let mut response =
-                processed(&mut pending, outcome.response, outcome.credential.as_ref()).await;
+            let mut response = processed(
+                &mut pending,
+                outcome.response,
+                outcome.credential.as_ref(),
+                outcome.notice.as_ref(),
+            )
+            .await;
             if live {
                 response.headers_mut().insert(
                     answer::VERDICT_HEADER,
@@ -476,9 +515,9 @@ async fn settle(
             answer::backpressure("daemon_not_ready")
         }
         Err(AdapterExecutionError::EvaluationTimedOut { .. }) => {
-            tracing::warn!(target: LOG, stage = "rule_deadline", "retrying hook after rule evaluation timeout");
+            tracing::warn!(target: LOG, stage = "rule_deadline", "hook answered after its rule evaluation timed out");
             pending.release().await;
-            answer::retry("adapter_timeout")
+            timed_out(decides)
         }
         Err(AdapterExecutionError::Forbidden { code }) => {
             if code == CLAIMANT_MISMATCH
@@ -497,7 +536,7 @@ async fn settle(
         ) => {
             tracing::warn!(target: LOG, "hook execution failed: {message}");
             let failure = answer::exception(source, &pending.hook_type, critical, &message);
-            processed(&mut pending, failure, None).await
+            processed(&mut pending, failure, None, None).await
         }
     }
 }
@@ -517,26 +556,6 @@ async fn held(
         })
     })
     .await
-}
-
-/// Records `response` as the envelope's terminal answer and returns it. The caller alone gets
-/// `credential`: it is added after the record, so no replay and no file holds the token
-/// (session_claim.py `attach_session_credential`).
-async fn processed(
-    pending: &mut Pending,
-    response: Map<String, Value>,
-    credential: Option<&SessionCredential>,
-) -> Response<Body> {
-    let mut body = Value::Object(response);
-    pending.finalize(&body).await;
-    if let Some(minted) = credential {
-        body[SESSION_CREDENTIAL_FIELD] = json!({
-            "token": minted.token,
-            "session_id": minted.session_id,
-            "project_id": minted.project_id,
-        });
-    }
-    answer::json(StatusCode::OK, &body)
 }
 
 /// The answer to a request whose envelope another owner is running.
@@ -595,86 +614,6 @@ pub fn adapter_timeout(context: &FamilyContext) -> Duration {
         .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
         .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
     Duration::from_secs_f64(seconds)
-}
-
-enum Claimed {
-    Owned(String),
-    Answered(Value),
-    Duplicate {
-        status: String,
-        reason: &'static str,
-    },
-}
-
-/// What the claim task hands its caller: a claim inside the guard that settles it, or why the
-/// claim was not taken.
-enum Taken {
-    Owned(Pending),
-    /// The envelope's stored terminal answer.
-    Answered(Value),
-    Duplicate {
-        status: String,
-        reason: &'static str,
-    },
-}
-
-/// Runs [`claim_or_replay`] on a task of its own. Ledger writes finish on a blocking thread
-/// even when the request is dropped, so a claim taken for a request that is gone would
-/// otherwise outlive it while its owner process lives. The claim travels inside its
-/// [`Pending`] guard: a value no request receives, unsent or unread, drops that guard, which
-/// releases the claim, and a request that receives it adopts the guard.
-async fn claim_detached(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io::Result<Taken> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let (ledger, id) = (ledger.clone(), id.to_owned());
-    tokio::spawn(async move {
-        let taken = claim_or_replay(&ledger, &id, scope)
-            .await
-            .map(|claimed| match claimed {
-                // With no worker, dropping this guard only releases the claim, so its hook
-                // type stays empty until the request that receives it sets it.
-                Claimed::Owned(token) => Taken::Owned(Pending {
-                    lease: Some(Lease { ledger, id, token }),
-                    worker: None,
-                    hook_type: String::new(),
-                    fence: None,
-                }),
-                Claimed::Answered(response) => Taken::Answered(response),
-                Claimed::Duplicate { status, reason } => Taken::Duplicate { status, reason },
-            });
-        // An unsent value comes back here and drops; an unread one drops with the channel.
-        drop(sender.send(taken));
-    });
-    receiver
-        .await
-        .unwrap_or_else(|_| Err(std::io::Error::other("hook envelope claim task ended")))
-}
-
-/// Claims the envelope, or answers its replay or its duplicate refusal.
-async fn claim_or_replay(ledger: &Ledger, id: &str, scope: EpochScope) -> std::io::Result<Claimed> {
-    if let Some(token) = ledger.claim(id).await? {
-        return Ok(Claimed::Owned(token));
-    }
-    if let Some(response) = ledger
-        .terminal_response_for_machine(id, scope.machine(), None)
-        .await?
-    {
-        return Ok(Claimed::Answered(response));
-    }
-    let marker = ledger.marker(id).await?;
-    if (marker.is_none() || ledger.clear_stale(id, None).await?)
-        && let Some(token) = ledger.claim(id).await?
-    {
-        return Ok(Claimed::Owned(token));
-    }
-    let (status, reason) = match marker.as_ref().and_then(|value| value["status"].as_str()) {
-        None => ("malformed_marker", "duplicate envelope marker malformed"),
-        Some("processing") => ("processing", ALREADY_PROCESSING),
-        Some(status) => (status, "duplicate envelope previously processed"),
-    };
-    Ok(Claimed::Duplicate {
-        status: status.to_owned(),
-        reason,
-    })
 }
 
 /// The processing claim this request took on its envelope.
@@ -757,243 +696,6 @@ struct Renewal(JoinHandle<()>);
 impl Drop for Renewal {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-/// Per-session admission: a session's hooks take the adapter one at a time. The daemon
-/// shares one table between this door and the gateway's rule pass, so one CLI session has
-/// one FIFO across both.
-///
-/// A slot is held by a hook's rule pass and by a gateway policy pass. Nothing that runs
-/// inside a hook's rule pass may send a same-session call through the gateway's policy:
-/// it would wait on its own session's slot until its deadline. The rule pass's inline MCP
-/// calls dispatch below that policy and take no slot (security ruling R23319-C6V3, I1); the
-/// chunk that binds them carries the row proving an inline call takes no slot and makes no
-/// gateway call.
-#[derive(Default)]
-pub struct SessionAdmission {
-    state: Mutex<Sessions>,
-}
-
-#[derive(Default)]
-struct Sessions {
-    next_generation: u64,
-    by_id: HashMap<String, Session>,
-}
-
-#[derive(Default)]
-struct Session {
-    holder: Option<Holder>,
-    /// The abandoned worker still running, if any. While one runs the current holder is
-    /// never abandoned, so one session cannot take every worker.
-    abandoned: Option<u64>,
-    waiters: VecDeque<Arc<Waiter>>,
-}
-
-impl Session {
-    fn is_idle(&self) -> bool {
-        self.holder.is_none() && self.abandoned.is_none() && self.waiters.is_empty()
-    }
-
-    fn wake_next(&mut self, now: Instant) {
-        if self.holder.is_some() {
-            return;
-        }
-        while self
-            .waiters
-            .front()
-            .is_some_and(|head| head.deadline <= now)
-        {
-            self.waiters.pop_front();
-        }
-        if let Some(head) = self.waiters.front() {
-            head.ready.notify_one();
-        }
-    }
-}
-
-struct Waiter {
-    deadline: Instant,
-    ready: Notify,
-}
-
-/// Owns a queue entry even if the request is dropped after notification.
-struct Waiting<'a> {
-    admission: &'a SessionAdmission,
-    session: &'a str,
-    waiter: Option<Arc<Waiter>>,
-}
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        let Some(waiter) = &self.waiter else {
-            return;
-        };
-        let mut sessions = self
-            .admission
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = sessions.by_id.get_mut(self.session) else {
-            return;
-        };
-        let was_head = entry
-            .waiters
-            .front()
-            .is_some_and(|head| Arc::ptr_eq(head, waiter));
-        entry.waiters.retain(|queued| !Arc::ptr_eq(queued, waiter));
-        if was_head {
-            entry.wake_next(Instant::now());
-        }
-        if entry.is_idle() {
-            sessions.by_id.remove(self.session);
-        }
-    }
-}
-
-struct Holder {
-    generation: u64,
-    abandon_at: Instant,
-}
-
-/// A session's admission, held until it is dropped: by a hook's worker until its adapter run
-/// returns, or by a gateway policy pass until it answers.
-pub struct SessionSlot {
-    admission: Arc<SessionAdmission>,
-    session: String,
-    generation: u64,
-}
-
-/// The admission handle a delivery carries: the rule pass's early release of its session's
-/// slot. It frees the slot only while this delivery still holds it, so a second release, or
-/// the worker's end after an early release, gives up nothing. A delivery with no session
-/// holds no slot and releases nothing.
-struct AdmissionHandle(Option<(Arc<SessionAdmission>, String, u64)>);
-
-impl AdmissionHandle {
-    fn of(slot: Option<&SessionSlot>) -> Self {
-        Self(slot.map(|slot| {
-            (
-                Arc::clone(&slot.admission),
-                slot.session.clone(),
-                slot.generation,
-            )
-        }))
-    }
-}
-
-impl AdmissionRelease for AdmissionHandle {
-    fn release(&mut self) {
-        let Some((admission, session, generation)) = self.0.take() else {
-            return;
-        };
-        admission.release_slot(&session, generation, false);
-    }
-}
-
-impl SessionAdmission {
-    /// Waits for the session's slot until `deadline`. A holder older than two timeouts is
-    /// abandoned when a hook arrives or is woken, never at its abandon time, so a hook
-    /// queued behind it times out on its own deadline.
-    ///
-    /// Every spelling of one session UUID shares that session's queue, because callers pass the
-    /// id as they received it (the door its header, the gateway its call context); text that is
-    /// not a UUID keys its queue as written.
-    pub async fn acquire(
-        self: &Arc<Self>,
-        session: &str,
-        timeout: Duration,
-        deadline: Instant,
-    ) -> Option<SessionSlot> {
-        let key =
-            uuid::Uuid::parse_str(session).map_or_else(|_| session.to_owned(), |id| id.to_string());
-        let session = key.as_str();
-        let mut waiting = Waiting {
-            admission: self,
-            session,
-            waiter: None,
-        };
-        loop {
-            let waiter = {
-                let mut sessions = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let generation = sessions.next_generation;
-                let now = Instant::now();
-                if now >= deadline {
-                    return None;
-                }
-                let entry = sessions.by_id.entry(session.to_owned()).or_default();
-                if let Some(holder) = &entry.holder
-                    && entry.abandoned.is_none()
-                    && now >= holder.abandon_at
-                {
-                    tracing::error!(target: LOG, "abandoned wedged hook adapter worker");
-                    entry.abandoned = Some(holder.generation);
-                    entry.holder = None;
-                }
-                entry.wake_next(now);
-                let first = match (entry.waiters.front(), &waiting.waiter) {
-                    (None, None) => true,
-                    (Some(head), Some(waiter)) => Arc::ptr_eq(head, waiter),
-                    _ => false,
-                };
-                if entry.holder.is_none() && first {
-                    if waiting.waiter.take().is_some() {
-                        entry.waiters.pop_front();
-                    }
-                    entry.holder = Some(Holder {
-                        generation,
-                        abandon_at: now + timeout * ABANDON_TIMEOUTS,
-                    });
-                    sessions.next_generation += 1;
-                    return Some(SessionSlot {
-                        admission: Arc::clone(self),
-                        session: session.to_owned(),
-                        generation,
-                    });
-                }
-                Arc::clone(waiting.waiter.get_or_insert_with(|| {
-                    let waiter = Arc::new(Waiter {
-                        deadline,
-                        ready: Notify::new(),
-                    });
-                    entry.waiters.push_back(Arc::clone(&waiter));
-                    waiter
-                }))
-            };
-            if tokio::time::timeout_at(deadline, waiter.ready.notified())
-                .await
-                .is_err()
-            {
-                return None;
-            }
-        }
-    }
-
-    fn release_slot(&self, session: &str, generation: u64, worker_exited: bool) {
-        let mut sessions = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = sessions.by_id.get_mut(session) else {
-            return;
-        };
-        if entry
-            .holder
-            .as_ref()
-            .is_some_and(|holder| holder.generation == generation)
-        {
-            entry.holder = None;
-            entry.wake_next(Instant::now());
-        } else if worker_exited && entry.abandoned == Some(generation) {
-            entry.abandoned = None;
-        }
-        if entry.is_idle() {
-            sessions.by_id.remove(session);
-        }
-    }
-}
-
-impl Drop for SessionSlot {
-    fn drop(&mut self) {
-        self.admission
-            .release_slot(&self.session, self.generation, true);
     }
 }
 

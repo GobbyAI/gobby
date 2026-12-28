@@ -34,7 +34,7 @@ pub async fn summary_context(pool: &Pool, session_id: Uuid) -> String {
         })
         .await;
     let Ok(rows) = rows else {
-        log::debug!("Failed to read session memories");
+        tracing::debug!("Failed to read session memories");
         return String::new();
     };
 
@@ -56,7 +56,7 @@ pub async fn summary_context(pool: &Pool, session_id: Uuid) -> String {
             Some(tags) => match serde_json::from_str::<Vec<String>>(&tags) {
                 Ok(strings) => strings.join(", "),
                 Err(_) => {
-                    log::debug!("Failed to format session memory tags");
+                    tracing::debug!("Failed to format session memory tags");
                     return String::new();
                 }
             },

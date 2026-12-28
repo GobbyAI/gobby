@@ -8,7 +8,7 @@ use gobby_core::admission::py_strip;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{
-    SessionVariableError, decode_default_value, load_defaults, mutate_in,
+    SessionVariableError, SessionVariableMutation, decode_default_value, load_defaults, mutate_in,
 };
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference};
 use serde_json::{Map, Value, json};
@@ -79,12 +79,13 @@ pub const OPERATOR_RECORDS: [&str; 3] = [
 /// refuses them, so a user's rule effect, step handler, inline success variable or registry
 /// variable that sets one is refused where Python accepts it. The runtime's own writers write
 /// them directly.
-pub const RESERVED: [&str; 50] = [
+pub const RESERVED: [&str; 51] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
     "_block_reasons_shown",
     "_handoff_turn_end_pending",
+    crate::chat_rows::WEB_CHAT_CLEARED,
     SRT_RUN_SOCKET_ROOT,
     "consecutive_tool_blocks",
     "contested_terminal_expiry",
@@ -637,6 +638,43 @@ pub(crate) fn string_repr(text: &str) -> String {
     }
     repr.push(quote);
     repr
+}
+
+/// Sets the protected marker for a pipeline session owned by this machine.
+pub async fn mark_pipeline_agent_type(
+    pool: &Pool,
+    session_id: Uuid,
+    machine_id: Uuid,
+) -> Result<(), DomainError> {
+    let marked = pool
+        .transaction(None, async |txn| {
+            txn.acquire_lock(&SessionVariableMutation { session_id })
+                .await?;
+            let session = txn
+                .query_opt(
+                    "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2
+                     AND source = 'pipeline' FOR UPDATE",
+                    &[&session_id, &machine_id],
+                )
+                .await?;
+            if session.is_none() {
+                return Ok::<_, SessionVariableError>(false);
+            }
+            mutate_in(txn, session_id, &[AGENT_TYPE], false, |variables| {
+                variables.insert(AGENT_TYPE.to_owned(), Value::from("pipeline"));
+                (true, true)
+            })
+            .await
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    if !marked {
+        return Err(DomainError::new(
+            DomainErrorClass::Missing,
+            "Pipeline session is unavailable",
+        ));
+    }
+    Ok(())
 }
 
 /// Records the sandbox runtime's socket root for the session's run. `None` or an empty root

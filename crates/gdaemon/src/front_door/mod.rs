@@ -5,6 +5,8 @@ pub mod admission;
 pub mod auth;
 pub mod browser_testing;
 pub mod challenge;
+#[cfg(unix)]
+mod checkout_reads;
 pub mod claims;
 pub mod compare;
 pub mod cors;
@@ -13,6 +15,7 @@ pub mod health;
 pub mod hook_execution;
 pub mod hook_runtime;
 pub mod internal_call;
+mod nodehub;
 pub(crate) mod peer_identity;
 pub mod pre_proof;
 pub mod proxy;
@@ -48,6 +51,7 @@ use proxy::ProxyClient;
 use routes::RouteTable;
 
 use crate::websocket::broker::BroadcastBroker;
+use crate::websocket::lifetime::changes_credentials;
 use crate::websocket::transport::NativeWs;
 
 /// Shared state for one listener: its backend target and the proxy client.
@@ -195,6 +199,20 @@ impl FrontDoorState {
 }
 
 impl FrontDoorState {
+    async fn report_health(
+        &self,
+        response: Response<Body>,
+        periodic: Option<&crate::periodic::owners::PeriodicHealth>,
+    ) -> Response<Body> {
+        health::with_admission_report(
+            response,
+            self.admission.as_ref(),
+            self.context.degraded(),
+            periodic,
+        )
+        .await
+    }
+
     pub(crate) fn backend_unavailable(&self) -> Response<Body> {
         health::unavailable_with_admission(
             self.target,
@@ -227,7 +245,8 @@ enum Door {
 }
 
 impl FrontDoor {
-    pub fn new(state: FrontDoorState, table: RouteTable) -> Self {
+    pub fn new(mut state: FrontDoorState, table: RouteTable) -> Self {
+        state.native_ws = state.native_ws.with_terminal(table.terminal());
         Self {
             door: Door::Backend {
                 state: Arc::new(state),
@@ -261,6 +280,7 @@ impl FrontDoor {
         peer: SocketAddr,
         https: bool,
     ) -> Response<Body> {
+        nodehub::remember_checkout_header(&mut request);
         observe_peer(request.headers_mut(), peer, https);
         // The loopback compat endpoint is reachable only from gdaemon's own client, never
         // through either door, so it answers before claims, relays or the backend see it.
@@ -276,8 +296,9 @@ impl FrontDoor {
                 let path = decoded.as_str();
                 let post = request.method() == axum::http::Method::POST;
                 let internal = crate::nodes::internal_api::is_route(path);
-                // The node-admission route is the hub's alone: a node answers it as not found.
-                let hub_only = path == gobby_core::admission::NODE_ADMISSION_PATH;
+                // The node answers hub-only admission and checkout registration locally.
+                let hub_only = path == gobby_core::admission::NODE_ADMISSION_PATH
+                    || nodehub::is_checkout(request.method(), path);
                 let hook = post && path == "/api/hooks/execute";
                 let challenge = post && path == "/api/runtime/handshake/challenge";
                 if !decoded.round_trips() && (internal || hub_only || hook || challenge) {
@@ -301,6 +322,23 @@ impl FrontDoor {
                         Ok(request) => request,
                         Err(response) => return *response,
                     };
+                }
+                // This startup flag records that the Projects family was selected Native.
+                #[cfg(unix)]
+                if node.serves_attachments
+                    && request.method() == axum::http::Method::GET
+                    && !ws::is_upgrade(request.headers())
+                    && let Some(operation) = gobby_projects::node_admission::checkout_read(path)
+                {
+                    if !decoded.round_trips() {
+                        return request_path::refused();
+                    }
+                    return checkout_reads::serve(
+                        node.clone(),
+                        operation,
+                        request_path::for_native(request),
+                    )
+                    .await;
                 }
                 return if ws::is_upgrade(request.headers()) {
                     node.relay.splice(request, *ws_listener).await
@@ -360,13 +398,19 @@ impl FrontDoor {
         } else if preflight && !upgrade {
             claims::forward_preflight(backend_state, request).await
         } else {
+            let credentials = changes_credentials(request.method(), &request_path::of(&request));
             // The request keeps the serve pool's write fence as it stands now, so a lease
             // reacquired while it runs never lends it the new epoch.
             let served = serve_backend(backend_state, table, peer, request);
-            match backend_state.context.serve_pool() {
+            let response = match backend_state.context.serve_pool() {
                 Some(pool) => pool.capture_fence().scope(served).await,
                 None => served.await,
+            };
+            // Answered here or by Python, the change is made: open sockets prove theirs now.
+            if credentials && response.status().is_success() {
+                backend_state.native_ws.recheck_credentials();
             }
+            response
         };
         // CORS skips WebSocket upgrades, as Starlette's does.
         if !upgrade && response.extensions().get::<proxy::FromBackend>().is_none() {
@@ -382,13 +426,34 @@ async fn serve_backend(
     backend_state: &FrontDoorState,
     table: &RouteTable,
     peer: SocketAddr,
-    request: Request<Body>,
+    mut request: Request<Body>,
 ) -> Response<Body> {
     if let Some(response) = table.hook_shutdown_refusal(backend_state, &request) {
         return response;
     }
+    crate::mcp::tool_discovery::mark_gateway_request(table, &backend_state.context, &mut request);
     let mut state = backend_state.clone();
+    let health_path = !state.ws_listener
+        && !ws::is_upgrade(request.headers())
+        && request.method() == axum::http::Method::GET
+        && request_path::of(&request) == "/api/health";
+    let periodic = health_path
+        .then(|| {
+            state
+                .context
+                .extension::<crate::periodic::owners::PeriodicHealth>()
+        })
+        .flatten();
+    let health_request = health_path && (state.admission.is_some() || periodic.is_some());
+    if health_request {
+        request
+            .headers_mut()
+            .remove(axum::http::header::ACCEPT_ENCODING);
+    }
     let mut request = match claims::run_claims(table, &mut state, peer, request).await {
+        claims::Flow::Answer(response) if health_request => {
+            return state.report_health(response, periodic.as_deref()).await;
+        }
         claims::Flow::Answer(response) => return response,
         claims::Flow::Continue(request) => request,
     };
@@ -406,16 +471,9 @@ async fn serve_backend(
         }
     } else if state.ws_listener {
         upgrade_required()
-    } else if request.method() == axum::http::Method::GET
-        && request_path::of(&request) == "/api/health"
-        && let Some(admission) = &state.admission
-    {
-        let mut request = request;
-        request
-            .headers_mut()
-            .remove(axum::http::header::ACCEPT_ENCODING);
+    } else if health_request {
         let response = table.dispatch(&state, request).await;
-        health::with_admission_report(response, admission, state.context.degraded()).await
+        state.report_health(response, periodic.as_deref()).await
     } else {
         table.dispatch(&state, request).await
     }

@@ -6,10 +6,12 @@ use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::attachment_send::operator::OperatorIdentity;
 use crate::inbound::files::StoredInboundAttachment;
 use crate::inbound::{InboundIdentity, OperatorQuestionClaim, insert_with_attachments};
 use crate::inbound_access::allowed_senders;
 use crate::model::{ChannelConfig, CommsIdentity, CommsMessage, Direction, without_sink_metadata};
+use crate::telegram_actions::StoredAttachment;
 
 /// The filters and page of a message list, as Python's `list_messages` takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +76,8 @@ pub async fn channel_id_by_name(pool: &Pool, name: &str) -> Result<Option<Uuid>,
     Ok(row.map(|row| row.try_get("id")).transpose()?)
 }
 
-const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
+/// The columns [`channel`] reads.
+pub const CHANNEL_COLUMNS: &str = "id, channel_type, name, enabled, config_json, webhook_secret";
 
 /// Bind the first Telegram sender without replacing another writer's channel settings.
 pub async fn bind_first_sender(
@@ -133,7 +136,20 @@ pub async fn list_channels(
     rows.iter().map(channel).collect()
 }
 
-fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
+/// The channel `id` as `tx` sees it. With `hold`, nobody changes the row until `tx` ends.
+pub(crate) async fn channel_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    hold: bool,
+) -> Result<Option<ChannelConfig>, StoreError> {
+    let lock = if hold { " FOR SHARE" } else { "" };
+    let statement = format!("SELECT {CHANNEL_COLUMNS} FROM comms_channels WHERE id = $1{lock}");
+    let row = tx.query_opt(&statement, &[&id]).await?;
+    row.as_ref().map(channel).transpose()
+}
+
+/// The channel of a row with [`CHANNEL_COLUMNS`].
+pub fn channel(row: &tokio_postgres::Row) -> Result<ChannelConfig, StoreError> {
     let config: Value = row.try_get("config_json")?;
     Ok(ChannelConfig {
         id: row.try_get("id")?,
@@ -163,6 +179,32 @@ pub async fn identity_id_by_external(
         )
         .await?;
     Ok(row.map(|row| row.try_get("id")).transpose()?)
+}
+
+/// The linked identity and metadata used to find the enrolled operator's DM.
+pub async fn operator_identity(
+    pool: &Pool,
+    channel_id: Uuid,
+    external_user_id: &str,
+) -> Result<Option<OperatorIdentity>, StoreError> {
+    let client = pool.get().await?;
+    let row = client
+        .query_opt(
+            "SELECT id, metadata_json FROM comms_identities \
+             WHERE channel_id = $1 AND external_user_id = $2",
+            &[&channel_id, &external_user_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let Value::Object(metadata) = row.try_get("metadata_json")? else {
+        return Ok(None);
+    };
+    Ok(Some(OperatorIdentity {
+        id: row.try_get("id")?,
+        metadata,
+    }))
 }
 
 /// The identities on `channel_id`, or every identity, in no stated order: Python's
@@ -235,18 +277,19 @@ pub async fn upsert_inbound_identity(
     } else {
         None
     };
-    let client = pool.get().await?;
-    let row = client.query_one(
-        "INSERT INTO comms_identities (id, channel_id, external_user_id, external_username, session_id, metadata_json) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT (channel_id, external_user_id) DO UPDATE SET \
-         external_username = COALESCE(EXCLUDED.external_username, comms_identities.external_username), \
-         session_id = CASE WHEN $7 THEN EXCLUDED.session_id ELSE comms_identities.session_id END, \
-         metadata_json = comms_identities.metadata_json || EXCLUDED.metadata_json, updated_at = now() \
-         RETURNING id",
-        &[&identity.id, &identity.channel_id, &identity.external_user_id, &identity.external_username, &session, &metadata, &link_session],
-    ).await?;
-    Ok(row.try_get("id")?)
+    pool.transaction(None, async |tx| {
+        let row = tx.query_one(
+            "INSERT INTO comms_identities (id, channel_id, external_user_id, external_username, session_id, metadata_json) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (channel_id, external_user_id) DO UPDATE SET \
+             external_username = COALESCE(EXCLUDED.external_username, comms_identities.external_username), \
+             session_id = CASE WHEN $7 THEN EXCLUDED.session_id ELSE comms_identities.session_id END, \
+             metadata_json = comms_identities.metadata_json || EXCLUDED.metadata_json, updated_at = now() \
+             RETURNING id",
+            &[&identity.id, &identity.channel_id, &identity.external_user_id, &identity.external_username, &session, &metadata, &link_session],
+        ).await?;
+        Ok(row.try_get("id")?)
+    }).await
 }
 
 /// Link the identity `identity_id` to `session_id`, or unlink it with `None`, as Python's
@@ -257,72 +300,88 @@ pub async fn set_identity_session(
     identity_id: &str,
     session_id: Option<Uuid>,
 ) -> Result<(), StoreError> {
-    let client = pool.get().await?;
-    client
-        .execute(
+    pool.transaction(None, async |tx| {
+        tx.execute(
             "UPDATE comms_identities SET session_id = $1, updated_at = now() \
              WHERE id = $2::text::uuid AND session_id IS DISTINCT FROM $1",
             &[&session_id, &identity_id],
         )
         .await?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
-/// Python's set statement (`storage/communications.py:139-151`): the server merges one
-/// `{conversation_id: session_id}` pair into the targets map, creating the map when it is
-/// missing. Both values are bound parameters.
+/// Change one target key in the existing Python-compatible JSON map.
 const SET_TELEGRAM_AGENT_TARGET: &str = "\
 UPDATE comms_channels \
 SET config_json = jsonb_set(\
         config_json, '{telegram_agent_targets}', \
-        COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) \
-            || jsonb_build_object($2::text, $3::text), \
+        CASE WHEN $3::text IS NULL THEN \
+            COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) - $2::text \
+        ELSE COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) \
+            || jsonb_build_object($2::text, $3::text) END, \
         true\
     ), updated_at = now() \
-WHERE id = $1";
+WHERE id = $1 AND enabled AND channel_type = 'telegram' \
+RETURNING config_json->'telegram_agent_targets'";
 
-/// Python's clear statement (`storage/communications.py:125-137`): the server removes one
-/// key from the targets map, leaving `{}` after the last one. The key is a bound parameter.
-const CLEAR_TELEGRAM_AGENT_TARGET: &str = "\
-UPDATE comms_channels \
-SET config_json = jsonb_set(\
-        config_json, '{telegram_agent_targets}', \
-        COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) - $2::text, \
-        true\
-    ), updated_at = now() \
-WHERE id = $1";
-
-/// Set (`Some`) or remove (`None`) one key of the channel's
-/// `config_json.telegram_agent_targets` in one statement, leaving every other configuration
-/// key and target alone, as Python's `set_telegram_agent_target` does: the value is the
-/// session id as text, so Python reads the map back unchanged. The server applies the change
-/// to the row's current value, so the configuration is never read here, rewritten whole or
-/// returned.
+/// Mutate one durable Telegram target and retire the displaced queue in the same transaction.
+/// The named sessions also cover local dispositions such as an incoming holder's old queue.
+/// Returns the committed targets for the active overlay.
 pub async fn set_telegram_agent_target(
     pool: &Pool,
     channel_id: Uuid,
     conversation_id: &str,
     session_id: Option<Uuid>,
-) -> Result<(), StoreError> {
-    let client = pool.get().await?;
-    match session_id {
-        Some(session_id) => {
-            let session_id = session_id.to_string();
-            client
-                .execute(
-                    SET_TELEGRAM_AGENT_TARGET,
-                    &[&channel_id, &conversation_id, &session_id],
-                )
-                .await?;
+    retire_sessions: &[Uuid],
+) -> Result<Value, StoreError> {
+    let target = session_id.map(|id| id.to_string());
+    pool.fenced_transaction(None, async |tx| {
+        let locked = tx
+            .query_opt(
+                "SELECT config_json->'telegram_agent_targets'->>$2::text FROM comms_channels \
+                 WHERE id = $1 AND enabled AND channel_type = 'telegram' FOR UPDATE",
+                &[&channel_id, &conversation_id],
+            )
+            .await?
+            .ok_or(StoreError::Insert)?;
+        let displaced = locked
+            .try_get::<_, Option<String>>(0)?
+            .and_then(|stored| Uuid::parse_str(&stored).ok())
+            .filter(|stored| Some(*stored) != session_id);
+        let mut retire = retire_sessions.to_vec();
+        if let Some(displaced) = displaced.filter(|stored| !retire.contains(stored)) {
+            retire.push(displaced);
         }
-        None => {
-            client
-                .execute(
-                    CLEAR_TELEGRAM_AGENT_TARGET,
-                    &[&channel_id, &conversation_id],
-                )
-                .await?;
-        }
+        let row = tx
+            .query_one(
+                SET_TELEGRAM_AGENT_TARGET,
+                &[&channel_id, &conversation_id, &target],
+            )
+            .await?;
+        retire_transcripts_in(tx, &retire).await?;
+        Ok(row.try_get(0)?)
+    })
+    .await
+}
+
+/// Retire the unfinished queue when an attachment has no durable target to update.
+pub async fn cancel_transcript_messages(pool: &Pool, session: Uuid) -> Result<(), StoreError> {
+    pool.fenced_transaction(None, async |tx| retire_transcripts_in(tx, &[session]).await)
+        .await
+}
+
+async fn retire_transcripts_in(tx: &Transaction<'_>, sessions: &[Uuid]) -> Result<(), StoreError> {
+    if !sessions.is_empty() {
+        tx.execute(
+            "UPDATE comms_messages SET status = 'cancelled', \
+                 error = 'Transcript attachment changed before delivery' \
+             WHERE session_id = ANY($1::uuid[]) AND direction = 'outbound' \
+               AND metadata_json ? 'transcript_message_id' AND status IN ('pending', 'failed')",
+            &[&sessions],
+        )
+        .await?;
     }
     Ok(())
 }
@@ -360,7 +419,7 @@ pub async fn list_messages(
     rows.iter().map(message).collect()
 }
 
-fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
+pub(crate) fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
     let direction = match row.try_get::<_, &str>("direction")? {
         "inbound" => Direction::Inbound,
         "outbound" => Direction::Outbound,
@@ -384,7 +443,7 @@ fn message(row: &tokio_postgres::Row) -> Result<CommsMessage, StoreError> {
 }
 
 /// The `comms_messages` columns [`message`] reads, as Python's `SELECT *` returns them.
-const MESSAGE_COLUMNS: &str = "id, channel_id, identity_id, direction, content, content_type, \
+pub(crate) const MESSAGE_COLUMNS: &str = "id, channel_id, identity_id, direction, content, content_type, \
      platform_message_id, platform_thread_id, session_id, status, error, metadata_json, created_at";
 
 /// The stored message with this id (Python's `get_message`,
@@ -405,9 +464,8 @@ pub async fn recover_operator_messages(
     pool: &Pool,
     channel_id: Uuid,
 ) -> Result<Vec<CommsMessage>, StoreError> {
-    let client = pool.get().await?;
-    client
-        .execute(
+    pool.transaction(None, async |tx| {
+        tx.execute(
             "UPDATE comms_messages AS msg
              SET session_id = mailbox.to_session,
                  metadata_json = msg.metadata_json - 'operator_pending'
@@ -418,18 +476,67 @@ pub async fn recover_operator_messages(
             &[&channel_id],
         )
         .await?;
-    let rows = client
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM comms_messages
+                     WHERE channel_id = $1 AND direction = 'inbound'
+                       AND metadata_json @> '{{\"operator_pending\":true}}'::jsonb
+                     ORDER BY created_at, id"
+                ),
+                &[&channel_id],
+            )
+            .await?;
+        rows.iter().map(message).collect()
+    })
+    .await
+}
+
+/// The waiting rows of the channel whose mailbox delivery committed before they were settled.
+/// Their wakes may still be owed, and [`recover_operator_messages`] settles them.
+pub async fn unsettled_operator_deliveries(
+    pool: &Pool,
+    channel_id: Uuid,
+) -> Result<Vec<Uuid>, StoreError> {
+    let rows = pool
+        .get()
+        .await?
         .query(
-            &format!(
-                "SELECT {MESSAGE_COLUMNS} FROM comms_messages
-                 WHERE channel_id = $1 AND direction = 'inbound'
-                   AND metadata_json @> '{{\"operator_pending\":true}}'::jsonb
-                 ORDER BY created_at, id"
-            ),
+            "SELECT msg.id FROM comms_messages AS msg
+             JOIN inter_session_messages AS mailbox ON mailbox.id = msg.id
+             WHERE msg.channel_id = $1 AND mailbox.message_type = 'telegram_message'
+               AND msg.metadata_json @> '{\"operator_pending\":true}'::jsonb
+             ORDER BY msg.created_at, msg.id",
             &[&channel_id],
         )
         .await?;
-    rows.iter().map(message).collect()
+    rows.iter().map(|row| Ok(row.try_get(0)?)).collect()
+}
+
+/// The stored files of a message on this machine, oldest first.
+pub async fn message_attachments(
+    pool: &Pool,
+    machine_id: Uuid,
+    message_id: Uuid,
+) -> Result<Vec<StoredAttachment>, StoreError> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT filename, content_type, local_path FROM comms_attachments
+             WHERE message_id = $1 AND machine_id = $2 ORDER BY created_at",
+            &[&message_id, &machine_id],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(StoredAttachment {
+                filename: row.try_get(0)?,
+                content_type: row.try_get(1)?,
+                local_path: row.try_get(2)?,
+            })
+        })
+        .collect()
 }
 
 /// Completes an operator row against its effective session.
@@ -438,16 +545,17 @@ pub async fn complete_operator_message(
     message_id: Uuid,
     session_id: Uuid,
 ) -> Result<(), StoreError> {
-    pool.get()
-        .await?
-        .execute(
+    pool.transaction(None, async |tx| {
+        tx.execute(
             "UPDATE comms_messages
              SET session_id = $2, metadata_json = metadata_json - 'operator_pending'
              WHERE id = $1",
             &[&message_id, &session_id],
         )
         .await?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Records the first question disposition of a pending inbound row.
@@ -457,19 +565,63 @@ pub async fn claim_operator_question(
 ) -> Result<bool, StoreError> {
     let (message_id, channel_id) = claim.row_ids();
     let marker = serde_json::to_value(claim).map_err(StoreError::QuestionClaim)?;
-    let written = pool
-        .get()
-        .await?
-        .execute(
-            "UPDATE comms_messages
-             SET metadata_json = jsonb_set(metadata_json, '{operator_question}', $3)
-             WHERE id = $1 AND channel_id = $2 AND direction = 'inbound'
-               AND metadata_json @> '{\"operator_pending\":true}'::jsonb
-               AND NOT metadata_json ? 'operator_question'",
-            &[&message_id, &channel_id, &marker],
+    pool.transaction(None, async |tx| {
+        let written = tx
+            .execute(
+                "UPDATE comms_messages
+                 SET metadata_json = jsonb_set(metadata_json, '{operator_question}', $3)
+                 WHERE id = $1 AND channel_id = $2 AND direction = 'inbound'
+                   AND metadata_json @> '{\"operator_pending\":true}'::jsonb
+                   AND NOT metadata_json ? 'operator_question'",
+                &[&message_id, &channel_id, &marker],
+            )
+            .await?;
+        Ok(written == 1)
+    })
+    .await
+}
+
+/// Marks the waiting row `message_id` with the offline notice of its conversation. `false`
+/// when the row no longer waits, or a waiting row of the conversation already has the mark.
+///
+/// The channel row serializes the claims: two of them may name different rows, which the
+/// update's own row locks would not order.
+pub async fn claim_offline_notice(
+    pool: &Pool,
+    channel_id: Uuid,
+    conversation_id: &str,
+    message_id: Uuid,
+) -> Result<bool, StoreError> {
+    pool.transaction(None, async |tx| {
+        tx.execute(
+            "SELECT 1 FROM comms_channels WHERE id = $1 FOR NO KEY UPDATE",
+            &[&channel_id],
         )
         .await?;
-    Ok(written == 1)
+        // The conversation of a row is `telegram_actions::conversation_key`.
+        let marked = tx
+            .execute(
+                "UPDATE comms_messages AS msg
+                 SET metadata_json = msg.metadata_json || '{\"offline_notice\":true}'::jsonb
+                 WHERE msg.id = $1 AND msg.channel_id = $2 AND msg.direction = 'inbound'
+                   AND msg.metadata_json @> '{\"operator_pending\":true}'::jsonb
+                   AND NOT msg.metadata_json ? 'offline_notice'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM comms_messages AS other
+                     WHERE other.channel_id = $2 AND other.direction = 'inbound'
+                       AND other.metadata_json @> '{\"operator_pending\":true}'::jsonb
+                       AND other.metadata_json ? 'offline_notice'
+                       AND COALESCE(
+                         NULLIF(other.metadata_json->>'conversation_id', ''),
+                         'dm:' || (other.metadata_json->>'chat_id')
+                       ) = $3
+                   )",
+                &[&message_id, &channel_id, &conversation_id],
+            )
+            .await?;
+        Ok(marked == 1)
+    })
+    .await
 }
 
 /// Python's `get_message_by_platform_id` statement with its optional filters written as

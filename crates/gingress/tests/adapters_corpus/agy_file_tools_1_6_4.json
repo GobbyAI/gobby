@@ -1,0 +1,5 @@
+[
+  {"name": "write_file", "args": {"Path": "src/example.rs", "Content": "fn example() {}\n"}},
+  {"name": "read_file", "args": {"Path": "src/example.rs", "StartLine": 2, "EndLine": 4}},
+  {"name": "read_file", "args": {"Path": "src/example.rs"}}
+]

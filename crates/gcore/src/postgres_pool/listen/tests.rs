@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use gobby_test_support::hub_guard::{DbUrlError, database_url_with_env};
+use gobby_test_support::hub_guard::database_url_for_tests;
 use tokio::time::timeout;
 use tokio_postgres::NoTls;
 use uuid::Uuid;
@@ -11,12 +11,9 @@ use crate::postgres_pool::{Pool, PoolSettings};
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
+/// Never `None`: a missing hub panics.
 fn database_url() -> Result<Option<String>> {
-    match database_url_with_env(&|name| std::env::var(name).ok()) {
-        Ok(url) => Ok(Some(url)),
-        Err(DbUrlError::Unset) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    Ok(Some(database_url_for_tests()?))
 }
 
 fn pool(url: &str) -> Result<(Pool, String)> {

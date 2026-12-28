@@ -30,7 +30,10 @@ pub fn graph_boost(ctx: &Context, conn: Option<&mut postgres::Client>, query: &s
         match fts::search_symbols_exact_first_visible(conn, query, ctx, None, None, &[], 1) {
             Ok(results) => results,
             Err(error) => {
-                log::warn!("graph boost symbol resolution failed: {error:#}");
+                tracing::warn!(
+                    "graph boost symbol resolution failed: {}",
+                    gobby_core::postgres::error_class(error.as_ref())
+                );
                 return vec![];
             }
         };
@@ -128,6 +131,7 @@ mod tests {
             code_vectors: crate::config::CodeVectorSettings::default(),
             machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing: gobby_core::config::IndexingConfig::default(),
             daemon_url: None,
             grant_ai: None,
@@ -152,6 +156,7 @@ mod tests {
             code_vectors: crate::config::CodeVectorSettings::default(),
             machine_id: gobby_core::machine::read_local_machine_id().expect("read machine id"),
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing: gobby_core::config::IndexingConfig::default(),
             daemon_url: None,
             grant_ai: None,

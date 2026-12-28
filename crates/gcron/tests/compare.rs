@@ -88,10 +88,9 @@ async fn manual_run_compare_only_observes_committed_run() -> Result<()> {
     };
     let case = http::Case::http("run_shell")?;
     case.seed_identity(&db).await?;
-    let mut writer = db.connect().await?;
     let mut scheduler = Scheduler::new(http::MACHINE, Uuid::new_v4());
     let now = support::fixed_now();
-    scheduler.reconcile(&mut writer, now).await?;
+    scheduler.reconcile(&db.pool, now).await?;
     case.seed_rows(&db).await?;
     let parts = case.request()?.into_parts().0;
     let job: Uuid = parts
@@ -103,7 +102,7 @@ async fn manual_run_compare_only_observes_committed_run() -> Result<()> {
         .parse()?;
     let result = scheduler
         .manual(
-            &mut writer,
+            &db.pool,
             case.project,
             job,
             &SchedulerConfig::default(),

@@ -60,6 +60,7 @@ pub(super) fn part(
             config: handles.config.clone(),
         },
         terminal: terminal::TerminalOwners {
+            pool: Arc::clone(&handles.pool),
             turns,
             handoff: worker_handoff,
             worker: Arc::clone(&handles.worker_ops),
@@ -74,7 +75,7 @@ pub(super) fn help_routing(handles: &LaneHandles) -> Arc<dyn HelpRoutingSource> 
     })
 }
 
-pub(super) fn summary_scheduler(_handles: &LaneHandles) -> Arc<dyn SummaryScheduler> {
+pub(crate) fn summary_scheduler() -> Arc<dyn SummaryScheduler> {
     Arc::new(summaries::Summaries { services })
 }
 

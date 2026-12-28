@@ -443,14 +443,34 @@ pub(crate) async fn hand_off_claim_as(
     hand_off: &ClaimHandOff<'_>,
     probe: Option<&dyn CheckoutProbe>,
 ) -> Result<Transferred, TransferError> {
-    let reason = required_reason(hand_off.reason)?;
+    let prepared = prepare_hand_off(pool, &authority, hand_off, probe).await?;
+    pool.transaction(Some(&ClaimedTransition), async |tx| {
+        prepared.lock_recipient(tx, hand_off).await?;
+        prepared.apply(tx, &authority, hand_off).await
+    })
+    .await
+}
+
+/// Checkout observations are made outside the transaction that moves the claim.
+pub(crate) struct PreparedHandOff {
+    evidence: HolderEvidence,
+    observed: edit_adoption::Observed,
+}
+
+pub(crate) async fn prepare_hand_off(
+    pool: &Pool,
+    authority: &Authority<'_>,
+    hand_off: &ClaimHandOff<'_>,
+    probe: Option<&dyn CheckoutProbe>,
+) -> Result<PreparedHandOff, TransferError> {
+    required_reason(hand_off.reason)?;
     let caller_id = caller_id(authority.session_id())?;
     let holder_id = Uuid::parse_str(hand_off.holder).ok();
     let recipient_id = Uuid::parse_str(hand_off.recipient).ok();
     let task_id = task_id(hand_off.task_id)?;
     pool.transaction(None, async |tx| -> Result<(), TransferError> {
         let mut parties = parties(tx, caller_id, holder_id, task_id).await?;
-        let grant = granted(tx, &authority, caller_id, &mut parties).await?;
+        let grant = granted(tx, authority, caller_id, &mut parties).await?;
         if !may_manage(&grant.acting(), &parties) {
             return Err(TransferRefusal::ClaimAuthorityRequired.into());
         }
@@ -480,13 +500,35 @@ pub(crate) async fn hand_off_claim_as(
     )
     .await?;
     let observed = edit_adoption::observe(pool, recipient_id, hand_off.task_id, probe).await?;
-    let recipient_lock = AgentTaskClaimMutation(hand_off.recipient);
-    let lock: &dyn LockTarget = &recipient_lock;
-    pool.transaction(Some(&ClaimedTransition), async |tx| {
+    Ok(PreparedHandOff { evidence, observed })
+}
+
+impl PreparedHandOff {
+    pub(crate) async fn lock_recipient(
+        &self,
+        tx: &Transaction<'_>,
+        hand_off: &ClaimHandOff<'_>,
+    ) -> Result<(), TransferError> {
+        let recipient_lock = AgentTaskClaimMutation(hand_off.recipient);
+        let lock: &dyn LockTarget = &recipient_lock;
         tx.acquire_lock(lock).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn apply(
+        &self,
+        tx: &Transaction<'_>,
+        authority: &Authority<'_>,
+        hand_off: &ClaimHandOff<'_>,
+    ) -> Result<Transferred, TransferError> {
+        let reason = required_reason(hand_off.reason)?;
+        let caller_id = caller_id(authority.session_id())?;
+        let holder_id = Uuid::parse_str(hand_off.holder).ok();
+        let recipient_id = Uuid::parse_str(hand_off.recipient).ok();
+        let task_id = task_id(hand_off.task_id)?;
         let (mut parties, recipient) =
-            locked_parties(tx, &authority, caller_id, holder_id, recipient_id, task_id).await?;
-        let grant = granted(tx, &authority, caller_id, &mut parties).await?;
+            locked_parties(tx, authority, caller_id, holder_id, recipient_id, task_id).await?;
+        let grant = granted(tx, authority, caller_id, &mut parties).await?;
         let acting = grant.acting();
         let (holder, recipient) = match (&parties.holder, &recipient) {
             (Some(holder), Some(recipient))
@@ -501,13 +543,13 @@ pub(crate) async fn hand_off_claim_as(
         }
         // The recipient's binding first: a moved or held row that both rechecks read is the
         // recipient's conflict. Neither recheck writes.
-        if !edit_adoption::bound(tx, &observed).await? {
+        if !edit_adoption::bound(tx, &self.observed).await? {
             return Err(TransferRefusal::RecipientEditsChanged.into());
         }
-        if !evidence.holds(tx).await? {
+        if !self.evidence.holds(tx).await? {
             return Err(TransferRefusal::HolderCheckoutChanged.into());
         }
-        if !edit_adoption::adopt(tx, recipient.id, hand_off.task_id, &observed).await? {
+        if !edit_adoption::adopt(tx, recipient.id, hand_off.task_id, &self.observed).await? {
             return Err(TransferRefusal::RecipientEditsChanged.into());
         }
         let claim = Claim {
@@ -530,8 +572,7 @@ pub(crate) async fn hand_off_claim_as(
         )
         .await?;
         Ok(Transferred { task, event_id })
-    })
-    .await
+    }
 }
 
 fn required_reason(reason: &str) -> Result<&str, TransferRefusal> {

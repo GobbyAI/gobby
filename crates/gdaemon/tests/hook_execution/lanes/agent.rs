@@ -518,6 +518,11 @@ fn a_reused_parent_pid_with_another_start_time_counts_no_subagent() -> Result<()
 #[test]
 fn a_claude_subagent_boundary_leaves_every_session_as_it_was() -> Result<()> {
     let hub = busy_parent()?;
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "UPDATE sessions SET model = 'parent-model' WHERE id = $1::text::uuid",
+        &[&SESSION],
+    )?;
     let before = (row(&hub, SESSION)?, stored(&hub, SESSION)?, waits(&hub)?);
     let by_id = ("agent_id", json!("agent-1"));
     let by_path = (
@@ -538,6 +543,7 @@ fn a_claude_subagent_boundary_leaves_every_session_as_it_was() -> Result<()> {
                 "hook_event_name": name,
                 "trigger": "auto",
                 "source": "startup",
+                "model": "child-model",
             });
             input[*key] = value.clone();
             let mut delivery = Delivery::claude(hook_type, EpochScope::Local, input);
@@ -554,9 +560,13 @@ fn a_claude_subagent_boundary_leaves_every_session_as_it_was() -> Result<()> {
                 before,
                 "{name} by {key}"
             );
+            assert_eq!(
+                row(&hub, SESSION)?["model"],
+                "parent-model",
+                "{name} by {key}"
+            );
         }
     }
-    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
     let sessions: i64 = admin
         .query_one("SELECT count(*) FROM sessions", &[])?
         .get(0);

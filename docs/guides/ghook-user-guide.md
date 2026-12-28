@@ -63,6 +63,7 @@ takes precedence over marker ID and payload project ID. `GOBBY_HOOKS_DISABLED=1`
 skips before any dispatch side effects. `gobby hooks disable` and `enable`, run
 at the project root, set/remove the boolean `hooks_disabled` in `project.json`;
 the dispatcher also finds this flag from nested directories and Antigravity workspaces.
+The flag applies to operator-started sessions, and hooks remain active in sessions that carry Gobby's spawn marker.
 
 ### Planned Shutdown Fail-Open Handling
 

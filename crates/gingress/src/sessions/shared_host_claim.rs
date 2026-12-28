@@ -167,7 +167,7 @@ async fn live_pin(ports: SharedHostPorts<'_>, key: StartupKey<'_>) -> Result<boo
 fn refuse(reason: &str, key: StartupKey<'_>) -> SharedHostDecision {
     tracing::warn!(
         source = key.source.as_str(),
-        external_id = key.external_id,
+        external_id = crate::log_identifier(key.external_id),
         reason,
         "Machine hook refused"
     );

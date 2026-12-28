@@ -11,6 +11,7 @@ use gobby_core::route_family::BoxFut;
 use tokio::sync::watch;
 
 use super::broker::{BroadcastBroker, Registration};
+use super::lifetime::{End, Lifetime};
 use super::scheduler::{DurableWork, Scheduler};
 use super::transport::SHUTDOWN;
 
@@ -104,6 +105,7 @@ pub(super) struct Connection {
     registration: Registration,
     context: Arc<WsConnection>,
     lifecycle: Vec<Arc<dyn WsLifecyclePort>>,
+    lifetime: Option<Lifetime>,
     /// Dropped after [`Drop::drop`] has disconnected the registration.
     _enrollment: Enrollment,
 }
@@ -131,8 +133,15 @@ impl Connection {
             registration,
             context,
             lifecycle,
+            lifetime: None,
             _enrollment: enrollment,
         })
+    }
+
+    /// Ends the connection with the credential it was admitted by.
+    pub(super) fn with_lifetime(mut self, lifetime: Option<Lifetime>) -> Self {
+        self.lifetime = lifetime;
+        self
     }
 
     pub(super) fn context(&self) -> &Arc<WsConnection> {
@@ -157,7 +166,7 @@ impl Connection {
                     }
                 })
             },
-            |()| Box::pin(std::future::ready(())),
+            |(), _| Box::pin(std::future::ready(())),
         )
         .await;
     }
@@ -170,23 +179,41 @@ impl Connection {
         io: &mut T,
         writer_done: impl Future,
         drive: impl for<'a> FnOnce(&'a mut T, &'a mut Scheduler, Welcome<'a>) -> BoxFut<'a, ()>,
-        shutdown_io: impl for<'a> FnOnce(&'a mut T) -> BoxFut<'a, ()>,
+        end_io: impl for<'a> FnOnce(&'a mut T, Option<End>) -> BoxFut<'a, ()>,
     ) {
         let mut state = self.runtime.state.subscribe();
         let mut scheduler = self.runtime.scheduler();
-        let shutdown_close = tokio::select! {
-            biased;
-            _ = state.wait_for(|state| matches!(state.phase, Phase::Closing | Phase::Finished)) => true,
-            _ = writer_done => false,
-            _ = drive(io, &mut scheduler, Welcome { connection: &self }) => false,
+        let lifetime = self.lifetime.take();
+        let driven = async {
+            tokio::select! {
+                biased;
+                _ = writer_done => {}
+                _ = drive(io, &mut scheduler, Welcome { connection: &self }) => {}
+            }
         };
-        if shutdown_close {
-            let close = self.context.sender.close(1001, SHUTDOWN.into());
-            scheduler.cancel().await;
-            let _ = tokio::join!(close, shutdown_io(io));
-        } else {
-            self.broker.disconnect(&self.registration);
-            scheduler.cancel().await;
+        // `None` is the shutdown close, `Some(None)` an end the peer or the drive made.
+        let end = tokio::select! {
+            biased;
+            _ = state.wait_for(|state| matches!(state.phase, Phase::Closing | Phase::Finished)) => None,
+            end = Lifetime::guard(lifetime, driven) => Some(end),
+        };
+        match end {
+            None => {
+                let close = self.context.sender.close(1001, SHUTDOWN.into());
+                scheduler.cancel().await;
+                let _ = tokio::join!(close, end_io(io, None));
+            }
+            // The queued output goes with the retirement, and neither close waits for a
+            // handler or for the client to read.
+            Some(Some(end)) => {
+                let (code, reason) = end.close();
+                self.broker.retire_with(&self.registration, code, reason);
+                tokio::join!(scheduler.cancel(), end_io(io, Some(end)));
+            }
+            Some(None) => {
+                self.broker.disconnect(&self.registration);
+                scheduler.cancel().await;
+            }
         }
         // A peer can retire during deactivation, before it is safe to run hooks.
         let shutdown = state

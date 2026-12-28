@@ -1,6 +1,6 @@
 [package]
 name = "gobby-daemon"
-version = "0.4.203"
+version = "0.4.205"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -28,6 +28,7 @@ required-features = ["mcp-fixture"]
 
 [features]
 mcp-fixture = ["rmcp/server", "rmcp/transport-io"]
+memory-recovery-fixture = []
 
 [dependencies]
 anyhow = "1"
@@ -42,6 +43,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["h
 base64 = "0.22"
 bytes = "1"
 chrono = "0.4"
+chrono-tz = "=0.10.4"
 dirs = "6"
 clap = { version = "4", features = ["derive"] }
 gobby-agents = { path = "../gagents" }
@@ -55,9 +57,11 @@ postgres = "0.19"
 gobby-ai = { path = "../gai" }
 gobby-codeindex = { path = "../gcodeindex" }
 gobby-ingress = { path = "../gingress" }
+gobby-maintenance = { path = "../gmaint" }
 gobby-memory = { path = "../gmemory" }
 gobby-obs = { path = "../gobs" }
 gobby-pipelines = { path = "../gpipelines" }
+gobby-plans = { path = "../gplans" }
 gobby-projects = { path = "../gprojects" }
 gobby-runtime = { path = "../gruntime" }
 gobby-sessions = { path = "../gsessions" }
@@ -95,6 +99,7 @@ md-5 = "0.11"
 mime_guess = "2"
 rand = "0.8"
 sha2 = "0.10"
+thiserror = "2"
 time = { version = "0.3", features = ["formatting", "local-offset", "parsing"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = "0.7.18"
@@ -103,7 +108,7 @@ tower-service = "0.3"
 tracing = "0.1.44"
 tracing-subscriber = "0.3"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -115,24 +120,41 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1"] }
+log = "0.4"
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 time = { version = "0.3", features = ["parsing"] }
 assert_cmd = "2"
 tokio = { version = "1", features = ["test-util"] }
 # Ed25519 for the replay's send-time signed header vectors; already locked through rustls.
 ring = "0.17"
+gobby-client = { path = "../gclient" }
+gobby-code = { path = "../gcode" }
 gobby-ingress = { path = "../gingress", features = ["test-support"] }
 gobby-test-support = { path = "../gtest-support" }
 gobby-workflows = { path = "../gworkflows", features = ["test-support"] }
 # Test support only: the bounded-scope park gate the claim-fence tests use.
-gobby-core = { path = "../gcore", features = ["bounded-scope-park"] }
+gobby-core = { path = "../gcore", features = ["activation-test-support", "bounded-scope-park"] }
+
+[[test]]
+name = "mcp_oauth"
+path = "tests/mcp_oauth.rs"
+
 [[test]]
 name = "suite"
 path = "tests/suite.rs"
 
 [[test]]
+name = "code_index_children"
+path = "tests/code_index_children.rs"
+
+[[test]]
 name = "transcript_check"
 path = "tests/transcript_check/main.rs"
+
+[[test]]
+name = "mcp_external_dispatch"
+path = "tests/mcp_external_dispatch.rs"
+required-features = ["mcp-fixture"]
 
 # Native platform integrations keep their unsafe boundaries local.
 [lints]

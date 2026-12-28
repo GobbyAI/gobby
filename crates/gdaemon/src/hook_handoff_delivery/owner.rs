@@ -1,4 +1,10 @@
-use std::{future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc};
+use std::time::Duration;
+use std::{
+    future::Future,
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    sync::{Arc, PoisonError, Weak},
+};
 
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
@@ -21,13 +27,44 @@ use uuid::Uuid;
 use super::{
     Owner, agy,
     boundary::{BoundaryBinding, BoundaryRegistry},
-    command::{CompactComposer, Submission, command_for_source, submit_compact_command},
+    command::{
+        CompactComposer, InterruptFailure, Submission, command_for_source, submit_compact_command,
+    },
     watch::{
         Readiness, Reclaim, WATCH_WINDOW, observe_compact_transcript, reclaim_dispatch,
         wait_for_codex_readiness,
     },
 };
-use crate::hook_handlers::compact_continuation::{Owner as ContinuationOwner, Target};
+use crate::hook_handlers::compact_continuation::{
+    ContinuationError, ContinuationJob, Effect, Owner as ContinuationOwner, Scheduler, Target,
+};
+
+pub(crate) struct ContinuationScheduler(pub Weak<Owner>);
+
+// Match Python's compact_markers.py, giving the provider hook time to return.
+const CONTINUATION_DELAY: Duration = Duration::from_secs(1);
+
+impl Scheduler for ContinuationScheduler {
+    fn enqueue(&self, job: ContinuationJob) -> Effect<()> {
+        let owner = self
+            .0
+            .upgrade()
+            .ok_or(ContinuationError::Unavailable("handoff owner"))?;
+        let admitted = owner.enqueue(move |mut shutdown| async move {
+            tokio::select! {
+                () = sleep(CONTINUATION_DELAY) => {},
+                _ = shutdown.wait_for(|stopped| *stopped) => {},
+            }
+            if job.run(shutdown).await.is_err() {
+                tracing::warn!("compact handoff continuation did not settle");
+            }
+            Ok(())
+        });
+        admitted
+            .then_some(())
+            .ok_or(ContinuationError::Unavailable("handoff owner is stopping"))
+    }
+}
 
 /// Inputs from the verified terminal route. The composer owns its action hold.
 /// The observation future supplies only verified provider boundary evidence.
@@ -69,7 +106,7 @@ impl Owner {
         B: Future<Output = bool> + Send + 'static,
         N: FnOnce(Uuid) -> Continued + Send + 'static,
         Continued: Future<Output = Option<ContinuationTarget>> + Send,
-        Resolved: Future<Output = StagedDelivery<C, B, N>>,
+        Resolved: Future<Output = Option<StagedDelivery<C, B, N>>>,
     {
         for candidate in compact_recovery_candidates(pool, machine_id, self.dispatch_owner).await? {
             match candidate {
@@ -77,12 +114,12 @@ impl Owner {
                     session_id,
                     attempt_id,
                 } => {
-                    let mut delivery = resolve(session_id, attempt_id.clone()).await;
-                    if delivery.binding.session_id == session_id
+                    if let Some(mut delivery) = resolve(session_id, attempt_id.clone()).await
+                        && delivery.binding.session_id == session_id
                         && delivery.attempt_id == attempt_id
                     {
                         delivery.site = ClaimSite::Stop;
-                        self.schedule(pool.clone(), delivery).await;
+                        self.schedule(pool.clone(), delivery);
                     }
                 }
                 CompactRecovery::Expiry {
@@ -90,8 +127,7 @@ impl Owner {
                     attempt_id,
                 } => {
                     let transcripts = transcripts.cloned();
-                    self.schedule_expiry(pool.clone(), session_id, attempt_id, transcripts)
-                        .await;
+                    self.schedule_expiry(pool.clone(), session_id, attempt_id, transcripts);
                 }
             }
         }
@@ -99,7 +135,7 @@ impl Owner {
     }
 
     /// Admit before spawning so ordered shutdown can drain even a cancelled caller.
-    pub async fn schedule<C, B, N, Composer, Continued>(
+    pub fn schedule<C, B, N, Composer, Continued>(
         &self,
         pool: Arc<Pool>,
         delivery: StagedDelivery<C, B, N>,
@@ -116,12 +152,11 @@ impl Owner {
         self.enqueue(move |shutdown| async move {
             deliver(pool, boundary, dispatch_owner, delivery, shutdown).await
         })
-        .await
     }
 
     /// The watch and staged delivery use the same waiter registry. A staged
     /// dispatch decides how to settle its own provider boundary.
-    pub async fn schedule_codex_watch(
+    pub fn schedule_codex_watch(
         &self,
         pool: Arc<Pool>,
         continuation: Arc<ContinuationOwner>,
@@ -140,15 +175,15 @@ impl Owner {
             };
             if !boundary.has_submitted(target.session_id).await
                 && let Some(attempt_id) = release_codex_compact_wait(&pool, target.session_id, awaiting_since, compacted).await?
-                && let Err(error) = continuation.schedule_for_attempt(&target, None, Utc::now(), &attempt_id).await
+                && continuation.schedule_for_attempt(&target, None, Utc::now(), &attempt_id).await.is_err()
             {
-                tracing::warn!(%error, session_id = %target.session_id, "manual compact continuation could not be scheduled");
+                tracing::warn!(session_id = %target.session_id, "manual compact continuation could not be scheduled");
             }
             Ok(())
-        }).await
+        })
     }
 
-    pub async fn schedule_expiry(
+    pub fn schedule_expiry(
         &self,
         pool: Arc<Pool>,
         session_id: Uuid,
@@ -159,26 +194,25 @@ impl Owner {
             let transcripts = transcripts.as_ref();
             expire_retry_gate(&pool, session_id, &attempt_id, transcripts, &mut shutdown).await
         })
-        .await
     }
 
-    async fn enqueue<F>(&self, run: impl FnOnce(watch::Receiver<bool>) -> F) -> bool
+    fn enqueue<F>(&self, run: impl FnOnce(watch::Receiver<bool>) -> F) -> bool
     where
         F: Future<Output = Result<(), DomainError>> + Send + 'static,
     {
-        let mut jobs = self.jobs.lock().await;
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         if *self.shutdown.borrow() {
             return false;
         }
         while let Some(result) = jobs.try_join_next() {
             if let Err(error) = result {
-                tracing::error!(%error, "compact handoff worker failed");
+                tracing::error!(panicked = error.is_panic(), "compact handoff worker failed");
             }
         }
         let job = run(self.shutdown.subscribe());
         jobs.spawn(async move {
-            if let Err(error) = job.await {
-                tracing::warn!(%error, "compact handoff did not settle");
+            if job.await.is_err() {
+                tracing::warn!("compact handoff did not settle");
             }
         });
         true
@@ -198,11 +232,15 @@ impl Owner {
 
     /// Close admission, end observation waits, and let uncertain writes settle.
     pub async fn stop(&self) {
-        let mut jobs = self.jobs.lock().await;
         self.shutdown.send_replace(true);
+        let mut jobs =
+            std::mem::take(&mut *self.jobs.lock().unwrap_or_else(PoisonError::into_inner));
         while let Some(result) = jobs.join_next().await {
             if let Err(error) = result {
-                tracing::error!(%error, "compact handoff worker failed during shutdown");
+                tracing::error!(
+                    panicked = error.is_panic(),
+                    "compact handoff worker failed during shutdown"
+                );
             }
         }
     }
@@ -284,6 +322,32 @@ where
             } else {
                 submit(&pool, &boundary, &claim, command, composer, &mut shutdown).await
             };
+            if *shutdown.borrow()
+                && matches!(
+                    submission,
+                    Submission::Refused | Submission::PreparationRefused(_)
+                )
+            {
+                // Preserve the attempt for the next owner. A persisted submit marker, if any,
+                // still makes recovery confirm-only.
+                boundary.unregister(&claim).await;
+                return Ok(());
+            }
+            if let Submission::PreparationRefused(failure) = submission {
+                boundary.unregister(&claim).await;
+                let (code, reason) = match failure {
+                    InterruptFailure::ObservationUnavailable => (
+                        "interrupt_observation_unavailable",
+                        "provider transcript cannot confirm interruption",
+                    ),
+                    InterruptFailure::Unconfirmed => (
+                        "interrupt_unconfirmed",
+                        "provider turn interruption was not confirmed",
+                    ),
+                };
+                fail_staged_compact(&pool, &claim, code, reason).await?;
+                return Ok(());
+            }
             let mut continuation = None;
             let mut rejected = None;
             let observation = async {
@@ -316,7 +380,7 @@ where
                                     let pool = &pool;
                                     async move { receipt_staged_compact(pool, &claim, continuation).await }
                                 }).await {
-                                    tracing::warn!(%error, "observed compact receipt could not be committed");
+                                    tracing::warn!(error_class = error.class().as_str(), "observed compact receipt could not be committed");
                                 }
                             }
                             agy::Outcome::EmptyConversation => rejected = Some((
@@ -376,11 +440,12 @@ where
                     && target.external_id == binding.external_id
                     && target.scope.machine_id == binding.machine_id
                     && Some(target.scope.project_id) == binding.project_id))
-            && let Err(error) = continuation_owner
+            && continuation_owner
                 .schedule_for_attempt(&target, proof.as_deref(), Utc::now(), &attempt_id)
                 .await
+                .is_err()
         {
-            tracing::warn!(%error, %session_id, "compact continuation could not be scheduled");
+            tracing::warn!(%session_id, "compact continuation could not be scheduled");
         }
     }
     Ok(())
@@ -389,7 +454,7 @@ where
 async fn submit<C: CompactComposer>(
     pool: &Pool,
     boundary: &BoundaryRegistry,
-    claim: &DeliveryClaim,
+    claim: &Arc<DeliveryClaim>,
     command: &str,
     acquire: impl Future<Output = Option<C>>,
     shutdown: &mut watch::Receiver<bool>,
@@ -402,6 +467,7 @@ async fn submit<C: CompactComposer>(
     let Some(composer) = composer else {
         return Submission::Refused;
     };
+    composer.bind_claim(Arc::clone(claim));
     let submission = submit_compact_command(composer, command, || async {
         if *shutdown.borrow() {
             return false;
@@ -409,8 +475,8 @@ async fn submit<C: CompactComposer>(
         match prepare_compact_continuation(pool, claim).await {
             Ok(true) => boundary.arm(claim).await,
             Ok(false) => false,
-            Err(error) => {
-                tracing::warn!(%error, "compact continuation marker could not be persisted");
+            Err(_) => {
+                tracing::warn!("compact continuation marker could not be persisted");
                 false
             }
         }

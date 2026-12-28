@@ -8,7 +8,7 @@ use gobby_core::admission::VerifiedSocketPeer;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::{hook_rows::HookMutationScope, model::SessionRow};
-use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
+use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
 use gobby_terminals::repository::{self, Backend, Ownership, RepositoryError, State, Terminal};
 use gobby_terminals::write::verified_submit::{
     ComposerKey, ComposerProbe, ComposerState, VerifiedSubmitLease, VerifiedSubmitOutcome,
@@ -28,9 +28,15 @@ use super::session_start::terminal_owner::{
     native::{Verification, verify_terminal},
 };
 
+mod compact_composer;
+mod compact_controls;
+pub(crate) use compact_controls::open_compact_cursor;
 mod receipt_book;
+mod recovered_pane;
 
+pub(crate) use compact_composer::NativeCompactComposer;
 pub use receipt_book::{PromptReceipt, PromptReceiptBook, PromptReceipts};
+pub(crate) use recovered_pane::RecoveredLocalPane;
 
 const PROOF_WINDOW: Duration = Duration::from_secs(5);
 const PROOF_POLL: Duration = Duration::from_millis(200);
@@ -44,7 +50,7 @@ pub struct TurnState {
 }
 
 impl TurnState {
-    fn writable(&self) -> bool {
+    pub(crate) fn writable(&self) -> bool {
         !self.has_input_or_approval_wait
             && matches!(
                 self.status.as_str(),
@@ -71,6 +77,11 @@ pub trait ComposerAttempt: Send + Sync {
     ) -> BoxFut<'a, Effect<Box<dyn PromptReceipt + 'a>>>;
     fn acknowledge_command(&self, command: &'static str) -> BoxFut<'_, Effect<bool>>;
     fn read(&self) -> BoxFut<'_, Effect<ComposerRead>>;
+    fn wipe_initial<'a>(
+        &'a self,
+        prompt: &'a str,
+        observed: ComposerRead,
+    ) -> BoxFut<'a, Effect<bool>>;
     fn drain<'a>(&'a self, prompt: &'a str, observed: ComposerRead) -> BoxFut<'a, Effect<bool>>;
     fn prove_empty(&self) -> BoxFut<'_, Effect<bool>>;
     /// Revalidate both writes and arm only at the admitted Enter dispatch.
@@ -212,6 +223,8 @@ impl PromptReceiptPublisher for NativePromptPublisher<'_> {
 /// The writer's runtime must record writes and host input in this same ledger
 /// before the next guard check.
 pub struct NativeContinuationHost<'a> {
+    pub compact_claim: Option<&'a gobby_sessions::handoff_dispatch::DeliveryClaim>,
+    pub handoff_attempt: Option<&'a str>,
     pub pool: &'a Pool,
     pub writer: &'a Coordinator,
     pub action_hold: Option<&'a ActionHold>,
@@ -222,6 +235,39 @@ pub struct NativeContinuationHost<'a> {
 }
 
 impl NativeContinuationHost<'_> {
+    async fn acquire_native<'a>(
+        &'a self,
+        target: &'a Target,
+        baseline: Option<i64>,
+    ) -> Effect<Option<NativeAttempt<'a>>> {
+        let terminal_id = self.pane.terminal_id();
+        let lease = if let Some(hold) = self.action_hold {
+            let Ok(lease) = self
+                .writer
+                .lock_verified_submit_under_hold(terminal_id, hold)
+                .await
+            else {
+                return Ok(None);
+            };
+            lease
+        } else {
+            self.writer.lock_verified_submit(terminal_id).await
+        };
+        let Some(terminal) = self.terminal().await? else {
+            return Ok(None);
+        };
+        if self.bound_turn(target, &terminal).await?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(NativeAttempt {
+            host: self,
+            target,
+            lease,
+            terminal,
+            baseline,
+        }))
+    }
+
     async fn binding_matches(&self, target: &Target, terminal: &Terminal) -> bool {
         terminal.state == State::Live
             && terminal.id == self.pane.terminal_id()
@@ -233,6 +279,20 @@ impl NativeContinuationHost<'_> {
 
     async fn bound_turn(&self, target: &Target, terminal: &Terminal) -> Effect<Option<TurnState>> {
         if !self.binding_matches(target, terminal).await {
+            return Ok(None);
+        }
+        if let Some(claim) = self.compact_claim
+            && (claim.session_id != target.session_id
+                || !claim.is_current(self.pool).await.unwrap_or(false))
+        {
+            return Ok(None);
+        }
+        if let Some(expected) = self.handoff_attempt
+            && !matches!(
+                super::compact_continuation::current_attempt(self.pool, target.session_id).await?,
+                Some((attempt, true)) if attempt == expected
+            )
+        {
             return Ok(None);
         }
         self.turn_state(target, terminal.id).await
@@ -288,33 +348,10 @@ impl ContinuationHost for NativeContinuationHost<'_> {
         baseline: Option<i64>,
     ) -> BoxFut<'a, Effect<Option<Box<dyn ComposerAttempt + 'a>>>> {
         Box::pin(async move {
-            let terminal_id = self.pane.terminal_id();
-            let lease = if let Some(hold) = self.action_hold {
-                let Ok(lease) = self
-                    .writer
-                    .lock_verified_submit_under_hold(terminal_id, hold)
-                    .await
-                else {
-                    return Ok(None);
-                };
-                lease
-            } else {
-                self.writer.lock_verified_submit(terminal_id).await
-            };
-            let Some(terminal) = self.terminal().await? else {
-                return Ok(None);
-            };
-            if self.bound_turn(target, &terminal).await?.is_none() {
-                return Ok(None);
-            }
-            let attempt: Box<dyn ComposerAttempt + 'a> = Box::new(NativeAttempt {
-                host: self,
-                target,
-                lease,
-                terminal,
-                baseline,
-            });
-            Ok(Some(attempt))
+            Ok(self
+                .acquire_native(target, baseline)
+                .await?
+                .map(|attempt| Box::new(attempt) as Box<dyn ComposerAttempt + 'a>))
         })
     }
 }
@@ -362,7 +399,12 @@ impl ComposerAttempt for NativeAttempt<'_> {
             };
             self.same_pane(&current)
                 && matches!(self.host.bound_turn(self.target, &current).await,
-                    Ok(Some(turn)) if turn.writable() && Some(turn.generation) == self.baseline)
+                Ok(Some(turn)) if Some(turn.generation) == self.baseline
+                    && if self.host.compact_claim.is_some() {
+                        turn.compact_writable() && turn.status != "active"
+                    } else {
+                        turn.writable()
+                    })
         })
     }
 
@@ -413,6 +455,45 @@ impl ComposerAttempt for NativeAttempt<'_> {
 
     fn read(&self) -> BoxFut<'_, Effect<ComposerRead>> {
         Box::pin(async { Ok(self.read_ledger().await) })
+    }
+
+    fn wipe_initial<'a>(
+        &'a self,
+        prompt: &'a str,
+        observed: ComposerRead,
+    ) -> BoxFut<'a, Effect<bool>> {
+        Box::pin(async move {
+            let terminal_id = self.terminal.id.to_string();
+            if self
+                .host
+                .ledger
+                .lock()
+                .await
+                .tracked_read_for_delivery(&terminal_id)
+                != Some(observed)
+            {
+                return Ok(false);
+            }
+            let guard = InitialWipeCheck {
+                attempt: self,
+                prompt,
+            };
+            let request = self.request(prompt);
+            if !matches!(
+                self.lease
+                    .wipe_composer(&request, self.host.probe, &guard, PROOF_WINDOW, PROOF_POLL)
+                    .await,
+                Ok(true)
+            ) {
+                return Ok(false);
+            }
+            let mut ledger = self.host.ledger.lock().await;
+            if !wipe_still_allowed(ledger.tracked_read_for_delivery(&terminal_id), prompt) {
+                return Ok(false);
+            }
+            ledger.release(&terminal_id);
+            Ok(true)
+        })
     }
 
     fn drain<'a>(&'a self, prompt: &'a str, observed: ComposerRead) -> BoxFut<'a, Effect<bool>> {
@@ -546,6 +627,30 @@ impl ComposerAttempt for NativeAttempt<'_> {
                 }
                 _ => TerminalWrite::Uncertain,
             })
+        })
+    }
+}
+
+struct InitialWipeCheck<'a> {
+    attempt: &'a NativeAttempt<'a>,
+    prompt: &'a str,
+}
+
+impl VerifiedWriteGuard for InitialWipeCheck<'_> {
+    fn allows<'a>(&'a self, terminal: &'a Terminal, write: VerifiedWrite) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            let attempt = self.attempt;
+            if !matches!(write, VerifiedWrite::Drain)
+                || !attempt.same_pane(terminal)
+                || !attempt.writable().await
+            {
+                return false;
+            }
+            let ledger = attempt.host.ledger.lock().await;
+            wipe_still_allowed(
+                ledger.tracked_read_for_delivery(&terminal.id.to_string()),
+                self.prompt,
+            )
         })
     }
 }
@@ -700,13 +805,11 @@ impl Submission<'_> {
         match self.attempt.read().await {
             Ok(observed) if holds(&observed, self.prompt) => self.enter(observed).await,
             Ok(ComposerRead::Empty) => self.paste().await,
-            Ok(
-                observed @ ComposerRead::Held {
-                    text: Some(_),
-                    unsubmitted: true,
-                },
-            ) => {
-                if self.drain(observed).await {
+            Ok(observed) if can_replace_composer(&observed) => {
+                if matches!(
+                    self.attempt.wipe_initial(self.prompt, observed).await,
+                    Ok(true)
+                ) {
                     self.paste().await
                 } else {
                     TerminalWrite::Refused
@@ -786,6 +889,21 @@ fn holds(observed: &ComposerRead, prompt: &str) -> bool {
     matches!(observed, ComposerRead::Held { text: Some(text), .. } if text == prompt)
 }
 
+fn can_replace_composer(observed: &ComposerRead) -> bool {
+    matches!(
+        observed,
+        ComposerRead::Draft { .. }
+            | ComposerRead::Held { .. }
+            | ComposerRead::Blocked(BlockReason::Gap | BlockReason::Interrupt)
+    )
+}
+
+fn wipe_still_allowed(observed: Option<ComposerRead>, prompt: &str) -> bool {
+    observed.is_some_and(|state| {
+        state == ComposerRead::Empty || (can_replace_composer(&state) && !holds(&state, prompt))
+    })
+}
+
 impl<H: ContinuationHost> ContinuationDelivery<H> {
     pub fn new(host: H) -> Self {
         Self { host }
@@ -810,6 +928,25 @@ impl<H: ContinuationHost> Delivery for ContinuationDelivery<H> {
         &'a self,
         target: &'a Target,
         prompt: &'a str,
+    ) -> BoxFut<'a, Effect<TypedDelivery>> {
+        self.submit_with_retry(target, prompt, target.source != SessionSource::Agy)
+    }
+}
+
+impl<H: ContinuationHost> ContinuationDelivery<H> {
+    pub(crate) fn submit_once<'a>(
+        &'a self,
+        target: &'a Target,
+        prompt: &'a str,
+    ) -> BoxFut<'a, Effect<TypedDelivery>> {
+        self.submit_with_retry(target, prompt, false)
+    }
+
+    fn submit_with_retry<'a>(
+        &'a self,
+        target: &'a Target,
+        prompt: &'a str,
+        retry: bool,
     ) -> BoxFut<'a, Effect<TypedDelivery>> {
         Box::pin(async move {
             let is_agy = target.source == SessionSource::Agy;
@@ -839,7 +976,7 @@ impl<H: ContinuationHost> Delivery for ContinuationDelivery<H> {
                 attempt: attempt.as_ref(),
                 receipt: receipt.as_ref(),
             }
-            .run(!is_agy)
+            .run(retry)
             .await;
             if is_agy
                 && outcome == TypedDelivery::NotSent

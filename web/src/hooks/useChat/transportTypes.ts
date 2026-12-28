@@ -1,4 +1,5 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
+import type { SocketBackoff } from "../socketBackoff";
 import type {
   AcpAvailableCommand,
   ApprovalOption,
@@ -120,8 +121,15 @@ export interface StateSetters {
   setWorktreePath: Setter<string | null>;
 }
 
+export interface StreamExpiry {
+  requestId: string | null;
+  // An elapsed deadline stays pending while the socket is provisionally open.
+  timer: number | null;
+}
+
 export interface ConnectionRefs {
-  reconnectTimeoutRef: MutableRefObject<number | null>;
+  backoff: SocketBackoff;
+  streamExpiryRef: MutableRefObject<StreamExpiry | null>;
   wsRef: MutableRefObject<WebSocket | null>;
 }
 

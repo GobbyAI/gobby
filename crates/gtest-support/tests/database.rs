@@ -1,5 +1,4 @@
-//! Per-run database lifecycle on the test hub. Tests that touch the hub
-//! skip with a printed line when DATABASE_URL is unset; the sweep refusals need no hub.
+//! Per-run database lifecycle on the test hub. The sweep refusals need no hub.
 
 use std::future::Future;
 use std::io::ErrorKind;
@@ -15,26 +14,22 @@ use tokio_postgres::NoTls;
 
 use gobby_test_support::database::{
     DatabaseError, create_database, database_exists, drop_database, new_run_suffix,
-    reap_orphaned_principal_roles, start_migrated_run_database, start_run_database, sweep_dead_pid,
+    reap_orphaned_principal_roles, start_migrated_run_database, start_migrated_run_database_within,
+    start_run_database, sweep_dead_pid,
 };
 use gobby_test_support::hub_guard::{
-    DbUrlError, GuardMode, HARNESS_DATABASE_PREFIX, HubGuard, SHARED_PORTS, check_test_hub,
+    GuardMode, HARNESS_DATABASE_PREFIX, HubGuard, SHARED_PORTS, check_test_hub,
     database_url_for_tests, derive_run_url, harness_database_name, maintenance_url,
     run_database_pid,
 };
 
 use super::guard::materialize_profile;
 
-/// The hub URL, or `None` after printing why the test is skipped.
+/// The hub URL. Always `Some`: a missing or refused hub panics.
 fn test_hub_url() -> Option<String> {
-    match database_url_for_tests() {
-        Ok(url) => Some(url),
-        Err(DbUrlError::Unset) => {
-            println!("skipping: DATABASE_URL is unset, so the test hub is not available");
-            None
-        }
-        Err(DbUrlError::Refused(error)) => panic!("DATABASE_URL is refused: {error}"),
-    }
+    Some(
+        database_url_for_tests().unwrap_or_else(|error| panic!("DATABASE_URL is refused: {error}")),
+    )
 }
 
 fn strict_guard(url: &str) -> HubGuard {
@@ -623,13 +618,25 @@ fn write_schema_version(run_url: &str, version: i64) {
 fn initializer(
     version: i64,
     calls: &Arc<AtomicUsize>,
-) -> impl FnOnce(&str) -> anyhow::Result<()> + Send + use<> + 'static {
+) -> impl FnMut(&str) -> anyhow::Result<()> + Send + use<> + 'static {
     let calls = Arc::clone(calls);
     move |run_url| {
         calls.fetch_add(1, Ordering::SeqCst);
         write_schema_version(run_url, version);
         Ok(())
     }
+}
+
+/// Fails on the server with `message` and the SQLSTATE `code`.
+fn raise(run_url: &str, code: &str, message: &str) -> anyhow::Result<()> {
+    let statement =
+        format!("DO $$ BEGIN RAISE EXCEPTION '{message}' USING ERRCODE = '{code}'; END $$");
+    block_on(async {
+        let (client, connection) = tokio_postgres::connect(run_url, NoTls).await?;
+        tokio::spawn(connection);
+        client.batch_execute(&statement).await
+    })?;
+    Ok(())
 }
 
 fn database_oid_exists(admin: &str, oid: i64) -> bool {
@@ -891,4 +898,102 @@ fn an_initializer_at_another_schema_version_publishes_nothing() {
         !database_oid_exists(&admin, staging),
         "the refused staging database was left on the hub"
     );
+}
+
+/// A lock timeout is known by its SQLSTATE, or by the text of a command that failed on one.
+/// Every try gets the same staging database, which becomes the template.
+#[test]
+fn a_template_build_outlasts_lock_timeouts() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let (hash, expected) = pinned_schema();
+    let template = PrivateTemplate::new(&admin, &hash);
+    let staged: Arc<Mutex<Vec<Option<i64>>>> = Arc::default();
+    let record = Arc::clone(&staged);
+
+    let run = start_migrated_run_database(&guard, template.protocol, &hash, move |run_url| {
+        let mut staged = record.lock().expect("record the staging database");
+        staged.push(scalar_i64(
+            run_url,
+            "SELECT oid::bigint FROM pg_database WHERE datname = current_database()",
+        ));
+        match staged.len() {
+            1 => raise(run_url, "55P03", "busy"),
+            2 => anyhow::bail!("ERROR: canceling statement due to lock timeout"),
+            _ => {
+                write_schema_version(run_url, expected);
+                Ok(())
+            }
+        }
+    })
+    .expect("start after two lock timeouts");
+
+    assert_eq!(schema_version(run.url()), Some(expected));
+    let published = template.oid();
+    assert!(published.is_some(), "no template was published");
+    assert_eq!(
+        *staged.lock().expect("read the staging databases"),
+        [published; 3]
+    );
+    run.teardown().expect("teardown");
+}
+
+/// The SQLSTATE wins over the text, so an error that only mentions a lock timeout ends the build.
+#[test]
+fn a_template_build_repeats_no_other_error() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let (hash, _) = pinned_schema();
+    let template = PrivateTemplate::new(&admin, &hash);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+
+    let error = start_migrated_run_database(&guard, template.protocol, &hash, move |run_url| {
+        // Bounded, so a build that repeats this error fails the row and does not loop.
+        anyhow::ensure!(count.fetch_add(1, Ordering::SeqCst) == 0, "called again");
+        raise(run_url, "P0001", "no lock timeout")
+    })
+    .map(|run| run.name().map(str::to_owned))
+    .expect_err("another error ends the build");
+
+    assert!(matches!(error, DatabaseError::Template(_)), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(template.oid(), None, "a failed build was published");
+}
+
+#[test]
+fn a_template_build_gives_up_after_its_deadline() {
+    let Some(url) = test_hub_url() else {
+        return;
+    };
+    let admin = maintenance_url(&url);
+    let guard = strict_guard(&url);
+    let (hash, _) = pinned_schema();
+    let template = PrivateTemplate::new(&admin, &hash);
+    let mut called = false;
+
+    let error = start_migrated_run_database_within(
+        &guard,
+        template.protocol,
+        &hash,
+        Duration::ZERO,
+        move |run_url| {
+            anyhow::ensure!(!called, "called after the deadline");
+            called = true;
+            raise(run_url, "55P03", "still busy")
+        },
+    )
+    .map(|run| run.name().map(str::to_owned))
+    .expect_err("the build gives up");
+
+    let message = error.to_string();
+    assert!(message.contains("tries: 1"), "{message}");
+    assert!(message.contains("still busy"), "{message}");
+    assert_eq!(template.oid(), None, "a failed build was published");
 }

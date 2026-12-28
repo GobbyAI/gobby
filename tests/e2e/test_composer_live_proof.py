@@ -43,6 +43,7 @@ from tests.e2e.conftest import (
     DaemonInstance,
     copy_daemon_api_key,
     link_spawning_operator_srt,
+    name_project_for_seat_spawns,
     native_daemon_command,
     prepare_daemon_env,
     terminate_process_tree,
@@ -140,6 +141,7 @@ async def composer_fixture(
     nested.mkdir(mode=0o700, exist_ok=True)
     (nested / "bin").symlink_to(native_bin, target_is_directory=True)
     link_spawning_operator_srt(home)
+    name_project_for_seat_spawns(postgres_db)
     # Short private socket root accommodates macOS AF_UNIX limits.
     root = Path(tempfile.mkdtemp(prefix="p"))
     host = root / "h"

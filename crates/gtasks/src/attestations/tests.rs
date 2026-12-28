@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, SecondsFormat, Utc};
+use gobby_core::session_variables::{SessionVariableMutation, merge_variables_in};
 use serde_json::{Map, Value, json};
 use tokio::sync::oneshot;
 use tokio_postgres::Client;
@@ -9,7 +10,8 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::author::tests::{
-    AUTHOR_SESSION, FixturePolicy, OTHER_SESSION, committed, rolled_back, test_pool, with_authors,
+    AUTHOR_SESSION, FixturePolicy, MACHINE, OTHER_SESSION, committed, rolled_back, test_pool,
+    with_authors,
 };
 use super::{
     AttestationRefusal, AttestationRow, append_attestation, attestation_history,
@@ -420,6 +422,239 @@ fn append_refuses_a_missing_task() -> Result<()> {
 }
 
 #[test]
+fn a_failed_claim_handoff_leaves_no_new_evidence_or_task_update() -> Result<()> {
+    with_authors(async |client, pool| {
+        let task: Uuid = ROOT.parse()?;
+        let before = task_updated_at(&client, task).await?;
+        let policy = FixturePolicy {
+            claim_recipient: Some("fixture-recipient-without-an-active-run"),
+            ..FixturePolicy::default()
+        };
+        let evidence = submission(json!({"checked": true}), Some("fixture-stage"))?;
+        let outcome =
+            super::record_attestation(&pool, &policy, AUTHOR_SESSION, ROOT, evidence).await;
+
+        assert!(matches!(
+            outcome,
+            Err(super::AttestationRefusal::Refused(_))
+        ));
+        assert!(crate::detail::attestations(&client, ROOT).await?.is_empty());
+        assert_eq!(task_updated_at(&client, task).await?, before);
+        Ok(())
+    })
+}
+
+struct CleanCheckout;
+
+impl crate::write::claim_transfer::CheckoutProbe for CleanCheckout {
+    fn holder_checkout<'a>(
+        &'a self,
+        _evidence: &'a crate::write::claim_transfer::HolderEvidence,
+    ) -> gobby_core::route_family::BoxFut<'a, crate::write::claim_transfer::CheckoutState> {
+        Box::pin(async { crate::write::claim_transfer::CheckoutState::Clean })
+    }
+}
+
+async fn stage_fixture(client: &Client) -> Result<FixturePolicy> {
+    client
+        .batch_execute(&format!(
+            "UPDATE tasks SET claimed_by_session_id = '{AUTHOR_SESSION}' WHERE id = '{ROOT}';
+         UPDATE agent_definitions SET definition_json = '
+            {{\"name\":\"fixture-author\",\"capabilities\":[\"manage_task_claims\"],
+              \"prompts\":{{\"agent\":\"fixture\"}},\"workflows\":{{\"rule_selectors\":{{}}}},
+              \"fixture_grants\":[]}}' WHERE name = 'fixture-author';
+         INSERT INTO agent_definitions (id, name, definition_json)
+         VALUES (gen_random_uuid(), 'fixture-recipient', '{{\"fixture_grants\":[]}}');
+         UPDATE session_variables SET variables = '{{\"_agent_type\":\"fixture-recipient\"}}'
+         WHERE session_id = '{OTHER_SESSION}';"
+        ))
+        .await?;
+    client
+        .execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, task_id,
+                                 provider, prompt, status, created_at)
+         SELECT $1::text::uuid, machine_id, id, $2::text::uuid, $3::text::uuid,
+                'claude', 'Fixture prompt', 'running', now()
+         FROM sessions WHERE id = $4::text::uuid",
+            &[&ASSIGNED_RUN, &OTHER_SESSION, &ROOT, &AUTHOR_SESSION],
+        )
+        .await?;
+    Ok(FixturePolicy {
+        claim_recipient: Some("fixture-recipient"),
+        ..FixturePolicy::default()
+    })
+}
+
+#[test]
+fn claim_handoff_moves_once_and_replay_returns_the_original_record() -> Result<()> {
+    with_authors(async |client, pool| {
+        let policy = stage_fixture(&client).await?;
+        let evidence = submission(json!({"checked": true}), Some("stage-once"))?;
+        let first = super::record_attestation_with_probe(
+            &pool,
+            &policy,
+            AUTHOR_SESSION,
+            ROOT,
+            evidence.clone(),
+            Some((MACHINE.parse()?, &CleanCheckout)),
+        )
+        .await
+        .map_err(|error| anyhow!("{error:?}"))?;
+        assert_eq!(first["created"], true);
+        let owner: String = client
+            .query_one(
+                "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1",
+                &[&ROOT.parse::<Uuid>()?],
+            )
+            .await?
+            .get(0);
+        assert_eq!(owner, OTHER_SESSION);
+        let replay = record_attestation(&pool, &policy, AUTHOR_SESSION, ROOT, evidence)
+            .await
+            .map_err(|error| anyhow!("{error:?}"))?;
+        assert_eq!(replay["created"], false);
+        assert_eq!(replay["record"], first["record"]);
+        assert_eq!(
+            crate::detail::attestations(&client, ROOT).await?,
+            [first["record"].clone()]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn competing_claim_handoffs_commit_only_the_winners_evidence() -> Result<()> {
+    with_authors(async |client, pool| {
+        let policy = stage_fixture(&client).await?;
+        let first = submission(json!({"checked": true}), Some("first"))?;
+        let second = submission(json!({"checked": true}), Some("second"))?;
+        let checkout = Some((
+            MACHINE.parse()?,
+            &CleanCheckout as &dyn crate::write::claim_transfer::CheckoutProbe,
+        ));
+        let (a, b) = tokio::join!(
+            super::record_attestation_with_probe(
+                &pool,
+                &policy,
+                AUTHOR_SESSION,
+                ROOT,
+                first,
+                checkout
+            ),
+            super::record_attestation_with_probe(
+                &pool,
+                &policy,
+                AUTHOR_SESSION,
+                ROOT,
+                second,
+                checkout
+            ),
+        );
+        let (winner, loser) = match (a, b) {
+            (Ok(record), Err(error)) | (Err(error), Ok(record)) => (record, error),
+            outcomes => return Err(anyhow!("expected exactly one handoff: {outcomes:?}")),
+        };
+        assert!(matches!(loser, AttestationRefusal::Refused(_)));
+        assert_eq!(
+            crate::detail::attestations(&client, ROOT).await?,
+            [winner["record"].clone()]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn claim_handoff_and_session_variable_mutation_make_progress_together() -> Result<()> {
+    with_authors(async |client, pool| {
+        let policy = stage_fixture(&client).await?;
+        let task: Uuid = ROOT.parse()?;
+        let recipient: Uuid = OTHER_SESSION.parse()?;
+        let machine = MACHINE.parse()?;
+        let evidence = submission(json!({"checked": true}), Some("contested-stage"))?;
+        let (send_locked, locked) = oneshot::channel();
+
+        let mutation = committed(&pool, async move |tx| {
+            tx.acquire_lock(&SessionVariableMutation {
+                session_id: recipient,
+            })
+            .await?;
+            send_locked
+                .send(())
+                .map_err(|()| anyhow!("handoff left before mutation took the advisory lock"))?;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let row = tx
+                        .query_one(
+                            "SELECT EXISTS (SELECT FROM pg_locks
+                         WHERE locktype = 'advisory' AND NOT granted
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            &[],
+                        )
+                        .await?;
+                    if row.try_get::<_, bool>(0)? {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await
+            .context("handoff must wait on the variable mutation's advisory lock")??;
+
+            let row = tx
+                .query_one(
+                    "SELECT claimed_by_session_id::text FROM tasks WHERE id = $1",
+                    &[&task],
+                )
+                .await?;
+            assert_eq!(row.try_get::<_, String>(0)?, AUTHOR_SESSION);
+            assert!(attestation_history(tx, ROOT).await?.is_empty());
+
+            tx.execute("SET LOCAL lock_timeout = '500ms'", &[]).await?;
+            let updates = Map::from_iter([("fixture_marker".to_owned(), json!("updated"))]);
+            merge_variables_in(tx, recipient, &updates)
+                .await
+                .context("ordinary variable mutation must proceed while the handoff waits")?;
+            Ok(())
+        });
+        let handoff = async {
+            locked
+                .await
+                .context("the variable mutation's advisory lock")?;
+            super::record_attestation_with_probe(
+                &pool,
+                &policy,
+                AUTHOR_SESSION,
+                ROOT,
+                evidence,
+                Some((machine, &CleanCheckout)),
+            )
+            .await
+            .map_err(|error| anyhow!("{error:?}"))
+        };
+        let (mutated, handed) = tokio::join!(mutation, handoff);
+        mutated?;
+        let handed = handed?;
+        assert_eq!(handed["created"], true);
+        assert_eq!(
+            crate::detail::attestations(&client, ROOT).await?,
+            [handed["record"].clone()]
+        );
+        let row = client
+            .query_one(
+                "SELECT claimed_by_session_id, variables ->> 'fixture_marker',
+                    (SELECT count(*) FROM task_lifecycle_events
+                     WHERE task_id = $1 AND to_state = 'claim:handed_off')
+             FROM tasks JOIN session_variables ON session_id = claimed_by_session_id WHERE id = $1",
+                &[&task],
+            )
+            .await?;
+        assert_eq!(row.try_get::<_, Uuid>(0)?, recipient);
+        assert_eq!(row.try_get::<_, String>(1)?, "updated");
+        assert_eq!(row.try_get::<_, i64>(2)?, 1);
+        Ok(())
+    })
+}
+
+#[test]
 fn append_serializes_on_the_task_row_lock() -> Result<()> {
     with_authors(async |client, pool| {
         let task: Uuid = ROOT.parse()?;
@@ -455,7 +690,6 @@ fn append_serializes_on_the_task_row_lock() -> Result<()> {
                     if held {
                         return Ok::<_, anyhow::Error>(());
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await;
@@ -668,7 +902,8 @@ fn run(id: &str, child: &str, task: &str, status: &str, created_at: &str) -> Str
 /// Appends assigned-only evidence by the author, then runs `write` from another connection
 /// before the append commits. The append decided on the author's assignment, so the write must
 /// wait for it.
-fn write_waits_for_an_assigned_append(write: &str) -> Result<()> {
+#[test]
+fn assigned_append_fences_pending_and_reassigned_runs() -> Result<()> {
     with_authors(async |client, pool| {
         let task: Uuid = ROOT.parse()?;
         client
@@ -688,47 +923,46 @@ fn write_waits_for_an_assigned_append(write: &str) -> Result<()> {
             scope: json!({"assigned_only": true}),
             ..FixturePolicy::default()
         };
-        let attempt = committed(&pool, async |tx| {
-            append_attestation(
-                tx,
-                task,
+        client.batch_execute("SET lock_timeout = '300ms'").await?;
+        let writes = [
+            format!(
+                "UPDATE agent_runs SET child_session_id = '{AUTHOR_SESSION}' WHERE id = '{NEWER_RUN}'"
+            ),
+            run(
+                "70000000-0000-4000-8000-000000000003",
                 AUTHOR_SESSION,
-                submission(json!({"checked": true}), None)?,
-                at("2026-02-01T12:00:00Z")?,
-                &policy,
-            )
+                CHILD,
+                "pending",
+                "now()",
+            ),
+        ];
+        for (index, write) in writes.iter().enumerate() {
+            let attempt = committed(&pool, async |tx| {
+                append_attestation(
+                    tx,
+                    task,
+                    AUTHOR_SESSION,
+                    submission(json!({"checked": true}), None)?,
+                    at("2026-02-01T12:00:00Z")?,
+                    &policy,
+                )
+                .await?;
+                Ok(client.batch_execute(write).await)
+            })
             .await?;
-            client.batch_execute("SET lock_timeout = '300ms'").await?;
-            Ok(client.batch_execute(write).await)
-        })
-        .await?;
-        let code = attempt.as_ref().err().and_then(tokio_postgres::Error::code);
-        assert_eq!(
-            code,
-            Some(&SqlState::LOCK_NOT_AVAILABLE),
-            "the run write must wait for the append: {attempt:?}"
-        );
-        assert_eq!(crate::detail::attestations(&client, ROOT).await?.len(), 1);
+            let code = attempt.as_ref().err().and_then(tokio_postgres::Error::code);
+            assert_eq!(
+                code,
+                Some(&SqlState::LOCK_NOT_AVAILABLE),
+                "the run write must wait for the append: {write}: {attempt:?}"
+            );
+            assert_eq!(
+                crate::detail::attestations(&client, ROOT).await?.len(),
+                index + 1
+            );
+        }
         Ok(())
     })
-}
-
-#[test]
-fn repointing_a_newer_run_to_the_author_waits_for_an_assigned_append() -> Result<()> {
-    write_waits_for_an_assigned_append(&format!(
-        "UPDATE agent_runs SET child_session_id = '{AUTHOR_SESSION}' WHERE id = '{NEWER_RUN}'"
-    ))
-}
-
-#[test]
-fn a_pending_run_for_another_task_waits_for_an_assigned_append() -> Result<()> {
-    write_waits_for_an_assigned_append(&run(
-        "70000000-0000-4000-8000-000000000003",
-        AUTHOR_SESSION,
-        CHILD,
-        "pending",
-        "now()",
-    ))
 }
 
 /// Python's `str.strip` drops the information separators U+001C to U+001F, which are not

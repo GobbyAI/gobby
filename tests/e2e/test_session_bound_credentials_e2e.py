@@ -35,6 +35,7 @@ from tests.e2e.conftest import (
     create_host_socket_dir,
     daemon_token,
     link_spawning_operator_srt,
+    name_project_for_seat_spawns,
     stop_terminal_host,
 )
 from tests.e2e.terminal_viewer_support import E2E_PROJECT_ID, _gterm_bin_dir
@@ -156,6 +157,7 @@ def e2e_pre_daemon_setup(
         directory.mkdir(exist_ok=True)
         copy_daemon_api_key(daemon_home, directory)
     link_spawning_operator_srt(daemon_home)
+    name_project_for_seat_spawns(postgres_db)
     stub_dir = e2e_project_dir / ".auth-e2e-bin"
     stub_dir.mkdir()
     provider = stub_dir / "claude"

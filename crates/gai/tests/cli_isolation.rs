@@ -25,7 +25,14 @@ const SENTINEL: &str = "synthetic-agent-token-0001";
 const ENDPOINT_KEY: &str = "GOBBY_CODEX_ENDPOINT_API_KEY";
 const ENDPOINT_SENTINEL: &str = "synthetic-daemon-endpoint-value-0001";
 /// What every child loses from the inherited environment.
-const STRIPPED: [&str; 2] = [AGENT_TOKEN, ENDPOINT_KEY];
+const STRIPPED: [&str; 6] = [
+    AGENT_TOKEN,
+    ENDPOINT_KEY,
+    "DATABASE_URL",
+    "GCODE_DATABASE_URL",
+    "GOBBY_POSTGRES_DSN",
+    "GOBBY_DATABASE_URL",
+];
 /// Pinned claude-agent-sdk version (`uv.lock`), which the SDK writes into the child environment.
 const SDK_VERSION: &str = "0.2.144";
 
@@ -185,7 +192,7 @@ async fn runner_isolation_and_cleanup_match_python() {
 }
 
 #[tokio::test]
-async fn cli_argv_and_environment_match_python() {
+async fn cli_argv_and_environment_match_python_with_native_claude_hook_guard() {
     let home = isolated_process_env();
     let scoped = |add: &[(&str, &str)]| {
         let mut add = add.to_vec();
@@ -235,7 +242,11 @@ async fn cli_argv_and_environment_match_python() {
     let record = fixture.record();
     let cwd = neutral_cwd(&record);
     let socket = format!("{cwd}/leader.sock");
-    // Python: _text_generation_adapters.py:317-356.
+    let prompt_file = record.argv.last().expect("Grok prompt file");
+    assert_eq!(
+        Path::new(prompt_file).file_name(),
+        Some(std::ffi::OsStr::new("prompt.txt"))
+    );
     assert_argv(
         &record,
         &[
@@ -256,22 +267,18 @@ async fn cli_argv_and_environment_match_python() {
             &socket,
             "--model",
             "grok-4",
-            "--single",
-            &directive,
+            "--prompt-file",
+            prompt_file.to_str().expect("temporary prompt file path"),
         ],
         "grok",
     );
     assert!(child_env(&record) == scoped(&[]), "grok environment");
 
-    let fixture = Fixture::new(
-        "agy",
-        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
-    );
+    let fixture = Fixture::new("agy", include_str!("cli_adapters/agy_success.txt"));
     fixture.generate("agy", "gemini-3.7-flash", None).await;
     let record = fixture.record();
     neutral_cwd(&record);
-    // Python: _text_generation_adapters.py:373-405, except that the model passes through
-    // unchanged where Python maps it to a display string (docs/port/record.md, debt:AI-1B).
+    // The model still passes through unchanged (docs/port/record.md, debt:AI-1B).
     assert_argv(
         &record,
         &[
@@ -280,22 +287,26 @@ async fn cli_argv_and_environment_match_python() {
             "1200s",
             "--model",
             "gemini-3.7-flash",
-            "--print",
-            &directive,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
         ],
         "agy",
     );
     assert!(child_env(&record) == scoped(&[]), "agy environment");
+    let message: Value = serde_json::from_slice(record.stdin.as_deref().expect("AGY stdin"))
+        .expect("AGY prompt message");
+    assert!(message["message"]["content"].as_str() == Some(directive.as_str()));
 
     let fixture = Fixture::new(
         "droid",
-        "launch *\nstdout The synthetic fixture is ready.\nexit 0\n",
+        "launch *\nread-stdin\nstdout The synthetic fixture is ready.\nexit 0\n",
     );
     fixture.generate("droid", "claude-sonnet-4-6", None).await;
     let record = fixture.record();
     let cwd = neutral_cwd(&record);
-    // Python: _text_generation_adapters.py:657-702, environment from `_droid_isolated_env`
-    // (:534-555) rooted at `<cwd>/home`.
+    // The isolation environment remains rooted at `<cwd>/home`.
     assert_argv(
         &record,
         &[
@@ -304,7 +315,6 @@ async fn cli_argv_and_environment_match_python() {
             "text",
             "--model",
             "claude-sonnet-4-6",
-            PROMPT,
         ],
         "droid",
     );
@@ -368,19 +378,22 @@ async fn cli_argv_and_environment_match_python() {
     );
     // The SDK environment (SubprocessCLITransport.connect): inherited minus CLAUDECODE, plus
     // its entrypoint, the textgen env (claude_sdk.py:50), its version and PWD. Python leaves
-    // the agent token and an inherited endpoint credential in place here; the port removes both
-    // from every child (plan, trust boundaries: scoped credentials never leak to a child).
+    // the agent token, an inherited endpoint credential and the database addresses in place here;
+    // the port removes them from every child (plan, trust boundaries: scoped credentials never
+    // leak to a child).
+    // Native Claude also disables Gobby hooks when the headless settings file is absent.
     assert!(
         child_env(&record)
             == with(
-                parent_env(),
+                with(parent_env(), &[], &STRIPPED),
                 &[
+                    ("GOBBY_HOOKS_DISABLED", "1"),
                     ("CLAUDE_CODE_ENTRYPOINT", "sdk-py"),
                     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
                     ("CLAUDE_AGENT_SDK_VERSION", SDK_VERSION),
                     ("PWD", claude_cwd.as_str()),
                 ],
-                &["CLAUDECODE", AGENT_TOKEN, ENDPOINT_KEY],
+                &["CLAUDECODE"],
             ),
         "claude environment"
     );

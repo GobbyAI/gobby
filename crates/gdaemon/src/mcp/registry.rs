@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 pub mod import;
 pub mod lifecycle;
+pub(crate) mod management;
 pub mod output_repair;
 pub mod spec;
 pub mod template_list;
@@ -22,6 +23,7 @@ const SERVER_COLUMNS: &str = "id, project_id, name, transport, url, command, arg
     template_values, runtime_hook";
 
 /// Persisted server configuration. Secret references are resolved only for connections.
+#[derive(Clone)]
 pub struct ServerRow {
     pub id: Uuid,
     pub project_id: Uuid,

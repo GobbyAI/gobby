@@ -53,17 +53,33 @@ where
     F: FnMut(CoordinationDelivery) -> Fut + Send,
     Fut: Future<Output = bool> + Send,
 {
+    run_until(pool, machine, wake, pending()).await;
+}
+
+/// Stop admitting work on shutdown, while finishing any delivery in progress.
+pub async fn run_until<F, Fut>(
+    pool: &Pool,
+    machine: Uuid,
+    wake: F,
+    shutdown: impl Future<Output = ()>,
+) where
+    F: FnMut(CoordinationDelivery) -> Fut + Send,
+    Fut: Future<Output = bool> + Send,
+{
     let mut worker = Worker {
         waits: CoordinationWaits(pool),
         machine,
         wake,
         timers: Timers::default(),
     };
+    let mut shutdown = pin!(shutdown);
     let mut reconnect = false;
     loop {
         let mut subscription = pin!(subscribe(pool, machine, reconnect));
         let connected = loop {
             tokio::select! {
+                biased;
+                () = &mut shutdown => return,
                 result = &mut subscription => break result,
                 (id, action) = worker.timers.next() => worker.process(id, action).await,
             }
@@ -73,21 +89,41 @@ where
             continue;
         };
         for id in backlog {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => return,
+                () = std::future::ready(()) => {}
+            }
             worker.hint(id).await;
         }
         loop {
-            tokio::select! {
-                message = listener.recv() => {
-                    let Some(notification) = message else { break };
+            let event = tokio::select! {
+                biased;
+                () = &mut shutdown => return,
+                event = async {
+                    tokio::select! {
+                        message = listener.recv() => Event::Notification(message),
+                        (id, action) = worker.timers.next() => Event::Timer(id, action),
+                    }
+                } => event,
+            };
+            match event {
+                Event::Notification(None) => break,
+                Event::Notification(Some(notification)) => {
                     let id = notification.payload();
                     if Uuid::parse_str(id).is_ok() {
                         worker.hint(id.to_owned()).await;
                     }
                 }
-                (id, action) = worker.timers.next() => worker.process(id, action).await,
+                Event::Timer(id, action) => worker.process(id, action).await,
             }
         }
     }
+}
+
+enum Event {
+    Notification(Option<tokio_postgres::Notification>),
+    Timer(String, Action),
 }
 
 async fn subscribe(

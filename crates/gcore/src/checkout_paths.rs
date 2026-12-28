@@ -56,6 +56,25 @@ impl Target {
         Ok(Self { root, relative })
     }
 
+    /// Resolve as usual and require the resulting root to be the directory already held by
+    /// the caller. An admitted checkout replaced during path resolution cannot supply data.
+    pub fn resolve_held(held: &OwnedFd, root: &Path, requested: &str) -> Result<Self, PathError> {
+        let target = Self::resolve(root, requested)?;
+        let expected = fstat(held).map_err(PathError::Unopened)?;
+        let actual = fstat(&target.root).map_err(PathError::Unopened)?;
+        if (expected.st_dev, expected.st_ino) != (actual.st_dev, actual.st_ino) {
+            return Err(PathError::Outside);
+        }
+        Ok(target)
+    }
+
+    /// Open an exact canonical directory without following a symlink at any component.
+    pub fn hold_root(root: &Path) -> Result<OwnedFd, PathError> {
+        let relative = root.strip_prefix("/").map_err(|_| PathError::Outside)?;
+        let base = openat(CWD, "/", directory_flags(), Mode::empty()).map_err(unreached)?;
+        Self::below(&base, relative)?.directory()
+    }
+
     /// Names `relative` below the directory `held` without resolving anything. Only plain names
     /// and `.` are accepted, so the path cannot climb out of `held` by its spelling, and every
     /// later open refuses a link on the way.
@@ -149,7 +168,16 @@ pub struct FileEntry {
 impl FileEntry {
     /// Opens the file for reading. The open does not wait for a pipe that took its name.
     pub fn open(&self) -> Result<File, PathError> {
-        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        self.open_with(OFlags::RDONLY)
+    }
+
+    /// Open an existing regular file below the held checkout without truncating or following links.
+    pub fn open_for_update(&self) -> Result<File, PathError> {
+        self.open_with(OFlags::RDWR)
+    }
+
+    fn open_with(&self, access: OFlags) -> Result<File, PathError> {
+        let flags = access | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW;
         let file = openat(&self.parent, &self.name, flags, Mode::empty()).map_err(|error| {
             if is_link(&self.parent, &self.name) {
                 PathError::Outside

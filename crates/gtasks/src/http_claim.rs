@@ -96,7 +96,7 @@ async fn claim_inner(
     }
     let mut warnings = Vec::new();
     if let Err(error) = notifier.0.notify(&task, recipient).await {
-        tracing::warn!(%task_id, %recipient, %error, "Claim committed but assignment notice failed");
+        tracing::warn!(%task_id, %recipient, error_class = error.class().as_str(), "Claim committed but assignment notice failed");
         warnings.push(json!({"source": "assignment_notification", "error": error.message()}));
     }
     if let Some(publisher) = &handles.publisher

@@ -5,6 +5,8 @@
 //! The answer carries no file content and no identity the hub did not derive from the
 //! verified credential. Both sides of the contract use these types.
 
+use std::{fmt, path::PathBuf};
+
 use axum::body::Bytes;
 use axum::http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,22 @@ pub struct NodeAdmitted {
     pub session_id: Option<String>,
     /// The machine the hub names. It must be the node's own.
     pub machine_id: String,
+    /// The registered root for an admitted checkout read, on the authenticated node hop.
+    pub checkout: Option<NodeCheckoutBinding>,
+}
+
+/// Checkout metadata scoped by the project's and machine's identities in the reply.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeCheckoutBinding {
+    pub root_path: PathBuf,
+}
+
+impl fmt::Debug for NodeCheckoutBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeCheckoutBinding")
+            .finish_non_exhaustive()
+    }
 }
 
 /// The hub's answer, decoded and validated.
@@ -97,12 +115,23 @@ fn admitted_fields(mut fields: Map<String, Value>) -> Option<NodeAdmitted> {
     let project_id = take_text(&mut fields, "project_id")?;
     let session_id = take_nullable_text(&mut fields, "session_id")?;
     let machine_id = take_text(&mut fields, "machine_id")?;
+    let checkout: Option<NodeCheckoutBinding> = match fields.remove("checkout") {
+        Some(binding) => Some(serde_json::from_value(binding).ok()?),
+        None => None,
+    };
+    if checkout
+        .as_ref()
+        .is_some_and(|binding| !binding.root_path.is_absolute())
+    {
+        return None;
+    }
     fields.is_empty().then_some(NodeAdmitted {
         class,
         user_id,
         project_id,
         session_id,
         machine_id,
+        checkout,
     })
 }
 

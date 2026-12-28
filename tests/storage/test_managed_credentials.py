@@ -71,19 +71,35 @@ def _manager(fixture: AuthorizationFixture, runtime_root: Path) -> ManagedCreden
     )
 
 
+def _live_run(fixture: AuthorizationFixture, run_id: UUID | None = None) -> UUID:
+    """Give the session a new live run: a run's credential is issued only under its own ID."""
+    run_id = run_id or uuid4()
+    with psycopg.connect(fixture.database_url, autocommit=True) as admin:
+        admin.execute(
+            "INSERT INTO public.agent_runs (id, parent_session_id, machine_id, provider, prompt) "
+            "VALUES (%s, %s, %s, 'codex', 'managed credential test')",
+            (run_id, fixture.session_id, fixture.machine_id),
+        )
+        admin.execute(
+            "UPDATE public.sessions SET agent_run_id = %s WHERE id = %s",
+            (run_id, fixture.session_id),
+        )
+    return run_id
+
+
 def test_issue_materializes_private_bootstrap_and_revoke_terminates_sessions(
     authorization_fixture: AuthorizationFixture,
     tmp_path: Path,
 ) -> None:
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     manager = _manager(fixture, tmp_path / "managed")
     try:
         credential = manager.issue(
             managed_execution_id=execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
         )
 
@@ -335,7 +351,7 @@ def test_agent_run_binds_requested_registered_worktree_overlay(
     from gobby.code_index.models import CODE_INDEX_UUID_NAMESPACE
 
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     worktree_path = os.path.realpath(tmp_path / "reviewed-worktree")
     overlay_id = uuid5(CODE_INDEX_UUID_NAMESPACE, worktree_path)
     worktree_id = _register_worktree(
@@ -347,7 +363,7 @@ def test_agent_run_binds_requested_registered_worktree_overlay(
             managed_execution_id=execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
             requested_project_path=f"{worktree_path}/src/..",
         )
@@ -375,7 +391,7 @@ def test_agent_run_ignores_requested_path_outside_its_project_and_machine(
     registration: str,
 ) -> None:
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     worktree_path = os.path.realpath(tmp_path / "foreign-worktree")
     worktree_id: UUID | None = None
     if registration == "other_project":
@@ -398,7 +414,7 @@ def test_agent_run_ignores_requested_path_outside_its_project_and_machine(
             managed_execution_id=execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
             requested_project_path=worktree_path,
         )
@@ -420,7 +436,7 @@ def test_agent_run_isolation_worktree_outranks_requested_path(
     from gobby.code_index.models import CODE_INDEX_UUID_NAMESPACE
 
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     own_path = os.path.realpath(tmp_path / "own-worktree")
     requested_path = os.path.realpath(tmp_path / "requested-worktree")
     own_id = _register_worktree(
@@ -432,7 +448,7 @@ def test_agent_run_isolation_worktree_outranks_requested_path(
     with psycopg.connect(fixture.database_url, autocommit=True) as admin:
         admin.execute(
             "UPDATE public.agent_runs SET worktree_id = %s WHERE id = %s",
-            (own_id, fixture.agent_run_id),
+            (own_id, execution_id),
         )
     manager = _manager(fixture, tmp_path / "managed")
     try:
@@ -440,7 +456,7 @@ def test_agent_run_isolation_worktree_outranks_requested_path(
             managed_execution_id=execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
             requested_project_path=requested_path,
         )
@@ -451,7 +467,7 @@ def test_agent_run_isolation_worktree_outranks_requested_path(
         with psycopg.connect(fixture.database_url, autocommit=True) as admin:
             admin.execute(
                 "UPDATE public.agent_runs SET worktree_id = NULL WHERE id = %s",
-                (fixture.agent_run_id,),
+                (execution_id,),
             )
             admin.execute(
                 "DELETE FROM public.worktrees WHERE id = ANY(%s)", ([own_id, requested_id],)
@@ -464,7 +480,7 @@ def test_bootstrap_failure_rolls_back_the_partially_created_role(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     manager = _manager(fixture, tmp_path / "managed")
 
     def fail_materialization(*args: object, **kwargs: object) -> None:
@@ -478,7 +494,7 @@ def test_bootstrap_failure_rolls_back_the_partially_created_role(
                 managed_execution_id=execution_id,
                 owner_kind="agent_run",
                 session_id=fixture.session_id,
-                agent_run_id=fixture.agent_run_id,
+                agent_run_id=execution_id,
                 expires_at=datetime.now(UTC) + timedelta(minutes=30),
             )
 
@@ -503,7 +519,7 @@ def test_rotate_rolls_back_on_bootstrap_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     runtime_root = tmp_path / "managed"
     manager = _manager(fixture, runtime_root)
     try:
@@ -511,7 +527,7 @@ def test_rotate_rolls_back_on_bootstrap_failure(
             managed_execution_id=execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
         )
 
@@ -553,7 +569,7 @@ def test_rotate_rolls_back_on_launch_grant_failure(
     tmp_path: Path,
 ) -> None:
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     runtime_root = tmp_path / "managed"
     manager = _manager(fixture, runtime_root)
     grant_path = runtime_root / str(execution_id) / "grant.json"
@@ -563,7 +579,7 @@ def test_rotate_rolls_back_on_launch_grant_failure(
             managed_execution_id=execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
         )
         grant_path.write_bytes(original_grant)
@@ -772,7 +788,7 @@ def test_rotation_race_creates_one_successor_and_drains_the_predecessor(
     tmp_path: Path,
 ) -> None:
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     runtime_root = tmp_path / "managed"
     manager = _manager(fixture, runtime_root)
     try:
@@ -780,7 +796,7 @@ def test_rotation_race_creates_one_successor_and_drains_the_predecessor(
             managed_execution_id=execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
         )
         with psycopg.connect(fixture.database_url, autocommit=True) as admin:
@@ -841,7 +857,7 @@ def test_rotation_rewrites_launch_grant_bundle(
     from tests.runtime_grants.support import DEPLOYMENT_TOKEN, FENCING_EPOCH, GOLDEN_SECRET
 
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     runtime_root = tmp_path / "managed"
     manager = _manager(fixture, runtime_root)
     golden_path = (
@@ -852,7 +868,7 @@ def test_rotation_rewrites_launch_grant_bundle(
             managed_execution_id=execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
         )
         predecessor_payload = json.loads(predecessor.bootstrap_path.read_text(encoding="utf-8"))
@@ -1102,7 +1118,7 @@ def test_rotation_sweep_leaves_interactive_principals_to_their_own_path(
     manager = _manager(fixture, tmp_path / "managed")
     store = _secret_store(fixture)
     token = "5weep5weep5weep0"
-    agent_execution_id = uuid4()
+    agent_execution_id = _live_run(fixture)
     try:
         interactive = manager.issue_interactive(
             deployment_token=token,
@@ -1115,7 +1131,7 @@ def test_rotation_sweep_leaves_interactive_principals_to_their_own_path(
             managed_execution_id=agent_execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=agent_execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
         )
         aged = [agent_execution_id, interactive.managed_execution_id]
@@ -1164,14 +1180,14 @@ def test_restart_reconcile_revokes_expired_role_with_a_live_connection(
     tmp_path: Path,
 ) -> None:
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     runtime_root = tmp_path / "managed"
     first_daemon = _manager(fixture, runtime_root)
     credential = first_daemon.issue(
         managed_execution_id=execution_id,
         owner_kind="agent_run",
         session_id=fixture.session_id,
-        agent_run_id=fixture.agent_run_id,
+        agent_run_id=execution_id,
         expires_at=datetime.now(UTC) + timedelta(minutes=30),
     )
     bootstrap = json.loads(credential.bootstrap_path.read_text())
@@ -1220,7 +1236,7 @@ def test_live_run_rotated_in_its_window_survives_restart_and_re_handshakes(
     from gobby.runtime_grants.schema import GrantPrincipal
 
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     runtime_root = tmp_path / "managed"
     first_daemon = _manager(fixture, runtime_root)
     try:
@@ -1228,7 +1244,7 @@ def test_live_run_rotated_in_its_window_survives_restart_and_re_handshakes(
             managed_execution_id=execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
         )
         with psycopg.connect(fixture.database_url, autocommit=True) as admin:
@@ -1306,10 +1322,10 @@ def test_rotation_sweep_continues_past_a_principal_that_fails_to_rotate(
     try:
         issued = {
             execution_id: manager.issue(
-                managed_execution_id=execution_id,
+                managed_execution_id=_live_run(fixture, execution_id),
                 owner_kind="agent_run",
                 session_id=fixture.session_id,
-                agent_run_id=fixture.agent_run_id,
+                agent_run_id=execution_id,
                 expires_at=datetime.now(UTC) + timedelta(minutes=30),
             )
             for execution_id in (failing_execution_id, healthy_execution_id)
@@ -1349,7 +1365,7 @@ def test_other_daemon_waits_for_expired_lease_then_recovers_terminal_and_orphan_
     tmp_path: Path,
 ) -> None:
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = _live_run(fixture)
     other_machine_id = uuid4()
     owner = _manager(fixture, tmp_path / "owner")
     with psycopg.connect(fixture.database_url, autocommit=True) as admin:
@@ -1372,14 +1388,14 @@ def test_other_daemon_waits_for_expired_lease_then_recovers_terminal_and_orphan_
             managed_execution_id=execution_id,
             owner_kind="agent_run",
             session_id=fixture.session_id,
-            agent_run_id=fixture.agent_run_id,
+            agent_run_id=execution_id,
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
         )
         _plant_login_role(fixture.database_url, orphan_role)
         with psycopg.connect(fixture.database_url, autocommit=True) as admin:
             admin.execute(
                 "UPDATE public.agent_runs SET status = 'error' WHERE id = %s",
-                (fixture.agent_run_id,),
+                (execution_id,),
             )
 
         other.reconcile()
@@ -1403,7 +1419,7 @@ def test_other_daemon_waits_for_expired_lease_then_recovers_terminal_and_orphan_
             assert admin.execute("SELECT to_regrole(%s)", (orphan_role,)).fetchone() == (None,)
             admin.execute(
                 "UPDATE public.agent_runs SET status = 'pending' WHERE id = %s",
-                (fixture.agent_run_id,),
+                (execution_id,),
             )
     finally:
         owner.revoke(execution_id, reason="test-cleanup")

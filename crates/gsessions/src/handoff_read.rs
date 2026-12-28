@@ -101,7 +101,7 @@ async fn late_delivery(
         && let Err(error) = attention.clear(session_id, ATTENTION_REASON).await
     {
         // The handoff is delivered, and the entry only asks for a look at the seat.
-        tracing::warn!(%session_id, %error, "compact delivery attention was not cleared");
+        tracing::warn!(%session_id, error_class = error.class().as_str(), "compact delivery attention was not cleared");
     }
     Ok(Some(json!({
         "success": true,

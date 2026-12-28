@@ -117,6 +117,79 @@ fn case_arm_boundary_preserves_write_scope() {
     }
 }
 
+/// A line continuation joins two lines, so a command that bash reads across them has the facts
+/// of its one-line form.
+#[test]
+fn a_continued_command_has_the_facts_of_its_one_line_form() {
+    let root = tempfile::tempdir().expect("temporary project");
+    let root_text = root.path().to_str().expect("UTF-8 temporary path");
+    let facts = |command: &str| {
+        let mut data = object(&json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": command, "cwd": root_text},
+            "project_path": root_text,
+        }));
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root_text, &local, &mut backend);
+        normalize_tool_fields(&mut reads, &mut data, false)
+            .map_err(|error| format!("{error:?}"))?;
+        Ok::<_, String>([
+            data.get("canonical_tool_kind").cloned(),
+            data.get("canonical_repo_mutation").cloned(),
+            data.get("canonical_file_paths").cloned(),
+            data.get("canonical_repo_mutation_scope_unknown").cloned(),
+        ])
+    };
+    for (continued, one_line) in [
+        ("echo a \\\n b > out", "echo a  b > out"),
+        (
+            "f() ( echo a$$'..\\..'\\\n ); f > out",
+            "f() ( echo a$$'..\\..' ); f > out",
+        ),
+    ] {
+        let expected = facts(one_line);
+        assert!(expected.is_ok(), "{one_line}: {expected:?}");
+        assert_eq!(facts(continued), expected, "{continued}");
+    }
+    // Bash ends this quote at the first `'`, zsh at a later one, so nothing after it is certain.
+    let ambiguous = "f() ( echo a$$'b\\' \\\n 'c' ); f > out";
+    assert_eq!(
+        facts(ambiguous),
+        Err("Parse(UnclosedQuoteOrEscape)".to_owned())
+    );
+}
+
+/// Bash joins no line after a comment, inside single quotes, in a here-document with a quoted
+/// delimiter, or after an even number of backslashes, so the write on the next line runs.
+#[test]
+fn a_backslash_that_joins_no_line_hides_no_later_write() {
+    let root = tempfile::tempdir().expect("temporary project");
+    let root_text = root.path().to_str().expect("UTF-8 temporary path");
+    for command in [
+        "echo a # note \\\ntouch b.py",
+        "# note \\\ntouch b.py",
+        "echo 'a\\'\ntouch b.py",
+        "echo 'a\\\n'\ntouch b.py",
+        "cat <<'EOF'\na\\\nEOF\ntouch b.py",
+        "cat <<\\EOF\na\\\nEOF\ntouch b.py",
+        "echo a\\\\\ntouch b.py",
+        "echo a\\\\\\\\\ntouch b.py",
+    ] {
+        let mut data = object(&json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": command, "cwd": root_text},
+            "project_path": root_text,
+        }));
+        let local = LocalCheckout::default();
+        let mut backend = ScriptedCheckout::default();
+        let mut reads = CheckoutReads::new(EpochScope::Local, root_text, &local, &mut backend);
+        normalize_tool_fields(&mut reads, &mut data, false).expect("hub-local read");
+        assert_eq!(data["canonical_file_paths"], json!(["b.py"]), "{command}");
+        assert_eq!(data["canonical_repo_mutation"], true, "{command}");
+    }
+}
+
 /// A head bound times its stdin repeats past `u64` stays broad, as Python's big int does.
 #[test]
 fn overflowing_head_bound_stays_broad() {

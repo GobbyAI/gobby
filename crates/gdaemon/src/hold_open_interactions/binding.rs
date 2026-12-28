@@ -1,9 +1,9 @@
 //! The hold-open lane's [`Interactions`] over the pending interaction store, and the one place
 //! that builds that store.
 //!
-//! Dormant: nothing calls [`bind`]. The hook door's `interactions()` stays `None` until the chat
-//! runtime supplies a production [`ConversationLookup`]; a tool held without one would wait
-//! where no client could see it.
+//! Dormant: only the web-chat start calls [`bind`]'s work, and serve composes that start behind
+//! `pending_interaction_cut`, which is off. A start without a production [`ConversationLookup`]
+//! binds nothing; a tool held without one would wait where no client could see it.
 
 use std::sync::Arc;
 
@@ -15,16 +15,18 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use gobby_agents::turn::TurnReducer;
+use gobby_comms::telegram_questions::TelegramQuestionController;
 
+use super::question::QuestionInteractions;
 use super::{
-    ConnectionFrames, ConversationLookup, Held, NewInteraction, PendingContext,
+    ConnectionFrames, ConversationLookup, Held, IngressAuthority, NewInteraction, PendingContext,
     PendingInteractionStore, PendingToolFrames, pending_tool_frame,
 };
-use crate::front_door::hook_execution::lanes::Interactions;
+use crate::front_door::hook_execution::lanes::{HoldAdmission, Interactions};
 use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 
 /// Python's default `timeout_seconds`; the hook route passes no other.
-const TIMEOUT_SECONDS: u32 = 300;
+pub(crate) const TIMEOUT_SECONDS: u32 = 300;
 
 /// Holds a web-chat tool or question in the store until it is answered, a port of the create,
 /// broadcast and wait steps of `hook_hold_open.py`. Answers are the store's, unchanged, and the
@@ -38,11 +40,24 @@ const TIMEOUT_SECONDS: u32 = 300;
 pub struct NativeInteractions {
     pub(super) store: Arc<PendingInteractionStore>,
     frames: PendingToolFrames,
+    questions: Option<Arc<TelegramQuestionController>>,
 }
 
 impl NativeInteractions {
     pub fn new(store: Arc<PendingInteractionStore>, frames: PendingToolFrames) -> Self {
-        Self { store, frames }
+        Self {
+            store,
+            frames,
+            questions: None,
+        }
+    }
+
+    /// Asks a terminal session's questions through `questions`. [`bind`] leaves it out.
+    pub fn with_questions(self, questions: Arc<TelegramQuestionController>) -> Self {
+        Self {
+            questions: Some(questions),
+            ..self
+        }
     }
 
     async fn create(
@@ -155,15 +170,59 @@ impl Interactions for NativeInteractions {
         })
     }
 
-    /// N4: no Telegram question is asked until COMMS-2 activates.
+    /// Asks a terminal session's question in Telegram under the delivery's own proof. `None`
+    /// leaves the terminal's prompt to decide: no controller is bound (N4), the delivery has no
+    /// proof, nobody answered in time, or anything failed. The caller would refuse the tool on
+    /// an error, so a failed question is only logged.
+    ///
+    /// The finished tool needs no proof, because it can only end a wait.
     fn terminal_question<'a>(
         &'a self,
-        _session: Uuid,
-        _hook: Hook,
-        _call_id: &'a str,
-        _arguments: &'a Map<String, Value>,
+        session: Uuid,
+        hook: Hook,
+        call_id: &'a str,
+        arguments: &'a Map<String, Value>,
+        admission: HoldAdmission<'a>,
     ) -> BoxFut<'a, anyhow::Result<Option<Value>>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            let Some(questions) = &self.questions else {
+                return Ok(None);
+            };
+            let input = Value::Object(arguments.clone());
+            match hook {
+                Hook::Permission => {
+                    let proof = admission
+                        .authority
+                        .and_then(|authority| authority.proof::<IngressAuthority>());
+                    let Some(proof) = proof else {
+                        return Ok(None);
+                    };
+                    let pending = Arc::new(QuestionInteractions {
+                        store: Arc::clone(&self.store),
+                        proof: proof.clone(),
+                        deadline: admission.deadline,
+                        write_timeout: admission.write_timeout,
+                    });
+                    let ask = questions.ask(pending, session, call_id, &input);
+                    let asked = match proof {
+                        IngressAuthority::Native(capture) => capture.clone().scope(ask).await,
+                        IngressAuthority::Worker(_) => ask.await,
+                    };
+                    Ok(asked.unwrap_or_else(|_| {
+                        tracing::warn!("a terminal question could not be asked in Telegram");
+                        None
+                    }))
+                }
+                Hook::AfterTool => {
+                    questions
+                        .terminal_answer(session, call_id, &input)
+                        .await
+                        .map_err(|_| anyhow!("the terminal question could not be settled"))?;
+                    Ok(None)
+                }
+                Hook::BeforeTool | Hook::AskUser => Ok(None),
+            }
+        })
     }
 }
 

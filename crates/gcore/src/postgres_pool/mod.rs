@@ -6,6 +6,7 @@
 //! verification is discarded. `Pool::get` owns the only deadline, because
 //! deadpool's own timeouts do not enclose its hooks.
 
+mod checkout;
 mod config;
 mod fence;
 mod listen;
@@ -14,7 +15,8 @@ mod row;
 mod session;
 mod transaction;
 
-pub use fence::FenceCapture;
+pub use checkout::PooledClient;
+pub use fence::{FenceCapture, LimitedTurn};
 pub use listen::{ListenError, NotificationListener};
 pub use refusal::statement_refusal;
 pub use row::{FromRow, RowError};
@@ -63,7 +65,7 @@ pub struct PoolSettings {
     pub acquire_timeout: Duration,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum PoolError {
     #[error(
         "the native PostgreSQL pool share is {actual} connections; at least {minimum} are required"
@@ -73,15 +75,13 @@ pub enum PoolError {
     InvalidApplicationName(String),
     #[error("invalid PostgreSQL pool configuration")]
     InvalidConfig(#[source] anyhow::Error),
-    #[error("the Gobby PostgreSQL hub at {endpoint} is unavailable")]
+    #[error("the Gobby PostgreSQL hub is unavailable")]
     Unavailable {
         endpoint: String,
         #[source]
         source: tokio_postgres::Error,
     },
-    #[error(
-        "the Gobby PostgreSQL hub at {endpoint} cannot run pooled sessions as gobby_daemon_runtime"
-    )]
+    #[error("the Gobby PostgreSQL hub cannot run pooled sessions as gobby_daemon_runtime")]
     RuntimeRoleUnavailable {
         endpoint: String,
         #[source]
@@ -91,6 +91,12 @@ pub enum PoolError {
     AcquireTimeout,
     #[error("the PostgreSQL pool is closed")]
     Closed,
+}
+
+impl std::fmt::Debug for PoolError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
 }
 
 /// A bounded pool whose every checkout runs as `gobby_daemon_runtime` in UTC.
@@ -105,6 +111,8 @@ pub struct Pool {
     /// How long `post_recycle` may take, in milliseconds. A connection whose reset outlasts
     /// it, such as one dropped while its statement still runs, is discarded.
     recycle_timeout_ms: Arc<AtomicU64>,
+    /// Cut reads whose end the server did not confirm in time.
+    failed_cancels: Arc<AtomicU64>,
 
     /// What this pool's guarded transactions are bound to.
     fence: Arc<fence::FenceSlot>,
@@ -178,6 +186,7 @@ impl Pool {
             listen_config: Arc::new(target.config),
             listen_session: SessionHook::new(name),
             recycle_timeout_ms,
+            failed_cancels: Arc::default(),
             fence: Arc::default(),
             #[cfg(test)]
             create_stall,
@@ -211,25 +220,27 @@ impl Pool {
         Duration::from_millis(self.recycle_timeout_ms.load(Ordering::Relaxed))
     }
 
+    /// How many cut reads ended without the server's word that their statement is over. Such a
+    /// statement can still run there after its connection has left the pool.
+    pub fn failed_cancels(&self) -> u64 {
+        self.failed_cancels.load(Ordering::Relaxed)
+    }
+
     /// Pool size and idle connections, for observation.
     pub fn status(&self) -> deadpool_postgres::Status {
         self.inner.status()
     }
 
-    pub(crate) fn acquire_timeout(&self) -> Duration {
+    /// The configured time budget for acquiring a pool connection.
+    pub fn acquire_timeout(&self) -> Duration {
         self.acquire_timeout
     }
 
     pub(crate) async fn cancel_project_fence_query(&self, token: tokio_postgres::CancelToken) {
         // A CancelRequest is a separate protocol connection, with the same TLS
         // policy as the original connection. The server deadline is the fallback.
-        let _ = tokio::time::timeout(self.acquire_timeout, async {
-            match &self.tls {
-                Some(tls) => token.cancel_query(tls.clone()).await,
-                None => token.cancel_query(tokio_postgres::NoTls).await,
-            }
-        })
-        .await;
+        let cancel = checkout::cancel(token, self.tls.as_ref());
+        let _ = tokio::time::timeout(self.acquire_timeout, cancel).await;
     }
 
     /// Reserve fence capacity before a connection checkout.
@@ -253,10 +264,9 @@ impl Pool {
         .map_err(|_| PoolError::AcquireTimeout)?
     }
 
-    /// Check out a verified connection within `acquire_timeout`. Expiry, or
-    /// dropping this future, releases any slot a stalled hook held and closes
-    /// that connection.
-    pub async fn get(&self) -> Result<deadpool_postgres::Client, PoolError> {
+    /// The checkout behind [`Pool::get`], for an owner that ends its wait and
+    /// settles the connection itself.
+    async fn checkout(&self) -> Result<deadpool_postgres::Client, PoolError> {
         let checkout = tokio::time::timeout(self.acquire_timeout, self.inner.get()).await;
         match checkout.map_err(|_| PoolError::AcquireTimeout)? {
             Ok(client) => Ok(client),

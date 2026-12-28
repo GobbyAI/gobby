@@ -3,7 +3,7 @@ use super::*;
 use gobby_daemon::{
     node_commands::{CONTRACT_VERSION, SandboxBackend},
     nodes::{
-        agents::commands::dispatch,
+        agents::{commands::dispatch, workspace::retry_removals},
         channel::{ChannelTiming, serve_channel},
     },
 };
@@ -162,6 +162,18 @@ impl CommandsFixture {
         })
         .await
         .expect("dispatcher must settle durable state");
+    }
+
+    async fn wait_for_launch_or_exit(&self) {
+        let id = &self.launch.payload.run_id;
+        self.wait_state(|state| {
+            state.exits.iter().any(|entry| &entry.exit.run_id == id)
+                || state
+                    .runs
+                    .get(id)
+                    .is_some_and(|run| run.phase == RunPhase::Launched)
+        })
+        .await;
     }
 
     async fn exit(&self, reason: ExitReason, launched: bool) -> Result<ReportExit> {
@@ -415,6 +427,86 @@ async fn dispatch_rejects_bad_frames() -> Result<()> {
 }
 
 #[tokio::test]
+async fn unattended_workspace_remove_is_not_admitted_on_the_node() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let before = persisted_state(&fixture.launch.agents.home)?;
+    let frame = command(
+        "unattended-remove",
+        "workspace.remove",
+        json!({
+            "project_id": PROJECT_ID,
+            "mode": "worktree",
+            "path": fixture.launch._root.path().join("unattended-checkout"),
+            "source_root": fixture.launch.payload.source_root,
+            "branch_name": "unattended-checkout",
+            "force": false,
+            "force_delete_branch": false,
+        }),
+    );
+    error(
+        &fixture.call(frame).await,
+        "unattended-remove",
+        "unknown_command",
+        "none",
+    );
+    assert_eq!(persisted_state(&fixture.launch.agents.home)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_cancel_and_removal_retry_preserve_a_recreated_workspace() -> Result<()> {
+    let fixture = CommandsFixture::new(true).await?;
+    let run = &fixture.launch.payload.run_id;
+    ok(
+        &fixture.call(fixture.spawn("spawn")).await,
+        "spawn",
+        json!({"accepted":true}),
+    );
+    fixture.seed_entered().await;
+    let state = persisted_state(&fixture.launch.agents.home)?;
+    let record = state.runs[run]
+        .workspace
+        .as_ref()
+        .context("recorded workspace")?;
+    let workspace = record.path.to_str().context("workspace path")?;
+    let moved = fixture.launch._root.path().join("first-workspace");
+    let moved_path = moved.to_str().context("moved workspace path")?;
+    git(
+        &record.source_root,
+        &["worktree", "move", workspace, moved_path],
+    )?;
+    git(&moved, &["switch", "--detach"])?;
+    git(
+        &record.source_root,
+        &["worktree", "add", workspace, &record.branch_name],
+    )?;
+
+    ok(
+        &fixture.call(fixture.cancel("cancel", run, "TERM")).await,
+        "cancel",
+        json!({"stopped":true}),
+    );
+    fixture.exit(ExitReason::Cancelled, false).await?;
+    assert!(
+        record.path.is_dir(),
+        "cancellation removed a different workspace"
+    );
+    assert!(
+        persisted_state(&fixture.launch.agents.home)?
+            .removals
+            .contains_key(run)
+    );
+    retry_removals(&fixture.launch.agents).await?;
+    assert!(record.path.is_dir(), "retry removed a different workspace");
+    assert!(
+        persisted_state(&fixture.launch.agents.home)?
+            .removals
+            .contains_key(run)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn spawn_accepts_before_preparing() -> Result<()> {
     let fixture = CommandsFixture::new(true).await?;
     ok(
@@ -473,6 +565,189 @@ async fn spawn_accepts_before_preparing() -> Result<()> {
         json!({"accepted":true}),
     );
     assert_eq!(persisted_state(&fixture.launch.agents.home)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_refuses_claude_launch_and_retires_unready_isolation() -> Result<()> {
+    let fixture = CommandsFixture::new(true).await?;
+    let claude_config = fixture.launch.context.home.join(".claude.json");
+    if claude_config.is_file() {
+        fs::remove_file(&claude_config)?;
+    }
+    fs::create_dir(&claude_config)?;
+    ok(
+        &fixture.call(fixture.spawn("spawn")).await,
+        "spawn",
+        json!({"accepted":true}),
+    );
+    fixture.seed_entered().await;
+    let id = &fixture.launch.payload.run_id;
+    let workspace = workspace_path(&fixture, id)?;
+    fixture.release()?;
+    fixture.wait_for_launch_or_exit().await;
+
+    assert_eq!(count(&fixture.launch.host, "spawn"), 0);
+    fixture.exit(ExitReason::PrepareFailed, false).await?;
+    assert!(!workspace.try_exists()?, "unusable worktree was retained");
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_probes_the_prepared_workspace_with_the_run_identity_before_launch() -> Result<()> {
+    let mut fixture = CommandsFixture::new(false).await?;
+    let (gcode, envelope) = fixture.launch.code_index_probe_paths()?;
+    let root = fixture.launch._root.path();
+    let phases = root.join("preflight-phases");
+    let waiting = root.join("preflight-waiting");
+    let release = root.join("preflight-release");
+    let machine = CODE_INDEX_FIXTURE_MACHINE;
+    let payload = &fixture.launch.payload;
+    executable(
+        &gcode,
+        &format!(
+            "test -f .gobby/isolation.json || exit 1
+             test \"$GOBBY_AGENT_RUN_ID\" = '{}' || exit 2
+             test \"$GOBBY_PROJECT_ID\" = '{}' || exit 3
+             test \"$GOBBY_SESSION_ID\" = '{}' || exit 4
+             test \"$GOBBY_MACHINE_ID\" = '{machine}' || exit 5
+             test \"$GOBBY_MANAGED_EXECUTION_BOOTSTRAP\" = '{}' || exit 6
+             case \"$1\" in
+               status) label=connected ;;
+               pin) label=pinned ;;
+               index) label=indexed ;;
+               search-content) label=searched ;;
+               *) exit 7 ;;
+             esac
+             printf '%s\\n' \"$label\" >> '{}'
+             if [ \"$label\" = searched ]; then
+               : > '{}'
+               while [ ! -f '{}' ]; do /bin/sleep 0.01; done
+             fi",
+            payload.run_id,
+            payload.project_id,
+            payload.session_id,
+            envelope.display(),
+            phases.display(),
+            waiting.display(),
+            release.display(),
+        ),
+    )?;
+
+    ok(
+        &fixture.call(fixture.spawn("spawn")).await,
+        "spawn",
+        json!({"accepted":true}),
+    );
+    let entered = tokio::select! {
+        () = fixture.wait_for_launch_or_exit() => false,
+        result = tokio::time::timeout(WAIT, async {
+            while !waiting.try_exists()? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, std::io::Error>(())
+        }) => result.is_ok_and(|waiting| waiting.is_ok()),
+    };
+    let launches_before_probe_finished = count(&fixture.launch.host, "spawn");
+    fs::write(release, "release")?;
+    assert!(entered, "node settled without its scoped code-index probe");
+    assert_eq!(launches_before_probe_finished, 0);
+    fixture.wait_for_launch_or_exit().await;
+    assert_eq!(
+        fs::read_to_string(phases)?,
+        "connected\npinned\nindexed\nsearched\n"
+    );
+    assert_eq!(count(&fixture.launch.host, "spawn"), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_launch_uses_the_hub_prompt_after_code_index_preflight_fails() -> Result<()> {
+    use crate::node_support::{fake_hub, node_home};
+    use gobby_daemon::{
+        front_door::relay::HubRelay, nodes::hooks::ledger::Ledger, state::NodeServices,
+    };
+
+    let mut fixture = CommandsFixture::new(false).await?;
+    let (gcode, _) = fixture.launch.code_index_probe_paths()?;
+    let hub = fake_hub::FakeHub::start().await?;
+    let node_home = node_home::NodeHome::new(&hub)?;
+    let route = "/api/nodes/runs/code-index-warning";
+    let notice = "Synthetic hub index warning";
+    let prompt = fixture.launch.payload.prompt.clone();
+    hub.script(
+        route,
+        vec![(
+            axum::http::StatusCode::OK,
+            json!({"prompt": format!("{prompt}\n{notice}")}),
+        )],
+    );
+    let home = &fixture.launch.agents.home;
+    let raw_probe_output = "private fixture probe output";
+    let probed = home.join("preflight-probe-ran");
+    executable(
+        &gcode,
+        &format!(
+            ": > '{}'\nprintf '%s\\n' '{raw_probe_output}' >&2\nexit 1",
+            probed.display()
+        ),
+    )?;
+    let id = &fixture.launch.payload.run_id;
+    let prompt_path = home.join("node/prompts").join(format!("{id}.md"));
+    let prompt_seen = home.join("hub-warning-seen");
+    let node = monitor_node(
+        &fixture.launch.tree,
+        &format!(
+            "/usr/bin/grep -Fq '{notice}' '{}' && : > '{}'\nexit 0\n",
+            prompt_path.display(),
+            prompt_seen.display(),
+        ),
+    )?;
+    fixture.launch.context.installation = srt_installation(&fixture.launch.tree, node);
+    let services = Arc::new(NodeServices {
+        bootstrap_path: node_home.node.bootstrap_path.clone(),
+        relay: HubRelay::new(&hub.origin, None)?,
+        serves_attachments: false,
+        serves_chat_history: false,
+        hook_ledger: Ledger::new(home.join("hooks/inbox")),
+        agents: Arc::clone(&fixture.launch.agents),
+        launch: Arc::new(fixture.launch.context.clone()),
+    });
+    services
+        .agents
+        .services
+        .set(Arc::downgrade(&services))
+        .ok()
+        .context("fixture services")?;
+
+    ok(
+        &fixture.call(fixture.spawn("spawn")).await,
+        "spawn",
+        json!({"accepted":true}),
+    );
+    fixture.wait_for_launch_or_exit().await;
+
+    let requests = hub.requests();
+    let warnings: Vec<_> = requests
+        .iter()
+        .filter(|request| request.path == route)
+        .collect();
+    assert!(probed.try_exists()?, "node never ran the failed probe");
+    assert_eq!(warnings.len(), 1);
+    let warning = warnings[0];
+    assert!(warning.headers.contains_key("authorization"));
+    assert_eq!(warning.body["run_id"], *id);
+    assert_eq!(warning.body["warning"]["preflight"], "best_effort");
+    assert_eq!(warning.body["prompt"], prompt);
+    assert!(
+        !warning.body["warning"]["message"]
+            .as_str()
+            .context("warning")?
+            .contains(raw_probe_output)
+    );
+    assert!(prompt_seen.try_exists()?, "launch ignored the hub's prompt");
+    assert_eq!(count(&fixture.launch.host, "spawn"), 1);
+    hub.shutdown().await;
     Ok(())
 }
 
@@ -690,6 +965,350 @@ async fn cancel_launched_run() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn cancel_with_stale_terminal_keeps_the_current_run() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let run_id = &fixture.launch.payload.run_id;
+    let current_terminal = uuid::Uuid::new_v4().to_string();
+    let stale_terminal = uuid::Uuid::new_v4().to_string();
+    fixture.known(run_id, &current_terminal).await?;
+
+    let reply = fixture
+        .call(command(
+            "cancel-stale",
+            "agent.cancel",
+            json!({"run_id": run_id, "terminal_id": stale_terminal, "signal": "KILL"}),
+        ))
+        .await;
+
+    error(&reply, "cancel-stale", "terminal_mismatch", "none");
+    let state = persisted_state(&fixture.launch.agents.home)?;
+    assert!(!state.cancelled.contains_key(run_id));
+    assert_eq!(
+        state.runs.get(run_id).context("current run")?.terminal_id,
+        current_terminal,
+    );
+    assert!(host_methods(&fixture).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_requires_original_epoch_to_prove_absence() -> Result<()> {
+    for (expected_epoch, status) in [
+        (Some(fake_gterm::EPOCH), "absent"),
+        (Some("different-host-epoch"), "unproven"),
+        (None, "unproven"),
+    ] {
+        let fixture = CommandsFixture::new(false).await?;
+        let run_id = &fixture.launch.payload.run_id;
+        let terminal_id = uuid::Uuid::new_v4().to_string();
+        fixture.known(run_id, &terminal_id).await?;
+
+        let reply = fixture
+            .call(command(
+                "stop-exact",
+                "agent.stop_exact",
+                json!({
+                    "run_id": run_id,
+                    "terminal_id": terminal_id,
+                    "expected_host_epoch": expected_epoch,
+                    "signal": "KILL",
+                }),
+            ))
+            .await;
+
+        ok(
+            &reply,
+            "stop-exact",
+            json!({"status": status, "observed_host_epoch": fake_gterm::EPOCH}),
+        );
+        assert!(host_methods(&fixture).is_empty());
+        assert!(
+            fixture
+                .launch
+                .host
+                .requests()
+                .iter()
+                .any(|request| request["method"] == "list"),
+            "absence is checked against authenticated host inventory",
+        );
+        if expected_epoch.is_none() {
+            let before = persisted_state(&fixture.launch.agents.home)?;
+            assert!(before.cancelled.contains_key(run_id));
+            let mut late = fixture.spawn("late-null-epoch");
+            late["payload"]["terminal_id"] = json!(terminal_id);
+            error(
+                &fixture.call(late).await,
+                "late-null-epoch",
+                "cancelled",
+                "none",
+            );
+            assert_eq!(persisted_state(&fixture.launch.agents.home)?, before);
+            assert!(host_methods(&fixture).is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_kills_only_the_present_pair_at_the_original_epoch() -> Result<()> {
+    let (reply, kills) = stop_exact_present(
+        Some(fake_gterm::EPOCH),
+        "KILL",
+        fake_gterm::KillOutcome::Stopped,
+    )
+    .await?;
+    ok(
+        &reply,
+        "stop-present",
+        json!({"status":"stopped","observed_host_epoch":fake_gterm::EPOCH}),
+    );
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0]["host_terminal_id"], "exact-host-slot");
+    assert_eq!(kills[0]["signal"], "KILL");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_leaves_a_present_pair_at_an_unproven_changed_epoch() -> Result<()> {
+    let (reply, kills) = stop_exact_present(
+        Some("previous-host-epoch"),
+        "KILL",
+        fake_gterm::KillOutcome::Stopped,
+    )
+    .await?;
+    ok(
+        &reply,
+        "stop-present",
+        json!({"status":"unproven","observed_host_epoch":fake_gterm::EPOCH}),
+    );
+    assert!(kills.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_leaves_a_present_pair_without_an_epoch_witness() -> Result<()> {
+    let (reply, kills) = stop_exact_present(None, "KILL", fake_gterm::KillOutcome::Stopped).await?;
+    ok(
+        &reply,
+        "stop-present",
+        json!({"status":"unproven","observed_host_epoch":fake_gterm::EPOCH}),
+    );
+    assert!(kills.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_is_unproven_after_term_if_pair_is_still_listed() -> Result<()> {
+    let (reply, kills) = stop_exact_present(
+        Some(fake_gterm::EPOCH),
+        "TERM",
+        fake_gterm::KillOutcome::StillListed,
+    )
+    .await?;
+    ok(
+        &reply,
+        "stop-present",
+        json!({"status":"unproven","observed_host_epoch":fake_gterm::EPOCH}),
+    );
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0]["signal"], "TERM");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_is_unproven_if_killed_false_and_pair_is_absent() -> Result<()> {
+    let (reply, kills) = stop_exact_present(
+        Some(fake_gterm::EPOCH),
+        "TERM",
+        fake_gterm::KillOutcome::AbsentWithoutProof,
+    )
+    .await?;
+    ok(
+        &reply,
+        "stop-present",
+        json!({"status":"unproven","observed_host_epoch":fake_gterm::EPOCH}),
+    );
+    assert_eq!(kills.len(), 1);
+    assert_eq!(kills[0]["signal"], "TERM");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_reconnects_and_stops_the_carried_pair_after_handover() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let terminal_id = uuid::Uuid::new_v4().to_string();
+    fixture.known(&run_id, &terminal_id).await?;
+    let host = &fixture.launch.host;
+    host.set_inventory(vec![json!({
+        "terminal_id": terminal_id, "spawn_key": run_id,
+        "host_terminal_id": "carried-slot", "pgid": 42, "start_time": 1.0,
+    })]);
+    let control = &fixture.launch.agents.host;
+    let before = control.call(|client| Box::pin(client.ping())).await?;
+    assert_eq!(before.generation, Some(0));
+    let request_offset = host.requests().len();
+    host.advance_generation();
+    host.drop_next_list();
+
+    let reply = fixture
+        .call(command(
+            "stop-carried-slot",
+            "agent.stop_exact",
+            json!({
+                "run_id": run_id, "terminal_id": terminal_id,
+                "expected_host_epoch": before.host_epoch, "signal": "TERM",
+            }),
+        ))
+        .await;
+
+    ok(
+        &reply,
+        "stop-carried-slot",
+        json!({"status":"stopped","observed_host_epoch":fake_gterm::EPOCH}),
+    );
+    let requests = host.requests();
+    let methods: Vec<_> = requests[request_offset..]
+        .iter()
+        .filter_map(|request| request["method"].as_str())
+        .filter(|method| matches!(*method, "list" | "hello" | "kill"))
+        .collect();
+    assert_eq!(methods, ["list", "hello", "list", "kill", "list"]);
+    let kill = requests[request_offset..]
+        .iter()
+        .find(|request| request["method"] == "kill")
+        .context("carried slot gets a kill request")?;
+    assert_eq!(kill["host_terminal_id"], "carried-slot");
+    let after = control.call(|client| Box::pin(client.ping())).await?;
+    assert_eq!(after.host_epoch, before.host_epoch);
+    assert_eq!(after.generation, Some(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_of_an_old_slot_keeps_the_replacement_run_alive() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let old_terminal = uuid::Uuid::new_v4().to_string();
+    let replacement = uuid::Uuid::new_v4().to_string();
+    fixture.known(&run_id, &replacement).await?;
+    fixture.launch.host.set_inventory(vec![
+        json!({
+            "terminal_id": old_terminal, "spawn_key": run_id,
+            "host_terminal_id": "old-host-slot", "pgid": 42, "start_time": 1.0,
+        }),
+        json!({
+            "terminal_id": replacement, "spawn_key": run_id,
+            "host_terminal_id": "replacement-host-slot", "pgid": 43, "start_time": 1.0,
+        }),
+    ]);
+
+    let reply = fixture
+        .call(command(
+            "stop-old-slot",
+            "agent.stop_exact",
+            json!({
+                "run_id": run_id, "terminal_id": old_terminal,
+                "expected_host_epoch": fake_gterm::EPOCH, "signal": "TERM",
+            }),
+        ))
+        .await;
+
+    ok(
+        &reply,
+        "stop-old-slot",
+        json!({"status":"stopped","observed_host_epoch":fake_gterm::EPOCH}),
+    );
+    assert_eq!(host_methods(&fixture), ["kill"]);
+    let requests = fixture.launch.host.requests();
+    let kill = requests
+        .iter()
+        .find(|request| request["method"] == "kill")
+        .context("old host slot receives a kill")?;
+    assert_eq!(kill["host_terminal_id"], "old-host-slot");
+    let state = persisted_state(&fixture.launch.agents.home)?;
+    assert!(!state.cancelled.contains_key(&run_id));
+    assert_eq!(
+        state
+            .runs
+            .get(&run_id)
+            .context("replacement run")?
+            .terminal_id,
+        replacement,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stop_exact_is_unproven_when_the_host_cannot_be_reached() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let terminal_id = uuid::Uuid::new_v4().to_string();
+    fixture.known(&run_id, &terminal_id).await?;
+    fs::remove_file(fixture.launch.agents.home.join("gterm-control.sock"))?;
+
+    let reply = fixture
+        .call(command(
+            "stop-unreachable",
+            "agent.stop_exact",
+            json!({
+                "run_id": run_id, "terminal_id": terminal_id,
+                "expected_host_epoch": fake_gterm::EPOCH, "signal": "TERM",
+            }),
+        ))
+        .await;
+
+    ok(
+        &reply,
+        "stop-unreachable",
+        json!({"status":"unproven","observed_host_epoch":null}),
+    );
+    assert!(host_methods(&fixture).is_empty());
+    Ok(())
+}
+
+async fn stop_exact_present(
+    expected_epoch: Option<&str>,
+    signal: &str,
+    kill_outcome: fake_gterm::KillOutcome,
+) -> Result<(Value, Vec<Value>)> {
+    let fixture = CommandsFixture::new(false).await?;
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let terminal_id = uuid::Uuid::new_v4().to_string();
+    fixture.known(&run_id, &terminal_id).await?;
+    fixture.launch.host.set_kill_outcome(kill_outcome);
+    fixture.launch.host.set_inventory(vec![
+        json!({
+            "terminal_id": terminal_id, "spawn_key": uuid::Uuid::new_v4().to_string(),
+            "host_terminal_id": "sibling-host-slot", "pgid": 42, "start_time": 1.0,
+        }),
+        json!({
+            "terminal_id": terminal_id, "spawn_key": run_id,
+            "host_terminal_id": "exact-host-slot", "pgid": 43, "start_time": 1.0,
+        }),
+    ]);
+    let reply = fixture
+        .call(command(
+            "stop-present",
+            "agent.stop_exact",
+            json!({
+                "run_id": run_id, "terminal_id": terminal_id,
+                "expected_host_epoch": expected_epoch, "signal": signal,
+            }),
+        ))
+        .await;
+
+    let kills = fixture
+        .launch
+        .host
+        .requests()
+        .into_iter()
+        .filter(|request| request["method"] == "kill")
+        .collect();
+    Ok((reply, kills))
+}
+
 struct AbortTask<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for AbortTask<T> {
     fn drop(&mut self) {
@@ -788,6 +1407,41 @@ async fn preparation_failures_report_exits() -> Result<()> {
             reused,
             "reused workspace ownership must survive failure"
         );
+    }
+    Ok(())
+}
+
+/// An interrupted project update stops a launch in a new worktree and in the checkout itself.
+#[tokio::test]
+async fn pending_project_recovery_refuses_the_launch() -> Result<()> {
+    for mode in [SpawnMode::Worktree, SpawnMode::None] {
+        let mut fixture = CommandsFixture::new(false).await?;
+        if mode == SpawnMode::None {
+            fixture.launch.payload.workspace = SpawnWorkspace {
+                mode,
+                path: None,
+                branch_name: None,
+                base_branch: None,
+            };
+        }
+        pending_recovery(Path::new(&fixture.launch.payload.source_root))?;
+        let id = fixture.launch.payload.run_id.clone();
+        ok(
+            &fixture.call(fixture.spawn("recovery")).await,
+            "recovery",
+            json!({"accepted":true}),
+        );
+        fixture
+            .wait_state(|state| {
+                state.exits.iter().any(|entry| entry.exit.run_id == id)
+                    || state
+                        .runs
+                        .get(&id)
+                        .is_some_and(|run| run.phase == RunPhase::Launched)
+            })
+            .await;
+        assert_eq!(count(&fixture.launch.host, "spawn"), 0, "{mode:?}");
+        fixture.exit(ExitReason::PrepareFailed, false).await?;
     }
     Ok(())
 }
@@ -1329,15 +1983,16 @@ async fn launch_rollback_keeps_a_tree_another_remover_holds() -> Result<()> {
     drop(held);
     // A child another test forks shares the lock's descriptor until it execs, so the release
     // can trail the drop; a busy retry keeps the record, as the next pass would.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        workspace::retry_removals(&fixture.launch.agents).await?;
-        if !tree.exists() || tokio::time::Instant::now() >= deadline {
-            break;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut retries = tokio::time::interval(Duration::from_millis(20));
+        while tree.exists() {
+            retries.tick().await;
+            workspace::retry_removals(&fixture.launch.agents).await?;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!tree.exists(), "the retry removes the rolled-back tree");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("the retry removes the rolled-back tree")??;
     assert!(
         !persisted_state(&fixture.launch.agents.home)?
             .removals

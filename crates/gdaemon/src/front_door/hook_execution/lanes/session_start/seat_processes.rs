@@ -6,14 +6,18 @@
 //! guess look like a sole candidate.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gobby_core::process_identity::table::{
     self, ProcessFacts, is_alive, process_facts, process_ids,
 };
 use gobby_core::process_identity::{ProcessBirthIdentity, process_birth_identity};
+use gobby_core::route_family::BoxFut;
 use gobby_ingress::sessions::seat_search::{Seat, SeatProcess};
+use tokio::sync::OnceCell;
 
-use crate::codex_thread_seat;
+use crate::codex_thread_seat::{self, host_windows};
+use crate::codex_window_code::HostWindows;
 use crate::front_door::peer_identity::{ProcessTable, SystemTable};
 
 const CODEX: &str = "codex";
@@ -39,6 +43,20 @@ pub struct ClearRollout<'a> {
     pub cwd: &'a Path,
 }
 
+/// The one look at the process table a delivery's `/clear` takes. The claim and the start lane
+/// share it, so what one proves the other cannot miss.
+#[derive(Clone, Default)]
+pub struct ClearScan(Arc<OnceCell<Option<SeatCapture>>>);
+
+impl ClearScan {
+    /// Whoever asks first takes the capture. `None` means it is void and proves nothing. Both
+    /// must pass the hook's own `cwd`: the first one fixes the directory for the other.
+    pub(super) async fn capture(&self, cwd: &Path) -> Option<&SeatCapture> {
+        let capture = self.0.get_or_init(|| SeatCapture::take(cwd));
+        capture.await.as_ref()
+    }
+}
+
 struct CodexProcess {
     pid: u32,
     facts: ProcessFacts,
@@ -54,7 +72,7 @@ pub(super) struct SeatCapture {
 impl SeatCapture {
     /// Reads the process table. `None` means a fact is missing, so no seat is proved; the log
     /// names which.
-    pub(super) async fn take(cwd: &Path) -> Option<Self> {
+    async fn take(cwd: &Path) -> Option<Self> {
         let cwd = cwd.to_owned();
         let capture = tokio::task::spawn_blocking(move || {
             let cwd = cwd.canonicalize().map_err(|_| NO_DIRECTORY)?;
@@ -71,7 +89,12 @@ impl SeatCapture {
         .await
         .unwrap_or(Err(NO_PROCESSES));
         capture
-            .inspect_err(|reason| tracing::warn!(reason, "No Codex seat is proved for the clear"))
+            .inspect_err(|reason| {
+                tracing::warn!(
+                    reason,
+                    "A clear ends no session: its process capture is void"
+                );
+            })
             .ok()
     }
 
@@ -214,6 +237,15 @@ pub(super) async fn live_thread_processes() -> Option<Vec<codex_thread_seat::Cod
     .await
     .ok()
     .flatten()
+}
+
+/// The windows of a shared host, read from the kernel's process table.
+pub struct LiveWindows;
+
+impl HostWindows for LiveWindows {
+    fn windows(&self, host_pid: u32) -> BoxFut<'_, Option<Vec<Seat>>> {
+        Box::pin(async move { host_windows(&live_thread_processes().await?, host_pid) })
+    }
 }
 
 #[cfg(test)]

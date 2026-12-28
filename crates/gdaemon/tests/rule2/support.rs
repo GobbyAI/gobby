@@ -19,6 +19,7 @@ use gobby_core::family::{
 use gobby_core::mcp::ToolRegistry;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -60,8 +61,11 @@ impl KeyResolver for FixtureKey {
 struct LiveFixture;
 
 impl CapabilityLiveness for LiveFixture {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

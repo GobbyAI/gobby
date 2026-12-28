@@ -38,12 +38,15 @@ impl Maintenance {
         let pool = self.store.shared_pool();
         let ids = ids.clone();
         // A cancelled waiter does not stop the sweep, which holds the exclusion until it ends.
-        let swept = tokio::spawn(FenceCapture::carry(async move {
-            let _guard = guard;
-            sweep(&pool, &config, &ids, dry_run).await
-        }))
-        .await
-        .unwrap_or(Err(GRAPH_ERROR));
+        let swept = match config.resolve(&self.context).await {
+            Ok(config) => tokio::spawn(FenceCapture::carry(async move {
+                let _guard = guard;
+                sweep(&pool, &config, &ids, dry_run).await
+            }))
+            .await
+            .unwrap_or(Err(GRAPH_ERROR)),
+            Err(error) => Err(error),
+        };
         match swept {
             Ok(swept) => {
                 report["total"] = json!(swept.total);
@@ -56,7 +59,7 @@ impl Maintenance {
             }
             Err(error @ StoreError::Transaction(_)) => return Err(error),
             Err(_) => {
-                log::warn!("Memory graph reconciliation failed");
+                tracing::warn!("Memory graph reconciliation failed");
                 report["error"] = json!("Graph reconciliation failed");
             }
         }
@@ -65,13 +68,11 @@ impl Maintenance {
 
     pub(super) async fn clear_graph(
         &self,
+        config: GraphRead,
         project: Option<Uuid>,
-        report: &mut Value,
         mode: GraphClearMode,
-    ) -> Result<u64> {
-        let Some(config) = self.store.settings().graph_store() else {
-            return Ok(0);
-        };
+    ) -> Result<(Option<Value>, u64)> {
+        orphans::ensure_authority(self.store.pool()).await?;
         let result = query(config, move |client| {
             let Some(project) = project else {
                 let params = json!({});
@@ -94,19 +95,19 @@ impl Maintenance {
         }).await;
         let result = match (result, mode) {
             (Err(_), GraphClearMode::BestEffort) => {
-                log::warn!("Memory graph clear failed");
-                json!({"memories_deleted": 0, "entities_deleted": 0})
+                tracing::warn!("Memory graph clear failed");
+                None
             }
-            (result, _) => result?,
+            (result, _) => Some(result?),
         };
-        let connection = self.store.pool().get().await?;
-        let pending = connection.execute(
+        let pending = self.store.pool().fenced_transaction(None, async |tx| {
+        tx.execute(
             "UPDATE memories SET graph_processed = FALSE, graph_attempts = 0, graph_status = 'pending'
              WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1)",
             &[&project],
-        ).await?;
-        report["graph_cleared"] = result;
-        Ok(pending)
+        ).await
+        }).await?;
+        Ok((result, pending))
     }
 }
 

@@ -1,5 +1,6 @@
 use super::*;
 use gobby_test_support::full_daemon::FullDaemonError;
+use std::slice::from_ref;
 
 const FAILURE: &str = "Workflow evaluation failed: SeamUnavailable";
 const CLIENT_BOUND: Duration = Duration::from_secs(30);
@@ -112,6 +113,25 @@ fn versioned_failure_call_as(
     )
 }
 
+/// Whether `state` shows while every call in `calls` is still open. It looks until the state
+/// shows or a call answers, so the daemon's own deadline ends the watch and no fixture clock
+/// does. The calls are read after the state: open then means open when the state showed.
+fn seen_while_open<T>(
+    calls: &[std::thread::ScopedJoinHandle<'_, T>],
+    mut state: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        let seen = state();
+        if calls.iter().any(|call| call.is_finished()) {
+            return false;
+        }
+        if seen {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn ordinary_failure_wire() -> (u16, String) {
     (
         200,
@@ -200,29 +220,23 @@ fn cap_loss_returns_the_same_wire_as_the_preserved_pending_job() {
             };
             let active_agent = &agents[0];
             let active = scope.spawn(move || call(active_agent));
-            let active_parked = poll_fixture(start + Duration::from_secs(2), || {
-                if blocked_by(&harness, holder_pid).len() == 1 {
-                    Some(true)
-                } else {
-                    active.is_finished().then_some(false)
-                }
+            let active_parked = seen_while_open(from_ref(&active), || {
+                blocked_by(&harness, holder_pid).len() == 1
             });
 
             let pending_agent = &agents[1];
             let pending = scope.spawn(move || call(pending_agent));
-            let pending_audited = poll_fixture(start + Duration::from_secs(3), || {
+            let pending_audited = seen_while_open(from_ref(&pending), || {
                 let audit = harness.query(
                     "SELECT 1 FROM workflow_audit_log WHERE session_id = $1::text::uuid
                  AND rule_id = 'proxy-evaluation-failure'",
                     &[&agents[1].session_id],
                 );
-                (!audit.is_empty()).then_some(!pending.is_finished())
+                !audit.is_empty()
             });
             let cap_agent = &agents[2];
             let cap = scope.spawn(move || call(cap_agent));
-            let cap_answered = poll_fixture(Instant::now() + Duration::from_secs(1), || {
-                cap.is_finished().then_some(!pending.is_finished())
-            });
+            let cap_answered = seen_while_open(from_ref(&pending), || cap.is_finished());
             holder
                 .rollback()
                 .expect("release the active and pending records");
@@ -240,7 +254,7 @@ fn cap_loss_returns_the_same_wire_as_the_preserved_pending_job() {
         });
     assert_eq!(
         (active_parked, pending_audited, cap_answered),
-        (Some(true), Some(true), Some(true))
+        (true, true, true)
     );
     assert_eq!(cap_wire, pending_wire);
     assert_eq!(cap_wire, ordinary_failure_wire());
@@ -283,12 +297,8 @@ fn held_writer_expiry_preserves_the_ordinary_failure_wire() {
         let caller_agent = &agent;
         let caller =
             scope.spawn(move || versioned_failure_call(gateway, caller_agent, sent + CLIENT_BOUND));
-        let waiting = poll_fixture(sent + Duration::from_secs(2), || {
-            if !blocked_by(&harness, holder_pid).is_empty() {
-                Some(true)
-            } else {
-                caller.is_finished().then_some(false)
-            }
+        let waiting = seen_while_open(from_ref(&caller), || {
+            !blocked_by(&harness, holder_pid).is_empty()
         });
         assert_eq!(
             caller
@@ -298,7 +308,7 @@ fn held_writer_expiry_preserves_the_ordinary_failure_wire() {
         );
         waiting
     });
-    assert_eq!(present, Some(true));
+    assert!(present, "the record waits on the held lock");
     assert!(
         blocked_by(&harness, holder_pid).is_empty(),
         "expiry ended the database lock wait"
@@ -484,30 +494,28 @@ fn fifth_and_sixth_native_failure_each_record_once_after_four_parked_writers() {
             );
             wire
         };
-        let first: Vec<_> = agents[..4]
+        let mut calls: Vec<_> = agents[..4]
             .iter()
             .map(|agent| scope.spawn(move || send(agent)))
             .collect();
-        let parked = poll_fixture(Instant::now() + Duration::from_secs(3), || {
-            let waiting = parked_writers();
-            (waiting == 1 || first.iter().all(|call| call.is_finished())).then_some(waiting)
-        });
+        let parked = seen_while_open(&calls, || parked_writers() == 1);
 
-        let later: Vec<_> = agents[4..]
-            .iter()
-            .map(|agent| scope.spawn(move || send(agent)))
-            .collect();
-        let audited = poll_fixture(Instant::now() + Duration::from_secs(1), || {
+        calls.extend(
+            agents[4..]
+                .iter()
+                .map(|agent| scope.spawn(move || send(agent))),
+        );
+        let audited = seen_while_open(&calls, || {
             let total = harness.query(
                 "SELECT count(*) FROM workflow_audit_log WHERE rule_id = 'proxy-evaluation-failure'",
                 &[],
             )[0].get::<_, i64>(0);
-            (total == 6).then(parked_writers)
+            total == 6 && parked_writers() == 1
         });
         holder
             .rollback()
             .expect("release the writer checkout and let all six jobs settle");
-        for call in first.into_iter().chain(later) {
+        for call in calls {
             assert_eq!(
                 call.join().expect("caller receives an answer"),
                 ordinary_failure_wire()
@@ -517,7 +525,7 @@ fn fifth_and_sixth_native_failure_each_record_once_after_four_parked_writers() {
     });
     assert_eq!(
         observed,
-        (Some(1), Some(1)),
+        (true, true),
         "one writer holds a checkout while all six failures are audited"
     );
     for agent in &agents {

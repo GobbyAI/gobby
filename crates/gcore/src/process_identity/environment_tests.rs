@@ -201,9 +201,10 @@ fn only_an_identity_variable_leaves_the_process_table() {
 
     let own = std::process::id();
     assert_eq!(identity_variable(own, "PATH"), EnvironmentValue::Unreadable);
-    let expected =
-        std::env::var("GOBBY_PANE_REF").map_or(EnvironmentValue::Unset, EnvironmentValue::Set);
-    assert_eq!(identity_variable(own, "GOBBY_PANE_REF"), expected);
+    for name in ["GOBBY_PANE_REF", "GOBBY_TERMINAL_ID"] {
+        let expected = std::env::var(name).map_or(EnvironmentValue::Unset, EnvironmentValue::Set);
+        assert_eq!(identity_variable(own, name), expected, "{name}");
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

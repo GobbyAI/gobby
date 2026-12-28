@@ -28,11 +28,14 @@ use gobby_core::process_identity::group::System;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::processor::Processor;
 use gobby_sessions::status_sink_from;
 use uuid::Uuid;
 
 use crate::front_door::hook_execution::lanes::{LaneHandles, complete_dead_run};
+use crate::hook_handlers::composer::end_ports::EndDecisionError;
 use crate::hook_session_end::{OwnerSessionEndReleases, RowEndedRun, SessionEndScope};
+use crate::lifecycle::ownership::ProcessorOwner;
 use crate::nodes::agents::sandbox::reaper::SandboxReaper;
 use crate::nodes::remote_reconcile::{
     DeadTerminalReason, provider_exits_without_session_end, select_dead_terminal_reason,
@@ -59,6 +62,7 @@ pub(crate) struct DaemonUnhealthyPorts {
     hub: Uuid,
     terminals: Arc<RunTerminals>,
     completion: Arc<dyn DeadRunCompletion>,
+    processor: Option<Arc<Processor>>,
     /// Whether a stored provider source ends turns through Stop and has no SessionEnd hook;
     /// `provider_exits_without_session_end` in production.
     exits_without_session_end: fn(&str) -> bool,
@@ -71,12 +75,14 @@ impl DaemonUnhealthyPorts {
         terminals: Arc<RunTerminals>,
         completion: Arc<dyn DeadRunCompletion>,
         exits_without_session_end: fn(&str) -> bool,
+        processor: Option<Arc<Processor>>,
     ) -> Self {
         Self {
             pool,
             hub,
             terminals,
             completion,
+            processor,
             exits_without_session_end,
         }
     }
@@ -134,6 +140,17 @@ impl DaemonUnhealthyPorts {
 }
 
 impl UnhealthyPorts for DaemonUnhealthyPorts {
+    fn prepare_session_retirement(
+        &self,
+        session_id: Uuid,
+    ) -> Option<Box<dyn FnOnce() + Send + '_>> {
+        let processor = self.processor.as_ref()?;
+        let registration = processor.registration_snapshot(session_id)?;
+        Some(Box::new(move || {
+            processor.unregister_if_current(&registration);
+        }))
+    }
+
     fn terminal(&self, run_id: Uuid, terminal_id: Uuid) -> Box<dyn RunTerminal + '_> {
         Box::new(self.terminals.terminal(run_id, terminal_id))
     }
@@ -161,13 +178,23 @@ impl UnhealthyPorts for DaemonUnhealthyPorts {
                     DeadTerminalReason::Died.dead_reason().unwrap_or_default(),
                 ));
             };
-            if self
+            match self
                 .completion
                 .complete(run, scope, attested_turns.unwrap_or(0))
                 .await
-                .is_err()
             {
-                tracing::warn!(%run_id, "the dead run's completion failed");
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<EndDecisionError>(),
+                        Some(EndDecisionError::InvalidStepSnapshot)
+                    ) =>
+                {
+                    return Ok(DeadTerminal::Ended(
+                        DeadTerminalReason::Died.dead_reason().unwrap_or_default(),
+                    ));
+                }
+                Err(_) => tracing::warn!(%run_id, "the dead run's completion failed"),
+                Ok(_) => {}
             }
             Ok(DeadTerminal::Completing)
         })
@@ -181,6 +208,7 @@ struct LaneCompletion {
     delivery: Arc<dyn CompletionDelivery>,
     sessions: StatusSink,
     sandbox: SandboxReaper,
+    processor: Option<Arc<Processor>>,
 }
 
 impl DeadRunCompletion for LaneCompletion {
@@ -191,6 +219,10 @@ impl DeadRunCompletion for LaneCompletion {
         attested_turns: u32,
     ) -> BoxFut<'_, anyhow::Result<EndedRunOutcome>> {
         Box::pin(async move {
+            let registration = self
+                .processor
+                .as_ref()
+                .and_then(|processor| processor.registration_snapshot(run.session_id));
             let releases = OwnerSessionEndReleases::for_run(
                 &self.handles.pool,
                 SessionEndScope {
@@ -201,7 +233,7 @@ impl DeadRunCompletion for LaneCompletion {
                 run.session_id,
                 &self.sandbox,
             );
-            complete_dead_run(
+            let outcome = complete_dead_run(
                 &self.handles,
                 self.delivery.as_ref(),
                 self.sessions.clone(),
@@ -210,7 +242,13 @@ impl DeadRunCompletion for LaneCompletion {
                 attested_turns,
                 &releases,
             )
-            .await
+            .await?;
+            if matches!(&outcome, EndedRunOutcome::Terminated { .. })
+                && let (Some(processor), Some(registration)) = (&self.processor, &registration)
+            {
+                processor.unregister_if_current(registration);
+            }
+            Ok(outcome)
         })
     }
 }
@@ -241,11 +279,18 @@ pub(crate) fn install(extensions: &mut Extensions) {
     let environment: BTreeMap<String, String> = std::env::vars().collect();
     let hub = handles.hub;
     let sandbox = SandboxReaper::new(handles.home.clone(), &environment);
+    let processor = extensions
+        .get::<ProcessorOwner>()
+        .and_then(|owner| match owner.as_ref() {
+            ProcessorOwner::Native(processor) => Some(Arc::clone(processor)),
+            _ => None,
+        });
     let completion = LaneCompletion {
         handles,
         delivery: Arc::clone(&*delivery),
         sessions: sessions.clone(),
         sandbox,
+        processor: processor.clone(),
     };
     let ports = DaemonUnhealthyPorts::new(
         pool,
@@ -253,6 +298,7 @@ pub(crate) fn install(extensions: &mut Extensions) {
         terminals,
         Arc::new(completion),
         provider_exits_without_session_end,
+        processor,
     );
     extensions.insert(SweepHost {
         ports: Arc::new(ports),

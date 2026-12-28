@@ -8,7 +8,7 @@
 //! no session, where Python resolves it.
 
 use gobby_core::{
-    mcp::{LauncherScope, ToolCaller, ToolContext},
+    mcp::{LauncherScope, ToolCaller, ToolContext, ToolError},
     postgres::connect_readwrite_without_grant,
     route_family::RouteFamily,
 };
@@ -139,6 +139,38 @@ async fn seeded() -> (RunDatabase, MemoryFamily) {
         .await
         .expect("bind the isolated get_memory fixture");
     (db, family)
+}
+
+#[tokio::test]
+async fn related_memories_requires_confined_dispatch_to_match_the_verified_project() {
+    let (_db, family) = seeded().await;
+    let operator = ToolContext {
+        caller: Some(ToolCaller::ApiKey {
+            user_id: USER.into(),
+        }),
+        ..ToolContext::default()
+    };
+    let reply = family
+        .dispatch_related_memories(&operator, json!({"memory_id": FOREIGN}))
+        .await
+        .expect("unbound operator can read the foreign record");
+    assert_eq!(reply["memory_id"], FOREIGN);
+
+    for mut caller in [session_caller(), agent_caller()] {
+        for project in [None, Some("invalid"), Some(ELSEWHERE)] {
+            caller.project_id = project.map(str::to_owned);
+            let reply = family
+                .dispatch_related_memories(&caller, json!({"memory_id": FOREIGN}))
+                .await;
+            assert!(matches!(reply, Err(ToolError::Failed { code, .. }) if code == "FORBIDDEN"));
+        }
+        caller.project_id = Some(PROJECT.into());
+        let reply = family
+            .dispatch_related_memories(&caller, json!({"memory_id": MEMORY}))
+            .await
+            .expect("confined caller can read in its verified project");
+        assert_eq!(reply["memory_id"], MEMORY);
+    }
 }
 
 async fn fetch(

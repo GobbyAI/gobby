@@ -5,7 +5,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
-use crate::host::{EpochAuthority, HostFailure, HostInfo, HostOptions, HostSupervisor};
+use crate::host::{EpochAuthority, HostFailure, HostInfo, HostOptions, HostStatus, HostSupervisor};
 use crate::leases::Registry;
 use crate::native_write::NativeWrite;
 use crate::write::{Coordinator, Runtime, Runtimes};
@@ -92,8 +92,10 @@ impl RouteLatch {
 }
 
 pub struct TerminalFamily {
-    supervisor: Option<HostSupervisor>,
+    supervisor: Option<Arc<HostSupervisor>>,
     route: Option<Arc<Route>>,
+    #[cfg(unix)]
+    composer: Option<Arc<crate::composer_ledger::saver::ComposerSaver>>,
 }
 
 impl TerminalFamily {
@@ -104,11 +106,22 @@ impl TerminalFamily {
     ) -> Self {
         Self {
             supervisor: match latch.mode() {
-                SupervisorMode::Owner => Some(HostSupervisor::new(options, authority)),
+                SupervisorMode::Owner => Some(Arc::new(HostSupervisor::new(options, authority))),
                 SupervisorMode::Observer => None,
             },
             route: None,
+            #[cfg(unix)]
+            composer: None,
         }
+    }
+
+    #[cfg(unix)]
+    pub fn with_composer_saver(
+        mut self,
+        saver: Arc<crate::composer_ledger::saver::ComposerSaver>,
+    ) -> Self {
+        self.composer = Some(saver);
+        self
     }
 
     /// Publishes the loopback write route in Owner mode. Its native runtime
@@ -127,7 +140,13 @@ impl TerminalFamily {
         let (leases, mut lifecycle) = Registry::new(LIFECYCLE_CAPACITY);
         // Nothing consumes lifecycle events yet; draining them keeps publication from faulting.
         tokio::spawn(async move { while lifecycle.recv().await.is_some() {} });
-        let native: Arc<dyn Runtime> = Arc::new(NativeWrite::new(options.clone()));
+        let runtime = NativeWrite::new(options.clone());
+        #[cfg(unix)]
+        let runtime = match &self.composer {
+            Some(saver) => runtime.with_composer_saver(Arc::clone(saver)),
+            None => runtime,
+        };
+        let native: Arc<dyn Runtime> = Arc::new(runtime);
         let runtimes = Runtimes {
             native: Some(native),
         };
@@ -140,6 +159,16 @@ impl TerminalFamily {
     /// The write route, present while this family owns the terminals.
     pub fn route(&self) -> Option<Arc<Route>> {
         self.route.clone()
+    }
+
+    /// Observe the native host status for the lifetime of this authority.
+    pub fn host_status(&self) -> Option<tokio::sync::watch::Receiver<HostStatus>> {
+        self.supervisor.as_ref().map(|host| host.subscribe())
+    }
+
+    /// The host this family owns, for the tasks that settle and report on it.
+    pub fn supervisor(&self) -> Option<Arc<HostSupervisor>> {
+        self.supervisor.clone()
     }
 
     pub fn mode(&self) -> SupervisorMode {

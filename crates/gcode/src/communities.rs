@@ -91,13 +91,18 @@ fn refresh_with_partition_builder(
     let input_digest = inputs.digest(ctx);
     let target_project_id = storage_project_id(ctx);
     timings.phase("communities.replace_lock");
-    let mut replace = db::begin_community_refresh(conn, &ctx.machine_id, target_project_id)?;
-    let target_signature = replace.partition_signature().map(str::to_owned);
-    if replace.input_digest() == Some(input_digest.as_str())
-        && target_signature
-            .as_deref()
-            .is_some_and(|signature| signature.starts_with(&format!("{LABEL_ALGORITHM_VERSION}:")))
-    {
+    let mut replace = if ctx.index_lease.is_some() {
+        db::begin_bounded_community_refresh(conn, &ctx.machine_id, target_project_id, None)?
+    } else {
+        db::begin_community_refresh(conn, &ctx.machine_id, target_project_id)?
+    };
+    let current = |replace: &db::ReplaceTxn<'_>| {
+        replace.input_digest() == Some(input_digest.as_str())
+            && replace.partition_signature().is_some_and(|signature| {
+                signature.starts_with(&format!("{LABEL_ALGORITHM_VERSION}:"))
+            })
+    };
+    if current(&replace) {
         let communities = replace.community_count()?;
         replace.skip()?;
         return Ok(CommunityRefreshReport {
@@ -107,8 +112,42 @@ fn refresh_with_partition_builder(
         });
     }
     timings.phase("communities.partition");
-    let imports = inputs.resolve(ctx);
-    let partition = build(&imports.identity, &imports.rows)?;
+    let partition = || {
+        let imports = inputs.resolve(ctx);
+        build(&imports.identity, &imports.rows)
+    };
+    let (partition, mut replace) = if let Some(lease) = ctx.index_lease.as_ref() {
+        let observed_watermark = replace.watermark();
+        let observed_signature = replace.partition_signature().map(str::to_owned);
+        let observed_digest = replace.input_digest().map(str::to_owned);
+        // Build without either lock. Then take the fence before locking project rows.
+        replace.skip()?;
+        let partition = partition()?;
+        let mut replace = db::begin_bounded_community_refresh(
+            conn,
+            &ctx.machine_id,
+            target_project_id,
+            Some(lease),
+        )?;
+        if current(&replace) {
+            let communities = replace.community_count()?;
+            replace.skip()?;
+            return Ok(CommunityRefreshReport {
+                communities,
+                skipped_unchanged: true,
+                ..CommunityRefreshReport::default()
+            });
+        }
+        anyhow::ensure!(
+            replace.watermark() == observed_watermark
+                && replace.partition_signature() == observed_signature.as_deref()
+                && replace.input_digest() == observed_digest.as_deref(),
+            "community state changed during partition build; retry refresh"
+        );
+        (partition, replace)
+    } else {
+        (partition()?, replace)
+    };
     timings.phase("communities.parent_seed");
     replace.load_prior()?;
     if let ProjectIndexScope::Overlay {
@@ -121,7 +160,7 @@ fn refresh_with_partition_builder(
         "{LABEL_ALGORITHM_VERSION}:{}",
         partition.partition_signature
     );
-    if target_signature.as_deref() == Some(stored_signature.as_str()) {
+    if replace.partition_signature() == Some(stored_signature.as_str()) {
         replace.commit_input_digest(&input_digest)?;
         return Ok(CommunityRefreshReport {
             communities: partition.communities.len(),

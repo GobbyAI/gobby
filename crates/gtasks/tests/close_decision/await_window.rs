@@ -41,7 +41,7 @@ enum During {
 }
 
 #[derive(Debug, PartialEq)]
-enum Seen {
+pub(super) enum Seen {
     /// Rows the statement changed, or the SQLSTATE that refused it.
     Write(std::result::Result<u64, String>),
     /// The competing close's refusal code, `None` when it did not answer within the bound,
@@ -57,7 +57,7 @@ enum Seen {
 }
 
 /// An evaluator that allows every task and acts once, during its `at`-th evaluation.
-struct Gated<'a> {
+pub(super) struct Gated<'a> {
     client: &'a Client,
     pool: &'a Pool,
     at: usize,
@@ -78,7 +78,7 @@ impl<'a> Gated<'a> {
         }
     }
 
-    fn write(client: &'a Client, pool: &'a Pool, at: usize, sql: String) -> Self {
+    pub(super) fn write(client: &'a Client, pool: &'a Pool, at: usize, sql: String) -> Self {
         Self::new(client, pool, at, During::Write(sql))
     }
 
@@ -86,7 +86,7 @@ impl<'a> Gated<'a> {
         self.calls.lock().unwrap().clone()
     }
 
-    fn seen(&self) -> Option<Seen> {
+    pub(super) fn seen(&self) -> Option<Seen> {
         self.seen.lock().unwrap().take()
     }
 

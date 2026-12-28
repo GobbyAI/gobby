@@ -5,8 +5,9 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_ingress::handlers::skill_interceptor::{ROUTER, load_catalog};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::hook_rows::HookMutationScope;
@@ -23,7 +24,7 @@ use crate::front_door::hook_execution::UnboundCheckoutBackend;
 use crate::front_door::hook_runtime::git_operation_ownership::{
     GitOperationOwnership, GitOperationScope, HubGitOperationHost,
 };
-use crate::hook_edit_owners::{HookEditOwner, is_named_edit};
+use crate::hook_edit_owners::{HookEditOwner, IndexNotification, is_named_edit};
 use crate::hook_fact_reads::HookFactReads;
 use crate::hook_handlers::after_tool::after_tool;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
@@ -44,6 +45,7 @@ const NODE_WRITES_UNATTRIBUTED: &str =
 /// What the door admitted for one tool delivery.
 #[derive(Clone, Copy)]
 pub(in crate::front_door::hook_execution::lanes) struct ToolDelivery<'a> {
+    pub edit_trigger: Option<&'a Arc<EditTrigger>>,
     /// The admitted row's binding; `None` when the door bound no session.
     pub binding: Option<WakeBinding<'a>>,
     /// The door-resolved project.
@@ -73,19 +75,33 @@ impl Lanes {
         delivery: ToolDelivery<'_>,
         event: &mut HookEvent,
     ) -> Result<HookResponse, HandlerError> {
+        // A tool decision's waits all end at its cutoff, so its refusal still reaches the client.
+        let delivery = match FenceCapture::cutoff() {
+            Some(cutoff) => ToolDelivery {
+                deadline: delivery.deadline.min(cutoff.into_std()),
+                ..delivery
+            },
+            None => delivery,
+        };
         let handles = self.handles();
         let pool = &handles.pool;
         let machine = delivery.machine(handles.hub);
         let AttributionBundle {
             services,
             receipts,
-            notify_index,
             skills,
         } = self.tool_attribution(HookMutationScope {
             machine_id: machine,
             project_id: delivery.project,
         });
-        let edits = HookEditOwner::new(Arc::clone(pool), || UnboundCheckoutBackend, notify_index);
+        let notify = delivery.edit_trigger.map(super::index_notifier);
+        let edits = HookEditOwner::new(
+            Arc::clone(pool),
+            || UnboundCheckoutBackend,
+            notify
+                .as_ref()
+                .map(|callback| callback as IndexNotification<'_>),
+        );
         let services = LaneToolServices {
             pool,
             execution_machine: machine,
@@ -93,10 +109,12 @@ impl Lanes {
         };
         let reads = fact_reads(pool, handles.hub, delivery);
         let git = git_host(pool, &reads, handles.hub, delivery);
-        let cutoff = (event.event_type == HookEventType::AfterTool).then(|| {
-            shell_settlement_cutoff(delivery.deadline, &handles.config.borrow().active_values)
-        });
-        let receipts = receipts.with_cutoff(cutoff);
+        let cutoff = if event.event_type == HookEventType::AfterTool {
+            settlement_cutoff(delivery.deadline, &handles.config.borrow().active_values)
+        } else {
+            delivery.deadline
+        };
+        let receipts = receipts.with_cutoff(Some(cutoff));
         let tools = NativeTools {
             pool,
             turns: self.turns(),
@@ -124,14 +142,18 @@ impl Lanes {
     }
 }
 
-/// The delivery's own reads: its session, project and machine, within its deadline.
-fn shell_settlement_cutoff(delivery_deadline: Instant, values: &Map<String, Value>) -> Instant {
+/// The end of a delivery's waits, which leaves the configured reserve to finish in.
+pub(in super::super) fn settlement_cutoff(
+    delivery_deadline: Instant,
+    values: &Map<String, Value>,
+) -> Instant {
     let reserve = RuleConfig::from_values(values).blocking_call_reserve;
     delivery_deadline
         .checked_sub(reserve)
         .unwrap_or_else(Instant::now)
 }
 
+/// The delivery's own reads: its session, project and machine, within its deadline.
 fn fact_reads(
     pool: &Arc<Pool>,
     hub: Uuid,

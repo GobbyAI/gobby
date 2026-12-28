@@ -22,6 +22,7 @@ use futures_util::future::{Fuse, FusedFuture};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{FutureExt, StreamExt};
 use gobby_terminals::write_api::TokenSlot;
+use gobby_terminals::ws::TerminalHandle;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
@@ -37,23 +38,30 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 
 use gobby_core::admission::Caller;
 
+use super::admission::Refused;
 use super::broker::{Batch, BroadcastBroker, ConnectionId, MAX_QUEUED_BYTES, Registration};
 use super::connection::{Connection, ConnectionRuntime, Enrollment};
 use super::dispatch;
+use super::lifetime::{Credential, Lifetime};
 use super::registry::WsRegistry;
 use super::subscriptions::EntryMode;
 use super::transport_support::{
-    canonical, close_after_upgrade, close_frame, close_unregistered, handshake, is_loopback,
-    same_bytes,
+    canonical, close_after_upgrade, close_frame, close_leg, close_unregistered, handshake,
+    is_loopback, same_bytes,
 };
 use crate::front_door::health::{BackendState, unavailable, unavailable_with_admission};
 use crate::front_door::worker_admission::{self, AdmissionHandle, LegFence};
 use crate::lifecycle::backend::BackendStatus;
+use crate::nodes::channel::ChannelTiming;
+
+use leg_free::refuse;
 
 #[path = "bridged.rs"]
 mod bridged;
 #[path = "leg_free.rs"]
 mod leg_free;
+#[path = "restamp.rs"]
+pub(super) mod restamp;
 
 /// Connect, handshake and the first private frame share this budget.
 const READY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -190,6 +198,7 @@ struct Binding {
     settings: Settings,
     token: String,
     legs: HashMap<ConnectionId, Leg>,
+    sets: Arc<Mutex<restamp::Sets>>,
 }
 
 #[derive(Default)]
@@ -212,6 +221,7 @@ struct Admitted {
     captured: Captured,
     confined: bool,
     native: Native,
+    lifetime: Option<Lifetime>,
 }
 
 /// The selected Native claims the upgrade carried, if any, and the caller agreed for
@@ -224,7 +234,7 @@ struct Native {
 /// An admitted bridge, counted until shutdown may stop waiting for it.
 enum Socket {
     /// An agreed caller with Native claims: its connection runs the lifecycle hooks.
-    Verified(Arc<WsRegistry>, Connection),
+    Verified(Arc<WsRegistry>, Box<Connection>),
     /// No agreed caller: counted for its closes alone, with no hook.
     Raw(Enrollment),
 }
@@ -264,6 +274,9 @@ pub(super) enum Op {
         filter: Value,
         batch: Batch,
     },
+    /// A Python terminal event that takes the native lease's stamp.
+    Stamp(restamp::Rebuilt),
+    Lost(restamp::Lost),
     Subscribe {
         leg: ConnectionId,
         events: Vec<String>,
@@ -279,6 +292,8 @@ struct Inner {
     state: Mutex<State>,
     next_connection: AtomicU64,
     connections: Arc<ConnectionRuntime>,
+    /// Tells every open socket to prove its credential now.
+    credential_changes: watch::Sender<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -296,6 +311,9 @@ pub struct NativeWs {
     mode: SocketMode,
     inner: Arc<Inner>,
     admission: Option<AdmissionHandle>,
+    lifetime_timing: ChannelTiming,
+    /// Set while this daemon serves the terminal family beside Python's host.
+    terminal: Option<Arc<TerminalHandle>>,
 }
 
 impl NativeWs {
@@ -308,6 +326,8 @@ impl NativeWs {
         Self {
             mode: DEFAULT_MODE,
             admission: None,
+            lifetime_timing: ChannelTiming::default(),
+            terminal: None,
             inner: Arc::new(Inner {
                 broker,
                 secret,
@@ -317,6 +337,7 @@ impl NativeWs {
                 state: Mutex::default(),
                 next_connection: AtomicU64::new(1),
                 connections: Arc::default(),
+                credential_changes: watch::Sender::default(),
             }),
         }
     }
@@ -327,31 +348,49 @@ impl NativeWs {
         self
     }
 
+    /// Replace the default lifetime timing, which the node channel shares.
+    pub fn with_lifetime_timing(mut self, timing: ChannelTiming) -> Self {
+        self.lifetime_timing = timing;
+        self
+    }
+
+    /// Makes every open socket prove its credential now, after one may have ended.
+    pub(crate) fn recheck_credentials(&self) {
+        self.inner.credential_changes.send_replace(());
+    }
+
+    pub(super) fn lifetime(&self, credential: Option<Credential>) -> Option<Lifetime> {
+        let changed = self.inner.credential_changes.subscribe();
+        credential.map(|credential| Lifetime::new(credential, self.lifetime_timing, changed))
+    }
+
     pub(crate) fn with_admission(mut self, admission: Option<AdmissionHandle>) -> Self {
         self.admission = admission;
         self
     }
 
-    /// Admits one public upgrade on `entry`.
+    /// Admits one public upgrade on `entry` that came through no front door, so nothing
+    /// names the credential it would live by. The daemon's own entry is `accept_from`.
     pub async fn accept(
         &self,
         request: Request<Body>,
         entry: EntryMode,
         peer: SocketAddr,
     ) -> Response<Body> {
-        self.accept_with_backend_state(request, entry, peer, BackendState::Down)
+        self.admit(request, entry, peer, BackendState::Down, Ok(None))
             .await
     }
 
-    pub(crate) async fn accept_with_backend_state(
+    pub(super) async fn admit(
         &self,
         request: Request<Body>,
         entry: EntryMode,
         peer: SocketAddr,
         backend_state: BackendState,
+        credential: Result<Option<Credential>, Refused>,
     ) -> Response<Body> {
         if let SocketMode::LegFree(settings) = self.mode {
-            return self.accept_leg_free(request, entry, settings);
+            return self.accept_leg_free(request, entry, settings, credential);
         }
         let (fence, refusal) = match worker_admission::admit(
             self.admission.as_ref(),
@@ -378,11 +417,15 @@ impl NativeWs {
             Err(refusal) => return *refusal,
         };
         let upgrade = hyper::upgrade::on(&mut request);
-        if refusal.is_some() {
+        if refusal.is_some() || self.lease_gap() {
             return self.unavailable_for(entry, response, upgrade);
         }
         let Some(captured) = self.captured() else {
             return self.unavailable_for(entry, response, upgrade);
+        };
+        let credential = match credential {
+            Ok(credential) => credential,
+            Err(refused) => return refuse(refused, response, upgrade),
         };
         let id = self.next_connection_id();
         // Built before the first await: the public request body is not Sync, so
@@ -413,6 +456,7 @@ impl NativeWs {
                     registry,
                     caller: dispatch::agreed(caller, ready.confined),
                 },
+                lifetime: self.lifetime(credential),
             };
             tokio::spawn(self.clone().attach(upgrade, leg, admitted));
             return response;
@@ -548,6 +592,7 @@ impl NativeWs {
             settings,
             token: token.to_owned(),
             legs: HashMap::new(),
+            sets: Arc::default(),
         });
         if let Some(previous) = previous {
             self.retire(previous.legs, CloseCode::Restart, RESTART);
@@ -577,6 +622,8 @@ impl NativeWs {
         for op in ops {
             match op {
                 Op::Publish { filter, batch } => self.inner.broker.publish(&filter, &batch),
+                Op::Stamp(rebuilt) => self.stamp(rebuilt),
+                Op::Lost(lost) => self.resync(&lost),
                 Op::Subscribe { leg, events } => {
                     if let Some(leg) = binding.legs.get(&leg) {
                         self.inner
@@ -780,6 +827,7 @@ impl NativeWs {
             captured,
             confined,
             native,
+            lifetime,
         } = admitted;
         let Ok(upgraded) = upgrade.await else {
             return;
@@ -798,10 +846,11 @@ impl NativeWs {
         let (registration, socket) = {
             let mut state = self.lock_state();
             let closing = state.shutting_down;
+            let open = !closing && !self.lease_gap();
             match state
                 .binding
                 .as_mut()
-                .filter(|binding| !closing && binding.generation == captured.generation)
+                .filter(|binding| open && binding.generation == captured.generation)
             {
                 Some(binding) => {
                     let Ok(registration) =
@@ -828,7 +877,9 @@ impl NativeWs {
                             caller,
                             registry.lifecycle().to_vec(),
                         )
-                        .map(|connection| Socket::Verified(Arc::clone(registry), connection)),
+                        .map(|connection| {
+                            Socket::Verified(Arc::clone(registry), Box::new(connection))
+                        }),
                         _ => self.inner.connections.enroll().map(Socket::Raw),
                     };
                     // Shutdown flips the runtime only after `shutting_down`, which this lock
@@ -863,12 +914,20 @@ impl NativeWs {
         };
         match socket {
             Socket::Verified(registry, connection) => {
+                let connection = connection.with_lifetime(lifetime);
                 self.clone()
                     .serve_verified(relay, registry, connection)
                     .await;
             }
             Socket::Raw(enrollment) => {
-                self.serve_raw(&mut relay, registry).await;
+                let served = self.serve_raw(&mut relay, registry);
+                if let Some(end) = Lifetime::guard(lifetime, served).await {
+                    let (code, reason) = end.close();
+                    self.inner
+                        .broker
+                        .retire_with(&relay.registration, code, reason);
+                    close_leg(&mut relay.leg_tx, end.frame()).await;
+                }
                 // The private close went out in the relay; the public one settles here, and
                 // only then does shutdown stop waiting for this socket.
                 if !relay.done.is_terminated() {

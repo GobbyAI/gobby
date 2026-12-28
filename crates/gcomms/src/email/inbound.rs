@@ -540,7 +540,7 @@ fn body(parsed: &mail_parser::Message<'_>) -> Result<(String, &'static str), &'s
     Ok((text.into_owned(), content_type))
 }
 
-fn valid_id(value: &str) -> Option<&str> {
+pub(super) fn valid_id(value: &str) -> Option<&str> {
     let value = value.trim();
     let bare = value
         .strip_prefix('<')

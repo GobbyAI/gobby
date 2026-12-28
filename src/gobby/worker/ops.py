@@ -111,7 +111,7 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
     DomainOp(
         name="composer.record_submit",
         func="gobby.worker.composer_ops:record_submit",
-        params=_TERMINAL_IDENTITY,
+        params={**_TERMINAL_IDENTITY, "submitted_at": Optional(IsoDatetime())},
     ),
     DomainOp(
         name="composer.record_queued_submit",
@@ -532,6 +532,19 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"terminal_ids": StrArray()},
     ),
     DomainOp(
+        name="terminal_focus_changed",
+        func="gobby.worker.terminal_ops:terminal_focus_changed",
+        params={
+            "kind": Literal(("refill_pending", "snapshot", "change")),
+            "epoch": Str(),
+            "generation": Int(),
+            "sequence": Int(),
+            "focused_terminals": Optional(StrArray()),
+            "terminal_id": Optional(Str()),
+            "focused": Optional(Bool()),
+        },
+    ),
+    DomainOp(
         name="terminal_operator_write",
         func="gobby.worker.terminal_ops:terminal_operator_write",
         params={
@@ -573,6 +586,11 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="evaluate_closure_policy",
         func="gobby.worker.closure_ops:evaluate_closure_policy",
         params={"snapshot": JsonObject(), "agent": JsonObject(), "rules": Anything()},
+    ),
+    DomainOp(
+        name="refresh_landed_index",
+        func="gobby.worker.landing_index:refresh_landed_index",
+        params={"project_id": Str(), "commit": Str(), "paths": StrArray()},
     ),
     DomainOp(
         name="capture_terminal",

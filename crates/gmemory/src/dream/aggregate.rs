@@ -303,14 +303,16 @@ impl Aggregate<'_> {
                     if run.status != "started" {
                         store
                             .pool
-                            .get()
-                            .await?
-                            .execute(
-                                "UPDATE memory_dream_runs SET status = 'started', error = NULL,
+                            .fenced_transaction(None, async |tx| {
+                                tx.execute(
+                                    "UPDATE memory_dream_runs SET status = 'started', error = NULL,
                                  completed_at = NULL, updated_at = now()
                              WHERE id = $1 AND status IN ('interrupted', 'partial')",
-                                &[&id],
-                            )
+                                    &[&id],
+                                )
+                                .await?;
+                                Ok::<_, DreamStoreError>(())
+                            })
                             .await?;
                     }
                     scopes.insert(scope);
@@ -427,4 +429,42 @@ impl Aggregate<'_> {
 
 fn scope_key(scope: Scope) -> String {
     scope.map_or_else(|| "global".into(), |id| format!("project:{id}"))
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::fence_tests::{Fixture, PROJECT};
+
+    #[tokio::test]
+    async fn restore() {
+        let fixture = Fixture::new().await;
+        let store = DreamStore::new(fixture.pool.clone());
+        let parent = store
+            .start_child(None, false, &json!({"aggregate":true}))
+            .await
+            .unwrap();
+        let parent = store.get(parent).await.unwrap().unwrap();
+        let child = store
+            .start_child(
+                Some(PROJECT),
+                false,
+                &json!({"aggregate_run_id": parent.id}),
+            )
+            .await
+            .unwrap();
+        store
+            .finish_run(child, RunEnding::Interrupted, &json!({}), None)
+            .await
+            .unwrap();
+        let status = fixture
+            .check(
+                "SELECT status FROM memory_dream_runs WHERE project_id IS NOT NULL",
+                async || {
+                    let _ = Aggregate::default().restore(&store, &parent).await;
+                },
+            )
+            .await;
+        assert_eq!(status, "started");
+    }
 }

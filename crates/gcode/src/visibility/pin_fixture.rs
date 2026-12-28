@@ -62,6 +62,7 @@ impl PinFixture {
             code_vectors: crate::config::CodeVectorSettings::default(),
             machine_id,
             runtime_config_capture_degraded: false,
+            index_lease: None,
             indexing: gobby_core::config::IndexingConfig::default(),
             daemon_url: None,
             grant_ai: None,

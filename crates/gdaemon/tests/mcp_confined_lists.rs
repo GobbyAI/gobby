@@ -11,6 +11,7 @@ use gobby_core::admission::{AgentClaims, InternalCall, InternalCallError, Outbou
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{BrowserTesting, CapabilityLiveness};
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
@@ -74,8 +75,11 @@ impl PreDispatch for ListPolicy {
 struct Live;
 
 impl CapabilityLiveness for Live {
-    fn is_live<'a>(&'a self, _: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

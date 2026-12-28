@@ -623,14 +623,19 @@ async fn a_rerun_honours_an_overlap_marked_before_it() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A checkout no longer registered when the rerun starts is never settled by it.
+/// A checkout no longer registered when the rerun starts is never settled by it. The rerun fails, so
+/// that the hook's replay ends the call and says that nothing is credited.
 #[tokio::test]
 async fn a_rerun_settles_nothing_in_a_checkout_no_longer_registered() -> anyhow::Result<()> {
     let fixture = Fixture::new().await?;
     let unregister = "DELETE FROM project_checkouts";
     let (records, settled) = settle_spent_once(&fixture, Point::Rerun, Some(unregister)).await?;
 
-    settled.context("the rerun failed")?;
+    let error = settled.expect_err("the rerun settles nothing");
+    assert!(
+        format!("{error:#}").contains("left the project"),
+        "{error:#}"
+    );
     assert_eq!(records, 1);
     let stored = fixture.variables(OWNER).await?;
     assert!(stored["session_unclaimed_edits"].is_null(), "{stored}");

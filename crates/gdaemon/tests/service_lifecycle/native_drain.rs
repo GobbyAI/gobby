@@ -4,18 +4,23 @@
 //! A Native drain cannot write the Python drain hold's marker. A row whose property needs the
 //! barrier parked inside the Native drain parks it on the fixture's session row lock
 //! (`auth::DrainLatch`). The Native barrier budget runs out about five seconds after the drain
-//! starts, so a latched row reads only what its window must hold. Every other row holds the
-//! worker-owned classification step, which runs after the Native drain and waits indefinitely.
-//! Native settlements are read from the `gobby.hooks` log by exact envelope id and pass phase.
+//! starts, so a latched row reads only what its window must hold. gdaemon also runs the
+//! classification itself, so no worker directive holds or fails it: a row that needs it held
+//! keeps the run it fences locked (`barrier_fault::FenceLatch`, admission stays Pending), a row
+//! that needs it to fail gives the run metadata that takes no fence
+//! (`barrier_fault::spoil_fence`), and a row that needs a shut gate after it holds the worker's
+//! session reconciliation (admission is Sealed). Native settlements are read from the
+//! `gobby.hooks` log by exact envelope id and pass phase.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use gobby_core::hook_ledger::Ledger;
-use gobby_test_support::full_daemon::FullDaemon;
+use gobby_test_support::full_daemon::{FullDaemon, SeedContext};
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
 
+use super::super::common::barrier_fault::{FenceLatch, restore_fence};
 use super::auth::{Credentials, DrainLatch, credentials, live_agent, native_hooks};
 use super::serving::{
     a_worker_unbound, assert_stopped_on_the_signal_path, degraded, printed_incomplete,
@@ -26,9 +31,11 @@ use super::wakes::{
     notification, now_ms, pre_tool_use, seed_command,
 };
 use super::{
-    BOOTED, BOOTS, BOOTSTRAP, Case, GDAEMON, REPO_ROOT, WAIT, admission, admission_state, boots,
-    gated, get, gobby_cli, held, home_of, json_lines, op_records, output_text, probe_write,
-    read_json, release, rust_serve, seed, start, test_hub, wait_open, wait_until,
+    BOOTED, BOOTS, BOOTSTRAP, Case, GDAEMON, REPO_ROOT, SESSION_STEP, UNRESOLVED, WAIT, admission,
+    admission_state, assert_spoiled_generations, boots, classification_waits, database_url, gated,
+    get, gobby_cli, held, hold_classification, home_of, json_lines, op_records, output_text,
+    probe_write, read_json, release, rust_serve, seed, test_hub, unresolved_run, wait_open,
+    wait_until,
 };
 
 const CLASSIFICATION: &str = "hook_barrier_classification";
@@ -39,10 +46,6 @@ const PASS_COMPLETED: &str = "hook_inbox_periodic_pass_completed";
 const RECOVERY: &str = "recovery";
 const PERIODIC: &str = "periodic";
 const ENVELOPE_HEADER: &str = "X-Gobby-Envelope-Id";
-
-fn raise_once_at_classification() -> Value {
-    json!({"step": CLASSIFICATION, "action": "raise", "once": true})
-}
 
 fn inbox_file(home: &Path, id: &str) -> PathBuf {
     home.join("hooks/inbox").join(format!("{id}.json"))
@@ -55,9 +58,12 @@ fn assert_native(home: &Path) {
     );
 }
 
-/// Starts the lifecycle daemon with `case` and a drain latch seeded before its first bind.
-fn start_latched(case: Case) -> (FullDaemon, DrainLatch) {
-    let latch = Arc::new(Mutex::new(None::<DrainLatch>));
+/// Starts the lifecycle daemon with `case` and the latch `hold` seeds before its first bind.
+fn start_latched<L: 'static>(
+    case: Case,
+    hold: impl FnOnce(&SeedContext<'_>) -> Result<L, String> + 'static,
+) -> (FullDaemon, L) {
+    let latch = Arc::new(Mutex::new(None::<L>));
     let seeded = Arc::clone(&latch);
     let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
         .backend_script(BOOTSTRAP)
@@ -65,7 +71,7 @@ fn start_latched(case: Case) -> (FullDaemon, DrainLatch) {
         .serve_binary(&rust_serve())
         .seed(move |context| {
             let key = seed(case)(context)?;
-            *seeded.lock().expect("fixture latch") = Some(DrainLatch::seed(context)?);
+            *seeded.lock().expect("fixture latch") = Some(hold(context)?);
             Ok(key)
         })
         .start()
@@ -74,8 +80,37 @@ fn start_latched(case: Case) -> (FullDaemon, DrainLatch) {
         .lock()
         .expect("fixture latch")
         .take()
-        .expect("the seed armed the drain latch");
+        .expect("the seed armed the latch");
     (daemon, latch)
+}
+
+/// Takes the unresolved run's envelope and its marker out of the inbox, so that a later drain
+/// can settle all of its residue.
+fn clear_unresolved(home: &Path) {
+    let seeded = read_json(&home.join(UNRESOLVED));
+    let id = seeded["envelope_id"]
+        .as_str()
+        .expect("the unresolved envelope's id");
+    std::fs::remove_file(inbox_file(home, id)).expect("remove the unresolved envelope");
+    let markers: Vec<PathBuf> = std::fs::read_dir(home.join("hooks/inbox/processed"))
+        .expect("list the fixture ledger")
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| read_json(path)["envelope_id"] == json!(id))
+        .collect();
+    assert_eq!(markers.len(), 1, "the unresolved envelope has one marker");
+    std::fs::remove_file(&markers[0]).expect("remove the unresolved envelope's marker");
+}
+
+/// The envelopes still spooled in the inbox.
+fn spooled(home: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(home.join("hooks/inbox"))
+        .expect("list the fixture inbox")
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect()
 }
 
 fn hook_log(home: &Path) -> Vec<String> {
@@ -178,7 +213,7 @@ fn hook_post(
 /// Native counterpart of `serving::a_repeating_sealed_barrier_refuses_a_plain_stop_and_a_forced_
 /// stop_takes_the_signal_path`: the plain stop is refused while unbound, a generation bound after
 /// the arming parks in its Native drain bound and Pending, and the forced stop takes the signal
-/// path with that Native pass still waiting on the row.
+/// path with that generation's barrier still waiting on a latched row.
 #[test]
 fn native_a_parked_drain_keeps_a_sealed_barrier_pending_and_a_forced_stop_takes_the_signal_path() {
     let Some(_url) = test_hub() else { return };
@@ -202,10 +237,12 @@ fn native_a_parked_drain_keeps_a_sealed_barrier_pending_and_a_forced_stop_takes_
         gated(&write),
         "the refused stop left the daemon gated: {write:?}"
     );
+    // Once the drain's budget runs out, the classification waits on the run's row, so the parked
+    // generation stays Pending however long the CLI calls below take.
+    let fence = FenceLatch::hold(&database_url(&home), &unresolved_run(&home))
+        .expect("hold the unresolved run's row");
     let mut latch = DrainLatch::after_start(&daemon);
     let parked = latch.parked(&daemon);
-    // One read at the observed wait, inside the Native barrier budget. A read that missed it
-    // finds the generation sealed or unbound, never a forwarded pending answer.
     let health = get(&daemon, "/api/health");
     assert!(
         parked,
@@ -252,40 +289,48 @@ fn native_a_parked_drain_keeps_a_sealed_barrier_pending_and_a_forced_stop_takes_
     );
     let forced = gobby_cli(&daemon, &["stop", "--force"]);
     assert_stopped_on_the_signal_path(&daemon, &forced);
-    // The teardown drops the run database, closing the latch's connection with it.
+    // The teardown drops the run database, closing the latches' connections with it.
     latch.release();
+    fence.release();
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
 }
 
 /// Native counterpart of `serving::the_barrier_degraded_mark_names_only_the_incomplete_
-/// generation`: the replacement's Native drain completes inside its budget, and while its
-/// classification is held the mark, slot and count stay; the open clears the mark.
+/// generation`: the first generation cannot record its fence, and while the replacement's Native
+/// drain is parked the mark, slot and count stay. The drain then settles all residue inside its
+/// budget and the open clears the mark, which the end of the classification does.
 #[test]
 fn native_the_barrier_degraded_mark_names_only_the_incomplete_generation() {
     let Some(_url) = test_hub() else { return };
-    let daemon = start(Case {
-        directives: json!({"hold": {"step": CLASSIFICATION, "boots": [2]}}),
-        park: raise_once_at_classification(),
-        ..Case::default()
-    });
+    let (daemon, mut latch) = start_latched(
+        Case {
+            spoil_fence: true,
+            ..Case::default()
+        },
+        DrainLatch::seed,
+    );
     let home = home_of(&daemon);
     assert_native(&home);
-    let was_held = wait_until(WAIT, || held(&home, 2, CLASSIFICATION).exists());
-    let input = read_json(&home.join("service-held-classification-input-2.json"));
+    let latched = latch.id.clone();
+    let counted = |state: &str| {
+        let block = admission(&daemon).unwrap_or(Value::Null);
+        block["incomplete_generations"] == json!(1) && block["state"] == json!(state)
+    };
+    assert_spoiled_generations(&daemon, 1);
+    restore_fence(&database_url(&home), &unresolved_run(&home)).expect("restore the run");
+    clear_unresolved(&home);
+    // The replacement seen parked in its drain after this restore had not begun to classify.
+    let bound = wait_until(WAIT, || counted("pending"));
+    let parked = latch.parked(&daemon);
     let during = degraded(&daemon);
     let retained = admission(&daemon);
-    release(&home, 2, CLASSIFICATION);
+    let parked_boots = boots(&home);
+    latch.release();
     assert!(
-        was_held,
-        "the replacement of the incomplete generation reached its held classification; {BOOTS} \
-         holds {} boot(s)",
-        boots(&home)
-    );
-    assert_eq!(
-        input,
-        json!({"timed_out": false, "replayed": 0}),
-        "the replacement's Native drain completed inside its budget before classification"
+        bound && parked && parked_boots == 2,
+        "fixture: the run was restored before the replacement of the incomplete generation left \
+         its Native drain; {BOOTS} holds {parked_boots} boot(s)"
     );
     assert!(
         during
@@ -304,6 +349,19 @@ fn native_the_barrier_degraded_mark_names_only_the_incomplete_generation() {
         "the replacement's pending admission keeps the failing slot and the count: {retained}"
     );
     assert!(wait_open(&daemon), "the complete replacement opened");
+    // The periodic drain starts at the open, so what the recovery phase settled and what is no
+    // longer spooled was drained by the barrier.
+    let residue = spooled(&home);
+    assert_eq!(
+        phases(&hook_log(&home), &latched),
+        vec![RECOVERY.to_owned()],
+        "the replacement's barrier settled the latched envelope once"
+    );
+    assert_eq!(
+        residue,
+        Vec::<PathBuf>::new(),
+        "the replacement's Native drain left no residue"
+    );
     let after = degraded(&daemon);
     assert!(
         after
@@ -320,14 +378,11 @@ fn native_the_barrier_degraded_mark_names_only_the_incomplete_generation() {
 fn native_open_after_refusing(
     envelope: impl FnOnce(&FullDaemon, &Credentials) -> Value,
 ) -> (FullDaemon, String) {
-    let daemon = start(Case {
-        directives: json!({"hold": {"step": CLASSIFICATION}}),
-        ..Case::default()
-    });
+    let (daemon, mut latch) = start_latched(Case::default(), hold_classification);
     let home = home_of(&daemon);
     assert_native(&home);
     assert!(
-        wait_until(WAIT, || held(&home, 1, CLASSIFICATION).exists()),
+        classification_waits(&mut latch),
         "the generation's classification is held after its Native drain"
     );
     let credentials = credentials(&daemon);
@@ -337,7 +392,7 @@ fn native_open_after_refusing(
     let refused = hook_post(&daemon, &id, &envelope, &credentials);
     let state = admission_state(&daemon);
     let queued = inbox_file(&home, &id).exists();
-    release(&home, 1, CLASSIFICATION);
+    latch.release();
     assert!(
         gated(&refused),
         "the admissible live hook got the gate's 503: {refused:?}"
@@ -443,12 +498,15 @@ fn native_a_tool_decision_refused_at_ingress_after_bind_is_discarded_after_the_o
 #[test]
 fn native_inbound_polling_waits_for_the_open_and_stores_one_message() {
     let Some(_url) = test_hub() else { return };
-    let (daemon, mut latch) = start_latched(Case {
-        directives: json!({"inbound": {"channel_type": CHANNEL_TYPE}}),
-        park: raise_once_at_classification(),
-        seed_commands: vec![vec!["channel", CHANNEL_TYPE, CHANNEL]],
-        ..Case::default()
-    });
+    let (daemon, mut latch) = start_latched(
+        Case {
+            directives: json!({"inbound": {"channel_type": CHANNEL_TYPE}}),
+            spoil_fence: true,
+            seed_commands: vec![vec!["channel", CHANNEL_TYPE, CHANNEL]],
+            ..Case::default()
+        },
+        DrainLatch::seed,
+    );
     let home = home_of(&daemon);
     assert_native(&home);
     let stored = |daemon: &FullDaemon| {
@@ -489,6 +547,14 @@ fn native_inbound_polling_waits_for_the_open_and_stores_one_message() {
         .first()
         .map(|boot| boot["pid"].clone())
         .unwrap_or_default();
+    assert_spoiled_generations(&daemon, 1);
+    restore_fence(&database_url(&home), &unresolved_run(&home)).expect("restore the run");
+    // With no second worker yet, no second classification can have begun.
+    assert_eq!(
+        boots(&home),
+        1,
+        "fixture: the run was restored before the replacement booted"
+    );
     assert!(
         wait_until(WAIT, || boots(&home) >= 2),
         "the incomplete generation was replaced"
@@ -541,15 +607,19 @@ fn native_inbound_polling_waits_for_the_open_and_stores_one_message() {
 #[test]
 fn native_the_replacement_barrier_drains_only_envelopes_from_before_its_bind() {
     let Some(_url) = test_hub() else { return };
-    let (daemon, mut latch) = start_latched(Case {
-        directives: json!({
-            "fail_entry": "coordination_waits",
-            "hold": {"step": CLASSIFICATION, "boots": [2]},
-        }),
-        ..Case::default()
-    });
+    let (daemon, mut latch) = start_latched(
+        Case {
+            directives: json!({
+                "fail_entry": "coordination_waits",
+                "hold": {"step": SESSION_STEP, "boots": [2]},
+            }),
+            ..Case::default()
+        },
+        DrainLatch::seed,
+    );
     let home = home_of(&daemon);
     assert_native(&home);
+    let latched = latch.id.clone();
     let before = envelope_id(now_ms());
     enqueue(&home, &before, &notification(&home));
     let parked = latch.parked(&daemon);
@@ -568,30 +638,30 @@ fn native_the_replacement_barrier_drains_only_envelopes_from_before_its_bind() {
         "the replacement was bound and pending when the later envelope was spooled"
     );
     assert!(
-        wait_until(WAIT, || held(&home, 2, CLASSIFICATION).exists()),
-        "the replacement's Native drain ended and its classification is held"
+        wait_until(WAIT, || held(&home, 2, SESSION_STEP).exists()),
+        "the replacement's barrier ended and its next step is held"
     );
-    let input = read_json(&home.join("service-held-classification-input-2.json"));
+    let input = read_json(&home.join("service-held-session-input-2.json"));
     let log = hook_log(&home);
     let held_state = admission_state(&daemon);
-    release(&home, 2, CLASSIFICATION);
-    // An expired budget reads timed_out true here; a replayed later envelope counts 3.
+    release(&home, 2, SESSION_STEP);
     assert_eq!(
         input,
-        json!({"timed_out": false, "replayed": 2}),
-        "the replacement's barrier finished inside its budget, replaying the latched and the \
-         pre-bind envelope only"
+        json!({"excluded_session_ids": [], "recovery_safe": true}),
+        "the replacement's barrier was complete and left no session out"
     );
     assert_eq!(
         held_state.as_deref(),
-        Some("pending"),
+        Some("sealed"),
         "the barrier ran before the open"
     );
-    assert_eq!(
-        phases(&log, &before),
-        vec![RECOVERY.to_owned()],
-        "the barrier settled the envelope from before the bind once"
-    );
+    for (id, envelope) in [(&latched, "latched"), (&before, "pre-bind")] {
+        assert_eq!(
+            phases(&log, id),
+            vec![RECOVERY.to_owned()],
+            "the barrier settled the {envelope} envelope once"
+        );
+    }
     assert_eq!(
         settlements(&log, &after),
         Vec::new(),

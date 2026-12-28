@@ -9,17 +9,20 @@
 
 use std::time::{Duration, Instant};
 
+use gobby_core::process_identity::process_birth_identity;
 use gobby_daemon::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
 use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
-    AgentSession, GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, SEED_MACHINE_ID,
-    SEED_PROJECT_ID, seed_project,
+    AgentSession, GatewayHarness, HarnessOptions, NATIVE_EXTERNAL_FIXTURE, POLICY_PROBE_BOOTSTRAP,
+    RECORDING_TEMPLATE, RECORDING_TOOL, SEED_MACHINE_ID, SEED_PROJECT_ID, seed_project,
+    seed_recording_server, seed_recording_template,
 };
 use crate::mcp_gw2_agent::{
-    CALL_PATH, Counts, MARKS, Mark, NOTHING, OPEN_ERRORS, OTHER_PROJECT, assert_blocked, cancel,
-    counts, events, mark, poll_fixture, post, sessions_with_variables, stored_state, with,
+    CALL_PATH, Counts, MARKS, Mark, NOTHING, OPEN_ERRORS, OTHER_PROJECT, assert_blocked,
+    assert_completed, call as call_recording, cancel, counts, events, mark, poll_fixture, post,
+    sessions_with_variables, stored_state, with,
 };
 use crate::mcp_gw2_harness::create_rule;
 
@@ -34,6 +37,211 @@ const OTHER_TASK: &str = "7e000000-0000-4000-8000-000000000b02";
 const TASK_REF: &str = "#1";
 const NATIVE_HITS: &str = "fixture_native_gateway_hits";
 const NATIVE_PROJECT: &str = "fixture_native_gateway_project";
+
+#[test]
+fn serve_owns_the_external_mcp_dispatch_only_on_explicit_admission() {
+    for (native_tools, proxied_dispatches) in [(&[][..], 1), (&[NATIVE_EXTERNAL_FIXTURE][..], 0)] {
+        let harness = external_harness(native_tools);
+        let agent = harness.agent_session(SEED_PROJECT_ID);
+        let before = mark(&harness);
+        assert_completed(
+            &call_recording(&harness, &agent, "reply", "daemon-owned fixture"),
+            "daemon-owned fixture",
+        );
+        assert_eq!(events(&harness, &before, "op").len(), 1, "one policy pass");
+        assert_eq!(
+            events(&harness, &before, "dispatch").len(),
+            proxied_dispatches,
+            "the worker dispatches only without explicit native admission",
+        );
+        let pid = harness.recording_server_pid();
+        let child = process_birth_identity(pid).expect("the server stays alive for reuse");
+        drop(harness);
+        assert!(
+            poll_fixture(Instant::now() + Duration::from_secs(5), || {
+                (process_birth_identity(pid).as_ref() != Some(&child)).then_some(())
+            })
+            .is_some(),
+            "the daemon shut down the stdio child",
+        );
+    }
+}
+
+fn external_harness(native_tools: &[&str]) -> GatewayHarness {
+    GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                crate::mcp_gw2_stdio::configure_proxy_hooks(context.home)?;
+                seed_recording_server(context)?;
+                seed_recording_template(context)
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        native_tools,
+    )
+}
+
+#[test]
+fn serve_external_mcp_scopes_cancellation_before_and_after_send() {
+    let harness = external_harness(&[NATIVE_EXTERNAL_FIXTURE]);
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let other = harness.agent_session(SEED_PROJECT_ID);
+    let before = mark(&harness);
+    assert_eq!(
+        cancel(&harness, &agent, "before-send"),
+        (200, json!({"cancelled": true})),
+    );
+    let (_, reply) = call_recording(&harness, &agent, "before-send", "do not send");
+    assert_eq!(reply["error_code"], "CANCELLED", "{reply}");
+    assert_eq!(counts(&harness, &before), NOTHING);
+
+    assert_completed(
+        &call_recording(&harness, &agent, "warmup", "start the child"),
+        "start the child",
+    );
+    let handled = harness.recorded_calls().len();
+    let (reply, own_cancel) = std::thread::scope(|scope| {
+        let held = harness.hold_recording_tool();
+        let running = scope.spawn(|| call_recording(&harness, &agent, "running", "hold"));
+        poll_fixture(Instant::now() + Duration::from_secs(30), || {
+            (harness.recorded_calls().len() > handled || running.is_finished()).then_some(())
+        })
+        .expect("the child received the call");
+        if running.is_finished() {
+            panic!("the call did not stay held: {:?}", running.join());
+        }
+        assert_eq!(
+            cancel(&harness, &other, "running"),
+            (200, json!({"cancelled": true})),
+        );
+        assert!(
+            !running.is_finished(),
+            "another session cannot cancel this call"
+        );
+        let own_cancel = cancel(&harness, &agent, "running");
+        drop(held);
+        (running.join().expect("the call answers"), own_cancel)
+    });
+    assert_eq!(own_cancel, (200, json!({"cancelled": true})));
+    assert_eq!(reply.1["error_code"], "CANCELLED", "{reply:?}");
+}
+
+/// The management tool that connects a server before it answers.
+const ADD_SERVER: (&str, &str) = ("gobby", "add_mcp_server");
+const REFRESH_TIMEOUT: &str = "mcp_client_proxy.refresh_timeout";
+
+#[test]
+fn a_management_tool_connects_a_server_on_the_gateways_backend() {
+    let harness = management_harness();
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let before = mark(&harness);
+    assert!(
+        add_recording_server(&harness, "fixture-added"),
+        "the management tool reaches an external backend"
+    );
+    let child = harness.recording_server_pid();
+    let answered = post(
+        &harness,
+        CALL_PATH,
+        &agent.headers(),
+        &json!({
+            "server_name": "fixture-added",
+            "tool_name": RECORDING_TOOL,
+            "arguments": {"payload": "same child"},
+        }),
+    );
+    assert_completed(&answered, "same child");
+    assert_eq!(
+        harness.recording_server_pid(),
+        child,
+        "the call reuses the connection the management tool opened"
+    );
+    assert_eq!(
+        events(&harness, &before, "call_request").len(),
+        0,
+        "the worker dispatches neither call"
+    );
+}
+
+#[test]
+fn a_published_configuration_change_reaches_a_tool_call() {
+    let harness = management_harness();
+    assert!(
+        add_recording_server(&harness, "fixture-before"),
+        "the default budget connects the server"
+    );
+    // No process starts and lists its tools within one millisecond.
+    publish_refresh_timeout(&harness, 0.001);
+    wait_for_connected(&harness, "short", false);
+    publish_refresh_timeout(&harness, 300.0);
+    wait_for_connected(&harness, "restored", true);
+}
+
+fn management_harness() -> GatewayHarness {
+    let (server, tool) = ADD_SERVER;
+    external_harness(&[NATIVE_EXTERNAL_FIXTURE, &format!("{server}:{tool}")])
+}
+
+/// Adds the recording server once more under `name`, and answers whether it connected.
+fn add_recording_server(harness: &GatewayHarness, name: &str) -> bool {
+    let (server, tool) = ADD_SERVER;
+    let headers = [(
+        "authorization",
+        format!("Bearer {}", harness.operator_key()),
+    )];
+    let (status, answer) = post(
+        harness,
+        CALL_PATH,
+        &headers,
+        &json!({
+            "server_name": server,
+            "tool_name": tool,
+            "arguments": {
+                "name": name,
+                "template": RECORDING_TEMPLATE,
+                "scope": "global",
+            },
+        }),
+    );
+    assert_eq!(status, 200, "adding {name} answered {answer}");
+    assert_eq!(answer["success"], true, "adding {name} answered {answer}");
+    answer["result"]["connected"]
+        .as_bool()
+        .expect("the add answers its connection state")
+}
+
+fn publish_refresh_timeout(harness: &GatewayHarness, seconds: f64) {
+    let path = gobby_runtime::PUBLIC_CONFIG_VALUES_PATH;
+    let operator = json!({"Authorization": format!("Bearer {}", harness.operator_key())});
+    let (status, current) = harness.request("GET", path, operator.clone(), Value::Null);
+    assert_eq!(status, 200, "reading the configuration answered {current}");
+    let (status, applied) = harness.request(
+        "PATCH",
+        path,
+        operator,
+        json!({
+            "expected_revision": current["revision"],
+            "values": {REFRESH_TIMEOUT: seconds},
+        }),
+    );
+    assert_eq!(status, 200, "publishing {seconds} answered {applied}");
+}
+
+/// Adds servers until one answers `connected`. Serve reads a published change within seconds.
+fn wait_for_connected(harness: &GatewayHarness, prefix: &str, connected: bool) {
+    let mut added = 0;
+    poll_fixture(Instant::now() + Duration::from_secs(60), || {
+        added += 1;
+        if add_recording_server(harness, &format!("fixture-{prefix}-{added}")) == connected {
+            return Some(());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        None
+    })
+    .unwrap_or_else(|| panic!("no add answered connected={connected} after {added} adds"));
+}
 
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
@@ -606,15 +814,8 @@ fn stored_results(harness: &GatewayHarness) -> i64 {
     harness.query("SELECT count(*) FROM tool_results", &[])[0].get(0)
 }
 
-/// Asserts that `called` was refused and that no tool ran for it: no Native dispatch, no
-/// stored result and no run by Python.
-fn assert_refused_with_no_tool_run(
-    harness: &GatewayHarness,
-    start: &Before,
-    called: &(u16, Value),
-    case: &str,
-) {
-    assert_ne!(called.1["success"], json!(true), "{case}: {}", called.1);
+/// Verifies the refusal produced no native dispatch, stored result, or Python tool run.
+fn assert_no_tool_run(harness: &GatewayHarness, start: &Before, case: &str) {
     assert_eq!(
         metrics(harness)[start.metrics..],
         [],
@@ -666,7 +867,13 @@ fn a_native_call_naming_an_unrelated_session_is_refused_and_runs_no_tool() {
         &headers,
         &call_body(TASKS, GET_TASK, TASK_REF),
     );
-    assert_refused_with_no_tool_run(&harness, &start, &called, "an unrelated session");
+    assert_ne!(
+        called.1["success"],
+        json!(true),
+        "unrelated session: {}",
+        called.1
+    );
+    assert_no_tool_run(&harness, &start, "an unrelated session");
     harness.teardown();
 }
 
@@ -680,7 +887,13 @@ fn a_cleared_panes_native_call_whose_successor_is_on_another_machine_runs_no_too
 
     let start = before(&harness);
     let called = call(&harness, &agent, "other-machine", (TASKS, GET_TASK));
-    assert_refused_with_no_tool_run(&harness, &start, &called, "a successor on another machine");
+    assert_ne!(
+        called.1["success"],
+        json!(true),
+        "other machine: {}",
+        called.1
+    );
+    assert_no_tool_run(&harness, &start, "a successor on another machine");
     harness.teardown();
 }
 
@@ -707,7 +920,8 @@ fn a_cleared_panes_native_call_without_a_live_mutual_link_runs_no_tool() {
 
         let start = before(&harness);
         let called = call(&harness, &agent, "no-link", (TASKS, GET_TASK));
-        assert_refused_with_no_tool_run(&harness, &start, &called, case);
+        assert_ne!(called.1["success"], json!(true), "{case}: {}", called.1);
+        assert_no_tool_run(&harness, &start, case);
         harness.teardown();
     }
 }
@@ -810,6 +1024,77 @@ fn a_break_glass_call_of_a_native_tool_is_run_by_python_once() {
         &[run(GET_FILES, &agent.session_id)],
         "an agent's call of the same tool",
     );
+    harness.teardown();
+}
+
+#[test]
+fn operator_mcp_scopes_a_numbered_caller_and_relays_an_unbound_call() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    let caller = harness.agent_session(SEED_PROJECT_ID);
+    harness.execute(
+        "UPDATE sessions SET seq_num = 27 WHERE id = $1::text::uuid",
+        &[&caller.session_id],
+    );
+    let session = harness.mcp_session();
+    let headers = [
+        (
+            "authorization",
+            format!("Bearer {}", harness.operator_key()),
+        ),
+        ("accept", "application/json, text/event-stream".to_owned()),
+        ("content-type", "application/json".to_owned()),
+        ("mcp-protocol-version", "2025-06-18".to_owned()),
+        ("mcp-session-id", session.clone()),
+        ("x-gobby-project-id", SEED_PROJECT_ID.to_owned()),
+    ];
+    let start = before(&harness);
+    let selector = json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "call_tool", "arguments": {
+            "server_name": OPS, "tool_name": GET_FILES, "session_id": "#27",
+            "project_id": OTHER_PROJECT, "arguments": {"task_id": OTHER_TASK},
+        }},
+    });
+    let (status, _, body) = harness
+        .mcp_exchange("POST", &headers, Some(&selector), Duration::from_secs(30))
+        .expect("numbered MCP caller receives a reply");
+    let reply: Value = serde_json::from_str(
+        body.lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("numbered caller tool result"),
+    )
+    .expect("valid SSE JSON");
+    assert_eq!(
+        (status, &reply["result"]["isError"]),
+        (200, &json!(false)),
+        "{reply}"
+    );
+    let runs = metrics(&harness);
+    assert_eq!(runs.len(), start.metrics + 1);
+    assert_eq!(
+        runs[start.metrics].2.as_deref(),
+        Some(caller.session_id.as_str())
+    );
+    assert_eq!(python_runs(&harness), start.python);
+
+    let arguments = |project: Option<&str>| {
+        json!({
+            "server_name": OPS, "tool_name": GET_FILES, "project_id": project,
+            "arguments": {"task_id": TASK},
+        })
+    };
+    let unknown = harness.mcp_tool(&session, "call_tool", arguments(Some("missing-project")));
+    assert_eq!(unknown["isError"], true);
+    assert_eq!(
+        unknown["content"][0]["text"],
+        "Error: project_id 'missing-project' not found. Use a valid project UUID or name."
+    );
+    assert_eq!(python_runs(&harness), start.python);
+
+    let unbound = harness.mcp_tool(&session, "call_tool", arguments(None));
+    assert_eq!(unbound["isError"], false, "{unbound}");
+    assert_eq!(python_runs(&harness), start.python + 1);
     harness.teardown();
 }
 

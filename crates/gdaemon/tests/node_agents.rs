@@ -51,7 +51,7 @@ use std::{
 };
 use workspace_fixtures::{
     FIXTURE_HOME, FIXTURE_HOOKS_DIR, PROJECT_ID, clone_of, fake_uv, git, golden_path,
-    is_git_ignored, source_repo,
+    is_git_ignored, pending_recovery, source_repo,
 };
 
 #[tokio::test]
@@ -261,6 +261,7 @@ async fn fake_host_scripts_inventory_and_spawn_lifecycle() -> Result<()> {
         argv: vec!["fake-provider".into()],
         cwd: home.path().display().to_string(),
         env: Default::default(),
+        clear_env: false,
         cols: 80,
         rows: 24,
         commit_deadline_ms: 10_000,
@@ -324,7 +325,28 @@ fn workspace(root: &Path, reused: bool) -> WorkspaceRecord {
         source_root: root.join("source"),
         reused,
         created: !reused,
+        #[cfg(unix)]
+        removal_witness: None,
     }
+}
+
+#[cfg(unix)]
+fn created_workspace(mut record: WorkspaceRecord) -> Result<WorkspaceRecord> {
+    use gobby_core::checkout_admission::{Kind, removal::Witness};
+
+    let kind = match record.mode {
+        WorkspaceMode::Worktree => Kind::Worktree,
+        WorkspaceMode::Clone => Kind::Clone,
+    };
+    record.removal_witness = Some(Witness::observe(
+        kind,
+        &record.path,
+        &record.source_root,
+        Some(&record.branch_name),
+        record.base_branch.as_deref(),
+    )?);
+    record.created = true;
+    Ok(record)
 }
 
 fn run(phase: RunPhase, workspace: Option<WorkspaceRecord>) -> RunRecord {
@@ -334,6 +356,7 @@ fn run(phase: RunPhase, workspace: Option<WorkspaceRecord>) -> RunRecord {
         accepted_at_ms: 100,
         workspace,
         host_terminal_id: Some("host-terminal".into()),
+        prompt_exit_pending: false,
     }
 }
 
@@ -773,12 +796,45 @@ async fn prepare_cancelled_after_create_skips_repair() -> Result<()> {
     let on_disk = persisted.runs.get("run-12").expect("run is persisted");
     assert_eq!(on_disk.phase, RunPhase::Preparing);
     // Create ran before the cancel, so the persisted record marks the tree as made.
-    assert_eq!(
-        on_disk.workspace.as_ref(),
-        Some(&WorkspaceRecord {
-            created: true,
-            ..planned.clone()
-        })
+    let expected = created_workspace(planned.clone())?;
+    assert_eq!(on_disk.workspace.as_ref(), Some(&expected));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dormant_checkout_retirement_preserves_node_creation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = source_repo(root.path())?;
+    git(&source, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    git(&source, &["config", "filter.fixture.clean", "cat"])?;
+    let home = canonical_home(root.path())?;
+    let run_id = "preflight-dormant";
+    let mut request = worktree_spawn("agent/dormant");
+    request.base_branch = Some("origin/main".into());
+    let planned = workspace::plan_workspace(run_id, PROJECT_ID, &source, &request, &home)?
+        .context("managed workspace must be planned")?;
+    let agents = NodeAgents::open(&home)?;
+    accept_run(&agents, run_id).await?;
+    let hooks = home.join("hooks");
+    let claude = root.path().join("claude.json");
+    let env = repair_env(&home, &hooks, &claude);
+
+    workspace::prepare(&agents, run_id, &planned, "codex", &env, &|| false).await?;
+
+    assert!(planned.path.is_dir());
+    let state = persisted_state(&home)?;
+    let created = state.runs[run_id]
+        .workspace
+        .as_ref()
+        .context("created workspace")?;
+    assert!(created.created);
+    assert!(created.removal_witness.is_none());
+    assert!(workspace::remove(created).await.is_err());
+    assert!(planned.path.is_dir());
+    assert!(
+        !git(&source, &["branch", "--list", &planned.branch_name])?
+            .trim()
+            .is_empty()
     );
     Ok(())
 }
@@ -915,6 +971,76 @@ async fn workspace_repair_per_provider() -> Result<()> {
     Ok(())
 }
 
+/// Repair reads the source's project metadata under its guard, before it writes anything.
+#[tokio::test]
+async fn workspace_repair_refuses_unreadable_project_metadata() -> Result<()> {
+    for refusal in ["PendingRecovery", "LockDeadline", "Malformed", "NotObject"] {
+        let root = tempfile::tempdir()?;
+        let source = source_repo(root.path())?;
+        fs::create_dir_all(source.join(".claude"))?;
+        fs::write(source.join(".claude/settings.json"), "{}\n")?;
+        let project = source.join(".gobby/project.json");
+        let mut held = None;
+        match refusal {
+            "PendingRecovery" => pending_recovery(&source)?,
+            "LockDeadline" => {
+                held = Some(
+                    gobby_core::project_metadata::lock(&source, Duration::ZERO)
+                        .expect("the test takes the free lock"),
+                );
+            }
+            "Malformed" => fs::write(&project, "{")?,
+            _ => fs::write(&project, "[]")?,
+        }
+        let home = canonical_home(root.path())?;
+        let claude_json = root.path().join("claude.json");
+        let hooks_dir = home.join("hooks");
+        let env = repair_env(&home, &hooks_dir, &claude_json);
+        let workspace = clone_of(&source, &home.join("workspace"))?;
+
+        let outcome = repair::repair(&source, &workspace, "claude", &env).await;
+        drop(held);
+
+        let error = outcome.expect_err(refusal);
+        assert!(format!("{error:#}").contains(refusal), "{error:#}");
+        for unwritten in [".gobby", ".claude", ".mcp.json"] {
+            assert!(
+                !workspace.join(unwritten).exists(),
+                "{refusal}: {unwritten} was written"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_repair_without_project_metadata_writes_no_marker() -> Result<()> {
+    for absent in [".gobby/project.json", ".gobby"] {
+        let root = tempfile::tempdir()?;
+        let source = source_repo(root.path())?;
+        fs::remove_file(source.join(".gobby/project.json"))?;
+        if absent == ".gobby" {
+            fs::remove_dir(source.join(".gobby"))?;
+        }
+        let home = canonical_home(root.path())?;
+        let claude_json = root.path().join("claude.json");
+        let hooks_dir = home.join("hooks");
+        let env = repair_env(&home, &hooks_dir, &claude_json);
+        let workspace = clone_of(&source, &home.join("workspace"))?;
+
+        repair::repair(&source, &workspace, "claude", &env).await?;
+
+        assert!(workspace.join(".mcp.json").is_file(), "{absent}");
+        for unwritten in [".gobby/project.json", ".gobby/isolation.json"] {
+            assert!(
+                !workspace.join(unwritten).exists(),
+                "{absent}: {unwritten} was written"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn failed_removal_keeps_record_and_retries() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -938,13 +1064,11 @@ async fn failed_removal_keeps_record_and_retries() -> Result<()> {
     {
         let mut state = agents.state.lock().await;
         // The queued record is the one the create marked as made, as `to_removals` would copy it.
-        state.removals.insert(
-            "run-4".into(),
-            WorkspaceRecord {
-                created: true,
-                ..record.clone()
-            },
-        );
+        let created = state.runs["run-4"]
+            .workspace
+            .clone()
+            .context("created workspace")?;
+        state.removals.insert("run-4".into(), created);
         state.commit(&agents.home, &agents.changed)?;
     }
 
@@ -1010,12 +1134,10 @@ async fn restart_at_each_boundary_cleans_up() -> Result<()> {
         )?
         .expect("worktree mode plans a record");
         // Only a boundary past create has a tree this run made.
-        let record = WorkspaceRecord {
-            created: boundary != Boundary::AfterRecord,
-            ..record
-        };
+        let mut record = record;
         if boundary != Boundary::AfterRecord {
             add_worktree(&source, &record)?;
+            record = created_workspace(record)?;
         }
         {
             let agents = NodeAgents::open(&home)?;
@@ -1221,13 +1343,11 @@ async fn retry_removals_defers_to_a_held_removal_lock() -> Result<()> {
     workspace::prepare(&agents, "run-locked", &record, "codex", &env, &never).await?;
     {
         let mut state = agents.state.lock().await;
-        state.removals.insert(
-            "run-locked".into(),
-            WorkspaceRecord {
-                created: true,
-                ..record.clone()
-            },
-        );
+        let created = state.runs["run-locked"]
+            .workspace
+            .clone()
+            .context("created workspace")?;
+        state.removals.insert("run-locked".into(), created);
         state.commit(&agents.home, &agents.changed)?;
     }
     // The Python deletion path, or another removal, holds this tree's lock.
@@ -1990,8 +2110,37 @@ fn srt_expected_settings(tree: &SrtTree, corpus: &Value, settings: &Value) -> Re
                 .to_owned())
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut deny_write: Vec<_> = srt_dedupe(deny_write)
+        .into_iter()
+        .map(Value::String)
+        .collect();
+    // The recorded corpus initializes plain repositories at these fixture paths.
+    let workspace = tree.path("workspace");
+    let git_dir = workspace.join(".git");
+    if git_dir.is_dir() {
+        if cfg!(target_os = "macos") {
+            let venv = json!(workspace.join(".venv"));
+            let position = deny_write
+                .iter()
+                .position(|path| path == &venv)
+                .context("corpus missing the workspace environment entry")?
+                + 1;
+            deny_write.splice(
+                position..position,
+                [
+                    json!(git_dir.join("worktrees/*/config.worktree")),
+                    json!(git_dir.join("worktrees/*/commondir")),
+                    json!(git_dir.join("worktrees/*/gitdir")),
+                ],
+            );
+        }
+        deny_write.extend(
+            ["config", "config.worktree", "hooks", "commondir", "gitdir"]
+                .map(|name| json!({"path": git_dir.join(name), "literal": true})),
+        );
+    }
     document["filesystem"]["denyRead"] = json!(srt_dedupe(deny_read));
-    document["filesystem"]["denyWrite"] = json!(srt_dedupe(deny_write));
+    document["filesystem"]["denyWrite"] = json!(deny_write);
     Ok(srt_canonical(&document))
 }
 
@@ -2096,6 +2245,259 @@ fn srt_gobby_home_override_denies_bound_and_canonical_break_glass_paths() -> Res
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn srt_git_workspace_write_policy() -> Result<()> {
+    let corpus = srt_corpus()?;
+    let case = srt_entries(&corpus, "cases")?
+        .iter()
+        .find(|case| srt_case_on_host(case))
+        .context("no host corpus case")?;
+    let root = tempfile::tempdir()?;
+    let fixture = root.path().canonicalize()?;
+    let tree = SrtTree::new(&fixture)?;
+    tree.materialize(&case["inputs"])?;
+    let mut inputs = srt_policy_inputs(&tree, &case["inputs"])?;
+    let source = source_repo(&fixture)?;
+    let linked = fixture.join("linked");
+    let sibling = fixture.join("linked sibling [notes]");
+    for workspace in [&linked, &sibling] {
+        git(
+            &source,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "--detach",
+                workspace.to_str().context("fixture worktree path")?,
+            ],
+        )?;
+    }
+    let common = source.join(".git");
+    let linked_git = linked.join(git(&linked, &["rev-parse", "--git-dir"])?.trim());
+    let sibling_git = sibling.join(git(&sibling, &["rev-parse", "--git-dir"])?.trim());
+    assert!(common.is_dir());
+    assert!(linked.join(".git").is_file());
+    assert!(!common.join("commondir").exists());
+    for git_dir in [&common, &linked_git, &sibling_git] {
+        assert!(!git_dir.join("config.worktree").exists());
+    }
+
+    inputs.source_root = source.clone();
+    let mut missing = Vec::new();
+    for workspace in [&source, &linked] {
+        inputs.workspace = workspace.clone();
+        let policy: Value = serde_json::from_slice(&resolve_srt_policy(&inputs)?.settings)?;
+        let denied = policy["filesystem"]["denyWrite"]
+            .as_array()
+            .context("no write policy entries")?;
+        let literal_denied = |path: &Path| denied.contains(&json!({"path": path, "literal": true}));
+        assert!(
+            !denied.contains(&json!(common)) && !literal_denied(&common),
+            "the policy must leave the repository directory writable"
+        );
+        for name in ["config", "config.worktree", "hooks", "commondir"] {
+            let path = common.join(name);
+            if !literal_denied(&path) {
+                missing.push((workspace, path));
+            }
+        }
+        let own_git = if workspace == &linked {
+            let dot_git = workspace.join(".git");
+            if !literal_denied(&dot_git) {
+                missing.push((workspace, dot_git));
+            }
+            &linked_git
+        } else {
+            &common
+        };
+        for name in ["config.worktree", "commondir", "gitdir"] {
+            let path = own_git.join(name);
+            if !literal_denied(&path) {
+                missing.push((workspace, path));
+            }
+            if inputs.platform == "darwin" {
+                let pattern = common.join("worktrees").join("*").join(name);
+                if !denied.contains(&json!(pattern)) {
+                    missing.push((workspace, pattern));
+                }
+            }
+        }
+        for other in [&linked_git, &sibling_git] {
+            if other == own_git {
+                continue;
+            }
+            for name in ["config.worktree", "commondir", "gitdir"] {
+                let path = other.join(name);
+                if !literal_denied(&path) {
+                    missing.push((workspace, path));
+                }
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "missing Git workspace policy entries: {missing:?}"
+    );
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("GOBBY_TEST_SRT_HOME") {
+        let installation = gobby_daemon::nodes::agents::sandbox::runtime::verify_srt_installation(
+            Path::new(&home),
+        )?;
+        for workspace in [&source, &linked] {
+            inputs.workspace = workspace.clone();
+            let settings = resolve_srt_policy(&inputs)?.settings;
+            check_srt_fixture_runtime(
+                &installation,
+                &inputs.home,
+                &fixture,
+                workspace,
+                &common,
+                (workspace == &linked).then_some(source.as_path()),
+                &settings,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn check_srt_fixture_runtime(
+    installation: &SrtInstallation,
+    home: &Path,
+    fixture: &Path,
+    workspace: &Path,
+    common: &Path,
+    late_worktree_source: Option<&Path>,
+    settings: &[u8],
+) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let document: Value = serde_json::from_slice(settings)?;
+    let paths = document["filesystem"]["denyWrite"]
+        .as_array()
+        .context("no write policy entries")?
+        .iter()
+        .filter(|entry| entry["literal"] == true)
+        .map(|entry| entry["path"].as_str().context("no literal path"))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        paths
+            .iter()
+            .all(|path| Path::new(path).starts_with(fixture)),
+        "fixture runtime path is outside the temporary directory"
+    );
+    let config = fixture.join("runtime-settings.json");
+    fs::write(&config, settings)?;
+    let cli = installation
+        .root
+        .join("node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js");
+    let mut child = tokio::process::Command::new(&installation.node)
+        .arg(cli)
+        .arg("--settings")
+        .arg(config)
+        .args(["--", "/bin/sh", "-eu", "-c"])
+        .arg(
+            r#"
+refused() {
+    if message=$("$@" 2>&1); then
+        echo "fixture operation unexpectedly succeeded: $1" >&2
+        exit 1
+    fi
+    case "$message" in
+        *"Operation not permitted"*|*"Permission denied"*) ;;
+        *) printf '%s\n' "$message" >&2; exit 1 ;;
+    esac
+}
+common=$1
+shift
+echo ready
+IFS= read -r late
+/usr/bin/touch "$common/fixture-writable"
+/bin/mv "$common/fixture-writable" "$common/fixture-renamed"
+/bin/rm "$common/fixture-renamed"
+/usr/bin/touch "$common/fixture-writable"
+for entry do
+    refused /usr/bin/touch "$entry"
+done
+refused /bin/mv -f "$common/fixture-writable" "$common/config"
+refused /bin/rm "$common/config"
+if [ -z "$late" ]; then
+    /bin/mkdir fixture-directory
+    /bin/mv fixture-directory fixture-directory-renamed
+    /bin/rmdir fixture-directory-renamed
+fi
+refused /bin/mv "$common" "$common.fixture-relocated"
+if [ -n "$late" ]; then
+    /usr/bin/touch "$late/fixture-writable"
+    for name in config.worktree commondir gitdir; do
+        refused /usr/bin/touch "$late/$name"
+    done
+fi
+/usr/bin/git -c core.hooksPath=/dev/null commit --allow-empty -qm 'fixture commit'
+echo checked
+"#,
+        )
+        .arg("fixture")
+        .arg(common)
+        .args(paths)
+        .current_dir(workspace)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("TMPDIR", "/tmp")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut output = BufReader::new(child.stdout.take().context("fixture runtime stdout")?);
+        let mut line = String::new();
+        output.read_line(&mut line).await?;
+        assert_eq!(line.trim(), "ready", "fixture runtime did not start");
+        let late_dir = if let Some(source) = late_worktree_source {
+            let late = fixture.join("later-worktree");
+            git(
+                source,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "worktree",
+                    "add",
+                    "--detach",
+                    late.to_str().context("future fixture path")?,
+                ],
+            )?;
+            let dir = git(&late, &["rev-parse", "--absolute-git-dir"])?;
+            assert!(Path::new(dir.trim_end()).starts_with(common.join("worktrees")));
+            dir
+        } else {
+            String::new()
+        };
+        let mut input = child.stdin.take().context("fixture runtime stdin")?;
+        input
+            .write_all(format!("{}\n", late_dir.trim_end()).as_bytes())
+            .await?;
+        drop(input);
+        line.clear();
+        output.read_line(&mut line).await?;
+        assert_eq!(
+            line.trim(),
+            "checked",
+            "fixture runtime checks did not finish"
+        );
+        assert!(child.wait().await?.success(), "fixture runtime failed");
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
     Ok(())
 }
 
@@ -2959,6 +3361,49 @@ fn chokepoint_grok_home() -> Result<()> {
             .contains("Linux SRT cannot safely persist Grok auth refresh"),
         "{refused}"
     );
+    Ok(())
+}
+
+/// Removes the short run tmp a launch registered under its run root.
+#[cfg(target_os = "macos")]
+struct ShortRunTmp(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for ShortRunTmp {
+    fn drop(&mut self) {
+        if let Ok(path) = fs::read_to_string(&self.0) {
+            // Only an empty folder goes, so a wrong registration cannot remove anything else.
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn chokepoint_reports_only_a_granted_socket_root() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for (name, granted) in [("no", false), ("yes", true)] {
+        // Each case has its own parent folder, which also holds its monitor socket.
+        let case_dir = root.path().join(name).join("case");
+        let (tree, inputs) = chokepoint_fixture(&case_dir, "claude", |inputs| {
+            inputs.allow_run_unix_sockets = granted;
+        })?;
+        let prompt = chokepoint_prompt(&tree)?;
+        let node = monitor_node(&tree, "exit 0\n")?;
+        let _monitor = StopMonitor(monitor_pidfile(&tree));
+        let _short_tmp = ShortRunTmp(tree.path("run_root").join("tmp-path"));
+
+        let launch = prepare_launch_with(&inputs, &prompt, &srt_installation(&tree, node))?;
+
+        let tmp = launch.env.get("TMPDIR").context("TMPDIR is not set")?;
+        assert_eq!(launch.run_socket_root.as_ref(), granted.then_some(tmp));
+        assert_eq!(
+            Path::new(tmp).starts_with(tree.path("run_root")),
+            !granted,
+            "{name}: {tmp}"
+        );
+        assert!(launch.write_paths.contains(&PathBuf::from(tmp)), "{name}");
+    }
     Ok(())
 }
 

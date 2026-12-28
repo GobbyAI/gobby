@@ -259,6 +259,39 @@ fn closed_pool_is_not_an_outage() {
     assert!(!outage(PoolError::Closed));
 }
 
+#[tokio::test]
+async fn uncaught_database_error_omits_postgres_detail() {
+    use std::sync::Mutex;
+
+    const MARKER: &str = "synthetic-private-row-value";
+    let fields = format!("SERROR\0C23505\0Mduplicate key\0D{MARKER}\0\0");
+    let error = query_error("SELECT 1", &message(b'E', fields.as_bytes())).await;
+    assert_eq!(
+        error.as_db_error().and_then(|error| error.detail()),
+        Some(MARKER)
+    );
+
+    let dir = tempfile::tempdir().expect("isolated log directory");
+    let path = dir.path().join("uncaught.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Mutex::new(
+            std::fs::File::create_new(&path).expect("fixture log file"),
+        ))
+        .finish();
+    let error = anyhow::Error::new(TransactionError::Server(error));
+    let reply = tracing::subscriber::with_default(subscriber, || {
+        global_handler_answer("POST", "/api/auth/logout", &error)
+    });
+    assert_eq!(reply.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let log = std::fs::read_to_string(path).expect("captured uncaught error");
+    assert!(log.contains("Unhandled exception in HTTP server"));
+    assert!(
+        !log.contains(MARKER),
+        "the error log included PostgreSQL DETAIL"
+    );
+}
+
 /// With a SQLSTATE the code alone decides, whatever the message says
 /// (`src/gobby/storage/hub/postgres_pool.py:128-136`).
 #[tokio::test]

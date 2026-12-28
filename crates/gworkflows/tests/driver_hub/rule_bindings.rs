@@ -178,11 +178,14 @@ fn turn_end(kind: HookEventType, session: Option<Uuid>) -> Delivery {
 
 #[tokio::test]
 async fn an_unbound_turn_end_reads_the_found_work_defaults() {
-    for kind in [HookEventType::Stop, HookEventType::AfterAgent] {
+    for (kind, trigger) in [
+        (HookEventType::Stop, "turn_end"),
+        (HookEventType::AfterAgent, "after_agent"),
+    ] {
         let outcome = turn_end(kind, None)
             .deliver(vec![rule(
                 "fixture-found-work",
-                "turn_end",
+                trigger,
                 FOUND_WORK_GATE,
                 REASON,
             )])
@@ -231,11 +234,14 @@ const WAIT_GATES: [&str; 4] = [
 /// evaluates without error and blocks on its default rather than failing closed on an unknown.
 #[tokio::test]
 async fn an_unbound_turn_end_reads_the_wait_defaults() {
-    for kind in [HookEventType::Stop, HookEventType::AfterAgent] {
+    for (kind, trigger) in [
+        (HookEventType::Stop, "turn_end"),
+        (HookEventType::AfterAgent, "after_agent"),
+    ] {
         for gate in WAIT_GATES {
             let (outcome, log) = logged_delivery(
                 turn_end(kind, None),
-                vec![rule("fixture-wait", "turn_end", gate, REASON)],
+                vec![rule("fixture-wait", trigger, gate, REASON)],
             )
             .await;
             assert!(

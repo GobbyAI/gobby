@@ -23,6 +23,7 @@ mod prune;
 mod search;
 
 pub(crate) use graph::falkor_config;
+pub(crate) use prune::prepare_prune;
 pub(crate) use prune::qdrant_config;
 pub(crate) use search::active_flag;
 
@@ -304,7 +305,7 @@ fn json_response<T: Serialize + ?Sized>(status: StatusCode, body: &T) -> Respons
 }
 
 fn graph_failure(operation: &str) -> Box<Response> {
-    log::error!("code_index: {operation} failed");
+    tracing::error!("code_index: {operation} failed");
     detail(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Code graph request failed",

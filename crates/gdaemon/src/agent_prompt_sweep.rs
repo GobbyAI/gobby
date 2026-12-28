@@ -3,13 +3,13 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{AtFlags, Dir, Mode, OFlags, open, statat, unlinkat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, statat, unlinkat};
 
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 const MAX_AGE: Duration = Duration::from_secs(3600);
 
 /// Sweep the supplied prompt directory and return the number of entries removed.
-/// A symlink at the directory root is refused. Other filesystem errors are best effort.
+/// Refuses a symlinked prompt directory and skips entries other than regular files.
 pub fn sweep_prompt_files(prompt_dir: &Path, now: SystemTime) -> usize {
     let (Some(parent), Some(name)) = (prompt_dir.parent(), prompt_dir.file_name()) else {
         return 0;
@@ -30,10 +30,12 @@ pub fn sweep_prompt_files(prompt_dir: &Path, now: SystemTime) -> usize {
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
-        // Age a link by its target's mtime, then unlink only its directory entry.
-        let Ok(stat) = statat(&directory, name, AtFlags::empty()) else {
+        let Ok(stat) = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) else {
             continue;
         };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            continue;
+        }
         let modified =
             i128::from(stat.st_mtime) * NANOS_PER_SECOND + i128::from(stat.st_mtime_nsec);
         if modified < cutoff && unlinkat(&directory, name, AtFlags::empty()).is_ok() {

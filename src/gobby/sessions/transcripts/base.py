@@ -35,7 +35,7 @@ NON_MESSAGE_CONTENT_TYPES: frozenset[str] = RENDER_SKIP_CONTENT_TYPES | frozense
 
 
 class TranscriptParserErrorLog:
-    """Write unrecognized JSONL content to the configured parser diagnostic surface."""
+    """Write diagnostic metadata for unrecognized JSONL records."""
 
     def __init__(self, cli_name: str) -> None:
         self.cli_name = cli_name
@@ -46,13 +46,18 @@ class TranscriptParserErrorLog:
         return parser_error_log_path(self.cli_name)
 
     def log_unknown_block(
-        self, line_num: int, session_id: str | None, block_type: str, raw: dict[str, Any]
+        self, line_num: int, session_id: str | None, block_type: object, raw: dict[str, Any]
     ) -> None:
-        """Log format: [ISO timestamp] line:{N} session:{id} — Unknown block type: {type}\n{json}"""
+        """Log the type label and sorted top-level keys."""
         timestamp = datetime.now(UTC).isoformat()
-        session_str = session_id if session_id else "unknown"
-        json_raw = json.dumps(raw)
-        msg = f"[{timestamp}] line:{line_num} session:{session_str} — Unknown block type: {block_type}\n{json_raw}"
+        session_str = json.dumps(session_id or "unknown")[1:-1]
+        label = block_type if isinstance(block_type, str) and block_type else "<missing>"
+        label = json.dumps(label)[1:-1]
+        keys = json.dumps(sorted(raw))
+        msg = (
+            f"[{timestamp}] line:{line_num} session:{session_str} "
+            f"— Unknown block type: {label} keys:{keys}"
+        )
         self.logger.info(msg)
 
     def log_decode_failure(
@@ -71,7 +76,7 @@ class TranscriptParserErrorLog:
         decoded-but-not-an-object case, which is always ``non_json``.
 
         Log format: [ISO timestamp] line:{N} session:{id} — Malformed line
-        ({kind}): {detail}\n{raw_text}
+        ({kind}): {detail} ({size} bytes)
         """
         kind: DecodeFailureKind = (
             "non_json" if error is None else _classify_decode_failure(raw_text, error)
@@ -79,11 +84,12 @@ class TranscriptParserErrorLog:
         if kind == "empty":
             return
         timestamp = datetime.now(UTC).isoformat()
-        session_str = session_id if session_id else "unknown"
+        session_str = json.dumps(session_id or "unknown")[1:-1]
         detail = "Line is not a JSON object" if error is None else str(error)
+        size = len(raw_text.encode("utf-8", errors="surrogatepass"))
         msg = (
             f"[{timestamp}] line:{line_num} session:{session_str} "
-            f"— Malformed line ({kind}): {detail}\n{raw_text}"
+            f"— Malformed line ({kind}): {detail} ({size} bytes)"
         )
         if kind == "truncated":
             self.logger.info(msg)
@@ -251,7 +257,7 @@ class ParseEvent:
     byte_offset: int | None
     raw_line_no: int
     parsed_index: int
-    records: list[ParsedMessage | ParsedToolEvent] = field(default_factory=list)
+    records: list[TranscriptRecord] = field(default_factory=list)
     parser_safe: bool = True
     codex_exec_outcomes: list[CodexNestedExecOutcome] = field(default_factory=list)
     # Completed Codex MCP items, the only record of a call made inside functions.exec.
@@ -276,6 +282,18 @@ class ParsedToolEvent:
     result: Any | None = None
     error: Any | None = None
     duration_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class ParsedGroupEnd:
+    """A hidden prompt that starts a new turn: the open message group ends here.
+
+    It carries nothing, so the hidden text cannot reach a consumer, and it takes no
+    parsed-message index.
+    """
+
+
+type TranscriptRecord = ParsedMessage | ParsedToolEvent | ParsedGroupEnd
 
 
 @runtime_checkable
@@ -311,9 +329,7 @@ class TranscriptParser(Protocol):
         """
         ...
 
-    def parse_lines(
-        self, lines: list[str], start_index: int = 0
-    ) -> list[ParsedMessage | ParsedToolEvent]:
+    def parse_lines(self, lines: list[str], start_index: int = 0) -> list[TranscriptRecord]:
         """
         Parse multiple lines from the transcript.
 
@@ -322,7 +338,7 @@ class TranscriptParser(Protocol):
             start_index: Starting line index for first line in list
 
         Returns:
-            List of ParsedMessage and/or ParsedToolEvent records, in source order.
+            List of transcript records, in source order.
         """
         ...
 
@@ -400,11 +416,11 @@ def raw_lines_from_records(records: Iterable[dict[str, Any]]) -> Iterator[RawLin
 
 
 def annotate_record_source(
-    records: Iterable[ParsedMessage | ParsedToolEvent],
+    records: Iterable[TranscriptRecord],
     *,
     source: str,
     raw_line_no: int,
-) -> list[ParsedMessage | ParsedToolEvent]:
+) -> list[TranscriptRecord]:
     """Attach stable source provenance to parsed messages."""
     annotated = list(records)
     for record in annotated:
@@ -418,9 +434,7 @@ def annotate_record_source(
     return annotated
 
 
-def apply_adjustment(
-    messages: list[ParsedMessage | ParsedToolEvent], adjustment: ParsedAdjustment
-) -> None:
+def apply_adjustment(messages: list[TranscriptRecord], adjustment: ParsedAdjustment) -> None:
     """Apply a finalize() post-pass mutation to the matching parsed message."""
     for msg in messages:
         # Tool events do not carry mutable message fields, so only ParsedMessage can match.
@@ -485,7 +499,7 @@ class BaseTranscriptParser:
                 continue
             else:
                 record = self.parse_line(raw.text, idx)
-            records: list[ParsedMessage | ParsedToolEvent] = [record] if record else []
+            records: list[TranscriptRecord] = [record] if record else []
             records = annotate_record_source(
                 records,
                 source=self.cli_name,
@@ -510,9 +524,7 @@ class BaseTranscriptParser:
     def hydrate_state(self, state: Mapping[str, Any]) -> None:
         """Restore parser-private state captured by :meth:`snapshot_state`."""
 
-    def parse_lines(
-        self, lines: list[str], start_index: int = 0
-    ) -> list[ParsedMessage | ParsedToolEvent]:
+    def parse_lines(self, lines: list[str], start_index: int = 0) -> list[TranscriptRecord]:
         """
         Parse multiple lines from the transcript.
 
@@ -527,7 +539,7 @@ class BaseTranscriptParser:
         Returns:
             List of ParsedMessage and/or ParsedToolEvent records, in source order.
         """
-        results: list[ParsedMessage | ParsedToolEvent] = []
+        results: list[TranscriptRecord] = []
         for event in self.iter_parse_events(raw_lines_from_texts(lines), start_index):
             results.extend(event.records)
         for adjustment in self.finalize():

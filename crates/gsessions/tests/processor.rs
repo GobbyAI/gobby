@@ -293,6 +293,66 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 }
 
 #[tokio::test]
+async fn liveness_retirement_only_removes_the_observed_registration() {
+    let dir = TempDir::new().unwrap();
+    let original = dir.path().join("original.jsonl");
+    let replacement = dir.path().join("replacement.jsonl");
+    let host = Arc::new(FakeHost::default());
+    host.own(SESSION, Some(original.clone()), "claude");
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    assert!(processor.registration_snapshot(SESSION).is_none());
+    processor
+        .register(SESSION, &original, "claude")
+        .await
+        .unwrap();
+    let snapshot = processor.registration_snapshot(SESSION).unwrap();
+
+    host.own(SESSION, Some(replacement.clone()), "claude");
+    processor
+        .register(SESSION, &replacement, "claude")
+        .await
+        .unwrap();
+    assert!(!processor.unregister_if_current(&snapshot));
+    assert_eq!(
+        processor.state(SESSION).unwrap().transcript_path,
+        replacement
+    );
+
+    let current = processor.registration_snapshot(SESSION).unwrap();
+    assert!(processor.unregister_if_current(&current));
+    assert!(processor.state(SESSION).is_none());
+    assert!(!processor.unregister_if_current(&current));
+}
+
+#[tokio::test]
+async fn liveness_retirement_preserves_a_suspended_replacement() {
+    let dir = TempDir::new().unwrap();
+    let original = dir.path().join("original.jsonl");
+    let replacement = dir.path().join("replacement.jsonl");
+    let host = Arc::new(FakeHost::default());
+    host.own(SESSION, Some(original.clone()), "claude");
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    processor
+        .register(SESSION, &original, "claude")
+        .await
+        .unwrap();
+    let snapshot = processor.registration_snapshot(SESSION).unwrap();
+
+    host.own(SESSION, Some(replacement.clone()), "claude");
+    let release = host.suspend_lookup();
+    let mut registration = std::pin::pin!(processor.register(SESSION, &replacement, "claude"));
+    assert!(poll_once(registration.as_mut()).await.is_pending());
+    assert!(processor.unregister_if_current(&snapshot));
+    assert!(processor.state(SESSION).is_none());
+    release.send(()).unwrap();
+    registration.await.unwrap();
+    assert_eq!(
+        processor.state(SESSION).unwrap().transcript_path,
+        replacement
+    );
+}
+
+#[tokio::test]
 async fn unregister_cancels_suspended_registration() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("pending.jsonl");
@@ -1069,8 +1129,8 @@ async fn unfinished_chunk_holds_its_interrupt_until_caught_up() {
 
 #[tokio::test]
 async fn interrupt_and_turn_settlement_match_python() {
-    replay_processor(PROCESSOR, "processor_interrupt_reduction").await;
-    replay_processor(PROCESSOR, "processor_complete_turn_outcomes").await;
+    assert!(replay_processor(PROCESSOR, "processor_interrupt_reduction").await > 0);
+    assert!(replay_processor(PROCESSOR, "processor_complete_turn_outcomes").await > 0);
 }
 
 fn fixture_case(document: &str, id: &str) -> Value {
@@ -1286,7 +1346,7 @@ fn check_lifecycle_events(host: &FakeHost, expected: &Value, label: &str) {
     assert_eq!(observed, expected, "{label}: lifecycle event trace");
 }
 
-async fn replay_processor(document: &str, id: &str) {
+async fn replay_processor(document: &str, id: &str) -> usize {
     let case = fixture_case(document, id);
     let dir = TempDir::new().unwrap();
     let root = dir.path();
@@ -1381,13 +1441,14 @@ async fn replay_processor(document: &str, id: &str) {
         }
         check_lifecycle_events(&host, &expected["calls"], &label);
     }
+    steps.len()
 }
 
 macro_rules! processor_cases {
     ($($case:ident),+ $(,)?) => {$(
         #[tokio::test]
         async fn $case() {
-            replay_processor(PROCESSOR, stringify!($case)).await;
+            assert!(replay_processor(PROCESSOR, stringify!($case)).await > 0);
         }
     )+};
 }
@@ -1404,7 +1465,7 @@ processor_cases!(
 
 #[tokio::test]
 async fn compact_boundary_reconcile() {
-    replay_processor(COMPACT, "compact_boundary_reconcile").await;
+    assert!(replay_processor(COMPACT, "compact_boundary_reconcile").await > 0);
 }
 
 enum CursorSubject {
@@ -3892,5 +3953,250 @@ async fn stale_index_replay_mirrors_nothing_again() {
     assert!(
         mirror_block_calls(&trace).is_empty(),
         "a replay from the older index mirrors nothing again"
+    );
+}
+
+/// A record the CLI hides from its transcript view. `promptSource` "system" marks a prompt
+/// that starts a new turn; other hidden records are common inside one.
+fn hidden_record(prompt_source: Option<&str>) -> String {
+    let mut record = json!({
+        "type": "user",
+        "isMeta": true,
+        "timestamp": "2026-01-02T03:04:05Z",
+        "message": {"role": "user", "content": "Hidden text"},
+    });
+    if let Some(source) = prompt_source {
+        record["promptSource"] = source.into();
+    }
+    format!("{record}\n")
+}
+
+/// The second half of a turn. With `after_tool` a tool call comes first, so its text cannot
+/// merge with the text before it.
+fn second_half(after_tool: bool) -> String {
+    let text = mirror_record("assistant", "second", &["Second half"]);
+    if !after_tool {
+        return text;
+    }
+    let call = json!({
+        "type": "assistant",
+        "timestamp": "2026-01-02T03:04:05Z",
+        "message": {"id": "second", "role": "assistant", "content": [
+            {"type": "tool_use", "id": "second-read", "name": "Read",
+             "input": {"file_path": "notes.txt"}},
+        ]},
+    });
+    format!("{call}\n{text}")
+}
+
+/// A reader told of every turn end and one that only polls send the same texts under the
+/// same keys, so the second delivery of each is recognised and nothing is refused.
+#[tokio::test]
+async fn hidden_system_prompt_ends_the_mirrored_turn_for_both_readers() {
+    let first = mirror_record("assistant", "first", &["Opening", "First half"]);
+    let hidden = hidden_record(Some("system"));
+    let user = mirror_record("user", "question", &["Next"]);
+    let (first_id, second_id) = (assistant_id("first"), assistant_id("second"));
+    let expected = [
+        block_call("mirror", &first_id, &format!("{first_id}#0"), 0, "Opening"),
+        block_call("mirror", &first_id, &first_id, 1, "First half"),
+        block_call("mirror", &second_id, &second_id, 0, "Second half"),
+    ];
+    for after_tool in [true, false] {
+        let second = second_half(after_tool);
+
+        let fixture = MirrorFixture::new("", Some(FakeMirror::default()), false);
+        let told = fixture.register().await;
+        for (records, text) in [
+            (first.clone(), "First half"),
+            (format!("{hidden}{second}"), "Second half"),
+        ] {
+            fixture.append(&records);
+            assert_eq!(
+                observed(told.complete_turn(SESSION, Some(text)).await, "turn end"),
+                flush_result(true, None)
+            );
+        }
+        fixture.append(&user);
+        assert!(observed(told.process(SESSION, false).await, "user message"));
+        assert_eq!(
+            mirror_block_calls(&fixture.take_trace()),
+            expected.iter().collect::<Vec<_>>(),
+            "told of turn ends, after_tool={after_tool}"
+        );
+
+        let fixture = MirrorFixture::new("", Some(FakeMirror::default()), false);
+        let polling = fixture.register().await;
+        for records in [&first, &hidden, &second, &user] {
+            fixture.append(records);
+            assert!(observed(polling.process(SESSION, false).await, "poll"));
+        }
+        assert_eq!(
+            mirror_block_calls(&fixture.take_trace()),
+            expected.iter().collect::<Vec<_>>(),
+            "polling only, after_tool={after_tool}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn other_hidden_records_stay_inside_the_mirrored_turn() {
+    let id = assistant_id("first");
+    for source in [None, Some("queued")] {
+        let fixture = MirrorFixture::new("", Some(FakeMirror::default()), false);
+        let processor = fixture.register().await;
+        for records in [
+            mirror_record("assistant", "first", &["First half"]),
+            hidden_record(source),
+            second_half(true),
+            mirror_record("user", "question", &["Next"]),
+        ] {
+            fixture.append(&records);
+            assert!(observed(processor.process(SESSION, false).await, "poll"));
+        }
+        assert_eq!(
+            mirror_block_calls(&fixture.take_trace()),
+            [
+                &block_call("mirror", &id, &format!("{id}#0"), 0, "First half"),
+                &block_call("mirror", &id, &id, 1, "Second half"),
+            ],
+            "promptSource={source:?}"
+        );
+    }
+}
+
+/// A restart between the halves sends only the second one, under its own key, whether or not
+/// the first one's delivery row is found. Without a hidden prompt the delivery row of the
+/// finished turn's last text still ends the restored group.
+#[tokio::test]
+async fn restart_after_a_finished_turn_mirrors_only_the_next_one() {
+    let (first_id, second_id) = (assistant_id("first"), assistant_id("second"));
+    for (hidden, delivered) in [(false, true), (true, true), (true, false)] {
+        let fixture = MirrorFixture::new(
+            "",
+            Some(FakeMirror {
+                delivery: HashMap::from([(first_id.clone(), Ok(delivered))]),
+                ..FakeMirror::default()
+            }),
+            false,
+        );
+        let earlier = fixture.register().await;
+        fixture.append(&mirror_record("assistant", "first", &["First half"]));
+        observed(
+            earlier.complete_turn(SESSION, Some("First half")).await,
+            "turn end",
+        );
+        if hidden {
+            fixture.append(&hidden_record(Some("system")));
+            assert!(observed(earlier.process(SESSION, false).await, "hidden"));
+        }
+        drop(earlier);
+        fixture.take_trace();
+
+        let restarted = fixture.register().await;
+        for records in [
+            second_half(true),
+            mirror_record("user", "question", &["Next"]),
+        ] {
+            fixture.append(&records);
+            assert!(observed(restarted.process(SESSION, false).await, "poll"));
+        }
+        let trace = fixture.take_trace();
+        if !hidden {
+            assert!(
+                trace.contains(&json!(["lookup", SESSION, first_id])),
+                "the delivery check asks for the last text's key"
+            );
+        }
+        assert_eq!(
+            mirror_block_calls(&trace),
+            [&block_call(
+                "mirror",
+                &second_id,
+                &second_id,
+                0,
+                "Second half"
+            )],
+            "hidden={hidden}, delivered={delivered}"
+        );
+        drop(restarted);
+
+        let unindexed = Processor::new(fixture.host.clone(), fixture.dir.path().join("lost"));
+        observed(
+            unindexed.register(SESSION, &fixture.path, "claude").await,
+            "register without an index",
+        );
+        for _ in 0..2 {
+            assert!(observed(unindexed.process(SESSION, false).await, "replay"));
+        }
+        assert!(
+            mirror_block_calls(&fixture.take_trace()).is_empty(),
+            "a new index sends nothing already written"
+        );
+    }
+}
+
+/// An index saved before indexes recorded that a hidden prompt closed the last group is
+/// discarded and built again. The replay sends nothing twice, and the next half goes out once.
+#[tokio::test]
+async fn an_index_of_the_older_version_is_rebuilt_without_sending_again() {
+    let fixture = MirrorFixture::new("", Some(FakeMirror::default()), false);
+    let cache = fixture.dir.path().join("cache");
+    let earlier = fixture.register().await;
+    fixture.append(&mirror_record("assistant", "first", &["First half"]));
+    assert_eq!(
+        observed(
+            earlier.complete_turn(SESSION, Some("First half")).await,
+            "turn end"
+        ),
+        flush_result(true, None)
+    );
+    fixture.take_trace();
+    fixture.append(&hidden_record(Some("system")));
+    assert!(observed(earlier.process(SESSION, false).await, "hidden"));
+    assert!(
+        !fixture.take_trace().contains(&json!(["touch", SESSION])),
+        "a hidden prompt is no activity"
+    );
+    drop(earlier);
+
+    let bases = index_sidecars(&cache);
+    assert!(!bases.is_empty(), "the earlier processor saved an index");
+    let read = |path: &Path| -> Value { serde_json::from_slice(&fs::read(path).unwrap()).unwrap() };
+    for base in &bases {
+        let mut checkpoint = base.clone().into_os_string();
+        checkpoint.push(".checkpoint");
+        for path in [base.clone(), PathBuf::from(checkpoint)] {
+            let mut payload = read(&path);
+            payload["schema_version"] = 6.into();
+            fs::write(&path, payload.to_string()).unwrap();
+        }
+    }
+
+    let restarted = fixture.register().await;
+    for _ in 0..2 {
+        assert!(observed(restarted.process(SESSION, false).await, "replay"));
+    }
+    assert!(
+        mirror_block_calls(&fixture.take_trace()).is_empty(),
+        "the replay sends nothing again"
+    );
+    for base in &bases {
+        assert_ne!(read(base)["schema_version"], 6, "the index is rebuilt");
+    }
+
+    fixture.append(&second_half(true));
+    fixture.append(&mirror_record("user", "question", &["Next"]));
+    assert!(observed(restarted.process(SESSION, false).await, "next"));
+    let id = assistant_id("second");
+    assert_eq!(
+        mirror_block_calls(&fixture.take_trace()),
+        [&block_call("mirror", &id, &id, 0, "Second half")]
+    );
+    let events = format!("{:?}", fixture.host.take_events());
+    assert!(events.contains("Second half"), "the web chat gets the text");
+    assert!(
+        !events.contains("Hidden text"),
+        "the hidden prompt reaches no event"
     );
 }

@@ -49,6 +49,16 @@ pub enum CompletedSectionsError {
     OwnersUnavailable(TransactionError),
 }
 
+impl CompletedSectionsError {
+    /// Report an exemption failure without exposing database details.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Identity(_) => "no project or plan identity",
+            Self::OwnersUnavailable(_) => "task lookup failed",
+        }
+    }
+}
+
 /// Read the owners of every covering label, classify the sections, then prove a landed commit
 /// once per awaiting owner task. With no `roots`, or with an empty one, nothing is proven. A
 /// failed lookup is an error; a failed Git read proves nothing. The returned `awaiting_proof` is

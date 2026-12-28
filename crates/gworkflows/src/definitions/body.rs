@@ -118,6 +118,7 @@ pub enum RuleTriggerEvent {
     TaskCreated,
     TaskClose,
     TaskLand,
+    TaskAttestation,
     TaskCompleted,
     TeammateIdle,
     InstructionsLoaded,
@@ -131,7 +132,7 @@ pub enum RuleTriggerEvent {
     ElicitationResult,
 }
 
-const TRIGGER_EVENTS: [(RuleTriggerEvent, &str); 41] = {
+const TRIGGER_EVENTS: [(RuleTriggerEvent, &str); 42] = {
     use RuleTriggerEvent::*;
     [
         (TurnStart, "turn_start"),
@@ -164,6 +165,7 @@ const TRIGGER_EVENTS: [(RuleTriggerEvent, &str); 41] = {
         (TaskCreated, "task_created"),
         (TaskClose, "task_close"),
         (TaskLand, "task_land"),
+        (TaskAttestation, "task_attestation"),
         (TaskCompleted, "task_completed"),
         (TeammateIdle, "teammate_idle"),
         (InstructionsLoaded, "instructions_loaded"),
@@ -217,7 +219,28 @@ pub struct RuleDefinitionBody {
     pub retry_limit: bool,
     pub attestation_shape: Option<AttestationShape>,
     pub attestation_authorship: Option<AttestationAuthorship>,
+    pub claim_handoff: Option<ClaimHandoff>,
     pub normalized: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimHandoff {
+    pub kind: String,
+    pub result: String,
+    pub recipient_agent: String,
+}
+
+impl ClaimHandoff {
+    fn parse(value: &Value) -> Result<Self> {
+        let path = "claim_handoff";
+        let obj = fields::object(value, path)?;
+        fields::deny_unknown(obj, &["kind", "result", "recipient_agent"], path)?;
+        Ok(Self {
+            kind: fields::req_nonempty_str(obj, "kind", path)?,
+            result: fields::req_nonempty_str(obj, "result", path)?,
+            recipient_agent: fields::req_nonempty_str(obj, "recipient_agent", path)?,
+        })
+    }
 }
 
 const BODY_FIELDS: &[&str] = &[
@@ -233,6 +256,7 @@ const BODY_FIELDS: &[&str] = &[
     "retry_limit",
     "attestation_shape",
     "attestation_authorship",
+    "claim_handoff",
 ];
 
 impl RuleDefinitionBody {
@@ -271,12 +295,36 @@ impl RuleDefinitionBody {
         let attestation_authorship = fields::present(obj, "attestation_authorship")
             .map(|value| AttestationAuthorship::parse(value, "attestation_authorship"))
             .transpose()?;
+        let claim_handoff = fields::present(obj, "claim_handoff")
+            .map(ClaimHandoff::parse)
+            .transpose()?;
 
         // RuleDefinitionBody._validate_effects (definitions.py:567-606), in Python's order.
-        let effects = match effects {
-            Some(effects) if !effects.is_empty() => effects,
+        let effects = match (event, effects.unwrap_or_default()) {
+            (RuleTriggerEvent::TaskAttestation, effects) if effects.is_empty() => effects,
+            (RuleTriggerEvent::TaskAttestation, _) => {
+                return Err(invalid("task_attestation rules do not accept effects"));
+            }
+            (_, effects) if !effects.is_empty() => effects,
             _ => return Err(invalid("'effects' is required and must be non-empty")),
         };
+        if event == RuleTriggerEvent::TaskAttestation {
+            if claim_handoff.is_none() {
+                return Err(BodyValidationError::new(
+                    "claim_handoff",
+                    ErrorKind::Missing,
+                ));
+            }
+            if match_.is_some() || tools.is_some() || agent_scope.is_some() || audience.is_some() {
+                return Err(invalid(
+                    "task_attestation rules declare applicability in snapshot expressions",
+                ));
+            }
+        } else if claim_handoff.is_some() {
+            return Err(invalid(
+                "claim_handoff is restricted to task_attestation rules",
+            ));
+        }
         if attestation_shape.is_some() && !event.is_closure() {
             return Err(invalid(
                 "attestation_shape is restricted to task_close and task_land rules",
@@ -353,6 +401,16 @@ impl RuleDefinitionBody {
                 .as_ref()
                 .map_or(Value::Null, AttestationAuthorship::to_value),
         );
+        if let Some(handoff) = &claim_handoff {
+            normalized.insert(
+                "claim_handoff".into(),
+                serde_json::json!({
+                    "kind": handoff.kind,
+                    "result": handoff.result,
+                    "recipient_agent": handoff.recipient_agent,
+                }),
+            );
+        }
 
         Ok(Self {
             event,
@@ -367,6 +425,7 @@ impl RuleDefinitionBody {
             retry_limit,
             attestation_shape,
             attestation_authorship,
+            claim_handoff,
             normalized: Value::Object(normalized),
         })
     }

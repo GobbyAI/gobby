@@ -26,8 +26,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::capture::{
-    RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal, TerminalIncarnation,
-    end_bound_run, stop_recorded,
+    EndBinding, RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal,
+    TerminalIncarnation, end_bound_run, stop_recorded,
 };
 use crate::runs::completion::{CompletionDelivery, ExitFacts, compose_exit};
 use crate::runs::store::HubRuns;
@@ -371,7 +371,7 @@ async fn finish(
         &stopped,
         Some(&result),
         Some(&recorded.admitted),
-        Some(bound),
+        EndBinding::Terminal(bound),
     )
     .await?;
     // A run still active was not ended because it, or its terminal's attempt, changed since

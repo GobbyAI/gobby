@@ -88,6 +88,16 @@ pub enum TypedDelivery {
 }
 
 pub trait Delivery: Send + Sync {
+    /// Capture a pane incarnation for the scheduled job. Unbound implementations
+    /// can keep using the shared delivery port.
+    fn bind_job<'a>(
+        &'a self,
+        _: &'a Target,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, Option<Arc<dyn Delivery>>> {
+        Box::pin(async { None })
+    }
+
     /// Check for a live target pane and acknowledge only the matching daemon
     /// command. Return false when there is no live pane.
     fn acknowledge_command<'a>(
@@ -254,10 +264,8 @@ impl Owner {
         }
         // A staged watcher already holds the receipt. Replaying its boundary
         // could notify a newer waiter on the same terminal.
-        if attempt_id.is_none()
-            && let Err(error) = self.boundary.notify(target, proof).await
-        {
-            tracing::warn!(session_id = %target.session_id, %error, "compact boundary notification failed");
+        if attempt_id.is_none() && self.boundary.notify(target, proof).await.is_err() {
+            tracing::warn!(session_id = %target.session_id, "compact boundary notification failed");
         }
         let attempt_id = attempt_id.or(confirmed_attempt.as_deref());
         let marker = match attempt_id {
@@ -291,8 +299,12 @@ impl Owner {
             return Ok(Scheduled::NoMarker);
         };
 
-        let pane = self
+        let delivery = self
             .delivery
+            .bind_job(target, confirmed_attempt.as_deref())
+            .await
+            .unwrap_or_else(|| Arc::clone(&self.delivery));
+        let pane = delivery
             .acknowledge_command(target, compact_text(&target.source))
             .await;
         if !matches!(pane, Ok(true)) {
@@ -306,7 +318,7 @@ impl Owner {
         let job = ContinuationJob {
             pool: self.pool.clone(),
             mailbox: self.mailbox.clone(),
-            delivery: self.delivery.clone(),
+            delivery,
             target: target.clone(),
             marker: marker.clone(),
             confirmed_attempt,
@@ -406,7 +418,7 @@ impl ContinuationJob {
     }
 }
 
-async fn current_attempt(pool: &Pool, receiver: Uuid) -> Effect<Option<(String, bool)>> {
+pub(super) async fn current_attempt(pool: &Pool, receiver: Uuid) -> Effect<Option<(String, bool)>> {
     pool.read_snapshot(async |tx| {
         let Some((_, attempt)) = confirmed_compact_wait(tx, receiver).await? else {
             return Ok(None);
@@ -438,7 +450,7 @@ macro_rules! guided_compact {
 pub(crate) const CLAUDE_COMPACT: &str = guided_compact!("/compact");
 pub(crate) const DROID_COMPRESS: &str = guided_compact!("/compress");
 
-fn compact_text(source: &SessionSource) -> &'static str {
+pub(crate) fn compact_text(source: &SessionSource) -> &'static str {
     match source {
         SessionSource::Claude => CLAUDE_COMPACT,
         SessionSource::Droid => DROID_COMPRESS,

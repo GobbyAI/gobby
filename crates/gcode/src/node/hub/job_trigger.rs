@@ -73,8 +73,37 @@ pub fn index_files(
     indexing: &IndexingConfig,
     falkor: Option<&FalkorConfig>,
 ) -> Result<Vec<PathBuf>, TriggerError> {
-    index_batch(database_url, hub_machine, root, files, indexing, falkor)
-        .map_err(|error| trigger_error(&error, database_url))
+    index_batch(
+        database_url,
+        hub_machine,
+        root,
+        files,
+        indexing,
+        falkor,
+        None,
+    )
+    .map_err(|error| trigger_error(&error, database_url))
+}
+
+pub fn index_files_fenced(
+    database_url: &str,
+    hub_machine: &str,
+    root: &Path,
+    files: &[PathBuf],
+    indexing: &IndexingConfig,
+    falkor: Option<&FalkorConfig>,
+    lease: &crate::db::IndexLease,
+) -> Result<Vec<PathBuf>, TriggerError> {
+    index_batch(
+        database_url,
+        hub_machine,
+        root,
+        files,
+        indexing,
+        falkor,
+        Some(lease),
+    )
+    .map_err(|error| trigger_error(&error, database_url))
 }
 
 fn index_batch(
@@ -84,6 +113,7 @@ fn index_batch(
     files: &[PathBuf],
     indexing: &IndexingConfig,
     falkor: Option<&FalkorConfig>,
+    lease: Option<&crate::db::IndexLease>,
 ) -> anyhow::Result<Vec<PathBuf>> {
     let identity = resolve_project_identity(root)?;
     let mut ctx = Context::for_machine(
@@ -94,6 +124,7 @@ fn index_batch(
         identity.index_scope,
     );
     ctx.indexing = indexing.clone();
+    ctx.index_lease = lease.cloned();
     ctx.falkordb = falkor.map(|falkor| crate::config::FalkorConfig {
         host: falkor.host.clone(),
         port: falkor.port,
@@ -101,6 +132,7 @@ fn index_batch(
         graph_name: crate::config::FALKORDB_GRAPH_NAME.to_owned(),
     });
     require_checkout(&ctx)?;
+    ctx.admit_index_effect()?;
     drain_queue(&ctx)?;
 
     // A linked worktree's identity root can sit above `root`, so each file is mapped to its
@@ -144,11 +176,10 @@ fn drain_queue(ctx: &Context) -> anyhow::Result<()> {
                     Ok(filter) => whole_tree.push((entry, filter, full)),
                     // Never run without its filter: that would index what nobody queued.
                     Err(_) => {
-                        log::warn!(
-                            "Code index edit batch at {}: dropped a queued run whose path is \
-                             outside the root",
-                            log_root(root)
+                        tracing::warn!(
+                            "Code index edit batch: dropped a queued run whose path is outside the root"
                         );
+                        ctx.admit_index_effect()?;
                         index_pending::settle(&entry)?;
                     }
                 }
@@ -160,6 +191,7 @@ fn drain_queue(ctx: &Context) -> anyhow::Result<()> {
     let busy = index_paths(ctx, &Vec::from_iter(paths))?;
     for (entry, paths) in &named {
         if !paths.iter().any(|path| busy.contains(path)) {
+            ctx.admit_index_effect()?;
             index_pending::settle(entry)?;
         }
     }
@@ -167,7 +199,10 @@ fn drain_queue(ctx: &Context) -> anyhow::Result<()> {
     for (entry, filter, full) in whole_tree {
         let policy = IndexLockPolicy::brief_index_flush_try();
         match with_project_lock(ctx, policy, || run(ctx, filter, Vec::new(), full))? {
-            IndexLockResult::Acquired(()) => index_pending::settle(&entry)?,
+            IndexLockResult::Acquired(()) => {
+                ctx.admit_index_effect()?;
+                index_pending::settle(&entry)?;
+            }
             IndexLockResult::Busy(_) => break,
         }
     }
@@ -208,17 +243,11 @@ fn run(
             .iter()
             .any(|part| matches!(part, IndexDegradation::ProjectionCleanupFailed { .. }))
     {
-        log::warn!("{}", cleanup_warning(&ctx.project_root));
+        tracing::warn!(
+            "Code index edit batch: graph cleanup failed; deleted files stay in the graph"
+        );
     }
     Ok(())
-}
-
-/// Fixed text: the store's own error could quote its address or credentials.
-fn cleanup_warning(root: &Path) -> String {
-    format!(
-        "Code index edit batch at {}: graph cleanup failed; deleted files stay in the graph",
-        log_root(root)
-    )
 }
 
 /// The first line of `text`, cut to what a warning may quote. Redact `text` first: half a

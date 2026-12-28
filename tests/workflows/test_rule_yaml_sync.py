@@ -407,6 +407,34 @@ rules:
         assert preserved.enabled is False
         assert preserved.enabled_pinned is True
 
+    def test_a_rule_shipped_off_stays_on_after_the_user_enables_it(
+        self, db: HubDatabase, manager: RuleDefinitionManager, rules_dir: Path
+    ) -> None:
+        template = """
+rules:
+  optional-rule:
+    event: before_tool
+    enabled: false
+    effect:
+      type: block
+      reason: "Version {version}."
+"""
+        rule_file = rules_dir / "optional.yaml"
+        rule_file.write_text(template.format(version=1))
+        sync_bundled_rules(db, rules_dir)
+        shipped = manager.get_by_name("optional-rule")
+        assert shipped is not None
+        assert shipped.enabled is False
+
+        assert update_rule(manager, "optional-rule", enabled=True)["success"] is True
+        rule_file.write_text(template.format(version=2))
+        sync_bundled_rules(db, rules_dir)
+
+        synced = manager.get_by_name("optional-rule")
+        assert synced is not None
+        assert synced.definition_json["effects"][0]["reason"] == "Version 2."
+        assert synced.enabled is True
+
     def test_message_only_change_updates_reason_and_preserves_enabled_toggle(
         self, db: HubDatabase, manager: RuleDefinitionManager, rules_dir: Path
     ) -> None:

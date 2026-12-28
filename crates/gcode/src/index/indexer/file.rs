@@ -53,9 +53,8 @@ pub(super) fn index_file(
 
     // PostgreSQL hub writes (transactional).
     timings.phase("file.transaction");
-    let mut tx = conn
-        .transaction()
-        .context("start indexed file transaction")?;
+    let mut tx =
+        crate::db::transaction(conn, target.lease).context("start indexed file transaction")?;
 
     timings.phase("file.sink");
     let mut sink = PostgresCodeFactSink::new(
@@ -179,8 +178,7 @@ pub(super) fn index_content_only(
     let lang = walker::content_language(path);
     let content_hash = hasher::content_hash(&source);
 
-    let mut tx = conn
-        .transaction()
+    let mut tx = crate::db::transaction(conn, target.lease)
         .context("start content-only file transaction")?;
     let mut sink = PostgresCodeFactSink::new(
         &mut tx,

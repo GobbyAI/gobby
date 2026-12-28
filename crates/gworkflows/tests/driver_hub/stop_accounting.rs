@@ -52,7 +52,7 @@ async fn waits_preserve_attempts_and_initialize_an_absent_counter() {
 
     for (agent_wait, expected) in [(true, 0), (false, 1)] {
         let agent = deliver(
-            HookEventType::AfterAgent,
+            HookEventType::Stop,
             Some(SESSION),
             Some(WaitFixture {
                 coordination_count: None,

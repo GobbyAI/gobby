@@ -75,6 +75,16 @@ class HookTimeoutConfig(BaseModel):
         gt=0,
         description="Provider hook timeout in seconds emitted by supported installers.",
     )
+    hold_answer_margin_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=300,
+        description=(
+            "Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. "
+            "The hook client accepts at most 600 seconds in total. The limit AGY itself "
+            "enforces changes only with the next gobby install."
+        ),
+    )
     inline_mcp_wait_seconds: float = Field(
         default=10.0,
         gt=0,
@@ -150,6 +160,79 @@ class HookTimeoutConfig(BaseModel):
             "required rule call that runs out of time still blocks instead of timing the "
             "hook out. Python's own dispatcher does not read it. The default was chosen, "
             "not measured."
+        ),
+    )
+    codex_window_code_lifetime_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=60,
+        description=(
+            "Seconds a printed Codex window code may link its thread to a pane after it was "
+            "made. Python does not read it."
+        ),
+    )
+    codex_window_search_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        le=10,
+        description=(
+            "Seconds the daemon looks for a Codex window code on the panes after the hook's "
+            "answer went out. Python does not read it."
+        ),
+    )
+    codex_window_failed_proofs: int = Field(
+        default=3,
+        gt=0,
+        le=100,
+        description=(
+            "Failed links in a row after which a Codex thread gets no window code until it "
+            "starts again. Python does not read it."
+        ),
+    )
+    codex_window_panes_at_once: int = Field(
+        default=4,
+        gt=0,
+        le=16,
+        description=(
+            "Panes read at once while the daemon looks for a Codex window code. Python does "
+            "not read it."
+        ),
+    )
+    codex_window_screen_lines: int = Field(
+        default=400,
+        gt=0,
+        le=10_000,
+        description=(
+            "Lines read from the end of each pane while the daemon looks for a Codex window "
+            "code. Python does not read it."
+        ),
+    )
+    composer_submit_wait_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        le=600,
+        description=(
+            "Seconds a prompt's submit record waits for a Python worker while none is serving. "
+            "A typed wake with no submit record for this long raises the seat's attention item."
+        ),
+    )
+    terminal_probe_timeout_ms: int = Field(
+        default=100,
+        ge=1,
+        le=1000,
+        description=(
+            "Milliseconds a native hook may spend proving that its CLI runs in the pane it "
+            "reports. Over it the stored pane stays as it is. Python does not read it."
+        ),
+    )
+    terminal_probe_max_threads: int = Field(
+        default=4,
+        ge=1,
+        le=16,
+        description=(
+            "Threads that all pane proofs of native hooks may hold together. While each of them "
+            "hangs, a further proof starts none and the stored pane stays as it is. A change "
+            "needs a daemon restart. Python does not read it."
         ),
     )
 

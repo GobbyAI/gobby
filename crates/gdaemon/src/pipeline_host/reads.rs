@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 /// The error of an interrupted run, as Python's recovery sends it.
-const INTERRUPTED: &str = "Daemon restarted while execution was in progress";
+pub(super) const INTERRUPTED: &str = "Daemon restarted while execution was in progress";
 /// The error of a failed run that stored none and has no failed step.
 const FAILED: &str = "Pipeline execution failed";
 
@@ -27,6 +27,12 @@ pub struct CompletionReads {
 }
 
 impl CompletionReads {
+    /// Construct the dormant host with its native expansion slot.
+    pub fn native(pool: Arc<Pool>) -> Self {
+        let expansions = super::expansion::ExpansionReads(Arc::clone(&pool));
+        Self::new(pool, Arc::new(expansions))
+    }
+
     /// `expansions` reads expansion runs. It is required, because without it a wait on one
     /// would fail at once as unknown.
     pub fn new(pool: Arc<Pool>, expansions: Arc<dyn CompletionRead>) -> Self {

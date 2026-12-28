@@ -11,8 +11,8 @@
 //!   which completes, and tombstones the id in the canceller's own namespace;
 //! - an admitted id is Running until its call ends by any path, and Completed after;
 //! - a second admission of a Running or Completed id answers `DUPLICATE_CALL_ID`;
-//! - a cancel naming a Running or Completed id changes nothing and answers
-//!   `{cancelled: false}`.
+//! - a cancel naming a running external call reaches its private pool ID. Cancels naming
+//!   other running or completed calls answer `{cancelled: false}`.
 //!
 //! Tombstones and Completed markers live [`RETENTION`] and share a bound of [`PER_SCOPE`]
 //! per namespace, the oldest evicted first. Expired entries are dropped whenever their
@@ -29,7 +29,7 @@
 //! the Proxy backend, runs in its own task, so a request that goes away stops neither its
 //! dispatch nor the steps after it.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -43,16 +43,21 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use super::authority::{AuthorizedScope, DaemonOwnedAuthority, DispatchedPair, EffectAuthority};
+use super::authority::{AuthorizedScope, DispatchedPair, EffectAuthority};
 use super::compat_client::CompatError;
 use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall};
+use super::external::{ExternalCancel, GatewayCall};
 use super::in_process::{self, BoundDispatch};
 use super::intercept::{self, Invoked, NativeTools, Target};
 use super::preflight::Served;
 use super::proxy_backend::{self, ProxyCall, RestAnswer, Surface};
 use super::resolve::routed;
 use super::routing::{Backend, BackendTable, Dispatch};
+
+mod calls;
+
+pub use calls::{EntryCall, InProcessCall, RestEntryCall};
 
 /// The request header naming a call's client-chosen id.
 pub const CALL_ID_HEADER: &str = "x-gobby-call-id";
@@ -153,7 +158,7 @@ enum Mark {
 /// [`CallKey`].
 #[derive(Default)]
 struct Bucket {
-    running: HashSet<CallKey>,
+    running: HashMap<CallKey, Option<ExternalCancel>>,
     marks: HashMap<CallKey, (Mark, Instant)>,
     order: VecDeque<CallKey>,
 }
@@ -245,19 +250,28 @@ impl Registry {
         scope: Option<&Scope>,
         call_id: Option<&str>,
     ) -> Result<Running, Refused> {
+        self.admit_with(scope, call_id, None)
+    }
+
+    pub(super) fn admit_with(
+        self: &Arc<Self>,
+        scope: Option<&Scope>,
+        call_id: Option<&str>,
+        target: Option<ExternalCancel>,
+    ) -> Result<Running, Refused> {
         let (Some(scope), Some(call_id)) = (scope, call_id) else {
             return Ok(Running { registration: None });
         };
         let key = CallKey::of(call_id);
         self.with_bucket(scope, |bucket, _| {
-            if bucket.running.contains(&key) {
+            if bucket.running.contains_key(&key) {
                 return Err(Refused::DuplicateCallId);
             }
             match bucket.marks.get(&key).map(|(mark, _)| *mark) {
                 Some(Mark::Tombstone) => Err(Refused::Cancelled),
                 Some(Mark::Completed) => Err(Refused::DuplicateCallId),
                 None => {
-                    bucket.running.insert(key);
+                    bucket.running.insert(key, target);
                     Ok(())
                 }
             }
@@ -270,7 +284,7 @@ impl Registry {
     /// Retires the Running id `key` of `scope` to a Completed marker.
     fn retire(&self, scope: &Scope, key: CallKey) {
         self.with_bucket(scope, |bucket, now| {
-            if bucket.running.remove(&key) {
+            if bucket.running.remove(&key).is_some() {
                 bucket.mark(key, Mark::Completed, now);
             }
         });
@@ -283,8 +297,8 @@ impl Registry {
     pub fn cancel(&self, scope: &Scope, call_id: &str) -> bool {
         let key = CallKey::of(call_id);
         self.with_bucket(scope, |bucket, now| {
-            if bucket.running.contains(&key) {
-                return false;
+            if let Some(target) = bucket.running.get(&key) {
+                return target.as_ref().is_some_and(ExternalCancel::cancel);
             }
             match bucket.marks.get(&key).map(|(mark, _)| *mark) {
                 Some(Mark::Tombstone) => true,
@@ -307,7 +321,7 @@ impl Registry {
         let key = CallKey::of(call_id);
         let now = Instant::now();
         self.namespaces().get(scope).is_some_and(|bucket| {
-            !bucket.running.contains(&key) && bucket.live(&key, now) == Some(Mark::Tombstone)
+            !bucket.running.contains_key(&key) && bucket.live(&key, now) == Some(Mark::Tombstone)
         })
     }
 
@@ -377,22 +391,6 @@ pub trait Upstream: Send + Sync {
     ) -> BoxFut<'a, Value>;
 }
 
-/// One call presented to a [`CallEntry`].
-pub struct EntryCall<'a> {
-    /// The inbound request the call arrived on.
-    pub inbound: &'a Parts,
-    /// The caller's cancel namespace.
-    pub scope: Option<&'a Scope>,
-    /// The call's client-chosen id.
-    pub call_id: Option<&'a str>,
-    /// The caller session the call names.
-    pub session_ref: &'a str,
-    /// The project the call names.
-    pub project: Option<&'a str>,
-    /// The call.
-    pub call: CanonicalCall,
-}
-
 /// The call entry every backend is reached through.
 pub struct CallEntry {
     tools: Arc<NativeTools>,
@@ -415,6 +413,11 @@ impl CallEntry {
             upstream,
             metrics_pool: None,
         }
+    }
+
+    /// The tools this entry dispatches to.
+    pub(super) fn tools(&self) -> &NativeTools {
+        &self.tools
     }
 
     /// This call entry with each Native dispatch's metrics recorded in `pool`.
@@ -442,6 +445,28 @@ impl CallEntry {
         let mut canonical = call.call;
         let caller = canonical.clone();
         canonical.server = routed(self.tools.table(), &canonical.server, &canonical.tool);
+        if self.tools.external_for(&canonical.server).is_some() {
+            return Some(
+                self.external(
+                    call.scope,
+                    call.call_id,
+                    GatewayCall {
+                        context,
+                        caller,
+                        canonical,
+                        served: Served::RestCall,
+                        enforce: true,
+                        offload: true,
+                        cli_internal: false,
+                        intent: None,
+                        timeout: None,
+                        discovery: super::tool_discovery::selected(call.inbound),
+                    },
+                )
+                .await
+                .result,
+            );
+        }
         let policy = match self
             .tools
             .table()
@@ -501,8 +526,16 @@ impl CallEntry {
             cli_internal: false,
             intent: None,
             bound,
+            discovery: None,
         };
         Some(self.native(context, leg, running).await)
+    }
+
+    pub(crate) fn pipeline_tool_route(&self, server: &str, tool: &str) -> (String, bool) {
+        let table = self.tools.table();
+        let server = routed(table, server, tool);
+        let native = matches!(table.resolved_dispatch(&server, tool), Dispatch::Native(_));
+        (server, native)
     }
 
     /// The result of `call`, made in process by daemon-owned execution.
@@ -563,6 +596,7 @@ impl CallEntry {
             cli_internal: false,
             intent: None,
             bound,
+            discovery: None,
         };
         self.native(context, leg, running).await
     }
@@ -596,6 +630,26 @@ impl CallEntry {
             server: caller_server,
             ..canonical.clone()
         };
+        if self.tools.external_for(&canonical.server).is_some() {
+            return self
+                .external(
+                    scope,
+                    call_id,
+                    GatewayCall {
+                        context,
+                        caller,
+                        canonical,
+                        served,
+                        enforce: pass_runs,
+                        offload,
+                        cli_internal,
+                        intent: intent.map(str::to_owned),
+                        timeout,
+                        discovery: super::tool_discovery::selected(inbound),
+                    },
+                )
+                .await;
+        }
         let table = self.tools.table();
         let proxy = self.tools.proxy();
         // The per-tool route resolves aliases; the call route takes the name as given.
@@ -764,10 +818,28 @@ impl CallEntry {
                     cli_internal,
                     intent: intent.map(str::to_owned),
                     bound,
+                    discovery: super::tool_discovery::selected(inbound),
                 };
                 RestAnswer::plain(self.native(context, leg, running).await)
             }
         }
+    }
+
+    async fn external(
+        &self,
+        scope: Option<&Scope>,
+        call_id: Option<&str>,
+        call: GatewayCall,
+    ) -> RestAnswer {
+        super::external::dispatch(
+            Arc::clone(&self.tools),
+            call,
+            &self.cancel,
+            scope,
+            call_id,
+            None,
+        )
+        .await
     }
 
     /// Invokes the Native handler of `leg.call` in `context` and completes its result. The
@@ -810,8 +882,13 @@ impl CallEntry {
             let tool_context = ToolContext {
                 session_id: session_id.clone(),
                 project_id: project_id.clone(),
+                caller_machine: context
+                    .effect_authority
+                    .as_ref()
+                    .and_then(EffectAuthority::verified_machine),
                 principal: intercept::handler_principal(&context),
                 caller: intercept::handler_caller(&context),
+                machine_id: tools.machine().map(str::to_owned),
                 intent: leg.intent.clone(),
                 dispatch_authority: leg.bound.as_ref().map(|bound| bound.authority().clone()),
                 ..ToolContext::default()
@@ -829,8 +906,15 @@ impl CallEntry {
                 false,
             )
             .await;
-            let result = match invoked {
-                Invoked::Dispatched(result) => {
+            let result = match invoked.shown_on(leg.served, &leg.call) {
+                Invoked::Dispatched(mut result) | Invoked::Panicked(mut result) => {
+                    super::tool_discovery::enrich_failure(
+                        leg.discovery.as_deref(),
+                        tools.registry(),
+                        &finish,
+                        &mut result,
+                    )
+                    .await;
                     completion::finish_native(hook, finish, result, armed).await
                 }
                 Invoked::Refused(refusal) => refusal,
@@ -851,48 +935,6 @@ impl CallEntry {
     }
 }
 
-/// One call daemon-owned execution makes in process.
-pub struct InProcessCall<'a> {
-    /// The daemon-owned authority the call runs under.
-    pub authority: DaemonOwnedAuthority,
-    /// The step's session.
-    pub session_id: Option<&'a str>,
-    /// The step's project.
-    pub project_id: Option<&'a str>,
-    /// The call.
-    pub call: CanonicalCall,
-}
-
-/// One call a REST route presents to a [`CallEntry`].
-pub struct RestEntryCall<'a> {
-    /// The inbound request the call arrived on.
-    pub inbound: &'a Parts,
-    /// The caller's cancel namespace.
-    pub scope: Option<&'a Scope>,
-    /// The call's client-chosen id.
-    pub call_id: Option<&'a str>,
-    /// The call's context: its authority, and the scope when no pass runs on a Native call.
-    pub context: CallContext,
-    /// The route the call arrived on.
-    pub served: Served,
-    /// Whether the policy pass runs.
-    pub pass_runs: bool,
-    /// Whether a large result is offloaded.
-    pub offload: bool,
-    /// Whether the call is a CLI's internal call.
-    pub cli_internal: bool,
-    /// The intent the call names.
-    pub intent: Option<&'a str>,
-    /// The tool timeout a Proxy call is sent with, in seconds.
-    pub timeout: Option<f64>,
-    /// The route's request body.
-    pub body: &'a Value,
-    /// The call, under the server its route resolved.
-    pub call: CanonicalCall,
-    /// The server name the caller gave, which completion sees.
-    pub caller_server: String,
-}
-
 /// How a call entry dispatches one Native call.
 struct NativeLeg {
     served: Served,
@@ -904,6 +946,7 @@ struct NativeLeg {
     intent: Option<String>,
     /// The call's dispatch receipt, held until the handler's task completes.
     bound: Option<BoundDispatch>,
+    discovery: Option<Arc<gobby_core::family::FamilyContext>>,
 }
 
 #[cfg(test)]

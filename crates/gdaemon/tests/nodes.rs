@@ -1393,6 +1393,149 @@ async fn silent_or_malformed_channel_is_closed() -> Result<()> {
 }
 
 #[tokio::test]
+async fn malformed_node_reply_warning_omits_the_rejected_value() -> Result<()> {
+    const MARKER: &str = "synthetic-node-secret-marker";
+    channel_database(async |db| {
+        let file = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file.reopen()?))
+            .finish();
+        let _logs = tracing::subscriber::set_default(subscriber);
+        let hub = channel_hub(db, channel_timing()).await?;
+        let mut peer = open_channel(hub.addr).await?;
+        hello(&mut peer, "reply fixture").await?;
+        ack(&mut peer, db.machine).await?;
+
+        let malformed = serde_json::json!({
+            "type": "reply",
+            "v": 5,
+            "request_id": "fixture-request",
+            "ok": false,
+            "error": {"code": "fixture", "message": "fixture", "stage": MARKER},
+        });
+        peer.send(PeerMessage::Text(malformed.to_string().into()))
+            .await?;
+        peer.send(PeerMessage::Ping(Bytes::from_static(b"after-reply")))
+            .await?;
+        let pong = tokio::time::timeout(TIMEOUT, peer.next())
+            .await?
+            .context("node channel closed before pong")??;
+        assert!(matches!(pong, PeerMessage::Pong(payload) if payload == b"after-reply"[..]));
+
+        let log = std::fs::read_to_string(file.path())?;
+        assert!(log.contains("dropping malformed node reply"));
+        assert!(
+            !log.contains(MARKER),
+            "node warning included the rejected value"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn node_key_recheck_warning_omits_the_hub_endpoint() -> Result<()> {
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use tracing::instrument::WithSubscriber;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let pool = Pool::build(
+        &format!("postgresql://fixture@{address}/fixture?sslmode=disable"),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-node-warning-fixture".into(),
+            acquire_timeout: Duration::from_secs(2),
+        },
+    )?;
+    let file = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file.reopen()?))
+        .finish();
+    let close_connection = async move {
+        let (stream, _) = timeout(TIMEOUT, listener.accept()).await??;
+        drop(stream);
+        Ok::<_, anyhow::Error>(())
+    };
+    let mut sink = futures_util::sink::drain();
+    let registry = Registry::default();
+    let check = channel::key_tick(
+        &mut sink,
+        &pool,
+        &registry,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Instant::now() + TIMEOUT,
+    );
+    let (closed, peer) = tokio::join!(check.with_subscriber(subscriber), close_connection);
+    peer?;
+    assert!(!closed, "an unproven recheck must leave the channel open");
+    let log = std::fs::read_to_string(file.path())?;
+    assert!(log.contains("node channel key recheck unproven"));
+    assert!(
+        !log.contains(&address.to_string()),
+        "node key recheck warning included the hub endpoint"
+    );
+    assert!(log.contains("error_class=pool"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_tls_name_warning_omits_the_certificate_name() -> Result<()> {
+    use tracing::instrument::WithSubscriber;
+
+    const CERTIFICATE_NAME: &str = "synthetic-channel-name.invalid";
+    let cert = rcgen::generate_simple_self_signed(vec![CERTIFICATE_NAME.to_owned()])?;
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.key_pair.serialize_pem();
+    let server =
+        gobby_daemon::front_door::tls::server_config(cert_pem.as_bytes(), key_pem.as_bytes())?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("https://{}", listener.local_addr()?);
+    let home = tempfile::tempdir()?;
+    let anchor = home.path().join("fixture.crt");
+    std::fs::write(&anchor, cert_pem)?;
+    let path = write_bootstrap(home.path(), &origin, Some(&anchor), None);
+    let bootstrap = parse_hub_database_bootstrap(&std::fs::read_to_string(&path)?)?
+        .context("test node bootstrap")?;
+    let (node, _claim) =
+        NodeServices::prepare(&bootstrap, &path, home.path())?.context("test node services")?;
+    let file = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(file.reopen()?))
+        .finish();
+    let observe_retry = async {
+        let (stream, _) = listener.accept().await?;
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let refusal = acceptor.accept(stream).await;
+        assert!(
+            refusal.is_err(),
+            "node accepted a certificate for a different name"
+        );
+        let (_retry, _) = listener.accept().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        () = channel::run_client(node, channel_timing()).with_subscriber(subscriber) => {
+            anyhow::bail!("node client stopped before retrying");
+        }
+        observed = timeout(TIMEOUT, observe_retry) => observed??,
+    }
+    let log = std::fs::read_to_string(file.path())?;
+    assert!(log.contains("node channel connection failed; retrying with backoff"));
+    assert!(
+        !log.contains(CERTIFICATE_NAME),
+        "node connection warning included the peer certificate name"
+    );
+    assert!(log.contains("error_class=tls_name"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn node_channel_reconnects_with_backoff() -> Result<()> {
     let mut timing = channel_timing();
     timing.backoff_start = Duration::from_millis(100);

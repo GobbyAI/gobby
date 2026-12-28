@@ -3,9 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gobby_core::postgres_pool::Pool;
 use gobby_terminals::repository::Terminal;
 use gobby_terminals::turn_observer::OperatorWriteOutcome;
-use gobby_terminals::write::{BoxFuture, Delivery, Kind, Runtime, Stage, Step, WriteFailure};
+use gobby_terminals::write::{
+    BoxFuture, Delivery, Kind, PromptIdentity, Runtime, Stage, Step, WriteFailure,
+};
 use gobby_terminals::ws::OperatorWrite;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -21,10 +24,12 @@ use crate::node_commands::{
 };
 use crate::nodes::{HubNodes, internal_api};
 
-/// The terminal tools' worker effects, each invoke held to `invoke_budget`.
+/// Terminal tool effects. Worker invocations are held to `invoke_budget`.
 pub(crate) struct TerminalToolEffects<C> {
     pub ops: WorkerOps<C>,
     pub invoke_budget: Duration,
+    #[cfg(unix)]
+    pub native_gate: Option<Arc<crate::terminal_tools::target_gate::NativeTargetGate>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -33,6 +38,18 @@ pub(crate) struct Capture {
     pub truncated: bool,
     pub dropped_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
+}
+
+#[cfg(unix)]
+impl From<gobby_terminals::control::Snapshot> for Capture {
+    fn from(snapshot: gobby_terminals::control::Snapshot) -> Self {
+        Self {
+            text: snapshot.text,
+            truncated: snapshot.truncated,
+            dropped_bytes: snapshot.dropped_bytes,
+            total_bytes: snapshot.total_bytes,
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -47,18 +64,22 @@ pub(crate) enum TargetGate {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(tag = "_type")]
-pub(crate) enum RecipientPolicy {
-    RecipientPolicy { withheld: Vec<String> },
-}
-
-#[derive(serde::Deserialize)]
 pub(crate) struct Termination {
     pub killed: bool,
     pub error: Option<String>,
 }
 
 impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
+    /// The same effects for one caller, refused once the lease `pool` holds for it now was lost.
+    pub(crate) fn under_lease(&self, pool: &Pool) -> Self {
+        Self {
+            ops: self.ops.under_lease(pool),
+            invoke_budget: self.invoke_budget,
+            #[cfg(unix)]
+            native_gate: self.native_gate.clone(),
+        }
+    }
+
     async fn invoke(&self, op: &str, params: Value) -> Result<Value, OpError> {
         self.ops
             .invoke(op, params, Instant::now() + self.invoke_budget)
@@ -79,11 +100,33 @@ impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
         terminal_id: Uuid,
         lines: i64,
     ) -> Result<Option<Capture>, OpError> {
+        #[cfg(unix)]
+        if let Some(gate) = &self.native_gate {
+            return gate
+                .capture_from_host(terminal_id, None, lines)
+                .await
+                .map(|snapshot| snapshot.map(Capture::from));
+        }
         self.decode(
             "capture_terminal",
             json!({"terminal_id": terminal_id, "lines": lines}),
         )
         .await
+    }
+
+    pub(crate) async fn capture_bound_terminal(
+        &self,
+        terminal: &Terminal,
+        lines: i64,
+    ) -> Result<Option<Capture>, OpError> {
+        #[cfg(unix)]
+        if let Some(gate) = &self.native_gate {
+            return gate
+                .capture_from_host(terminal.id, Some(terminal), lines)
+                .await
+                .map(|snapshot| snapshot.map(Capture::from));
+        }
+        self.capture_terminal(terminal.id, lines).await
     }
 
     pub(crate) async fn send_keys_target_refusal(
@@ -105,18 +148,6 @@ impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
         .await
     }
 
-    pub(crate) async fn recipient_policy(
-        &self,
-        sender_id: &str,
-        recipient_id: &str,
-    ) -> Result<RecipientPolicy, OpError> {
-        self.decode(
-            "recipient_policy",
-            json!({"sender_id": sender_id, "recipient_ids": [recipient_id]}),
-        )
-        .await
-    }
-
     pub(crate) async fn write_terminal(&self, request: Value) -> Result<Value, OpError> {
         // A transport failure can follow a completed write. Invoke exactly once.
         self.invoke("write_terminal", json!({"request": request}))
@@ -125,19 +156,32 @@ impl<C: WorkerChannel + Send + 'static> TerminalToolEffects<C> {
 
     pub(crate) async fn terminate_terminal(
         &self,
-        terminal_id: Uuid,
+        terminal: &Terminal,
     ) -> Result<Termination, OpError> {
-        self.decode("terminate_terminal", json!({"terminal_id": terminal_id}))
+        #[cfg(unix)]
+        if let Some(gate) = &self.native_gate {
+            if self.ops.lease_lost() {
+                return Err(OpError::NotServing);
+            }
+            return gate
+                .terminate_on_host(terminal)
+                .await
+                .map(|killed| Termination {
+                    killed,
+                    error: None,
+                });
+        }
+        self.decode("terminate_terminal", json!({"terminal_id": terminal.id}))
             .await
     }
 }
 
-impl TerminalWsEffects {
+impl<C: WorkerChannel + Send + 'static> TerminalWsEffects<C> {
     /// `terminals.attach_history_lines`, read for each attach because it can change.
     pub(super) async fn history_lines(&self) -> anyhow::Result<usize> {
         let stored: Option<String> = self
             .pool
-            .transaction(None, async |tx| {
+            .read_snapshot(async |tx| {
                 let row = tx
                     .query_opt(
                         "SELECT value FROM config_store WHERE key = 'terminals.attach_history_lines'",
@@ -152,21 +196,39 @@ impl TerminalWsEffects {
         })
     }
 
-    /// Invokes a worker op. An error is the reason the client is told.
-    pub(super) async fn invoke(&self, op: &str, params: Value) -> Result<Value, String> {
-        let ops = self.ops.as_ref().ok_or("the worker is unavailable")?;
-        ops.invoke(op, params, Instant::now() + INVOKE_DEADLINE)
-            .await
-            .map_err(|error| match error {
-                OpError::OpFailed(message) => message,
-                OpError::Deadline => "the worker did not answer in time".to_owned(),
-                OpError::NotServing
-                | OpError::UnknownCommand
-                | OpError::Unwritten
-                | OpError::Channel
-                | OpError::Inadmissible => "the worker is unavailable".to_owned(),
-            })
+    /// The worker handle for one effect, refused once this caller's lease was lost.
+    pub(super) fn leased_ops(&self) -> Option<WorkerOps<C>> {
+        self.ops.as_ref().map(|ops| ops.under_lease(&self.pool))
     }
+
+    /// Invokes a worker op that only reads. An error is the reason the client is told.
+    pub(super) async fn invoke(&self, op: &str, params: Value) -> Result<Value, String> {
+        invoke(self.ops.as_deref(), op, params).await
+    }
+
+    /// Invokes a worker op that changes a terminal, under this caller's lease.
+    pub(super) async fn effect(&self, op: &str, params: Value) -> Result<Value, String> {
+        invoke(self.leased_ops().as_ref(), op, params).await
+    }
+}
+
+async fn invoke<C: WorkerChannel + Send + 'static>(
+    ops: Option<&WorkerOps<C>>,
+    op: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let ops = ops.ok_or("the worker is unavailable")?;
+    ops.invoke(op, params, Instant::now() + INVOKE_DEADLINE)
+        .await
+        .map_err(|error| match error {
+            OpError::OpFailed(message) => message,
+            OpError::Deadline => "the worker did not answer in time".to_owned(),
+            OpError::NotServing
+            | OpError::UnknownCommand
+            | OpError::Unwritten
+            | OpError::Channel
+            | OpError::Inadmissible => "the worker is unavailable".to_owned(),
+        })
 }
 
 pub(super) async fn operator<C: WorkerChannel + Send + 'static>(
@@ -231,13 +293,34 @@ pub(super) async fn operator<C: WorkerChannel + Send + 'static>(
 #[path = "terminal_effects/tests.rs"]
 mod tests;
 
-pub(super) struct NodeRuntime(pub Option<Arc<HubNodes>>);
+pub(crate) struct NodeRuntime(pub Option<Arc<HubNodes>>);
 
 impl Runtime for NodeRuntime {
     fn write<'a>(
         &'a self,
         terminal: &'a Terminal,
         step: &'a Step,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        self.send(terminal, step, None)
+    }
+
+    /// The node compares the prompt with its pane under the run's turn, before it types.
+    fn write_answer<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        prompt: &'a PromptIdentity,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        self.send(terminal, step, Some(prompt))
+    }
+}
+
+impl NodeRuntime {
+    fn send<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        prompt: Option<&'a PromptIdentity>,
     ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
         Box::pin(async move {
             let kind = match step.kind {
@@ -257,9 +340,8 @@ impl Runtime for NodeRuntime {
                     kind,
                     data: step.payload.clone(),
                     submit: step.submit,
-                    // A tool write answers no attention prompt.
-                    attention_id: None,
-                    fingerprint: None,
+                    attention_id: prompt.map(|prompt| prompt.attention_id.clone()),
+                    fingerprint: prompt.map(|prompt| prompt.fingerprint.clone()),
                 },
             });
             let reply = internal_api::dispatch(

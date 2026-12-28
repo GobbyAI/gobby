@@ -1,5 +1,22 @@
 //! R4-owned embedding serving lease for a native consumer.
 
+pub(super) mod production;
+pub(super) mod switch;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "the embed route and the tool search will call this fill"
+    )
+)]
+pub(super) mod tool_fill;
+mod tool_rebuild;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the Wave 5 tool route will call this writer")
+)]
+pub(super) mod tool_writer;
+
 use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
@@ -228,9 +245,9 @@ impl ServingOwner {
         if let Some(current) = self.current() {
             match renew(&current.lease).await {
                 Ok(()) => return Ok(()),
-                Err(error) => {
+                Err(_) => {
                     current.lease.fence();
-                    tracing::warn!(%error, "embedding serving lease fenced; attempting reacquisition");
+                    tracing::warn!("embedding serving lease fenced; attempting reacquisition");
                 }
             }
         }
@@ -298,11 +315,18 @@ impl NativeStep for ServingStep {
                 () = stop.stopped() => {},
                 _ = lifecycle.wait_for(|state| *state == OwnerState::Disposed) => {},
                 () = async {
+                    let mut unavailable = false;
                     loop {
                         let delay = match owner.maintain().await {
-                            Ok(()) => owner.duration / 3,
-                            Err(error) => {
-                                tracing::warn!(%error, "embedding serving lease is unavailable");
+                            Ok(()) => {
+                                unavailable = false;
+                                owner.duration / 3
+                            }
+                            Err(_) => {
+                                if !unavailable {
+                                    tracing::warn!("embedding serving lease is unavailable");
+                                    unavailable = true;
+                                }
                                 REACQUIRE_POLL
                             }
                         };

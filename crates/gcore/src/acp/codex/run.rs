@@ -11,7 +11,7 @@ use super::super::diagnostics::{redact, redacted_repr};
 use super::rpc::Shared;
 use super::{CodexClock, CodexNotification, CodexTurn, wait_for};
 
-const RUN_METHODS: [&str; 8] = [
+const RUN_METHODS: [&str; 11] = [
     "turn/started",
     "turn/completed",
     "turn/failed",
@@ -19,6 +19,9 @@ const RUN_METHODS: [&str; 8] = [
     "item/started",
     "item/completed",
     "item/agentMessage/delta",
+    "agent/messageDelta",
+    "response_item",
+    "event_msg",
     "rawResponse/completed",
 ];
 
@@ -214,9 +217,10 @@ impl Drop for CodexRun {
         let (thread_id, turn_id) = (self.turn.thread_id.0.clone(), self.turn.id.clone());
         self.shared.spawn(async move {
             if let Err(error) = interrupt_abandoned(&shared, &thread_id, &turn_id).await {
-                let message =
-                    format!("Codex turn {turn_id} was abandoned but not interrupted: {error}");
-                log::warn!("{}", shared.redact(&message));
+                tracing::warn!(
+                    bytes = error.to_string().len(),
+                    "Codex turn was abandoned but not interrupted"
+                );
             }
         });
     }
@@ -313,6 +317,29 @@ mod tests {
         CodexNotification {
             method: "turn/completed".into(),
             params: json!({"threadId": "thread-1", "turn": {"id": turn_id}}),
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_notifications_are_queued_only_for_the_matching_thread_and_turn() {
+        let (_, _, shared) = echo();
+        let (_, run) = run(&shared);
+        for method in ["agent/messageDelta", "response_item", "event_msg"] {
+            let notification = |thread_id: &str, turn_id: &str| CodexNotification {
+                method: method.into(),
+                params: json!({"threadId": thread_id, "turnId": turn_id}),
+            };
+            let matching = notification("thread-1", "turn-1");
+            assert!(queued_for_thread(&matching, "thread-1"), "{method}");
+            assert!(run.owns(&matching), "{method}");
+            assert!(
+                !queued_for_thread(&notification("other", "turn-1"), "thread-1"),
+                "foreign thread for {method}"
+            );
+            assert!(
+                !run.owns(&notification("thread-1", "other")),
+                "foreign turn for {method}"
+            );
         }
     }
 

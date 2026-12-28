@@ -20,7 +20,6 @@ use gobby_code::node::hub::job_maintenance::{self, ReconcileOutcome};
 use gobby_code::node::hub::job_sync::{self, SyncHub};
 use gobby_core::child::{
     Capture, ChildSpec, EnvPolicy, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
-    run_blocking,
 };
 use gobby_core::installed_set::{native_bin_dir, native_bin_name};
 use gobby_core::periodic::NativeOutcome;
@@ -28,7 +27,7 @@ use gobby_core::project::code_index_id_for_root;
 use serde_json::Value;
 
 use super::breaker::SyncCircuitBreaker;
-use super::child::{STDERR_CAP, STDOUT_CAP, classify, deadline, final_error_block, redact};
+use super::child::{STDERR_CAP, STDOUT_CAP, classify, final_error_block, redact, run_child};
 use super::maintenance_launch::LaunchLease;
 use super::maintenance_sweep::{MaintenanceSweep, SweepPass, SweepReport};
 use super::sync::{FailureKind, IndexedProject, ProjectionFailure, SharedBreaker, StoreError};
@@ -210,7 +209,7 @@ impl Reindexer for GcodeCliReindexer {
             stderr: Capture::Tail(STDERR_CAP),
             leader_exit: LeaderExit::AwaitEof,
         };
-        let (code, capture) = match run_blocking(spec, deadline(timeout)) {
+        let (code, capture) = match run_child(&self.binary, spec, timeout) {
             RunOutcome::Exited { code, capture, .. } => (code, capture),
             RunOutcome::Signaled {
                 signal, capture, ..
@@ -275,7 +274,7 @@ impl MaintenanceStore for HubMaintenanceStore {
     fn list_projects(&self) -> Result<Vec<IndexedProject>, StoreError> {
         let projects = self
             .hub
-            .with(job_sync::list_projects)
+            .read(job_sync::list_projects)
             .map_err(store_error)?;
         Ok(projects
             .into_iter()
@@ -290,7 +289,7 @@ impl MaintenanceStore for HubMaintenanceStore {
 
     fn registry_state(&self, project_id: &str) -> Result<(bool, bool), StoreError> {
         self.hub
-            .with(|conn, _machine| job_maintenance::registry_state(conn, project_id))
+            .read(|conn, _machine| job_maintenance::registry_state(conn, project_id))
             .map_err(store_error)
     }
 
@@ -300,11 +299,16 @@ impl MaintenanceStore for HubMaintenanceStore {
         project_id: &str,
         reason: &str,
     ) -> Result<ReconcileOutcome, StoreError> {
+        let (exists, _) = self.registry_state(project_id)?;
+        let error = if exists {
+            self.hub.admit().map_err(store_error)?;
+            (self.clear)(project_id).err().map(|error| redact(&error))
+        } else {
+            None
+        };
         self.hub
             .with(|conn, machine| {
-                job_maintenance::reconcile_stale_selector(conn, machine, project_id, reason, || {
-                    (self.clear)(project_id).map_err(|error| redact(&error))
-                })
+                job_maintenance::finish_reconcile(conn, machine, project_id, reason, error)
             })
             .map_err(store_error)
     }
@@ -406,9 +410,9 @@ impl MaintenanceJob {
         };
         let projects = self.store.list_projects()?;
         if self.reindexer.is_none() {
-            log::warn!("gcode unavailable; skipping maintenance index. Run `gobby install`.");
+            tracing::warn!("gcode unavailable; skipping maintenance index. Run `gobby install`.");
         } else if self.launch.is_none() {
-            log::error!("Maintenance reindex skipped: launch factory is not configured");
+            tracing::error!("Maintenance reindex skipped: launch factory is not configured");
         }
         let mut active_local_ids = Vec::new();
         for project in projects {
@@ -503,14 +507,16 @@ impl MaintenanceJob {
                 {
                     sweep.list_through_root(pass, root, env);
                 }
-                if let Err(error) = lease.release() {
-                    log::warn!("Maintenance reindex for {project_id}: {error}");
+                if lease.release().is_err() {
+                    tracing::warn!(
+                        "Maintenance reindex launch lease could not be revoked for {project_id}"
+                    );
                 }
                 outcome
             }
             Err(_) => {
                 self.breaker().record_inconclusive();
-                log::error!(
+                tracing::error!(
                     "Maintenance reindex failed for {project_id}: its launch could not be opened"
                 );
                 report.failed.push(project_id);
@@ -520,19 +526,13 @@ impl MaintenanceJob {
         let failure = match outcome {
             Reindex::Failed(failure) if failure.kind == FailureKind::ConfigUnavailable => {
                 self.breaker().record_failure();
-                log::warn!(
-                    "Maintenance reindex for {project_id}: daemon config unavailable: {}",
-                    failure.detail
-                );
+                tracing::warn!("Maintenance reindex for {project_id}: daemon config unavailable");
                 report.failed.push(project_id);
                 return Ok(());
             }
             Reindex::Failed(failure) if failure.kind == FailureKind::Unavailable => {
                 self.breaker().record_inconclusive();
-                log::error!(
-                    "Maintenance reindex failed for {project_id}: {}",
-                    failure.detail
-                );
+                tracing::error!("Maintenance reindex unavailable for {project_id}");
                 report.failed.push(project_id);
                 return Ok(());
             }
@@ -556,16 +556,13 @@ impl MaintenanceJob {
                 report.purged.push(project_id);
             }
             FailureKind::Timeout => {
-                log::error!(
-                    "Maintenance reindex timed out for {project_id}: {}",
-                    failure.detail
-                );
+                tracing::error!("Maintenance reindex timed out for {project_id}");
                 report.failed.push(project_id);
             }
             _ => {
-                log::error!(
+                tracing::error!(
                     "Maintenance reindex failed for {project_id}: {}",
-                    failure.detail
+                    failure.kind.log_label()
                 );
                 report.failed.push(project_id);
             }
@@ -589,7 +586,7 @@ impl MaintenanceJob {
         match self.pass(ctx, settings) {
             Ok(report) => outcome(true, None, Some(report.reindexed.len() as u64)),
             Err(MaintenanceError::Store(error)) => {
-                log::error!("Code index maintenance error: {error}");
+                tracing::error!("Code index maintenance error: {}", error.log_label());
                 outcome(
                     false,
                     Some(format!("Code index maintenance error: {error}")),

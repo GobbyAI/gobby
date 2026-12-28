@@ -11,32 +11,55 @@
 //! - D3: a symbol stored under a path without a file name, which the index never records, has
 //!   only its call consumers, where Python raises.
 
-use std::{cell::RefCell, collections::BTreeSet};
+use std::{cell::RefCell, collections::BTreeSet, sync::Arc};
 
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use postgres::{Client, Row, types::ToSql};
+use tokio::runtime::Handle;
 use uuid::Uuid;
 
 use super::{IndexReadError, IndexedFile, IndexedProject, IndexedSymbol, SymbolIndexStorage};
 
 /// One machine's view of the code index, over a connection the caller opened.
 pub struct HubSymbolIndex {
-    client: RefCell<Client>,
+    connection: Connection,
     machine_id: Uuid,
+}
+
+enum Connection {
+    Direct(Box<RefCell<Client>>),
+    Pooled { pool: Arc<Pool>, runtime: Handle },
 }
 
 impl HubSymbolIndex {
     pub fn new(client: Client, machine_id: Uuid) -> Self {
         Self {
-            client: RefCell::new(client),
+            connection: Connection::Direct(Box::new(RefCell::new(client))),
+            machine_id,
+        }
+    }
+
+    /// Use the daemon's serve pool from a blocking validation worker.
+    pub fn from_pool(pool: Arc<Pool>, runtime: Handle, machine_id: Uuid) -> Self {
+        Self {
+            connection: Connection::Pooled { pool, runtime },
             machine_id,
         }
     }
 
     fn rows(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, IndexReadError> {
-        self.client
-            .borrow_mut()
-            .query(sql, params)
-            .map_err(|error| read_error(&error))
+        match &self.connection {
+            Connection::Direct(client) => client
+                .borrow_mut()
+                .query(sql, params)
+                .map_err(|error| read_error(&error)),
+            Connection::Pooled { pool, runtime } => runtime
+                .block_on(pool.read_snapshot(async |tx| tx.query(sql, params).await))
+                .map_err(|error| match error {
+                    TransactionError::Server(error) => read_error(&error),
+                    _ => IndexReadError("the code index query failed".to_owned()),
+                }),
+        }
     }
 }
 

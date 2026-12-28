@@ -318,9 +318,9 @@ async fn forced_stop_requeues_protected_run_about_a_minute_after_restart() -> Re
     let now = fixed_now();
     let last_run = now - TimeDelta::hours(1);
     let later = now + TimeDelta::minutes(10);
-    let mut client = db.connect().await?;
+    let client = db.connect().await?;
     let mut scheduler = Scheduler::new(MACHINE, OWNER);
-    scheduler.reconcile(&mut client, now).await?;
+    scheduler.reconcile(&db.pool, now).await?;
     let (job, run) = Seed::protected("retry-after-restart", now)
         .insert(&db)
         .await?;
@@ -373,7 +373,7 @@ async fn forced_stop_requeues_protected_run_about_a_minute_after_restart() -> Re
         "running"
     );
     let mut recovered = scheduler.successor(OTHER_OWNER);
-    let report = recovered.reconcile(&mut client, now).await?;
+    let report = recovered.reconcile(&db.pool, now).await?;
     assert_eq!((report.interrupted, report.requeued), (3, 1));
     let scheduled = now + TimeDelta::seconds(60);
     for (id, expected_next) in [(job, Some(scheduled)), (parked, None), (once, Some(later))] {
@@ -399,11 +399,11 @@ async fn forced_stop_requeues_protected_run_about_a_minute_after_restart() -> Re
     let config = SchedulerConfig::default();
     assert!(
         recovered
-            .tick(&mut client, &config, scheduled - TimeDelta::seconds(1))
+            .tick(&db.pool, &config, scheduled - TimeDelta::seconds(1))
             .await?
             .is_empty()
     );
-    let claims = recovered.tick(&mut client, &config, scheduled).await?;
+    let claims = recovered.tick(&db.pool, &config, scheduled).await?;
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].job.id, job.to_string());
     Ok(())
@@ -430,7 +430,7 @@ async fn cron_never_deletes_mailbox_rows() -> Result<()> {
         return Ok(());
     };
     seed_machines(&db).await?;
-    let mut client = db.connect().await?;
+    let client = db.connect().await?;
     let now = fixed_now();
     let session = Uuid::new_v4();
     let message = Uuid::new_v4();
@@ -474,10 +474,10 @@ async fn cron_never_deletes_mailbox_rows() -> Result<()> {
     assert_eq!(mailbox(Some(&runtime)), python_mailbox);
 
     let mut scheduler = Scheduler::new(MACHINE, OWNER);
-    scheduler.reconcile(&mut client, now).await?;
+    scheduler.reconcile(&db.pool, now).await?;
     let config = SchedulerConfig::default();
-    scheduler.tick(&mut client, &config, now).await?;
-    scheduler.cleanup(&mut client, &config, 7, now).await?;
+    scheduler.tick(&db.pool, &config, now).await?;
+    scheduler.cleanup(&db.pool, &config, 7, now).await?;
     let row = client
         .query_one(
             "SELECT delivered_at, content FROM inter_session_messages WHERE id = $1",

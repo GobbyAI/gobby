@@ -95,8 +95,9 @@ pub(super) fn refresh_project_stats(
 
     // A failed checkout fence here means the checkout moved under a running
     // index; the run must fail instead of reporting stale stats as success.
+    let mut tx = crate::db::transaction(conn, target.lease)?;
     api::upsert_project_stats(
-        conn,
+        &mut tx,
         machine_id,
         &IndexedProject {
             id: target.project_id.to_string(),
@@ -117,7 +118,9 @@ pub(super) fn refresh_project_stats(
             target.project_id,
             target.root_path.display()
         )
-    })
+    })?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub(super) fn get_stale_files(
@@ -139,27 +142,27 @@ pub(super) fn get_stale_files(
              WHERE machine_id = $1 AND project_id = $2",
             &[&machine_uuid, &project_uuid],
         )
-        .map_err(|error| {
-            log::error!(
-                "failed to query indexed files for stale detection for project {project_id}: {error}"
+        .inspect_err(|error| {
+            tracing::error!(
+                "failed to query indexed files for stale detection: {}",
+                gobby_core::postgres::driver_error_class(error)
             );
-            error
         })?;
     for row in rows {
         let file_path = match row.try_get::<_, String>("file_path") {
             Ok(file_path) => file_path,
-            Err(error) => {
-                log::warn!(
-                    "skipping malformed indexed-file stale-detection row for project {project_id}: file_path: {error}"
+            Err(_) => {
+                tracing::warn!(
+                    "skipping malformed indexed-file stale-detection row: invalid file_path"
                 );
                 continue;
             }
         };
         let content_hash = match row.try_get::<_, String>("content_hash") {
             Ok(content_hash) => content_hash,
-            Err(error) => {
-                log::warn!(
-                    "skipping malformed indexed-file stale-detection row for project {project_id}, file {file_path}: content_hash: {error}"
+            Err(_) => {
+                tracing::warn!(
+                    "skipping malformed indexed-file stale-detection row: invalid content_hash"
                 );
                 continue;
             }
@@ -230,18 +233,18 @@ pub(super) fn get_orphan_files(
              WHERE machine_id = $1 AND project_id = $2",
             &[&machine_uuid, &project_uuid],
         )
-        .map_err(|error| {
-            log::error!(
-                "failed to query indexed files for orphan detection for project {project_id}: {error}"
+        .inspect_err(|error| {
+            tracing::error!(
+                "failed to query indexed files for orphan detection: {}",
+                gobby_core::postgres::driver_error_class(error)
             );
-            error
         })?;
     for row in rows {
         let file_path = match row.try_get::<_, String>("file_path") {
             Ok(file_path) => file_path,
-            Err(error) => {
-                log::warn!(
-                    "skipping malformed indexed-file orphan-detection row for project {project_id}: file_path: {error}"
+            Err(_) => {
+                tracing::warn!(
+                    "skipping malformed indexed-file orphan-detection row: invalid file_path"
                 );
                 continue;
             }
@@ -268,12 +271,12 @@ fn count_machine_rows(
         return 0;
     };
     let sql = if symbols {
-        "SELECT COUNT(*)::BIGINT AS count
-         FROM code_symbols cs
+        "SELECT COALESCE(SUM(cif.symbol_count), 0)::BIGINT AS count
+         FROM code_indexed_files cif
          JOIN code_indexed_file_states cifs
-           ON cifs.project_id = cs.project_id
-          AND cifs.file_path = cs.file_path
-          AND cifs.content_hash = cs.file_content_hash
+           ON cifs.project_id = cif.project_id
+          AND cifs.file_path = cif.file_path
+          AND cifs.content_hash = cif.content_hash
          WHERE cifs.machine_id = $1 AND cifs.project_id = $2"
     } else {
         "SELECT COUNT(*)::BIGINT AS count

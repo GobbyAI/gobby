@@ -257,6 +257,30 @@ pub enum FilesHomeError {
     Io(#[from] std::io::Error),
 }
 
+impl FilesHomeError {
+    /// A diagnostic class that carries no file names or underlying error text.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Untrusted(_) => "untrusted",
+            Self::IdentityChanged => "identity_changed",
+            Self::InvalidPath => "invalid_path",
+            Self::Symlink => "symlink",
+            Self::NotRegular => "not_regular",
+            Self::HardLinked => "hard_linked",
+            Self::Range => "range",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::Cancelled => "cancelled",
+            Self::Replaced => "replaced",
+            Self::Moved { .. } => "moved",
+            Self::CaptureUnavailable => "capture_unavailable",
+            Self::AfterCapture { .. } => "after_capture",
+            Self::StageCleanup { .. } => "stage_cleanup",
+            Self::Io(_) => "io",
+        }
+    }
+}
+
 /// The per-instance test hook slot; nothing outside tests.
 #[cfg(all(test, any(unix, windows)))]
 type Hooks = hook::Slot;
@@ -622,6 +646,19 @@ impl FilesHome {
         }
     }
 
+    /// The identity of the held root itself, whatever its path names by now.
+    #[cfg(any(unix, windows))]
+    pub fn root_identity(&self) -> Identity {
+        #[cfg(unix)]
+        {
+            self.held.root_anchor.identity
+        }
+        #[cfg(windows)]
+        {
+            self.held.root_identity
+        }
+    }
+
     /// Opens the held root itself for enumeration, through an independent descriptor; pages
     /// come from [`Self::next_directory_page`].
     pub fn scan_root(&self) -> Result<DirectoryScan, FilesHomeError> {
@@ -682,6 +719,17 @@ impl FilesHome {
             let _ = (rel, expected);
             Err(FilesHomeError::Unsupported)
         }
+    }
+
+    /// Removes a reserved directory from an owner-controlled root that permits reads by
+    /// other users. The root and its ancestors still pass ownership and write-mode checks.
+    #[cfg(unix)]
+    pub fn remove_owned_child_tree(
+        root: &Path,
+        rel: &RelPath,
+        expected: Identity,
+    ) -> Result<Unlinked, FilesHomeError> {
+        Self::hold_with(root, true, true, Hooks::default())?.remove_tree_if(rel, expected)
     }
 }
 

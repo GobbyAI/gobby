@@ -368,6 +368,9 @@ impl tracing::Subscriber for Log {
 #[tokio::test]
 async fn a_retry_is_logged_without_secrets() {
     let log = Arc::new(Mutex::new(String::new()));
+    // With a single dispatcher alive, tracing asks only the calling thread's default whether an
+    // event is wanted, so a parallel test that retries first would turn the event off for all.
+    let _second = tracing::Dispatch::new(Log(Arc::default()));
     let _guard = tracing::subscriber::set_default(Log(Arc::clone(&log)));
     let limited = Reply::Answer(
         429,

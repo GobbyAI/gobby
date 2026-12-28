@@ -13,7 +13,7 @@
 //! The approval gate, the approve and reject decisions and the expiry pass are in
 //! [`approvals`]; resuming an approved run is in [`decisions`].
 //!
-//! Completion delivery and detached runs belong to later pairs. The collaborator seams are in
+//! Background runs, resume and cancel are in [`crate::runs`]. The collaborator seams are in
 //! [`host`], except the LLM, completion and tool seams beside their handlers in [`prompt`],
 //! [`wait`] and [`mcp`]. Without a wait host a `wait` step fails with Python's missing-registry
 //! text; without a tool host an `mcp` step fails with its missing-tool-proxy text. Nothing here
@@ -36,6 +36,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use gobby_core::json::{Json, PYTHON, dumps};
+use gobby_core::mcp::LauncherScope;
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_runtime::pystr;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -48,7 +50,9 @@ use context::{RunSessions, truthy};
 pub use approvals::{
     ApprovalManager, ExpiryPass, approve_step, expire_approval_timeouts, reject_step,
 };
+pub(crate) use approvals::{execution_missing, token_refused};
 pub use context::{ResolvedInputs, resolve_inputs, step_invocation_id};
+pub(crate) use decisions::Approved;
 pub use exec::{
     ChildEnvironment, ChildWorkingDirectory, CommandRunner, ExecOutcome, ExecRequest, run_exec_step,
 };
@@ -56,7 +60,7 @@ pub use host::{
     ApprovalGate, ApprovalRequired, BoxFuture, CompletionDelivery, ExecError, PipelineEvents,
     PipelineLoader, PipelineSessions, ProjectContext, RegisterSession, SessionRecord,
 };
-pub use mcp::{SdkReply, ToolCall, ToolCallFailure, ToolHost, ToolReply};
+pub use mcp::{MemoryWrite, SdkReply, ToolCall, ToolCallFailure, ToolHost, ToolReply};
 pub use prompt::{PROMPT_STEP_CALLER, PromptFailure, PromptRunner, run_prompt_step};
 pub use wait::{WaitFailure, WaitHost, WaitRequest};
 
@@ -104,6 +108,9 @@ pub struct ExecuteRequest {
     pub pipeline_stack: BTreeSet<String>,
     /// The original caller's session, passed down to nested runs.
     pub parent_session_id: Option<Uuid>,
+    pub(crate) parent_execution_id: Option<Uuid>,
+    /// The caller scope of the request that launched the run. Nested runs inherit it.
+    pub launcher: LauncherScope,
 }
 
 impl fmt::Debug for ExecuteRequest {
@@ -124,7 +131,12 @@ impl fmt::Debug for ExecuteRequest {
 
 impl ExecuteRequest {
     /// A top-level run of `pipeline` with `inputs`.
-    pub fn new(pipeline: Value, inputs: Map<String, Value>, project_id: Uuid) -> Self {
+    pub fn new(
+        pipeline: Value,
+        inputs: Map<String, Value>,
+        project_id: Uuid,
+        launcher: LauncherScope,
+    ) -> Self {
         Self {
             pipeline,
             inputs,
@@ -134,6 +146,8 @@ impl ExecuteRequest {
             depth: 0,
             pipeline_stack: BTreeSet::new(),
             parent_session_id: None,
+            parent_execution_id: None,
+            launcher,
         }
     }
 }
@@ -185,6 +199,7 @@ struct Run<'a> {
     project_id: Uuid,
     session_id: Option<Uuid>,
     parent_session_id: Option<Uuid>,
+    launcher: LauncherScope,
     depth: u32,
     stack: BTreeSet<String>,
     execution: PipelineExecution,
@@ -226,6 +241,11 @@ impl Executor {
 
     pub fn with_config_source(mut self, source: ConfigSource) -> Self {
         self.settings = source;
+        self
+    }
+
+    pub(crate) fn for_runtime(mut self, machine: Uuid) -> Self {
+        self.store = self.store.for_project(None).on_machine(machine);
         self
     }
 
@@ -283,6 +303,10 @@ impl Executor {
         self.run(request, &epoch).await
     }
 
+    pub(crate) fn system_session_id(&self) -> Uuid {
+        self.system_session_id
+    }
+
     /// Close a pipeline's child session: only when it differs from the caller's and a
     /// session manager is set; failures are ignored (`pipeline_executor_events.py:81-105`).
     /// Exposed for the job runner's cancellation cleanup.
@@ -307,6 +331,7 @@ impl Executor {
         epoch: &'a PipelineConfig,
     ) -> BoxFuture<'a, Result<PipelineExecution, ExecError>> {
         Box::pin(async move {
+            self.store.check_run_lease()?;
             let ExecuteRequest {
                 pipeline,
                 inputs,
@@ -316,6 +341,8 @@ impl Executor {
                 depth,
                 pipeline_stack: mut stack,
                 parent_session_id,
+                parent_execution_id,
+                launcher,
             } = request;
             let name = pipeline_name(&pipeline);
             if pipeline
@@ -351,18 +378,28 @@ impl Executor {
                 None => {
                     let created = self
                         .store
-                        .create_execution(CreateExecution {
-                            pipeline_name: name.clone(),
-                            inputs_json: Some(python_json(&Value::Object(inputs.clone()))),
-                            session_id,
-                            definition_json: Some(python_json(&pipeline)),
-                            project_id: Some(project_id),
-                            ..CreateExecution::default()
-                        })
+                        .launch_execution(
+                            CreateExecution {
+                                pipeline_name: name.clone(),
+                                inputs_json: Some(python_json(&Value::Object(inputs.clone()))),
+                                session_id,
+                                parent_execution_id,
+                                definition_json: Some(python_json(&pipeline)),
+                                project_id: Some(project_id),
+                                ..CreateExecution::default()
+                            },
+                            &launcher,
+                            None,
+                        )
                         .await?;
                     (created, None)
                 }
             };
+            let launcher = self
+                .store
+                .stored_launcher(execution.id, project_id)
+                .await?
+                .unwrap_or(launcher);
             let mut run = Run {
                 pipeline: &pipeline,
                 name,
@@ -371,6 +408,7 @@ impl Executor {
                 project_id,
                 session_id,
                 parent_session_id,
+                launcher,
                 depth,
                 stack,
                 execution,
@@ -433,9 +471,13 @@ impl Executor {
     /// The failure handler (`pipeline_executor.py:819-892`): mark the running step and the
     /// execution failed, then deliver, emit `pipeline_failed`, notify and close the session.
     /// The failed status write stores the error as the run's failure marker. When that write
-    /// errors, the effects still run and the caller receives the store error; any other
-    /// storage failure inside the handler is ignored and the original error is returned.
+    /// errors, the effects still run and the caller receives the store error, unless the run's
+    /// lease was lost: then nothing is announced. Any other storage failure inside the handler
+    /// is ignored and the original error is returned.
     async fn fail(&self, run: &mut Run<'_>, mut error: ExecError) -> ExecError {
+        if FenceCapture::current_refused() || self.store.check_run_lease().is_err() {
+            return error;
+        }
         let text = error.to_string();
         if let Some(step) = run.running_step {
             let update = crate::executions::StepUpdate {
@@ -454,6 +496,11 @@ impl Executor {
             Ok(Some(failed)) => run.execution = failed,
             Ok(None) => {}
             Err(store) => error = ExecError::Store(store),
+        }
+        // The lease this run started with is gone. The run may go on elsewhere, so a failure
+        // that could not be recorded is not announced either.
+        if FenceCapture::current_refused() || self.store.check_run_lease().is_err() {
+            return error;
         }
         if let Some(delivery) = &self.delivery {
             delivery
@@ -479,7 +526,9 @@ impl Executor {
     /// Emit one pipeline event; a failing callback is ignored
     /// (`pipeline_executor_events.py:18-34`).
     async fn emit(&self, event: &str, execution_id: Uuid, payload: Map<String, Value>) {
-        if let Some(events) = &self.events {
+        if let Some(events) = &self.events
+            && self.store.check_run_lease().is_ok()
+        {
             let _ = events.emit(event, execution_id, payload).await;
         }
     }
@@ -512,7 +561,7 @@ fn pipeline_name(pipeline: &Value) -> String {
 }
 
 /// `json_dumps(value)`: Python's default `json.dumps`.
-fn python_json(value: &Value) -> String {
+pub(crate) fn python_json(value: &Value) -> String {
     dumps(&Json::from(value), PYTHON).unwrap_or_else(|_| "null".to_owned())
 }
 

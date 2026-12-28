@@ -436,6 +436,83 @@ fn commit_returns_after_exec() {
     assert_eq!(killed["ok"], true, "{killed}");
 }
 
+/// The host leads its own session here, with a sentinel in it, so a shutdown
+/// that reaches the host's session ends those two and never the test runner.
+#[test]
+fn closing_a_child_without_its_own_session_spares_the_host_session() {
+    struct Sentinel(i32);
+    impl Drop for Sentinel {
+        fn drop(&mut self) {
+            // SAFETY: the pid names the sentinel this test started.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
+    let token = "control-token-host-session";
+    let dir = temp_socket_dir();
+    write_token(dir.path(), token);
+    let sentinel_file = dir.path().join("sentinel.pid");
+    // The subshell exits, so init reaps the sentinel and its pid cannot linger.
+    let launcher = host_support::candidate_script(
+        dir.path(),
+        "session-host.sh",
+        &format!(
+            "(sleep 60 & echo $! > '{}')\nexec '{}' \"$@\"",
+            sentinel_file.display(),
+            host_support::gterm_bin().display()
+        ),
+    );
+    let mut host = host_support::spawn_host_in_own_session(&launcher, dir.path());
+    wait_socket(&dir.path().join(CONTROL_SOCKET));
+    let sentinel = Sentinel(
+        std::fs::read_to_string(&sentinel_file)
+            .expect("sentinel pid file")
+            .trim()
+            .parse()
+            .expect("sentinel pid"),
+    );
+    let mut stream = connect(&dir.path().join(CONTROL_SOCKET));
+    assert_eq!(hello(&mut stream, token)["ok"], true);
+    let (_, _, host_terminal_id, child) = prepare_terminal(
+        &mut stream,
+        &mut host,
+        1,
+        "host-session",
+        &["/usr/bin/true"],
+        BTreeMap::from([("GTERM_GATE_FAULT", "before-setsid")]),
+    );
+    let host_session = host.id() as i32;
+    for (name, pid) in [("sentinel", sentinel.0), ("child", child as i32)] {
+        // SAFETY: getsid only reads process state.
+        let session = unsafe { libc::getsid(pid) };
+        assert_eq!(session, host_session, "{name} shares the host's session");
+    }
+
+    send_json(
+        &mut stream,
+        &json!({
+            "method": "kill",
+            "operation_seq": 2,
+            "host_terminal_id": host_terminal_id,
+            "grace_ms": 0,
+        }),
+    );
+
+    assert!(
+        process_exits_within(child, Duration::from_secs(5)),
+        "the prepared child outlived its close"
+    );
+    let host_exit = wait_exit(&mut host, Duration::from_secs(1));
+    assert_eq!(host_exit, None, "closing the child ended the host");
+    assert!(
+        host_support::process_exists(sentinel.0),
+        "closing the child ended a stranger in the host's session"
+    );
+    let killed = recv_json(&mut stream);
+    assert_eq!(killed["killed"], true, "{killed}");
+    assert_no_terminals(&mut stream);
+}
+
 #[test]
 fn kill_acks_only_after_group_exit() {
     let (_dir, mut host, mut stream) = test_host("control-token-kill-proof");

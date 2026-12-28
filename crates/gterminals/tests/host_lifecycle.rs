@@ -5,6 +5,8 @@ use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 #[cfg(unix)]
+use std::sync::Mutex;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::time::Duration;
@@ -73,6 +75,7 @@ struct HostFixture {
     dir: LaunchDir,
     process: Child,
     connections: Arc<AtomicUsize>,
+    resizes: Arc<Mutex<Vec<Value>>>,
     task: JoinHandle<()>,
 }
 
@@ -95,12 +98,15 @@ impl HostFixture {
         let listener = UnixListener::bind(dir.path().join("gterm-control.sock")).unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
         let count = connections.clone();
+        let resizes = Arc::new(Mutex::new(Vec::new()));
+        let resized = Arc::clone(&resizes);
         let hello_error = hello_error.map(str::to_owned);
         let task = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
                 let error = hello_error.clone();
+                let resized = Arc::clone(&resized);
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
                     let mut reader = BufReader::new(reader);
@@ -133,6 +139,7 @@ impl HostFixture {
                                 _ => {
                                     assert_eq!(request["control_token"], "fixture-token");
                                     json!({"ok": true, "protocol_version": protocol,
+                                        "frame_protocol_version": 7,
                                         "host_epoch": "epoch-E", "version": "fixture",
                                         "capabilities": ["terminal_theme"]})
                                 }
@@ -154,6 +161,17 @@ impl HostFixture {
                                         "dropped_bytes": 0, "total_bytes": 10}),
                                 }
                             }
+                            "resize" => {
+                                resized.lock().unwrap().push(json!([
+                                    request["host_terminal_id"],
+                                    request["rows"],
+                                    request["cols"]
+                                ]));
+                                match request["host_terminal_id"].as_str().unwrap() {
+                                    "gone" => json!({"ok": false, "error": "not_found"}),
+                                    _ => json!({"ok": true}),
+                                }
+                            }
                             method => panic!("lifecycle must not mutate host: {method}"),
                         };
                         reply["id"] = request["id"].clone();
@@ -170,6 +188,7 @@ impl HostFixture {
             dir,
             process,
             connections,
+            resizes,
             task,
         }
     }
@@ -234,6 +253,12 @@ async fn same_epoch_adopts_singleflight() {
     assert_eq!(first.pid, host.process.id());
     assert_eq!(first.epoch, "epoch-E");
     assert!(first.adopted);
+    let record = supervisor.record();
+    assert_eq!(record.last.as_ref(), Some(&first));
+    assert_eq!(record.frame_protocol_version, Some(7));
+    assert_eq!(record.capabilities, ["terminal_theme"]);
+    assert_eq!(record.spawned, 0);
+    assert_eq!(record.backoff, Duration::ZERO);
     assert_eq!(host.connections.load(Ordering::SeqCst), 1);
     assert_eq!(
         std::fs::read(host.dir.path().join("gterm-control.token")).unwrap(),
@@ -507,6 +532,30 @@ async fn attach_history_retries_a_busy_capture_and_is_empty_for_a_gone_terminal(
     let mut stale = hosted("pane");
     stale.host_epoch = Some("epoch-D".into());
     assert_eq!(attach.history(&stale, 500).await, Err(EffectUnavailable));
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn a_resize_reaches_only_the_host_incarnation_the_row_names() {
+    let host = HostFixture::new(None, 1, false).await;
+    let attach = HostAttach::new(host.options());
+    let mut stale = hosted("pane");
+    stale.host_epoch = Some("epoch-D".into());
+    let mut unhosted = hosted("pane");
+    unhosted.locator = None;
+    for row in [stale, unhosted] {
+        assert_eq!(attach.resize(&row, 30, 96).await, Err(EffectUnavailable));
+    }
+    assert!(host.resizes.lock().unwrap().is_empty());
+
+    assert_eq!(attach.resize(&hosted("pane"), 30, 96).await, Ok(()));
+    // A resize the host refuses is no success.
+    let gone = attach.resize(&hosted("gone"), 30, 96).await;
+    assert_eq!(gone, Err(EffectUnavailable));
+    assert_eq!(
+        *host.resizes.lock().unwrap(),
+        [json!(["pane", 30, 96]), json!(["gone", 30, 96])]
+    );
 }
 
 #[cfg(unix)]

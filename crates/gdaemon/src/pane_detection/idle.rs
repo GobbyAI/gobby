@@ -283,7 +283,7 @@ fn escapes(text: &str) -> Vec<Escape<'_>> {
 }
 
 /// The snapshot with every escape sequence removed, as Python's `plain_text`.
-fn plain_text(snapshot: &str) -> String {
+pub(crate) fn plain_text(snapshot: &str) -> String {
     let mut plain = String::with_capacity(snapshot.len());
     let mut position = 0;
     for escape in escapes(snapshot) {

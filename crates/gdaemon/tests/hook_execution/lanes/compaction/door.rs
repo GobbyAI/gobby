@@ -43,6 +43,8 @@ use crate::hook_execution::{
     allow, binding, codex_port, deny, hub_tool_call, run as run_door, session_text,
 };
 
+mod chat;
+
 /// Each CLI that sends a PreCompact, its hook name, and the trigger its own manual compact
 /// reports: Droid's reads `auto` (gingress adapters/droid.rs).
 const PRE: [(&str, &str, &str); 4] = [
@@ -269,7 +271,32 @@ fn a_post_compact_clears_the_usage_and_reports_one_boundary() -> Result<()> {
 }
 
 /// The production rule pass, over the hub's installed rules.
-struct Installed(Arc<dyn RuleDriver>);
+pub(in super::super) struct Installed(Arc<dyn RuleDriver>);
+
+pub(in super::super) fn installed_pass(hub: &Hub, config: ConfigEpoch) -> Result<Arc<Installed>> {
+    let passes = rule_pass(
+        Arc::clone(&hub.pool),
+        uuid(HUB)?,
+        PolicySeams {
+            hub_paths: None,
+            proxies: Arc::new(Unused),
+            observer_host: ObserverHost {
+                user_home: hub.home.clone(),
+                archive_dir: hub.home.join("synthetic-archive"),
+                transcript_permits: Arc::clone(hub.transcripts.permits()),
+                config: config_channel(config).1,
+                native_failures: Default::default(),
+            },
+            registrations: Arc::new(NativeToolsSlot::default()),
+            helpers: Arc::new(Unused),
+            runs: Arc::new(UnboundRunTermination::default()),
+            pending_tool_contexts: Arc::new(UnboundPendingContexts),
+            activation: Arc::new(UnboundActivation),
+            inline_tools: NativeToolsSlot::default(),
+        },
+    );
+    Ok(Arc::new(Installed(passes.hook.driver)))
+}
 
 impl RuleDriver for Installed {
     fn evaluate<'a>(
@@ -346,32 +373,12 @@ fn the_next_observed_tool_call_after_a_post_compact_shows_no_pressure_and_no_blo
                  '[\"default\"]'::jsonb)",
         &[&rule.to_string()],
     )?;
-    let passes = rule_pass(
-        Arc::clone(&hub.pool),
-        uuid(HUB)?,
-        PolicySeams {
-            hub_paths: None,
-            proxies: Arc::new(Unused),
-            observer_host: ObserverHost {
-                user_home: hub.home.clone(),
-                archive_dir: hub.home.join("synthetic-archive"),
-                transcript_permits: Arc::clone(hub.transcripts.permits()),
-                config: config_channel(ConfigEpoch::unpublished()).1,
-                native_failures: Default::default(),
-            },
-            registrations: Arc::new(NativeToolsSlot::default()),
-            helpers: Arc::new(Unused),
-            runs: Arc::new(UnboundRunTermination::default()),
-            pending_tool_contexts: Arc::new(UnboundPendingContexts),
-            activation: Arc::new(UnboundActivation),
-            inline_tools: NativeToolsSlot::default(),
-        },
-    );
+    let pass = installed_pass(&hub, ConfigEpoch::unpublished())?;
     let built: Built = Arc::default();
     let parts = Parts {
         codex: Some(codex_port(&built)),
         lanes: Some(Arc::new(Doubles(Arc::clone(&base.calls)))),
-        ..Parts::with(&Arc::new(Installed(passes.hook.driver)))
+        ..Parts::with(&pass)
     };
     let seat = Door {
         door: binding(&hub, parts),
@@ -736,10 +743,20 @@ impl LaneOverrides for HandoffOnly {
 /// A composer worker that cannot record the submit must not keep the seat from its continuation.
 /// The production composer logs its own failure and answers `Ok`. RED: the seat stays
 /// `interrupted`, with no submit tried.
+///
+/// Without a worker a submit waits for one outside the hook. A limit under a nanosecond leaves
+/// no wait, so this submit fails within the hook.
 #[test]
 fn a_failed_submit_still_hands_the_seat_off() -> Result<()> {
     let door = Door::adjusted("codex", allow, |parts, _, calls| {
         parts.lanes = Some(Arc::new(HandoffOnly(Arc::clone(calls))));
+        parts.config = ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(Map::from_iter([(
+                "hooks.composer_submit_wait_seconds".to_owned(),
+                json!(1e-12),
+            )])),
+        };
     })?;
     assert_eq!(
         compact_with_warnings(&door, "Turn composer op failed")?,

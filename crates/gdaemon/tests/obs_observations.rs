@@ -1,10 +1,14 @@
 use chrono::{DateTime, TimeDelta, Utc};
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_obs::maintenance;
-use gobby_obs::observations::{self, ObservationInput, ObservationRow, RedactedSample};
+use gobby_obs::observations::{
+    self, ObservationError, ObservationInput, ObservationRow, RedactedSample,
+};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
 use crate::fixture_database::ready_database;
+use crate::obs_periodic::lease_writer;
 
 const SESSION: &str = "aaaaaaaa-0000-4000-8000-000000000111";
 const SAMPLE_HASH: &str = "625a3c745152137176cf8f0758657880d1121f974b15808738c2c2bfc443d327";
@@ -20,16 +24,18 @@ fn observation_store_matches_python() {
         .build()
         .expect("isolated runtime");
     runtime.block_on(async {
-        let (mut client, connection) = tokio_postgres::connect(database.url(), NoTls)
+        let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
             .await
             .expect("connect isolated database");
         let connection = tokio::spawn(connection);
         list_projection(&client, now).await;
         sample_contract();
-        occurrence_contract(&mut client, now).await;
-        retry_and_atomicity(&mut client, now).await;
-        retention_grace(&mut client, now).await;
+        let pool = lease_writer(&client, database.url()).await;
+        occurrence_contract(&pool, &client, now).await;
+        retry_and_atomicity(&pool, &client, now).await;
+        retention_grace(&pool, &client, now).await;
         assert_stored_samples_are_private(&client).await;
+        drop(pool);
         drop(client);
         connection
             .await
@@ -202,11 +208,11 @@ fn sample_contract() {
     assert_eq!(list.redacted()["items"][8], "... 2 more items");
 }
 
-async fn occurrence_contract(client: &mut Client, now: DateTime<Utc>) {
+async fn occurrence_contract(pool: &Pool, client: &Client, now: DateTime<Utc>) {
     let raw = raw_sample();
     let first = observation("occurrence", "ref-1", Some(SESSION), &raw);
     assert!(
-        observations::record(client, now, &first)
+        observations::record(pool, now, &first)
             .await
             .expect("record first occurrence")
     );
@@ -232,7 +238,7 @@ async fn occurrence_contract(client: &mut Client, now: DateTime<Utc>) {
     let boundary = now + TimeDelta::hours(1);
     for instant in [now + TimeDelta::seconds(1), boundary] {
         assert!(
-            !observations::record(client, instant, &repeat)
+            !observations::record(pool, instant, &repeat)
                 .await
                 .expect("dedup")
         );
@@ -243,7 +249,7 @@ async fn occurrence_contract(client: &mut Client, now: DateTime<Utc>) {
     }
     let refreshed = boundary + TimeDelta::seconds(1);
     assert!(
-        !observations::record(client, refreshed, &repeat)
+        !observations::record(pool, refreshed, &repeat)
             .await
             .expect("refresh duplicate")
     );
@@ -273,19 +279,19 @@ async fn occurrence_contract(client: &mut Client, now: DateTime<Utc>) {
         observation("missing", "", None, &raw),
     ];
     assert_eq!(
-        observations::record_many(client, refreshed, &batch)
+        observations::record_many(pool, refreshed, &batch)
             .await
             .expect("dedup mixed batch"),
         2
     );
     assert_eq!(
-        observations::record_many(client, refreshed, &batch)
+        observations::record_many(pool, refreshed, &batch)
             .await
             .expect("retry batch"),
         0
     );
     assert!(
-        !observations::record(client, refreshed, &batch[5])
+        !observations::record(pool, refreshed, &batch[5])
             .await
             .expect("missing source ref")
     );
@@ -325,7 +331,7 @@ async fn occurrence_contract(client: &mut Client, now: DateTime<Utc>) {
     let changed_shape = json!({"different": 1});
     let different = observation("occurrence", "ref-2", None, &changed_shape);
     assert!(
-        observations::record(client, refreshed, &different)
+        observations::record(pool, refreshed, &different)
             .await
             .expect("changed shape is novel")
     );
@@ -343,7 +349,7 @@ async fn occurrence_contract(client: &mut Client, now: DateTime<Utc>) {
     let same_shape = observation("occurrence", "ref-1", Some(SESSION), &changed_value);
     let batch_refresh = refreshed + TimeDelta::hours(1) + TimeDelta::seconds(1);
     assert_eq!(
-        observations::record_many(client, batch_refresh, &[same_shape])
+        observations::record_many(pool, batch_refresh, &[same_shape])
             .await
             .expect("batch refresh keeps shape identity"),
         0
@@ -356,7 +362,7 @@ async fn occurrence_contract(client: &mut Client, now: DateTime<Utc>) {
     let mut separate = observation("occurrence", "ref-1", Some(SESSION), &raw);
     separate.server_name = "another-server".into();
     assert!(
-        observations::record(client, batch_refresh, &separate)
+        observations::record(pool, batch_refresh, &separate)
             .await
             .expect("separate aggregate key")
     );
@@ -370,11 +376,14 @@ async fn occurrence_contract(client: &mut Client, now: DateTime<Utc>) {
     );
 }
 
-async fn retry_and_atomicity(client: &mut Client, now: DateTime<Utc>) {
+async fn retry_and_atomicity(pool: &Pool, client: &Client, now: DateTime<Utc>) {
     let raw = raw_sample();
     client.batch_execute("ALTER TABLE unmodeled_observations ADD CONSTRAINT reject_fixture CHECK (name <> 'reject-fixture')").await.expect("fault injection");
     let rejected = observation("reject-fixture", "one", None, &raw);
-    assert!(observations::record(client, now, &rejected).await.is_err());
+    assert!(matches!(
+        observations::record(pool, now, &rejected).await,
+        Err(ObservationError::Database(TransactionError::Server(_)))
+    ));
     assert_eq!(
         count(
             client,
@@ -384,11 +393,10 @@ async fn retry_and_atomicity(client: &mut Client, now: DateTime<Utc>) {
         0
     );
     let batch = [observation("batch-valid", "two", None, &raw), rejected];
-    assert!(
-        observations::record_many(client, now, &batch)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        observations::record_many(pool, now, &batch).await,
+        Err(ObservationError::Database(TransactionError::Server(_)))
+    ));
     assert_eq!(count(client, "SELECT count(*) FROM unmodeled_observation_events WHERE name IN ('batch-valid', 'reject-fixture')").await, 0);
     assert_eq!(count(client, "SELECT count(*) FROM unmodeled_observations WHERE name IN ('batch-valid', 'reject-fixture')").await, 0);
     client
@@ -396,13 +404,13 @@ async fn retry_and_atomicity(client: &mut Client, now: DateTime<Utc>) {
         .await
         .expect("remove fault");
     assert_eq!(
-        observations::record_many(client, now, &batch)
+        observations::record_many(pool, now, &batch)
             .await
             .expect("retry succeeds"),
         2
     );
     assert_eq!(
-        observations::record_many(client, now, &batch)
+        observations::record_many(pool, now, &batch)
             .await
             .expect("retry dedup"),
         0
@@ -410,24 +418,24 @@ async fn retry_and_atomicity(client: &mut Client, now: DateTime<Utc>) {
     assert_eq!(count(client, "SELECT sum(count)::bigint FROM unmodeled_observations WHERE name IN ('batch-valid', 'reject-fixture')").await, 2);
 }
 
-async fn retention_grace(client: &mut Client, now: DateTime<Utc>) {
+async fn retention_grace(pool: &Pool, client: &Client, now: DateTime<Utc>) {
     let raw = raw_sample();
     let expired = now - TimeDelta::days(30) - TimeDelta::hours(1) - TimeDelta::seconds(1);
     let boundary = expired + TimeDelta::seconds(1);
     let first = observation("retention", "old", None, &raw);
     let second = observation("retention", "boundary", None, &raw);
     assert!(
-        observations::record(client, expired, &first)
+        observations::record(pool, expired, &first)
             .await
             .expect("old occurrence")
     );
     assert!(
-        observations::record(client, boundary, &second)
+        observations::record(pool, boundary, &second)
             .await
             .expect("boundary occurrence")
     );
     assert_eq!(
-        maintenance::cleanup_observations(client, now, 30)
+        maintenance::cleanup_observations(pool, now, 30)
             .await
             .expect("prune with grace"),
         1

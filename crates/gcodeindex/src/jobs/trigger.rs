@@ -31,9 +31,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use gobby_code::node::hub::job_trigger::TriggerError;
-use gobby_code::node::hub::job_trigger::{batch_path, log_line, log_root, overlay_project_id};
-
-use super::child::redact;
+use gobby_code::node::hub::job_trigger::{batch_path, log_root, overlay_project_id};
 
 #[cfg(windows)]
 #[path = "trigger/windows.rs"]
@@ -170,6 +168,9 @@ impl RootState {
 #[derive(Debug, Default)]
 pub struct EditTrigger {
     roots: Mutex<BTreeMap<PathBuf, RootState>>,
+    pub(super) slot: super::JobSlot,
+    pub(super) changed: tokio::sync::Notify,
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl EditTrigger {
@@ -207,6 +208,7 @@ impl EditTrigger {
             state.clear_backoff();
         }
         state.pending.insert(file);
+        self.changed.notify_one();
     }
 
     /// Whether a tick at `now` would start a batch.
@@ -218,17 +220,24 @@ impl EditTrigger {
     /// flight, no suspension and its retry time passed. With `enabled` false it drops every
     /// pending file and starts nothing.
     pub fn tick_at(&self, now: Instant, enabled: bool, start: impl FnMut(Batch)) {
+        self.ready_batches(now, enabled, usize::MAX)
+            .into_iter()
+            .for_each(start);
+    }
+
+    fn ready_batches(&self, now: Instant, enabled: bool, limit: usize) -> Vec<Batch> {
         let mut roots = self.roots();
         if !enabled {
             roots.retain(|_, state| state.running);
             for state in roots.values_mut() {
                 state.pending.clear();
             }
-            return;
+            return Vec::new();
         }
-        let batches: Vec<Batch> = roots
+        roots
             .iter_mut()
             .filter(|(_, state)| state.ready(now))
+            .take(limit)
             .map(|(root, state)| {
                 state.running = true;
                 state.retry_at = None;
@@ -237,17 +246,14 @@ impl EditTrigger {
                     files: std::mem::take(&mut state.pending).into_iter().collect(),
                 }
             })
-            .collect();
-        // `start` may finish a batch at once, which takes the lock.
-        drop(roots);
-        batches.into_iter().for_each(start);
+            .collect()
     }
 
     /// Applies a started batch's outcome at `now` and clears the root's in-flight flag.
     pub fn finish_at(&self, now: Instant, batch: Batch, result: RunResult) {
         let Batch { root, files } = batch;
         if let Err(error) = &result {
-            log::warn!("{}", batch_warning(&root, error));
+            tracing::warn!("{}", batch_warning(error));
         }
         let mut roots = self.roots();
         let state = roots.entry(root.clone()).or_default();
@@ -278,32 +284,78 @@ impl EditTrigger {
     {
         let mut threads = Vec::new();
         self.tick_at(Instant::now(), enabled, |batch| {
-            let in_flight = InFlight {
-                trigger: Arc::clone(self),
-                batch: Some(batch),
-            };
             let run = Arc::clone(&run);
-            let spawned = std::thread::Builder::new()
-                .name(RUN_THREAD.to_owned())
-                .spawn(move || in_flight.run(&*run));
-            match spawned {
-                Ok(thread) => threads.push(thread),
-                // The closure is dropped with its batch, which finishes it as failed.
-                Err(error) => log::warn!("Code index edit thread could not start: {error}"),
+            if let Some(thread) = self.spawn(batch, move |batch| run(batch)) {
+                threads.push(thread);
             }
         });
         threads
     }
+
+    fn spawn(
+        self: &Arc<Self>,
+        batch: Batch,
+        run: impl Fn(&Batch) -> RunResult + Send + 'static,
+    ) -> Option<JoinHandle<()>> {
+        let in_flight = InFlight {
+            trigger: Arc::clone(self),
+            batch: Some(batch),
+        };
+        let trigger = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name(RUN_THREAD.to_owned())
+            .spawn(move || {
+                in_flight.run(&run);
+                trigger.changed.notify_one();
+            });
+        // A refused spawn drops the batch and requeues its files.
+        spawned
+            .map_err(|error| {
+                tracing::warn!("Code index edit thread could not start: {}", error.kind())
+            })
+            .ok()
+    }
+
+    /// Each native start has its own settings and lease admission. Keep the
+    /// handles in the shared trigger even if the driver drops its future.
+    pub(super) fn start_one(
+        self: &Arc<Self>,
+        enabled: bool,
+        run: impl Fn(&Batch) -> RunResult + Send + 'static,
+    ) -> bool {
+        let Some(batch) = self.ready_batches(Instant::now(), enabled, 1).pop() else {
+            return false;
+        };
+        let Some(thread) = self.spawn(batch, run) else {
+            return false;
+        };
+        self.workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(thread);
+        true
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut index = 0;
+        while index < workers.len() {
+            if workers[index].is_finished() {
+                let _ = workers.swap_remove(index).join();
+            } else {
+                index += 1;
+            }
+        }
+        !workers.is_empty()
+    }
 }
 
-/// The warning a batch at `root` that indexed nothing logs: one line of bounded length,
-/// without credentials. The error is redacted whole and only then cut.
-pub(super) fn batch_warning(root: &Path, error: &TriggerError) -> String {
-    format!(
-        "Code index edit batch at {}: {}",
-        log_root(root),
-        log_line(&redact(&error.to_string()))
-    )
+/// The warning names the failure class without exposing checkout input or error details.
+pub(super) fn batch_warning(error: &TriggerError) -> &'static str {
+    match error {
+        TriggerError::Checkout(_) => "Code index edit batch failed: checkout unavailable",
+        TriggerError::Failed(_) => "Code index edit batch failed: indexing failed",
+    }
 }
 
 /// A started batch. Dropped without an outcome, by a panic or a thread that never started,

@@ -1,22 +1,35 @@
 //! Dormant verified text submission through the terminal write coordinator.
 
-use std::{sync::Arc, time::Duration};
+use std::{ops::ControlFlow, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use uuid::Uuid;
 
 use super::{
-    BoxFuture, Coordinator, Delivery, Kind, Origin, Refusal, Runtime, Stage, Step, Terminal,
-    UNRESOLVED_MAX_SERIALIZED_BYTES, WriteFailure, ascii_json_len, fingerprint, repository,
+    AdmittedWrite, BoxFuture, Coordinator, Delivery, Kind, Origin, Outcome, PromptIdentity,
+    Refusal, RowCheck, Runtime, Stage, Step, Terminal, UNRESOLVED_MAX_SERIALIZED_BYTES,
+    WriteFailure, WriteRequest, ascii_json_len, fingerprint, held::DeliveryMode, repository,
 };
-use crate::write_api::ActionHold;
+use crate::write_api::{ActionHold, MAX_PASTE_BYTES};
+
+mod launch_latch;
+
+pub use launch_latch::{
+    LaunchPromptMarker, clear_launch_reservation_in, has_pending_launch_prompt,
+    launch_prompt_digest, launch_prompt_marker, reserve_launch_prompt_in, sanitize_launch_prompt,
+};
+pub(super) use launch_latch::{
+    is_launch_latch, lock_prompt_phase, refuse_pending_launch, resolve_ordinary_write,
+};
 
 const ENTER_GAP: Duration = Duration::from_millis(1_500);
 const VERIFY_WINDOW: Duration = Duration::from_secs(2);
 const VERIFY_POLL: Duration = Duration::from_millis(100);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const TEXT_DELIVERED: &str = "verified_submit_text_delivered";
+const LAUNCH_PASTE_DELIVERED: &str = "verified_submit_launch_paste_delivered";
+const LAUNCH_ENTER_DELIVERED: &str = "verified_submit_launch_enter_delivered";
 const MAX_DRAIN_CHARACTERS: usize = 4_096;
 
 /// A text submission for a terminal the caller has already authorized.
@@ -46,11 +59,19 @@ pub enum VerifiedWrite {
     Enter,
     ResumeEnter,
     Drain,
+    Control,
 }
 
 pub enum ComposerKey {
     Enter,
     EraseLeft(usize),
+    KillLeft,
+    KillRight,
+    Backspace,
+    Delete,
+    InterruptEscape,
+    InterruptCtrlC,
+    ConfirmCompact,
 }
 
 /// Recheck authority and composer provenance at the point of a guarded write.
@@ -65,6 +86,23 @@ pub trait VerifiedWriteGuard: Send + Sync {
 
     /// Observe an admitted dispatch immediately before invoking the writer.
     fn before_dispatch(&self, _write: VerifiedWrite) {}
+
+    /// Dispatch an admitted effect. Owners may fence it across the runtime call.
+    /// `None` proves the runtime was never invoked.
+    fn dispatch_guarded<'a>(
+        &'a self,
+        runtime: &'a dyn Runtime,
+        terminal: &'a Terminal,
+        step: &'a Step,
+    ) -> BoxFuture<'a, Option<Result<Delivery, WriteFailure>>> {
+        Box::pin(async move {
+            Some(
+                runtime
+                    .write_with_composer(terminal, step, self.composer_ledger())
+                    .await,
+            )
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -100,6 +138,27 @@ impl CoordinatorRef<'_> {
 }
 
 impl Coordinator {
+    pub async fn clear_launch_prompt_on_exit_in(
+        tx: &gobby_core::postgres_pool::Transaction<'_>,
+        id: Uuid,
+        generation: i32,
+    ) -> Result<(), Refusal> {
+        let Some(mut row) = repository::get_for_update(tx, id).await? else {
+            return Ok(());
+        };
+        if row.state == repository::State::Exited
+            && row.attempt_generation == generation
+            && let Some(writes) = row.unresolved_writes.as_object_mut()
+        {
+            let prior = writes.len();
+            writes.retain(|_, entry| !is_launch_latch(entry));
+            if writes.len() != prior {
+                repository::set_unresolved_writes(tx, id, &row.unresolved_writes).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Acquire the verified submit lease under a hold from the same write route.
     pub async fn lock_verified_submit_under_hold<'a>(
         &'a self,
@@ -163,6 +222,7 @@ impl VerifiedSubmitLease<'_> {
         step: Step,
         write: VerifiedWrite,
         guard: Option<(&dyn VerifiedWriteGuard, &Terminal)>,
+        private_prompt: bool,
     ) -> Option<Result<Delivery, WriteFailure>> {
         if let Some(hold) = self.action_hold {
             hold.validate_write(terminal).await.ok()?;
@@ -172,32 +232,57 @@ impl VerifiedSubmitLease<'_> {
         {
             return None;
         }
-        let composer = guard.and_then(|(guard, _)| guard.composer_ledger());
-        let Some(hold) = self.action_hold else {
-            if let Some((guard, _)) = guard
-                && !matches!(write, VerifiedWrite::Paste)
-            {
-                guard.before_dispatch(write);
-            }
-            return Some(runtime.write_with_composer(terminal, &step, composer).await);
+        if let Err(failure) = self.coordinator.get().check_authority(Stage::None) {
+            return Some(Err(failure));
+        }
+        let composer = if private_prompt {
+            None
+        } else {
+            guard.and_then(|(guard, _)| guard.composer_ledger())
         };
-        let admitted = hold.begin_verified().ok()?;
-        if let Some((guard, _)) = guard {
+        let admitted = match self.action_hold {
+            Some(hold) => Some(hold.begin_verified().ok()?),
+            None => None,
+        };
+        if let Some((guard, _)) = guard
+            && (admitted.is_some() || !matches!(write, VerifiedWrite::Paste))
+        {
             guard.before_dispatch(write);
+        }
+        let shared_receipt =
+            matches!(self.coordinator, CoordinatorRef::Shared(_)) && composer.is_some();
+        if admitted.is_none() && !shared_receipt {
+            if private_prompt {
+                return Some(runtime.write_with_composer(terminal, &step, None).await);
+            }
+            return match guard {
+                Some((guard, _)) => {
+                    guard
+                        .dispatch_guarded(runtime.as_ref(), terminal, &step)
+                        .await
+                }
+                None => Some(runtime.write_with_composer(terminal, &step, None).await),
+            };
         }
         let runtime = Arc::clone(runtime);
         let terminal = terminal.clone();
         let lock = Arc::clone(&self.lock);
         // Once admitted, the write owns both the gate effect and the terminal
         // mutex until the runtime returns, even if the submitter goes away.
-        let task = hold.runtime().spawn(async move {
+        let write = async move {
             let _lock = lock;
             let result = runtime
                 .write_with_composer(&terminal, &step, composer)
                 .await;
-            admitted.finish();
+            if let Some(admitted) = admitted {
+                admitted.finish();
+            }
             result
-        });
+        };
+        let task = match self.action_hold {
+            Some(hold) => hold.runtime().spawn(write),
+            None => tokio::spawn(write),
+        };
         Some(task.await.unwrap_or_else(|error| {
             Ok(Delivery::Uncertain {
                 detail: format!("verified write task ended: {error}"),
@@ -212,6 +297,28 @@ impl VerifiedSubmitLease<'_> {
         probe: &dyn ComposerProbe,
         guard: Option<&dyn VerifiedWriteGuard>,
     ) -> Result<VerifiedSubmitOutcome, Refusal> {
+        self.submit_sequence(request, probe, guard, false).await
+    }
+
+    /// Send one launch paste and Enter. `Verified` acknowledges both physical writes.
+    /// The latch stays in place until the authenticated submit receipt or terminal exit.
+    pub async fn submit_launch_prompt(
+        &self,
+        request: VerifiedSubmitRequest,
+        probe: &dyn ComposerProbe,
+        guard: &dyn VerifiedWriteGuard,
+    ) -> Result<VerifiedSubmitOutcome, Refusal> {
+        self.submit_sequence(request, probe, Some(guard), true)
+            .await
+    }
+
+    async fn submit_sequence(
+        &self,
+        mut request: VerifiedSubmitRequest,
+        probe: &dyn ComposerProbe,
+        guard: Option<&dyn VerifiedWriteGuard>,
+        launch: bool,
+    ) -> Result<VerifiedSubmitOutcome, Refusal> {
         let id = self.terminal_id;
         if request.terminal_id != id {
             return Err(Refusal::IdempotencyConflict);
@@ -219,19 +326,43 @@ impl VerifiedSubmitLease<'_> {
         let key = request.action_key.as_str();
         let coordinator = self.coordinator.get();
         let terminal = coordinator.require(id).await?;
+        if launch {
+            if launch_prompt_marker(&terminal, key) != Some(LaunchPromptMarker::Reserved) {
+                return Ok(VerifiedSubmitOutcome::Unverified);
+            }
+        } else {
+            refuse_pending_launch(&terminal, Origin::Daemon)?;
+        }
         if guard.is_some()
             && terminal
                 .unresolved_writes
                 .get(composer_key_action(key))
                 .is_some()
         {
-            return Ok(VerifiedSubmitOutcome::ComposerUnknown);
+            return Ok(if launch {
+                VerifiedSubmitOutcome::Unverified
+            } else {
+                VerifiedSubmitOutcome::ComposerUnknown
+            });
         }
-        let digest = fingerprint(
-            &json!(["verified-submit", request.idempotency_key, request.text]).to_string(),
-        );
+        let delivered_marker = if launch {
+            LAUNCH_PASTE_DELIVERED
+        } else {
+            TEXT_DELIVERED
+        };
+        let digest = if launch {
+            sanitize_launch_prompt(&mut request.text);
+            if request.text.is_empty() || request.text.len() > MAX_PASTE_BYTES {
+                return Ok(VerifiedSubmitOutcome::ComposerUnknown);
+            }
+            launch_prompt_digest(&request.text)
+        } else {
+            fingerprint(
+                &json!(["verified-submit", request.idempotency_key, request.text]).to_string(),
+            )
+        };
         let target = coordinator.verified_submit_target(&terminal);
-        let held = if let Some(entry) = terminal.unresolved_writes.get(key) {
+        let held = if let Some(entry) = terminal.unresolved_writes.get(key).filter(|_| !launch) {
             if entry.get("payload_fingerprint").and_then(Value::as_str) != Some(digest.as_str()) {
                 return Err(Refusal::IdempotencyConflict);
             }
@@ -255,7 +386,7 @@ impl VerifiedSubmitLease<'_> {
                 ComposerState::Unreadable => return Ok(VerifiedSubmitOutcome::ComposerUnknown),
             }
             let text = Step {
-                kind: Kind::Text,
+                kind: if launch { Kind::Paste } else { Kind::Text },
                 // The guarded path submits only through its separately admitted Enter.
                 payload: if guard.is_some() {
                     request.text.clone()
@@ -264,8 +395,21 @@ impl VerifiedSubmitLease<'_> {
                 },
                 submit: false,
             };
+            if launch
+                && let Some(guard) = guard
+                && !guard.allows(&terminal, VerifiedWrite::Paste).await
+            {
+                return Ok(VerifiedSubmitOutcome::ComposerUnknown);
+            }
             coordinator
-                .persist(id, key, Origin::Daemon, Some(&digest))
+                .persist(
+                    id,
+                    key,
+                    Origin::Daemon,
+                    Some(&digest),
+                    None,
+                    launch.then_some(&target),
+                )
                 .await?;
             match self
                 .dispatch(
@@ -274,22 +418,29 @@ impl VerifiedSubmitLease<'_> {
                     text,
                     VerifiedWrite::Paste,
                     guard.map(|guard| (guard, &terminal)),
+                    launch,
                 )
                 .await
             {
                 None => {
+                    if launch {
+                        return Ok(VerifiedSubmitOutcome::Unverified);
+                    }
                     coordinator.clear(id, key).await?;
                     return Ok(VerifiedSubmitOutcome::ComposerUnknown);
                 }
                 Some(Ok(Delivery::Delivered)) => {}
                 Some(Err(failure)) if failure.stage == Stage::None => {
+                    if launch {
+                        return Ok(VerifiedSubmitOutcome::Unverified);
+                    }
                     coordinator.clear(id, key).await?;
                     return Err(Refusal::Write(failure));
                 }
                 _ => return Ok(VerifiedSubmitOutcome::Unverified),
             }
             if !coordinator
-                .remember_verified_submit_delivery(id, key, &digest, &target)
+                .remember_verified_submit_delivery(id, key, &digest, &target, delivered_marker)
                 .await?
             {
                 return Ok(VerifiedSubmitOutcome::Unverified);
@@ -304,7 +455,7 @@ impl VerifiedSubmitLease<'_> {
             || !current
                 .unresolved_writes
                 .get(key)
-                .is_some_and(|entry| allows_enter(entry, &digest, &target))
+                .is_some_and(|entry| has_delivery(entry, &digest, &target, delivered_marker))
         {
             return Ok(VerifiedSubmitOutcome::Unverified);
         }
@@ -320,11 +471,28 @@ impl VerifiedSubmitLease<'_> {
                 enter,
                 VerifiedWrite::Enter,
                 guard.map(|guard| (guard, &current)),
+                launch,
             )
             .await,
             Some(Ok(Delivery::Delivered))
         ) {
             return Ok(VerifiedSubmitOutcome::Unverified);
+        }
+        if launch {
+            let delivered = coordinator
+                .remember_verified_submit_delivery(
+                    id,
+                    key,
+                    &digest,
+                    &target,
+                    LAUNCH_ENTER_DELIVERED,
+                )
+                .await?;
+            return Ok(if delivered {
+                VerifiedSubmitOutcome::Verified
+            } else {
+                VerifiedSubmitOutcome::Unverified
+            });
         }
         if matches!(final_composer(probe, &terminal).await, ComposerState::Empty) {
             coordinator.clear(id, key).await?;
@@ -335,7 +503,32 @@ impl VerifiedSubmitLease<'_> {
 }
 
 impl Coordinator {
-    fn verified_submit_target(&self, terminal: &Terminal) -> String {
+    /// Settle a launch only after its authenticated hook supplied the matching digest.
+    pub async fn confirm_launch_prompt_in(
+        &self,
+        tx: &gobby_core::postgres_pool::Transaction<'_>,
+        id: Uuid,
+        key: &str,
+        prompt_digest: &str,
+    ) -> Result<bool, Refusal> {
+        let Some(mut terminal) = repository::get_for_update(tx, id).await? else {
+            return Ok(false);
+        };
+        let target = self.verified_submit_target(&terminal);
+        let Some(writes) = terminal.unresolved_writes.as_object_mut() else {
+            return Ok(false);
+        };
+        if !writes.get(key).is_some_and(|entry| {
+            has_delivery(entry, prompt_digest, &target, LAUNCH_ENTER_DELIVERED)
+        }) {
+            return Ok(false);
+        }
+        writes.remove(key);
+        repository::set_unresolved_writes(tx, id, &terminal.unresolved_writes).await?;
+        Ok(true)
+    }
+
+    pub(super) fn verified_submit_target(&self, terminal: &Terminal) -> String {
         fingerprint(
             &json!([
                 self.leases.epoch().to_string(),
@@ -355,6 +548,7 @@ impl Coordinator {
         key: &str,
         digest: &str,
         target: &str,
+        delivered_marker: &str,
     ) -> Result<bool, Refusal> {
         // Mark the existing latch only after the text acknowledgement. A crash
         // or ambiguous write before this point leaves the key non-resumable.
@@ -376,7 +570,7 @@ impl Coordinator {
                 if entry.get("payload_fingerprint").and_then(Value::as_str) != Some(digest) {
                     return Ok(false);
                 }
-                entry.insert(TEXT_DELIVERED.into(), target.into());
+                entry.insert(delivered_marker.into(), target.into());
                 if ascii_json_len(&current.unresolved_writes.to_string())
                     > UNRESOLVED_MAX_SERIALIZED_BYTES
                 {
@@ -390,10 +584,71 @@ impl Coordinator {
 }
 
 impl VerifiedSubmitLease<'_> {
+    /// Use the same write latch and coordinator serialization as an ordinary write,
+    /// keeping the caller's bound dispatch guard through the actual delivery.
+    pub async fn write_guarded(
+        &self,
+        request: WriteRequest,
+        guard: &dyn VerifiedWriteGuard,
+    ) -> Result<Outcome, Refusal> {
+        if self.action_hold.is_some() || request.terminal_id != self.terminal_id {
+            return Err(Refusal::RetiredToken);
+        }
+        let coordinator = self.coordinator.get();
+        match coordinator.admit(&self.lock, request, None).await? {
+            ControlFlow::Continue(admitted) => {
+                coordinator
+                    .deliver(&self.lock, admitted, DeliveryMode::Guarded(guard))
+                    .await
+            }
+            ControlFlow::Break(outcome) => Ok(outcome),
+        }
+    }
+
+    /// Store the latch of one write to this terminal under the held lock, only while its row
+    /// is `same`. Nothing is typed until [`Self::deliver`].
+    pub async fn admit(
+        &self,
+        request: WriteRequest,
+        same: RowCheck<'_>,
+    ) -> Result<ControlFlow<Outcome, AdmittedWrite>, Refusal> {
+        let request = WriteRequest {
+            terminal_id: self.terminal_id,
+            ..request
+        };
+        self.coordinator
+            .get()
+            .admit(&self.lock, request, Some(same))
+            .await
+    }
+
+    /// Type an admitted write under the same lock.
+    pub async fn deliver(
+        &self,
+        admitted: AdmittedWrite,
+        prompt: Option<&PromptIdentity>,
+    ) -> Result<Outcome, Refusal> {
+        let mode = prompt.map_or(DeliveryMode::Ordinary, DeliveryMode::Prompt);
+        self.coordinator
+            .get()
+            .deliver(&self.lock, admitted, mode)
+            .await
+    }
+
     /// Read a bounded fresh composer observation under the existing lease.
     pub async fn probe(&self, probe: &dyn ComposerProbe) -> Result<ComposerState, Refusal> {
         let terminal = self.coordinator.get().require(self.terminal_id).await?;
+        refuse_pending_launch(&terminal, Origin::Daemon)?;
         Ok(read_composer(probe, &terminal).await)
+    }
+
+    /// Observe the post-key composer through the full redraw window.
+    pub async fn settled_composer(
+        &self,
+        probe: &dyn ComposerProbe,
+    ) -> Result<ComposerState, Refusal> {
+        let terminal = self.coordinator.get().require(self.terminal_id).await?;
+        Ok(final_composer(probe, &terminal).await)
     }
 
     /// Send one guarded Enter or a bounded drain on this lease. Hold an
@@ -414,10 +669,18 @@ impl VerifiedSubmitLease<'_> {
                 (VerifiedWrite::Drain, Kind::Input, "\x7f".repeat(count))
             }
             ComposerKey::EraseLeft(_) => return Ok(None),
+            ComposerKey::KillLeft => (VerifiedWrite::Drain, Kind::Key, "ctrl_u".into()),
+            ComposerKey::KillRight => (VerifiedWrite::Drain, Kind::Key, "ctrl_k".into()),
+            ComposerKey::Backspace => (VerifiedWrite::Drain, Kind::Key, "backspace".into()),
+            ComposerKey::Delete => (VerifiedWrite::Drain, Kind::Key, "delete".into()),
+            ComposerKey::InterruptEscape => (VerifiedWrite::Control, Kind::Key, "escape".into()),
+            ComposerKey::InterruptCtrlC => (VerifiedWrite::Control, Kind::Key, "ctrl_c".into()),
+            ComposerKey::ConfirmCompact => (VerifiedWrite::Control, Kind::Key, "enter".into()),
         };
         let coordinator = self.coordinator.get();
         let id = self.terminal_id;
         let terminal = coordinator.require(id).await?;
+        refuse_pending_launch(&terminal, Origin::Daemon)?;
         let action = composer_key_action(&request.action_key);
         let target = coordinator.verified_submit_target(&terminal);
         let key_digest = fingerprint(
@@ -457,7 +720,7 @@ impl VerifiedSubmitLease<'_> {
         let runtime = coordinator.runtime_for(&terminal)?;
         if !resuming {
             coordinator
-                .persist(id, &action, Origin::Daemon, Some(&key_digest))
+                .persist(id, &action, Origin::Daemon, Some(&key_digest), None, None)
                 .await?;
         }
         let step = Step {
@@ -466,7 +729,14 @@ impl VerifiedSubmitLease<'_> {
             submit: false,
         };
         match self
-            .dispatch(runtime, &terminal, step, write, Some((guard, &terminal)))
+            .dispatch(
+                runtime,
+                &terminal,
+                step,
+                write,
+                Some((guard, &terminal)),
+                false,
+            )
             .await
         {
             None => {
@@ -493,6 +763,141 @@ impl VerifiedSubmitLease<'_> {
             }
         }
     }
+
+    /// Erase a composer under an initial continuation's verified write lease.
+    /// Keep the recovery record when the delivery of any erase key is uncertain.
+    pub async fn wipe_composer(
+        &self,
+        request: &VerifiedSubmitRequest,
+        probe: &dyn ComposerProbe,
+        guard: &dyn VerifiedWriteGuard,
+        proof_window: Duration,
+        proof_poll: Duration,
+    ) -> Result<bool, Refusal> {
+        if request.terminal_id != self.terminal_id {
+            return Err(Refusal::IdempotencyConflict);
+        }
+        let coordinator = self.coordinator.get();
+        let id = self.terminal_id;
+        let terminal = coordinator.require(id).await?;
+        refuse_pending_launch(&terminal, Origin::Daemon)?;
+        let action = composer_key_action(&request.action_key);
+        if terminal.unresolved_writes.get(&action).is_some() {
+            return Ok(false);
+        }
+        let target = coordinator.verified_submit_target(&terminal);
+        let pending_text = terminal.unresolved_writes.get(&request.action_key);
+        if let Some(entry) = pending_text {
+            let digest = fingerprint(
+                &json!(["verified-submit", request.idempotency_key, request.text]).to_string(),
+            );
+            if !allows_enter(entry, &digest, &target) {
+                return Ok(false);
+            }
+        }
+        if !guard.allows(&terminal, VerifiedWrite::Drain).await
+            || !wait_for_composer(probe, &terminal, proof_window, proof_poll, |state| {
+                !matches!(state, ComposerState::Unreadable)
+            })
+            .await
+        {
+            return Ok(false);
+        }
+        let runtime = coordinator.runtime_for(&terminal)?;
+        let digest = fingerprint(
+            &json!([
+                "verified-composer-wipe",
+                target,
+                request.idempotency_key,
+                request.text
+            ])
+            .to_string(),
+        );
+        coordinator
+            .persist(id, &action, Origin::Daemon, Some(&digest), None, None)
+            .await?;
+
+        // Keep the compact wipe's bound of 128 pairs in each direction. A
+        // redraw may be unreadable, so only a readable empty frame ends rounds.
+        const ROUNDS: usize = 16;
+        for round in 0..ROUNDS {
+            let keys = (round == 0)
+                .then_some("insert")
+                .into_iter()
+                .chain((0..8).flat_map(|_| ["delete", "ctrl_k"]))
+                .chain((0..8).flat_map(|_| ["backspace", "ctrl_u"]));
+            for key in keys {
+                let step = Step {
+                    kind: Kind::Key,
+                    payload: key.into(),
+                    submit: false,
+                };
+                let result = self
+                    .dispatch(
+                        runtime,
+                        &terminal,
+                        step,
+                        VerifiedWrite::Drain,
+                        Some((guard, &terminal)),
+                        false,
+                    )
+                    .await;
+                match result {
+                    Some(Ok(Delivery::Delivered)) => {}
+                    None => {
+                        coordinator.clear(id, &action).await?;
+                        return Ok(false);
+                    }
+                    Some(Err(failure)) => {
+                        if failure.stage == Stage::None {
+                            coordinator.clear(id, &action).await?;
+                        }
+                        return Err(Refusal::Write(failure));
+                    }
+                    Some(Ok(_)) => return Ok(false),
+                }
+            }
+            if round + 1 < ROUNDS
+                && matches!(read_composer(probe, &terminal).await, ComposerState::Empty)
+            {
+                break;
+            }
+        }
+
+        if !wait_for_composer(probe, &terminal, proof_window, proof_poll, |state| {
+            matches!(state, ComposerState::Empty)
+        })
+        .await
+            || !guard.allows(&terminal, VerifiedWrite::Drain).await
+        {
+            coordinator.clear(id, &action).await?;
+            return Ok(false);
+        }
+        if pending_text.is_some() {
+            coordinator.clear(id, &request.action_key).await?;
+        }
+        coordinator.clear(id, &action).await?;
+        Ok(true)
+    }
+}
+
+async fn wait_for_composer(
+    probe: &dyn ComposerProbe,
+    terminal: &Terminal,
+    window: Duration,
+    poll: Duration,
+    accepts: impl Fn(ComposerState) -> bool,
+) -> bool {
+    let deadline = Instant::now() + window;
+    while Instant::now() < deadline {
+        if let Ok(state) = timeout_at(deadline, probe.read(terminal)).await
+            && accepts(state)
+        {
+            return true;
+        }
+        sleep_until(deadline.min(Instant::now() + poll)).await;
+    }
+    false
 }
 
 fn composer_key_action(action: &str) -> String {
@@ -500,8 +905,12 @@ fn composer_key_action(action: &str) -> String {
 }
 
 fn allows_enter(entry: &Value, digest: &str, target: &str) -> bool {
+    has_delivery(entry, digest, target, TEXT_DELIVERED)
+}
+
+fn has_delivery(entry: &Value, digest: &str, target: &str, delivered_marker: &str) -> bool {
     entry.get("payload_fingerprint").and_then(Value::as_str) == Some(digest)
-        && entry.get(TEXT_DELIVERED).and_then(Value::as_str) == Some(target)
+        && entry.get(delivered_marker).and_then(Value::as_str) == Some(target)
 }
 
 async fn read_composer(probe: &dyn ComposerProbe, terminal: &Terminal) -> ComposerState {

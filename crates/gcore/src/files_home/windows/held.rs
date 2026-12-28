@@ -155,6 +155,20 @@ impl Folder {
         Ok(nt::rename(&source.0, Some(&folder.0), &to, false)?)
     }
 
+    pub(in crate::files_home) fn replace_staged_file(
+        &self,
+        current_parent: &Self,
+        staged: &OsStr,
+        target: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        let (staged, target) = (entry_name(staged)?, entry_name(target)?);
+        if nt::info(&self.0)?.identity != nt::info(&current_parent.0)?.identity {
+            return Err(FilesHomeError::IdentityChanged);
+        }
+        let file = self.deletable(&staged)?;
+        Ok(nt::rename(&file, Some(&self.0), &target, true)?)
+    }
+
     pub(in crate::files_home) fn replace_file(
         &self,
         name: &OsStr,

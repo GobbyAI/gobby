@@ -156,7 +156,7 @@ fn start_output_reader(
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => {
-                    log::debug!("ACP terminal reader failed: {error}");
+                    tracing::debug!(error_kind = ?error.kind(), "ACP terminal reader failed");
                     return;
                 }
             }
@@ -557,8 +557,8 @@ impl TerminalManager {
             state.terminals.keys().cloned().collect()
         };
         for id in ids {
-            if let Err((_, message)) = self.release(&id).await {
-                log::debug!("Failed to release ACP terminal {id}: {message}");
+            if self.release(&id).await.is_err() {
+                tracing::debug!("Failed to release ACP terminal");
             }
         }
     }

@@ -84,6 +84,7 @@ pub struct HookCapability {
     pub reason_format: ReasonFormat,
     pub starts_session: bool,
     extra_response_fields: &'static [&'static str],
+    before_model_mailbox: bool,
 }
 
 impl HookCapability {
@@ -193,6 +194,14 @@ pub fn provider_capabilities(source: &str) -> Option<&'static ProviderCapabiliti
     })
 }
 
+/// The event type a log line may name for an envelope's hook. It comes from the source's own table,
+/// so no text of the envelope reaches the log.
+pub fn logged_event_type(source: &str, hook_type: &str) -> &'static str {
+    provider_capabilities(source)
+        .and_then(|provider| provider.get_hook(hook_type))
+        .map_or("unlisted", |hook| hook.event_type)
+}
+
 /// The event types a tool decision delivers (Python's `TOOL_DECISION_EVENTS`).
 const TOOL_DECISION_EVENTS: [&str; 2] = ["before_tool", "permission_request"];
 
@@ -218,6 +227,16 @@ pub fn hook_supports_model_context(source: &str, event_type: &str, metadata: &Va
         } else {
             hook.context_channel != ContextChannel::None
         }
+}
+
+/// Some native hooks translate to BeforeModel after the first invocation of a turn.
+pub fn hook_allows_before_model_mailbox(source: &str, native_hook: Option<&Value>) -> bool {
+    let Some(name) = nonempty_string(native_hook) else {
+        return false;
+    };
+    provider_capabilities(source)
+        .and_then(|provider| provider.get_hook(name))
+        .is_some_and(|hook| hook.hook_name == name && hook.before_model_mailbox)
 }
 
 pub fn present_unsupported_response_fields(
@@ -259,6 +278,7 @@ const fn hook(
         reason_format: ReasonFormat::Passthrough,
         starts_session,
         extra_response_fields,
+        before_model_mailbox: false,
     }
 }
 
@@ -268,7 +288,10 @@ const AGY: ProviderCapabilities = ProviderCapabilities {
     hook_events: &[
         hook("PostInvocation", "after_agent", ContextChannel::InjectSteps, ProviderDecisionStyle::TopLevelBlock, false, &["context"]),
         hook("PostToolUse", "after_tool", ContextChannel::None, ProviderDecisionStyle::TopLevelBlock, false, &[]),
-        hook("PreInvocation", "before_agent", ContextChannel::InjectSteps, ProviderDecisionStyle::TopLevelBlock, true, &["context"]),
+        HookCapability {
+            before_model_mailbox: true,
+            ..hook("PreInvocation", "before_agent", ContextChannel::InjectSteps, ProviderDecisionStyle::TopLevelBlock, true, &["context"])
+        },
         hook("PreToolUse", "before_tool", ContextChannel::None, ProviderDecisionStyle::PreToolUse, false, &["auto_approve", "modified_input", "permission_decision"]),
         hook("SessionStart", "session_start", ContextChannel::InjectSteps, ProviderDecisionStyle::TopLevelBlock, true, &["context"]),
         hook("Stop", "stop", ContextChannel::None, ProviderDecisionStyle::HardStop, false, &[]),

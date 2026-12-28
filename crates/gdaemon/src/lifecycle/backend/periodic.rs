@@ -11,11 +11,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use gobby_codeindex::jobs::prune as code_index_prune;
 use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::recovery_step::RecoverySlot;
 use gobby_core::write_fence::WriteFence;
+use gobby_cron::jobs::Jobs;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout_at};
@@ -34,15 +36,22 @@ use crate::lifecycle::worker_handshake::RunnerMode;
 #[cfg(unix)]
 use crate::lifecycle::worker_ops::StopFlag;
 use crate::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
+use crate::lifecycle::worker_queue::QueueCapacity;
 #[cfg(unix)]
 use crate::periodic::Attachment;
 use crate::periodic::driver::{DRAIN_BOUND, LEASE_LOSS_BOUND, NATIVE_STOP_BOUND};
-use crate::periodic::natives::{self, CohortPolicy, NativeContext, NativeEntry};
-use crate::periodic::registry::CohortRefusal;
+use crate::periodic::natives::{self, NativeContext, NativeEntry};
+use crate::periodic::registry::BoundStep;
 use crate::periodic::{
-    self, AdmissionDeps, DriverHandle, GroupSpec, NativeStep, Registry, SegmentSpec, agent_monitor,
+    self, AdmissionDeps, DriverHandle, GroupSpec, NativeStep, Registry, agent_monitor,
 };
 use crate::serve::ServingRegistration;
+
+mod cohorts;
+mod native_generation;
+use cohorts::{
+    cohort_group, contested_settings, plan_cohorts, publish_cohort, publish_settings, row_steps,
+};
 
 /// The daemon's bootstrap file under its home.
 const BOOTSTRAP_FILE: &str = "bootstrap.yaml";
@@ -108,6 +117,8 @@ pub(super) struct LeaseWork {
     /// The process's family context, which every native constructor receives.
     family: Option<FamilyContext>,
     embedding_serving: Option<ServingRegistration>,
+    /// The queue size of every generation's exchange.
+    queue_capacity: QueueCapacity,
 }
 
 impl LeaseWork {
@@ -129,6 +140,7 @@ impl LeaseWork {
             native_families: BTreeSet::new(),
             family: None,
             embedding_serving: None,
+            queue_capacity: QueueCapacity::default(),
         }
     }
 }
@@ -191,9 +203,16 @@ fn daemon_lease(
         );
         return (registry, deps);
     };
+    // A Python scheduler can recreate the legacy system row. Admit the replacement
+    // only when this lease can run native Cron as well.
+    let entries: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|entry| native_cron || entry.step != code_index_prune::STEP)
+        .collect();
     bind_natives(
         &registry,
-        entries,
+        &entries,
         &NativeContext {
             database_url: &database_url,
             home,
@@ -361,191 +380,6 @@ fn construct(
     Some(step)
 }
 
-/// The captured cadence and ready receipt a bound entry's group takes.
-fn publish_settings(registry: &Registry, entry: &NativeEntry) {
-    if let Some(resolve) = entry.cadence {
-        registry.set_captured_cadence(entry.group, resolve);
-    }
-    if let Some(ready) = entry.ready {
-        registry.set_step_ready(entry.group, entry.step, ready);
-    }
-}
-
-/// One staged cohort: the member keys its registration wants, and the entries that named it.
-struct Cohort<'a> {
-    policy: CohortPolicy,
-    /// The row the cohort stages, and the key of its fixed refusal.
-    group: &'static str,
-    /// The (group, step) keys the cohort binds: its explicit list, or every step of its row.
-    wanted: Vec<(&'a str, &'a str)>,
-    /// Each entry that named the cohort, with its step when it was eligible and constructed.
-    staged: Vec<(&'a NativeEntry, Option<Arc<dyn NativeStep>>)>,
-    /// Set when the registration itself is wrong, including a member whose ready receipt or
-    /// cadence another registration in its row also declares.
-    invalid: bool,
-}
-
-impl Cohort<'_> {
-    fn claims(&self, group: &str, step: &str) -> bool {
-        self.wanted.contains(&(group, step))
-    }
-
-    /// Whether the registration is wrong: planned invalid, or a member key outside or repeated
-    /// in the wanted set.
-    fn is_invalid(&self) -> bool {
-        let keys: Vec<(&str, &str)> = self
-            .staged
-            .iter()
-            .map(|(entry, _)| (entry.group, entry.step))
-            .collect();
-        let repeated = keys
-            .iter()
-            .enumerate()
-            .any(|(index, key)| keys[..index].contains(key));
-        self.invalid || repeated || keys.iter().any(|(group, step)| !self.claims(group, step))
-    }
-}
-
-/// The row a cohort entry stages: its explicit list's row, or the entry's own row.
-fn cohort_group(entry: &NativeEntry, policy: CohortPolicy) -> &'static str {
-    match policy {
-        CohortPolicy::Members(members) => members.first().map_or(entry.group, |(group, _)| *group),
-        CohortPolicy::AtomicRow => entry.group,
-    }
-}
-
-/// Every step, Python or native, that the declared inventory places in row `group`.
-fn row_steps<'a>(inventory: &'a [GroupSpec], group: &str) -> Vec<&'a str> {
-    inventory
-        .iter()
-        .filter(|spec| spec.group == group)
-        .flat_map(|spec| spec.segments.iter())
-        .flat_map(|segment| match segment {
-            SegmentSpec::Python { steps } => steps.iter().map(String::as_str).collect(),
-            SegmentSpec::Native { step, .. } => vec![step.as_str()],
-        })
-        .collect()
-}
-
-/// The (group, step) keys of every registration that declares a ready receipt, or a captured
-/// cadence, in a row where another registration declares the same setting. A row has one slot
-/// of each, so every such declarer is refused and none wins, whatever the entries' order.
-fn contested_settings(entries: &[NativeEntry]) -> Vec<(&'static str, &'static str)> {
-    let declarers: [fn(&NativeEntry) -> bool; 2] = [
-        |entry| entry.ready.is_some(),
-        |entry| entry.cadence.is_some(),
-    ];
-    let mut contested = Vec::new();
-    for declares in declarers {
-        for entry in entries.iter().filter(|entry| declares(entry)) {
-            let row_declarers = entries
-                .iter()
-                .filter(|other| declares(other) && other.group == entry.group)
-                .count();
-            if row_declarers > 1 {
-                contested.push((entry.group, entry.step));
-            }
-        }
-    }
-    contested
-}
-
-/// Plans every cohort the entries register, from the declared inventory, before anything
-/// binds. A list naming a key its row lacks, a repeated key or a second row, a row the table
-/// lacks, or a key two cohorts claim, makes the registration invalid.
-fn plan_cohorts<'a>(entries: &'a [NativeEntry], inventory: &'a [GroupSpec]) -> Vec<Cohort<'a>> {
-    let mut cohorts: Vec<Cohort<'a>> = Vec::new();
-    for entry in entries {
-        let Some(policy) = entry.cohort else {
-            continue;
-        };
-        let group = cohort_group(entry, policy);
-        if cohorts
-            .iter()
-            .any(|cohort| cohort.policy == policy && cohort.group == group)
-        {
-            continue;
-        }
-        let row_steps = row_steps(inventory, group);
-        let (wanted, invalid) = match policy {
-            CohortPolicy::Members(members) => {
-                let wanted: Vec<(&str, &str)> = members.to_vec();
-                let invalid = wanted.iter().enumerate().any(|(index, key)| {
-                    key.0 != group || !row_steps.contains(&key.1) || wanted[..index].contains(key)
-                });
-                (wanted, invalid)
-            }
-            CohortPolicy::AtomicRow => {
-                (row_steps.iter().map(|step| (group, *step)).collect(), false)
-            }
-        };
-        let invalid = invalid || wanted.is_empty();
-        cohorts.push(Cohort {
-            policy,
-            group,
-            wanted,
-            staged: Vec::new(),
-            invalid,
-        });
-    }
-    let overlaps: Vec<bool> = cohorts
-        .iter()
-        .enumerate()
-        .map(|(index, cohort)| {
-            cohorts.iter().enumerate().any(|(other_index, other)| {
-                other_index != index && cohort.wanted.iter().any(|key| other.wanted.contains(key))
-            })
-        })
-        .collect();
-    for (cohort, overlap) in cohorts.iter_mut().zip(overlaps) {
-        cohort.invalid |= overlap;
-    }
-    cohorts
-}
-
-/// Binds a valid cohort whose wanted members are all eligible and constructed, all in one
-/// registry lock; otherwise the whole cohort stays with the worker under one fixed refusal.
-fn publish_cohort(registry: &Registry, cohort: Cohort<'_>) {
-    let reason = if cohort.is_invalid() {
-        Some(CohortRefusal::Invalid)
-    } else if cohort.wanted.iter().any(|(group, step)| {
-        !cohort
-            .staged
-            .iter()
-            .any(|(entry, built)| built.is_some() && entry.group == *group && entry.step == *step)
-    }) {
-        Some(CohortRefusal::Incomplete)
-    } else {
-        None
-    };
-    if let Some(reason) = reason {
-        tracing::warn!(
-            target: "gobby.lifecycle",
-            "periodic native cohort {} unbound: {}",
-            cohort.group,
-            reason.as_str()
-        );
-        registry.refuse_cohort(cohort.group, reason);
-        return;
-    }
-    let members = cohort
-        .staged
-        .iter()
-        .filter_map(|(entry, step)| step.as_ref().map(|step| (entry.step, Arc::clone(step))))
-        .collect();
-    if !registry.bind_cohort(cohort.group, members) {
-        tracing::warn!(
-            target: "gobby.lifecycle",
-            "periodic native cohort {} unbound: the registry refused the binding",
-            cohort.group
-        );
-        return;
-    }
-    for (entry, _) in &cohort.staged {
-        publish_settings(registry, entry);
-    }
-}
-
 /// The families `activation` resolves to Native, whose family-gated periodic natives bind.
 fn native_families<S>(activation: &[ActivationEntry<S>]) -> BTreeSet<&'static str> {
     activation
@@ -632,9 +466,12 @@ impl BackendSupervisor {
     /// It takes `&self`, not `&mut self`: at its call site the lease guard still borrows the
     /// supervisor's lease, so a mutable borrow of the whole supervisor cannot be taken there.
     /// The lease work keeps its state behind interior mutability instead.
-    pub fn start_lease_work(&self) -> Result<()> {
+    pub async fn start_lease_work(&self) -> Result<()> {
         if self.mode != RunnerMode::Rust {
             return Ok(());
+        }
+        if let Some(owners) = &self.owners {
+            owners.set_code_index_prune_handoff(false);
         }
         let source = self.lease_work.cron_source.as_ref().filter(|_| {
             self.fence.is_some()
@@ -658,9 +495,9 @@ impl BackendSupervisor {
             agent_monitor::bind(&registry, recovery)?;
             recovery.monitor_readiness.set_registry(&registry);
             if let Some((machine_id, binding)) = source.filter(|_| deps.hub) {
-                let mut previous = lock(&self.lease_work.cron_lease);
                 let owner_id = Uuid::new_v4();
-                let runtime = match previous.as_ref() {
+                let previous = lock(&self.lease_work.cron_lease).clone();
+                let runtime = match previous {
                     Some(predecessor) => predecessor.successor(owner_id)?,
                     None => CronRuntime::prepare(
                         self.mode,
@@ -676,18 +513,72 @@ impl BackendSupervisor {
                     .owners
                     .as_ref()
                     .is_some_and(|owners| owners.cron_requires_worker_proof());
-                let cron = CronLease::new(Arc::clone(binding), runtime, worker_proof);
+                let fence = self.fence.as_ref().context("missing native cron lease")?;
+                let cron = CronLease::new(Arc::clone(binding), runtime, worker_proof, fence)?;
                 cron.bind(&registry)?;
+                self.handoff_code_index_prune(&registry).await?;
                 recovery.set_cron_lease(Some(Arc::clone(&cron)));
-                *previous = Some(cron);
+                *lock(&self.lease_work.cron_lease) = Some(cron);
             }
         }
-        let started = periodic::start(self.mode, registry, deps);
+        let report = self
+            .lease_work
+            .family
+            .as_ref()
+            .and_then(|family| family.extension::<periodic::owners::PeriodicHealth>())
+            .map(|health| {
+                let missing_slots = if self.spawns {
+                    Vec::new()
+                } else {
+                    self.recovery
+                        .as_ref()
+                        .map_or_else(Vec::new, |recovery| recovery.missing_periodic_slots())
+                };
+                registry.install_report(periodic::owners::ReportInputs {
+                    hub: deps.hub,
+                    no_worker: !self.spawns,
+                    missing_slots,
+                    lease: self.loss.as_ref().map(|loss| loss.watch()),
+                });
+                health.install(&registry)
+            });
+        let started = match self.fence.as_ref().filter(|_| !self.spawns) {
+            Some(fence) => Some(DriverHandle::spawn_fenced(registry, deps, fence.clone())),
+            None => periodic::start(self.mode, registry, deps),
+        }
+        .map(|driver| driver.with_report(report));
         // A driver a previous lifetime did not end stops as its command channel closes.
         drop(std::mem::replace(
             &mut *lock(&self.lease_work.driver),
             started,
         ));
+        Ok(())
+    }
+
+    async fn handoff_code_index_prune(&self, registry: &Registry) -> Result<()> {
+        if !matches!(
+            registry.native(code_index_prune::STEP),
+            Some(BoundStep::Shared(_))
+        ) {
+            return Ok(());
+        }
+        let owners = self
+            .owners
+            .as_ref()
+            .context("missing prune worker ownership")?;
+        let pool = self
+            .lease_work
+            .family
+            .as_ref()
+            .and_then(FamilyContext::serve_pool)
+            .context("missing prune serve pool")?;
+        let capture = self
+            .fence
+            .as_ref()
+            .and_then(|fence| pool.capture_fence_for(fence))
+            .context("missing prune write authority")?;
+        capture.scope(Jobs::retire_code_index_prune(&pool)).await?;
+        owners.set_code_index_prune_handoff(true);
         Ok(())
     }
 
@@ -708,6 +599,7 @@ impl BackendSupervisor {
             session,
             self.lease_work.retire.clone(),
             flag.clone(),
+            self.lease_work.queue_capacity.get(),
         );
         if let Some(cron) = lock(&self.lease_work.cron_lease).as_ref()
             && let Some(owners) = self
@@ -737,6 +629,9 @@ impl BackendSupervisor {
             flag,
             self.lease_work.retire.clone(),
         )));
+        if let Some(focus) = &self.terminal_focus {
+            focus.forward(self.lease_work.ops.subscribe(), generation);
+        }
         let recovery = self.recovery_driver();
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
             let (succeeded, held) = recovery
@@ -957,6 +852,11 @@ impl BackendSupervisor {
     /// `None` after its Retire, after a lost lease and after the lease work ends.
     pub fn exchange_watch(&self) -> watch::Receiver<Option<ExchangeClient>> {
         self.lease_work.exchange.subscribe()
+    }
+
+    /// The queue size this supervisor's workers use, for startup readiness to store.
+    pub fn queue_capacity(&self) -> QueueCapacity {
+        self.lease_work.queue_capacity.clone()
     }
 
     /// The handle lifecycle callers invoke worker ops through: the current generation's op

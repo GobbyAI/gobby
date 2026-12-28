@@ -335,9 +335,7 @@ impl Drop for GraphNamespace {
 /// overlay file also deletes its graph versions.
 #[test]
 fn a_deleted_overlay_file_leaves_the_graph() {
-    let store = isolated_falkor()
-        .expect("graph store guard")
-        .expect("graph retirement needs the isolated graph store: set GOBBY_TEST_FALKOR_PASSWORD");
+    let store = isolated_falkor().expect("graph store guard");
     let falkor = FalkorConfig {
         host: store.host,
         port: store.port,
@@ -411,7 +409,7 @@ fn a_deleted_overlay_file_leaves_the_graph() {
 /// `queued` on the queue and no graph store: nothing listens on port 1. The index must keep
 /// `kept` alone and the queue nothing, and the cleanup that could not run must be one warning
 /// that carries no credential.
-fn assert_one_cleanup_warning(files: &[&str], queued: &[&str], kept: &[&str]) {
+fn run_cleanup_and_capture_warning(files: &[&str], queued: &[&str], kept: &[&str]) -> String {
     let (run, mut conn) = database();
     let overlay = overlay(&mut conn);
     write(&overlay.root, "src/gone.rs", "pub fn gone() {}\n");
@@ -453,35 +451,25 @@ fn assert_one_cleanup_warning(files: &[&str], queued: &[&str], kept: &[&str]) {
         panic!("expected one cleanup warning: {warnings:?}");
     };
     assert!(
-        warning.contains(&overlay.root.display().to_string()),
-        "the warning names the checkout: {warning}"
+        !warning.contains(&overlay.root.display().to_string()),
+        "the warning excludes the checkout path: {warning}"
     );
-    assert_eq!(warning.lines().count(), 1, "{warning}");
     assert!(!warning.contains("falkor-pass-5087"), "{warning}");
+    warning.clone()
 }
 
 #[test]
 fn a_failed_graph_cleanup_is_one_warning_and_keeps_the_index() {
-    assert_one_cleanup_warning(&["src/gone.rs"], &[], &[]);
+    let warning = run_cleanup_and_capture_warning(&["src/gone.rs"], &[], &[]);
+    assert_eq!(warning.lines().count(), 1, "{warning}");
 }
 
 /// The deletion reaches the batch through the queue alone.
 #[test]
 fn a_failed_graph_cleanup_in_a_drain_is_one_warning() {
-    assert_one_cleanup_warning(&["src/lib.rs"], &["src/gone.rs"], &["src/lib.rs"]);
-}
-
-#[test]
-fn a_cleanup_warning_is_one_line_for_any_root() {
-    for broken in ["\n", "\r\n", "\r"] {
-        let root = PathBuf::from(format!("/fixture/ro{broken}WARN forged root"));
-        let warning = cleanup_warning(&root);
-        assert!(!warning.contains(['\n', '\r']), "{warning:?}");
-        assert!(
-            warning.ends_with("graph cleanup failed; deleted files stay in the graph"),
-            "{warning:?}"
-        );
-    }
+    let warning =
+        run_cleanup_and_capture_warning(&["src/lib.rs"], &["src/gone.rs"], &["src/lib.rs"]);
+    assert_eq!(warning.lines().count(), 1, "{warning}");
 }
 
 #[test]

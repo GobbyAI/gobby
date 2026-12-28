@@ -245,6 +245,9 @@ async fn terminal_attach_refuses_when_the_native_ports_are_unconfigured() {
 }
 
 mod effects {
+    mod interrupt;
+    mod recorded;
+
     use super::{TERMINAL_FAMILY, terminal_bridge, terminal_bridge_with};
     use crate::mcp_runtime::ContextHandles;
     use crate::native_ws_transport::within;
@@ -263,6 +266,7 @@ mod effects {
     use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
     use gobby_core::route_family::BoxFut;
     use gobby_daemon::front_door::FrontDoorState;
+    use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
     use gobby_daemon::front_door::admission::browser::{
         BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
     };
@@ -297,6 +301,7 @@ mod effects {
         creates: Mutex<Vec<String>>,
         relay: Option<Arc<RelayProbe>>,
         scheduling: Option<Arc<ScheduleProbe>>,
+        operator_write: Option<gobby_terminals::turn_observer::OperatorWriteOutcome>,
     }
 
     impl FixtureEffects {
@@ -309,11 +314,25 @@ mod effects {
                 creates: Mutex::new(Vec::new()),
                 relay: None,
                 scheduling: None,
+                operator_write: None,
             }
         }
     }
 
     impl TerminalEffects for FixtureEffects {
+        fn operator_write<'a>(
+            &'a self,
+            _: &'a tokio::sync::OwnedMutexGuard<()>,
+            _terminal: &'a Terminal,
+            _request: &'a gobby_terminals::ws::OperatorWrite,
+        ) -> BoxFuture<
+            'a,
+            Result<gobby_terminals::turn_observer::OperatorWriteOutcome, EffectUnavailable>,
+        > {
+            let outcome = self.operator_write.clone().ok_or(EffectUnavailable);
+            Box::pin(async move { outcome })
+        }
+
         fn terminal(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Terminal>, EffectUnavailable>> {
             Box::pin(async move {
                 self.reads.fetch_add(1, Ordering::Relaxed);
@@ -392,7 +411,13 @@ mod effects {
                 .clone()
                 .expect("direct attachment must not open a relay");
             Box::pin(async move {
-                let stream: Box<dyn FrameStream> = Box::new(FixtureStream { probe, sent: 0 });
+                let stream: Box<dyn FrameStream> = match probe.script.lock().unwrap().take() {
+                    Some(output) => Box::new(interrupt::ScriptedStream::new(output)),
+                    None => Box::new(FixtureStream {
+                        probe: Arc::clone(&probe),
+                        sent: 0,
+                    }),
+                };
                 Ok(stream)
             })
         }
@@ -464,8 +489,11 @@ mod effects {
     struct LiveBrowserFixture;
 
     impl CapabilityLiveness for LiveBrowserFixture {
-        fn is_live<'a>(&'a self, claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-            Box::pin(async { claims.session_id == "terminal-fixture-session" })
+        fn try_is_live<'a>(
+            &'a self,
+            claims: &'a AgentClaims,
+        ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+            Box::pin(async { Ok(claims.session_id == "terminal-fixture-session") })
         }
     }
 
@@ -496,6 +524,7 @@ mod effects {
 
     #[derive(Default)]
     struct RelayProbe {
+        script: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
         histories: AtomicUsize,
         drops: AtomicUsize,
         dropped: Notify,

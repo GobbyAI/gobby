@@ -37,7 +37,7 @@ async fn pipeline_gates_precede_side_effects() -> Result<()> {
     let run = fixture.admit().await?;
     let unlinked = fixture
         .scheduler
-        .finish(&mut fixture.writer, run, dispatched(), fixed_now())
+        .finish(&fixture.db.pool, run, dispatched(), fixed_now())
         .await;
     assert!(
         !matches!(unlinked, Ok(true)),
@@ -47,7 +47,7 @@ async fn pipeline_gates_precede_side_effects() -> Result<()> {
     let execution = persist_execution(&fixture, run, fixture.db.other_project).await?;
     let foreign = fixture
         .scheduler
-        .finish(&mut fixture.writer, run, dispatched(), fixed_now())
+        .finish(&fixture.db.pool, run, dispatched(), fixed_now())
         .await;
     assert!(
         !matches!(foreign, Ok(true)),
@@ -56,7 +56,7 @@ async fn pipeline_gates_precede_side_effects() -> Result<()> {
     fixture.scheduler = Scheduler::new(fixture.machine, Uuid::new_v4());
     let recovered = fixture
         .scheduler
-        .reconcile(&mut fixture.writer, fixed_now())
+        .reconcile(&fixture.db.pool, fixed_now())
         .await?;
     assert_eq!(
         recovered.dispatched, 0,
@@ -88,7 +88,7 @@ async fn pipeline_dispatch_is_durable() -> Result<()> {
     let execution = persist_execution(&fixture, run, fixture.db.project).await?;
     let result = fixture
         .scheduler
-        .finish(&mut fixture.writer, run, dispatched(), fixed_now())
+        .finish(&fixture.db.pool, run, dispatched(), fixed_now())
         .await;
     assert!(
         matches!(result, Ok(true)),
@@ -104,7 +104,7 @@ async fn pipeline_dispatch_is_durable() -> Result<()> {
     assert!(
         !fixture
             .scheduler
-            .finish(&mut fixture.writer, run, dispatched(), fixed_now())
+            .finish(&fixture.db.pool, run, dispatched(), fixed_now())
             .await?,
         "terminal dispatch cannot be applied again"
     );
@@ -115,7 +115,7 @@ async fn pipeline_dispatch_is_durable() -> Result<()> {
     fixture.scheduler = Scheduler::new(fixture.machine, Uuid::new_v4());
     let recovered = fixture
         .scheduler
-        .reconcile(&mut fixture.writer, fixed_now())
+        .reconcile(&fixture.db.pool, fixed_now())
         .await?;
     assert_eq!(recovered.dispatched, 1);
     let stored = fixture.run(interrupted).await?;

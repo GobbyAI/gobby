@@ -229,7 +229,7 @@ fn required_derived_carriers(file_path: &str) -> &'static [&'static str] {
 }
 
 /// The plan's deliverables, with dense node numbers for their distinct ids.
-struct Plan<'s, 'a> {
+pub(crate) struct Plan<'s, 'a> {
     by_id: HashMap<&'a str, &'s PlanSection<'a>>,
     deliverables: Vec<&'s PlanSection<'a>>,
     ids: Vec<&'a str>,
@@ -240,7 +240,7 @@ struct Plan<'s, 'a> {
 }
 
 impl<'s, 'a> Plan<'s, 'a> {
-    fn new(sections: &'s [PlanSection<'a>]) -> Self {
+    pub(crate) fn new(sections: &'s [PlanSection<'a>]) -> Self {
         let by_id: HashMap<&'a str, &'s PlanSection<'a>> = sections
             .iter()
             .map(|section| (section.section_id, section))
@@ -280,7 +280,23 @@ impl<'s, 'a> Plan<'s, 'a> {
 
     /// A section's in-plan refs, then those inherited from its headings up to its phase,
     /// without repeats; cross-plan `#N` refs are excluded.
-    fn dependency_refs(&self, section: &PlanSection<'a>) -> Vec<String> {
+    pub(crate) fn dependency_refs(&self, section: &PlanSection<'a>) -> Vec<String> {
+        let mut refs = self.heading_refs(section);
+        refs.retain(|reference| !EXTERNAL_TASK_REF.is_match(reference));
+        refs
+    }
+
+    pub(crate) fn external_refs(&self, section: &PlanSection<'a>) -> Vec<String> {
+        let mut refs = self.heading_refs(section);
+        refs.retain(|reference| EXTERNAL_TASK_REF.is_match(reference));
+        refs
+    }
+
+    pub(crate) fn phase(&self, section: &PlanSection<'a>) -> Option<&'s PlanSection<'a>> {
+        phase_parent_id(section, &self.by_id).and_then(|id| self.by_id.get(id).copied())
+    }
+
+    fn heading_refs(&self, section: &PlanSection<'a>) -> Vec<String> {
         let mut refs = section_dependencies(section.title);
         let mut current = section;
         while let Some(parent_id) = current.parent_id {
@@ -297,12 +313,11 @@ impl<'s, 'a> Plan<'s, 'a> {
             }
             current = parent;
         }
-        refs.retain(|reference| !EXTERNAL_TASK_REF.is_match(reference));
         refs
     }
 
     /// The deliverable ids one ref names; empty when it resolves to nothing.
-    fn resolve(&self, reference: &str) -> Vec<&'a str> {
+    pub(crate) fn resolve(&self, reference: &str) -> Vec<&'a str> {
         if let Some((&id, _)) = self.nodes.get_key_value(reference) {
             return vec![id];
         }
@@ -333,6 +348,10 @@ impl<'s, 'a> Plan<'s, 'a> {
             reach: HashMap::new(),
         }
     }
+}
+
+pub(crate) fn without_dependencies(title: &str) -> std::borrow::Cow<'_, str> {
+    SECTION_DEPENDS.replace_all(title, "")
 }
 
 fn section_dependencies(title: &str) -> Vec<String> {

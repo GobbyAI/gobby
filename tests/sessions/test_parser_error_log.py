@@ -1,7 +1,8 @@
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 
@@ -39,21 +40,25 @@ def test_parser_error_log_creation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert error_log.logger.propagate
 
     # A truncated partial write is kept at INFO and reaches the log file.
-    raw = '{"bad": "json"'
+    raw = '{"bad": "synthetic-private-é"'
     error: json.JSONDecodeError | None = None
     try:
         json.loads(raw)
     except json.JSONDecodeError as exc:
         error = exc
     assert error is not None
-    error_log.log_decode_failure(1, "session-1", raw, error)
+    error_log.log_decode_failure(1, "synthetic-session", raw, error)
 
     assert expected_path.exists()
     content = expected_path.read_text()
     assert "line:1" in content
-    assert "session:session-1" in content
+    assert "session:synthetic-session" in content
     assert "Malformed line (truncated)" in content
-    assert raw in content
+    assert "synthetic-private-é" not in content
+    assert content.split("] ", 1)[1].rstrip("\n") == (
+        "line:1 session:synthetic-session — Malformed line (truncated): "
+        "Expecting ',' delimiter: line 1 column 30 (char 29) (30 bytes)"
+    )
 
 
 def test_parser_warning_has_dedicated_primary_and_error_aggregate(
@@ -95,19 +100,44 @@ def test_parser_logger_reconfigures_with_logging_phase(
     )
 
 
-def test_log_unknown_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("block_type", "raw", "expected"),
+    [
+        (
+            "weird",
+            {"z": None, "type": "weird", "data": {"nested": "synthetic-private"}, "a\nkey": 1},
+            r'weird keys:["a\nkey", "data", "type", "z"]',
+        ),
+        (None, {}, "<missing> keys:[]"),
+        (42, {"type": 42}, '<missing> keys:["type"]'),
+        (
+            "future\nrecord",
+            {"type": "future\nrecord", "é": 1},
+            r'future\nrecord keys:["type", "\u00e9"]',
+        ),
+    ],
+)
+def test_log_unknown_block(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    block_type: object,
+    raw: dict[str, Any],
+    expected: str,
+) -> None:
     monkeypatch.setenv("GOBBY_LOGGING_DIR", str(tmp_path / "logs"))
     cli_name = "test-cli-unknown"
     error_log = TranscriptParserErrorLog(cli_name)
 
-    raw = {"type": "weird", "data": "value"}
-    error_log.log_unknown_block(10, "session-2", "weird", raw)
+    with patch("gobby.sessions.transcripts.base.datetime") as clock:
+        clock.now.return_value = datetime(2026, 11, 23, 12, tzinfo=UTC)
+        error_log.log_unknown_block(0, "synthetic-session", cast(str, block_type), raw)
 
     content = error_log.log_path.read_text()
-    assert "line:10" in content
-    assert "session:session-2" in content
-    assert "Unknown block type: weird" in content
-    assert json.dumps(raw) in content
+    assert "synthetic-private" not in content
+    assert content.splitlines() == [
+        "[2026-11-23T12:00:00+00:00] line:0 session:synthetic-session "
+        f"— Unknown block type: {expected}"
+    ]
 
 
 def test_renderer_represents_unknown_block_without_parser_error_log(
@@ -248,7 +278,7 @@ def test_parser_routes_decode_failures_by_kind(
     assert "line:2" in content
     assert "session:session-4" in content
     assert "Malformed line (truncated)" in content
-    assert '{"truncated":' in content
+    assert '{"truncated":' not in content
     # Junk routes to DEBUG and stays out of parser-error.log.
     assert "line:3" not in content
     assert "not json at all" not in content

@@ -183,6 +183,38 @@ timing.
 | `task_close` | A task close is evaluated against the selected `task_close` rules |
 | `task_land` | A landing request is evaluated against the selected `task_land` rules |
 
+### Claim handoff on attestation
+
+The native Tasks candidate supports an opt-in `task_attestation` rule for an
+installed author definition. This feature requires the candidate's local
+checkout probe and is dormant in production. The example shows the rule body.
+
+```yaml
+event: task_attestation
+when: "task['category'] == 'code'"
+claim_handoff:
+  kind: inspection
+  result: accepted
+  recipient_agent: next-stage
+```
+
+Select the rule through the author's usual `workflows.rule_selectors`. The
+author must hold the open task, be allowed to submit the evidence, and have
+`manage_task_claims` within its task claim scope. The three handoff fields
+are required nonempty strings. The kind and result match exactly. The optional
+`when` expression reads the task snapshot. This event accepts no ordinary
+effects or tool matchers.
+
+The recipient is the unique other active session on the same project and
+machine whose newest active run targets the task and whose enabled installed
+definition has the declared name. A session ID in the evidence cannot choose
+the recipient. The candidate checks the checkout and revalidates the selection
+under the claim locks. A matching rule commits the evidence and handoff together.
+Missing or ambiguous recipients, ambiguous rules, invalid conditions and refused
+transfers leave both unchanged. With no match the evidence follows normal
+admission. A keyed replay returns the original record without moving the claim
+again.
+
 ### Raw Escape-Hatch Events
 
 | Event | When it fires |

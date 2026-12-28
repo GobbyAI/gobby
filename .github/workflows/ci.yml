@@ -378,8 +378,11 @@ jobs:
             --output /tmp/schema_expected_identity.json
           cmp /tmp/schema_expected_identity.json src/gobby/storage/schema_expected_identity.json
 
+      - name: Install mark generator test dependency
+        run: uv pip install pillow==13.0.0
+
       - name: Run tests
-        run: uv run pytest --maxfail=5 --cov=gobby --cov-report=xml --cov-report=term-missing --cov-fail-under=80 --ignore=tests/voice --ignore=tests/servers/routes/test_voice_routes.py
+        run: uv run --no-sync pytest --maxfail=5 --cov=gobby --cov-report=xml --cov-report=term-missing --cov-fail-under=80 --ignore=tests/voice --ignore=tests/servers/routes/test_voice_routes.py
 
       - name: Upload coverage to Codecov
         if: matrix.python-version == '3.13'
@@ -472,8 +475,11 @@ jobs:
       - name: Build the gterm host from the tree
         run: cargo build -p gobby-terminal --features vt-engine --bin gterm
 
+      - name: Install mark generator test dependency
+        run: uv pip install pillow==13.0.0
+
       - name: Run the host-driven acceptance suite
-        run: uv run pytest tests/terminals/acceptance tests/gclient/test_mark_assets.py
+        run: uv run --no-sync pytest tests/terminals/acceptance tests/gclient/test_mark_assets.py
 
   security:
     name: Security Scan

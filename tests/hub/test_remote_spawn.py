@@ -27,6 +27,7 @@ import gobby.mcp_proxy.tools.spawn_agent._factory as factory
 import gobby.mcp_proxy.tools.spawn_agent._spawn_guards as spawn_guards
 from gobby.agents import srt_runtime
 from gobby.agents.external_write_grants import GRANT_KEY, authorize_write_grant
+from gobby.agents.provider_capabilities import agent_run_is_headless
 from gobby.agents.session import ChildSessionManager
 from gobby.agents.spawners.prompt_manager import MAX_ENV_PROMPT_LENGTH
 from gobby.config.app import DaemonConfig
@@ -295,6 +296,50 @@ async def test_spawn_routes_to_requesting_machine(
     assert result["success"] is True
     assert result["status"] == "pending"
     assert result["run_id"] == payload["run_id"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "execution_mode", "cli_mode", "headless"),
+    [
+        ("agy", "interactive", "terminal", False),
+        ("agy", "one_shot", "agent", True),
+        ("agy", None, "agent", True),
+        ("grok", "interactive", "terminal", False),
+    ],
+)
+async def test_remote_spawn_persists_cli_mode(
+    temp_db: HubDatabase,
+    sample_project: dict[str, Any],
+    remote_machine: str,
+    remote_parent: str,
+    node: AsyncMock,
+    runner: MagicMock,
+    sessions: ChildSessionManager,
+    provider: str,
+    execution_mode: str | None,
+    cli_mode: str,
+    headless: bool,
+) -> None:
+    result = await spawn_remote_agent(
+        temp_db,
+        routed=_routed(remote_machine),
+        request=_request(
+            remote_parent, sample_project["id"], provider=provider, execution_mode=execution_mode
+        ),
+        daemon_config=DaemonConfig(),
+        runner=runner,
+        session_manager=sessions,
+    )
+
+    assert result["success"] is True
+    node.send.assert_awaited_once()
+    (_, _, payload), _ = node.send.await_args
+    assert payload.get("execution_mode") == execution_mode
+    run = LocalAgentRunManager(temp_db).get(result["run_id"])
+    assert run is not None
+    assert agent_run_is_headless(run) is headless
+    assert run.resume_metadata_json is not None
+    assert run.resume_metadata_json.get("provider_cli_mode") == cli_mode
 
 
 async def test_remote_spawn_touches_no_hub_disk(

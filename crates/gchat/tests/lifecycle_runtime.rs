@@ -11,6 +11,7 @@ use gobby_chat::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
+use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
 use gobby_chat::ws_decisions::{
     ChatDecision, DecisionError, DecisionHost, DecisionOutcome, DecisionRequest,
@@ -48,14 +49,24 @@ enum Step {
     Acknowledged(Uuid),
 }
 
-type Log = Arc<Mutex<Vec<Step>>>;
+type Log = Arc<LogState>;
+
+#[derive(Default)]
+struct LogState {
+    steps: Mutex<Vec<Step>>,
+    stopped: Notify,
+}
 
 fn push(log: &Log, step: Step) {
-    log.lock().expect("log").push(step);
+    let stopped = matches!(step, Step::Lifecycle(LifecycleEvent::Stop, _));
+    log.steps.lock().expect("log").push(step);
+    if stopped {
+        log.stopped.notify_one();
+    }
 }
 
 fn steps(log: &Log) -> Vec<Step> {
-    log.lock().expect("log").clone()
+    log.steps.lock().expect("log").clone()
 }
 
 /// The lifecycle evaluations in `log`, in order.
@@ -107,6 +118,7 @@ impl LifecyclePort for Port {
             LifecyclePass {
                 decision,
                 prompt_delivery,
+                plan_write: None,
             }
         })
     }
@@ -142,18 +154,16 @@ struct Output {
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let value: Value = serde_json::from_str(&text).expect("JSON reply");
-                if value["done"] == true {
-                    let request = value["request_id"].as_str().unwrap_or_default();
-                    push(&self.log, Step::Done(request.to_owned()));
-                }
-                self.frames.lock().expect("frames").push(value);
-                self.notify.notify_one();
+        if let WsFrame::Text(text) = frame {
+            let value: Value = serde_json::from_str(&text).expect("JSON reply");
+            if value["done"] == true {
+                let request = value["request_id"].as_str().unwrap_or_default();
+                push(&self.log, Step::Done(request.to_owned()));
             }
-            Ok(())
-        })
+            self.frames.lock().expect("frames").push(value);
+            self.notify.notify_one();
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -194,24 +204,30 @@ struct Host {
 }
 
 impl TurnHost for Host {
-    fn resolve(&self, conversation: &str, _session_hint: Option<&str>) -> Option<TurnIdentity> {
-        Some(target(conversation))
+    fn resolve<'a>(
+        &'a self,
+        conversation: &'a str,
+        _session_hint: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
+        Box::pin(async move { Ok(Some(target(conversation))) })
     }
 
-    fn prepare(&self, request: &TurnRequest) -> Result<TurnSession, String> {
-        push(&self.log, Step::Prepared(request.request_id.clone()));
-        Ok(TurnSession {
-            config: LiveConfig {
-                mode: ChatMode::Normal,
-                provider: Some("claude".into()),
-                ..LiveConfig::default()
-            },
-            message_id: format!("message-{}", request.request_id),
-            session_ref: "fixture-project#1".into(),
-            current_branch: None,
-            worktree_path: None,
-            plan_auto_switch: false,
-            available_commands: None,
+    fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
+        Box::pin(async move {
+            push(&self.log, Step::Prepared(request.request_id.clone()));
+            Ok(TurnSession {
+                config: LiveConfig {
+                    mode: ChatMode::Normal,
+                    provider: Some("claude".into()),
+                    ..LiveConfig::default()
+                },
+                message_id: format!("message-{}", request.request_id),
+                session_ref: "fixture-project#1".into(),
+                current_branch: None,
+                worktree_path: None,
+                plan_auto_switch: false,
+                available_commands: None,
+            })
         })
     }
 
@@ -219,7 +235,7 @@ impl TurnHost for Host {
         &'a self,
         request: &'a TurnRequest,
         output: &'a mut TurnOutput<'_>,
-    ) -> BoxFut<'a, Result<TurnCompletion, String>> {
+    ) -> BoxFut<'a, Result<TurnCompletion, TurnStreamError>> {
         Box::pin(async move {
             push(&self.log, Step::Streamed(request.request_id.clone()));
             if request.content == "block" {
@@ -232,18 +248,26 @@ impl TurnHost for Host {
                     content_blocks: Vec::new(),
                 })
                 .await
-                .map_err(|_| "output closed".to_owned())?;
+                .map_err(|_| TurnStreamError::OutputClosed)?;
             Ok(TurnCompletion {
                 sdk_session_id: "fixture-sdk-session".into(),
                 tool_calls_count: 0,
                 usage: None,
+                context_window: None,
+                duration_ms: None,
             })
         })
     }
 
-    fn end(&self, target: &TurnIdentity, reason: TurnEnd) -> Result<(), String> {
-        push(&self.log, Step::Ended(target.session_id.clone(), reason));
-        Ok(())
+    fn end<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reason: TurnEnd,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            push(&self.log, Step::Ended(target.session_id.clone(), reason));
+            Ok(())
+        })
     }
 }
 
@@ -417,7 +441,9 @@ async fn a_blocked_before_agent_ends_the_turn_without_streaming() {
     fixture
         .output
         .wait_for(|frame| {
-            frame["request_id"] == "blocked" && (frame["done"] == true || frame["type"] == "error")
+            frame["request_id"] == "blocked"
+                && (frame["done"] == true
+                    || matches!(frame["type"].as_str(), Some("error" | "chat_error")))
         })
         .await;
 
@@ -439,6 +465,12 @@ async fn a_blocked_before_agent_ends_the_turn_without_streaming() {
         "no content reaches the socket: {:?}",
         fixture.output.frames()
     );
+    assert!(fixture.output.frames().iter().any(|frame| {
+        frame["type"] == "chat_error"
+            && frame["code"] == "INTERNAL_ERROR"
+            && frame["request_id"] == "blocked"
+            && frame["error"] == BLOCK_REASON
+    }));
 }
 
 /// C3 (FAIL at RED). A completed turn evaluates Stop after its done frame.
@@ -449,12 +481,8 @@ async fn a_completed_turn_evaluates_stop_completed_after_done() {
 
     fixture.finished_turn(SHARED, "turn").await;
     let stop = Step::Lifecycle(LifecycleEvent::Stop, id(SESSION));
-    let evaluated = tokio::time::timeout(Duration::from_secs(2), async {
-        while !steps(&fixture.log).contains(&stop) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    let evaluated =
+        tokio::time::timeout(Duration::from_secs(2), fixture.log.stopped.notified()).await;
 
     let all = steps(&fixture.log);
     assert!(evaluated.is_ok(), "Stop was never evaluated: {all:?}");
@@ -556,6 +584,34 @@ async fn clear_and_delete_evaluate_session_end() {
 /// The decision host: a plan approval resolves the plan, every other decision is quiet.
 struct Decisions;
 
+struct NoPending;
+
+impl DecisionHost for NoPending {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: DecisionRequest<'a>,
+    ) -> BoxFut<'a, Result<DecisionOutcome, DecisionError>> {
+        Box::pin(async { Ok(DecisionOutcome::NotPending) })
+    }
+}
+
+#[tokio::test]
+async fn late_decisions_send_no_notifications_or_mode_change() {
+    let fixture = decisions("claude");
+    let runtime = fixture.runtime.with_decision_host(Arc::new(NoPending));
+    let mode = runtime.live_configuration(SHARED).unwrap().mode;
+    for frame in [
+        json!({"type":"ask_user_response", "conversation_id":SHARED,"tool_call_id":"q","answers":{}}),
+        json!({"type":"tool_approval_response", "conversation_id":SHARED,"tool_call_id":"a","decision":"approve"}),
+        json!({"type":"plan_approval_response", "conversation_id":SHARED,"tool_call_id":"p","decision":"approve"}),
+    ] {
+        dispatch(&runtime, &fixture.connection, frame).await;
+    }
+    assert!(lifecycle(&fixture.log).is_empty());
+    assert_eq!(runtime.live_configuration(SHARED).unwrap().mode, mode);
+}
+
 impl DecisionHost for Decisions {
     fn resolve<'a>(
         &'a self,
@@ -589,7 +645,6 @@ fn decisions(provider: &str) -> Fixture {
         },
         LiveConfig {
             mode: ChatMode::Plan,
-            plan_waiting: true,
             provider: Some(provider.into()),
             ..LiveConfig::default()
         },
@@ -669,7 +724,11 @@ async fn a_runtime_without_a_lifecycle_port_behaves_as_today() {
             Step::Done("turn".into()),
             Step::Prepared("running".into()),
             Step::Streamed("running".into()),
+            Step::Done("running".into()),
             Step::Ended(OTHER_SESSION.into(), TurnEnd::Stop),
         ]
     );
+    assert!(fixture.output.frames().iter().any(|frame| {
+        frame["request_id"] == "running" && frame["done"] == true && frame["interrupted"] == true
+    }));
 }

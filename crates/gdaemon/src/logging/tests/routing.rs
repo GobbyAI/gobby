@@ -4,7 +4,20 @@ use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use gobby_core::json::{Json, PYTHON, dumps};
+#[cfg(unix)]
+use gobby_core::route_family::BoxFut;
 use gobby_core::telemetry::{SampleValue, Telemetry, names::LOGGING_RECORDS_TOTAL};
+#[cfg(unix)]
+use gobby_ingress::{
+    pipeline::DispatchError,
+    sessions::{
+        cli_claim::{
+            ClaimDecision, Claimant, CliClaimStore, ProcessLiveness, StartupPin, TerminalOwner,
+            decide_cli_claim,
+        },
+        coordinator::StartupKey,
+    },
+};
 use tracing::dispatcher::with_default;
 
 use super::*;
@@ -311,6 +324,381 @@ fn records_before_config_go_to_stderr_verbatim_and_create_no_file() {
         "the pre-configuration sink created {}",
         logs.display()
     );
+}
+
+#[cfg(unix)]
+struct NoTerminal;
+
+#[cfg(unix)]
+impl CliClaimStore for NoTerminal {
+    fn live_terminal<'a>(
+        &'a self,
+        _: StartupKey<'a>,
+    ) -> BoxFut<'a, Result<Option<TerminalOwner>, DispatchError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn startup_pin<'a>(
+        &'a self,
+        _: StartupKey<'a>,
+    ) -> BoxFut<'a, Result<Option<StartupPin>, DispatchError>> {
+        panic!("no CLI to pin")
+    }
+
+    fn own_expired_terminal<'a>(
+        &'a self,
+        _: StartupKey<'a>,
+        _: StartupPin,
+    ) -> BoxFut<'a, Result<Option<String>, DispatchError>> {
+        panic!("no CLI to revive")
+    }
+
+    fn take_over<'a>(
+        &'a self,
+        _: StartupKey<'a>,
+        _: &'a TerminalOwner,
+        _: StartupPin,
+    ) -> BoxFut<'a, Result<bool, DispatchError>> {
+        panic!("no CLI to take over")
+    }
+}
+
+#[cfg(unix)]
+impl ProcessLiveness for NoTerminal {
+    fn is_dead(&self, _: u32, _: Option<f64>) -> bool {
+        panic!("no CLI whose liveness can be checked")
+    }
+}
+
+#[cfg(unix)]
+fn assert_family_warning<F: std::future::Future<Output = ()>>(
+    test: &str,
+    message: &str,
+    excluded: &[&str],
+    exercise: impl FnOnce(std::path::PathBuf) -> F,
+) {
+    const CHILD_HOME: &str = "GOBBY_LOGGING_TEST_FAMILY_CHILD_HOME";
+    if let Some(home) = std::env::var_os(CHILD_HOME) {
+        let home = std::path::PathBuf::from(home);
+        install_pre_config();
+        activate(settings_in(&home.join("logs")), None).expect("activate log routes");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fixture runtime")
+            .block_on(exercise(home));
+        return;
+    }
+
+    let home = tempfile::tempdir().expect("isolated logging home");
+    let output = Command::new(std::env::current_exe().expect("test binary path"))
+        .args(["--exact", test, "--nocapture"])
+        .current_dir(home.path())
+        .env(CHILD_HOME, home.path())
+        .output()
+        .expect("child test runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for file in ["daemon.log", "errors.log"] {
+        let log = read(&home.path().join("logs"), file);
+        assert_eq!(log.matches(message).count(), 1, "{message} in {file}");
+        for &text in excluded {
+            assert!(!log.contains(text), "{text} reached {file}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn project_files_home_warning_reaches_daemon_logs() {
+    assert_family_warning(
+        "logging::tests::routing::project_files_home_warning_reaches_daemon_logs",
+        "USER.md refused: files_home is not configured",
+        &[],
+        |home| async move {
+            assert_eq!(
+                gobby_projects::user_document::read_user_profile(&home).await,
+                Err("files_home is missing".to_owned())
+            );
+        },
+    );
+}
+
+#[cfg(unix)]
+async fn exercise_memory_restore_warning(
+    home: std::path::PathBuf,
+) -> Result<usize, gobby_memory::BackupFixtureError> {
+    use gobby_core::family::{ContextParts, Extensions, FamilyContext};
+    use gobby_core::postgres_pool::{Pool, PoolSettings};
+    use gobby_core::route_family::RouteFamily;
+    use gobby_memory::MemoryFamily;
+
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("isolated fixture endpoint");
+    let address = listener.local_addr().expect("fixture address");
+    let pool = Pool::build(
+        &format!("postgresql://fixture@{address}/fixture?sslmode=disable"),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-memory-log-fixture".into(),
+            acquire_timeout: std::time::Duration::from_secs(2),
+        },
+    )
+    .expect("construct the fixture pool");
+    let unbound = FamilyContext::unconfigured();
+    let context = FamilyContext::new(ContextParts {
+        publisher: unbound.publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(std::sync::Arc::new(pool)),
+        config: unbound.subscribe_config(),
+        home: home.clone(),
+        degraded: Default::default(),
+        config_publisher: unbound.config_publisher(),
+        startup: None,
+        extensions: Extensions::new(),
+    });
+    let memory = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&memory, &context)
+        .await
+        .expect("start isolated memory fixture");
+    memory
+        .restore_file_fixture(&home.join("missing-log-fixture-backup.jsonl"))
+        .await
+}
+
+#[cfg(unix)]
+#[test]
+fn memory_restore_warning_reaches_daemon_logs() {
+    assert_family_warning(
+        "logging::tests::routing::memory_restore_warning_reaches_daemon_logs",
+        "Memory backup restore failed",
+        &["missing-log-fixture-backup.jsonl"],
+        |home| async {
+            assert_eq!(
+                exercise_memory_restore_warning(home).await,
+                Err(gobby_memory::BackupFixtureError::Failed)
+            );
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn code_graph_adoption_warning_reaches_daemon_logs() {
+    const MALFORMED: &str = "untrusted-graph-project-marker";
+    assert_family_warning(
+        "logging::tests::routing::code_graph_adoption_warning_reaches_daemon_logs",
+        "Skipped 1 graph project id(s) that are not canonical UUIDs",
+        &[MALFORMED],
+        |_| async {
+            tokio::task::spawn_blocking(|| {
+                use gobby_code::node::hub::job_maintenance::adopt_unknown_graph_projects;
+                use gobby_test_support::database::start_run_database;
+                use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
+
+                let url = database_url_for_tests().expect("isolated test hub URL");
+                let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
+                    .expect("verify isolated test hub");
+                let database = start_run_database(&guard).expect("isolated run database");
+                let mut conn =
+                    gobby_core::postgres::connect_readwrite_without_grant(database.url())
+                        .expect("connect to isolated run database");
+                let adopted = adopt_unknown_graph_projects(&mut conn, &[MALFORMED.to_owned()]);
+                drop(conn);
+                database.teardown().expect("drop isolated run database");
+                assert!(
+                    adopted
+                        .expect("ignore the malformed graph project ID")
+                        .is_empty()
+                );
+            })
+            .await
+            .expect("complete graph project adoption");
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn code_index_breaker_warning_reaches_daemon_logs() {
+    const NAME: &str = "Vector sync";
+    const OPERATION: &str = "vector sync";
+    assert_family_warning(
+        "logging::tests::routing::code_index_breaker_warning_reaches_daemon_logs",
+        "Vector sync breaker open (1 consecutive transport failures): pausing vector sync for 30s",
+        &[],
+        |_| async {
+            use gobby_codeindex::jobs::breaker::{BreakerLimits, BreakerState, SyncCircuitBreaker};
+
+            let limits = BreakerLimits {
+                failure_threshold: 1,
+                ..BreakerLimits::default()
+            };
+            let mut breaker =
+                SyncCircuitBreaker::new(NAME, "embedding endpoint", OPERATION, limits);
+            breaker.record_failure();
+            assert_eq!(breaker.state(), BreakerState::Open);
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn process_routes_native_warnings_and_preserves_exclusions() {
+    use gobby_workflows::event::SessionSource;
+    use std::ffi::OsString;
+
+    const CHILD_LOGS: &str = "GOBBY_LOGGING_TEST_NATIVE_CHILD_LOGS";
+    const DAEMON_WARNING: &str = "agent workspace backup failed";
+    const INGRESS_WARNING: &str = "Could not read the hub machine id for a node hook route";
+    const ID_TAIL: &str = "oversized-external-id-tail-marker";
+    if let Some(dir) = std::env::var_os(CHILD_LOGS) {
+        install_pre_config();
+        tracing::warn!("native warning before activation");
+        activate(settings_in(Path::new(&dir)), None).expect("activate log routes");
+        assert!(gobby_core::vite_process::stop(
+            &gobby_core::vite_process::StopRequest {
+                home: Path::new(&dir),
+                web_dir: None,
+                environment: &[(OsString::from("GOBBY_TEST_PROTECT"), OsString::from("1"))]
+                    .into_iter()
+                    .collect(),
+                quiet: false,
+            }
+        ));
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fixture runtime")
+            .block_on(async {
+                let workspace = tempfile::tempdir().expect("fixture workspace");
+                std::fs::create_dir(workspace.path().join("invalid project"))
+                    .expect("invalid workspace project directory fixture");
+                crate::agent_workspace_maintenance::run_workspace_cron(workspace.path())
+                    .await
+                    .expect("workspace scan");
+                let response = gobby_ingress::node_hooks::serve(
+                    &gobby_core::family::FamilyContext::unconfigured(),
+                    axum::http::Request::new(axum::body::Body::empty()),
+                )
+                .await;
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                );
+                let external_id = format!("fixture-{}-{ID_TAIL}", "x".repeat(2048));
+                let decision = decide_cli_claim(
+                    &NoTerminal,
+                    &NoTerminal,
+                    None,
+                    Some(Claimant::NoCli),
+                    StartupKey {
+                        machine_id: "fixture-machine",
+                        source: SessionSource::Codex,
+                        external_id: &external_id,
+                    },
+                    true,
+                )
+                .await
+                .expect("fixture CLI claim reaches the unproven path");
+                assert!(matches!(decision, ClaimDecision::Unproven));
+            });
+
+        tracing::error!(target: "gdaemon::native_logging_test", "native fixture error");
+        tracing::warn!(
+            detail = "before\nfixture line break",
+            "native fixture escapes fields"
+        );
+        tracing::info!("native fixture info");
+        tracing::warn!(target: "gobby_ingress_extra::fixture", "near-prefix fixture warning");
+        tracing::warn!(target: "gobby_foreign::library", "foreign fixture warning");
+        tracing::warn!(target: "async_imap::client", "direct IMAP fixture warning");
+        tracing::warn!(target: "tungstenite::protocol", "direct WebSocket fixture warning");
+        tracing::warn!(target: "tokio_tungstenite::compat", "direct async WebSocket fixture warning");
+        tracing::event!(target: "gobby.daemon", tracing::Level::WARN, {
+            log.target = "async_imap::client", message = "bridged IMAP fixture warning"
+        });
+        tracing::event!(target: "gobby.daemon", tracing::Level::WARN, {
+            log.target = "tungstenite::protocol", message = "bridged WebSocket fixture warning"
+        });
+        tracing::event!(target: "gobby.daemon", tracing::Level::WARN, {
+            log.target = "tokio_tungstenite::compat", message = "bridged async WebSocket fixture warning"
+        });
+        tracing::warn!(target: "gobby.hooks.fixture", "dotted fixture warning");
+        return;
+    }
+
+    let home = tempfile::tempdir().expect("isolated logging home");
+    let logs = home.path().join("logs");
+    let output = Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "logging::tests::routing::process_routes_native_warnings_and_preserves_exclusions",
+            "--nocapture",
+        ])
+        .current_dir(home.path())
+        .env(CHILD_LOGS, &logs)
+        .output()
+        .expect("child test runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("native warning before activation"));
+
+    let daemon = read(&logs, "daemon.log");
+    let errors = read(&logs, "errors.log");
+    let hooks = read(&logs, "hooks.log");
+    for message in [
+        DAEMON_WARNING,
+        INGRESS_WARNING,
+        "native fixture error",
+        "stop_ui_server called during test - skipping",
+    ] {
+        assert_eq!(
+            daemon.matches(message).count(),
+            1,
+            "{message} in daemon.log"
+        );
+        assert_eq!(
+            errors.matches(message).count(),
+            1,
+            "{message} in errors.log"
+        );
+    }
+    assert_eq!(hooks.matches("dotted fixture warning").count(), 1);
+    assert_eq!(errors.matches("dotted fixture warning").count(), 1);
+    assert!(!daemon.contains("dotted fixture warning"));
+    assert!(daemon.contains("Hook mints nothing: its parent is missing or not inspectable"));
+    assert!(
+        daemon
+            .lines()
+            .any(|line| line.contains(r"before\nfixture line break")
+                && line.contains("native fixture escapes fields"))
+    );
+    for excluded in [
+        "native warning before activation",
+        "native fixture info",
+        "near-prefix fixture warning",
+        "foreign fixture warning",
+        "IMAP fixture warning",
+        "WebSocket fixture warning",
+        ID_TAIL,
+    ] {
+        assert!(
+            files_under(&logs)
+                .iter()
+                .all(|path| !std::fs::read_to_string(path)
+                    .unwrap_or_default()
+                    .contains(excluded)),
+            "{excluded} reached a log",
+        );
+    }
 }
 
 #[test]

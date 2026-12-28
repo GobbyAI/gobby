@@ -98,6 +98,7 @@ fn a_hub_connection_failure_names_the_connection_and_no_path() {
         code_vectors: CodeVectorSettings::default(),
         machine_id: "machine-retire-connection".to_string(),
         runtime_config_capture_degraded: false,
+        index_lease: None,
         indexing: gobby_core::config::IndexingConfig::default(),
         daemon_url: None,
         grant_ai: None,

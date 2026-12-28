@@ -26,6 +26,58 @@ fn state(value: Value) -> Map<String, Value> {
     value.as_object().expect("session variable object").clone()
 }
 
+/// The queued hook of a completed call still has to credit its files or say that it cannot (#27453).
+/// Without a hook the entry ends at the first boundary after its time, and always with its session.
+/// A call that ends in both maps is one line.
+#[test]
+fn a_turn_boundary_keeps_only_the_shell_entries_that_wait_for_their_credit() {
+    let now = OffsetDateTime::now_utc().unix_timestamp() as f64;
+    let entries = |root: &str| {
+        json!({
+            "exec-1": {root: "/fixture", "completed_at": now},
+            "exec-2": {root: "/fixture"},
+            "exec-3": {root: "/fixture", "completed_at": now - 601.0},
+        })
+    };
+    for (boundary, expected, warned) in [
+        (Boundary::Prompt, vec!["exec-1"], vec!["exec-3"]),
+        (Boundary::Interrupt, vec!["exec-1"], vec!["exec-3"]),
+        (Boundary::TurnEnd, vec!["exec-1"], vec!["exec-3"]),
+        (Boundary::SessionEnd, vec![], vec!["exec-1", "exec-3"]),
+    ] {
+        let logs = tempfile::NamedTempFile::new().expect("log file");
+        let writer = std::sync::Mutex::new(logs.reopen().expect("log writer"));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(writer)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut variables = state(json!({
+            "task_tool_bindings": {"codex:exec-1": {"pending": false}},
+            "worktree_shell_calls": entries("root"),
+            "claimed_shell_snapshots": entries("checkout_root"),
+        }));
+        assert!(matches!(
+            clear_pending(&mut variables, Uuid::nil(), boundary),
+            Ok(true)
+        ));
+        for name in SNAPSHOTS {
+            let kept: Vec<_> = variables[name]
+                .as_object()
+                .expect("entries")
+                .keys()
+                .collect();
+            assert_eq!(kept, expected, "{boundary:?} {name}");
+        }
+        let logged = std::fs::read_to_string(logs.path()).expect("log text");
+        let lines: Vec<_> = logged.lines().collect();
+        assert_eq!(lines.len(), warned.len(), "{boundary:?}: {lines:?}");
+        for (line, call) in lines.iter().zip(warned) {
+            assert!(line.contains(UNCREDITED) && line.contains(call), "{line}");
+        }
+    }
+}
+
 #[test]
 fn task_binding_start_freezes_selection_checkouts_and_outer_call_id() {
     let before = hook(

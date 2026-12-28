@@ -24,6 +24,7 @@ mod landing;
 pub(crate) mod plain;
 pub(crate) mod repair;
 mod rules;
+pub use rules::read_installed_project_policy;
 mod version_receipts;
 
 pub use envelope_git::dirty_paths;

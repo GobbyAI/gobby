@@ -57,9 +57,9 @@ pub use gterm_host::GtermRunHost;
 
 /// `snapshot_full`'s mode and line limit (`native_runtime.py:482-483`).
 const SNAPSHOT_MODE: &str = "text";
-const SNAPSHOT_MAX_LINES: usize = 10_000;
+pub(crate) const SNAPSHOT_MAX_LINES: usize = 10_000;
 /// The byte limit `snapshot` sends when its caller names none (`host_client.py:693`).
-const SNAPSHOT_MAX_BYTES: usize = 262_144;
+pub(crate) const SNAPSHOT_MAX_BYTES: usize = 262_144;
 /// `SNAPSHOT_CAPTURE_ATTEMPTS`, `SNAPSHOT_CAPTURE_RETRY_SECONDS` and
 /// `_TRANSIENT_CAPTURE_ERRORS` (`native_runtime.py:71-73`).
 const SNAPSHOT_ATTEMPTS: usize = 5;
@@ -266,29 +266,39 @@ struct Record {
 
 impl Record {
     fn of(row: &Terminal) -> Self {
-        let process = row.process.as_ref();
-        let pgid = process.and_then(|process| process.get("pgid")?.as_i64());
-        let born = process.and_then(|process| Birth::durable(process.get("start_time")?));
-        let slot = (|| {
-            Some(SlotIdentity {
-                epoch: row.host_epoch.clone()?,
-                slot: row
-                    .locator
-                    .as_ref()?
-                    .get("host_terminal_id")?
-                    .as_str()?
-                    .to_owned(),
-                terminal: row.id.to_string(),
-                pgid: pgid?,
-                born: born?,
-            })
-        })();
+        let slot = recorded_slot(row);
         Self {
             generation: row.attempt_generation,
+            group: slot
+                .as_ref()
+                .map(|slot| (slot.pgid, slot.born))
+                .or_else(|| recorded_group_identity(row)),
             slot,
-            group: pgid.zip(born),
         }
     }
+}
+
+pub(crate) fn recorded_group_identity(row: &Terminal) -> Option<(i64, Birth)> {
+    let process = row.process.as_ref()?;
+    let pgid = process.get("pgid")?.as_i64()?;
+    let born = Birth::durable(process.get("start_time")?)?;
+    Some((pgid, born))
+}
+
+pub(crate) fn recorded_slot(row: &Terminal) -> Option<SlotIdentity> {
+    let (pgid, born) = recorded_group_identity(row)?;
+    Some(SlotIdentity {
+        epoch: row.host_epoch.clone()?,
+        slot: row
+            .locator
+            .as_ref()?
+            .get("host_terminal_id")?
+            .as_str()?
+            .to_owned(),
+        terminal: row.id.to_string(),
+        pgid,
+        born,
+    })
 }
 
 /// The row, read again for one call.
@@ -319,6 +329,31 @@ fn grace_ms(deadline: Duration) -> u64 {
     }
 }
 
+/// The slot's text snapshot, asked for again while the host refuses it as transient. The
+/// caller bounds the whole wait.
+pub(crate) async fn settled_snapshot(
+    control: &mut dyn RunHostControl,
+    host_terminal_id: &str,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Result<Snapshot, ControlError> {
+    let mut attempt = 1;
+    loop {
+        match control
+            .snapshot(host_terminal_id, SNAPSHOT_MODE, max_bytes, max_lines)
+            .await
+        {
+            Err(ControlError::Host { error, .. })
+                if attempt < SNAPSHOT_ATTEMPTS && TRANSIENT_CAPTURE.contains(&error.as_str()) =>
+            {
+                attempt += 1;
+                sleep(SNAPSHOT_RETRY).await;
+            }
+            reply => return reply,
+        }
+    }
+}
+
 fn captured(snapshot: Snapshot) -> CapturedOutput {
     CapturedOutput {
         text: snapshot.text,
@@ -336,7 +371,11 @@ pub struct RunTerminalPort {
 }
 
 impl RunTerminalPort {
-    async fn read(&self, bound: Option<&TerminalIncarnation>) -> Option<Read> {
+    async fn read(
+        &self,
+        bound: Option<&TerminalIncarnation>,
+        expected: Option<&Terminal>,
+    ) -> Option<Read> {
         let id = self.terminal_id;
         let row = self
             .terminals
@@ -351,6 +390,20 @@ impl RunTerminalPort {
             Some(row)
                 if bound
                     .is_some_and(|bound| bound.attempt_generation != row.attempt_generation) =>
+            {
+                Read::OtherAttempt
+            }
+            Some(row)
+                if expected.is_some_and(|expected| {
+                    expected.id != row.id
+                        || expected.machine_id != row.machine_id
+                        || expected.project_id != row.project_id
+                        || expected.session_id != row.session_id
+                        || expected.agent_run_id != row.agent_run_id
+                        || expected.locator != row.locator
+                        || expected.locator_key != row.locator_key
+                        || expected.host_epoch != row.host_epoch
+                }) =>
             {
                 Read::OtherAttempt
             }
@@ -397,7 +450,7 @@ impl RunTerminalPort {
         &self,
         bound: Option<&TerminalIncarnation>,
     ) -> Result<Held<bool>, EffectFailure> {
-        let record = match self.read(bound).await {
+        let record = match self.read(bound, None).await {
             Some(Read::Row(record)) => record,
             Some(Read::OtherAttempt) => return Ok(Held::OtherAttempt),
             Some(Read::Missing) | None => return Err(failure(PRESENCE_UNPROVEN)),
@@ -418,8 +471,10 @@ impl RunTerminalPort {
     async fn capture_now(
         &self,
         bound: Option<&TerminalIncarnation>,
+        expected: Option<&Terminal>,
+        max_lines: usize,
     ) -> Result<Held<Option<CapturedOutput>>, EffectFailure> {
-        let record = match self.read(bound).await {
+        let record = match self.read(bound, expected).await {
             Some(Read::Row(record)) => record,
             Some(Read::OtherAttempt) => return Ok(Held::OtherAttempt),
             Some(Read::Missing) | None => return Err(failure(CAPTURE_UNAVAILABLE)),
@@ -433,31 +488,29 @@ impl RunTerminalPort {
         let Some(slot) = record.slot.as_ref() else {
             return Err(failure(CAPTURE_UNAVAILABLE));
         };
-        for attempt in 0..SNAPSHOT_ATTEMPTS {
-            if attempt > 0 {
-                sleep(SNAPSHOT_RETRY).await;
+        let capture = settled_snapshot(
+            control.as_mut(),
+            &slot.slot,
+            SNAPSHOT_MAX_BYTES,
+            max_lines.min(SNAPSHOT_MAX_LINES),
+        );
+        match timeout_at(end, capture).await {
+            Ok(Ok(snapshot)) => Ok(Held::Attempt(Some(captured(snapshot)))),
+            Ok(Err(ControlError::Host { error, .. })) if GONE.contains(&error.as_str()) => {
+                Ok(Held::Attempt(None))
             }
-            let reply = timeout_at(
-                end,
-                control.snapshot(
-                    &slot.slot,
-                    SNAPSHOT_MODE,
-                    SNAPSHOT_MAX_BYTES,
-                    SNAPSHOT_MAX_LINES,
-                ),
-            )
-            .await;
-            match reply {
-                Ok(Ok(snapshot)) => return Ok(Held::Attempt(Some(captured(snapshot)))),
-                Ok(Err(ControlError::Host { error, .. }))
-                    if TRANSIENT_CAPTURE.contains(&error.as_str()) => {}
-                Ok(Err(ControlError::Host { error, .. })) if GONE.contains(&error.as_str()) => {
-                    return Ok(Held::Attempt(None));
-                }
-                Ok(Err(_)) | Err(_) => return Err(failure(CAPTURE_UNAVAILABLE)),
-            }
+            Ok(Err(_)) | Err(_) => Err(failure(CAPTURE_UNAVAILABLE)),
         }
-        Err(failure(CAPTURE_UNAVAILABLE))
+    }
+
+    pub(crate) async fn capture_tail(
+        &self,
+        expected: &Terminal,
+        max_lines: usize,
+    ) -> Result<Held<Option<CapturedOutput>>, EffectFailure> {
+        let bound = TerminalIncarnation::from(expected);
+        self.capture_now(Some(&bound), Some(expected), max_lines)
+            .await
     }
 
     async fn stop_now(
@@ -466,7 +519,7 @@ impl RunTerminalPort {
         deadline: Duration,
     ) -> StopResult {
         let end = Instant::now() + deadline;
-        let record = match self.read(bound).await {
+        let record = match self.read(bound, None).await {
             Some(Read::Row(record)) => record,
             Some(Read::OtherAttempt) => return Ok(Held::OtherAttempt),
             Some(Read::Missing) | None => return Err(failure(STOP_UNPROVEN)),
@@ -506,18 +559,14 @@ impl RunTerminalPort {
         };
         // The answer proves nothing: the inventory and the group decide.
         let _ = timeout_at(end, control.kill_reporting(&slot.slot, grace_ms(deadline))).await;
-        loop {
-            if self.group_state(record.group) == GroupState::Dead
-                && matches!(
-                    timeout_at(end, control.list()).await,
-                    Ok(Ok(inventory)) if slot.proven_absent(&inventory)
-                )
-            {
-                return Held::Attempt(StopOutcome::Confirmed);
-            }
-            if !wait_poll(end).await {
-                return Held::Attempt(StopOutcome::Uncertain);
-            }
+        let proven = wait_for_host_absence(control.as_mut(), slot, end, || {
+            self.group_state(record.group) == GroupState::Dead
+        })
+        .await;
+        if proven {
+            Held::Attempt(StopOutcome::Confirmed)
+        } else {
+            Held::Attempt(StopOutcome::Uncertain)
         }
     }
 
@@ -575,12 +624,34 @@ impl RunTerminalPort {
         }
     }
 
-    /// Logs a failure by run id and code alone.
+    /// Logs a failure by run id and delivery stage.
     fn logged<T>(&self, result: Result<T, EffectFailure>) -> Result<T, EffectFailure> {
         if let Err(failed) = &result {
-            tracing::warn!(run_id = %self.run_id, code = %failed.code, "run terminal effect not proven");
+            tracing::warn!(run_id = %self.run_id, stage = ?failed.stage, "run terminal effect not proven");
         }
         result
+    }
+}
+
+/// Confirms that both the recorded process group and the in-epoch slot are gone.
+pub(crate) async fn wait_for_host_absence(
+    control: &mut dyn RunHostControl,
+    slot: &SlotIdentity,
+    end: Instant,
+    group_dead: impl Fn() -> bool,
+) -> bool {
+    loop {
+        if group_dead()
+            && matches!(
+                timeout_at(end, control.list()).await,
+                Ok(Ok(inventory)) if slot.proven_absent(&inventory)
+            )
+        {
+            return true;
+        }
+        if !wait_poll(end).await {
+            return false;
+        }
     }
 }
 
@@ -606,7 +677,9 @@ impl RunTerminal for RunTerminalPort {
         &'a self,
         bound: Option<&'a TerminalIncarnation>,
     ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>> {
-        Box::pin(async move { self.logged(self.capture_now(bound).await) })
+        Box::pin(
+            async move { self.logged(self.capture_now(bound, None, SNAPSHOT_MAX_LINES).await) },
+        )
     }
 
     fn stop<'a>(

@@ -22,3 +22,11 @@ pub(super) fn real_uid(_pid: u32) -> Option<u32> {
 pub(super) fn own_uid() -> u32 {
     u32::MAX
 }
+
+pub(super) fn effective_uid(_pid: u32) -> Option<u32> {
+    None
+}
+
+pub(super) fn own_euid() -> u32 {
+    u32::MAX
+}

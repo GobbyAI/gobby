@@ -8,7 +8,7 @@ use std::{
 };
 
 use gobby_core::{
-    postgres_pool::{Pool, Transaction},
+    postgres_pool::{FenceCapture, Pool, Transaction},
     session_variables::SessionVariableMutation,
 };
 use gobby_ingress::{
@@ -58,16 +58,20 @@ pub(crate) async fn settle_session_receipts(
         .await
         .map_err(settlement_unavailable)??;
     let lock = SessionVariableMutation { session_id: id };
+    let mut failed = 0;
     for receipt in confirmed {
         let result = pool
             .transaction(Some(&lock), async |tx| {
                 settle_in(tx, id, admitted, &receipt).await
             })
             .await;
-        if let Err(error) = result {
+        if result.is_err() {
             // A failed transaction leaves the carrier and prepared row available for retry.
-            tracing::warn!(%error, "Could not settle hook delivery receipt");
+            failed += 1;
         }
+    }
+    if failed > 0 {
+        tracing::warn!(session_id = %id, failed, "Could not settle hook delivery receipt");
     }
     Ok(())
 }
@@ -78,16 +82,15 @@ async fn prepared_receipts(
     admitted: HookMutationScope,
 ) -> anyhow::Result<Vec<PreparedReceipt>> {
     let client = pool.get().await?;
-    let rows = client
-        .query(
-            "SELECT r.receipt_id, r.current_envelope_id, r.original_envelope_id, r.delivery_generation
-             FROM hook_receipt_effects r JOIN sessions s ON s.id = r.session_id
-             WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3
-               AND r.state = 'prepared'
-             ORDER BY r.created_at, r.receipt_id",
-            &[&session, &admitted.machine_id, &admitted.project_id],
-        )
-        .await?;
+    let rows = FenceCapture::cut(client.query(
+        "SELECT r.receipt_id, r.current_envelope_id, r.original_envelope_id, r.delivery_generation
+         FROM hook_receipt_effects r JOIN sessions s ON s.id = r.session_id
+         WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3
+           AND r.state = 'prepared'
+         ORDER BY r.created_at, r.receipt_id",
+        &[&session, &admitted.machine_id, &admitted.project_id],
+    ))
+    .await??;
     rows.iter()
         .map(|row| {
             Ok(PreparedReceipt {
@@ -211,7 +214,7 @@ async fn settle_in(
     Ok(())
 }
 
-fn settlement_unavailable(error: impl std::fmt::Display) -> DispatchError {
-    tracing::warn!(%error, "Hook receipt settlement is unavailable");
+fn settlement_unavailable(_error: impl std::fmt::Display) -> DispatchError {
+    tracing::warn!("Hook receipt settlement is unavailable");
     DispatchError::SeamUnavailable
 }

@@ -396,6 +396,7 @@ async fn an_inconclusive_lock_check_waits_and_the_hard_deadline_loses_the_lease(
 #[tokio::test]
 async fn a_transition_during_a_lock_check_keeps_the_original_answer_window() -> Result<()> {
     database_case(async |db| {
+        let (logs, _logs) = warnings();
         let run = running_lease(
             db,
             Duration::from_secs(2),
@@ -415,14 +416,29 @@ async fn a_transition_during_a_lock_check_keeps_the_original_answer_window() -> 
         let exit = timeout(Duration::from_secs(6), run.task)
             .await
             .context("the transition ends the heartbeat at its original window")???;
-        let took = started.elapsed();
+        let proxy_elapsed = started.elapsed();
+        assert_eq!(exit, SupervisorExit::LeaseLost);
+        let warnings = logs.lines();
+        let elapsed_ms = warnings.iter().find_map(|line| {
+            let (_, elapsed) =
+                line.split_once("lease heartbeat unanswered at its transition deadline (")?;
+            elapsed.strip_suffix(" ms)")?.parse::<u64>().ok()
+        });
+        let took = Duration::from_millis(
+            elapsed_ms
+                .with_context(|| format!("expected a transition-deadline loss: {warnings:?}"))?,
+        );
         let window = Duration::from_secs(5);
         assert!(
             took >= window - EARLY && took <= window + LATE,
             "exited after {} ms, outside the five-second transition window",
             took.as_millis()
         );
-        assert_eq!(exit, SupervisorExit::LeaseLost);
+        assert!(
+            proxy_elapsed <= window + LATE,
+            "the original reply was held for {} ms before exit",
+            proxy_elapsed.as_millis()
+        );
         drop(held);
         Ok(())
     })

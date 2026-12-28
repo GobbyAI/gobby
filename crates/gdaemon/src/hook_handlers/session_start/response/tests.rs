@@ -1014,15 +1014,16 @@ fn native_adapter_uses_the_settled_row_and_persists_owned_context() -> anyhow::R
             ("gobby_terminal_id".into(), json!("refused-terminal")),
             ("task_id".into(), json!("foreign-task")),
         ]);
+        let lifecycle = || LifecycleRow {
+            identity: row.clone(),
+            parent_id: None,
+            agent_run_id: None,
+            transcript_path: None,
+            terminal_context: None,
+            admission: RowAdmission::Live,
+        };
         let settled = MaterializedStart::Ready {
-            row: Box::new(LifecycleRow {
-                identity: row.clone(),
-                parent_id: None,
-                agent_run_id: None,
-                transcript_path: None,
-                terminal_context: None,
-                admission: RowAdmission::Live,
-            }),
+            row: Box::new(lifecycle()),
             mode: StartMode::Startup,
             pre_created: false,
         };
@@ -1045,6 +1046,16 @@ fn native_adapter_uses_the_settled_row_and_persists_owned_context() -> anyhow::R
             .await?;
         assert_eq!(persisted.get::<_, &str>(0), "committed");
         assert_eq!(persisted.get::<_, &str>(1), "fixture-canonical");
+        event
+            .metadata
+            .insert("_native_subagent_binding".into(), json!(true));
+        event.data.insert("model".into(), json!("child-model"));
+        ports.observe_model(&event, Some(&lifecycle())).await?;
+        let parent_model: String = client
+            .query_one("SELECT model FROM sessions WHERE id = $1", &[&row.id])
+            .await?
+            .get(0);
+        assert_eq!(parent_model, "fixture-canonical");
         let variables: Value = persisted.get(2);
         assert_eq!(variables["user_profile_content"], "Fixture profile");
         assert_eq!(variables["_agent_context_rehydrate_pending"], true);

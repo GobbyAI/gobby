@@ -1,9 +1,10 @@
-//! The terminal half of a compaction: the turn composer records the submit, the worker handoff
-//! settles the boundary, and the Python worker continues a Grok handoff.
+//! The terminal half of a compaction: submit recording, boundary settlement, and continuation.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::Pool;
 use gobby_ingress::seams::HandlerError;
 use tokio::time::Instant;
 
@@ -19,6 +20,7 @@ const CONTINUATION: Duration = Duration::from_secs(5);
 
 /// The daemon's terminal owners, shared by every delivery.
 pub(super) struct TerminalOwners {
+    pub(super) pool: Arc<Pool>,
     pub(super) turns: Arc<dyn TurnComposer>,
     pub(super) handoff: Arc<dyn WorkerHandoff>,
     pub(super) worker: Arc<WorkerOps>,
@@ -31,11 +33,11 @@ pub(super) struct BoundTerminal<'a> {
 }
 
 impl CompactionTerminal for BoundTerminal<'_> {
-    fn record_submit(&self, _: CompactionTarget) -> CompactionEffect<'_> {
-        Box::pin(async {
+    fn record_submit(&self, _: CompactionTarget, at: DateTime<Utc>) -> CompactionEffect<'_> {
+        Box::pin(async move {
             self.owners
                 .turns
-                .submitted(self.binding)
+                .submitted(self.binding, at)
                 .await
                 .map_err(|_| HandlerError::SeamUnavailable {
                     message: "The compaction submit could not be recorded".into(),
@@ -67,7 +69,11 @@ impl CompactionTerminal for BoundTerminal<'_> {
         session: &'a CompactionSession,
     ) -> CompactionEffect<'a> {
         Box::pin(async move {
+            if self.owners.handoff.continue_native(self.binding).await {
+                return Ok(());
+            }
             let continuation = CompactContinuation {
+                pool: &self.owners.pool,
                 worker: &self.owners.worker,
                 deadline: Instant::now() + CONTINUATION,
             };

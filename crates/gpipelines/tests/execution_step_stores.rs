@@ -12,7 +12,7 @@ use gobby_pipelines::executions::{
     HistorySummary, StepExecution, StepStatus, StepUpdate,
 };
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use postgres::Client;
 use serde_json::json;
 use tokio::runtime::{Builder, Runtime};
@@ -43,14 +43,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Option<Self> {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => {
-                eprintln!("skipped: DATABASE_URL is not set");
-                return None;
-            }
-            Err(_) => panic!("invalid test database settings"),
-        };
+        let url = database_url_for_tests().expect("valid test database settings");
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("test hub guard accepted the database settings");
         let identity = schema_identity();
@@ -665,8 +658,7 @@ fn consume_step_approval_approves_once_and_clears_token() {
         return;
     };
     let execution = fixture.execution(PROJECT, "alpha-pipeline", "waiting_approval", None, 10.0);
-    // Already past its timeout: Python's consume has no expiry predicate.
-    let id = fixture.waiting_step(execution, "step-gate", "token-approve", 300.0, 10);
+    let id = fixture.waiting_step(execution, "step-gate", "token-approve", 300.0, 600);
     fixture.set_step(
         id,
         "error = 'stale error', output_json = '{\"kept\": true}'",
@@ -710,6 +702,39 @@ fn consume_step_approval_approves_once_and_clears_token() {
         fixture.run(store.get_step_by_approval_token("token-approve")),
         Ok(None)
     );
+}
+
+#[test]
+fn consume_step_approval_refuses_overdue_decisions_without_changing_the_step() {
+    let Some(mut fixture) = Fixture::new() else {
+        return;
+    };
+    let execution = fixture.execution(PROJECT, "alpha-pipeline", "waiting_approval", None, 10.0);
+    let id = fixture.waiting_step(execution, "step-gate", "token-overdue", 300.0, 10);
+    let before = fixture.step_row(id).expect("overdue step exists");
+    let store = fixture.store(Some(PROJECT));
+
+    assert_eq!(
+        fixture.run(store.consume_step_approval(
+            "token-overdue",
+            StepStatus::Pending,
+            Some("operator-one"),
+            None,
+        )),
+        Ok(None)
+    );
+    assert_eq!(fixture.step_row(id).as_ref(), Some(&before));
+
+    assert_eq!(
+        fixture.run(store.consume_step_approval(
+            "token-overdue",
+            StepStatus::Failed,
+            Some("operator-two"),
+            Some("late rejection"),
+        )),
+        Ok(None)
+    );
+    assert_eq!(fixture.step_row(id).as_ref(), Some(&before));
 }
 
 #[test]

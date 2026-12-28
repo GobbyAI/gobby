@@ -5,13 +5,14 @@ use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Dura
 use gobby_core::{
     ai::embeddings::embed_batch,
     config::{EmbeddingConfig, FalkorConfig, QdrantConfig},
-    embedding_generation::{CollectionRebuildSeam, EmbeddingGenerationError as Error},
+    embedding_generation::{CollectionRebuildSeam, EmbeddingGenerationError as Error, SwitchPhase},
     loopback::dial_localhost_as_loopback,
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool, TransactionError},
     project_fence::{ProjectFenceError, ProjectWriteFence},
     qdrant::{self, UpsertRequest},
 };
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -20,6 +21,8 @@ use crate::{graph::writer, store::StoreError};
 const PAGE: i64 = 100;
 type Result<T = ()> = std::result::Result<T, Error>;
 type SwitchFuture<'a> = Pin<Box<dyn Future<Output = Result> + Send + 'a>>;
+type PointWriteCheck = Arc<dyn Fn() -> SwitchFuture<'static> + Send + Sync>;
+type GraphWriteCheck = Arc<dyn Fn(SwitchPhase) -> SwitchFuture<'static> + Send + Sync>;
 
 /// Rebuilds memory points in the switch-owned physical collection and stages graph vectors.
 /// The switch owns collection creation, the change ledger, and the serving flip fence.
@@ -28,6 +31,8 @@ pub struct MemoryCollectionRebuild {
     qdrant: QdrantConfig,
     graph: Option<(FalkorConfig, String)>,
     target_dimension: u32,
+    point_write_check: Option<PointWriteCheck>,
+    graph_write_check: Option<GraphWriteCheck>,
 }
 
 impl MemoryCollectionRebuild {
@@ -46,10 +51,40 @@ impl MemoryCollectionRebuild {
             qdrant,
             graph,
             target_dimension,
+            point_write_check: None,
+            graph_write_check: None,
         })
     }
 
-    async fn rebuild_points(&self, physical_name: &str, config: &EmbeddingConfig) -> Result {
+    /// Run a caller-owned check inside the project fence before each point mutation.
+    #[must_use]
+    pub fn with_point_write_check<F>(
+        mut self,
+        check: impl Fn() -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result> + Send + 'static,
+    {
+        self.point_write_check = Some(Arc::new(move || Box::pin(check())));
+        self
+    }
+
+    /// Keep deployment authority through switch writes and run this phase check for graph mutations.
+    #[must_use]
+    pub fn with_switch_write_check<F>(
+        mut self,
+        check: impl Fn(SwitchPhase) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result> + Send + 'static,
+    {
+        self.graph_write_check = Some(Arc::new(move |phase| Box::pin(check(phase))));
+        self
+    }
+
+    /// Fill the supplied collection with memory points. The caller owns the
+    /// collection schema and binding. Graph staging belongs to managed switches.
+    pub async fn rebuild_points(&self, physical_name: &str, config: &EmbeddingConfig) -> Result {
         let mut after: Option<Uuid> = None;
         loop {
             let rows = self
@@ -98,7 +133,11 @@ impl MemoryCollectionRebuild {
         for (project, points) in projects {
             let qdrant = self.qdrant.clone();
             let physical_name = physical_name.to_owned();
+            let check = self.point_write_check.clone();
             self.write(Some(project), async move {
+                if let Some(check) = check {
+                    check().await?;
+                }
                 tokio::task::spawn_blocking(move || {
                     qdrant::upsert(&qdrant, &physical_name, points)
                 })
@@ -112,7 +151,8 @@ impl MemoryCollectionRebuild {
         Ok(())
     }
 
-    async fn replay(
+    /// Reproject a ledger row from current memory storage into the supplied collection.
+    pub async fn replay_point(
         &self,
         source_id: &str,
         physical_name: &str,
@@ -138,7 +178,11 @@ impl MemoryCollectionRebuild {
         }
         let qdrant = self.qdrant.clone();
         let physical_name = physical_name.to_owned();
+        let check = self.point_write_check.clone();
         self.write(None, async move {
+            if let Some(check) = check {
+                check().await?;
+            }
             tokio::task::spawn_blocking(move || {
                 qdrant::delete_points(&qdrant, &physical_name, &[id.to_string()])
             })
@@ -176,7 +220,11 @@ impl MemoryCollectionRebuild {
             }
             for (project, vectors) in projects {
                 let graph = graph.clone();
+                let check = self.graph_write_check.clone();
                 self.write(project, async move {
+                    if let Some(check) = check {
+                        check(SwitchPhase::Building).await?;
+                    }
                     writer::switch_graph_operation(graph, move |connection| {
                         writer::stage_entity_vectors(connection, dimension, &vectors)
                     })
@@ -190,6 +238,7 @@ impl MemoryCollectionRebuild {
 
     async fn update_graph(
         &self,
+        phase: SwitchPhase,
         update: impl FnOnce(&mut gobby_core::falkor::GraphClient) -> std::result::Result<(), StoreError>
         + Send
         + 'static,
@@ -197,7 +246,11 @@ impl MemoryCollectionRebuild {
         let Some(graph) = self.graph.clone() else {
             return Ok(());
         };
+        let check = self.graph_write_check.clone();
         self.write(None, async move {
+            if let Some(check) = check {
+                check(phase).await?;
+            }
             writer::switch_graph_operation(graph, update)
                 .await
                 .map_err(|_| Error::Unavailable)
@@ -210,21 +263,39 @@ impl MemoryCollectionRebuild {
         project: Option<Uuid>,
         operation: impl Future<Output = Result> + Send + 'static,
     ) -> Result {
-        let fence = ProjectWriteFence::new(Arc::clone(&self.pool));
-        // Keep the fence attached to blocking I/O even if the caller cancels its await.
-        tokio::spawn(async move {
-            match project {
-                Some(project) => match fence.writer(project, operation).await {
-                    Ok(result) => result,
-                    Err(ProjectFenceError::Busy | ProjectFenceError::MissingProject(_)) => Ok(()),
-                    Err(_) => Err(Error::Unavailable),
-                },
-                None => fence
-                    .global_writer(operation)
+        let pool = Arc::clone(&self.pool);
+        let deployment_fenced = self.graph_write_check.is_some();
+        // A cancelled caller must leave both fences attached until the bounded I/O returns.
+        tokio::spawn(FenceCapture::carry(async move {
+            let fence = ProjectWriteFence::new(Arc::clone(&pool));
+            let result = if deployment_fenced {
+                fence
+                    .writer_on_session(project, async |session| {
+                        pool.fenced_transaction_on_until(
+                            session,
+                            Instant::now() + pool.acquire_timeout(),
+                            async |_| Ok::<_, TransactionError>(operation.await),
+                        )
+                        .await
+                        .map_err(|_| Error::StaleRetarget)?
+                    })
                     .await
-                    .map_err(|_| Error::Unavailable)?,
+            } else {
+                match project {
+                    Some(project) => fence.writer(project, operation).await,
+                    None => fence.global_writer(operation).await,
+                }
+            };
+            match result {
+                Ok(result) => result,
+                Err(ProjectFenceError::Busy | ProjectFenceError::MissingProject(_))
+                    if project.is_some() =>
+                {
+                    Ok(())
+                }
+                Err(_) => Err(Error::Unavailable),
             }
-        })
+        }))
         .await
         .map_err(|_| Error::Unavailable)?
     }
@@ -251,17 +322,19 @@ impl CollectionRebuildSeam for MemoryCollectionRebuild {
     ) -> SwitchFuture<'a> {
         Box::pin(async move {
             validate_target(physical_name)?;
-            self.replay(source_id, physical_name, config).await
+            self.replay_point(source_id, physical_name, config).await
         })
     }
 
     fn promote<'a>(&'a self, _config: &'a EmbeddingConfig) -> SwitchFuture<'a> {
         let dimension = self.target_dimension;
-        Box::pin(self.update_graph(move |graph| writer::promote_entity_vectors(graph, dimension)))
+        Box::pin(self.update_graph(SwitchPhase::Flipping, move |graph| {
+            writer::promote_entity_vectors(graph, dimension)
+        }))
     }
 
     fn discard(&self) -> SwitchFuture<'_> {
-        Box::pin(self.update_graph(writer::discard_entity_vectors))
+        Box::pin(self.update_graph(SwitchPhase::Aborted, writer::discard_entity_vectors))
     }
 }
 

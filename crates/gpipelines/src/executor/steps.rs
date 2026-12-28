@@ -66,6 +66,7 @@ impl Executor {
             .collect();
 
         for step in step_list {
+            self.store.check_run_lease()?;
             let step_id = step_id(step);
             context.insert(
                 "invocation_id".to_owned(),
@@ -124,7 +125,9 @@ impl Executor {
             self.approvals
                 .check(step, &run.execution, &step_execution, run.pipeline)
                 .await?;
+            self.store.check_run_lease()?;
             let output = self.execute_step(step, &context, run).await?;
+            self.store.check_run_lease()?;
             if let Some(cancelled) = self.cancelled(execution_id).await? {
                 run.running_step = None;
                 self.close_pipeline_session(run.sessions.pipeline, run.sessions.caller)
@@ -187,6 +190,7 @@ impl Executor {
             run.execution = completed;
         }
         if let Some(delivery) = &self.delivery {
+            self.store.check_run_lease()?;
             delivery
                 .webhook_completed(&run.execution, run.pipeline)
                 .await;
@@ -198,6 +202,7 @@ impl Executor {
         self.emit("pipeline_completed", execution_id, completed)
             .await;
         if let Some(delivery) = &self.delivery {
+            self.store.check_run_lease()?;
             delivery
                 .notify_completion(execution_id, "completed", &run.name, Some(&outputs), None)
                 .await;
@@ -331,7 +336,8 @@ impl Executor {
             return self.run_nested(reference, context, run).await;
         }
         if step.get("mcp").is_some_and(|mcp| !mcp.is_null()) {
-            return run_mcp_step(self.tool_host.as_deref(), &rendered, run).await;
+            let host = self.tool_host.as_deref();
+            return run_mcp_step(host, &self.store, &rendered, run).await;
         }
         Ok(Value::Null)
     }

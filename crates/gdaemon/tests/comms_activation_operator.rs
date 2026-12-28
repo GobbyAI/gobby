@@ -1,5 +1,14 @@
 #![cfg(unix)]
 
+mod agent_menu;
+mod answer_mailbox;
+mod approvals;
+mod chat_replies;
+mod chat_turn;
+mod native_actions;
+mod questions;
+mod recorded_sends;
+
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, symlink};
@@ -8,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use gobby_agents::messaging::WakeDispatcher;
 use gobby_comms::adapter::{
     AdapterCall, ChannelAdapter, FetchedAttachment, InboundAttachment, InboundDelivery,
     InboundMessage, OutboundAttachment, OutboundMessage, PlatformIdentity, SecretLookup,
@@ -15,7 +25,7 @@ use gobby_comms::adapter::{
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, QuestionRoute,
+    OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::polling::InboundSink;
@@ -31,8 +41,9 @@ use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::comms_activation::{
-    CommsActivation, NativeCommsInputs, OperatorIo, OperatorIoInputs,
+    CommsActions, CommsActivation, NativeCommsInputs, OperatorIo, OperatorIoInputs,
 };
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::RunDatabase;
@@ -59,6 +70,9 @@ struct Rig {
     database: RunDatabase,
 }
 
+#[path = "comms_activation_operator/transcript_delivery.rs"]
+mod transcript_delivery;
+
 impl Rig {
     async fn new(
         adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
@@ -70,6 +84,7 @@ impl Rig {
             config,
             OperatorIoInputs {
                 stt_engine: engine,
+                chat_backend: None,
                 transcript_roots: Vec::new(),
                 telegram_adapter: None,
             },
@@ -80,7 +95,17 @@ impl Rig {
     async fn with_operator_inputs(
         adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
         config: Map<String, Value>,
+        operator: OperatorIoInputs,
+    ) -> Result<Self> {
+        Self::composed(adapters, config, operator, None).await
+    }
+
+    /// With `wakes` the owner answers natively and `actions` is never reached.
+    async fn composed(
+        adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
+        config: Map<String, Value>,
         mut operator: OperatorIoInputs,
+        wakes: Option<Arc<dyn WakeDispatcher>>,
     ) -> Result<Self> {
         let database = crate::fixture_database::ready_database().context("isolated A3 hub")?;
         let pool = Arc::new(Pool::build(
@@ -112,7 +137,16 @@ impl Rig {
                 &[&machine, &machine.to_string(), &owner],
             )
             .await?;
+        let deployment = "native-comms-operator-fixture";
+        connection
+            .execute(
+                "INSERT INTO deployment_runtime \
+                 (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'synthetic')",
+                &[&deployment],
+            )
+            .await?;
         drop(connection);
+        pool.rebind_fence(WriteFence::new(deployment, 1));
         let actions = Arc::new(Actions::new(pool.clone()));
         let adapters = Arc::new(Adapters(Mutex::new(adapters.into_iter().collect())));
         let mut active_values =
@@ -129,7 +163,10 @@ impl Rig {
             NativeCommsInputs {
                 pool: pool.clone(),
                 machine_id: machine,
-                actions: actions.clone(),
+                actions: match wakes {
+                    Some(wakes) => CommsActions::Native(wakes),
+                    None => CommsActions::Supplied(actions.clone()),
+                },
                 adapters,
                 secrets: Arc::new(SecretStore::new(pool.clone(), root.clone())),
             },
@@ -564,8 +601,12 @@ impl InboundComms for Actions {
         &'a self,
         _: &'a ChannelConfig,
         _: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
-        Box::pin(async { Ok(None) })
+    ) -> InboundCall<'a, OperatorTarget> {
+        Box::pin(async { Ok(OperatorTarget::Nobody) })
+    }
+
+    fn claim_offline_notice<'a>(&'a self, _: Uuid, _: &'a str, _: Uuid) -> InboundCall<'a, bool> {
+        unreachable!("no offline operator target")
     }
 
     fn recover_operator_messages(&self, _: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {
@@ -700,6 +741,15 @@ struct VoiceRig {
 
 impl VoiceRig {
     async fn new(enabled: bool, result: EngineResult, seconds: f64) -> Result<Self> {
+        Self::with_injection(enabled, result, seconds, true).await
+    }
+
+    async fn with_injection(
+        enabled: bool,
+        result: EngineResult,
+        seconds: f64,
+        inject_engine: bool,
+    ) -> Result<Self> {
         let engine = Arc::new(RecordingStt {
             result,
             requests: Mutex::default(),
@@ -709,6 +759,7 @@ impl VoiceRig {
             files: Mutex::new(HashMap::from([
                 ("text.txt".into(), (b"non-audio".as_slice(), "text/plain")),
                 ("first.ogg".into(), (FIRST_AUDIO, "Audio/OGG")),
+                ("decoder.ogg".into(), (&[42_u8; 512], "audio/ogg")),
                 (
                     "second.ogg".into(),
                     (b"second audio".as_slice(), "audio/ogg"),
@@ -725,7 +776,8 @@ impl VoiceRig {
                 json!(1024),
             ),
         ]);
-        let rig = Rig::new([adapter], Some(engine.clone()), config).await?;
+        let selected = inject_engine.then(|| engine.clone() as Arc<dyn SttEngine>);
+        let rig = Rig::new([adapter], selected, config).await?;
         let channel = channel("a3-voice");
         rig.seed_channel(&channel).await?;
         rig.activation.runtime().activate(&channel).await?;
@@ -761,6 +813,54 @@ impl VoiceRig {
         result.map_err(|error| anyhow::anyhow!("deliver voice fixture: {error}"))?;
         self.rig.message(&self.channel, id).await
     }
+}
+
+#[tokio::test]
+async fn telegram_voice_requires_an_injected_stt_engine() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const DECODER_FIXTURE: &str = "GOBBY_TEST_TELEGRAM_DECODER_FIXTURE";
+    if let Some(directory) = std::env::var_os(DECODER_FIXTURE) {
+        let fixture = VoiceRig::with_injection(true, EngineResult::Text, 7.0, false).await?;
+        let row = fixture
+            .send("voice-no-engine", CHAT, &["decoder.ogg"])
+            .await?
+            .context("admitted voice stored without an engine")?;
+        assert!(
+            !Path::new(&directory).join("decoder-ran").exists(),
+            "Telegram launched the fixture decoder without an injected STT engine"
+        );
+        assert_eq!(
+            row.metadata_json["voice_transcription_status"],
+            "unavailable"
+        );
+        assert_eq!(row.content, "fixture caption");
+        return Ok(());
+    }
+
+    let directory = tempfile::tempdir()?;
+    let decoder = directory.path().join("ffmpeg");
+    std::fs::write(
+        &decoder,
+        b"#!/bin/sh\n: > \"${0%/*}/decoder-ran\"\n/bin/cat > /dev/null\nprintf '\\001\\000'\n",
+    )?;
+    std::fs::set_permissions(&decoder, std::fs::Permissions::from_mode(0o700))?;
+    let output = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "comms_activation_operator::telegram_voice_requires_an_injected_stt_engine",
+        ])
+        .env("PATH", directory.path())
+        .env(DECODER_FIXTURE, directory.path())
+        .output()
+        .await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "Telegram decoder fixture subprocess failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1142,6 +1242,10 @@ struct TelegramRequests {
     calls: Vec<(String, Value)>,
     updates: VecDeque<Value>,
     rate_limit_next_send: bool,
+    rate_limit_after: Option<usize>,
+    lose_next_send_ack: bool,
+    refuse_sends: bool,
+    refuse_edits: bool,
 }
 
 struct TelegramLoopback {
@@ -1198,17 +1302,44 @@ async fn telegram_request(
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let mut requests = requests.lock().unwrap();
     requests.calls.push((name.into(), body));
-    let result = match name {
-        "getMe" => json!({"id": 42, "username": "fixture_bot"}),
-        "getUpdates" => json!(requests.updates.drain(..).collect::<Vec<_>>()),
-        "sendMessage" if std::mem::take(&mut requests.rate_limit_next_send) => {
+    if name == "sendMessage" {
+        if std::mem::take(&mut requests.lose_next_send_ack) {
+            return axum::http::StatusCode::OK.into_response();
+        }
+        let retry_after = if std::mem::take(&mut requests.rate_limit_next_send) {
+            Some(0)
+        } else {
+            match requests.rate_limit_after.take() {
+                Some(0) => Some(30),
+                Some(remaining) => {
+                    requests.rate_limit_after = Some(remaining - 1);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(retry_after) = retry_after {
             return (
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
                 axum::Json(json!({
                     "ok": false,
                     "description": TOKEN,
-                    "parameters": {"retry_after": 0},
+                    "parameters": {"retry_after": retry_after},
                 })),
+            )
+                .into_response();
+        }
+    }
+    let result = match name {
+        "getMe" => json!({"id": 42, "username": "fixture_bot"}),
+        "getUpdates" => json!(requests.updates.drain(..).collect::<Vec<_>>()),
+        "sendMessage" | "editMessageText"
+            if (name == "sendMessage" && requests.refuse_sends)
+                || (name == "editMessageText" && requests.refuse_edits) =>
+        {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(json!({"ok": false, "description": "synthetic refusal"})),
             )
                 .into_response();
         }
@@ -1241,7 +1372,10 @@ fn outbound(text: &str) -> OutboundMessage {
 struct BuilderAdmission;
 
 impl CallbackAdmission for BuilderAdmission {
-    fn admit<'a>(&'a self, _: &'a CallbackCandidate) -> BoxFut<'a, Option<CallbackGrant>> {
+    fn admit<'a>(
+        &'a self,
+        _: &'a CallbackCandidate,
+    ) -> BoxFut<'a, Result<Option<CallbackGrant>, StoreError>> {
         panic!("the owner must replace the builder's admission policy");
     }
 
@@ -1462,6 +1596,7 @@ async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -1680,6 +1815,7 @@ async fn telegram_config_writeback_and_rate_limit_reach_live_owner() -> Result<(
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 *factory_writer.lock().unwrap() = Some(writer.clone());
@@ -1958,6 +2094,7 @@ async fn agent_menu_refuses_a_channel_replaced_after_approval() -> Result<()> {
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -2668,6 +2805,7 @@ async fn reconnect_after_approval_refuses_the_old_press() -> Result<()> {
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -2798,6 +2936,7 @@ async fn reconnect_during_the_insert_refuses_the_settled_press() -> Result<()> {
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -2910,6 +3049,7 @@ async fn one_batch_of_forty_presses_commits_every_switch() -> Result<()> {
         loopback.config(),
         OperatorIoInputs {
             stt_engine: None,
+            chat_backend: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)

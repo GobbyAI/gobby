@@ -16,7 +16,7 @@ use super::{
     DecisionDraft, DecisionStatus, DreamAction, DreamPlanner, DreamRun, DreamStore,
     DreamStoreError, DreamVectors, PlannedAction,
     options::truthy,
-    planner::{self, Plan},
+    planner::{self, DreamPlannerSettings, Plan},
     related,
 };
 
@@ -98,6 +98,7 @@ pub struct DreamSweepConfig {
     pub prompt_path: String,
     pub truth_digest: Option<String>,
     pub max_tokens: Option<u32>,
+    pub planner: DreamPlannerSettings,
     pub min_action_confidence: f64,
     pub min_delete_confidence: f64,
     pub min_rescope_confidence: f64,
@@ -126,6 +127,7 @@ impl Default for DreamSweepConfig {
             prompt_path: Self::DEFAULT_PROMPT_KEY.to_owned(),
             truth_digest: None,
             max_tokens: Some(8192),
+            planner: DreamPlannerSettings::default(),
             min_action_confidence: 0.72,
             min_delete_confidence: 0.85,
             min_rescope_confidence: 0.85,
@@ -566,7 +568,7 @@ impl<'a, P: DreamPlanner> DreamSweep<'a, P> {
                             Err(super::DreamApplyError::InactiveRun(_)) => {
                                 return Err(DreamSweepError::InactiveRun);
                             }
-                            _ => log::debug!(
+                            _ => tracing::debug!(
                                 "Dream cursor did not advance for memory {}",
                                 action.memory_id
                             ),
@@ -689,7 +691,7 @@ impl Selection {
         if let Page::Snapshot(snapshot) = page {
             let hydrated: BTreeSet<Uuid> = rows.iter().map(|row| row.get(0)).collect();
             for id in snapshot.iter().filter(|id| !hydrated.contains(id)) {
-                log::info!("Skipping missing dream snapshot candidate {id}");
+                tracing::info!(target: "gobby.memory", "Skipping missing dream snapshot candidate {id}");
             }
         }
         rows.into_iter()

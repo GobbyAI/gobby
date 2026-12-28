@@ -833,7 +833,10 @@ class TerminalHostManager(HostShutdown):
     async def _connect(self) -> Any:
         if self._connector is not None:
             return await self._connector()
-        return await HostClient.connect(control_socket_path(self.socket_dir))
+        return await HostClient.connect(
+            control_socket_path(self.socket_dir),
+            write_ack_timeout_seconds=self.config.write_ack_timeout_seconds,
+        )
 
     async def _handshake(self, client: Any) -> tuple[Any, Any]:
         """Authenticate a fresh control connection and probe it.

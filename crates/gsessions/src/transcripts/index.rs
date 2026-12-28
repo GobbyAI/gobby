@@ -38,6 +38,8 @@ pub struct TranscriptIndex {
     pub(super) role_message_counts: BTreeMap<String, usize>,
     pub(super) session_stats: MessageStats,
     pub(super) safe_to_start_event: bool,
+    /// Whether a hidden prompt ended the last group, so the next message starts another.
+    pub(super) last_group_closed: bool,
     pub(super) parser_state: Value,
     pub(super) post_pass_adjustments: Vec<RenderedAdjustment>,
 }
@@ -178,6 +180,7 @@ impl TranscriptIndex {
             role_message_counts: BTreeMap::new(),
             session_stats: MessageStats::default(),
             safe_to_start_event: true,
+            last_group_closed: false,
             parser_state: json!({}),
             post_pass_adjustments: Vec::new(),
         }
@@ -211,6 +214,7 @@ pub(super) fn scan_index<'a>(
     let mut current = index
         .boundaries
         .last()
+        .filter(|_| !index.last_group_closed)
         .map(|boundary| (boundary.role.clone(), boundary.rendered_id.clone()));
     let mut parser_index = index.next_parser_index;
     let logical_end = lines.visit(file, start_byte, index.next_raw_line_no, |line| {
@@ -250,6 +254,11 @@ pub(super) fn scan_index<'a>(
         for (offset, record) in records.iter().enumerate() {
             let message = match record {
                 TranscriptRecord::Message(message) => message,
+                TranscriptRecord::GroupEnd => {
+                    current = None;
+                    index.last_group_closed = true;
+                    continue;
+                }
                 TranscriptRecord::ToolEvent(event_tool) => {
                     next_index = next_index.max(event.parsed_index.saturating_add(offset + 1));
                     if format == CliFormat::Agy
@@ -290,6 +299,7 @@ pub(super) fn scan_index<'a>(
                     .entry(id.clone())
                     .or_insert(message.index);
             }
+            index.last_group_closed = false;
             let role = classify_role(message);
             if current
                 .as_ref()

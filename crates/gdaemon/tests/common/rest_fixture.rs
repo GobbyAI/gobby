@@ -24,16 +24,19 @@ use gobby_core::admission::{
     AgentClaims, DispatchAuthority, InProcessDispatch, InProcessDispatchError, InternalCall,
     InternalCallError, OutboundRequest,
 };
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{
-    ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
+    RegisteredTool, ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
 };
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+use gobby_daemon::front_door::admission::agent::{
+    AgentAuthority, AuthorityUnavailable, HubAgentAuthority,
+};
 use gobby_daemon::front_door::admission::cookie::{SessionCookieVerifier, token_hash};
-use gobby_daemon::front_door::auth::AuthState;
+use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, ResolveFuture};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::InternalCaller;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
@@ -50,7 +53,8 @@ use gobby_daemon::mcp::registry_hook::{NativeToolsSlot, fill_native_tools};
 use gobby_daemon::mcp::resolve::AliasTable;
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::mcp::runtime::NativeRuntime;
-use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp::session::OwnerKey;
+use gobby_daemon::mcp::surface::{GatewayMount, McpTransport};
 use gobby_daemon::mcp::{serve_completion, serve_proxy};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
@@ -65,6 +69,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
 
 use crate::common::fixture_args::fixture_args;
 use crate::fixture_database::migrated_database;
@@ -446,6 +451,20 @@ async fn python(log: Arc<Log>, script: Arc<Script>) -> SocketAddr {
 /// The claim fixture's session is seeded active, so confirming its activity writes nothing.
 struct AlreadyActive;
 
+// The target-session tests also cover the coexistence path for caller context.
+struct LegacyCallerSessions(HubCallerSessions);
+
+impl CallerSessions for LegacyCallerSessions {
+    fn resolve<'a>(
+        &'a self,
+        inbound: &'a Parts,
+        reference: &'a str,
+        project: Option<&'a str>,
+    ) -> BoxFut<'a, Option<gobby_daemon::mcp::dispatch::CallContext>> {
+        self.0.resolve(inbound, reference, project)
+    }
+}
+
 impl gobby_tasks::write::claims::SessionActivity for AlreadyActive {
     fn confirm(&self, _session: uuid::Uuid, _project: uuid::Uuid) -> BoxFut<'_, bool> {
         Box::pin(async { true })
@@ -464,6 +483,7 @@ enum Extra {
     TaskClaim,
     SessionArgument,
     Operator,
+    OperatorCaller,
 }
 
 /// The four operator tools an operating fixture composes Native on `gobby-tasks-ops`.
@@ -637,7 +657,9 @@ impl ToolFamily for Family {
             ]
             .into_iter()
             .chain(match self.1 {
-                Extra::None | Extra::TaskClaim | Extra::Operator => Vec::new(),
+                Extra::None | Extra::TaskClaim | Extra::Operator | Extra::OperatorCaller => {
+                    Vec::new()
+                }
                 Extra::ConfigWrite => vec![Family::tool(&self.0, CONFIG_WRITE, |_, principal| {
                     config_write(principal)
                 })],
@@ -752,7 +774,7 @@ impl AgentAuthority for EveryAgentLive {
 pub(crate) struct Hub {
     pub(crate) pool: Arc<Pool>,
     pub(crate) runtime: tokio::runtime::Runtime,
-    run: RunDatabase,
+    pub(crate) run: RunDatabase,
 }
 
 impl Hub {
@@ -931,9 +953,20 @@ fn door_with_state(state: FrontDoorState, mount: Option<GatewayMount>) -> FrontD
     FrontDoor::new(state, routes)
 }
 
+/// Accepts any well-formed key as this one identity.
+struct SeededKey(KeyIdentity);
+
+impl KeyResolver for SeededKey {
+    fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async move { Ok(Some(self.0.clone())) })
+    }
+}
+
 pub(crate) struct Fixture {
     pub(crate) door: FrontDoor,
     pub(crate) state: FrontDoorState,
+    /// Who holds the `/mcp` entry the fixture's API key opens.
+    key_owner: OwnerKey,
     /// The stand-in for Python the door relays to.
     pub(crate) python: SocketAddr,
     pub(crate) log: Arc<Log>,
@@ -956,6 +989,21 @@ impl Fixture {
         Self::built(hub, mount, None, Extra::None).await
     }
 
+    pub(crate) fn discovery_door(&self) -> FrontDoor {
+        self.discovery_door_with_context(None)
+    }
+
+    pub(crate) fn discovery_door_with_context(
+        &self,
+        context: Option<gobby_core::family::FamilyContext>,
+    ) -> FrontDoor {
+        let state = state_over(self.python, context, &self._home, None);
+        let families = GatewayMount::Native.families(FAMILIES);
+        let backends = BTreeMap::from([("mcp_discovery".to_owned(), RouteBackend::Native)]);
+        let routes = RouteTable::new(&families, &backends, &state);
+        FrontDoor::new(state, routes)
+    }
+
     /// The native mount with the endpoint client's `slack` over a call's tool timeout and
     /// `route` deadline scaled down from 5 s and 30 s.
     pub(crate) async fn scaled(hub: &Hub, slack: Duration, route: Duration) -> Self {
@@ -966,6 +1014,34 @@ impl Fixture {
     /// against the hub.
     pub(crate) async fn configuring(hub: &Hub) -> Self {
         Self::built(hub, GatewayMount::Native, None, Extra::ConfigWrite).await
+    }
+
+    pub(crate) async fn operator_caller(hub: &Hub) -> Self {
+        Self::built(hub, GatewayMount::Native, None, Extra::OperatorCaller).await
+    }
+
+    pub(crate) async fn verified_agent_caller(hub: &Hub) -> Self {
+        Self::verified_agent_caller_with_transport(hub, McpTransport::Proxy).await
+    }
+
+    pub(crate) async fn verified_agent_caller_with_transport(
+        hub: &Hub,
+        transport: McpTransport,
+    ) -> Self {
+        let mut fixture = Self::built_with_transport(
+            hub,
+            GatewayMount::Native,
+            None,
+            Extra::OperatorCaller,
+            transport,
+        )
+        .await;
+        fixture.state = fixture
+            .state
+            .clone()
+            .with_agent_authority(Arc::new(HubAgentAuthority::new(Arc::clone(&hub.pool))));
+        fixture.door = door_with_state(fixture.state.clone(), Some(GatewayMount::Native));
+        fixture
     }
 
     /// The native mount with [`RELAY`] compiled Native.
@@ -988,8 +1064,47 @@ impl Fixture {
         Self::built(hub, GatewayMount::Native, None, Extra::SessionArgument).await
     }
 
+    /// The native mount with every tool `families` contribute to `server` compiled Native, and
+    /// every probe answered. Its API key belongs to `user` on `machine`, both seeded by the caller.
+    pub(crate) async fn serving(
+        hub: &Hub,
+        server: &'static str,
+        families: Vec<Box<dyn ToolFamily>>,
+        user: Uuid,
+        machine: Uuid,
+    ) -> Self {
+        let added = Some((server, families));
+        let mount = GatewayMount::Native;
+        let mut fixture =
+            Self::composed(hub, mount, None, Extra::None, added, McpTransport::Proxy).await;
+        let key = KeyIdentity {
+            user_id: user.to_string(),
+            machine_id: machine.to_string(),
+            key_id: KEY.into(),
+        };
+        fixture.key_owner = OwnerKey::ApiKey {
+            user_id: key.user_id.clone(),
+            machine_id: key.machine_id.clone(),
+            key_id: key.key_id.clone(),
+        };
+        fixture.state.auth = auth(Arc::new(SeededKey(key)));
+        fixture.door = door_with_state(fixture.state.clone(), Some(mount));
+        fixture
+    }
+
     /// Opens the `/mcp` entry [`SESSION`] for the fixture's API key: whether one is held.
     pub(crate) fn open_mcp_entry(&self) -> bool {
+        self.open_mcp_entry_as(self.key_owner.clone())
+    }
+
+    pub(crate) fn open_operator_mcp_entry(&self, token: &str) -> bool {
+        self.open_mcp_entry_as(OwnerKey::Browser {
+            user_id: CLASS_A_USER.into(),
+            cookie_session: token_hash(token),
+        })
+    }
+
+    fn open_mcp_entry_as(&self, owner: OwnerKey) -> bool {
         let Some(sessions) = self
             .state
             .context
@@ -1000,7 +1115,7 @@ impl Fixture {
         };
         if sessions.entry(SESSION).is_none() {
             let snapshot = sessions.snapshot();
-            sessions.admit(SESSION, api_key_owner(KEY), &snapshot);
+            sessions.admit(SESSION, owner, &snapshot);
         }
         sessions.entry(SESSION).is_some()
     }
@@ -1011,7 +1126,27 @@ impl Fixture {
         deadlines: Option<(Duration, Duration)>,
         extra: Extra,
     ) -> Self {
-        let config_write = extra == Extra::ConfigWrite;
+        Self::built_with_transport(hub, mount, deadlines, extra, McpTransport::Proxy).await
+    }
+
+    async fn built_with_transport(
+        hub: &Hub,
+        mount: GatewayMount,
+        deadlines: Option<(Duration, Duration)>,
+        extra: Extra,
+        transport: McpTransport,
+    ) -> Self {
+        Self::composed(hub, mount, deadlines, extra, None, transport).await
+    }
+
+    async fn composed(
+        hub: &Hub,
+        mount: GatewayMount,
+        deadlines: Option<(Duration, Duration)>,
+        extra: Extra,
+        added: Option<(&'static str, Vec<Box<dyn ToolFamily>>)>,
+        transport: McpTransport,
+    ) -> Self {
         let log = Arc::new(Log::default());
         let worker = Worker {
             log: Arc::clone(&log),
@@ -1061,7 +1196,21 @@ impl Fixture {
                 gobby_tasks::mcp::operator_fragments(Arc::new(pool)),
             ));
         }
+        let answers_probes =
+            matches!(extra, Extra::SessionArgument | Extra::OperatorCaller) || added.is_some();
+        let added_server = added.map(|(server, added)| {
+            families.extend(added);
+            server
+        });
         let registry = ToolRegistry::new(families).expect("the fixture family composes");
+        let added_tools: Vec<_> = added_server
+            .into_iter()
+            .flat_map(|server| {
+                let key = move |tool: &RegisteredTool| ToolKey::new(server, tool.name());
+                registry.tools(server).map(key)
+            })
+            .map(|key| (key, Backend::Native))
+            .collect();
         let entries = [
             "native_tool",
             "large_tool",
@@ -1092,7 +1241,8 @@ impl Fixture {
                     let server = gobby_tasks::mcp::OPS_SERVER;
                     (ToolKey::new(server, tool), Backend::Native)
                 }),
-        );
+        )
+        .chain(added_tools);
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries build with the preflight bound")
@@ -1117,12 +1267,15 @@ impl Fixture {
             Some((slack, route)) => client.with_deadlines(slack, route),
             None => client,
         };
-        let sessions: Arc<dyn CallerSessions> = if extra == Extra::SessionArgument {
-            Arc::new(HubCallerSessions::new(Arc::clone(&hub.pool)))
-        } else {
-            Arc::new(crate::mcp_intercept::FixtureSessions)
+        let sessions: Arc<dyn CallerSessions> = match extra {
+            Extra::OperatorCaller => Arc::new(HubCallerSessions::new(Arc::clone(&hub.pool))),
+            _ if answers_probes => Arc::new(LegacyCallerSessions(HubCallerSessions::new(
+                Arc::clone(&hub.pool),
+            ))),
+            _ => Arc::new(crate::mcp_intercept::FixtureSessions),
         };
         let tools = NativeTools::new(registry, table, sessions)
+            .with_machine((extra == Extra::OperatorCaller).then(|| AGENT_MACHINE.to_owned()))
             .with_leases(Arc::new(Leases::new(Arc::new(CountingLeases(Arc::clone(
                 &log,
             ))))))
@@ -1132,9 +1285,12 @@ impl Fixture {
             ))
             .with_proxy(serve_proxy(WorkerHandle::new(current), client));
         let mut extensions = Extensions::new();
+        if transport == McpTransport::Native {
+            extensions.insert(transport);
+        }
         extensions.insert(tools);
         extensions.insert(log.slot.clone());
-        if extra == Extra::SessionArgument {
+        if answers_probes {
             extensions.insert(Arc::new(PingAnswered) as Arc<dyn InternalCall>);
         }
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
@@ -1143,15 +1299,28 @@ impl Fixture {
         let context = handles.install(extensions, mount, no_node_name()).await;
         fill_native_tools(&context);
         let home = credential_home();
-        let state = state_over(
-            address,
-            Some(context),
-            &home,
-            config_write.then(|| Arc::new(SessionCookieVerifier::new(Arc::clone(&hub.pool)))),
-        );
+        let cookies = match extra {
+            Extra::ConfigWrite => Some(Arc::new(SessionCookieVerifier::new(Arc::clone(&hub.pool)))),
+            Extra::OperatorCaller => {
+                // Keep login verification working while the caller store pool is exhausted.
+                let pool = Pool::build(
+                    hub.run.url(),
+                    PoolSettings {
+                        max_size: 2,
+                        application_name: "gobby-gdaemon-operator-cookie-fixture".into(),
+                        acquire_timeout: Duration::from_secs(5),
+                    },
+                )
+                .expect("the operator login pool");
+                Some(Arc::new(SessionCookieVerifier::new(Arc::new(pool))))
+            }
+            _ => None,
+        };
+        let state = state_over(address, Some(context), &home, cookies);
         Self {
             door: door_with_state(state.clone(), Some(mount)),
             state,
+            key_owner: api_key_owner(KEY),
             python: address,
             log,
             worker,

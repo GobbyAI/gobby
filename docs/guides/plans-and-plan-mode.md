@@ -83,8 +83,10 @@ Plan mode is enforced through workflow/rule state. In plan mode:
 - A conversational draft is not deterministically validated. It must be
   materialized before file validation, review, registration, or expansion.
 - Other file writes are blocked by `block-edits-plan-mode.yaml`.
-- Shell mutation policy is unchanged; redirections and heredoc writes still use
-  the existing plan-mode shell restrictions.
+- The same rule refuses shell writes that Gobby recognizes, unless every target is
+  a writable plan-mode place. Commands it cannot judge, such as tests, builds and
+  scripts, run. Enable `block-unproven-shell-plan-mode` to refuse every shell
+  command that is not proven read-only.
 - `/gobby plan` does not create planning epics, review anchors, or per-round
   review tasks while drafting or reviewing. Registration waits for the real
   implementation root used by manual expansion.

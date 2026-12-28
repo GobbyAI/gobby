@@ -20,7 +20,9 @@ mod project_policy;
 mod repo;
 
 pub use cache::{LoadedRule, RuleDefinitionsCache, RuleSnapshot};
-pub use project_policy::{InstalledProjectPolicyError, read_installed_project_policy};
+pub use project_policy::{
+    InstalledProjectPolicyError, read_installed_project_policy, read_installed_project_policy_in,
+};
 pub use repo::{
     DefinitionsUnavailable, RuleDefinitionSource, RuleRepository, StoredRule, decode_tags,
 };

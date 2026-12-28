@@ -12,7 +12,8 @@ use gobby_core::session_variables::{SessionVariableError, SessionVariableMutatio
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_workflows::engine::FactReads;
-use gobby_workflows::engine::observers::task_bindings::complete_denied;
+use gobby_workflows::engine::observers::task_bindings::{complete_archived, complete_denied};
+use gobby_workflows::event::HookEvent;
 use gobby_workflows::evidence::receipt::BackgroundReceipt;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
@@ -29,6 +30,7 @@ mod tests;
 const OPERATIONS_VARIABLE: &str = "git_operation_ownership";
 const BINDINGS_VARIABLE: &str = "task_tool_bindings";
 const CALLS_VARIABLE: &str = "worktree_shell_calls";
+const SNAPSHOTS_VARIABLE: &str = "claimed_shell_snapshots";
 const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// The status limit of `worktree_shell_attribution.py:76`. It covers the file digests too.
 const DIGESTS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -455,7 +457,7 @@ impl<'a> GitOperationOwnership<'a> {
             host: self.host,
             scope,
             published: Map::new(),
-            fence: FenceCapture::current(),
+            fence: FenceCapture::current().map(FenceCapture::apart),
         };
         self.host
             .mutate_entries(
@@ -518,10 +520,11 @@ impl<'a> GitOperationOwnership<'a> {
             {
                 Ok(false) => {}
                 result => {
-                    if let Some(cleanup) = rollback.start() {
-                        cleanup
-                            .await
-                            .map_err(|_| GitOperationError::Unavailable)??;
+                    // Past the hook's cutoff the refusal goes out and the rollback runs on.
+                    if let Some(cleanup) = rollback.start()
+                        && let Ok(done) = FenceCapture::cut(cleanup).await
+                    {
+                        done.map_err(|_| GitOperationError::Unavailable)??;
                     }
                     return match result {
                         Ok(_) => Err(GitOperationError::Refused(format!(
@@ -653,6 +656,39 @@ pub async fn settle_hub_denied_call(
         changed |= complete_denied(variables, source, call_id);
         changed |= remove_worktree_calls(variables, call_id);
         (Ok(()), changed)
+    })
+    .await
+}
+
+/// Ends the task binding, the Git claim and the claimed snapshot of a call whose final result
+/// was archived. The match runs again inside this write, so a newer call that took the id since
+/// `call_id` was read keeps everything.
+pub async fn settle_hub_archived_call(
+    pool: &Pool,
+    scope: GitOperationScope,
+    deadline: Instant,
+    event: &HookEvent,
+    call_id: &str,
+) -> Result<(), GitOperationError> {
+    let keys = [OPERATIONS_VARIABLE, BINDINGS_VARIABLE, SNAPSHOTS_VARIABLE];
+    mutate_hub_variables(pool, scope, deadline, &keys, |variables| {
+        // Only the call that was read first may end here. `false` writes nothing back.
+        if !matches!(complete_archived(variables, event), Ok(Some(id)) if id == call_id) {
+            return (Ok(()), false);
+        }
+        if let Some(entries) = variables
+            .get_mut(OPERATIONS_VARIABLE)
+            .and_then(Value::as_object_mut)
+        {
+            cancel_entries(entries, |_, entry| pending_call(entry, call_id));
+        }
+        if let Some(snapshots) = variables
+            .get_mut(SNAPSHOTS_VARIABLE)
+            .and_then(Value::as_object_mut)
+        {
+            snapshots.remove(call_id);
+        }
+        (Ok(()), true)
     })
     .await
 }

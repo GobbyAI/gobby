@@ -16,6 +16,7 @@ use gobby_core::route_family::{
     BoxFut, ProxiedCheck, ReadPoint, ReadPointUnavailable, RouteFamily,
 };
 use gobby_daemon::front_door::FrontDoorState;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -519,8 +520,11 @@ impl KeyResolver for FixtureKey {
 struct Live;
 
 impl CapabilityLiveness for Live {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

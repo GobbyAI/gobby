@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
+use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_core::family::lifecycle::SpawnKind;
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::Ledger;
@@ -21,18 +22,24 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::*;
+use crate::front_door::hook_execution::lanes::HoldAdmission;
 use crate::front_door::hook_execution::replay::InboxReplay;
+use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::hook_extensions::{
     hook_extensions, hook_extensions_for_backend,
 };
 use crate::front_door::worker_admission::{AdmissionState, AdmissionWriter, admit};
+use crate::hold_open_interactions::startup::WebChatStart;
+use crate::hold_open_interactions::{ConversationLookup, HoldAuthorityUnavailable};
 use crate::hook_handlers::test_support::with_hook_database;
 use crate::hook_inbox_drain::periodic::trace_pass;
 use crate::hook_inbox_drain::{DispatchOutcome, ReplayBinding};
 use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::registry::{BoundStep, Registry};
 
+mod archived_calls;
 mod classification;
+mod production_corpus;
 mod replay;
 mod run_first_hook;
 
@@ -57,7 +64,7 @@ async fn inbox_registration_fixture(
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: Some(pool),
+        serve_pool: Some(Arc::clone(&pool)),
         config,
         home,
         degraded: Default::default(),
@@ -66,6 +73,9 @@ async fn inbox_registration_fixture(
         extensions,
     };
     parts.extensions.insert(registry.clone());
+    let recovery_pool = crate::hook_inbox_drain::HookRecoveryPool::default();
+    recovery_pool.publish(Some(pool));
+    parts.extensions.insert(recovery_pool);
     let mut lane_drain = None;
     let served = bind_drain_consumers(&ctx, &mut parts, door, |_, _, drain| {
         lane_drain = drain;
@@ -856,6 +866,7 @@ fn replay_already_answered_and_exception_paths_keep_settled_outcomes() -> Result
                         evaluated: true,
                         credential: None,
                         hold: None,
+                        notice: None,
                     })
                 })
             }),
@@ -946,6 +957,11 @@ async fn served(home: &Path) -> ServedDoor {
     ServedDoor {
         door: Some(door),
         drain: None,
+        processor: None,
+        replay: None,
+        holds: None,
+        handoff_owner: None,
+        waits: None,
         dropped: false,
     }
 }
@@ -1008,6 +1024,216 @@ async fn proxy_hook_door_builds_no_drain() {
 
     assert!(door.inbox_drain().is_none(), "Proxy has no inbox drain");
     door.shutdown(AUDIT_DRAIN_BOUND).await;
+}
+
+/// Serve's context parts over `pool`, with an unpublished configuration.
+fn serve_parts(home: &Path, pool: &Arc<Pool>, extensions: Extensions) -> ContextParts {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(pool)),
+        config,
+        home: home.to_owned(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    }
+}
+
+/// What the held interactions are composed from: the context with serve's broker and status
+/// worker, and the parts with the recovery registry and the chat runtime's `lookup`.
+fn hold_parts(
+    home: &Path,
+    pool: &Arc<Pool>,
+    lookup: Option<Arc<dyn ConversationLookup>>,
+) -> (FamilyContext, ContextParts, RecoveryRegistry) {
+    let mut served = Extensions::default();
+    served.insert(BroadcastBroker::default());
+    served.insert(StatusWorker(Arc::new(|_, _| {})));
+    let registry = RecoveryRegistry::default();
+    let mut extensions = Extensions::default();
+    extensions.insert(registry.clone());
+    if let Some(lookup) = lookup {
+        extensions.insert(lookup);
+    }
+    (
+        FamilyContext::new(serve_parts(home, pool, served)),
+        serve_parts(home, pool, extensions),
+        registry,
+    )
+}
+
+/// The production switch is off: nothing is composed, registered or published.
+#[tokio::test]
+async fn hold_open_interactions_stay_unbound_while_the_cut_is_off() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let pool = test_inputs(home.path()).pool;
+    let lookup: Arc<dyn ConversationLookup> = Arc::new(ChatRuntime::default());
+    let (ctx, mut parts, registry) = hold_parts(home.path(), &pool, Some(lookup));
+    ensure!(interactions(&ctx, &mut parts).await.is_none());
+    ensure!(parts.extensions.get::<WebChatStart>().is_none());
+    ensure!(registry.freeze().is_empty());
+    Ok(())
+}
+
+/// With the cut on, one start serves the recovery slot, the published extension and the hook
+/// lane. Until its expiry has succeeded the lane refuses, so no tool runs unasked.
+#[test]
+fn hold_open_interactions_refuse_until_the_registered_start_succeeds() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+
+        // Without a lookup nothing is registered, which fails the recovery slot.
+        let (ctx, mut parts, registry) = hold_parts(home.path(), &pool, None);
+        let lane = interactions_with(&ctx, &mut parts, true)
+            .await
+            .context("an active cut always binds the lane")?;
+        refuses(lane.as_ref()).await?;
+        ensure!(registry.freeze().is_empty());
+
+        let lookup: Arc<dyn ConversationLookup> = Arc::new(ChatRuntime::default());
+        let (ctx, mut parts, registry) = hold_parts(home.path(), &pool, Some(lookup));
+        let lane = interactions_with(&ctx, &mut parts, true)
+            .await
+            .context("an active cut binds the lane")?;
+        let start = parts
+            .extensions
+            .get::<WebChatStart>()
+            .context("the start is published")?;
+        let registrations = registry.freeze();
+        let [registered] = registrations.as_slice() else {
+            anyhow::bail!("the start is the one registered step");
+        };
+        ensure!(registered.slot == RecoverySlot::PendingInteractionExpire);
+
+        refuses(lane.as_ref()).await?;
+        rename_interactions(&pool, "pending_interactions", "pending_interactions_hidden").await?;
+        ensure!(registered.step.run(&ctx, start_input()).await.is_err());
+        rename_interactions(&pool, "pending_interactions_hidden", "pending_interactions").await?;
+        refuses(lane.as_ref()).await?;
+
+        registered
+            .step
+            .run(&ctx, start_input())
+            .await
+            .map_err(|error| anyhow::anyhow!("the start failed: {error:?}"))?;
+        ensure!(start.bound().is_some(), "the slot ran the published start");
+        ensure!(lane.pending_count(Uuid::from_u128(7)).await? == 0);
+        Ok(())
+    })
+}
+
+/// The count and both holds are refused with the fixed text; a terminal's question is left to
+/// the terminal.
+async fn refuses(lane: &dyn Interactions) -> Result<()> {
+    let session = Uuid::from_u128(7);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let write_timeout = Duration::from_secs(1);
+    let arguments = serde_json::Map::new();
+    let count = lane.pending_count(session).await.err();
+    ensure!(count.is_some_and(|error| error.is::<HoldAuthorityUnavailable>()));
+    for interaction in [
+        Interaction::Tool {
+            name: "Bash",
+            arguments: &arguments,
+        },
+        Interaction::Question {
+            question: &Value::Null,
+        },
+    ] {
+        let held = lane
+            .resolve(session, "agy", interaction, None, deadline, write_timeout)
+            .await
+            .err();
+        ensure!(held.is_some_and(|error| error.is::<HoldAuthorityUnavailable>()));
+    }
+    let admission = HoldAdmission {
+        authority: None,
+        deadline,
+        write_timeout,
+    };
+    let asked = lane
+        .terminal_question(session, Hook::Permission, "call", &arguments, admission)
+        .await?;
+    ensure!(asked.is_none());
+    Ok(())
+}
+
+fn start_input() -> StepInput<'static> {
+    StepInput {
+        spawn: SpawnKind::FirstStart,
+        restart_horizon_ms: 0,
+        drain: None,
+        outcome: None,
+        barrier: None,
+        barrier_complete: None,
+    }
+}
+
+/// Renames the table as its owner; the pool's runtime role may not.
+async fn rename_interactions(pool: &Pool, from: &str, to: &str) -> Result<()> {
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            "RESET ROLE; ALTER TABLE {from} RENAME TO {to}; SET ROLE gobby_daemon_runtime"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// The hook lanes and the attention routes read and write one store, and the routes answer
+/// through the wake host.
+#[tokio::test]
+async fn the_hook_door_shares_its_attention_store_with_the_routes() -> Result<()> {
+    use crate::front_door::hook_execution::lanes::fixture_handles;
+    use crate::lifecycle::worker_handshake::RunnerMode;
+    use crate::serve::admin_ports::tests::built;
+
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("machine_id"),
+        Uuid::from_u128(1).to_string(),
+    )?;
+    let pool = test_inputs(home.path()).pool;
+    let publisher = FamilyContext::unconfigured().publisher();
+    let parts = |extensions| serve_parts(home.path(), &pool, extensions);
+    let lanes = fixture_handles(Arc::clone(&pool), Arc::clone(&publisher));
+    let mut published = Extensions::default();
+    published.insert_shared(lanes.worker_ops);
+    published.insert_shared(lanes.activity);
+    published.insert_shared(lanes.transcripts);
+    published.insert_shared(lanes.tools);
+    published.insert_shared(lanes.status);
+    published.insert(lanes.broker);
+    published.insert(built(RunnerMode::Rust, home.path()).context("the admin ports")?);
+    published.insert(RwLock::new(None::<Arc<Route>>));
+    let ctx = FamilyContext::new(parts(published));
+    let mut served = parts(Extensions::default());
+    install(&ctx, &mut served).await;
+
+    let lanes = served
+        .extensions
+        .get::<LaneHandles>()
+        .context("the hook lanes are bound")?;
+    let store = served
+        .extensions
+        .get::<AttentionStore>()
+        .context("the attention routes have a store")?;
+    assert!(Arc::ptr_eq(&lanes.attention, &store));
+    let wake = served
+        .extensions
+        .get::<NativeAttentionHost>()
+        .context("the wake host is bound")?;
+    let host = served
+        .extensions
+        .get::<gobby_agents::host::SharedAttentionHost>()
+        .context("the attention routes have a host")?;
+    assert!(std::ptr::addr_eq(Arc::as_ptr(&host.0), Arc::as_ptr(&wake)));
+    Ok(())
 }
 
 /// A stopped runtime drops the spawned shutdown unrun, with the door still inside it. Without

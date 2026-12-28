@@ -1,4 +1,4 @@
-//! This node's Tailscale MagicDNS name, read for the `/mcp` admitted hosts.
+//! This node's Tailscale MagicDNS name and managed exposure routes.
 //!
 //! A port of `node_dns_name` in src/gobby/ui_exposure.py (218-220) with the
 //! `_read_node_info` checks (464 onward) and the `_run_json` command read
@@ -20,6 +20,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
+
+pub mod serve;
 
 /// Starts one job that reads a child pipe; production runs it on a new thread.
 type SpawnReader<'a> = &'a dyn Fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
@@ -43,7 +45,7 @@ pub fn node_name(command: &Path, timeout: Duration) -> Option<String> {
     match read_node_name(command, timeout, &spawn_reader_thread) {
         Ok(name) => Some(name),
         Err(reason) => {
-            log::warn!(
+            tracing::warn!(
                 "/mcp exposure host not admitted; Tailscale node name unavailable: {reason}"
             );
             None
@@ -95,6 +97,21 @@ fn run_json(
     timeout: Duration,
     spawn_reader: SpawnReader<'_>,
 ) -> Result<Map<String, Value>, String> {
+    let stdout = run_command(command, arguments, timeout, spawn_reader)?;
+    let text = std::str::from_utf8(&stdout)
+        .map_err(|_| "tailscale returned malformed JSON".to_string())?;
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(payload)) => Ok(payload),
+        _ => Err("tailscale returned malformed JSON".to_string()),
+    }
+}
+
+fn run_command(
+    command: &Path,
+    arguments: &[&str],
+    timeout: Duration,
+    spawn_reader: SpawnReader<'_>,
+) -> Result<Vec<u8>, String> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| "tailscale command timeout is out of range".to_string())?;
@@ -107,10 +124,10 @@ fn run_json(
         .stderr(Stdio::piped());
     #[cfg(unix)]
     stdio_only::apply(&mut command)
-        .map_err(|error| format!("tailscale command failed: {error}"))?;
+        .map_err(|error| format!("tailscale command failed: {:?}", error.kind()))?;
     let mut child = command.spawn().map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => "tailscale executable was not found".to_string(),
-        _ => format!("tailscale command failed: {error}"),
+        kind => format!("tailscale command failed: {kind:?}"),
     })?;
     // Both pipes drain while the child runs, so a large status cannot block it.
     let (stdout, stderr) = match drain(child.stdout.take(), spawn_reader)
@@ -121,29 +138,23 @@ fn run_json(
             // Killing the child closes its pipes, so a reader already started ends.
             kill(&mut child);
             return Err(format!(
-                "tailscale command failed: cannot start an output reader: {error}"
+                "tailscale command failed: cannot start an output reader: {:?}",
+                error.kind()
             ));
         }
     };
 
     let exit = wait_until(&mut child, deadline)?;
     let stdout = collect(&stdout, deadline)?;
-    let stderr = collect(&stderr, deadline)?;
+    collect(&stderr, deadline)?;
 
     if !exit.success() {
-        let detail = [&stderr, &stdout]
-            .into_iter()
-            .map(|stream| text_detail(stream))
-            .find(|detail| !detail.is_empty())
-            .unwrap_or_else(|| "unknown error".to_string());
-        return Err(format!("tailscale command failed: {detail}"));
+        return Err(match exit.code() {
+            Some(code) => format!("tailscale command failed: exit code {code}"),
+            None => "tailscale command failed: no exit code".to_string(),
+        });
     }
-    let text = std::str::from_utf8(&stdout)
-        .map_err(|_| "tailscale returned malformed JSON".to_string())?;
-    match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(payload)) => Ok(payload),
-        _ => Err("tailscale returned malformed JSON".to_string()),
-    }
+    Ok(stdout)
 }
 
 /// Reads one child pipe to its end on a job `spawn_reader` starts.
@@ -186,7 +197,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, String
             }
             Err(error) => {
                 kill(child);
-                return Err(format!("tailscale command failed: {error}"));
+                return Err(format!("tailscale command failed: {:?}", error.kind()));
             }
         }
     }
@@ -203,22 +214,12 @@ fn kill(child: &mut Child) {
 fn collect(stream: &Receiver<io::Result<Vec<u8>>>, deadline: Instant) -> Result<Vec<u8>, String> {
     match stream.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(error)) => Err(format!("tailscale command failed: {error}")),
+        Ok(Err(error)) => Err(format!("tailscale command failed: {:?}", error.kind())),
         Err(RecvTimeoutError::Timeout) => Err("tailscale command timed out".to_string()),
         Err(RecvTimeoutError::Disconnected) => {
             Err("tailscale command failed: output pipe closed unread".to_string())
         }
     }
-}
-
-/// A failure detail as Python's `text=True` read and `str.strip()` give it:
-/// universal newlines, then Python's whitespace set (Rust's plus U+001C..U+001F).
-fn text_detail(stream: &[u8]) -> String {
-    String::from_utf8_lossy(stream)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
-        .to_string()
 }
 
 #[cfg(all(test, unix))]
@@ -496,8 +497,7 @@ mod tests {
             still_running(reported_pid(&second_pid)),
         ];
 
-        let expected =
-            "tailscale command failed: cannot start an output reader: fixture reader refused";
+        let expected = "tailscale command failed: cannot start an output reader: Other";
         assert_eq!(
             (
                 [first, second],
@@ -623,19 +623,19 @@ mod tests {
         let cases: Vec<(FakeTailscale, String)> = vec![
             (
                 FakeTailscale::new(b"", "not logged in\n", 1),
-                "tailscale command failed: not logged in".to_string(),
+                "tailscale command failed: exit code 1".to_string(),
             ),
             (
                 FakeTailscale::new(b"  fixture stdout detail \n", "", 2),
-                "tailscale command failed: fixture stdout detail".to_string(),
+                "tailscale command failed: exit code 2".to_string(),
             ),
             (
                 FakeTailscale::new(b"", "", 3),
-                "tailscale command failed: unknown error".to_string(),
+                "tailscale command failed: exit code 3".to_string(),
             ),
             (
                 FakeTailscale::new(valid.as_bytes(), "", 1),
-                format!("tailscale command failed: {valid}"),
+                "tailscale command failed: exit code 1".to_string(),
             ),
             (
                 FakeTailscale::new(b"not json", "", 0),

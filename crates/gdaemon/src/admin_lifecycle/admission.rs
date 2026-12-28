@@ -103,16 +103,8 @@ pub async fn admit(
     }
 
     let api_key = principal == Some(Principal::ApiKey);
-    if (api_key || break_glass.is_some())
-        && SESSION_SELECTOR_HEADERS
-            .iter()
-            .any(|name| headers.contains_key(*name))
-    {
-        return Err(Box::new(refusal(
-            StatusCode::FORBIDDEN,
-            "Session selection requires a credential bound to that session",
-            "session_requires_bound_credential",
-        )));
+    if api_key || break_glass.is_some() {
+        refuse_session_selector(headers)?;
     }
     if browser_cookie {
         return Err(Box::new(browser_authority_refused()));
@@ -165,6 +157,54 @@ pub async fn admit(
     }
 }
 
+/// Require an operator credential before the checked route reads its stop identity.
+pub(super) fn checked_operator(
+    state: &FrontDoorState,
+    parts: &Parts,
+) -> Result<Caller, Box<Response<Body>>> {
+    let headers = &parts.headers;
+    let principal = principal(state, parts)?.ok_or_else(|| Box::new(missing_auth()))?;
+    if headers.get_all(AUTHORIZATION).iter().nth(1).is_some() || agent_bearer(headers).is_some() {
+        return Err(Box::new(presence_refusal(parts.uri.path())));
+    }
+    if session_cookie(headers).is_some_and(|value| value.starts_with(BROWSER_COOKIE_PREFIX)) {
+        return Err(Box::new(browser_authority_refused()));
+    }
+    match principal {
+        Principal::ApiKey => {
+            refuse_session_selector(headers)?;
+            Ok(Caller::ApiKey(copy_headers(
+                headers,
+                authenticated_headers(),
+            )))
+        }
+        Principal::BreakGlass => {
+            refuse_session_selector(headers)?;
+            headers
+                .get(break_glass::HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(|value| Caller::BreakGlass(value.to_owned()))
+                .ok_or_else(|| Box::new(missing_auth()))
+        }
+        Principal::Browser => Err(Box::new(browser_authority_refused())),
+        Principal::Agent => Err(Box::new(presence_refusal(parts.uri.path()))),
+    }
+}
+
+fn refuse_session_selector(headers: &HeaderMap) -> Result<(), Box<Response<Body>>> {
+    if SESSION_SELECTOR_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return Err(Box::new(refusal(
+            StatusCode::FORBIDDEN,
+            "Session selection requires a credential bound to that session",
+            "session_requires_bound_credential",
+        )));
+    }
+    Ok(())
+}
+
 /// A caller class shared admission verified that the admin rows serve.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Principal {
@@ -203,10 +243,16 @@ fn principal(
 /// Whether the row restarts the daemon: the restart route, or a shutdown that asks the
 /// supervisor to restart it.
 fn restart_intent(parts: &Parts) -> bool {
-    let path = parts.uri.path();
+    restart_intent_target(
+        parts.uri.path(),
+        parts.uri.query().unwrap_or_default().as_bytes(),
+    )
+}
+
+pub(super) fn restart_intent_target(path: &str, query: &[u8]) -> bool {
     path == RESTART_PATH
         || (path == SHUTDOWN_PATH
-            && query_arg(parts, "restart_supervisor")
+            && query_value(query, "restart_supervisor")
                 .as_deref()
                 .and_then(bool_value)
                 == Some(true))
@@ -353,7 +399,11 @@ fn signed_rejected() -> Response<Body> {
 
 /// FastAPI takes the last occurrence of a scalar query argument.
 pub(crate) fn query_arg<'a>(parts: &'a Parts, name: &str) -> Option<Cow<'a, str>> {
-    form_urlencoded::parse(parts.uri.query()?.as_bytes())
+    query_value(parts.uri.query()?.as_bytes(), name)
+}
+
+fn query_value<'a>(query: &'a [u8], name: &str) -> Option<Cow<'a, str>> {
+    form_urlencoded::parse(query)
         .filter_map(|(key, value)| (key == name).then_some(value))
         .last()
 }

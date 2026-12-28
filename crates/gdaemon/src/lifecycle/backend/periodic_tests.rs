@@ -15,8 +15,14 @@ mod code_index_registration;
 mod cron_ownership;
 #[path = "periodic_tests/dream_retention.rs"]
 mod dream_retention;
+#[path = "periodic_tests/memory_background.rs"]
+mod memory_background;
+#[path = "periodic_tests/node_remote_reconcile.rs"]
+mod node_remote_reconcile;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
+#[path = "periodic_tests/tool_result_cleanup.rs"]
+mod tool_result_cleanup;
 #[path = "periodic_tests/unhealthy_runs.rs"]
 mod unhealthy_runs;
 #[path = "periodic_tests/workflow_audit_retention.rs"]
@@ -694,6 +700,7 @@ async fn rust_mode_starts_the_periodic_driver_once_per_lease() {
     for lease in 1..=2usize {
         supervisor
             .start_lease_work()
+            .await
             .expect("the lease work starts");
         let ran = wait_until(Duration::from_secs(1), || probe.runs() >= lease).await;
         assert_eq!(
@@ -726,6 +733,7 @@ async fn drain_joins_the_drivers_within_thirty_five_seconds() {
     let supervisor = idle_supervisor(home.path(), RunnerMode::Rust, &probe);
     supervisor
         .start_lease_work()
+        .await
         .expect("the lease work starts");
     let running = wait_until(Duration::from_secs(1), || probe.runs() == 1).await;
     assert!(
@@ -758,6 +766,7 @@ async fn lease_loss_joins_the_drivers_within_five_seconds() {
     let supervisor = idle_supervisor(home.path(), RunnerMode::Rust, &probe);
     supervisor
         .start_lease_work()
+        .await
         .expect("the lease work starts");
     let running = wait_until(Duration::from_secs(1), || probe.runs() == 1).await;
     assert!(
@@ -811,6 +820,33 @@ async fn rust_mode_builds_the_lease_registry_and_sends_the_periodic_schedule() {
         "the Rust-mode control builds its lease's registry"
     );
     assert!(admitted, "the Rust-mode control sends periodic.schedule");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stored_queue_size_reaches_the_attached_worker() {
+    let tempdir = tempfile::tempdir().expect("a temporary home");
+    let probe = LeaseProbe::new(free_groups());
+    let script = json!({ "periodic_groups": [FREE_A, FREE_B] });
+    let mut supervisor = fixture_supervisor(
+        tempdir.path(),
+        &script,
+        RunnerMode::Rust,
+        &probe,
+        Vec::new(),
+    );
+    assert_eq!(supervisor.queue_capacity().store(Some("6")), Ok(()));
+    let mut exchange = supervisor.exchange_watch();
+    let size = supervise(&mut supervisor, async {
+        let attached = tokio::time::timeout(ADMIT_WAIT, exchange.wait_for(Option::is_some))
+            .await
+            .expect("a worker attaches")
+            .expect("the supervisor runs");
+        attached
+            .as_ref()
+            .map(|client| client.queue_capacity_for_test())
+    })
+    .await;
+    assert_eq!(size, Some(6));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2971,7 +3007,7 @@ async fn skills_retention_replaces_one_worker_slot_only_on_database_owner() {
             );
         };
         assert!(row.hub_only);
-        assert_eq!(row.cadence.first_run, Duration::ZERO);
+        assert_eq!(row.cadence.first_run, Duration::from_secs(71));
         assert_eq!(row.cadence.next, Duration::from_secs(86_400));
         assert_eq!(
             registry
@@ -4020,3 +4056,6 @@ async fn chat_sweep_driver_runs_at_the_captured_delay_and_drains() -> anyhow::Re
     assert_eq!(worker.python_requests.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[path = "no_worker_tests.rs"]
+mod no_worker;

@@ -20,10 +20,10 @@ use axum::{
 use gobby_ai::host::{
     AiHost, CommandError, CommandOutput, HostRequest, HostResponse, TransportError,
 };
-use gobby_ai::switch::SwitchRouteInputs;
 use gobby_ai::switch::coordinator::{
     EmbeddingSwitchCoordinator, SwitchRun, SwitchRunInput, SwitchRunner,
 };
+use gobby_ai::switch::{NativeSwitchRunner, SwitchRouteInputs};
 use gobby_core::admission::AgentClaims;
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
@@ -541,16 +541,24 @@ fn mutation_door(
     key: &str,
     memory: Arc<dyn CollectionRebuildSeam>,
 ) -> anyhow::Result<(FrontDoor, Arc<EmbeddingSwitchCoordinator>)> {
-    let inputs = SwitchRouteInputs {
-        memory,
-        tools: Arc::new(EmptyProjection),
-        host: provider,
-        secrets: Arc::new(SecretStore::new(pool.clone(), home.to_path_buf())),
-        deployment_token: gobby_core::grant::deployment_token(home),
-        qdrant: QdrantConfig {
+    let host: Arc<dyn AiHost> = provider;
+    let secrets = Arc::new(SecretStore::new(pool.clone(), home.to_path_buf()));
+    let runner = NativeSwitchRunner::new(
+        pool.clone(),
+        secrets.clone(),
+        host.clone(),
+        QdrantConfig {
             url: Some(replay_vector_url(vectors)?),
             api_key: None,
         },
+        memory,
+        Arc::new(EmptyProjection),
+    );
+    let inputs = SwitchRouteInputs {
+        runner: Arc::new(runner),
+        host,
+        secrets,
+        deployment_token: gobby_core::grant::deployment_token(home),
     };
     let coordinator = Arc::new(inputs.coordinator(pool.clone()));
     let mut extensions = Extensions::new();

@@ -80,6 +80,18 @@ impl AiConfigSnapshot {
             .collect()
     }
 
+    /// The effective profile and candidates of a validated top-level feature section.
+    pub(crate) fn generation_feature(
+        &self,
+        section: &str,
+    ) -> Option<(&str, Vec<GenerationCandidate>)> {
+        let feature = field(&self.tree, section);
+        Some((
+            text(field(feature, "profile"))?,
+            profile_candidates(field(feature, "candidates"))?,
+        ))
+    }
+
     /// Endpoint settings with credential access kept on the separate key accessor.
     pub fn generation_endpoints(&self) -> BTreeMap<String, GenerationEndpoint> {
         self.generation_endpoints_in_order().into_iter().collect()
@@ -136,8 +148,9 @@ impl AiConfigSnapshot {
     }
 
     /// An opaque identity of the named endpoint's API key binding, keyed by `keys` so it
-    /// compares only under the same keys. It changes when the literal key, the reference or
-    /// its sealed binding changes, and never opens a secret.
+    /// compares only under the same keys. It changes with the literal key, the reference, or
+    /// the fingerprint or presence of its binding, and never opens a secret. Every publication
+    /// seals the same key to other bytes, so those do not count.
     pub(crate) fn generation_endpoint_key_identity(&self, name: &str, keys: &RandomState) -> u64 {
         let key = format!("ai.generation.endpoints.{name}.api_key");
         let mut hasher = keys.build_hasher();
@@ -148,7 +161,7 @@ impl AiConfigSnapshot {
                 (
                     &binding.reference,
                     &binding.fingerprint,
-                    binding.sealed.as_deref(),
+                    binding.sealed.is_some(),
                 )
             });
             (1_u8, &self.deployment_token, &reference.reference, binding).hash(&mut hasher);

@@ -27,7 +27,7 @@ async fn exchange(
     ledger: &Mutex<ComposerLedger>,
     step: &Step,
     writer: &str,
-    seq: u64,
+    seq: Option<u64>,
 ) -> Result<Delivery> {
     let (client, host) = duplex(4096);
     let server = async {
@@ -40,27 +40,33 @@ async fn exchange(
         )
         .await?;
         let write = read_request(&mut stream, "write").await?;
-        assert_eq!(write["kind"], step.kind.as_str());
+        let kind = match step.kind {
+            Kind::Text => "paste",
+            kind => kind.as_str(),
+        };
+        assert_eq!(write["kind"], kind);
         assert_eq!(write["host_terminal_id"], "slot");
         let bytes = STANDARD.decode(write["data"].as_str().expect("host write data"))?;
         assert_eq!(bytes, step.payload.as_bytes());
-        let event = ComposerLedger::observe_received_event(
-            ledger,
-            "epoch",
-            seq,
-            HostEvent::ControlWrite {
-                terminal_id: "terminal",
-                connection_id: writer,
-            },
-            0.0,
-        );
-        // The host can publish the event before the request's receipt is read.
-        let respond = reply(
-            &mut stream,
-            json!({"id": write["id"], "ok": true, "written": true}),
-        );
-        let ((), result) = tokio::join!(event, respond);
-        result?;
+        if let Some(seq) = seq {
+            let event = ComposerLedger::observe_received_event(
+                ledger,
+                "epoch",
+                seq,
+                HostEvent::ControlWrite {
+                    terminal_id: "terminal",
+                    connection_id: writer,
+                },
+                0.0,
+            );
+            // The host can publish the event before the request's receipt is read.
+            let respond = reply(
+                &mut stream,
+                json!({"id": write["id"], "ok": true, "written": true}),
+            );
+            let ((), result) = tokio::join!(event, respond);
+            result?;
+        }
         let mut extra = String::new();
         assert_eq!(
             stream.read_line(&mut extra).await?,
@@ -72,20 +78,19 @@ async fn exchange(
     let writer = async {
         let mut client = ControlClient::new(client);
         client.hello("fixture").await?;
-        let request = WriteRequest {
-            host_terminal_id: "slot".into(),
-            kind: write_kind(step.kind),
-            data: step_bytes(step.kind, &step.payload)
-                .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.detail))?,
-            submit: (step.kind == Kind::Text).then_some(false),
-        };
+        let request = write_request("slot", step)
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.detail))?;
         NativeWrite::exchange_receipted(
-            &mut client,
+            client,
             "epoch",
             "terminal".into(),
             step,
             request,
             ledger,
+            WriteLimits {
+                admission: Instant::now() + Duration::from_secs(2),
+                acknowledgement: Duration::from_millis(250),
+            },
         )
         .await
         .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.detail))
@@ -110,7 +115,7 @@ async fn native_writer_joins_one_text_and_one_enter_to_ordered_events() -> Resul
         submit: false,
     };
     assert_eq!(
-        exchange(&ledger, &text, "epoch:2:1", 1).await?,
+        exchange(&ledger, &text, "epoch:2:1", Some(1)).await?,
         Delivery::Delivered
     );
     assert_eq!(
@@ -121,7 +126,7 @@ async fn native_writer_joins_one_text_and_one_enter_to_ordered_events() -> Resul
         }
     );
     assert_eq!(
-        exchange(&ledger, &enter, "epoch:2:2", 2).await?,
+        exchange(&ledger, &enter, "epoch:2:2", Some(2)).await?,
         Delivery::Delivered
     );
     assert_eq!(
@@ -158,5 +163,28 @@ async fn native_writer_joins_one_text_and_one_enter_to_ordered_events() -> Resul
             ComposerRead::Blocked(BlockReason::Gap)
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_writer_missing_ack_marks_current_composer_gap() -> Result<()> {
+    let mut ledger = ComposerLedger::default();
+    ledger.record_spawn("terminal", "epoch");
+    let ledger = Mutex::new(ledger);
+    let text = Step {
+        kind: Kind::Text,
+        payload: "fixture prompt".into(),
+        submit: false,
+    };
+    let output = tokio::time::timeout(
+        Duration::from_secs(8),
+        exchange(&ledger, &text, "epoch:2:1", None),
+    )
+    .await??;
+    assert!(matches!(output, Delivery::Uncertain { .. }));
+    assert_eq!(
+        ledger.lock().await.read_for_delivery("terminal"),
+        ComposerRead::Blocked(BlockReason::Gap)
+    );
     Ok(())
 }

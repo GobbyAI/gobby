@@ -7,6 +7,7 @@ use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::bootstrap::{RouteBackend, RunMode};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::periodic::NativeContext;
+use gobby_core::write_fence::WriteFence;
 
 use super::install_for_native;
 use crate::front_door::registry::FAMILIES;
@@ -49,7 +50,10 @@ fn serve_shares_an_idle_edit_trigger_with_the_native_tick() {
         "6f0b7a52-3c1e-4c55-9d1e-2b8f1c7d4a01",
     )
     .expect("the fixture machine id");
-    let pool = crate::native_pools::build_serve(DATABASE_URL).expect("an unconnected pool");
+    let fence = WriteFence::new("test-deployment", 1);
+    let pool = crate::native_pools::build_serve(DATABASE_URL)
+        .expect("an unconnected pool")
+        .with_fence(fence.clone());
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = Extensions::new();
     let routes = BTreeMap::from([(FAMILY.to_owned(), RouteBackend::Native)]);
@@ -79,7 +83,7 @@ fn serve_shares_an_idle_edit_trigger_with_the_native_tick() {
         trigger_step(&NativeContext {
             database_url: DATABASE_URL,
             home: home.path(),
-            fence: None,
+            fence: Some(&fence),
             family: Some(&family),
             native_families: None,
             clock: None,

@@ -15,7 +15,11 @@ mod rebuild;
 #[path = "maintenance/reindex.rs"]
 mod reindex;
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use axum::Router;
 use gobby_core::{family::FamilyContext, postgres_pool::FenceCapture};
@@ -25,6 +29,7 @@ use uuid::Uuid;
 use self::{jobs::Jobs, qdrant::Vectors, reindex::Reindex};
 use super::clustering;
 use crate::{
+    config::SearchSettings,
     dream::DreamStoredVectors,
     graph::prompts::PromptError,
     store::{ListFilter, MemoryStore, RECORD, Result, StoreError, Visibility, decode},
@@ -32,6 +37,7 @@ use crate::{
         VectorRepairError, mark_recreated, rebuild_links, reconcile_vector, repair_vector,
     },
 };
+pub(crate) use http::{maintenance_claims, maintenance_router, status_claims};
 
 /// Points deleted under one confirmation. A lease lost after it costs at most this many.
 const DELETE_BATCH: usize = 500;
@@ -56,7 +62,9 @@ pub struct MaintenanceCoordination {
     graph_exclusion: Arc<tokio::sync::Mutex<()>>,
 }
 
-struct Maintenance {
+pub(crate) type MaintenanceBinding = Arc<OnceLock<Arc<Maintenance>>>;
+
+pub(crate) struct Maintenance {
     store: MemoryStore,
     context: FamilyContext,
     jobs: Arc<Jobs>,
@@ -65,11 +73,9 @@ struct Maintenance {
 }
 
 impl Maintenance {
-    fn new(context: &FamilyContext) -> Option<Arc<Self>> {
+    pub(crate) fn new(context: &FamilyContext) -> Option<Arc<Self>> {
         let store = MemoryStore::new(context.serve_pool()?, context.clone());
-        let coordination = context
-            .extension::<MaintenanceCoordination>()
-            .unwrap_or_default();
+        let coordination = context.extension::<MaintenanceCoordination>()?;
         Some(Arc::new(Self {
             store,
             context: context.clone(),
@@ -134,7 +140,7 @@ impl Maintenance {
                 Ok(count) => report["falkordb"]["entity_vectors_reembedded"] = json!(count),
                 Err(error @ StoreError::Transaction(_)) => return Err(error),
                 Err(_) => {
-                    log::warn!("Graph entity vector repair failed");
+                    tracing::warn!("Graph entity vector repair failed");
                     report["falkordb"]["error"] = json!("Entity vector re-embedding failed");
                 }
             }
@@ -168,7 +174,7 @@ impl Maintenance {
                     }
                     Ok(false) => {}
                     Err(_) => {
-                        log::warn!("Memory projection-intent repair failed");
+                        tracing::warn!("Memory projection-intent repair failed");
                         errors += 1;
                     }
                 }
@@ -209,7 +215,7 @@ impl Maintenance {
             // A failed delete may still have removed points, so mark in both cases.
             mark_recreated(pool, &removed).await?;
             if result.is_err() {
-                log::warn!("Memory vector orphan cleanup failed");
+                tracing::warn!("Memory vector orphan cleanup failed");
                 break;
             }
             deleted += count;
@@ -237,11 +243,11 @@ impl Maintenance {
                     "vector upsert failed: vector store operation failed"
                 }
                 Err(VectorRepairError::Load(_)) => {
-                    log::warn!("Memory vector refill failed");
+                    tracing::warn!("Memory vector refill failed");
                     "memory load failed: database operation failed"
                 }
                 Err(VectorRepairError::Store(_)) => {
-                    log::warn!("Memory vector refill failed");
+                    tracing::warn!("Memory vector refill failed");
                     "Memory vector backfill failed"
                 }
             };
@@ -296,7 +302,7 @@ impl Maintenance {
                 match rebuild_links(&self.store, row).await {
                     Ok(count) => created += count,
                     Err(_) => {
-                        log::warn!("Memory cross-reference rebuild failed");
+                        tracing::warn!("Memory cross-reference rebuild failed");
                         failed += 1;
                     }
                 }
@@ -333,20 +339,33 @@ impl Maintenance {
         self: &Arc<Self>,
         project: Option<Uuid>,
     ) -> std::result::Result<Value, InvalidateError> {
-        let graph_run = if self.store.settings().graph_store().is_some()
-            && self.has_graph_memories(project).await?
-        {
-            self.prepare_graph().await?
-        } else {
-            None
+        orphans::ensure_authority(self.store.pool())
+            .await
+            .map_err(StoreError::from)?;
+        let epoch = self.context.config_epoch();
+        let graph = match SearchSettings::from_epoch(epoch.clone()).graph_store() {
+            Some(graph) => graph.resolve(&self.context).await.map(Some),
+            None => Ok(None),
+        };
+        let graph_run = match &graph {
+            Ok(Some(graph)) if self.has_graph_memories(project).await? => Some(
+                self.prepare_graph_run(graph.clone(), epoch.active_values)
+                    .await?,
+            ),
+            _ => None,
         };
         let reservation = self.jobs.reserve(project);
         let mut report = json!({"rebuild_status": "started"});
-        let (cleared, _) = self
-            .clear_graph_exclusive(project, GraphClearMode::BestEffort)
-            .await?;
-        if !cleared.is_null() {
-            report["graph_cleared"] = cleared;
+        match graph {
+            Ok(Some(graph)) => match self
+                .clear_graph_exclusive(graph, project, GraphClearMode::BestEffort)
+                .await?
+            {
+                (Some(cleared), _) => report["graph_cleared"] = cleared,
+                (None, _) => report["graph_error"] = json!("Graph clear failed"),
+            },
+            Ok(None) => {}
+            Err(_) => report["graph_error"] = json!("Graph clear failed"),
         }
         match Vectors::capture(&self.store) {
             Ok(Some(vectors)) => match vectors.clear(&self.store, project).await {
@@ -359,32 +378,35 @@ impl Maintenance {
             Ok(None) => {}
             Err(_) => vector_error_into_clear(&mut report),
         }
-        let deleted = async {
-            let connection = self.store.pool().get().await?;
-            Ok::<_, StoreError>(
-                connection
-                    .execute(
-                        "DELETE FROM memory_crossrefs c WHERE $1::uuid IS NULL OR EXISTS (
+        let deleted = self
+            .store
+            .pool()
+            .fenced_transaction(None, async |tx| {
+                tx.execute(
+                    "DELETE FROM memory_crossrefs c WHERE $1::uuid IS NULL OR EXISTS (
                      SELECT 1 FROM memories m WHERE m.project_id = $1
                      AND (m.id = c.source_id OR m.id = c.target_id)
                  )",
-                        &[&project],
-                    )
-                    .await?,
-            )
-        }
-        .await;
+                    &[&project],
+                )
+                .await
+            })
+            .await;
         match deleted {
             Ok(count) => report["crossrefs_cleared"] = json!(count),
+            Err(
+                error @ (gobby_core::postgres_pool::TransactionError::Stale(_)
+                | gobby_core::postgres_pool::TransactionError::Unfenced),
+            ) => return Err(StoreError::from(error).into()),
             Err(_) => {
-                log::warn!("Memory cross-reference clear failed");
+                tracing::warn!("Memory cross-reference clear failed");
                 report["crossrefs_cleared"] = json!(0);
                 report["crossrefs_error"] = json!("Cross-reference clear failed");
             }
         }
         let reservation = reservation.map(jobs::Reservation::start);
         let service = Arc::clone(self);
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             let embeddings = service.reindex(project).await;
             let project_id = project.map(|id| id.to_string());
             let links = service.rebuild_crossrefs(project_id.as_deref(), None).await;
@@ -402,20 +424,20 @@ impl Maintenance {
                     }
                     Ok(None) => Some(json!({"embeddings": embeddings, "crossrefs": links})),
                     Err(_) => {
-                        log::warn!("Invalidated graph rebuild failed");
+                        tracing::warn!("Invalidated graph rebuild failed");
                         None
                     }
                 },
                 Ok(_) => None,
                 Err(_) => {
-                    log::warn!("Background memory rebuild failed");
+                    tracing::warn!("Background memory rebuild failed");
                     None
                 }
             };
             if let Some(reservation) = reservation {
                 reservation.finish(result);
             }
-        });
+        }));
         Ok(report)
     }
 }
@@ -426,14 +448,14 @@ fn row_ids(rows: &[Value]) -> BTreeSet<String> {
         .collect()
 }
 
-fn vector_error(report: &mut Value, public: &str) {
-    log::warn!("{public}");
+fn vector_error(report: &mut Value, public: &'static str) {
+    tracing::warn!("{public}");
     report["error"] = json!(public);
     report["errors"] = json!(1);
 }
 
 fn vector_error_into_clear(report: &mut Value) {
-    log::warn!("Memory vector clear failed");
+    tracing::warn!("Memory vector clear failed");
     report["vectors_cleared"] = json!(false);
     report["vectors_error"] = json!("Vector clear failed");
 }
@@ -444,7 +466,8 @@ pub(super) fn fixture_router(context: &FamilyContext) -> Router {
 
 pub(super) fn fixture_with_queue(context: &FamilyContext) -> Option<(Router, GraphQueue)> {
     let service = Maintenance::new(context)?;
-    let router = http::router(Arc::clone(&service)).merge(graph_jobs::router(Arc::clone(&service)));
+    let binding = Arc::new(OnceLock::from(Arc::clone(&service)));
+    let router = maintenance_router(binding, None);
     Some((router, GraphQueue(service)))
 }
 
@@ -460,21 +483,27 @@ pub(crate) fn dream_vectors(
     Ok(captured.map(|vectors| vectors.into_dream(timeout)))
 }
 
-#[doc(hidden)]
 pub struct GraphQueue(Arc<Maintenance>);
 
 impl GraphQueue {
+    pub fn from_context(context: &FamilyContext) -> Option<Self> {
+        Maintenance::new(context).map(Self)
+    }
+
     pub(crate) async fn reconcile_applied(context: &FamilyContext) -> Result<Value> {
-        match Maintenance::new(context) {
-            Some(maintenance) => maintenance.reconcile(false).await,
-            None => Ok(json!({})),
+        if context.serve_pool().is_none() {
+            return Ok(json!({}));
         }
+        let maintenance = Maintenance::new(context).ok_or(StoreError::Projection(
+            "Memory maintenance coordination is unavailable",
+        ))?;
+        maintenance.reconcile(false).await
     }
 
     /// Run one graph queue pass. A clear or rebuild takes priority over the next item.
     pub async fn run_once(&self) -> std::result::Result<usize, &'static str> {
         self.0.run_queue().await.map_err(|_| {
-            log::warn!("Graph queue pass failed");
+            tracing::warn!("Graph queue pass failed");
             "Graph queue pass failed"
         })
     }
@@ -497,7 +526,7 @@ pub(super) async fn fixture_tool(
                     report
                 }
                 Err(_) => {
-                    log::warn!("Memory cross-reference rebuild failed");
+                    tracing::warn!("Memory cross-reference rebuild failed");
                     json!({"success": false, "error": "Cross-reference rebuild failed"})
                 }
             })
@@ -573,6 +602,9 @@ impl Maintenance {
                 .get("min_samples")
                 .or_else(|| values.get("memory.cluster_min_samples")),
         );
+        let Ok(graph) = graph.resolve(&self.context).await else {
+            return json!({"success": false, "error": "Entity reclustering failed"});
+        };
         let result = match settings {
             Ok(settings) => {
                 clustering::recluster(self.store.shared_pool(), graph, project, settings).await
@@ -590,5 +622,87 @@ impl Maintenance {
             ) => json!({"success": false, "error": error.to_string()}),
             Err(_) => json!({"success": false, "error": "Entity reclustering failed"}),
         }
+    }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use crate::fence_tests::{Fixture, PROJECT, context};
+    use gobby_core::family::ConfigEpoch;
+
+    #[tokio::test]
+    async fn invalidate() {
+        let fixture = Fixture::new().await;
+        let service = Maintenance::new(&fixture.context).unwrap();
+        let count = fixture
+            .check("SELECT count(*)::text FROM memory_crossrefs", async || {
+                let _ = service.invalidate(Some(PROJECT)).await;
+            })
+            .await;
+        assert_eq!(count, "0");
+    }
+
+    #[tokio::test]
+    async fn clear_graph() {
+        use gobby_core::{postgres_pool::TransactionError, write_fence::StaleAuthority};
+        use std::cell::RefCell;
+
+        let fixture = Fixture::new().await;
+        // Exercise the best-effort path against a private endpoint that closes every connection.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let settings = json!({
+            "databases.falkordb.host": "127.0.0.1",
+            "databases.falkordb.port": listener.local_addr().unwrap().port(),
+            "databases.falkordb.password": "fixture"
+        });
+        let server = tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let service = Maintenance::new(&context(
+            &fixture.pool,
+            ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(settings.as_object().unwrap().clone()),
+            },
+        ))
+        .unwrap();
+        let outcomes = RefCell::new(Vec::new());
+        let processed = fixture
+            .check(
+                "SELECT graph_processed::text FROM memories WHERE content = 'Source'",
+                async || {
+                    let graph = service.store.settings().graph_store().unwrap();
+                    let outcome = service
+                        .clear_graph(graph, Some(PROJECT), GraphClearMode::BestEffort)
+                        .await;
+                    outcomes.borrow_mut().push(outcome);
+                },
+            )
+            .await;
+        server.abort();
+        let outcomes = outcomes.into_inner();
+        assert!(
+            matches!(
+                outcomes.as_slice(),
+                [
+                    Err(StoreError::Transaction(TransactionError::Stale(
+                        StaleAuthority {
+                            expected: Some(1),
+                            found: Some(2),
+                        }
+                    ))),
+                    Err(StoreError::Transaction(TransactionError::Stale(
+                        StaleAuthority {
+                            expected: None,
+                            found: None,
+                        }
+                    ))),
+                    Ok((None, _)),
+                ]
+            ),
+            "expected stale refusal, revoked refusal, then best-effort clear: {outcomes:?}"
+        );
+        assert_eq!(processed, "false");
     }
 }

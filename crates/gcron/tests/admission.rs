@@ -51,22 +51,28 @@ async fn job(fixture: &TestDb, name: &str) -> Result<Uuid> {
     Ok(id)
 }
 
-async fn blocked_by(db: &Client, waiting: Option<i32>, blocker: i32) -> Result<()> {
+async fn blocked_by(db: &Client, application: Option<&str>, blocker: i32) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let blocked: bool = db
             .query_one(
                 "SELECT EXISTS (
                SELECT 1 FROM pg_stat_activity
-               WHERE datname = current_database() AND ($1::integer IS NULL OR pid = $1)
+               WHERE datname = current_database()
+                 AND ($1::text IS NULL OR application_name = $1)
                  AND $2 = ANY(pg_blocking_pids(pid))
              )",
-                &[&waiting, &blocker],
+                &[&application, &blocker],
             )
             .await?
             .get(0);
         if blocked {
             return Ok(());
         }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "connection did not queue on the lock"
+        );
         tokio::task::yield_now().await;
     }
 }
@@ -101,13 +107,13 @@ async fn scheduled_claim_is_atomic_and_interoperable() -> Result<()> {
     local.max_concurrent_jobs = 2;
     remote.max_concurrent_jobs = 2;
     let mut first = fixture.connect().await?;
-    let mut second = fixture.connect().await?;
+    let second = fixture.pool.clone();
     let project = fixture.project;
     let now = fixed_now();
     let id = job(&fixture, "due-race").await?;
     let (first_run, second_run) = tokio::join!(
-        admit_scheduled(&mut first, project, id, now, local, now),
-        admit_scheduled(&mut second, project, id, now, remote, now),
+        admit_scheduled(&fixture.pool, project, id, now, local, now),
+        admit_scheduled(&second, project, id, now, remote, now),
     );
     let (first_run, second_run) = (first_run?, second_run?);
     assert_ne!(first_run.is_some(), second_run.is_some(), "one due winner");
@@ -134,7 +140,7 @@ async fn scheduled_claim_is_atomic_and_interoperable() -> Result<()> {
     };
     assert!(
         admit_scheduled(
-            &mut first,
+            &fixture.pool,
             project,
             insert_failure,
             now,
@@ -155,7 +161,6 @@ async fn scheduled_claim_is_atomic_and_interoperable() -> Result<()> {
 
     let dsn = fixture.url().to_owned();
     let blocker = backend_pid(&first).await?;
-    let waiter = backend_pid(&second).await?;
     let guard = first.transaction().await?;
     guard
         .query_one(
@@ -187,11 +192,11 @@ async fn scheduled_claim_is_atomic_and_interoperable() -> Result<()> {
         result = blocked_by(&fixture.client, None, blocker) => result?,
     }
     let mut native = tokio::spawn(async move {
-        admit_scheduled(&mut second, project, contested, now, remote, now).await
+        admit_scheduled(&second, project, contested, now, remote, now).await
     });
     tokio::select! {
         result = &mut native => panic!("native admission did not queue on the Python-compatible lock: {result:?}"),
-        result = blocked_by(&fixture.client, Some(waiter), blocker) => result?,
+        result = blocked_by(&fixture.client, Some("gobby-gdaemon-cron-test"), blocker) => result?,
     }
     guard.commit().await?;
     python.await??;
@@ -243,7 +248,7 @@ async fn manual_active_conflict_precedes_capacity() -> Result<()> {
         return Ok(());
     };
     let [local, remote] = owners(&fixture.client).await?;
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let now = fixed_now();
     let active = job(&fixture, "foreign-active").await?;
     let pending = job(&fixture, "local-pending").await?;
@@ -252,11 +257,11 @@ async fn manual_active_conflict_precedes_capacity() -> Result<()> {
     seed_run(&db, pending, local, "pending").await?;
     let project = fixture.project;
     assert!(matches!(
-        admit_manual(&mut db, project, active, local, now).await?,
+        admit_manual(&fixture.pool, project, active, local, now).await?,
         ManualAdmission::Active
     ));
     assert!(matches!(
-        admit_manual(&mut db, project, idle, local, now).await?,
+        admit_manual(&fixture.pool, project, idle, local, now).await?,
         ManualAdmission::AtCapacity {
             running: 1,
             maximum: 1
@@ -264,7 +269,7 @@ async fn manual_active_conflict_precedes_capacity() -> Result<()> {
     ));
     assert_eq!(Runs::count_running(&db, local.machine_id).await?, 1);
     assert!(
-        admit_scheduled(&mut db, project, idle, now, local, now)
+        admit_scheduled(&fixture.pool, project, idle, now, local, now)
             .await?
             .is_none()
     );
@@ -273,11 +278,11 @@ async fn manual_active_conflict_precedes_capacity() -> Result<()> {
         .context("job")?;
     assert_eq!(current.next_run_at, Some(now));
     assert!(matches!(
-        admit_manual(&mut db, project, Uuid::new_v4(), local, now).await?,
+        admit_manual(&fixture.pool, project, Uuid::new_v4(), local, now).await?,
         ManualAdmission::Missing
     ));
     assert!(matches!(
-        admit_manual(&mut db, fixture.other_project, active, local, now).await?,
+        admit_manual(&fixture.pool, fixture.other_project, active, local, now).await?,
         ManualAdmission::Missing
     ));
     Ok(())
@@ -294,9 +299,8 @@ async fn schedule_edit_and_admission_share_consistent_row_order() -> Result<()> 
     let newer = now + TimeDelta::seconds(120);
     let project = fixture.project;
     let mut edit = fixture.connect().await?;
-    let mut runner = fixture.connect().await?;
+    let runner = fixture.pool.clone();
     let blocker = backend_pid(&edit).await?;
-    let waiter = backend_pid(&runner).await?;
     let edit_tx = edit.transaction().await?;
     edit_tx
         .execute(
@@ -306,12 +310,10 @@ async fn schedule_edit_and_admission_share_consistent_row_order() -> Result<()> 
         .await?;
 
     let mut claim =
-        tokio::spawn(
-            async move { admit_scheduled(&mut runner, project, id, now, local, now).await },
-        );
+        tokio::spawn(async move { admit_scheduled(&runner, project, id, now, local, now).await });
     tokio::select! {
         result = &mut claim => panic!("stale admission finished before the schedule edit: {result:?}"),
-        result = blocked_by(&fixture.client, Some(waiter), blocker) => result?,
+        result = blocked_by(&fixture.client, Some("gobby-gdaemon-cron-test"), blocker) => result?,
     }
     edit_tx.commit().await?;
     assert!(claim.await??.is_none());
@@ -341,17 +343,17 @@ async fn manual_admission_preserves_schedule() -> Result<()> {
     let retired = job(&fixture, "gobby:codewiki-nightly:fixture").await?;
     let now = fixed_now();
     let project = fixture.project;
-    let mut db = fixture.connect().await?;
+    let db = fixture.connect().await?;
     let mut changes = Map::new();
     changes.insert("enabled".to_string(), json!(false));
-    let original = Jobs::patch(&mut db, project, id, JobPatch(changes), now).await?;
+    let original = Jobs::patch(&fixture.pool, project, id, JobPatch(changes), now).await?;
     seed_run(&db, old_child, local, "dispatched").await?;
     seed_run(&db, foreign, remote, "running").await?;
     assert!(matches!(
-        admit_manual(&mut db, project, retired, local, now).await?,
+        admit_manual(&fixture.pool, project, retired, local, now).await?,
         ManualAdmission::Retired { .. }
     ));
-    let decision = admit_manual(&mut db, project, id, local, now).await?;
+    let decision = admit_manual(&fixture.pool, project, id, local, now).await?;
     let ManualAdmission::Admitted(claim) = decision else {
         panic!("manual run should admit with only foreign or dispatched work: {decision:?}");
     };

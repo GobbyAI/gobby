@@ -7,6 +7,7 @@ pub mod closure;
 pub mod commits;
 pub mod detail;
 pub mod diff;
+pub mod expansion;
 pub mod family;
 pub mod files;
 pub mod git;

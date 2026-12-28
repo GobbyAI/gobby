@@ -18,7 +18,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +32,11 @@ use uuid::Uuid;
 use crate::leases::Registry;
 use crate::repository::{self, Backend, RepositoryError, Terminal};
 use crate::write_api::Fence;
+use held::require_row;
+pub use held::{AdmittedWrite, PromptIdentity, RowCheck};
 use wake_dispatch::dispatch_wake;
 
+mod held;
 pub mod verified_submit;
 mod wake_dispatch;
 
@@ -189,6 +191,15 @@ pub struct WriteFailure {
     pub detail: String,
 }
 
+/// The refusal of a write whose daemon lost its lease before it was dispatched.
+fn authority_lost(stage: Stage) -> WriteFailure {
+    WriteFailure {
+        stage,
+        code: "authority_lost".into(),
+        detail: "the daemon lease was lost before the effect was dispatched".into(),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Refusal {
     #[error("terminal {0} was not found")]
@@ -230,6 +241,23 @@ pub trait Runtime: Send + Sync {
         _composer: Option<Arc<tokio::sync::Mutex<crate::composer_ledger::ComposerLedger>>>,
     ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
         self.write(terminal, step)
+    }
+
+    /// A write that types only while the pane still shows `prompt`. A runtime that cannot check
+    /// the prompt types nothing.
+    fn write_answer<'a>(
+        &'a self,
+        _terminal: &'a Terminal,
+        _step: &'a Step,
+        _prompt: &'a PromptIdentity,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async {
+            Err(WriteFailure {
+                stage: Stage::None,
+                code: "prompt_check_unsupported".into(),
+                detail: "this runtime cannot check the prompt before it types".into(),
+            })
+        })
     }
 
     /// The native host's atomic multi-terminal write, when this runtime has one.
@@ -392,79 +420,8 @@ impl Coordinator {
     /// One logical write. Clears its latch only on a delivered outcome or a
     /// refusal that proves no byte was emitted.
     pub async fn write(&self, request: WriteRequest) -> Result<Outcome, Refusal> {
-        if let Some(failure) = invalid_key(request.step.kind, &request.step.payload) {
-            return Err(Refusal::Write(failure));
-        }
-        let _held = self.acquire(request.terminal_id).await;
-        let terminal = self.require(request.terminal_id).await?;
-        let fingerprint = request
-            .idempotency_key
-            .as_ref()
-            .map(|_| payload_fingerprint(&request.step));
-        if let Some(fingerprint) = &fingerprint
-            && let Some(entry) = terminal.unresolved_writes.get(&request.action_key)
-        {
-            if entry.get("payload_fingerprint").and_then(Value::as_str) != Some(fingerprint) {
-                return Err(Refusal::IdempotencyConflict);
-            }
-            return Ok(Outcome::Uncertain {
-                detail: "write outcome remains indeterminate".into(),
-            });
-        }
-        if let Some(blocked) = blocked_automatic(&terminal, &request.action_key, request.origin) {
-            return Ok(blocked);
-        }
-        self.revalidate(request.terminal_id, request.origin, request.lease)
-            .await?;
-        let runtime = self.runtime_for(&terminal)?;
-        // An operator write without an idempotency key has no latch reader: its
-        // replay guard is the lease registry's write sequence, and a daemon
-        // restart ends the attachment itself.
-        let latch = request.origin != Origin::Operator || request.idempotency_key.is_some();
-        if latch {
-            self.persist(
-                request.terminal_id,
-                &request.action_key,
-                request.origin,
-                fingerprint.as_deref(),
-            )
-            .await?;
-        }
-        if !request.fence.as_ref().is_none_or(Fence::holds) {
-            if latch {
-                self.clear(request.terminal_id, &request.action_key).await?;
-            }
-            return Err(Refusal::RetiredToken);
-        }
-        match runtime.write(&terminal, &request.step).await {
-            Ok(Delivery::Delivered) => {
-                if latch {
-                    self.clear(request.terminal_id, &request.action_key).await?;
-                }
-                // Quarantine can change while the runtime is delivering the write.
-                if request.origin == Origin::Operator
-                    && self
-                        .observe_operator_input(request.terminal_id)
-                        .await
-                        .is_err()
-                {
-                    // Delivery is already proven. A cleanup failure must not invite a retry.
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "terminal {}: quarantine release failed after operator delivery",
-                        request.terminal_id
-                    );
-                }
-                Ok(Outcome::Delivered)
-            }
-            Ok(Delivery::Uncertain { detail }) => Ok(Outcome::Uncertain { detail }),
-            Err(failure) => {
-                if latch && failure.stage == Stage::None {
-                    self.clear(request.terminal_id, &request.action_key).await?;
-                }
-                Err(Refusal::Write(failure))
-            }
-        }
+        let held = self.acquire(request.terminal_id).await;
+        self.write_held(&held, request).await
     }
 
     /// One logical action as ordered steps under the terminal lock. It stops
@@ -494,6 +451,7 @@ impl Coordinator {
             }
         }
         let terminal = self.require(id).await.map_err(preflight)?;
+        refuse_pending_launch(&terminal, request.origin).map_err(preflight)?;
         if let Some(blocked) = blocked_automatic(&terminal, key, request.origin) {
             return Ok(blocked);
         }
@@ -502,7 +460,7 @@ impl Coordinator {
             self.revalidate(id, request.origin, request.lease)
                 .await
                 .map_err(preflight)?;
-            self.persist(id, key, request.origin, None)
+            self.persist(id, key, request.origin, None, None, None)
                 .await
                 .map_err(preflight)?;
         }
@@ -521,6 +479,17 @@ impl Coordinator {
             if !request.fence.as_ref().is_none_or(Fence::holds) {
                 return Err(self
                     .stop(id, key, !dispatched, index, Refusal::RetiredToken)
+                    .await);
+            }
+            let stage = if dispatched {
+                Stage::Partial
+            } else {
+                Stage::None
+            };
+            if let Err(failure) = self.check_authority(stage) {
+                // The latch stays: a lost lease cannot clear it.
+                return Err(self
+                    .stop(id, key, false, index, Refusal::Write(failure))
                     .await);
             }
             let result = runtime.write(&terminal, step).await;
@@ -615,6 +584,12 @@ impl Coordinator {
                     refuse("terminal_not_found", format!("terminal {id} was not found"));
                 continue;
             };
+            if let Err(Refusal::Write(failure)) =
+                refuse_pending_launch(&terminal, Origin::Automatic)
+            {
+                results[index] = refuse(&failure.code, failure.detail);
+                continue;
+            }
             if let Some(blocked) =
                 blocked_automatic(&terminal, &request.clear_action_key, Origin::Automatic)
             {
@@ -656,7 +631,14 @@ impl Coordinator {
                 .is_some();
             if !had_latch {
                 match self
-                    .persist(id, &request.wake_action_key, Origin::Automatic, None)
+                    .persist(
+                        id,
+                        &request.wake_action_key,
+                        Origin::Automatic,
+                        None,
+                        None,
+                        None,
+                    )
                     .await
                 {
                     Ok(()) => {}
@@ -692,7 +674,8 @@ impl Coordinator {
                 }
                 return Err(Refusal::RetiredToken);
             }
-            let dispatched = dispatch_wake(batch, &prepared).await;
+            let lease = self.pool.effective_capture();
+            let dispatched = dispatch_wake(batch, &prepared, &lease).await;
             for (prepared, (step, outcome)) in prepared.iter().zip(dispatched) {
                 let request = &requests[prepared.index];
                 let settled = match &outcome {
@@ -721,17 +704,16 @@ impl Coordinator {
         (view.holder, view.generation)
     }
 
-    /// Persist: keep an action latched, replacing only its own entry.
     pub async fn retain_unresolved(
         &self,
         terminal_id: Uuid,
         action_key: &str,
         origin: Origin,
     ) -> Result<(), Refusal> {
-        self.persist(terminal_id, action_key, origin, None).await
+        self.persist(terminal_id, action_key, origin, None, None, None)
+            .await
     }
 
-    /// Quarantine: decline automatic writes under every other action key.
     pub async fn quarantine(&self, terminal_id: Uuid, action_key: &str) -> Result<(), Refusal> {
         let found = self
             .pool
@@ -754,7 +736,7 @@ impl Coordinator {
         let found = self
             .pool
             .transaction(None, async |tx| {
-                repository::resolve_unresolved_write(tx, terminal_id, action_key).await
+                verified_submit::resolve_ordinary_write(tx, terminal_id, action_key).await
             })
             .await?;
         found
@@ -779,7 +761,12 @@ impl Coordinator {
         let found = self
             .pool
             .transaction(None, async |tx| {
-                repository::clear_write_evidence(tx, terminal_id).await
+                if let Some(row) = repository::get_for_update(tx, terminal_id).await?
+                    && row.state != repository::State::Exited
+                {
+                    refuse_pending_launch(&row, Origin::Daemon)?;
+                }
+                Ok::<_, Refusal>(repository::clear_write_evidence(tx, terminal_id).await?)
             })
             .await?;
         found
@@ -793,6 +780,17 @@ impl Coordinator {
         self.leases.lock(terminal_id).await
     }
 
+    /// Refuses a write right before the runtime once this daemon's lease was lost. Nothing
+    /// later checks it: the bytes go to a host, which knows no lease.
+    fn check_authority(&self, stage: Stage) -> Result<(), WriteFailure> {
+        if self.pool.authority_lost() {
+            return Err(authority_lost(stage));
+        }
+        Ok(())
+    }
+
+    /// Reads on the fenced transaction although it writes nothing: what it returns decides
+    /// what is typed, so a daemon without its lease must not get that far.
     async fn load(&self, terminal_id: Uuid) -> Result<Option<Terminal>, Refusal> {
         Ok(self
             .pool
@@ -844,6 +842,8 @@ impl Coordinator {
         action_key: &str,
         origin: Origin,
         fingerprint: Option<&str>,
+        same: Option<RowCheck<'_>>,
+        launch_target: Option<&str>,
     ) -> Result<(), Refusal> {
         if action_key.is_empty() || action_key.len() > ACTION_KEY_MAX_BYTES {
             return Err(Refusal::Capacity);
@@ -856,28 +856,46 @@ impl Coordinator {
         if let Some(fingerprint) = fingerprint {
             entry["payload_fingerprint"] = fingerprint.into();
         }
-        self.pool
-            .transaction(None, async |tx| {
-                let terminal = repository::get_for_update(tx, terminal_id)
-                    .await?
-                    .ok_or(Refusal::TerminalNotFound(terminal_id))?;
-                let mut writes = terminal
-                    .unresolved_writes
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-                if !writes.contains_key(action_key) && writes.len() >= UNRESOLVED_MAX_ENTRIES {
-                    return Err(Refusal::Capacity);
-                }
-                writes.insert(action_key.into(), entry);
-                let writes = Value::Object(writes);
-                if ascii_json_len(&writes.to_string()) > UNRESOLVED_MAX_SERIALIZED_BYTES {
-                    return Err(Refusal::Capacity);
-                }
-                repository::set_unresolved_writes(tx, terminal_id, &writes).await?;
-                Ok(())
-            })
-            .await
+        if let Some(target) = launch_target {
+            entry["launch_prompt_target"] = target.into();
+        }
+        let update = async |tx: &gobby_core::postgres_pool::Transaction<'_>| {
+            let terminal = if launch_target.is_some() {
+                verified_submit::lock_prompt_phase(tx, terminal_id).await?
+            } else {
+                let row = repository::get_for_update(tx, terminal_id).await?;
+                row.ok_or(Refusal::TerminalNotFound(terminal_id))?
+            };
+            require_row(&terminal, same)?;
+            let mut writes = terminal
+                .unresolved_writes
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let reserved = verified_submit::launch_prompt_marker(&terminal, action_key)
+                == Some(verified_submit::LaunchPromptMarker::Reserved);
+            if launch_target
+                .is_some_and(|target| !reserved || self.verified_submit_target(&terminal) != target)
+                || (launch_target.is_none() && writes.get(action_key).is_some_and(is_launch_latch))
+            {
+                return Err(Refusal::IdempotencyConflict);
+            }
+            if !writes.contains_key(action_key) && writes.len() >= UNRESOLVED_MAX_ENTRIES {
+                return Err(Refusal::Capacity);
+            }
+            writes.insert(action_key.into(), entry);
+            let writes = Value::Object(writes);
+            if ascii_json_len(&writes.to_string()) > UNRESOLVED_MAX_SERIALIZED_BYTES {
+                return Err(Refusal::Capacity);
+            }
+            repository::set_unresolved_writes(tx, terminal_id, &writes).await?;
+            Ok(())
+        };
+        if launch_target.is_some() {
+            self.pool.fenced_transaction(None, update).await
+        } else {
+            self.pool.transaction(None, update).await
+        }
     }
 
     /// Clear: drop exactly one key.
@@ -902,6 +920,9 @@ fn invalid_key(kind: Kind, payload: &str) -> Option<WriteFailure> {
         detail: "key payload is not a named key".into(),
     })
 }
+
+pub use verified_submit::has_pending_launch_prompt;
+use verified_submit::{is_launch_latch, refuse_pending_launch};
 
 fn blocked_automatic(terminal: &Terminal, action_key: &str, origin: Origin) -> Option<Outcome> {
     if origin != Origin::Automatic {

@@ -42,22 +42,80 @@ fn release_workflow_builds_publishes_and_packages_gdaemon() {
         );
     }
 
-    for action in workflow
-        .lines()
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    check_actions_are_pinned(&workflow, |action| {
+        fs::read_to_string(repository.join(action).join("action.yml")).ok()
+    })
+    .unwrap_or_else(|error| panic!("release-gdaemon.yml: {error}"));
+}
+
+/// Every action must name a full commit SHA. The repository's own actions run from the
+/// checked-out commit, so they name none; the actions they use must.
+fn check_actions_are_pinned(
+    workflow: &str,
+    read_local_action: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    for action in used_actions(workflow) {
+        if !action.starts_with("./.github/actions/") || action.contains("..") {
+            check_pinned(action)?;
+            continue;
+        }
+        let definition = read_local_action(action)
+            .ok_or_else(|| format!("local action has no readable action.yml: {action}"))?;
+        for nested in used_actions(&definition) {
+            check_pinned(nested).map_err(|error| format!("{action}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn used_actions(yaml: &str) -> impl Iterator<Item = &str> {
+    yaml.lines()
         .map(str::trim)
-        .filter_map(|line| line.strip_prefix("uses: "))
-    {
-        let (_, reference) = action
-            .rsplit_once('@')
-            .unwrap_or_else(|| panic!("action is unpinned: {action}"));
-        assert_eq!(
-            reference.len(),
-            40,
-            "action must use a full commit SHA: {action}"
-        );
-        assert!(
-            reference.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "action must use a hexadecimal commit SHA: {action}"
-        );
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once("uses:"))
+        .map(|(_, action)| action.trim().trim_matches(['"', '\'']))
+}
+
+fn check_pinned(action: &str) -> Result<(), String> {
+    let pinned = action.rsplit_once('@').is_some_and(|(_, reference)| {
+        reference.len() == 40 && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    if pinned {
+        Ok(())
+    } else {
+        Err(format!("action must use a full commit SHA: {action}"))
+    }
+}
+
+#[test]
+fn unpinned_actions_are_refused_in_the_workflow_and_in_local_actions() {
+    const PINNED: &str = "      - uses: owner/tool@0123456789abcdef0123456789abcdef01234567\n";
+    const UNPINNED: &str = "      - uses: owner/tool@v4\n";
+    const LOCAL: &str = "        uses: ./.github/actions/store\n";
+    let check = |workflow: &str, definition: Option<&str>| {
+        check_actions_are_pinned(workflow, |_| definition.map(str::to_owned))
+    };
+
+    assert_eq!(check(PINNED, None), Ok(()));
+    assert_eq!(check(LOCAL, Some(PINNED)), Ok(()));
+
+    for (case, workflow, definition) in [
+        ("unpinned in the workflow", UNPINNED, None),
+        ("unpinned in the local action", LOCAL, Some(UNPINNED)),
+        ("local action without a definition", LOCAL, None),
+        ("local action inside a local action", LOCAL, Some(LOCAL)),
+        (
+            "another relative path",
+            "uses: ./tools/store\n",
+            Some(PINNED),
+        ),
+        (
+            "a path that leaves the actions folder",
+            "uses: ./.github/actions/../../tools/store\n",
+            Some(PINNED),
+        ),
+    ] {
+        assert!(check(workflow, definition).is_err(), "{case} was accepted");
     }
 }

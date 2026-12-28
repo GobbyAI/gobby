@@ -639,6 +639,83 @@ fn forced_active() -> Vec<OwnerRow> {
         .collect()
 }
 
+#[test]
+fn production_cron_selects_the_whole_scheduler_cohort_only_on_native() -> anyhow::Result<()> {
+    let cron: &'static dyn RouteFamily<()> = &gobby_cron::family::CRON;
+    let context = FamilyContext::unconfigured();
+    let table = forced_active();
+    let keys = [
+        OwnerKey::Recovery(RecoverySlot::CronScheduler),
+        OwnerKey::PeriodicStep("check-due-jobs"),
+        OwnerKey::PeriodicStep("run-history-cleanup"),
+    ];
+    for (backend, native) in [
+        (cron.default_backend(), false),
+        (RouteBackend::Proxy, false),
+        (RouteBackend::Compare, false),
+        (RouteBackend::Native, true),
+    ] {
+        let owners = OwnerSnapshot::resolve(
+            &table,
+            &[ActivationEntry {
+                family: cron,
+                backend,
+            }],
+            &context,
+        )?;
+        for key in keys {
+            assert_eq!(owners.native_owns(key), native, "{backend:?}: {key:?}");
+        }
+    }
+    let owners = OwnerSnapshot::resolve(
+        OWNER_TABLE,
+        &[ActivationEntry {
+            family: cron,
+            backend: RouteBackend::Native,
+        }],
+        &context,
+    )?;
+    for key in keys {
+        assert!(
+            owners.native_owns(key),
+            "Native must reserve {key:?} even when unbound"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn native_cron_degrades_on_missing_pool_or_invalid_machine() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let activation = [ActivationEntry::<()> {
+        family: &gobby_cron::family::CRON,
+        backend: RouteBackend::Native,
+    }];
+    let machine = uuid::Uuid::new_v4().to_string();
+    for (id, reason) in [
+        (None, "native_cron_invalid_machine"),
+        (Some("invalid"), "native_cron_invalid_machine"),
+        (Some(machine.as_str()), "native_cron_missing_pool"),
+    ] {
+        let ctx = FamilyContext::unconfigured();
+        let supervisor = rust_mode_supervisor(&home).with_worker_owners(&ctx, &activation)?;
+        let supervisor =
+            crate::cron_runtime::bind_production(supervisor, &ctx, &activation, id, None);
+        assert!(ctx.degraded().contains("cron"));
+        assert!(ctx.degraded().contains(reason));
+        let owners = supervisor.owners.as_ref().expect("worker ownership");
+        for key in [
+            OwnerKey::Recovery(RecoverySlot::CronScheduler),
+            OwnerKey::PeriodicStep("check-due-jobs"),
+            OwnerKey::PeriodicStep("run-history-cleanup"),
+        ] {
+            assert!(owners.native_owns(key));
+        }
+    }
+    Ok(())
+}
+
 /// Row 11: one production row claims the whole cohort for the chat family, and the table
 /// validates.
 #[test]
@@ -702,6 +779,29 @@ fn start_web_chat_runtime_stays_worker_owned() {
 
 const DREAM_RECONCILE: OwnerKey = OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile);
 
+#[test]
+fn duplicate_memory_recovery_owner_is_refused_before_worker_start() {
+    // front_door.routes.memory and compiled MCP keys select routes and tools.
+    // Neither can supply duplicate owner rows. Inject that inconsistency at the
+    // same ownership seam the supervisor uses before spawning a worker.
+    let row = OwnerRow {
+        family: "memory",
+        cut: active_cut,
+        keys: &[DREAM_RECONCILE],
+    };
+    let duplicate = OwnerRow { ..row };
+    let home = tempfile::tempdir().expect("isolated supervisor home");
+    let refused = rust_mode_supervisor(&home).with_owner_table(
+        &[row, duplicate],
+        &memory_activation(RouteBackend::Native),
+        &FamilyContext::unconfigured(),
+    );
+    match refused {
+        Err(error) => assert!(error.to_string().contains("duplicate key"), "{error}"),
+        Ok(_) => panic!("front_door.routes.memory accepted duplicate recovery owners"),
+    }
+}
+
 fn memory_activation(backend: RouteBackend) -> [ActivationEntry<()>; 1] {
     [ActivationEntry {
         family: &gobby_memory::MEMORY,
@@ -719,22 +819,126 @@ fn owner_table_claims_the_dream_reconcile_for_memory() {
     assert_eq!(row.family, "memory");
 }
 
-/// The production cut is inactive, so even a Native selection leaves the worker's op in place.
-#[test]
-fn the_dream_reconcile_cut_is_inactive_for_every_backend() {
-    for backend in [
-        RouteBackend::Proxy,
-        RouteBackend::Compare,
-        RouteBackend::Native,
+#[tokio::test]
+async fn the_dream_reconcile_cut_requires_native_memory_http() -> anyhow::Result<()> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use gobby_core::admission::{Admission, Caller};
+    use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
+    use tower_service::Service;
+
+    use crate::mcp::registry_hook::ServeMemory;
+
+    let slot = RecoverySlot::MemoryDreamReconcile;
+    let order = crate::lifecycle::recovery::RECOVERY_ORDER
+        .iter()
+        .find(|entry| entry.slot == slot)
+        .expect("the production recovery order includes the dream reconcile");
+    let probe = Arc::new(RecoveryProbe::default());
+    for (backend, http_native, registered, native) in [
+        (RouteBackend::Proxy, true, true, false),
+        (RouteBackend::Compare, true, true, false),
+        (RouteBackend::Native, false, false, false),
+        (RouteBackend::Native, true, true, true),
+        (RouteBackend::Native, true, false, true),
     ] {
-        let owners = OwnerSnapshot::resolve(
-            OWNER_TABLE,
-            &memory_activation(backend),
-            &FamilyContext::unconfigured(),
-        )
-        .expect("the production table validates");
-        assert!(!owners.native_owns(DREAM_RECONCILE), "{backend:?}");
+        let memory = Box::leak(Box::new(gobby_memory::MemoryFamily::serve_records(
+            http_native,
+        )));
+        let entries = [ActivationEntry::<()> {
+            family: memory,
+            backend,
+        }];
+        let mut extensions = Extensions::new();
+        extensions.insert(ServeMemory(memory));
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let ctx = FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: None,
+            config,
+            home: Default::default(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        });
+        let owners = OwnerSnapshot::resolve(OWNER_TABLE, &entries, &ctx)?;
+        assert_eq!(owners.native_owns(DREAM_RECONCILE), native, "{backend:?}");
+        if !native {
+            continue;
+        }
+
+        let progress = RecoveryProgress::new();
+        let driver = RecoveryDriver::new(
+            std::slice::from_ref(order),
+            registered
+                .then(|| probe.registration("memory", slot))
+                .into_iter()
+                .collect(),
+            Vec::new(),
+            ctx,
+            progress.clone(),
+            RunMode::Standalone,
+            0,
+        );
+        driver.install_owners(Arc::new(owners));
+        let mut channel = ScriptedChannel::replying([]);
+        let mut session = WorkerSession::new(GENERATION).expect("a nonzero fixture generation");
+        let outcome = driver
+            .run_order(
+                &mut channel,
+                &mut session,
+                driver.round(),
+                0,
+                &StartupProgress::new(),
+            )
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(WorkerStartError::Recovery {
+                    cause: RecoveryFailure::BarrierIncomplete,
+                    ..
+                })
+            ),
+            "the single-slot order ends before the barrier: {outcome:?}"
+        );
+        assert!(
+            channel.requests.is_empty(),
+            "native ownership excludes Python"
+        );
+        assert_eq!(progress.current().succeeded.contains(&slot), registered);
+        assert_eq!(progress.current().failed.contains(&slot), !registered);
+        if !registered {
+            let request = Request::post("/memory/dream")
+                .header("content-type", "application/json")
+                .extension(Admission::Admitted(Caller::BreakGlass))
+                .body(Body::from(r#"{"dry_run":true}"#))?;
+            let (parts, body) = request.into_parts();
+            let family = entries[0].family;
+            assert!(
+                family.claims(&parts),
+                "failed recovery must retain the native claim"
+            );
+            let reply = family
+                .router()
+                .call(Request::from_parts(parts, body))
+                .await?;
+            assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = to_bytes(reply.into_body(), 1024).await?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body)?,
+                json!({"detail": "memory dream coordinator is unavailable"}),
+            );
+        }
     }
+    assert_eq!(probe.0.load(Ordering::Relaxed), 1);
+    Ok(())
 }
 
 #[test]

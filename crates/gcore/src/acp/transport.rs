@@ -187,7 +187,9 @@ impl Writer {
             Some(stdin) => {
                 let _ = write_rpc_result(stdin, id, result).await;
             }
-            None => log::debug!("ACP client pipe closed while writing JSON-RPC response"),
+            None => {
+                tracing::debug!(target: "gobby.acp", "ACP client pipe closed while writing JSON-RPC response")
+            }
         }
     }
 
@@ -201,7 +203,9 @@ impl Writer {
         let mut stdin = self.stdin.lock().await;
         match stdin.as_mut() {
             Some(stdin) => ignore_closed_pipe(write_line(stdin, &response).await),
-            None => log::debug!("ACP client pipe closed while writing JSON-RPC response"),
+            None => {
+                tracing::debug!(target: "gobby.acp", "ACP client pipe closed while writing JSON-RPC response")
+            }
         }
     }
 }
@@ -215,7 +219,7 @@ async fn write_line(writer: &mut (impl AsyncWrite + Unpin), message: &Value) -> 
 
 fn ignore_closed_pipe(result: io::Result<()>) {
     if let Err(error) = result {
-        log::debug!("ACP client pipe closed while writing JSON-RPC response: {error}");
+        tracing::debug!(error_kind = ?error.kind(), "ACP client pipe closed while writing JSON-RPC response");
     }
 }
 
@@ -239,14 +243,18 @@ pub(crate) enum ShutdownStep {
 }
 
 /// EOF, wait, terminate, wait, kill, reap (`acp_client.py:945-975`).
-pub(crate) const SHUTDOWN_STEPS: [ShutdownStep; 6] = [
-    ShutdownStep::CloseStdin,
-    ShutdownStep::Wait(Some(STOP_GRACE)),
-    ShutdownStep::Terminate,
-    ShutdownStep::Wait(Some(STOP_GRACE)),
-    ShutdownStep::Kill,
-    ShutdownStep::Wait(None),
-];
+pub(crate) const SHUTDOWN_STEPS: [ShutdownStep; 6] = shutdown_steps(STOP_GRACE);
+
+pub(super) const fn shutdown_steps(stdin_grace: Duration) -> [ShutdownStep; 6] {
+    [
+        ShutdownStep::CloseStdin,
+        ShutdownStep::Wait(Some(stdin_grace)),
+        ShutdownStep::Terminate,
+        ShutdownStep::Wait(Some(STOP_GRACE)),
+        ShutdownStep::Kill,
+        ShutdownStep::Wait(None),
+    ]
+}
 
 /// The ladder's next step, or `None` once the process has exited or the steps are spent.
 pub(crate) fn next_shutdown_step(

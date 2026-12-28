@@ -223,7 +223,7 @@ fn isolation_fields(family: IsolationFamily) -> Map<String, Value> {
         .collect()
 }
 
-async fn set_artifacts_in(
+pub(super) async fn set_artifacts_in(
     tx: &Transaction<'_>,
     task_id: &str,
     fields: &Map<String, Value>,

@@ -770,7 +770,7 @@ def test_verify_falkordb_restore_seeds_scratch_dir_and_verifies_graph_list(
 
     run_argv = fake.run_argv
     assert fake.container.startswith("gobby-hub-verify-falkor-")
-    assert "falkordb/falkordb:latest" in run_argv
+    assert any(arg.startswith("falkordb/falkordb:6.4.0-redis@sha256:") for arg in run_argv)
     assert not {"-p", "--publish"} & set(run_argv)
     mount = run_argv[run_argv.index("-v") + 1]
     assert mount.endswith(":/var/lib/falkordb/data")

@@ -22,14 +22,74 @@ use crate::startup::StartForm;
 #[cfg(unix)]
 use crate::startup::readiness::ReadinessProbes;
 
-/// The individually reviewed Tasks MCP reads selected by production serve.
 #[cfg(any(unix, windows))]
-static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 2]> =
+pub(super) const TASK_WRITE_TOOLS: [(&str, &str); 25] = [
+    ("gobby-tasks", "add_label"),
+    ("gobby-tasks", "backup_tasks"),
+    ("gobby-tasks", "claim_task"),
+    ("gobby-tasks", "create_task"),
+    ("gobby-tasks", "de_escalate_task"),
+    ("gobby-tasks", "delegate_task"),
+    ("gobby-tasks", "delete_task"),
+    ("gobby-tasks", "escalate_task"),
+    ("gobby-tasks", "hand_off_task_claim"),
+    ("gobby-tasks", "link_task_to_session"),
+    ("gobby-tasks", "release_task_claim"),
+    ("gobby-tasks", "remove_label"),
+    ("gobby-tasks", "reopen_task"),
+    ("gobby-tasks", "update_observed_files"),
+    ("gobby-tasks", "update_task"),
+    ("gobby-tasks-ops", "append_description_section"),
+    ("gobby-tasks-ops", "clear_isolation_pair"),
+    ("gobby-tasks-ops", "doctor_tasks"),
+    ("gobby-tasks-ops", "get_task_stats"),
+    ("gobby-tasks-ops", "get_validation_history"),
+    ("gobby-tasks-ops", "reindex_tasks"),
+    ("gobby-tasks-ops", "restore_tasks"),
+    ("gobby-tasks-ops", "set_affected_files"),
+    ("gobby-tasks-ops", "set_artifact"),
+    ("gobby-tasks-ops", "set_artifacts_atomic"),
+];
+
+#[cfg(any(unix, windows))]
+pub(super) const CLOSE_AND_LANDING_TOOLS: [(&str, &str); 9] = [
+    ("gobby-tasks", "close_task"),
+    ("gobby-tasks", "repair_closed_candidate"),
+    ("gobby-tasks", "record_attestation"),
+    ("gobby-tasks", "list_attestations"),
+    ("gobby-tasks", "link_commit"),
+    ("gobby-tasks", "unlink_commit"),
+    ("gobby-tasks", "auto_link_commits"),
+    ("gobby-tasks-ops", "set_landing_freeze"),
+    ("gobby-tasks-ops", "land_commit"),
+];
+
+/// The individually reviewed Tasks MCP tools selected by production serve.
+#[cfg(any(unix, windows))]
+static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<Vec<ToolKey>> =
     std::sync::LazyLock::new(|| {
         [
-            ToolKey::new("gobby-tasks", "get_task"),
-            ToolKey::new("gobby-tasks", "list_tasks"),
+            ("gobby-hub", "list_cross_project_tasks"),
+            ("gobby-tasks-ops", "find_file_overlaps"),
+            ("gobby-tasks-ops", "get_affected_files"),
+            ("gobby-tasks-ops", "get_artifacts"),
+            ("gobby-tasks", "check_dependency_cycles"),
+            ("gobby-tasks", "get_dependency_tree"),
+            ("gobby-tasks", "get_session_tasks"),
+            ("gobby-tasks", "get_task"),
+            ("gobby-tasks", "get_task_diff"),
+            ("gobby-tasks", "get_task_sessions"),
+            ("gobby-tasks", "list_blocked_tasks"),
+            ("gobby-tasks", "list_ready_tasks"),
+            ("gobby-tasks", "list_tasks"),
+            ("gobby-tasks", "search_tasks"),
+            ("gobby-tasks", "suggest_next_task"),
         ]
+        .into_iter()
+        .chain(TASK_WRITE_TOOLS)
+        .chain(CLOSE_AND_LANDING_TOOLS)
+        .map(|(server, tool)| ToolKey::new(server, tool))
+        .collect()
     });
 
 /// Entry point for `gdaemon serve`. Builds a tokio runtime for this subcommand only.
@@ -40,7 +100,7 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
         crate::startup::START_FORM,
         RUNNER_DEFAULT,
         GatewayMount::default(),
-        &*PRODUCTION_NATIVE_TOOLS,
+        &PRODUCTION_NATIVE_TOOLS,
         crate::startup::readiness::ProductionProbes::new,
         inherited,
         None,
@@ -88,7 +148,7 @@ where
         form,
         runner,
         mount,
-        &*PRODUCTION_NATIVE_TOOLS,
+        &PRODUCTION_NATIVE_TOOLS,
         probes,
         None,
         None,
@@ -97,7 +157,11 @@ where
 
 /// Runs the isolated no-worker example with its embedded publisher selected.
 #[cfg(unix)]
-pub fn run_template_fixture<P, F>(probes: F, published: fn() -> Result<()>) -> Result<ServeExit>
+pub fn run_template_fixture<P, F>(
+    probes: F,
+    published: fn() -> Result<()>,
+    imported: Option<fn() -> Result<()>>,
+) -> Result<ServeExit>
 where
     P: ReadinessProbes + Send + Sync + 'static,
     F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
@@ -109,7 +173,52 @@ where
         &[],
         probes,
         None,
-        Some(published),
+        Some(super::start::ServeFixture::PublishTemplates(
+            super::start::TemplateFixture {
+                published,
+                imported,
+            },
+        )),
+    )
+}
+
+#[doc(hidden)]
+#[cfg(all(unix, feature = "memory-recovery-fixture"))]
+pub fn run_memory_recovery_fixture<P, F>(probes: F) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_adopting(
+        StartForm::NoWorker,
+        RunnerMode::Rust,
+        GatewayMount::default(),
+        &[],
+        probes,
+        None,
+        Some(super::start::ServeFixture::MemoryRecords),
+    )
+}
+
+/// Observe the family context of a real workerless start without replacing its route families.
+#[doc(hidden)]
+#[cfg(all(unix, feature = "memory-recovery-fixture"))]
+pub fn run_memory_coordination_fixture<P, F>(
+    probes: F,
+    observe: fn(gobby_core::family::FamilyContext),
+) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_adopting(
+        StartForm::NoWorker,
+        RunnerMode::Rust,
+        GatewayMount::default(),
+        &[],
+        probes,
+        None,
+        Some(super::start::ServeFixture::ObserveMemoryContext(observe)),
     )
 }
 
@@ -135,7 +244,7 @@ pub fn run(inherited: Option<InheritedClaimInput>) -> Result<ServeExit> {
         StartForm::NoWorker,
         RunnerMode::Rust,
         GatewayMount::default(),
-        &*PRODUCTION_NATIVE_TOOLS,
+        &PRODUCTION_NATIVE_TOOLS,
         crate::startup::readiness::ProductionProbes::new,
         None,
         None,
@@ -155,20 +264,127 @@ mod tests {
     use std::collections::BTreeMap;
 
     use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::route_family::RouteFamily;
     use gobby_ingress::family::HOOKS_FAMILY;
+    use gobby_runtime::RuntimeFamily;
 
     use super::PRODUCTION_NATIVE_TOOLS;
     use crate::front_door::registry::{FAMILIES, activation_plan};
 
     #[test]
-    fn production_selects_only_the_verified_tasks_mcp_reads() {
-        let task_tools: Vec<_> = PRODUCTION_NATIVE_TOOLS
+    fn production_selects_all_reviewed_task_reads() {
+        let profile: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/contracts/fixtures/b0_read/activation.json"
+        ))
+        .expect("parse the reviewed Tasks read profile");
+        let reads = profile["mcp"].as_array().expect("MCP read profiles");
+        assert_eq!(reads.len(), 15);
+        let missing: Vec<_> = reads
             .iter()
-            .filter(|key| key.server == "gobby-tasks")
-            .map(|key| key.tool.as_str())
+            .map(|row| row.as_str().expect("MCP parity key"))
+            .filter(|row| {
+                let (server, tool) = row
+                    .strip_prefix("MCP ")
+                    .and_then(|key| key.split_once(':'))
+                    .expect("MCP parity key has a server and tool");
+                !PRODUCTION_NATIVE_TOOLS
+                    .iter()
+                    .any(|key| key.server == server && key.tool == tool)
+            })
             .collect();
-        assert_eq!(task_tools, ["get_task", "list_tasks"]);
-        assert!(FAMILIES.iter().all(|family| family.name() != "tasks"));
+        assert!(
+            missing.is_empty(),
+            "missing native Tasks reads: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn production_tasks_selectors_match_the_reviewed_reads_writes_and_close() {
+        let profile: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/contracts/fixtures/b0_read/activation.json"
+        ))
+        .expect("parse the reviewed Tasks read profile");
+        let mut expected: Vec<_> = profile["mcp"]
+            .as_array()
+            .expect("MCP read profiles")
+            .iter()
+            .map(|row| {
+                row.as_str()
+                    .and_then(|row| row.strip_prefix("MCP "))
+                    .expect("MCP parity key")
+                    .to_owned()
+            })
+            .collect();
+        for (server, tools) in [
+            (
+                "gobby-tasks",
+                &[
+                    "add_label",
+                    "auto_link_commits",
+                    "backup_tasks",
+                    "claim_task",
+                    "close_task",
+                    "create_task",
+                    "de_escalate_task",
+                    "delegate_task",
+                    "delete_task",
+                    "escalate_task",
+                    "hand_off_task_claim",
+                    "link_commit",
+                    "link_task_to_session",
+                    "list_attestations",
+                    "record_attestation",
+                    "release_task_claim",
+                    "remove_label",
+                    "reopen_task",
+                    "repair_closed_candidate",
+                    "unlink_commit",
+                    "update_observed_files",
+                    "update_task",
+                ][..],
+            ),
+            (
+                "gobby-tasks-ops",
+                &[
+                    "append_description_section",
+                    "clear_isolation_pair",
+                    "doctor_tasks",
+                    "get_task_stats",
+                    "get_validation_history",
+                    "land_commit",
+                    "reindex_tasks",
+                    "restore_tasks",
+                    "set_affected_files",
+                    "set_artifact",
+                    "set_artifacts_atomic",
+                    "set_landing_freeze",
+                ][..],
+            ),
+        ] {
+            expected.extend(tools.iter().map(|tool| format!("{server}:{tool}")));
+        }
+        expected.sort_unstable();
+
+        let mut selected: Vec<_> = PRODUCTION_NATIVE_TOOLS
+            .iter()
+            .filter(|key| {
+                matches!(key.server.as_str(), "gobby-tasks" | "gobby-tasks-ops")
+                    || (key.server == "gobby-hub" && key.tool == "list_cross_project_tasks")
+            })
+            .map(|key| format!("{}:{}", key.server, key.tool))
+            .collect();
+        selected.sort_unstable();
+        assert_eq!(selected, expected);
+    }
+
+    #[test]
+    fn runtime_family_compiles_native_by_default() {
+        let home = tempfile::tempdir().expect("isolated runtime home");
+        let family = RuntimeFamily::without_service(home.path().to_owned());
+        assert_eq!(
+            RouteFamily::<()>::default_backend(&family),
+            RouteBackend::Native
+        );
     }
 
     /// HOOK-3 C2: the worker preflight answers no tool scope, so a memory tool production
@@ -187,41 +403,30 @@ mod tests {
         assert!(!memory_native || hooks_native);
     }
 
-    /// Closure gating and Tasks HTTP defaults are independent of the Hooks backend.
+    /// The Tasks family handles explicit close and proxies assignment-dependent claim.
     #[test]
-    fn task_closure_gating_does_not_follow_the_hooks_backend() {
-        // Serve selects no tasks family yet, so compose it the way the tasks route tests do:
-        // the static families plus the tasks crate's family, under default routes.
-        let mut families = FAMILIES.to_vec();
-        families.push(&gobby_tasks::family::TASKS);
-        let tasks: Vec<_> = activation_plan(&families, &BTreeMap::new())
+    fn production_tasks_claims_close_and_leaves_assigned_claim_to_proxy() {
+        use axum::http::{Method, Request};
+
+        let tasks = activation_plan(FAMILIES, &BTreeMap::new())
             .into_iter()
-            .filter(|entry| {
-                entry
-                    .family
-                    .prefixes()
-                    .iter()
-                    .any(|prefix| prefix.starts_with("/api/tasks"))
-            })
-            .map(|entry| (entry.family.name(), entry.backend))
-            .collect();
-        assert!(!tasks.is_empty(), "the tasks family is registered");
-        assert!(
-            tasks
-                .iter()
-                .all(|(_, backend)| *backend == RouteBackend::Proxy),
-            "tasks families {tasks:?} leave Proxy by default before #27103 (D41) binds native \
-             closure evaluation"
-        );
-        assert!(
-            !PRODUCTION_NATIVE_TOOLS
-                .iter()
-                .any(|key| key.server == "gobby-tasks"
-                    && matches!(
-                        key.tool.as_str(),
-                        "close_task" | "repair_closed_candidate" | "record_attestation"
-                    )),
-            "a Tasks closure tool compiles Native"
-        );
+            .find(|entry| entry.family.name() == "tasks")
+            .expect("production Tasks family");
+        assert_eq!(tasks.backend, RouteBackend::Native);
+        for (method, path, owned) in [
+            (Method::GET, "/api/tasks/1", true),
+            (Method::DELETE, "/api/tasks/1", true),
+            (Method::POST, "/api/tasks/1/close", true),
+            (Method::POST, "/api/tasks/1/claim", false),
+        ] {
+            assert_eq!(tasks.family.preflight_owned(&method, path), owned);
+            let (parts, ()) = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(())
+                .unwrap()
+                .into_parts();
+            assert_eq!(tasks.family.claims(&parts), owned, "{path}");
+        }
     }
 }

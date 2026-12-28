@@ -12,6 +12,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::websocket::WsSchedule;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -49,6 +50,29 @@ fn terminal_routes(state: &FrontDoorState, backend: RouteBackend) -> RouteTable 
         FAMILIES,
         &BTreeMap::from([(TERMINAL_FAMILY.to_owned(), backend)]),
         state,
+    )
+}
+
+pub(super) fn publish_inventory_state(backend: SocketAddr, key: &str) -> FrontDoorState {
+    let terminal = row(12, GLOBAL_PROJECT, State::Live);
+    fixture_state(
+        Arc::new(InventoryEffects {
+            owner: Some(OWNER),
+            detail: terminal.clone(),
+            pages: Mutex::new(VecDeque::from([
+                InventoryPage {
+                    rows: vec![terminal.clone()],
+                    has_more: false,
+                },
+                InventoryPage {
+                    rows: vec![terminal],
+                    has_more: false,
+                },
+            ])),
+            queries: Mutex::default(),
+        }),
+        backend,
+        key,
     )
 }
 
@@ -450,8 +474,11 @@ async fn terminal_inventory_websocket_filters_states_and_includes_global_for_ope
 struct LiveBrowser;
 
 impl CapabilityLiveness for LiveBrowser {
-    fn is_live<'a>(&'a self, _: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 

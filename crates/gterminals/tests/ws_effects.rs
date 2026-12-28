@@ -21,6 +21,7 @@ use gobby_terminals::frames::{
     ThemeDeclaration,
 };
 use gobby_terminals::inventory::InventoryQuery;
+use gobby_terminals::leases::Registry;
 use gobby_terminals::repository::{self, State, Terminal};
 use gobby_terminals::turn_observer::{OperatorWriteOutcome, TerminalTurnObserver};
 use gobby_terminals::write::{BoxFuture, Kind};
@@ -30,10 +31,13 @@ use gobby_terminals::ws::{
     TerminalLease, TerminalWs,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, OwnedMutexGuard, mpsc};
 use uuid::Uuid;
 
 use super::common::{Hub, terminal};
+
+#[path = "ws_effects/lost_authority.rs"]
+mod lost_authority;
 
 const TERMINAL: Uuid = Uuid::from_u128(3);
 const EPOCH: &str = "fixture-host-epoch";
@@ -145,12 +149,15 @@ struct SizingProbe {
     commands: Mutex<Vec<(u16, u16)>>,
     dimensions: Mutex<Option<(u16, u16)>>,
     refuse_next_resize: AtomicBool,
+    refuse_records: AtomicBool,
+    authority_lost: AtomicBool,
 }
 
 struct Effects {
     /// Answered in order. The last answer repeats.
     locators: Mutex<VecDeque<Result<Locator, AttachFailure>>>,
     streams: Mutex<VecDeque<Stream>>,
+    open_refusal: Option<AttachFailure>,
     window: Duration,
     sizing: Option<Arc<SizingProbe>>,
     writing: Option<Arc<WriteProbe>>,
@@ -161,6 +168,11 @@ struct WriteProbe {
     calls: Mutex<Vec<(Uuid, OperatorWrite)>>,
     answers: Mutex<VecDeque<OperatorWriteOutcome>>,
     gate: Option<WriteGate>,
+}
+
+/// A lease whose effects no test reaches.
+pub(super) fn idle_lease() -> Arc<TerminalLease> {
+    TerminalLease::new(Arc::new(Effects::new([], 0).0))
 }
 
 #[derive(Default)]
@@ -184,6 +196,7 @@ impl Effects {
         let effects = Self {
             locators: Mutex::new(locators.into_iter().collect()),
             streams: Mutex::new(receivers),
+            open_refusal: None,
             window: HOST_UPGRADE_BUDGET,
             sizing: None,
             writing: None,
@@ -208,6 +221,7 @@ impl Effects {
 impl TerminalEffects for Effects {
     fn operator_write<'a>(
         &'a self,
+        _: &'a OwnedMutexGuard<()>,
         terminal: &'a Terminal,
         request: &'a OperatorWrite,
     ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {
@@ -272,9 +286,18 @@ impl TerminalEffects for Effects {
         Box::pin(async move {
             assert_eq!(terminal, TERMINAL);
             let probe = self.sizing.as_ref().expect("sizing probe");
+            if probe.refuse_records.load(Ordering::Relaxed) {
+                return Err(EffectUnavailable);
+            }
             *probe.dimensions.lock().expect("dimensions") = Some((rows, cols));
             Ok(())
         })
+    }
+
+    fn authority_lost(&self) -> bool {
+        self.sizing
+            .as_ref()
+            .is_some_and(|probe| probe.authority_lost.load(Ordering::Relaxed))
     }
 
     fn machine_owner(&self, _: Uuid) -> BoxFuture<'_, Result<Option<Uuid>, EffectUnavailable>> {
@@ -298,6 +321,9 @@ impl TerminalEffects for Effects {
         _: RenderEncoding,
     ) -> BoxFuture<'a, Result<Box<dyn FrameStream>, AttachFailure>> {
         Box::pin(async {
+            if let Some(refusal) = self.open_refusal {
+                return Err(refusal);
+            }
             let stream = self.streams.lock().expect("streams").pop_front();
             Ok(Box::new(stream.expect("no stream is left to open")) as Box<dyn FrameStream>)
         })
@@ -330,7 +356,8 @@ impl TerminalEffects for Effects {
     }
 }
 
-struct Published(mpsc::UnboundedSender<Value>);
+/// Refuses every broadcast once its receiver is gone.
+pub(super) struct Published(pub(super) mpsc::UnboundedSender<Value>);
 
 impl FramePublisher for Published {
     fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
@@ -782,6 +809,20 @@ async fn an_incomplete_locator_is_refused_for_direct_delivery() {
 }
 
 #[tokio::test]
+async fn a_host_capacity_refusal_reaches_the_attaching_client() {
+    let (mut effects, _) = Effects::new([Ok(locator(EPOCH, 1))], 0);
+    effects.open_refusal = Some(AttachFailure::HostCapacity);
+    let fixture = Fixture::new(effects);
+    let mut client = Client::new(1);
+    let payload = json!({"frame_delivery": "proxy"});
+    fixture.send(&client, "terminal_attach", payload).await;
+    let refused = client.next("terminal_attach_result").await;
+    assert_eq!(refused["success"], false);
+    assert_eq!(refused["code"], "capacity");
+    assert!(fixture.lease.registry().close_admission().await.is_empty());
+}
+
+#[tokio::test]
 async fn create_and_kill_publish_numbered_events_and_kill_ends_the_relay() {
     let (effects, streams) = Effects::new([Ok(locator(EPOCH, 1))], 1);
     let mut fixture = Fixture::new(effects);
@@ -958,6 +999,29 @@ fn write_answer(client: &mut Client, seq: u64, outcome: &str, reason: Option<&st
     assert_eq!(result["client_write_seq"], seq);
     assert_eq!(result["outcome"], outcome);
     assert_eq!(result["reason"], json!(reason));
+}
+
+#[tokio::test]
+async fn a_worker_refusal_reaches_the_writer_and_is_not_retried() {
+    let (mut effects, _) = Effects::new([Ok(locator(EPOCH, 1))], 0);
+    let probe = Arc::new(WriteProbe {
+        answers: Mutex::new(VecDeque::from([OperatorWriteOutcome::Refused {
+            reason: "held".into(),
+        }])),
+        ..WriteProbe::default()
+    });
+    effects.writing = Some(Arc::clone(&probe));
+    let fixture = Fixture::new(effects);
+    let mut writer = Client::new(1);
+    let id = writing_attachment(&fixture, &mut writer, "direct").await;
+
+    for _ in 0..2 {
+        fixture
+            .send(&writer, "terminal_input", input(&id, 1, "x"))
+            .await;
+        write_answer(&mut writer, 1, "refused", Some("held"));
+    }
+    assert_eq!(probe.calls.lock().expect("write calls").len(), 1);
 }
 
 #[tokio::test]
@@ -1153,4 +1217,13 @@ async fn terminal_turn_observer_receives_one_write_then_ordered_relay_frames() {
             Some(TurnEvent::Frame(TERMINAL, id_uuid, frame.into()))
         );
     }
+}
+
+#[tokio::test]
+async fn a_lease_over_a_registry_shares_its_locks_and_viewers() {
+    let (effects, _) = Effects::new([], 0);
+    let (registry, _events) = Registry::new(16);
+    let registry = Arc::new(registry);
+    let lease = TerminalLease::over_registry(Arc::new(effects), Arc::clone(&registry));
+    assert!(Arc::ptr_eq(lease.registry(), &registry));
 }

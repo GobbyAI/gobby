@@ -1,0 +1,250 @@
+use std::time::Duration;
+
+use gobby_chat::caller_turn::{CallerTurn, CallerTurnEnd};
+use gobby_chat::ws_heartbeat::LiveConversation;
+
+use super::*;
+
+const WAIT: Duration = Duration::from_secs(2);
+const SHARED: &str = "shared";
+const OTHER: &str = "another conversation";
+pub(super) const STAGED_STREAM: &str = "rebind during stream";
+
+pub(super) async fn staged_stream(
+    host: &FakeHost,
+    output: &mut TurnOutput<'_>,
+) -> Result<TurnCompletion, TurnStreamError> {
+    for content in ["before rebind", "after rebind"] {
+        output
+            .chunk(TurnChunk {
+                content: content.to_owned(),
+                content_blocks: Vec::new(),
+            })
+            .await
+            .map_err(|_| TurnStreamError::OutputClosed)?;
+        if content == "before rebind" {
+            host.started.notify_one();
+            host.resume_recipients.notified().await;
+        }
+    }
+    Ok(TurnCompletion {
+        sdk_session_id: "fixture-sdk".into(),
+        tool_calls_count: 0,
+        usage: None,
+        context_window: None,
+        duration_ms: None,
+    })
+}
+
+fn register(runtime: &ChatRuntime, conversation: &str, session: &str) {
+    runtime.register_conversation(
+        conversation.to_owned(),
+        LiveConversation {
+            project_id: PROJECT.to_owned(),
+            session_id: session.to_owned(),
+            last_activity: chrono::Utc::now(),
+        },
+    );
+}
+
+fn peer(id: u64, project: &str, session: Option<&str>) -> (WsConnection, Arc<Output>) {
+    let (mut connection, output) = scoped_connection(project, session);
+    connection.id = WsConnectionId::new(id);
+    (connection, output)
+}
+
+async fn bind(runtime: &ChatRuntime, connection: &WsConnection, conversation: &str) {
+    dispatch(
+        runtime,
+        connection,
+        json!({"type": "heartbeat", "conversation_id": conversation}),
+    )
+    .await;
+}
+
+fn stream_content(frames: &[Value]) -> Vec<(&str, bool)> {
+    frames
+        .iter()
+        .filter(|frame| frame["type"] == "chat_stream")
+        .map(|frame| {
+            (
+                frame["content"].as_str().expect("stream content"),
+                frame["done"] == true,
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn rebinding_a_peer_changes_only_its_future_turn_frames() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+    register(&runtime, OTHER, DELETED_SESSION);
+    let (owner, owner_frames) = peer(1, PROJECT, Some(SESSION));
+    let (leaving, leaving_frames) = peer(2, PROJECT, None);
+    let (joining, joining_frames) = peer(3, PROJECT, None);
+    let (foreign_project, foreign_project_frames) = peer(4, "foreign-project", None);
+    let (foreign_session, foreign_session_frames) = peer(5, PROJECT, Some(DELETED_SESSION));
+    bind(&runtime, &leaving, SHARED).await;
+    bind(&runtime, &joining, OTHER).await;
+    bind(&runtime, &foreign_project, SHARED).await;
+    bind(&runtime, &foreign_session, SHARED).await;
+
+    dispatch(&runtime, &owner, turn("rebinding", STAGED_STREAM)).await;
+    tokio::time::timeout(WAIT, host.started.notified())
+        .await
+        .expect("first frame enqueued");
+    let before = leaving_frames.take();
+    let early_join = joining_frames.take();
+    bind(&runtime, &leaving, OTHER).await;
+    bind(&runtime, &joining, SHARED).await;
+    host.resume_recipients.notify_one();
+    owner_frames.wait_for_done().await;
+
+    assert_eq!(
+        runtime.connection_conversation_id(leaving.id).as_deref(),
+        Some(OTHER)
+    );
+    assert_eq!(
+        runtime.connection_conversation_id(joining.id).as_deref(),
+        Some(SHARED)
+    );
+    assert_eq!(stream_content(&before), [("before rebind", false)]);
+    assert!(early_join.is_empty());
+    assert!(leaving_frames.take().is_empty());
+    let owner = owner_frames.take();
+    let joined = joining_frames.take();
+    let owner_stream = stream_content(&owner);
+    assert_eq!(owner_stream.len(), 3);
+    assert_eq!(owner_stream[0], ("before rebind", false));
+    assert_eq!(owner_stream[1], ("after rebind", false));
+    assert!(owner_stream[2].1);
+    assert_eq!(stream_content(&joined), owner_stream[1..]);
+    assert!(foreign_project_frames.take().is_empty());
+    assert!(foreign_session_frames.take().is_empty());
+}
+
+enum PeerReceipt {
+    Pending(Arc<Output>),
+    Refused,
+}
+
+impl WsSender for PeerReceipt {
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        match self {
+            Self::Pending(output) => {
+                drop(output.send(frame));
+                Box::pin(std::future::pending())
+            }
+            Self::Refused => Box::pin(async { Err(WsSendRefused) }),
+        }
+    }
+
+    fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn pending_and_refused_peer_receipts_do_not_hold_other_peers() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host);
+    register(&runtime, SHARED, SESSION);
+    let (owner, owner_frames) = peer(1, PROJECT, Some(SESSION));
+    let (mut slow, slow_frames) = peer(2, PROJECT, Some(SESSION));
+    slow.sender = Arc::new(PeerReceipt::Pending(slow_frames.clone()));
+    let (mut closed, _) = peer(3, PROJECT, Some(SESSION));
+    closed.sender = Arc::new(PeerReceipt::Refused);
+    let (healthy, healthy_frames) = peer(4, PROJECT, Some(SESSION));
+    bind(&runtime, &slow, SHARED).await;
+    bind(&runtime, &closed, SHARED).await;
+    bind(&runtime, &healthy, SHARED).await;
+    dispatch(&runtime, &owner, turn("healthy-peer", "message")).await;
+    owner_frames.wait_for_done().await;
+
+    let owner = owner_frames.take();
+    let healthy = healthy_frames.take();
+    let slow = slow_frames.take();
+    let expected = stream_content(&owner);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(stream_content(&healthy), expected);
+    assert_eq!(stream_content(&slow), expected);
+}
+
+#[tokio::test]
+async fn startup_failure_stream_error_and_interrupted_done_stay_direct() {
+    for (content, terminal_type) in [
+        ("startup failure", "chat_error"),
+        ("internal failure", "chat_error"),
+        ("block", "chat_stream"),
+    ] {
+        let host = Arc::new(FakeHost::default());
+        let runtime = ChatRuntime::default().with_turn_host(host.clone());
+        register(&runtime, SHARED, SESSION);
+        let (owner, owner_frames) = peer(1, PROJECT, Some(SESSION));
+        let (observer, observer_frames) = peer(2, PROJECT, Some(SESSION));
+        bind(&runtime, &observer, SHARED).await;
+        assert_eq!(
+            runtime.connection_conversation_id(observer.id).as_deref(),
+            Some(SHARED)
+        );
+
+        dispatch(&runtime, &owner, turn("direct", content)).await;
+        if content == "block" {
+            tokio::time::timeout(WAIT, host.started.notified())
+                .await
+                .expect("stream is ready to stop");
+            dispatch(
+                &runtime,
+                &owner,
+                json!({"type": "stop_chat", "conversation_id": SHARED}),
+            )
+            .await;
+        }
+        let terminal = terminal_events::wait_for_terminal(&owner_frames).await;
+        assert_eq!(terminal["type"], terminal_type);
+        assert_eq!(terminal["request_id"], "direct");
+        if content == "block" {
+            assert_eq!(terminal["interrupted"], true);
+        }
+        assert!(
+            observer_frames
+                .take()
+                .iter()
+                .all(|frame| frame["type"] != "chat_error" && frame["interrupted"] != true)
+        );
+    }
+}
+
+#[tokio::test]
+async fn in_process_turn_keeps_even_a_bound_socket_out_of_its_output() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host);
+    register(&runtime, SHARED, SESSION);
+    let (socket, socket_frames) = peer(1, PROJECT, Some(SESSION));
+    bind(&runtime, &socket, SHARED).await;
+    let sink = Arc::new(Output::default());
+    let outcome = tokio::time::timeout(
+        WAIT,
+        runtime.run_caller_turn(
+            &socket.caller,
+            CallerTurn {
+                conversation_id: SHARED.into(),
+                request_id: "in-process".into(),
+                content: "message".into(),
+                ..CallerTurn::default()
+            },
+            sink.clone(),
+        ),
+    )
+    .await
+    .expect("caller completes")
+    .expect("caller turn");
+    assert_eq!(outcome, CallerTurnEnd::Finished);
+    let frames = sink.take();
+    let stream = stream_content(&frames);
+    assert_eq!(stream.len(), 2);
+    assert!(stream[1].1);
+    assert!(socket_frames.take().is_empty());
+}

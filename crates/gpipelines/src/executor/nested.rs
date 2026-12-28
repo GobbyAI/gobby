@@ -80,6 +80,8 @@ impl Executor {
             depth: run.depth + 1,
             pipeline_stack: run.stack.clone(),
             parent_session_id: run.sessions.parent,
+            parent_execution_id: Some(run.execution.id),
+            launcher: run.launcher.clone(),
         };
         let child = self.run(request, run.epoch).await?;
         if child.status != ExecutionStatus::Completed {

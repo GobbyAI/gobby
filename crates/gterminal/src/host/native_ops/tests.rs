@@ -1,5 +1,7 @@
 use super::{kill_group, KillGroupError};
 use crate::host::config::HostConfig;
+#[cfg(feature = "vt-engine")]
+use crate::host::helpers::prepared_spawn_replay;
 use crate::host::snapshot::{snapshot_mode, truncate_snapshot};
 use crate::host::state::{insert_native_slot, HostState};
 use crate::protocol::SnapshotMode;
@@ -49,6 +51,31 @@ fn live_group() -> LiveGroup {
     let mut command = std::process::Command::new("sleep");
     command.arg("30").process_group(0);
     LiveGroup(command.spawn().expect("spawn owned process group"))
+}
+
+#[cfg(feature = "vt-engine")]
+#[tokio::test]
+async fn spawn_reconciliation_rejects_a_different_environment_mode() {
+    let (shutdown, _) = watch::channel(false);
+    let state = HostState::new(
+        HostConfig::default(),
+        "control".to_string(),
+        "epoch".to_string(),
+        crate::host::image::PinnedImage::for_tests(),
+        1,
+        shutdown,
+    );
+    insert_native_slot(&state, "ht-reconciled", 24, 80).await;
+    let inner = state.inner.lock().await;
+    let slot = &inner.terminals[&inner.by_host_id["ht-reconciled"]];
+
+    let matching = prepared_spawn_replay(slot, slot.fingerprint);
+    assert_eq!(matching["ok"], true);
+    assert_eq!(matching["host_terminal_id"], "ht-reconciled");
+
+    let conflicting = prepared_spawn_replay(slot, !slot.fingerprint);
+    assert_eq!(conflicting["error"], "spawn_conflict");
+    assert_eq!(matching["commit_state"], "committed");
 }
 
 #[tokio::test]

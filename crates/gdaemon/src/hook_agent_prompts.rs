@@ -124,8 +124,8 @@ impl HubAgentPrompts {
     ) -> String {
         self.help_text(project, session, prefix)
             .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(?project, %error, "Gobby help unavailable");
+            .unwrap_or_else(|_| {
+                tracing::warn!(?project, "Gobby help unavailable");
                 help_unavailable()
             })
     }
@@ -218,7 +218,7 @@ impl AgentPrompts for HubAgentPrompts {
 
 fn interception_error(error: SkillInterceptionError) -> HandlerError {
     match error {
-        SkillInterceptionError::Handler(error) => error,
+        SkillInterceptionError::Unreadable(error) | SkillInterceptionError::Handler(error) => error,
         SkillInterceptionError::Unavailable => failed("Gobby skill metadata is unavailable"),
     }
 }

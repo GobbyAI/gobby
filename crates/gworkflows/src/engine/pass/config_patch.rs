@@ -45,7 +45,7 @@ impl PassDriver {
     /// Compile authorization conditions against the read-only helper vocabulary.
     pub fn for_config_patch() -> Self {
         Self::new(CompiledRules::new(
-            Arc::new(|name| name == CAPABILITY_HELPER),
+            Arc::new(|name: &str| name == CAPABILITY_HELPER),
             Arc::new(Templates::new()),
         ))
     }

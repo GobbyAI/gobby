@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_core::postgres_pool::PoolSettings;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_ingress::adapters::agy::{AgyAdapter, AgyAdmission};
 use gobby_ingress::adapters::help_routing::{HelpRouting, SkillExpansion};
@@ -27,6 +27,35 @@ const PROJECT: Uuid = Uuid::from_u128(0xa671_0000_0000_4000_8000_0000_0000_0003)
 const SESSION: Uuid = Uuid::from_u128(0xa671_0000_0000_4000_8000_0000_0000_0004);
 const EXTERNAL: &str = "a6710000-0000-4000-8000-000000000005";
 const REPORT: &str = "Waiting for feedback";
+
+#[test]
+fn a_cli_claim_refuses_a_different_materialized_launch_session() -> Result<()> {
+    use crate::front_door::hook_execution::replay_evidence::{AdmittedLaunchRun, DeliveryCaller};
+
+    run(async |fixture| {
+        let mut row = fixture
+            .rows()
+            .get(SESSION)
+            .await?
+            .context("materialized row")?;
+        let run = Uuid::new_v4();
+        row.agent_run_id = Some(run);
+        let caller = DeliveryCaller {
+            cli_launch_run: Some(AdmittedLaunchRun {
+                run,
+                session: row.id,
+                project: row.project_id,
+                machine: row.machine_id,
+                source: row.source.clone(),
+            }),
+            ..DeliveryCaller::default()
+        };
+        assert!(caller.matches_launch_start(&row, None));
+        row.id = Uuid::new_v4();
+        assert!(!caller.matches_launch_start(&row, Some(row.id)));
+        Ok(())
+    })
+}
 
 struct NoHelp;
 
@@ -168,6 +197,7 @@ impl Fixture {
             delivery: &AdmittedHookDelivery::in_process(),
             completion: None,
             skipped_begin: &OnceLock::new(),
+            launch_submission: &OnceLock::new(),
             lanes: &self.lanes,
             rows: &rows,
             bound,

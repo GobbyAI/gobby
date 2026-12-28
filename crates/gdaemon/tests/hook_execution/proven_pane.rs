@@ -28,6 +28,9 @@ use super::{
     codex_port, hub_tool_call, node, run, uuid,
 };
 
+#[path = "proven_pane/inherited.rs"]
+mod inherited;
+
 const PANE: &str = "71717171-2222-4333-8444-555555555555";
 const OTHER_SESSION: &str = "72727272-2222-4333-8444-555555555555";
 const OTHER_EXTERNAL: &str = "claude-external-2";
@@ -190,16 +193,18 @@ fn pane_hub(
     Ok(hub)
 }
 
-/// A live native terminal `id` that runs `shell` and is bound to `holder`.
+/// A live native terminal `id` that runs `shell` and is bound to `holder`. Its row is older than
+/// what runs in it, as a real pane's is.
 pub(super) fn live_pane(hub: &Hub, id: &str, shell: &Shell, holder: Option<&str>) -> Result<()> {
     let process = json!({"pgid": shell.group.0.id(), "start_time": shell.stamp}).to_string();
     connect_readwrite_without_grant(hub.database.url())?.execute(
         "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id,
                                 session_id, last_bound_session_id, locator, locator_key,
-                                host_epoch, process)
+                                host_epoch, process, created_at, updated_at)
          VALUES ($1::text::uuid, 'native', 'gobby', 'live', $1::text, $2::text::uuid,
                  $3::text::uuid, $4::text::uuid, $4::text::uuid, '{}', $1::text,
-                 'fixture-epoch', $5::text::jsonb)",
+                 'fixture-epoch', $5::text::jsonb, now() - interval '1 hour',
+                 now() - interval '1 hour')",
         &[&id, &HUB, &PROJECT, &holder, &process],
     )?;
     Ok(())
@@ -493,8 +498,8 @@ fn n4_a_peer_the_row_does_not_record_binds_nothing() -> Result<()> {
     assert_pane(&hub, "active", None)
 }
 
-/// N4b (PASS at RED). A token holder's body names another live CLI and that CLI's pane. The
-/// backfill stores both, and the attested peer still binds nothing.
+/// N4b. A token holder's body names another live CLI and that CLI's pane. The attested peer
+/// proves nothing about that pane, so the backfill does not store it and nothing is bound.
 #[test]
 fn n4b_a_body_that_names_another_clis_pane_binds_nothing() -> Result<()> {
     let (shell, attacker) = (Shell::spawn(true)?, Shell::spawn(true)?);
@@ -512,7 +517,7 @@ fn n4b_a_body_that_names_another_clis_pane_binds_nothing() -> Result<()> {
 
     let context = stored(&hub)?.1;
     assert_eq!(context["parent_pid"], json!(shell.cli.pid), "backfilled");
-    assert_eq!(context["gobby_terminal_id"], json!(PANE), "backfilled");
+    assert_eq!(context["gobby_terminal_id"], Value::Null, "unproven");
     assert_pane(&hub, "active", None)
 }
 

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -45,6 +46,7 @@ mod base_merge;
 mod base_merge_authority;
 mod command_scope;
 mod evaluation;
+use evaluation::block_survives;
 pub use evaluation::{RuleAuditBatch, SuppressionAudit};
 mod hub_store;
 mod ownership;
@@ -485,7 +487,12 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
         let slot = session_id.map(|id| self.slot(id));
         let waiting = Instant::now();
         let _held = match &slot {
-            Some(slot) => Some(slot.lock().await),
+            // Past the hook's cutoff, if any, its client would run the tool unanswered.
+            Some(slot) => Some(
+                FenceCapture::cut(slot.lock())
+                    .await
+                    .map_err(|_| DriverError::DeadlineExceeded)?,
+            ),
             None => None,
         };
         if let Some(budget) = budget {
@@ -493,12 +500,20 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             budget.extend(waiting.elapsed());
         }
         // hooks.py:385-412: a timeout re-raises on every event; otherwise stop refuses, and any
-        // other event continues on empty variables with no merge (:838).
+        // other event continues on empty variables with no merge (:838). Documented difference: a
+        // tool decision refuses too, because empty variables would skip the session's rules.
         let (snapshot, loaded) = match session_id {
             Some(id) => match self.store.load(id).await {
                 Ok(variables) => (variables, true),
                 Err(DriverError::DeadlineExceeded) => return Err(DriverError::DeadlineExceeded),
-                Err(_) if matches!(event.event_type, HookEventType::Stop) => {
+                Err(_)
+                    if matches!(
+                        event.event_type,
+                        HookEventType::Stop
+                            | HookEventType::BeforeTool
+                            | HookEventType::PermissionRequest
+                    ) =>
+                {
                     return Err(DriverError::StopLoadFailure);
                 }
                 Err(_) => (Map::new(), false),
@@ -570,7 +585,8 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
             resolved_path.helper,
         )?;
         let admitted_checkout = ownership.as_ref().map(|given| given.project_path.clone());
-        let paths = path_host.map(|host| path_host::DeliveryPaths::new(host, admitted_checkout));
+        let paths = path_host
+            .map(|host| path_host::DeliveryPaths::new(host, admitted_checkout).written_by(event));
         let ownership = ownership.map(|given| ownership::LentOwnership::new(given, &prepared));
         let (mut base_merge_write, mut base_merge_git_step) = (false, false);
         if let (Some(session_id), PassProject::Project(project_id)) = (session_id, project)
@@ -696,12 +712,15 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
                 keep_matching: false,
                 deadline: None,
             };
-            self.store
-                .merge(id, &outcome.eager_changes, &claims)
-                .await?;
+            let saved = self.store.merge(id, &outcome.eager_changes, &claims).await;
+            block_survives(&outcome, saved)?;
         }
         if let Some((pending, immediate)) = runner.step_notice {
-            let pending = if loaded { pending.await? } else { Vec::new() };
+            let pending = if loaded {
+                block_survives(&outcome, pending.await)?
+            } else {
+                Vec::new()
+            };
             let notices = outcome
                 .staged_effects
                 .step_notice_context(session_id, pending, immediate);

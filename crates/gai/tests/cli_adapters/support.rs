@@ -188,7 +188,7 @@ fn assert_ordinary_args(record: &Record, expected: &[&str]) {
                         .expect("ordinary option value"),
                 );
             }
-            "--output-last-message" => {
+            "--output-last-message" | "--prompt-file" => {
                 actual.push(arg);
                 let path = args.next().expect("last message filename");
                 actual.push(

@@ -35,13 +35,12 @@ use std::time::Duration;
 use gobby_code::node::hub::job_sync::{self, HubError, Pending, SyncFile, SyncHub};
 use gobby_core::child::{
     Capture, ChildSpec, EnvPolicy, LeaderExit, ProviderEnvironment, RunOutcome, RunSpec,
-    run_blocking,
 };
 use gobby_core::installed_set::{native_bin_dir, native_bin_name};
 use serde_json::Value;
 
 pub use super::child::{STDERR_CAP, STDOUT_CAP, classify, redact};
-use super::child::{deadline, final_error_block};
+use super::child::{final_error_block, run_child};
 use super::sync::{
     FailureKind, IndexedFile, IndexedProject, PendingQuery, PinnedFile, ProjectionFailure,
     Projector, StoreError, SyncStore,
@@ -94,7 +93,7 @@ impl SyncStore for HubSyncStore {
     fn list_projects(&self) -> Result<Vec<IndexedProject>, StoreError> {
         let projects = self
             .hub
-            .with(job_sync::list_projects)
+            .read(job_sync::list_projects)
             .map_err(store_error)?;
         Ok(projects
             .into_iter()
@@ -114,7 +113,7 @@ impl SyncStore for HubSyncStore {
     ) -> Result<Vec<IndexedFile>, StoreError> {
         let files = self
             .hub
-            .with(|conn, machine| {
+            .read(|conn, machine| {
                 job_sync::pending_files(conn, machine, project_id, pending(query))
             })
             .map_err(store_error)?;
@@ -128,7 +127,7 @@ impl SyncStore for HubSyncStore {
     ) -> Result<Vec<PinnedFile>, StoreError> {
         let pins = self
             .hub
-            .with(|conn, machine| job_sync::pending_pins(conn, machine, project_id, pending(query)))
+            .read(|conn, machine| job_sync::pending_pins(conn, machine, project_id, pending(query)))
             .map_err(store_error)?;
         Ok(pins
             .into_iter()
@@ -147,7 +146,7 @@ impl SyncStore for HubSyncStore {
     ) -> Result<Option<IndexedFile>, StoreError> {
         let file = self
             .hub
-            .with(|conn, machine| job_sync::get_file(conn, machine, project_id, file_path))
+            .read(|conn, machine| job_sync::get_file(conn, machine, project_id, file_path))
             .map_err(store_error)?;
         Ok(file.map(indexed_file))
     }
@@ -300,7 +299,7 @@ impl GcodeCliProjector {
             stderr: Capture::Tail(STDERR_CAP),
             leader_exit: LeaderExit::AwaitEof,
         };
-        let (code, capture) = match run_blocking(spec, deadline(timeout)) {
+        let (code, capture) = match run_child(&self.binary, spec, timeout) {
             RunOutcome::Exited { code, capture, .. } => (code, capture),
             RunOutcome::Signaled {
                 signal, capture, ..

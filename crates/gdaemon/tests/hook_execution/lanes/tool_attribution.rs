@@ -5,17 +5,19 @@
 use std::path::Path;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
+use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::admission::AgentClaims;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, TurnComposer};
 use gobby_daemon::hook_handlers::composer::provider_recovery::WakeBinding;
+use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_terminals::composer_ledger::BlockReason;
 use gobby_workflows::engine::driver::{
     DriverError, DriverInput, DriverOutcome, OutcomeSnapshot, RuleDriver,
@@ -27,8 +29,9 @@ use tokio::time::timeout;
 
 use super::super::claims;
 use super::super::{
-    Built, Delivery, EXTERNAL, HUB, Hub, Logs, NODE, NODE_PROJECT, PROJECT, Parts, Recorder,
-    SESSION, allow, binding, codex_port, node, run,
+    Built, Delivery, ENVELOPE, EXTERNAL, HUB, Hub, Logs, NODE, NODE_PROJECT, PROJECT, Parts,
+    Receipts, Recorder, Reply, SESSION, allow, binding, codex_port, node, prepared, run, staging,
+    with_receipts,
 };
 use super::tool::{CALL, Claimed, TASK, bash, denied, edit, git};
 
@@ -36,6 +39,8 @@ use super::tool::{CALL, Claimed, TASK, bash, denied, edit, git};
 const SKILL: &str = "synthetic-lantern";
 /// The router's qualifier: a name behind it is resolved through the capability catalog.
 const QUALIFIER: &str = "gobby:";
+/// A qualified name nothing installs: its answer lists the skills the session may use.
+pub(super) const UNKNOWN_SKILL: &str = "gobby:unlisted-lantern";
 const OTHER_TASK: &str = "2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091";
 /// The verified run a node's row-14 hooks come from.
 const NODE_RUN: &str = "3c4d5e6f-7081-4923-8a4b-5c6d7e8f9012";
@@ -150,7 +155,7 @@ fn done<'a>() -> BoxFut<'a, Result<()>> {
 }
 
 impl TurnComposer for Turns {
-    fn submitted<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, Result<()>> {
+    fn submitted<'a>(&'a self, _: WakeBinding<'a>, _: DateTime<Utc>) -> BoxFut<'a, Result<()>> {
         done()
     }
 
@@ -162,7 +167,7 @@ impl TurnComposer for Turns {
         done()
     }
 
-    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, Result<()>> {
+    fn clear_submit<'a>(&'a self, _: WakeBinding<'a>, _: DateTime<Utc>) -> BoxFut<'a, Result<()>> {
         done()
     }
 
@@ -384,6 +389,63 @@ fn a_shell_call_without_its_receipt_records_nothing() -> Result<()> {
     Ok(())
 }
 
+/// RED (#27453). A live shell call whose file credit fails answers like every failed after-tool
+/// hook: the door is unavailable, so the hook client keeps the hook queued. That holds with a
+/// message waiting in the rule pass too, and no receipt takes the message. The same hook then
+/// credits the file and delivers the message once.
+#[test]
+fn a_failed_live_credit_keeps_its_hook_queued() -> Result<()> {
+    let mut seen = Vec::new();
+    for reply in [allow as Reply, staging as Reply] {
+        let claimed = Claimed::new("claude")?;
+        let input = bash("touch notes.txt");
+        let pre = claimed.claude("PreToolUse", "Bash", input.clone(), Some(CALL));
+        claimed.answer_with(allow, "pre-tool-use", pre)?;
+        claimed.write("notes.txt")?;
+        let mut admin = connect_readwrite_without_grant(claimed.hub.database.url())?;
+        admin.batch_execute(
+            "CREATE FUNCTION credit_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'credit refused'; END $$;
+             CREATE TRIGGER credit_fault BEFORE UPDATE ON session_variables FOR EACH ROW
+             WHEN (NEW.variables -> 'session_edited_files'
+                   IS DISTINCT FROM OLD.variables -> 'session_edited_files')
+             EXECUTE FUNCTION credit_fault()",
+        )?;
+        let receipts = Receipts::new(prepared);
+        let door = binding(
+            &claimed.hub,
+            with_receipts(&Recorder::new(reply), &receipts),
+        );
+        let post = claimed.claude("PostToolUse", "Bash", input, Some(CALL));
+        let delivery = Delivery::claude("post-tool-use", EpochScope::Local, post)
+            .header(SESSION)
+            .envelope(ENVELOPE);
+
+        let queued = matches!(
+            run(&door, &delivery)?,
+            Err(AdapterExecutionError::Unavailable { .. })
+        );
+        let taken = receipts.seen().len();
+        assert_eq!(claimed.edited()?, Value::Null, "the credit was refused");
+
+        admin.batch_execute("DROP TRIGGER credit_fault ON session_variables")?;
+        let answered = run(&door, &delivery)?.is_ok();
+        let messages = receipts
+            .seen()
+            .iter()
+            .filter(|receipt| receipt.staged_effects["pending_message_ids"] == json!(["m-1"]))
+            .count();
+        seen.push((queued, taken, answered, messages, claimed.edited()?));
+    }
+    assert_eq!(
+        seen,
+        [0, 1].map(|messages| (true, 0, true, messages, json!(["notes.txt"]))),
+        "kept queued, receipts of the failed try, answered later, deliveries of the message, \
+         credited files"
+    );
+    Ok(())
+}
+
 /// Admission keys a sender presets in its payload; only admitted processing sets them.
 fn preset(call: &mut Value, root: &str) {
     if let Some(call) = call.as_object_mut() {
@@ -413,7 +475,7 @@ fn codex_call(claimed: &Claimed, tool: &str, input: Value) -> Value {
 }
 
 /// The session's Git operation entry for `CALL`, if any.
-fn git_operation(claimed: &Claimed) -> Result<Option<Value>> {
+pub(super) fn git_operation(claimed: &Claimed) -> Result<Option<Value>> {
     Ok(claimed.variables()?["git_operation_ownership"]
         .as_object()
         .and_then(|entries| entries.values().find(|entry| entry["call_id"] == CALL))
@@ -504,23 +566,80 @@ fn a_git_operation_begins_and_finishes_through_the_door() -> Result<()> {
     Ok(())
 }
 
+/// Another task the session claims holds `name` live.
+pub(super) fn other_task_edits(claimed: &Claimed, name: &str) -> Result<()> {
+    connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+         VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
+        &[&OTHER_TASK, &PROJECT, &SESSION],
+    )?;
+    claimed.hub.variables(
+        SESSION,
+        &json!({
+            "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
+            "task_selection_history": [
+                {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
+            ],
+            "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {name: 100.0}}},
+        }),
+    )
+}
+
 /// Row 13. The before-tool handler's own refusal: an edit of a path another claimed task holds
 /// live is blocked and names that task; an edit of a free path is allowed and bound.
 #[test]
 fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
-    for (name, held) in [("held.rs", true), ("free.rs", false)] {
+    for (name, bound, owner_has_worktree) in [
+        ("held.rs", false, false),
+        ("free.rs", true, true),
+        ("held.rs", true, true),
+        ("held.rs", true, false),
+    ] {
         let claimed = Claimed::new("claude")?;
-        connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        let mut hub = connect_readwrite_without_grant(claimed.hub.database.url())?;
+        hub.execute(
             "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
              VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
             &[&OTHER_TASK, &PROJECT, &SESSION],
         )?;
+        if !bound {
+            hub.execute(
+                "DELETE FROM worktrees WHERE worktree_path = $1",
+                &[&claimed.root],
+            )?;
+        }
+        let owner_worktree = tempfile::tempdir()?;
+        let owner_path = owner_worktree.path().canonicalize()?;
+        let owner_path = owner_path.to_str().context("owner worktree path")?;
+        if owner_has_worktree {
+            hub.execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path,
+                                        task_id, status)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, 'other', $3,
+                         $4::text::uuid, 'active')",
+                &[&PROJECT, &HUB, &owner_path, &OTHER_TASK],
+            )?;
+        }
+        let expected = match (name, bound, owner_has_worktree) {
+            ("free.rs", _, _) => None,
+            (_, true, true) => Some(format!(
+                "Paths held.rs are live-attributed to #2; edit them in #2's worktree at {owner_path}."
+            )),
+            (_, true, false) => Some(
+                "Paths held.rs are live-attributed to #2, which has no registered worktree; finish #2 before editing them.".into(),
+            ),
+            _ => Some(
+                "Paths held.rs are live-attributed to #2; select #2 with claim_task or finish that task before editing them.".into(),
+            ),
+        };
+        let selected = if bound { OTHER_TASK } else { TASK };
         claimed.hub.variables(
             SESSION,
             &json!({
                 "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
+                "active_task_id": selected,
                 "task_selection_history": [
-                    {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
+                    {"epoch": "1970-01-01T00:01:40.000000", "task_id": selected},
                 ],
                 "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {"held.rs": 100.0}}},
             }),
@@ -529,19 +648,140 @@ fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
 
         let response = claimed.answer_with(allow, "pre-tool-use", pre)?;
 
-        assert_eq!(denied(&response), held, "{name}: {response:?}");
         assert_eq!(
-            text(&response).contains("are live-attributed to #2"),
-            held,
+            denied(&response),
+            expected.is_some(),
             "{name}: {response:?}"
         );
+        if let Some(expected) = &expected {
+            assert_eq!(
+                response["hookSpecificOutput"]["permissionDecisionReason"],
+                json!(expected),
+                "{name}: {response:?}"
+            );
+        }
         // A refused edit completes its binding as a failure (_tool.py): the key stays, no longer
         // pending.
         let pending = claimed.variables()?["task_tool_bindings"][format!("claude:{CALL}")]["pending"]
             == json!(true);
-        assert_eq!(pending, !held, "{name}: task binding pending");
+        assert_eq!(pending, expected.is_none(), "{name}: task binding pending");
     }
     Ok(())
+}
+
+#[test]
+fn agy_current_write_attributes_only_an_admitted_path() -> Result<()> {
+    for (name, held) in [("held.rs", true), ("free.rs", false)] {
+        let tool_call = json!({"name": "write_file", "args": {"Path": name, "Content": "fixture"}});
+        let (pre, edited) = agy_file_attribution(name, tool_call)?;
+        assert_eq!(
+            pre.get("decision").and_then(Value::as_str) == Some("deny"),
+            held,
+            "{pre:?}"
+        );
+        if held {
+            assert!(
+                pre["reason"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("are live-attributed to #2")),
+                "{pre:?}"
+            );
+            assert_eq!(edited, Value::Null);
+        } else {
+            assert_eq!(edited, json!([name]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn agy_current_edit_refuses_a_path_attributed_to_another_task() -> Result<()> {
+    let (pre, edited) = agy_file_attribution(
+        "held.rs",
+        json!({"name": "edit_file", "args": {"Path": "held.rs", "Target": "beta", "Replacement": "gamma"}}),
+    )?;
+    assert_eq!(
+        pre.get("decision").and_then(Value::as_str),
+        Some("deny"),
+        "{pre:?}"
+    );
+    assert!(
+        pre.get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.contains("are live-attributed to #2")),
+        "{pre:?}"
+    );
+    assert_eq!(edited, Value::Null);
+    Ok(())
+}
+
+#[test]
+fn agy_current_edit_attributes_the_admitted_path() -> Result<()> {
+    let (pre, edited) = agy_file_attribution(
+        "agy-check.txt",
+        json!({"name": "edit_file", "args": {"Path": "agy-check.txt", "Target": "beta", "Replacement": "gamma"}}),
+    )?;
+    assert_ne!(
+        pre.get("decision").and_then(Value::as_str),
+        Some("deny"),
+        "{pre:?}"
+    );
+    assert_eq!(edited, json!(["agy-check.txt"]));
+    Ok(())
+}
+
+fn agy_file_attribution(name: &str, tool_call: Value) -> Result<(Map<String, Value>, Value)> {
+    let claimed = Claimed::new("agy")?;
+    connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+         VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
+        &[&OTHER_TASK, &PROJECT, &SESSION],
+    )?;
+    claimed.hub.variables(
+        SESSION,
+        &json!({
+            "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
+            "task_selection_history": [
+                {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
+            ],
+            "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {"held.rs": 100.0}}},
+        }),
+    )?;
+    let answer = |hook, envelope| -> Result<Map<String, Value>> {
+        let input = json!({
+            "conversationId": EXTERNAL,
+            "workspacePaths": [claimed.root],
+            "machine_id": HUB,
+            "tool_use_id": CALL,
+            "toolCall": tool_call,
+        });
+        let delivery = Delivery::claude(hook, EpochScope::Local, input)
+            .source("agy")
+            .header(SESSION)
+            .envelope(envelope);
+        Ok(run(
+            &binding(&claimed.hub, Parts::with(&Recorder::new(allow))),
+            &delivery,
+        )?
+        .map_err(|error| anyhow::anyhow!("AGY delivery failed: {error:?}"))?
+        .response)
+    };
+
+    let edit = tool_call["name"] == "edit_file";
+    let path = Path::new(&claimed.root).join(name);
+    if edit {
+        std::fs::write(&path, "beta")?;
+    }
+    let pre = answer("PreToolUse", "n-1767225600000-agy-edit-pre")?;
+    if name != "held.rs" && pre.get("decision").and_then(Value::as_str) != Some("deny") {
+        if edit {
+            std::fs::write(path, "gamma")?;
+        } else {
+            claimed.write(name)?;
+        }
+        answer("PostToolUse", "n-1767225600000-agy-edit-post")?;
+    }
+    Ok((pre, claimed.edited()?))
 }
 
 /// A native Codex shell write on the node, at `hook`.
@@ -566,6 +806,7 @@ fn node_shell_call(hook: &str) -> Value {
 #[test]
 fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
+    let trigger = Arc::new(EditTrigger::new());
     hub.session(SESSION, EXTERNAL, NODE, "codex", NODE_PROJECT)?;
     connect_readwrite_without_grant(hub.database.url())?.execute(
         "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
@@ -586,6 +827,7 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
         &hub,
         Parts {
             codex: Some(codex_port(&built)),
+            edit_trigger: Some(Arc::clone(&trigger)),
             ..Parts::with(&Recorder::new(allow))
         },
     );
@@ -633,6 +875,7 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
             .try_get::<_, String>(0)?,
     )?;
     assert_eq!(variables["task_edited_files"][TASK], Value::Null);
+    assert!(!trigger.is_ready(Instant::now()));
     let lines = logs.lines();
     assert!(
         lines.iter().any(|line| line.contains("WARN")
@@ -643,24 +886,60 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
     Ok(())
 }
 
-/// Row 15. While installed skills cannot be read, a Skill call goes through as a native call
-/// with no context (skill_interceptor.py's warning path), and the next tool call still records
-/// its tool start. The capability catalog itself is the bundled one, which no row can break at
-/// the door, so the row breaks the skill read behind the same fallback.
+/// The door refuses the session's call of `skill`; the text of that refusal, empty when the door
+/// is unavailable.
+fn refused_skill_call(claimed: &Claimed, skill: &str) -> Result<String> {
+    let call = claimed.claude("PreToolUse", "Skill", json!({"skill": skill}), Some(CALL));
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, call).header(SESSION);
+    match run(
+        &binding(&claimed.hub, Parts::with(&Recorder::new(allow))),
+        &delivery,
+    )? {
+        Ok(outcome) => {
+            assert!(denied(&outcome.response), "{:?}", outcome.response);
+            Ok(text(&outcome.response))
+        }
+        Err(AdapterExecutionError::Unavailable { .. }) => Ok(String::new()),
+        Err(error) => panic!("the client could let the call run: {error:?}"),
+    }
+}
+
+/// `SKILL` is installed, and the session names a definition, which may exclude it.
+pub(super) fn may_exclude_the_skill(claimed: &Claimed) -> Result<()> {
+    skill(&claimed.hub, None)?;
+    connect_readwrite_without_grant(claimed.hub.database.url())?.batch_execute(&format!(
+        "UPDATE session_variables SET variables = variables || '{{\"_agent_type\": \"fixture\"}}'
+         WHERE session_id = '{SESSION}'"
+    ))?;
+    Ok(())
+}
+
+/// An unknown skill's answer lists the skills the session may use. While the excluded ones cannot
+/// be read, the call is refused without that list.
 #[test]
-fn an_unreadable_skill_catalog_lets_the_skill_call_through() -> Result<()> {
+fn unreadable_skill_exclusions_refuse_the_skill_call() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    may_exclude_the_skill(&claimed)?;
+    let listed = refused_skill_call(&claimed, UNKNOWN_SKILL)?;
+    ensure!(listed.contains(SKILL), "guard: no skill list: {listed}");
+    connect_readwrite_without_grant(claimed.hub.database.url())?
+        .batch_execute("ALTER TABLE agent_definitions RENAME TO agent_definitions_unreadable")?;
+    let refused = refused_skill_call(&claimed, UNKNOWN_SKILL)?;
+    assert!(
+        !refused.contains(SKILL),
+        "the exclusions were not read: {refused}"
+    );
+    Ok(())
+}
+
+/// Row 15. While installed skills cannot be read, a Skill call is refused, unlike in
+/// skill_interceptor.py, and the next tool call still records its tool start.
+#[test]
+fn an_unreadable_skill_catalog_refuses_the_skill_call() -> Result<()> {
     let claimed = Claimed::new("claude")?;
     connect_readwrite_without_grant(claimed.hub.database.url())?
         .batch_execute("ALTER TABLE skills RENAME TO skills_unreadable")?;
-    let call = claimed.claude("PreToolUse", "Skill", json!({"skill": SKILL}), Some(CALL));
-
-    let response = claimed.answer_with(allow, "pre-tool-use", call)?;
-
-    assert!(!denied(&response), "{response:?}");
-    assert!(
-        !text(&response).contains("additionalContext"),
-        "{response:?}"
-    );
+    refused_skill_call(&claimed, SKILL)?;
     let read = claimed.claude(
         "PreToolUse",
         "Read",

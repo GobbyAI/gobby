@@ -25,6 +25,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use gobby_core::admission::{AgentClaims, Refusal};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::admission::agent::AuthorityUnavailable;
 use gobby_daemon::front_door::admission::browser::{
     ACTIVE_LIMIT, BROWSER_COOKIE_PREFIX, BrowserSession, BrowserTestingRegistry,
     CapabilityLiveness, ClassBGate, ClassBRequest, Clock, SESSION_SECONDS, TOKEN_LIMIT,
@@ -96,10 +97,13 @@ impl Liveness {
 }
 
 impl CapabilityLiveness for Liveness {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.live.load(Ordering::SeqCst)
+            Ok(self.live.load(Ordering::SeqCst))
         })
     }
 }

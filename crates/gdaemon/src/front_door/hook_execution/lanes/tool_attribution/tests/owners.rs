@@ -36,6 +36,8 @@ use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
 mod claim_fence;
+#[cfg(unix)]
+mod formatter;
 
 const CALL: &str = "call-1";
 const PATCH: &str =
@@ -57,6 +59,7 @@ fn lanes(fixture: &Fixture, overrides: Option<Arc<dyn LaneOverrides>>) -> Lanes 
     Lanes::build(
         LaneHandles {
             comms_mirror_read: None,
+            attached_speech: None,
             pool: Arc::clone(&fixture.pool),
             home: fixture.root.clone(),
             user_home: fixture.root.clone(),

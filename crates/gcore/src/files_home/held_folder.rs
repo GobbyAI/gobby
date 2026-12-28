@@ -44,10 +44,28 @@ impl HeldFolder {
         self.0.folder(name).map(Self)
     }
 
+    /// Open an owned child directory without following symlinks, allowing only owner writes.
+    #[cfg(unix)]
+    pub fn owned_folder(&self, name: &OsStr) -> Result<Self, FilesHomeError> {
+        self.0.checked_folder(name, 0o022).map(Self)
+    }
+
+    /// Open an owned child directory without following symlinks, allowing only owner access.
+    #[cfg(unix)]
+    pub fn private_folder(&self, name: &OsStr) -> Result<Self, FilesHomeError> {
+        self.0.checked_folder(name, 0o077).map(Self)
+    }
+
     /// Opens `name` in this folder for reading: a regular file with one link. Each call is a
     /// new open with its own offset.
     pub fn open(&self, name: &OsStr) -> Result<File, FilesHomeError> {
         self.0.open(name)
+    }
+
+    /// Open an owned, single-link regular file without group or other write access.
+    #[cfg(unix)]
+    pub fn open_owned(&self, name: &OsStr) -> Result<File, FilesHomeError> {
+        self.0.open_owned(name)
     }
 
     /// The names in this folder, in no particular order.
@@ -102,6 +120,18 @@ impl HeldFolder {
     /// Symlinks and non-regular targets are refused.
     pub fn replace_file(&self, name: &OsStr, content: &[u8]) -> Result<(), FilesHomeError> {
         self.0.replace_file(name, content)
+    }
+
+    /// Publish a file staged in this folder after confirming that the freshly opened
+    /// destination parent is still this folder. The rename uses the original handle.
+    pub fn replace_staged_file(
+        &self,
+        current_parent: &Self,
+        staged: &OsStr,
+        target: &OsStr,
+    ) -> Result<(), FilesHomeError> {
+        self.0
+            .replace_staged_file(&current_parent.0, staged, target)
     }
 
     /// Flushes directory metadata through the held descriptor.
@@ -192,6 +222,15 @@ impl Folder {
     }
 
     fn replace_file(&self, _name: &OsStr, _content: &[u8]) -> Result<(), FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn replace_staged_file(
+        &self,
+        _current_parent: &Self,
+        _staged: &OsStr,
+        _target: &OsStr,
+    ) -> Result<(), FilesHomeError> {
         Err(FilesHomeError::Unsupported)
     }
 

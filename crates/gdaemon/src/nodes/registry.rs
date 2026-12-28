@@ -101,6 +101,7 @@ impl CommandReceiver {
             let id = match &command.frame {
                 CommandFrame::Spawn(frame) => frame.request_id.parse(),
                 CommandFrame::Cancel(frame) => frame.request_id.parse(),
+                CommandFrame::StopExact(frame) => frame.request_id.parse(),
                 CommandFrame::Write(frame) => frame.request_id.parse(),
                 CommandFrame::Merge(frame) => frame.request_id.parse(),
                 CommandFrame::Remove(frame) => frame.request_id.parse(),

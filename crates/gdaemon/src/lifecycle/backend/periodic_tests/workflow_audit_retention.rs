@@ -9,6 +9,7 @@ use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::start_run_database;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use std::time::UNIX_EPOCH;
+use tracing_subscriber::layer::SubscriberExt;
 
 const GROUP: &str = "workflow-audit-cleanup";
 const STEP: &str = "workflow-audit-retention";
@@ -218,14 +219,64 @@ fn workflow_audit_retention_preserves_rows_after_lease_loss() -> Result<()> {
     with_bound_audit(|admin, runtime, step, pool| {
         seed_old(admin)?;
         pool.revoke_fence();
-        let outcome = execute(runtime, &step, Some(json!(3)));
-        assert!(
-            !outcome.ok,
-            "revoked authority must fail the attempt: {outcome:?}"
-        );
-        let error = outcome.error.context("lease-loss diagnostic")?;
-        assert!(error.contains("stale deployment authority"), "{error}");
+        assert_stale(execute(runtime, &step, Some(json!(3))))?;
         assert_eq!(survivors(admin)?, [1]);
         Ok(())
+    })
+}
+
+fn assert_stale(outcome: NativeOutcome) -> Result<()> {
+    assert!(!outcome.ok, "lost lease reported success: {outcome:?}");
+    let error = outcome.error.context("lease-loss diagnostic")?;
+    assert!(error.contains("stale deployment authority"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn workflow_audit_retention_checks_the_lease_even_without_a_delete() -> Result<()> {
+    with_bound_audit(|admin, runtime, step, pool| {
+        seed_old(admin)?;
+        pool.revoke_fence();
+        assert_stale(execute(runtime, &step, Some(json!(0))))?;
+        pool.rebind_fence(WriteFence::new(TOKEN, 2));
+        assert_stale(execute(runtime, &step, Some(json!(0))))?;
+        assert_eq!(survivors(admin)?, [1]);
+        Ok(())
+    })
+}
+
+#[test]
+fn workflow_audit_retention_refuses_a_superseded_epoch() -> Result<()> {
+    with_bound_audit(|admin, runtime, step, _| {
+        seed_old(admin)?;
+        admin.execute("UPDATE deployment_runtime SET fencing_epoch = 2", &[])?;
+        assert_stale(execute(runtime, &step, Some(json!(3))))?;
+        assert_eq!(survivors(admin)?, [1]);
+        Ok(())
+    })
+}
+
+struct RevokeAfterPrune(Arc<Pool>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RevokeAfterPrune {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        // The removal count is logged synchronously after the DELETE commits.
+        if event.metadata().fields().field("removed").is_some() {
+            self.0.revoke_fence();
+        }
+    }
+}
+
+#[test]
+fn workflow_audit_retention_reports_lease_loss_after_commit() -> Result<()> {
+    with_bound_audit(|admin, runtime, step, pool| {
+        seed_old(admin)?;
+        let subscriber = tracing_subscriber::registry().with(RevokeAfterPrune(Arc::clone(&pool)));
+        let outcome = tracing::subscriber::with_default(subscriber, || {
+            execute(runtime, &step, Some(json!(3)))
+        });
+        assert!(survivors(admin)?.is_empty(), "the delete committed");
+        assert!(pool.capture_fence_for(&WriteFence::new(TOKEN, 1)).is_none());
+        assert_stale(outcome)
     })
 }

@@ -35,17 +35,11 @@ fn database_url_comes_from_the_shared_entry() {
     ));
 }
 
-/// The isolated test hub, or `None` (skip) when the variable is unset. A URL
-/// naming anything but a `*_test` database is refused rather than used.
+/// The isolated test hub. Always `Some`: a missing hub panics, and so does a URL
+/// naming anything but a `*_test` database.
 fn test_database_url() -> Option<String> {
-    let database_url = match database_url_from(&|name| std::env::var(name).ok()) {
-        Ok(url) => url,
-        Err(gobby_test_support::hub_guard::DbUrlError::Unset) => {
-            eprintln!("DATABASE_URL is unset; skipping PostgreSQL pool test");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let database_url = gobby_test_support::hub_guard::database_url_for_tests()
+        .unwrap_or_else(|error| panic!("{error}"));
     let config: tokio_postgres::Config = database_url
         .parse()
         .expect("DATABASE_URL must be a PostgreSQL URL");
@@ -528,13 +522,36 @@ async fn build_and_connect_failures_are_typed() -> anyhow::Result<()> {
     let Err(error) = unreachable.get().await else {
         anyhow::bail!("a closed port checked out a connection");
     };
-    assert!(matches!(error, PoolError::Unavailable { .. }), "{error:?}");
     let text = error_chain(&error);
-    assert!(
-        text.contains(&format!("127.0.0.1:{closed_port}/gobby_test")),
-        "{text}"
-    );
     assert!(!text.contains(password), "the URL password leaked: {text}");
+    let PoolError::Unavailable { endpoint, .. } = &error else {
+        anyhow::bail!("the closed port did not return a typed availability error");
+    };
+    let expected_endpoint = format!("127.0.0.1:{closed_port}/gobby_test");
+    assert_eq!(endpoint, &expected_endpoint);
+    assert!(
+        std::error::Error::source(&error)
+            .is_some_and(|source| source.is::<tokio_postgres::Error>())
+    );
+    let direct_debug = format!("{error:?}");
+    let unavailable = anyhow::Error::new(error);
+    for debug in [direct_debug, format!("{unavailable:?}")] {
+        assert!(
+            !debug.contains(&expected_endpoint),
+            "pool error Debug exposes the endpoint"
+        );
+    }
+    let plain = format!("{unavailable}");
+    let chain = format!("{unavailable:#}");
+    assert!(
+        !plain.contains(&expected_endpoint),
+        "plain pool error exposes the endpoint"
+    );
+    assert!(
+        !chain.contains(&expected_endpoint),
+        "pool error chain exposes the endpoint"
+    );
+    assert_eq!(plain, "the Gobby PostgreSQL hub is unavailable");
 
     let Some(database_url) = test_database_url() else {
         return Ok(());
@@ -569,6 +586,41 @@ async fn build_and_connect_failures_are_typed() -> anyhow::Result<()> {
     );
     assert!(!error_chain(&error).contains(&scratch_password));
     Ok(())
+}
+
+#[test]
+fn runtime_role_failure_retains_typed_source_without_printing_endpoint() {
+    let endpoint = "synthetic-pool-endpoint.invalid";
+    let error = PoolError::RuntimeRoleUnavailable {
+        endpoint: endpoint.to_owned(),
+        source: HookError::message("synthetic role refusal"),
+    };
+    assert!(
+        matches!(&error, PoolError::RuntimeRoleUnavailable { endpoint: actual, .. } if actual == endpoint)
+    );
+    assert!(std::error::Error::source(&error).is_some_and(|source| source.is::<HookError>()));
+    let direct_debug = format!("{error:?}");
+    let unavailable = anyhow::Error::new(error);
+    for debug in [direct_debug, format!("{unavailable:?}")] {
+        assert!(
+            !debug.contains(endpoint),
+            "role error Debug exposes the endpoint"
+        );
+    }
+    let plain = format!("{unavailable}");
+    let chain = format!("{unavailable:#}");
+    assert!(
+        !plain.contains(endpoint),
+        "plain role error exposes the endpoint"
+    );
+    assert!(
+        !chain.contains(endpoint),
+        "role error chain exposes the endpoint"
+    );
+    assert_eq!(
+        plain,
+        "the Gobby PostgreSQL hub cannot run pooled sessions as gobby_daemon_runtime"
+    );
 }
 
 /// Check out from an unapplied scratch database as a role with no
@@ -1327,6 +1379,87 @@ async fn hold_fresh_lock(database_url: &str) -> anyhow::Result<(HeldLock, i64)> 
 const BLOCK_ON_KEY: &str = "SELECT pg_advisory_xact_lock($1)";
 const REUSE_BOUND: Duration = Duration::from_secs(2);
 
+/// Run `count` plain reads that wait for the held `key`, one after the other, each ended at a
+/// cutoff of its own.
+async fn cut_reads(pool: &Pool, key: i64, count: usize) -> anyhow::Result<()> {
+    for _ in 0..count {
+        let cutoff = tokio::time::Instant::now() + Duration::from_millis(500);
+        let capture = pool
+            .capture_fence()
+            .with_cutoff(cutoff, Duration::from_secs(1));
+        capture
+            .scope(async {
+                let client = pool.get().await.context("guard: no connection was left")?;
+                let read = FenceCapture::cut(client.execute(BLOCK_ON_KEY, &[&key])).await;
+                anyhow::ensure!(read.is_err(), "guard: the read was not held");
+                anyhow::Ok(())
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Several reads cut under one held lock leave no backend waiting for it: the server ends each
+/// statement while the lock is still held, and the pool stays whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cut_reads_leave_no_waiting_backend() -> anyhow::Result<()> {
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let name = unique_application_name();
+    let pool = Pool::build(&database_url, settings(&name, 2, Duration::from_secs(5)))?;
+    let (held, key) = hold_fresh_lock(&database_url).await?;
+    cut_reads(&pool, key, 5).await?;
+    wait_until(
+        &held.client,
+        "the cut statements to end",
+        "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity \
+         WHERE application_name = $1 AND wait_event_type = 'Lock')",
+        &[&name],
+    )
+    .await?;
+    wait_for_size(&pool, 0).await?;
+    assert_eq!(pool.failed_cancels(), 0);
+    let (first, second) = (pool.get().await?, pool.get().await?);
+    first.batch_execute("SELECT 1").await?;
+    second.batch_execute("SELECT 1").await?;
+    drop(held);
+    Ok(())
+}
+
+/// A cut the server does not confirm in time is counted. Its backend waits on until the lock is
+/// free, so there is one for each such cut at most, and none after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfirmed_cuts_are_counted_and_end_with_the_lock() -> anyhow::Result<()> {
+    const CUTS: usize = 3;
+    let Some(database_url) = test_database_url() else {
+        return Ok(());
+    };
+    let name = unique_application_name();
+    let pool = Pool::build(&database_url, settings(&name, 2, Duration::from_secs(5)))?;
+    // Shorter than the setting allows, so that no cancel gets through.
+    pool.recycle_timeout_ms.store(0, Ordering::Relaxed);
+    let (held, key) = hold_fresh_lock(&database_url).await?;
+    cut_reads(&pool, key, CUTS).await?;
+    wait_for_size(&pool, 0).await?;
+    assert_eq!(pool.failed_cancels(), CUTS as u64);
+    let left = server_connections(&held.client, &name).await?;
+    assert!(
+        (1..=CUTS as i64).contains(&left),
+        "{left} backends for {CUTS} cuts"
+    );
+    held.client
+        .execute("SELECT pg_advisory_unlock($1)", &[&key])
+        .await?;
+    wait_until(
+        &held.client,
+        "the backends to go",
+        "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1)",
+        &[&name],
+    )
+    .await
+}
+
 /// Start `form` on a two-slot pool, let it block on a held lock, cancel it there, and prove
 /// the pool then hands out two live connections, neither of them the cancelled backend.
 async fn dropped_unsettled_discards<F, Fut>(form: &str, start: F) -> anyhow::Result<()>
@@ -1346,41 +1479,7 @@ where
     let pid = Arc::new(AtomicI32::new(0));
     let task = tokio::spawn(start(pool.clone(), key, pid.clone()));
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let blocked = loop {
-        let candidate = pid.load(Ordering::SeqCst);
-        if candidate != 0
-            && held
-                .client
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE pid = $1 AND wait_event_type = 'Lock')",
-                    &[&candidate],
-                )
-                .await?
-                .try_get::<_, bool>(0)?
-        {
-            break candidate;
-        }
-        anyhow::ensure!(
-            !task.is_finished(),
-            "{form}: the form settled before it reached its lock wait"
-        );
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "{form}: the blocked statement never reached its lock wait"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-
-    task.abort();
-    let joined = task.await;
-    anyhow::ensure!(
-        joined
-            .as_ref()
-            .is_err_and(tokio::task::JoinError::is_cancelled),
-        "{form}: the task was not cancelled"
-    );
+    let blocked = abort_blocked(&held.client, &pid, task, form).await?;
 
     // Both slots at once: the busy backend, if it went back, is one of them.
     let (first, second) = tokio::time::timeout(REUSE_BOUND, async {
@@ -1413,6 +1512,47 @@ where
     drop((first, second));
     drop(held);
     Ok(())
+}
+
+async fn abort_blocked(
+    observer: &tokio_postgres::Client,
+    pid: &AtomicI32,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    form: &str,
+) -> anyhow::Result<i32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let blocked = loop {
+        let candidate = pid.load(Ordering::SeqCst);
+        if candidate != 0
+            && observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE pid = $1 AND wait_event_type = 'Lock')",
+                    &[&candidate],
+                )
+                .await?
+                .try_get::<_, bool>(0)?
+        {
+            break candidate;
+        }
+        anyhow::ensure!(
+            !task.is_finished(),
+            "{form}: the statement settled before its lock wait"
+        );
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "{form}: the blocked statement never reached its lock wait"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    task.abort();
+    anyhow::ensure!(
+        task.await
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "{form}: the task was not cancelled"
+    );
+    Ok(blocked)
 }
 
 #[tokio::test]
@@ -1575,39 +1715,7 @@ async fn configured_recycle_timeout_bounds_the_checkout() -> anyhow::Result<()> 
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let blocked = loop {
-        let candidate = pid.load(Ordering::SeqCst);
-        if candidate != 0
-            && held
-                .client
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE pid = $1 AND wait_event_type = 'Lock')",
-                    &[&candidate],
-                )
-                .await?
-                .try_get::<_, bool>(0)?
-        {
-            break candidate;
-        }
-        anyhow::ensure!(
-            !task.is_finished(),
-            "the statement settled before its lock wait"
-        );
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "the blocked statement never reached its lock wait"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    task.abort();
-    anyhow::ensure!(
-        task.await
-            .as_ref()
-            .is_err_and(tokio::task::JoinError::is_cancelled),
-        "the task was not cancelled"
-    );
+    let blocked = abort_blocked(&held.client, &pid, task, "recycle timeout").await?;
 
     let started = Instant::now();
     let replacement = pool.get().await?;

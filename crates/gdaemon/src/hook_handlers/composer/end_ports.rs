@@ -5,9 +5,13 @@ use gobby_agents::{
     spawned_clear::{ClearedSession, schedule_spawned_clear},
     termination::{EndedRunAction, SandboxViolations},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gobby_core::{postgres_pool::Pool, route_family::BoxFut};
+use gobby_core::{
+    domain_error::{DomainError, DomainErrorClass},
+    postgres_pool::{Pool, TransactionError},
+    route_family::BoxFut,
+};
 use gobby_ingress::{
     handlers::session_end::SessionEndStatus, seams::HandlerError,
     sessions::managed::AdmittedSessionEndRun,
@@ -58,7 +62,14 @@ pub trait EndServices: Sync {
         owner: WakeBinding<'a>,
         run_id: Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>>;
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>>;
+    /// When a queued end stops waiting for the transcript, so that its replay can still settle the
+    /// run. A direct end has none.
+    fn wait_cutoff(&self) -> Option<Instant> {
+        None
+    }
+    /// End the session's speech without waiting for it.
+    fn release_speech(&self, _session: Uuid) {}
 }
 
 /// The decided settlement of one admitted run, with the facts read before the run is locked.
@@ -67,6 +78,22 @@ pub struct EndDecision {
     pub sandbox_violations: Option<SandboxViolations>,
     /// Terminals another owner still holds. An uncertain answer is an error, never a guess.
     pub held_terminals: Vec<Uuid>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EndDecisionError {
+    #[error("the stored step workflow is invalid")]
+    InvalidStepSnapshot,
+    #[error("the session-end lane could not decide how the run ended")]
+    Unavailable,
+}
+
+impl EndDecisionError {
+    pub(crate) fn handler(self) -> HandlerError {
+        HandlerError::SeamUnavailable {
+            message: Self::Unavailable.to_string(),
+        }
+    }
 }
 
 pub struct EndRun<'a> {
@@ -117,6 +144,7 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
             match step {
                 SessionEndStep::UnregisterProcessor => {
                     unregister_session_end_processor(self.processor, session_id);
+                    self.services.release_speech(session_id);
                 }
                 SessionEndStep::CancelSpawnedClear => {
                     schedule_spawned_clear(
@@ -161,7 +189,8 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
                         .await?
                         .filter(|run| run.admission.session_id() == session_id)
                         .ok_or_else(unavailable)?;
-                    flush_before_decision(self.processor, session_id).await;
+                    let cutoff = self.services.wait_cutoff();
+                    flush_before_decision(self.processor, session_id, cutoff).await;
                     let EndDecision {
                         decision,
                         sandbox_violations,
@@ -169,7 +198,8 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
                     } = self
                         .services
                         .decision(owner, run.admission.run_id(), attested_turns)
-                        .await?;
+                        .await
+                        .map_err(EndDecisionError::handler)?;
                     let action = match &decision.action {
                         SessionEndAction::Complete => EndedRunAction::Complete,
                         SessionEndAction::Fail { reason } => EndedRunAction::Fail { reason },
@@ -226,8 +256,12 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
             };
             let written = OwnerScopedSessionEndStatus::new(self.pool, self.status.clone())
                 .write(scope, owner.session, disposition)
-                .await
-                .map_err(|_| unavailable())?;
+                .await;
+            let written = match written {
+                Ok(written) => written,
+                Err(error) if timed_out(&error) => return Ok(SessionEndWrite::TimedOut),
+                Err(_) => return Err(unavailable()),
+            };
             Ok(match written {
                 EndStatusOutcome::Applied(row) => SessionEndWrite::Applied {
                     expired: row.status.as_deref() == Some("expired"),
@@ -262,9 +296,17 @@ impl<L: ShellWriteLedger + Sync> SessionEndPorts for NativeEnd<'_, L> {
 }
 
 /// The decision reads the transcript's counts, so the unread tail is processed first. As in
-/// Python, a refused, failed or slow flush is only logged and the decision goes on.
-async fn flush_before_decision(processor: &Processor, session_id: Uuid) {
-    match tokio::time::timeout(FLUSH_BOUND, processor.flush(session_id)).await {
+/// Python, a refused, failed or slow flush is only logged and the decision goes on. Before a
+/// cutoff it takes at most half of the time left, so the count keeps the rest.
+pub(crate) async fn flush_before_decision(
+    processor: &Processor,
+    session_id: Uuid,
+    cutoff: Option<Instant>,
+) {
+    let bound = cutoff.map_or(FLUSH_BOUND, |cutoff| {
+        FLUSH_BOUND.min(cutoff.saturating_duration_since(Instant::now()) / 2)
+    });
+    match tokio::time::timeout(bound, processor.flush(session_id)).await {
         Ok(Ok(result)) if result.flushed => {}
         Ok(Ok(_)) => tracing::warn!(%session_id, "SessionEnd flush was refused"),
         Ok(Err(_)) => tracing::warn!(%session_id, "SessionEnd flush failed"),
@@ -273,6 +315,16 @@ async fn flush_before_decision(processor: &Processor, session_id: Uuid) {
 }
 
 const FLUSH_BOUND: Duration = Duration::from_secs(5);
+
+/// Whether the status write itself ran out of time, or its transaction around it.
+fn timed_out(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DomainError>()
+        .is_some_and(|error| error.class() == DomainErrorClass::Unavailable)
+        || error
+            .downcast_ref::<TransactionError>()
+            .is_some_and(TransactionError::timed_out)
+}
 
 fn unavailable() -> HandlerError {
     HandlerError::SeamUnavailable {

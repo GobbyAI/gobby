@@ -1,0 +1,171 @@
+{
+  "python_sha": "397c80e9350ab0d9a23286b693352cc9bb1311dd",
+  "delivery": [
+    {
+      "method": "POST",
+      "path": "/approval",
+      "fixture_header": "${PIPELINE_FIXTURE_VALUE}",
+      "payload": {
+        "execution_id": "00000000-0000-4000-8000-000000000001",
+        "pipeline_name": "synthetic-webhook",
+        "step_id": "gate",
+        "token": "synthetic-token",
+        "message": "Wait",
+        "approve_url": "http://localhost:60887/api/pipelines/approve/synthetic-token",
+        "reject_url": "http://localhost:60887/api/pipelines/reject/synthetic-token",
+        "status": "running"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/complete",
+      "fixture_header": null,
+      "payload": {
+        "execution_id": "00000000-0000-4000-8000-000000000001",
+        "pipeline_name": "synthetic-webhook",
+        "status": "completed",
+        "outputs": {
+          "result": "synthetic"
+        },
+        "completed_at": null
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/complete",
+      "fixture_header": null,
+      "payload": {
+        "execution_id": "00000000-0000-4000-8000-000000000001",
+        "pipeline_name": "synthetic-webhook",
+        "status": "completed",
+        "outputs": "legacy-output",
+        "completed_at": null
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/complete",
+      "fixture_header": null,
+      "payload": {
+        "execution_id": "00000000-0000-4000-8000-000000000001",
+        "pipeline_name": "synthetic-webhook",
+        "status": "completed",
+        "outputs": null,
+        "completed_at": null
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/failure",
+      "fixture_header": null,
+      "payload": {
+        "execution_id": "00000000-0000-4000-8000-000000000001",
+        "pipeline_name": "synthetic-webhook",
+        "status": "failed",
+        "error": "synthetic failure"
+      }
+    }
+  ],
+  "populated_completion_timestamp": {
+    "requests": 0,
+    "errors": 1
+  },
+  "redirects_and_failure": [
+    {
+      "status": 301,
+      "paths": [
+        "/complete"
+      ],
+      "errors": 1
+    },
+    {
+      "status": 302,
+      "paths": [
+        "/complete"
+      ],
+      "errors": 1
+    },
+    {
+      "status": 303,
+      "paths": [
+        "/complete"
+      ],
+      "errors": 1
+    },
+    {
+      "status": 307,
+      "paths": [
+        "/complete"
+      ],
+      "errors": 1
+    },
+    {
+      "status": 308,
+      "paths": [
+        "/complete"
+      ],
+      "errors": 1
+    },
+    {
+      "status": 503,
+      "paths": [
+        "/complete"
+      ],
+      "errors": 1
+    }
+  ],
+  "private_address": {
+    "requests": 0,
+    "errors": 1
+  },
+  "events": [
+    {
+      "type": "pipeline_event",
+      "event": "pipeline_started",
+      "execution_id": "00000000-0000-4000-8000-000000000001",
+      "timestamp": "UTC",
+      "pipeline_name": "synthetic-webhook",
+      "inputs": {},
+      "step_count": 1
+    },
+    {
+      "type": "pipeline_event",
+      "event": "step_started",
+      "execution_id": "00000000-0000-4000-8000-000000000001",
+      "timestamp": "UTC",
+      "step_id": "gate",
+      "step_name": "gate"
+    },
+    {
+      "type": "pipeline_event",
+      "event": "step_completed",
+      "execution_id": "00000000-0000-4000-8000-000000000001",
+      "timestamp": "UTC",
+      "step_id": "gate",
+      "step_name": "gate",
+      "output": {
+        "result": "ok"
+      }
+    },
+    {
+      "type": "pipeline_event",
+      "event": "pipeline_completed",
+      "execution_id": "00000000-0000-4000-8000-000000000001",
+      "timestamp": "UTC",
+      "pipeline_name": "synthetic-webhook",
+      "outputs": {
+        "result": "ok"
+      }
+    },
+    {
+      "type": "pipeline_event",
+      "event": "approval_required",
+      "execution_id": "00000000-0000-4000-8000-000000000001",
+      "timestamp": "UTC",
+      "step_id": "gate",
+      "step_name": "gate",
+      "message": "Wait",
+      "token": "synthetic-token"
+    }
+  ]
+}

@@ -38,7 +38,7 @@ use gobby_daemon::auth_family::AuthFamily;
 use gobby_daemon::auth_family::liveness::HubCapabilityLiveness;
 use gobby_daemon::auth_family::password::{DIGEST_LEN, PasswordKdf};
 use gobby_daemon::family_start::FAMILY_STOP_BUDGET;
-use gobby_daemon::front_door::admission::agent::HubAgentAuthority;
+use gobby_daemon::front_door::admission::agent::{AuthorityUnavailable, HubAgentAuthority};
 use gobby_daemon::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -151,8 +151,11 @@ fn api_key() -> String {
 struct NothingLive;
 
 impl CapabilityLiveness for NothingLive {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { false })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(false) })
     }
 }
 

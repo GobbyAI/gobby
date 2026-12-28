@@ -461,7 +461,7 @@ async fn get_task_diff(
         Ok(id) => id,
         Err(error) => return Ok(json!({"error": format!("Invalid task_id: {error}")})),
     };
-    // The gateway names no machine, so this daemon's own is read. Fail closed without one.
+    // This daemon's machine: the gateway's, else the local id. Fail closed without one.
     let machine = match context.machine_id.as_deref().filter(|id| !id.is_empty()) {
         Some(machine) => machine.to_owned(),
         None => read_local_machine_id().map_err(raised)?,

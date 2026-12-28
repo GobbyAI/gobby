@@ -58,7 +58,7 @@ services:
   # managed ones, tmpfs storage, and test-only credentials. Tests never touch the
   # daemon's managed services. Start with: docker compose -f docker-compose.test.yml up -d --wait
   falkordb-test:
-    image: falkordb/falkordb:latest
+    image: falkordb/falkordb:6.4.0-redis@sha256:1b91c60c377b91a444e7b9dbc6c43afe5fb00134b5f007dd415b3f1010ebbc29
     environment:
       - REDIS_ARGS=--requirepass ${GOBBY_FALKORDB_TEST_PASSWORD:-gobby_test} --save 3600 1 300 100
       - GOBBY_FALKORDB_PASSWORD=${GOBBY_FALKORDB_TEST_PASSWORD:-gobby_test}

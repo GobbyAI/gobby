@@ -38,20 +38,27 @@ pub async fn documentation(
 ) -> Result<String> {
     let destination = Destination::new(API_ORIGIN, PeerScope::Public)
         .context("invalid configured GitHub API origin")?;
-    let transport = AiHttpTransport::new(
+    let transport = Arc::new(AiHttpTransport::new(
         vec![destination],
         Arc::new(SystemResolver),
         tls,
         MAX_RESPONSE_BYTES,
-    );
-    documentation_with(source, token, async |request| transport.send(request).await).await
+    ));
+    documentation_with(source, token, move |request| {
+        let transport = Arc::clone(&transport);
+        async move { transport.send(request).await }
+    })
+    .await
 }
 
-pub(super) async fn documentation_with(
+pub(super) async fn documentation_with<Fut>(
     source: Source<'_>,
     token: Option<&HeaderValue>,
-    send: impl AsyncFn(HostRequest) -> Result<HostResponse, TransportError>,
-) -> Result<String> {
+    send: impl Fn(HostRequest) -> Fut + Sync,
+) -> Result<String>
+where
+    Fut: std::future::Future<Output = Result<HostResponse, TransportError>> + Send,
+{
     let context = match source {
         Source::Repository(url) => {
             let (owner, repo) = github_repository(url)?;
@@ -128,11 +135,14 @@ fn extract_config(text: &str) -> Result<Value> {
         .context("could not extract valid MCP configuration from documentation")
 }
 
-async fn search_context(
-    send: &impl AsyncFn(HostRequest) -> Result<HostResponse, TransportError>,
+async fn search_context<Fut>(
+    send: &(impl Fn(HostRequest) -> Fut + Sync),
     query: &str,
     token: Option<&HeaderValue>,
-) -> Result<String> {
+) -> Result<String>
+where
+    Fut: std::future::Future<Output = Result<HostResponse, TransportError>> + Send,
+{
     let normalized = query.to_lowercase();
     let mut terms = query.trim().to_owned();
     if !normalized.contains("mcp") {
@@ -177,12 +187,15 @@ async fn search_context(
     Ok(sections.join("\n\n"))
 }
 
-async fn readme(
-    send: &impl AsyncFn(HostRequest) -> Result<HostResponse, TransportError>,
+async fn readme<Fut>(
+    send: &(impl Fn(HostRequest) -> Fut + Sync),
     owner: &str,
     repo: &str,
     token: Option<&HeaderValue>,
-) -> String {
+) -> String
+where
+    Fut: std::future::Future<Output = Result<HostResponse, TransportError>> + Send,
+{
     match request(send, &format!("/repos/{owner}/{repo}/readme"), token, true).await {
         Ok(response) => String::from_utf8_lossy(&response.body).into_owned(),
         Err(_) => "README unavailable".to_owned(),
@@ -207,12 +220,15 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-async fn request(
-    send: &impl AsyncFn(HostRequest) -> Result<HostResponse, TransportError>,
+async fn request<Fut>(
+    send: &(impl Fn(HostRequest) -> Fut + Sync),
     path: &str,
     token: Option<&HeaderValue>,
     raw: bool,
-) -> Result<HostResponse> {
+) -> Result<HostResponse>
+where
+    Fut: std::future::Future<Output = Result<HostResponse, TransportError>> + Send,
+{
     let accept = if raw {
         "application/vnd.github.raw+json"
     } else {

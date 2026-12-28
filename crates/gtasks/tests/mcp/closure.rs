@@ -1144,7 +1144,8 @@ fn repair_checks_archived_provenance_and_only_apply_changes_the_marker() -> Resu
                 &[&MACHINE, &LINK_PROJECT, &checkout.0.to_str().unwrap()],
             )
             .await?;
-        let registry = registry(candidate_fragments(pool(&url)?))?;
+        let repair_pool = pool(&url)?;
+        let registry = registry(candidate_fragments(Arc::clone(&repair_pool)))?;
         let tool = "repair_closed_candidate";
         let mut args = json!({
             "task_id": TASK, "review_id": REVIEW, "expected_closed_commit_sha": base,
@@ -1213,6 +1214,36 @@ fn repair_checks_archived_provenance_and_only_apply_changes_the_marker() -> Resu
         client
             .batch_execute("DROP TRIGGER fixture_refuse_repair_audit ON task_lifecycle_events")
             .await?;
+        // A superseded lease, then a revoked one, refuses the repair. The live lease applies it.
+        let token = "task-mcp-repair-test";
+        client
+            .execute(
+                "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 2, 'fixture')",
+                &[&token],
+            )
+            .await?;
+        for revoked in [false, true] {
+            repair_pool.rebind_fence(WriteFence::new(token, 1 + i64::from(revoked)));
+            if revoked {
+                repair_pool.revoke_fence();
+            }
+            assert!(
+                call_close_tool(&registry, tool, LINK_CALLER, args.clone())
+                    .await
+                    .is_err(),
+                "revoked: {revoked}"
+            );
+            let kept: Value = client
+                .query_one(
+                    "SELECT to_jsonb(t) - 'updated_at' FROM tasks t WHERE id = $1::text::uuid",
+                    &[&TASK],
+                )
+                .await?
+                .get(0);
+            assert_eq!(kept, before, "revoked: {revoked}");
+        }
+        repair_pool.rebind_fence(WriteFence::new(token, 2));
         let applied = call_close_tool(&registry, tool, LINK_CALLER, args).await?;
         assert_eq!(applied["applied"], true, "{applied}");
         let after: Value = client

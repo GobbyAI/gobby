@@ -151,11 +151,11 @@ impl Drop for PreparedChild {
 }
 
 pub fn spawn_prepared(
-    rows: u16,
-    cols: u16,
+    (rows, cols): (u16, u16),
     cwd: &Path,
     argv: &[String],
     env: &[(String, String)],
+    clear_env: bool,
     scrollback_limits: crate::ghostty::ScrollbackLimits,
     theme: Option<&ThemeDeclaration>,
 ) -> io::Result<PreparedChild> {
@@ -195,19 +195,24 @@ pub fn spawn_prepared(
         .arg("--")
         .args(argv)
         .current_dir(cwd)
-        .env_remove("CODEX_THREAD_ID")
-        .env_remove("GOBBY_SUPERVISOR_FD")
-        .envs(env.iter().cloned())
-        .env("TERM", "xterm-256color")
-        .env("COLORTERM", "truecolor")
-        .env(crate::GTERM_ENV_VAR, crate::GTERM_ENV_VALUE)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if test_helper {
-        command.env("GTERM_TEST_HELPER", "1");
+    if clear_env {
+        command.env_clear().envs(env.iter().cloned());
     } else {
-        command.env_remove("GTERM_TEST_HELPER");
+        command
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("GOBBY_SUPERVISOR_FD")
+            .envs(env.iter().cloned())
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env(crate::GTERM_ENV_VAR, crate::GTERM_ENV_VALUE);
+        if test_helper {
+            command.env("GTERM_TEST_HELPER", "1");
+        } else {
+            command.env_remove("GTERM_TEST_HELPER");
+        }
     }
 
     let gate_reader_fd = gate_reader.as_raw_fd();

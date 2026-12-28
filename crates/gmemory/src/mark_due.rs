@@ -7,7 +7,7 @@
 use std::{sync::Arc, time::SystemTime};
 
 use chrono::DateTime;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use serde_json::Value;
 use tokio::{
     sync::{Semaphore, watch},
@@ -127,13 +127,13 @@ impl MarkDue {
         // Counted before the spawn, so a drain after the write's reply always sees it.
         self.pending.send_modify(|count| *count += 1);
         let guard = Pending(Arc::clone(self));
-        Some(tokio::spawn(async move {
+        Some(tokio::spawn(FenceCapture::carry(async move {
             let handle = &guard.0;
             let _permit = handle.permits.acquire().await;
             if let Err(failure) = handle.wake(&wake).await {
-                log::warn!("{}", failure_line(wake.id, &failure));
+                tracing::warn!("{}", failure_line(wake.id, &failure));
             }
-        }))
+        })))
     }
 
     async fn wake(&self, wake: &Wake) -> Result<(), Failure> {
@@ -172,21 +172,18 @@ impl Drop for Pending {
 
 /// Port of `mark_memories_due` (src/gobby/storage/memories_dreams.py:17): only live rows whose
 /// scope still matches the written memory's are marked.
-async fn mark(
-    pool: &Pool,
-    ids: &[Uuid],
-    project: Option<Uuid>,
-) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-    let connection = pool.get().await?;
-    Ok(connection
-        .execute(
+async fn mark(pool: &Pool, ids: &[Uuid], project: Option<Uuid>) -> Result<u64, TransactionError> {
+    pool.fenced_transaction(None, async |tx| {
+        tx.execute(
             "UPDATE memories SET last_dreamed_at = NULL, dream_due_version = dream_due_version + 1
              WHERE id = ANY($1) AND deleted_at IS NULL
                AND CASE WHEN $2::uuid IS NULL THEN is_global IS TRUE
                         ELSE project_id = $2::uuid AND is_global IS FALSE END",
             &[&ids, &project],
         )
-        .await?)
+        .await
+    })
+    .await
 }
 
 /// Why a wake ended without marking.
@@ -201,12 +198,10 @@ enum Failure {
 fn failure_line(id: Uuid, failure: &Failure) -> String {
     match failure {
         Failure::Related(RelatedFailure::Channel {
-            channel,
-            attempts,
-            detail,
+            channel, attempts, ..
         }) => format!(
             "Background related-memory mark-due failed for {id}: channel={channel} \
-             attempts={attempts} detail={detail}"
+             attempts={attempts}"
         ),
         // One wake gathers one unit, which Python numbers 1.
         Failure::Related(RelatedFailure::PhaseTimeout { seconds }) => format!(
@@ -221,10 +216,25 @@ fn failure_line(id: Uuid, failure: &Failure) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn fence_mark() {
+        use crate::fence_tests::{Fixture, PROJECT, SOURCE};
+        let fixture = Fixture::new().await;
+        let version = fixture
+            .check(
+                "SELECT dream_due_version::text FROM memories WHERE content = 'Source'",
+                async || {
+                    let _ = mark(&fixture.pool, &[SOURCE], Some(PROJECT)).await;
+                },
+            )
+            .await;
+        assert_eq!(version, "1");
+    }
+
     const ID: &str = "3a4d0e00-0000-4000-8000-0000000000d1";
 
     #[test]
-    fn failure_lines_match_python() {
+    fn failure_lines_omit_channel_details() {
         let id = Uuid::parse_str(ID).expect("id");
         let line = |failure| failure_line(id, &failure);
         assert_eq!(
@@ -234,8 +244,7 @@ mod tests {
                 detail: "no vector store configured".into(),
             })),
             format!(
-                "Background related-memory mark-due failed for {ID}: channel=vector attempts=0 \
-                 detail=no vector store configured"
+                "Background related-memory mark-due failed for {ID}: channel=vector attempts=0"
             )
         );
         assert_eq!(

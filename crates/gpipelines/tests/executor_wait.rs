@@ -98,7 +98,12 @@ fn hold_then_later() -> Value {
 
 /// A run of `definition` for [`PROJECT`], called from [`CALLER`].
 fn request(definition: Value) -> ExecuteRequest {
-    let mut call = ExecuteRequest::new(definition, object(json!({})), PROJECT);
+    let mut call = ExecuteRequest::new(
+        definition,
+        object(json!({})),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    );
     call.session_id = Some(CALLER);
     call
 }
@@ -1024,7 +1029,8 @@ fn approve_returns_the_failed_run_when_the_wait_fails() {
             .executor(Runner::new(), Arc::new(fx.manager()))
             .with_wait_host(host.clone())
             .with_sessions(Sessions::new());
-        let result = fx.run(executor.approve(token, Some("synthetic-reviewer")));
+        let scope = gobby_core::mcp::LauncherScope::unbound();
+        let result = fx.run(executor.approve(token, Some("synthetic-reviewer"), scope));
         assert_eq!(outcome_without(&result, token), "ok:failed");
         let returned = result.expect("the failed run");
         assert_eq!(

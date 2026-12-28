@@ -2,9 +2,11 @@
 //! `retry_transcript_deliveries`, `transcript_mirror_start_offset`, `hold_transcript_message`
 //! and `get_transcript_delivery` (`worker/ops.py`, `worker/session_transcript_mirror.py`).
 //!
-//! Dormant: nothing in production builds this yet, and the message processor keeps its
-//! unbound seam until activation.
+//! The session-end processor mirrors through it.
 
+use std::sync::Arc;
+
+use gobby_core::postgres_pool::Pool;
 use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -24,12 +26,13 @@ fn failed() -> MirrorError {
 
 /// The transcript mirror owner, reached through the attached worker generation.
 pub struct WorkerTranscriptMirror<C = WorkerLink> {
+    pool: Arc<Pool>,
     ops: WorkerOps<C>,
 }
 
 impl<C> WorkerTranscriptMirror<C> {
-    pub fn new(ops: WorkerOps<C>) -> Self {
-        Self { ops }
+    pub fn new(pool: Arc<Pool>, ops: WorkerOps<C>) -> Self {
+        Self { pool, ops }
     }
 }
 
@@ -42,6 +45,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> WorkerTranscriptMirror<C> {
         Box::pin(async move {
             match self
                 .ops
+                .under_lease(&self.pool)
                 .invoke(op, params, Instant::now() + INVOKE_DEADLINE)
                 .await
             {
@@ -121,3 +125,6 @@ impl<C: WorkerChannel + Send + Sync + 'static> TranscriptMirror for WorkerTransc
         )
     }
 }
+
+#[cfg(test)]
+mod lost_lease_tests;

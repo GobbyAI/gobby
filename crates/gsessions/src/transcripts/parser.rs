@@ -5,6 +5,7 @@ use std::sync::Arc;
 use chrono::{DateTime, SecondsFormat, Utc};
 use gobby_core::admission::{is_py_space, json_decode_error, py_strip};
 use gobby_core::files_home::held_folder::HeldFolder;
+use gobby_core::json::{self, Json};
 use serde_json::{Map, Value};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
@@ -100,6 +101,35 @@ impl ParserContext {
             .as_deref()
             .filter(|id| !id.is_empty())
             .map(|session| format!("{session}:{provider}:{index}"))
+    }
+
+    fn diagnostic_prefix(&self, index: usize) -> String {
+        let session = self
+            .session_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .unwrap_or("unknown");
+        let session = json::quote(session, true);
+        let session = &session[1..session.len() - 1];
+        let timestamp = self.timestamp(None);
+        format!("[{timestamp}] line:{index} session:{session}")
+    }
+
+    pub(super) fn unknown_block_diagnostic(
+        &self,
+        index: usize,
+        label: &str,
+        record: &Map<String, Value>,
+    ) -> String {
+        let prefix = self.diagnostic_prefix(index);
+        let label = json::quote(label, true);
+        let label = &label[1..label.len() - 1];
+        let mut keys: Vec<_> = record.keys().cloned().collect();
+        keys.sort_unstable();
+        let keys = Json::Array(keys.into_iter().map(Json::Str).collect());
+        let keys =
+            json::dumps(&keys, json::PYTHON).expect("JSON string arrays are always encodable");
+        format!("{prefix} — Unknown block type: {label} keys:{keys}")
     }
 }
 
@@ -483,17 +513,9 @@ impl TranscriptParser {
         };
         // The line can hold anything a user typed: log its position and size only.
         let size = line.len();
-        let session = self
-            .context
-            .session_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .unwrap_or("unknown");
+        let prefix = self.context.diagnostic_prefix(index);
         let kind = if partial { "truncated" } else { "non_json" };
-        let timestamp = self.context.timestamp(None);
-        let diagnostic = format!(
-            "[{timestamp}] line:{index} session:{session} — Malformed line ({kind}): {detail} ({size} bytes)"
-        );
+        let diagnostic = format!("{prefix} — Malformed line ({kind}): {detail} ({size} bytes)");
         macro_rules! emit {
             ($target:literal) => {
                 if partial {

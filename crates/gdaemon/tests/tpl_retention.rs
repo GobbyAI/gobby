@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
-use gobby_core::write_fence::WriteFence;
+use gobby_core::write_fence::{StaleAuthority, WriteFence};
 use gobby_daemon::periodic::natives::{NATIVE_STEPS, NativeContext, NativeEntry};
 use gobby_daemon::periodic::{NativeOutcome, NativeStop, SegmentSpec, steps};
 use tokio::sync::watch;
@@ -286,10 +286,22 @@ async fn tpl_retention_keeps_processing_definitions_after_one_kind_fails() {
     let before = revisions(&client).await;
 
     let outcome = purge(database.url(), EPOCH).await;
-    assert!(
-        outcome.ok,
-        "a single kind's failure leaves the periodic step successful"
-    );
+    assert!(!outcome.ok);
+    let failures = outcome
+        .error
+        .as_deref()
+        .and_then(|error| error.strip_prefix("soft-deleted definition purge failed: "))
+        .expect("the step reports which definition kinds failed to purge");
+    let kinds: Vec<_> = failures
+        .split("; ")
+        .map(|failure| {
+            failure
+                .split_once(": ")
+                .expect("definition kind and error")
+                .0
+        })
+        .collect();
+    assert_eq!(kinds, ["rules"]);
     assert_remaining(&client, ALL_ROWS, SURVIVORS).await;
     let after = revisions(&client).await;
     assert_eq!(after[0], before[0]);
@@ -361,10 +373,8 @@ async fn tpl_retention_stale_lease_leaves_all_kinds_and_revisions_intact() {
         .rebind_fence(WriteFence::new(DEPLOYMENT, EPOCH));
     let (_stop, receiver) = watch::channel(false);
     let outcome = native.run(NativeStop(receiver)).await;
-    assert!(
-        outcome.ok,
-        "a fence refusal leaves the periodic step successful"
-    );
+    assert!(!outcome.ok, "a fence refusal fails the periodic step");
+    assert_eq!(outcome.error, Some(StaleAuthority::revoked().to_string()));
     assert_remaining(&client, ALL_ROWS, ALL_ROWS).await;
     assert_eq!(revisions(&client).await, before);
     drop(client);

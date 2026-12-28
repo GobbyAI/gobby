@@ -23,7 +23,9 @@ use uuid::Uuid;
 use crate::attention::{AttentionRoster, AttentionState, AttentionStore, RosterEntry, RosterScope};
 use crate::host::AttentionHost;
 
+mod mounted;
 mod updates;
+pub use mounted::MountedAttention;
 use updates::{AttentionUpdates, UpdateRoute};
 
 pub const FAMILY_NAME: &str = "attention";
@@ -47,6 +49,7 @@ const CLAIMS: &[RouteClaim] = &[
 pub struct AttentionFamily {
     store: Option<Arc<AttentionStore>>,
     terminal_lease: Option<Arc<TerminalLease>>,
+    host: Option<Arc<dyn AttentionHost>>,
     updates: AttentionUpdates,
 }
 
@@ -55,7 +58,8 @@ impl AttentionFamily {
         Self {
             store,
             terminal_lease: None,
-            updates: AttentionUpdates::default(),
+            host: None,
+            updates: AttentionUpdates::new(),
         }
     }
 
@@ -67,7 +71,7 @@ impl AttentionFamily {
 
     /// Supply terminal effects for native attention responses.
     pub fn with_attention_host(mut self, host: Arc<dyn AttentionHost>) -> Self {
-        self.updates.host = Some(host);
+        self.host = Some(host);
         self
     }
 
@@ -176,13 +180,11 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AttentionFamily {
     }
 
     fn claims(&self, parts: &Parts) -> bool {
-        CLAIMS
-            .iter()
-            .any(|claim| claim.matches(&parts.method, parts.uri.path(), false))
+        claimed(parts)
     }
 
     fn browser_scope(&self) -> Option<&dyn BrowserScope> {
-        Some(self)
+        Some(&RosterOnly)
     }
 
     fn serve_claim<'a>(
@@ -203,7 +205,14 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AttentionFamily {
             } else if let Some((route, entry)) = UpdateRoute::matched(&parts) {
                 Err(self
                     .updates
-                    .serve(self.store.as_ref(), route, entry, &parts, body)
+                    .serve(
+                        self.store.as_ref(),
+                        self.host.as_ref(),
+                        route,
+                        entry,
+                        &parts,
+                        body,
+                    )
                     .await)
             } else {
                 Ok(Request::from_parts(parts, body))
@@ -212,7 +221,16 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AttentionFamily {
     }
 }
 
-impl BrowserScope for AttentionFamily {
+fn claimed(parts: &Parts) -> bool {
+    CLAIMS
+        .iter()
+        .any(|claim| claim.matches(&parts.method, parts.uri.path(), false))
+}
+
+/// A caller confined to one project reads the roster and nothing else.
+struct RosterOnly;
+
+impl BrowserScope for RosterOnly {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
         ROSTER_CLAIM
             .matches(method, path, false)

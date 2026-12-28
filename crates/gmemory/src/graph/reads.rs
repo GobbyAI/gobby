@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::{GraphQueryError, VECTOR_QUERY, nonempty};
 use crate::{
     config::GraphRead,
+    mcp::surface::class,
     search::{embed, open_graph, run_cypher},
     store::{MemoryStore, Result as StoreResult},
 };
@@ -238,12 +239,15 @@ async fn visualize(
             if let Err(error) =
                 filter_active(store, project_id.as_deref(), &mut graph, &backing).await
             {
-                log::warn!("Active backing lookup failed for memory graph: {error}");
+                tracing::warn!(
+                    error_class = class(&error),
+                    "Active backing lookup failed for memory graph"
+                );
                 return Err(ReadError::Backing);
             }
         }
-        Err(failure) => {
-            log::warn!("Graph backing lookup failed for memory graph: {failure:?}");
+        Err(cause) => {
+            tracing::warn!(error_class = ?cause, "Graph backing lookup failed for memory graph");
             return Err(ReadError::Backing);
         }
     }
@@ -428,6 +432,10 @@ pub(crate) async fn search_in(
     let Some(config) = settings.graph() else {
         return json!({"success": true, "results": []});
     };
+    let Ok(config) = config.resolve(store.family_context()).await else {
+        tracing::warn!("Knowledge graph search credential unavailable");
+        return json!({"success": true, "results": []});
+    };
     let vector = settings
         .vector(store.pool())
         .await
@@ -479,14 +487,9 @@ pub(crate) async fn search_in(
     .await;
     match result {
         Ok(results) => json!({"success": true, "results": results}),
-        // An unreachable graph store keeps its existing empty answer.
-        Err(error @ ReadError::Unreachable(_)) => {
-            log::warn!("Knowledge graph search failed: {error:?}");
+        Err(cause) => {
+            tracing::warn!(error_class = ?cause, "Knowledge graph search failed");
             json!({"success": true, "results": []})
-        }
-        Err(error) => {
-            log::warn!("Knowledge graph search failed: {error:?}");
-            json!({"success": false, "error": "Knowledge graph search failed"})
         }
     }
 }

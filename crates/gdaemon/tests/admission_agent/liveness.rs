@@ -8,12 +8,14 @@ use std::time::Duration;
 
 use crate::fixture_database::migrated_database;
 use axum::http::{HeaderMap, Method};
+use gobby_core::admission::AgentClaims;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::session_ref;
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, HubAgentAuthority};
+use gobby_daemon::front_door::admission::browser::CapabilityLiveness;
 use gobby_test_support::database::RunDatabase;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
 use super::{
     KEY, KeyHome, MACHINE, Mint, OTHER_PROJECT, PROJECT, RUN, SESSION, UNBOUND, admitted,
@@ -47,16 +49,9 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// A fresh run database with the schema applied and the user, machine, projects and
-/// sessions the tests address, or `None` after printing a skip line.
+/// sessions the tests address. Always `Some`: a missing or refused hub panics.
 fn run_database() -> Option<(RunDatabase, postgres::Client)> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = migrated_database(&guard).expect("start a migrated run database");
@@ -276,6 +271,63 @@ fn a_failing_liveness_query_reads_as_not_live() {
             refused("run_inactive"),
             refused("run_inactive"),
         ]
+    );
+}
+
+/// The class B check on the same authority keeps a read that failed apart from a run or a
+/// session that ended.
+#[test]
+fn the_class_b_check_tells_a_failed_read_from_an_ended_capability() {
+    let Some((run, mut client)) = run_database() else {
+        return;
+    };
+    let runtime = runtime();
+    let authority = hub_authority(&run);
+    let owned_by_run = AgentClaims {
+        kind: "agent_run".into(),
+        session_id: SESSION.into(),
+        project_id: PROJECT.into(),
+        machine_id: MACHINE.into(),
+        agent_run_id: Some(RUN.into()),
+        managed_execution_id: None,
+        iat: 0,
+        exp: i64::MAX,
+    };
+    let owned_by_session = AgentClaims {
+        kind: "session".into(),
+        agent_run_id: None,
+        ..owned_by_run.clone()
+    };
+    let read = |authority: &dyn CapabilityLiveness| {
+        [&owned_by_run, &owned_by_session]
+            .map(|claims| runtime.block_on(authority.try_is_live(claims)).ok())
+    };
+
+    let live = read(&authority);
+    client
+        .batch_execute(&format!(
+            "UPDATE agent_runs SET status = 'cancelled' WHERE id = '{RUN}'; \
+             UPDATE sessions SET status = 'expired' WHERE id = '{SESSION}';"
+        ))
+        .expect("end the run and the session");
+    let ended = read(&authority);
+    client
+        .batch_execute(
+            "ALTER TABLE agent_runs RENAME TO agent_runs_moved; \
+             ALTER TABLE sessions RENAME TO sessions_moved;",
+        )
+        .expect("make both reads fail");
+    let failed = read(&authority);
+    let pool = Pool::build(
+        "postgresql://test@127.0.0.1:1/test",
+        pool_settings(Duration::from_secs(1)),
+    )
+    .expect("a lazy pool");
+    let unreachable = read(&HubAgentAuthority::new(Arc::new(pool)));
+
+    assert_eq!(
+        [live, ended, failed, unreachable],
+        [[Some(true); 2], [Some(false); 2], [None; 2], [None; 2]]
     );
 }
 

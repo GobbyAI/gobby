@@ -282,7 +282,7 @@ async def resume_agent_run(
             return ResumeAgentResult(False, error=error)
     metadata = dict(resume_metadata)
     cli_mode = "agent"
-    if provider == "grok":
+    if provider in {"agy", "grok"}:
         cli_mode = "terminal" if metadata.get("execution_mode") == "interactive" else "agent"
         metadata["provider_cli_mode"] = cli_mode
     local_context_updates = local_context_variable_updates(

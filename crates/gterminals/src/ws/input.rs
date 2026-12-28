@@ -100,7 +100,13 @@ async fn write(request: Request<'_>, kind: Kind, payload: &str) {
             };
             let lease = Arc::clone(lease);
             let connection = request.connection.id;
-            let observer = request.context.extension::<Arc<dyn TerminalTurnObserver>>();
+            let observer = lease.turn_observer().or_else(|| {
+                request
+                    .context
+                    .extension::<Arc<dyn TerminalTurnObserver>>()
+                    .as_deref()
+                    .cloned()
+            });
             // The socket can cancel its reply. An admitted effect still settles
             // its sequence and notifies the observer, even if that socket closes.
             let delivery = tokio::spawn(async move {
@@ -143,7 +149,7 @@ async fn deliver(
     requester: Requester,
     write: &OperatorWrite,
 ) -> OperatorWriteOutcome {
-    let _terminal = lease.registry().lock(token.terminal_id).await;
+    let guard = lease.registry().lock(token.terminal_id).await;
     if lease
         .registry()
         .check_write_lease(token, requester, write.lease.generation)
@@ -165,7 +171,7 @@ async fn deliver(
     };
     let result = lease
         .effects()
-        .operator_write(&terminal, write)
+        .operator_write(&guard, &terminal, write)
         .await
         .unwrap_or_else(|_| OperatorWriteOutcome::Refused {
             reason: "runtime_unavailable".into(),

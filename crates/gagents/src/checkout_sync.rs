@@ -12,7 +12,7 @@ use gobby_core::{
     family::FamilyContext,
     git_child::{GitChildError, GitExit, GitOutput, run_git},
     machine::read_machine_id_from_home,
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool, TransactionError},
     session_ref::python_uuid,
 };
 use serde_json::{Value, json};
@@ -65,6 +65,7 @@ pub(crate) struct Checkout {
     pub(crate) branch: Option<String>,
     pub(crate) base: String,
     deleting: bool,
+    pub(crate) version: String,
 }
 
 /// The caller's user, or `None` for break-glass; `Err` when the caller has no user.
@@ -154,7 +155,13 @@ pub(crate) async fn locate(
     let scope = confined.then_some(project);
     let rows = conn
         .query(
-            &format!("SELECT w.id, w.machine_id, w.branch_name, w.{path_column}, w.base_branch, m.owner_user_id, w.status FROM {table} w JOIN machines m ON m.id=w.machine_id WHERE ($3::uuid IS NULL OR w.project_id=$3) AND (w.id=$1 OR starts_with(w.id::text,$2)) ORDER BY w.id LIMIT 2"),
+            &format!(
+                "SELECT w.id, w.machine_id, w.branch_name, w.{path_column}, w.base_branch,
+                      m.owner_user_id, w.status, w.xmin::text AS checkout_version
+                      FROM {table} w JOIN machines m ON m.id=w.machine_id
+                      WHERE ($3::uuid IS NULL OR w.project_id=$3)
+                      AND (w.id=$1 OR starts_with(w.id::text,$2)) ORDER BY w.id LIMIT 2"
+            ),
             &[&exact, &prefix, &scope],
         )
         .await
@@ -206,6 +213,7 @@ fn checkout(kind: Kind, row: &tokio_postgres::Row, local: Uuid) -> Result<Checko
             .get::<_, Option<String>>(4)
             .unwrap_or_else(|| "main".into()),
         deleting: row.get::<_, Option<String>>(6).as_deref() == Some("deleting"),
+        version: row.get("checkout_version"),
     })
 }
 
@@ -322,15 +330,17 @@ async fn worktree_tool(
             result.error.unwrap_or_else(|| "Sync failed".into()),
         ));
     }
-    pool.get()
-        .await
-        .map_err(DomainError::internal)?
-        .execute(
-            "UPDATE worktrees SET last_activity_at=now(), updated_at=now() WHERE id=$1 AND machine_id=$2 AND status IS DISTINCT FROM 'deleting'",
-            &[&id, &local],
+    let changed = pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(
+            "UPDATE worktrees SET last_activity_at=now(), updated_at=now() \
+             WHERE id=$1 AND machine_id=$2 AND status IS DISTINCT FROM 'deleting' AND xmin::text=$3",
+            &[&id, &local, &checkout.version],
         )
         .await
-        .map_err(DomainError::internal)?;
+    }).await.map_err(DomainError::internal)?;
+    if changed == 0 {
+        return Ok(failure("Worktree changed during sync"));
+    }
     Ok(json!({
         "message": result.message,
         "output": result.output,
@@ -376,12 +386,12 @@ async fn clone_sync(
     checkout: Checkout,
     direction: Direction,
 ) -> Result<Result<String, Value>, DomainError> {
-    tokio::spawn(clone_sync_owned(
+    tokio::spawn(FenceCapture::carry(clone_sync_owned(
         home.to_path_buf(),
         pool,
         checkout,
         direction,
-    ))
+    )))
     .await
     .map_err(DomainError::internal)?
 }
@@ -400,49 +410,45 @@ async fn clone_sync_owned(
     }
     // Every database step takes its own short connection, and none is held across Git.
     let Some(_guard) = SyncGuard::take(&home, id) else {
-        let conn = pool.get().await.map_err(DomainError::internal)?;
         return Ok(Err(
-            clone_unavailable(&conn, id, "clone_sync_in_progress").await?
+            clone_unavailable(&pool, id, "clone_sync_in_progress").await?
         ));
     };
     // With the clone held here, a `syncing` mark already on the row is stale and is taken
     // over.
-    let conn = pool.get().await.map_err(DomainError::internal)?;
-    let marked = conn
-        .execute(
-            "UPDATE clones SET status='syncing', updated_at=now() WHERE id=$1 AND status IS DISTINCT FROM 'deleting'",
-            &[&id],
+    let marked = pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.query_opt(
+            "UPDATE clones SET status='syncing', updated_at=now() \
+             WHERE id=$1 AND status IS DISTINCT FROM 'deleting' AND xmin::text=$2 RETURNING xmin::text",
+            &[&id, &checkout.version],
         )
         .await
-        .map_err(DomainError::internal)?;
-    if marked == 0 {
-        return Ok(Err(clone_unavailable(
-            &conn,
-            id,
-            "worktree_removal_in_progress",
-        )
-        .await?));
-    }
-    drop(conn);
+    }).await.map_err(DomainError::internal)?;
+    let Some(marked) = marked else {
+        return Ok(Err(
+            clone_unavailable(&pool, id, "clone_sync_unsettled").await?
+        ));
+    };
+    let reservation: String = marked.get(0);
     let result = run_blocking({
         let path = PathBuf::from(&checkout.path);
         move || sync_clone(&path, direction)
     })
     .await;
     let succeeded = matches!(&result, Ok(outcome) if outcome.success);
-    // The final write needs the clone still `syncing`: any other writer of its status since
-    // the mark (a deletion, Python's stale cleanup or merge) wins, and nothing is recorded.
+    // Only the exact reservation may settle, even if another writer also set syncing.
     let sql = if succeeded {
-        "UPDATE clones SET status='active', last_sync_at=now(), cleanup_after=NULL, updated_at=now() WHERE id=$1 AND status='syncing'"
+        "UPDATE clones SET status='active', last_sync_at=now(), cleanup_after=NULL, updated_at=now() \
+         WHERE id=$1 AND status='syncing' AND xmin::text=$2"
     } else {
         RESTORE_CLONE
     };
-    let settled = match write_clone(&pool, sql, id).await {
+    let settled = match write_clone(&pool, sql, id, &reservation).await {
         Ok(rows) => rows,
         Err(error) => {
             // Python's `finally`: one more try to hand the clone back while it is still held
             // here. Should that fail too, the next sync takes the stale mark over.
-            let _ = write_clone(&pool, RESTORE_CLONE, id).await;
+            let _ = write_clone(&pool, RESTORE_CLONE, id, &reservation).await;
             return Err(error);
         }
     };
@@ -464,26 +470,29 @@ async fn clone_sync_owned(
     ))))
 }
 
-/// One autocommit write on its own short connection, so its `now()` is the write's moment.
-async fn write_clone(pool: &Pool, sql: &str, id: Uuid) -> Result<u64, DomainError> {
-    pool.get()
-        .await
-        .map_err(DomainError::internal)?
-        .execute(sql, &[&id])
-        .await
-        .map_err(DomainError::internal)
+/// Settlement and best-effort restoration each recheck the lease and reservation.
+async fn write_clone(
+    pool: &Pool,
+    sql: &str,
+    id: Uuid,
+    reservation: &str,
+) -> Result<u64, DomainError> {
+    pool.transaction(None, async |tx| -> Result<_, TransactionError> {
+        tx.execute(sql, &[&id, &reservation]).await
+    })
+    .await
+    .map_err(DomainError::internal)
 }
 
-const RESTORE_CLONE: &str =
-    "UPDATE clones SET status='active', updated_at=now() WHERE id=$1 AND status='syncing'";
+const RESTORE_CLONE: &str = "UPDATE clones SET status='active', updated_at=now() \
+    WHERE id=$1 AND status='syncing' AND xmin::text=$2";
 
 /// The refusal for a clone no sync may take: `deleting`, gone, or else `held`.
-async fn clone_unavailable(
-    conn: &tokio_postgres::Client,
-    id: Uuid,
-    held: &str,
-) -> Result<Value, DomainError> {
-    let status = conn
+async fn clone_unavailable(pool: &Pool, id: Uuid, held: &str) -> Result<Value, DomainError> {
+    let status = pool
+        .get()
+        .await
+        .map_err(DomainError::internal)?
         .query_opt("SELECT status FROM clones WHERE id=$1", &[&id])
         .await
         .map_err(DomainError::internal)?
@@ -566,7 +575,11 @@ async fn http_sync(
     let conn = pool.get().await.map_err(DomainError::internal)?;
     let Some(row) = conn
         .query_opt(
-            &format!("SELECT w.id, w.machine_id, w.branch_name, w.{path_column}, w.base_branch, m.owner_user_id, w.status, w.project_id, pc.root_path FROM {table} w JOIN machines m ON m.id=w.machine_id LEFT JOIN project_checkouts pc ON pc.project_id=w.project_id AND pc.machine_id=$2 WHERE w.id=$1"),
+            &format!("SELECT w.id, w.machine_id, w.branch_name, w.{path_column}, w.base_branch,
+                      m.owner_user_id, w.status, pc.root_path, w.xmin::text AS checkout_version
+                      FROM {table} w JOIN machines m ON m.id=w.machine_id
+                      LEFT JOIN project_checkouts pc ON pc.project_id=w.project_id AND pc.machine_id=$2
+                      WHERE w.id=$1"),
             &[&id, &local],
         )
         .await
@@ -621,7 +634,7 @@ async fn http_sync(
             })
         }
         Kind::Clone => {
-            if row.get::<_, Option<String>>(8).is_none() {
+            if row.get::<_, Option<String>>("root_path").is_none() {
                 return Ok((
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"detail": "Clone project checkout not available"}),

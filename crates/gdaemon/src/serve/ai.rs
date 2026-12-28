@@ -1,5 +1,6 @@
 //! The shared AI state slot for a daemon that owns a serve pool.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,7 @@ use crate::front_door::admission::grant::{
 };
 use crate::front_door::registry::surfaces;
 use crate::front_door::sessions::summary_model::summary_model_port;
+use crate::hook_fact_reads::StopConfirmationModel;
 use gobby_core::route_family::RouteFamily;
 
 mod capabilities;
@@ -48,7 +50,38 @@ pub(super) fn bind_routes(
 ) -> anyhow::Result<&'static [&'static dyn RouteFamily<FrontDoorState>]> {
     let config = &bootstrap.front_door;
     let mut families = crate::front_door::registry::selectable(Some(pool), home);
+    if let Some(memory) = extensions.get::<crate::mcp::registry_hook::ServeMemory>() {
+        let slot = families
+            .iter_mut()
+            .find(|family| family.name() == "memory")
+            .ok_or_else(|| {
+                anyhow::anyhow!("Memory route installation requires the Memory family slot")
+            })?;
+        *slot = memory.0;
+    }
     let ai_native = config.routes.get("ai") == Some(&RouteBackend::Native);
+    let voice_backend = families
+        .iter()
+        .find(|family| family.name() == "voice")
+        .map(|voice| {
+            config
+                .routes
+                .get("voice")
+                .copied()
+                .unwrap_or_else(|| voice.default_backend())
+        });
+    let search_path = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    if let Some(backend) = voice_backend {
+        crate::voice_audio::bind_voice_probe(
+            extensions,
+            bootstrap.mode,
+            backend,
+            home,
+            &search_path,
+        );
+    }
     if ai_native {
         let state = extensions
             .get::<Arc<AiState>>()
@@ -66,24 +99,12 @@ pub(super) fn bind_routes(
                 machine,
             )));
         }
-        let voice_backend = families
-            .iter()
-            .find(|family| family.name() == "voice")
-            .map(|voice| {
-                config
-                    .routes
-                    .get("voice")
-                    .copied()
-                    .unwrap_or_else(|| voice.default_backend())
-            });
         if voice_backend == Some(RouteBackend::Native) {
             ai = ai.with_voice_source(Arc::new(HubVoiceStatus {
                 pool: Arc::clone(pool),
                 deployment_token: gobby_core::grant::deployment_token(home),
                 home: home.to_owned(),
-                search_path: std::env::var_os("PATH")
-                    .map(|path| std::env::split_paths(&path).collect())
-                    .unwrap_or_default(),
+                search_path,
             }));
         }
         let ai_slot = families
@@ -196,6 +217,28 @@ pub(super) fn install(
     Arc::new(install_generation(extensions, pool, home))
 }
 
+pub(super) fn install_for_routes(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+    home: &Path,
+    machine_id: Option<&str>,
+    routes: &BTreeMap<String, RouteBackend>,
+) -> anyhow::Result<Arc<dyn ConfigEpochSource>> {
+    if ["ai", "ai-embedding-switch"]
+        .into_iter()
+        .any(|name| routes.get(name) == Some(&RouteBackend::Native))
+    {
+        install_native(extensions, pool, home, machine_id)
+    } else {
+        Ok(install(extensions, pool, home))
+    }
+}
+
+pub(super) struct NativeSwitchHost {
+    pub(super) host: Arc<dyn AiHost>,
+    pub(super) secrets: Arc<SecretStore>,
+}
+
 pub(super) fn install_native(
     extensions: &mut Extensions,
     pool: &Arc<Pool>,
@@ -203,20 +246,15 @@ pub(super) fn install_native(
     machine_id: Option<&str>,
 ) -> anyhow::Result<Arc<dyn ConfigEpochSource>> {
     let (snapshots, config) = watch::channel(None);
-    let summary_state = AiState::new(
-        config.clone(),
-        Arc::new(DormantAiHost),
-        Arc::new(generation_host::GenerationHost::new(config.clone())),
-    );
-    extensions.insert(summary_model_port(Arc::new(TextGenerationService::new(
-        summary_state,
-    ))));
-
     let secrets = Arc::new(SecretStore::new(Arc::clone(pool), home.to_owned()));
     let host = Arc::new(native_host::NativeHost::new(
         config.clone(),
         secrets.clone(),
     )?);
+    extensions.insert(NativeSwitchHost {
+        host: host.clone(),
+        secrets: secrets.clone(),
+    });
     let local_store = machine_id.map(|id| LocalStore {
         pool: Arc::clone(pool),
         machine_id: id.to_owned(),
@@ -228,6 +266,7 @@ pub(super) fn install_native(
         local_store,
         host.clone(),
     );
+    install_summary(extensions, &state, config.clone());
     capabilities::install(extensions, &state, config, secrets, host, home)?;
     extensions.insert_shared(Arc::new(TextGenerationService::new(Arc::clone(&state))));
     extensions.insert(state);
@@ -246,9 +285,25 @@ fn install_generation(
     pool: &Arc<Pool>,
     home: &Path,
 ) -> ServeConfigSource {
-    install_on_host(extensions, pool, home, |config| {
+    let (source, state) = install_on_host(extensions, pool, home, |config| {
         Arc::new(generation_host::GenerationHost::new(config))
-    })
+    });
+    install_summary(extensions, &state, source.snapshots.subscribe());
+    source
+}
+
+fn install_summary(
+    extensions: &mut Extensions,
+    state: &AiState,
+    config: generation_host::SnapshotReceiver,
+) {
+    let summary_state = state.with_isolated_generation_host(
+        Arc::new(DormantAiHost),
+        Arc::new(generation_host::GenerationHost::for_summary(config)),
+    );
+    let service = Arc::new(TextGenerationService::new(summary_state));
+    extensions.insert(StopConfirmationModel(Arc::clone(&service)));
+    extensions.insert(summary_model_port(service));
 }
 
 /// Installs the shared AI state over a fixture host. Secrets stay dormant.
@@ -259,7 +314,10 @@ fn install_with(
     home: &Path,
     host: Arc<dyn AiHost>,
 ) -> Arc<dyn ConfigEpochSource> {
-    Arc::new(install_on_host(extensions, pool, home, |_| host))
+    let (source, _) = install_on_host(extensions, pool, home, |_| host);
+    let service = extensions.get::<TextGenerationService>().unwrap();
+    extensions.insert(summary_model_port(service));
+    Arc::new(source)
 }
 
 fn install_on_host(
@@ -267,22 +325,22 @@ fn install_on_host(
     pool: &Arc<Pool>,
     home: &Path,
     host: impl FnOnce(generation_host::SnapshotReceiver) -> Arc<dyn AiHost>,
-) -> ServeConfigSource {
+) -> (ServeConfigSource, Arc<AiState>) {
     let (snapshots, config) = watch::channel(None);
     let host = host(config.clone());
     let state = AiState::new(config, Arc::new(DormantAiHost), host);
     let service = Arc::new(TextGenerationService::new(Arc::clone(&state)));
-    extensions.insert(summary_model_port(Arc::clone(&service)));
     extensions.insert_shared(service);
-    extensions.insert(state);
-    ServeConfigSource {
+    extensions.insert(Arc::clone(&state));
+    let source = ServeConfigSource {
         active: ActiveConfigSource {
             pool: Arc::clone(pool),
             token: gobby_core::grant::deployment_token(home),
         },
         snapshots,
         invalid: AtomicBool::new(false),
-    }
+    };
+    (source, state)
 }
 
 struct ServeConfigSource {
@@ -627,6 +685,7 @@ mod tests {
         fn send(
             &self,
             snapshot: Arc<AiConfigSnapshot>,
+            _: String,
             request: HostRequest,
         ) -> BoxFut<'_, Result<HostResponse, TransportError>> {
             self.seen

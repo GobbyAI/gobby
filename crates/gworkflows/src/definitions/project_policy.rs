@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -20,9 +20,20 @@ pub async fn read_installed_project_policy(
     pool: &Pool,
     project_id: Option<Uuid>,
 ) -> Result<Map<String, Value>, InstalledProjectPolicyError> {
+    pool.read_snapshot(async |tx| {
+        Ok::<_, TransactionError>(read_installed_project_policy_in(tx, project_id).await)
+    })
+    .await
+    .map_err(|_| InstalledProjectPolicyError::Unavailable)?
+}
+
+/// Read installed policy inside a caller's admission transaction.
+pub async fn read_installed_project_policy_in(
+    tx: &Transaction<'_>,
+    project_id: Option<Uuid>,
+) -> Result<Map<String, Value>, InstalledProjectPolicyError> {
     let project = project_id.map(|id| id.to_string());
-    let rows = pool
-        .read_snapshot(async |txn| list_live(txn, project.as_deref(), None, None).await)
+    let rows = list_live(tx, project.as_deref(), None, None)
         .await
         .map_err(|_| InstalledProjectPolicyError::Unavailable)?;
     installed_policy(&rows, project.as_deref())

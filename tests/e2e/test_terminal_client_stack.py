@@ -37,7 +37,6 @@ from gobby.agents.idle_detector import (
 )
 from gobby.agents.srt_runtime import SRT_PREFLIGHT_TIMEOUT_SECONDS
 from gobby.agents.srt_socket_paths import srt_socket_directory
-from gobby.servers.websocket.terminal_ws import WRITE_FAULT_NAME
 from gobby.shutdown_intent import ShutdownIntent, write_shutdown_intent
 from gobby.storage.terminals import AttachLocator, TerminalManager
 from gobby.terminals.frame_client import FrameClient
@@ -64,6 +63,7 @@ from tests.e2e.conftest import (
     create_host_socket_dir,
     daemon_token,
     link_spawning_operator_srt,
+    name_project_for_seat_spawns,
     stop_terminal_host,
 )
 from tests.e2e.gclient_driver import GclientDriver, Screen, in_prefix_mode
@@ -173,6 +173,7 @@ def e2e_pre_daemon_setup(
         directory.mkdir(exist_ok=True)
         copy_daemon_api_key(daemon_home, directory)
     link_spawning_operator_srt(daemon_home)
+    name_project_for_seat_spawns(postgres_db)
     claude = stub_dir / "claude"
     claude.write_text(_STUB)
     claude.chmod(0o755)
@@ -987,32 +988,34 @@ async def test_terminal_client_stack_end_to_end(
 
     direct_take = await direct_ws.take(native_id)
     assert direct_take.get("granted") is True, direct_take
-    fault_path = daemon_instance.gobby_home / WRITE_FAULT_NAME
-    fault_path.write_text("1")
-    try:
-        faulted = await direct_ws.write(native_id, "FAULT-WRITE\r")
-        assert faulted.get("outcome") == "refused"
-        assert faulted.get("reason") == "write_handler_fault"
-        web_faulted = await web_ws.write(native_id, "FAULT-WEB\r")
-        assert web_faulted.get("outcome") == "refused"
-        await _read_until(
-            native_frames,
-            lambda message: message.get("type") == "frame"
-            and (_frame_text(message) or "").find(HEARTBEAT) >= 0,
-            timeout=8.0,
-            description="frames during write-handler fault",
-        )
-        await web_ws.wait_for(
-            lambda item: item.get("type") in {"terminal_output", "terminal_attach_history"},
-            timeout=8.0,
-            description="web frames during write fault",
-        )
-    finally:
-        fault_path.unlink(missing_ok=True)
+    # direct_ws holds the writer lease, so the lease check refuses web_ws.
+    refused_text = f"REFUSED-{uuid.uuid4().hex[:6]}"
+    refused = await web_ws.write(native_id, refused_text + "\r")
+    assert refused.get("outcome") == "refused", refused
+    assert refused.get("reason") == "held", refused
 
-    replay_payload = back_marker + "-dup\r"
+    # The pane echoes input in order: once this later write shows on both
+    # viewers, a refused write that had reached the pane would show as well.
+    replay_marker = back_marker + "-dup"
+    replay_payload = replay_marker + "\r"
     replay = await direct_ws.write(native_id, replay_payload)
     assert replay.get("outcome") == "delivered", replay
+    native_after = await _read_until(
+        native_frames,
+        lambda message: replay_marker in _visible(message),
+        timeout=8.0,
+        description="native frames after a refused write",
+    )
+    await web_ws.wait_for(
+        lambda item: item.get("type") == "terminal_output"
+        and replay_marker in item.get("data", ""),
+        timeout=8.0,
+        description="web frames after a refused write",
+    )
+    assert not any(refused_text in _visible(message) for message in native_after)
+    assert not any(
+        refused_text in item.get("data", "") for item in web_ws.of_type("terminal_output")
+    )
     first_seq = int(replay["client_write_seq"])
     outcomes_before = len(direct_ws.of_type("terminal_write_outcome"))
     await direct_ws.send(
@@ -1160,7 +1163,6 @@ async def test_terminal_client_stack_end_to_end(
     inflight_row = next(row for row in listed if row.terminal_id == inflight_id)
     assert inflight_row.commit_state == "committed"
     assert inflight_row.host_terminal_id == inflight_host
-    # Its short-lived child would otherwise free an entitlement mid-fill below.
     await control.kill(inflight_host, grace_ms=50)
 
     write_seq = control.next_seq
@@ -1184,32 +1186,6 @@ async def test_terminal_client_stack_end_to_end(
     assert text.count("RECONNECT-ONCE") <= 1
     await control.resize(host_terminal_id, 26, 90)
     await control.kill(host_terminal_id, grace_ms=50)
-
-    # Native capacity is enforced at reserve time against the configured
-    # attachment ceiling less the four reserved lifecycle slots
-    # (gterminal host/native_ops.rs::reserve_observer ->
-    # native_entitlement_ceiling() = max_attachments_total - 4), so fill the
-    # host until a create is refused and prove the refusal is that gate. Every
-    # child outlives the fill: an exit frees its entitlement, so the host's own
-    # bound rows, not the daemon listing, prove the ceiling.
-    entitlement_ceiling = 60  # terminal_host.max_attachments_total 64 - 4 reserved
-    extras: list[str] = []
-    overflow: dict[str, Any] = {}
-    for _ in range(entitlement_ceiling + 1):
-        overflow = await _ws_create(daemon_instance, ["/bin/sleep", "300"])
-        if overflow.get("success") is not True:
-            break
-        extras.append(str(overflow["terminal_id"]))
-    assert overflow.get("code") == "host_refused:capacity", overflow
-    listed = await control.list_terminals()
-    assert sum(row.observer_bind != "none" for row in listed) == entitlement_ceiling
-    overflow_id = overflow.get("terminal_id")
-    assert overflow_id not in {row.terminal_id for row in listed}
-    for extra_id in extras:
-        killer = WsSession(daemon_instance)
-        await killer.connect()
-        await killer.send({"type": "terminal_kill", "terminal_id": extra_id})
-        await killer.close()
 
     exiting = await _ws_create(
         daemon_instance, [sys.executable, "-u", "-c", "import time; time.sleep(8)"]

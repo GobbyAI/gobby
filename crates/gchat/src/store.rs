@@ -42,31 +42,78 @@ pub enum StoreError {
 /// Delete every stored message of one conversation and return how many went, as
 /// Python's `delete_messages` does with one statement.
 pub async fn delete(pool: &Pool, conversation_id: &str) -> Result<u64, StoreError> {
-    let client = pool.get().await?;
-    client
-        .execute(
+    pool.transaction(None, async |txn| {
+        txn.execute(
             "DELETE FROM chat_messages WHERE conversation_id = $1",
             &[&conversation_id],
         )
         .await
-        .map_err(StoreError::Delete)
+        .map_err(|error| match error {
+            TransactionError::Server(source) => StoreError::Delete(source),
+            error => error.into(),
+        })
+    })
+    .await
 }
 
 /// Append under the conversation's cleanup fence and return the stored message ID.
 pub async fn save(pool: &Pool, message: &NewMessage<'_>) -> Result<Uuid, StoreError> {
-    let id = Uuid::new_v4();
-    pool.transaction(None, async |txn| {
-        if !message.conversation_id.is_empty() {
-            lock_producer_fence(txn, message.conversation_id).await?;
-        }
+    pool.transaction(None, async |txn| save_in(txn, message).await)
+        .await
+}
 
-        if let Some(seq) = message.seq {
-            let inserted = txn
-                .execute(
-                    "INSERT INTO chat_messages (
+/// Append under the conversation's cleanup fence in the caller's transaction.
+pub async fn save_in(txn: &Transaction<'_>, message: &NewMessage<'_>) -> Result<Uuid, StoreError> {
+    let id = Uuid::new_v4();
+    if !message.conversation_id.is_empty() {
+        lock_producer_fence(txn, message.conversation_id).await?;
+    }
+
+    if let Some(seq) = message.seq {
+        let inserted = txn
+            .execute(
+                "INSERT INTO chat_messages (
                         id, conversation_id, role, content, tool_calls_json,
                         content_blocks_json, metadata_json, seq
                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &id,
+                    &message.conversation_id,
+                    &message.role,
+                    &message.content,
+                    &message.tool_calls,
+                    &message.content_blocks,
+                    &message.metadata,
+                    &seq,
+                ],
+            )
+            .await;
+        match inserted {
+            Err(TransactionError::Server(source))
+                if source.as_db_error().is_some_and(|error| {
+                    error.code() == &SqlState::UNIQUE_VIOLATION
+                        && error.constraint() == Some("chat_messages_conversation_seq_unique")
+                }) =>
+            {
+                return Err(StoreError::DuplicateSequence {
+                    conversation: message.conversation_id.to_owned(),
+                    seq,
+                    source,
+                });
+            }
+            result => result?,
+        };
+    } else {
+        loop {
+            let inserted = txn
+                .query_opt(
+                    "INSERT INTO chat_messages (
+                            id, conversation_id, role, content, tool_calls_json,
+                            content_blocks_json, metadata_json, seq
+                        )
+                        SELECT $1, $2, $3, $4, $5, $6, $7, COALESCE(MAX(seq), 0) + 1
+                        FROM chat_messages WHERE conversation_id = $2
+                        ON CONFLICT (conversation_id, seq) DO NOTHING RETURNING id",
                     &[
                         &id,
                         &message.conversation_id,
@@ -75,55 +122,15 @@ pub async fn save(pool: &Pool, message: &NewMessage<'_>) -> Result<Uuid, StoreEr
                         &message.tool_calls,
                         &message.content_blocks,
                         &message.metadata,
-                        &seq,
                     ],
                 )
-                .await;
-            match inserted {
-                Err(TransactionError::Server(source))
-                    if source.as_db_error().is_some_and(|error| {
-                        error.code() == &SqlState::UNIQUE_VIOLATION
-                            && error.constraint() == Some("chat_messages_conversation_seq_unique")
-                    }) =>
-                {
-                    return Err(StoreError::DuplicateSequence {
-                        conversation: message.conversation_id.to_owned(),
-                        seq,
-                        source,
-                    });
-                }
-                result => result?,
-            };
-        } else {
-            loop {
-                let inserted = txn
-                    .query_opt(
-                        "INSERT INTO chat_messages (
-                            id, conversation_id, role, content, tool_calls_json,
-                            content_blocks_json, metadata_json, seq
-                        )
-                        SELECT $1, $2, $3, $4, $5, $6, $7, COALESCE(MAX(seq), 0) + 1
-                        FROM chat_messages WHERE conversation_id = $2
-                        ON CONFLICT (conversation_id, seq) DO NOTHING RETURNING id",
-                        &[
-                            &id,
-                            &message.conversation_id,
-                            &message.role,
-                            &message.content,
-                            &message.tool_calls,
-                            &message.content_blocks,
-                            &message.metadata,
-                        ],
-                    )
-                    .await?;
-                if inserted.is_some() {
-                    break;
-                }
+                .await?;
+            if inserted.is_some() {
+                break;
             }
         }
-        Ok(id)
-    })
-    .await
+    }
+    Ok(id)
 }
 
 async fn lock_producer_fence(txn: &Transaction<'_>, conversation: &str) -> Result<(), StoreError> {

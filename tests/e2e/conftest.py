@@ -499,6 +499,18 @@ def link_spawning_operator_srt(home: Path) -> None:
     link_operator_srt(home)
 
 
+def name_project_for_seat_spawns(postgres_db: Any) -> None:
+    """Rename the seeded project for a test that spawns seats, before its daemon starts.
+
+    Agent workspaces refuse a name with spaces, so a seat of the shared
+    "E2E Test Project" fails at sandbox startup. Recorded contracts pin that name.
+    """
+    postgres_db.execute(
+        "UPDATE projects SET name = %s WHERE id = %s",
+        ("e2e-seat-project", "00000000-0000-0000-0000-000000000e2e"),
+    )
+
+
 def find_free_port(max_retries: int = 20) -> int:
     """Find an available port that won't collide with any running daemon.
 

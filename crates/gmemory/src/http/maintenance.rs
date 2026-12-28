@@ -1,19 +1,30 @@
-use std::sync::Arc;
+use std::{convert::Infallible, sync::Arc};
 
 use axum::{
-    Json, Router,
-    extract::{Query, State},
-    http::StatusCode,
-    middleware,
+    Extension, Json, Router,
+    extract::{Query, Request, State},
+    http::{Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
+use gobby_core::admission::{self as caller_admission, Admission, Caller};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{InvalidateError, Maintenance};
-use crate::{graph::prompts::PromptError, http::admission, store::StoreError};
+use super::{InvalidateError, Maintenance, MaintenanceBinding, graph_jobs, jobs::idle_snapshot};
+use crate::{
+    graph::prompts::PromptError,
+    http::{ReadyState, admission, admit_ready, not_ready},
+    store::StoreError,
+};
 
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
+const INVALIDATE: &str = "/api/memories/invalidate";
+const RECONCILE: &str = "/api/memories/reconcile";
+const REINDEX: &str = "/api/memories/embeddings/reindex";
+const CROSSREFS: &str = "/api/memories/crossrefs/rebuild";
+const STATUS: &str = "/api/memories/graph/rebuild/status";
 
 #[derive(Deserialize)]
 struct ProjectQuery {
@@ -30,24 +41,60 @@ struct StatusQuery {
     job_id: Option<String>,
 }
 
-pub(super) fn router(service: Arc<Maintenance>) -> Router {
-    Router::new()
-        .route("/api/memories/reconcile", post(reconcile))
-        .route("/api/memories/embeddings/reindex", post(reindex))
-        .route("/api/memories/crossrefs/rebuild", post(rebuild_crossrefs))
-        .route("/api/memories/invalidate", post(invalidate))
-        // Status reads the job as every caller sees it, as Python serves it, behind
-        // Python's caller gate, which also admits an agent.
-        .merge(
-            Router::new()
-                .route("/api/memories/graph/rebuild/status", get(status))
-                .route_layer(middleware::from_fn(admission::admit_agent_read)),
-        )
-        .with_state(service)
+pub(crate) fn maintenance_claims(method: &Method, path: &str) -> bool {
+    status_claims(method, path)
+        || (*method == Method::POST
+            && (matches!(path, INVALIDATE | RECONCILE | REINDEX | CROSSREFS)
+                || graph_jobs::claims(path)))
+}
+
+pub(crate) fn status_claims(method: &Method, path: &str) -> bool {
+    *method == Method::GET && path == STATUS
+}
+
+pub(crate) fn maintenance_router<S: Clone + Send + Sync + 'static>(
+    binding: MaintenanceBinding,
+    ready: Option<ReadyState>,
+) -> Router<S> {
+    let writes = Router::new()
+        .route(INVALIDATE, post(invalidate))
+        .route(RECONCILE, post(reconcile))
+        .route(REINDEX, post(reindex))
+        .route(CROSSREFS, post(rebuild_crossrefs))
+        .merge(graph_jobs::router());
+    let writes = ready_routes(writes, Arc::clone(&binding), ready.clone())
+        .route_layer(middleware::from_fn(admission::admit_operator));
+    let status = ready_routes(Router::new().route(STATUS, get(status)), binding, ready)
+        .route_layer(middleware::from_fn(admission::admit_agent_read));
+    writes.merge(status)
+}
+
+fn ready_routes<S: Clone + Send + Sync + 'static>(
+    router: Router<S>,
+    binding: MaintenanceBinding,
+    ready: Option<ReadyState>,
+) -> Router<S> {
+    let router = router.route_layer(middleware::from_fn_with_state(binding, bind_service));
+    match ready {
+        Some(ready) => router.route_layer(middleware::from_fn_with_state(ready, admit_ready)),
+        None => router,
+    }
+}
+
+async fn bind_service(
+    State(binding): State<MaintenanceBinding>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(service) = binding.get() else {
+        return not_ready().into_response();
+    };
+    request.extensions_mut().insert(Arc::clone(service));
+    next.run(request).await
 }
 
 async fn reconcile(
-    State(service): State<Arc<Maintenance>>,
+    Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ReconcileQuery>,
 ) -> Reply {
     let dry_run = match query
@@ -79,7 +126,7 @@ async fn reconcile(
 }
 
 async fn reindex(
-    State(service): State<Arc<Maintenance>>,
+    Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
     let project = if let Some(project) = query.project_id.as_deref() {
@@ -96,7 +143,7 @@ async fn reindex(
 }
 
 async fn rebuild_crossrefs(
-    State(service): State<Arc<Maintenance>>,
+    Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
     if let Some(project) = query.project_id.as_deref() {
@@ -113,7 +160,7 @@ async fn rebuild_crossrefs(
 }
 
 async fn invalidate(
-    State(service): State<Arc<Maintenance>>,
+    Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
     let project = if let Some(project) = query.project_id.as_deref() {
@@ -136,34 +183,51 @@ async fn invalidate(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(json!({"detail": {"message": "Unsupported prompt template syntax", "path": path}})),
             ),
-            InvalidateError::Prompt(error) => {
-                log::warn!("Knowledge graph prompt preflight failed: {error}");
+            InvalidateError::Prompt(_) => {
+                tracing::warn!("Knowledge graph prompt preflight failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": "Knowledge graph prompt preflight failed"})))
             }
         })
 }
 
 async fn status(
-    State(service): State<Arc<Maintenance>>,
+    Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<StatusQuery>,
-) -> Reply {
-    let snapshot = service.jobs.snapshot();
+    request: Request,
+) -> Response {
+    let (parts, _) = request.into_parts();
+    let confined = matches!(
+        caller_admission::of(&parts),
+        Admission::Admitted(Caller::BrowserConfined(_))
+    );
+    let found = caller_admission::scoped_get(&parts, || async {
+        let snapshot = service.jobs.snapshot();
+        let project = snapshot["project_id"].as_str().map(str::to_owned);
+        Ok::<_, Infallible>((!confined || project.is_some()).then_some((snapshot, project)))
+    })
+    .await;
+    let snapshot = match found {
+        Ok(snapshot) => snapshot.into_inner(),
+        Err(refusal) if refusal.status == StatusCode::NOT_FOUND => idle_snapshot(),
+        Err(refusal) => return refusal.into_response(),
+    };
     if let Some(id) = query.job_id.filter(|id| !id.is_empty())
         && snapshot["job_id"].as_str() != Some(&id)
     {
-        return Err((
+        return (
             StatusCode::NOT_FOUND,
             Json(json!({"detail": format!("Rebuild job not found: {id}")})),
-        ));
+        )
+            .into_response();
     }
-    Ok(Json(snapshot))
+    Json(snapshot).into_response()
 }
 
-fn failure(public: &str, error: StoreError) -> (StatusCode, Json<Value>) {
+fn failure(public: &'static str, error: StoreError) -> (StatusCode, Json<Value>) {
     let detail = match error {
         StoreError::Rejected(message) => message,
         _ => {
-            log::warn!("{public}");
+            tracing::warn!("{public}");
             public.to_owned()
         }
     };

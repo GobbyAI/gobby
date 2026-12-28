@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gobby_ingress::handlers::agent::messages::PendingMessageReservations;
+use gobby_workflows::event::SessionSource;
+use serde_json::{Map, json};
 
 use super::Delivery;
 
@@ -16,6 +18,51 @@ impl Write for LogWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[test]
+fn agy_receipt_requires_complete_mail_in_an_ephemeral_step() {
+    let book = PendingMessageReservations::default();
+    let ids = vec!["fixture-message".to_owned()];
+    let reservation = book
+        .reserve("fixture-session", &ids, Instant::now())
+        .unwrap();
+    let delivery = Delivery {
+        book: &book,
+        session: "fixture-session".to_owned(),
+        reservation,
+        ids,
+        context: "Mailbox heading\nComplete fixture message".to_owned(),
+        grok_ids: Vec::new(),
+        receipted: false,
+    };
+
+    for (label, steps, expected) in [
+        (
+            "wrong channel",
+            json!([{"ephemeralMessage": "Other context"},
+            {"userMessage": &delivery.context}]),
+            false,
+        ),
+        (
+            "paged prefix",
+            json!([{"ephemeralMessage": "Mailbox heading\nComplete"}]),
+            false,
+        ),
+        (
+            "second ephemeral step",
+            json!([{"ephemeralMessage": "Other context"},
+            {"ephemeralMessage": &delivery.context}]),
+            true,
+        ),
+    ] {
+        let response = Map::from_iter([("injectSteps".to_owned(), steps)]);
+        assert_eq!(
+            delivery.appeared_in(SessionSource::Agy, &response),
+            expected,
+            "{label}",
+        );
     }
 }
 

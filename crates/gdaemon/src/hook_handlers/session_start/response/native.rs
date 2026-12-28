@@ -93,8 +93,8 @@ impl SessionStartResponsePorts for NativeSessionStartResponse<'_> {
                 .await
             {
                 Ok(context) => context,
-                Err(error) => {
-                    tracing::warn!(?error, session = %row.id, "could not build SessionStart task context");
+                Err(_) => {
+                    tracing::warn!(session = %row.id, "could not build SessionStart task context");
                     (None, Vec::new())
                 }
             };

@@ -9,15 +9,20 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
+use gobby_ai::AiState;
+use gobby_ai::providers::usage::UsageService;
 use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::mcp::{RegistryError, ToolFamily, ToolRegistry};
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::composer::ComposerReleasePort;
+#[cfg(unix)]
+use gobby_source::merge::{MergeFamily, MergeResolver};
 use gobby_tasks::mcp::{Fragment, HUB_DESCRIPTION, Slot, compose, read_fragments, write_fragments};
 use gobby_workflows::condition::rule_queries::QueryFuture;
 use gobby_workflows::engine::hub_enforcement::ToolRegistrations;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
 
+use crate::agent_tools::coordination_wait;
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::front_door::sessions;
 #[cfg(unix)]
@@ -101,11 +106,46 @@ pub fn fill_native_tools(ctx: &FamilyContext) {
     }
 }
 
+/// Shared by the tool handlers and family startup, which installs AI after registry composition.
+#[derive(Default)]
+struct ToolAiServices {
+    capacity: Arc<OnceLock<Arc<UsageService>>>,
+    #[cfg(unix)]
+    resolver: Arc<OnceLock<Arc<dyn MergeResolver>>>,
+}
+
+impl ToolAiServices {
+    fn bind(&self, state: &Arc<AiState>) {
+        if let Some(usage) = state.provider_usage() {
+            let _ = self.capacity.set(usage);
+        }
+        #[cfg(unix)]
+        self.resolver.get_or_init(|| {
+            Arc::new(MergeModel(gobby_ai::llm::TextGenerationService::new(
+                Arc::clone(state),
+            )))
+        });
+    }
+}
+
+/// Make the installed AI services visible to native tool handlers before admission.
+pub(crate) fn bind_tool_ai(ctx: &FamilyContext) {
+    if let (Some(services), Some(state)) = (
+        ctx.extension::<ToolAiServices>(),
+        ctx.extension::<Arc<AiState>>(),
+    ) {
+        services.bind(state.as_ref());
+    }
+}
+
 /// The daemon's resolved Gobby home, for the templates tool family, whose calls export under
 /// it. Serve inserts it in `ServeDeps::services` before composing. The composer leaves the
 /// family out while the bag holds none; it never supplies a home of its own.
 #[derive(Clone, Debug)]
 pub struct TemplatesHome(pub PathBuf);
+
+/// The process-owned Memory family shared with HTTP and lifecycle hooks.
+pub(crate) struct ServeMemory(pub &'static gobby_memory::MemoryFamily);
 
 /// What the production composer hands its contributors. A contributor that needs more
 /// adds a field here in its own commit.
@@ -129,17 +169,24 @@ pub struct ServeDeps<'a> {
 
 /// The native tool families of the production gateway, in listing order.
 pub fn production_families(deps: &mut ServeDeps<'_>) -> Vec<Box<dyn ToolFamily>> {
-    production_families_with_broker(deps, None)
+    production_families_with_broker(deps, None, Vec::new(), Vec::new())
 }
 
 fn production_families_with_broker(
     deps: &mut ServeDeps<'_>,
     broker: Option<crate::websocket::broker::BroadcastBroker>,
+    task_writes: Vec<Fragment>,
+    close_and_landing: Vec<Fragment>,
 ) -> Vec<Box<dyn ToolFamily>> {
     // Python registers each write before the reads of its slot (create_task before
     // get_task, add_dependency before get_dependency_tree).
-    let mut fragments = write_fragments(Arc::clone(&deps.pool));
+    let mut fragments = if task_writes.is_empty() {
+        write_fragments(Arc::clone(&deps.pool))
+    } else {
+        task_writes
+    };
     fragments.extend(read_fragments(Arc::clone(&deps.pool)));
+    fragments.extend(close_and_landing);
     fragments.push(Fragment {
         slot: Slot::HubProjects,
         family: Box::new(gobby_projects::projects::hub_tools(
@@ -151,7 +198,19 @@ fn production_families_with_broker(
         slot: Slot::HubCrossProjectSessions,
         family: Box::new(sessions::hub_tools(&deps.pool)),
     });
+    fragments.push(Fragment {
+        slot: Slot::HubStats,
+        family: gobby_obs::hub_stats::family(Arc::clone(&deps.pool), HUB_DESCRIPTION),
+    });
     let mut families = compose(fragments);
+    families.push(Box::new(
+        super::registry::management::tools::ManagementTools(
+            super::registry::management::Service::for_tools(Arc::clone(&deps.pool), deps.services),
+        ),
+    ));
+    if let Some(backend) = deps.services.get::<super::external::ExternalBackend>() {
+        families.push(Box::new(super::resource::ResourceTools(backend)));
+    }
     let mut tools = sessions::tools(&deps.pool);
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
@@ -173,6 +232,8 @@ fn production_families_with_broker(
             Arc::clone(&deps.pool),
             deps.worker_ops.clone(),
             transcripts,
+            deps.services
+                .get::<crate::terminal_tools::target_gate::NativeTargetGate>(),
         ));
     }
     families.push(gobby_voice::vocabulary_tools(
@@ -182,6 +243,11 @@ fn production_families_with_broker(
     families.push(gobby_workflows::registry::contribute(
         Arc::clone(&deps.pool),
         deps.services,
+    ));
+    families.push(Box::new(
+        gobby_pipelines::mcp::PipelineDefinitionTools::new(Arc::new(
+            gobby_pipelines::store::PipelineStore::from_shared_pool(Arc::clone(&deps.pool)),
+        )),
     ));
     if let Some(home) = deps.services.get::<TemplatesHome>() {
         families.push(gobby_templates::mcp::family(
@@ -200,13 +266,22 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         sessions::definition_capabilities(Arc::clone(&deps.pool)),
     ));
+    let capabilities = crate::agent_tools::PreviewCapabilities::default();
+    capabilities.bind(deps.services.get());
+    deps.services.insert(capabilities.clone());
     families.push(crate::agent_tools::family(
         Arc::clone(&deps.pool),
         broker,
         deps.services.get::<gobby_terminals::WorkspaceRead>(),
+        deps.services,
+        deps.services.get::<crate::agent_spawn::SpawnSlot>(),
+        capabilities,
         #[cfg(unix)]
         deps.worker_ops.clone(),
     ));
+    if coordination_wait::NATIVE_CUT {
+        families.push(coordination_wait::candidate_family(Arc::clone(&deps.pool)));
+    }
     families.push(Box::new(gobby_comms::mcp::CommsTools::new(Arc::clone(
         &deps.pool,
     ))));
@@ -214,17 +289,86 @@ fn production_families_with_broker(
         Arc::clone(&deps.pool),
         deps.services,
     ));
+    families.push(Box::new(super::results::ResultsTools(Arc::clone(
+        &deps.pool,
+    ))));
+    let ai_services = ToolAiServices::default();
+    #[cfg(unix)]
+    if let Some(resolver) = deps.services.get::<Arc<dyn MergeResolver>>() {
+        let _ = ai_services.resolver.set(Arc::clone(resolver.as_ref()));
+    }
+    if let Some(state) = deps.services.get::<Arc<AiState>>() {
+        ai_services.bind(state.as_ref());
+    }
+    families.push(gobby_obs::metrics_tools::family_with_capacity_slot(
+        Arc::clone(&deps.pool),
+        Arc::clone(&ai_services.capacity),
+    ));
     if let Some(ops) = deps.services.get::<gobby_terminals::WorkspaceOps>() {
         families.push(Box::new(gobby_terminals::WorkspaceMcp::new(Some(ops))));
     }
-    // Dormant: the front door's Memory family binds no records until its activation.
+    #[cfg(unix)]
+    families.push(merge_family(deps, Arc::clone(&ai_services.resolver)));
+    deps.services.insert(ai_services);
+    let memory = deps
+        .services
+        .get::<ServeMemory>()
+        .map_or(&gobby_memory::MEMORY, |binding| binding.0);
     families.push(Box::new(
-        super::in_process::review_learning::ReviewLearningFamily::new(&gobby_memory::MEMORY),
+        super::in_process::review_learning::ReviewLearningFamily::new(memory),
     ));
     families.push(Box::new(super::in_process::memory::MemoryToolsFamily::new(
-        &gobby_memory::MEMORY,
+        memory,
+    )));
+    #[cfg(unix)]
+    families.push(Box::new(crate::plans_registry::PlansTools(Arc::clone(
+        &deps.pool,
+    ))));
+    families.push(Box::new(crate::feedback_tools::FeedbackTools::new(
+        gobby_obs::feedback::FeedbackReviewService::new(Arc::clone(&deps.pool), Default::default()),
     )));
     families
+}
+
+#[cfg(unix)]
+fn merge_family(
+    deps: &ServeDeps<'_>,
+    resolver: Arc<OnceLock<Arc<dyn MergeResolver>>>,
+) -> Box<dyn ToolFamily> {
+    let machine = deps
+        .services
+        .get::<TemplatesHome>()
+        .and_then(|home| gobby_core::machine::read_machine_id_from_home(&home.0).ok())
+        .and_then(|id| id.parse().ok());
+    Box::new(MergeFamily::with_resolver_slot(
+        Arc::clone(&deps.pool),
+        machine,
+        resolver,
+    ))
+}
+
+#[cfg(unix)]
+struct MergeModel(gobby_ai::llm::TextGenerationService);
+
+#[cfg(unix)]
+impl MergeResolver for MergeModel {
+    fn resolve(&self, prompt: String) -> gobby_core::route_family::BoxFut<'_, Option<String>> {
+        Box::pin(async move {
+            self.0
+                .generate_feature_result(
+                    "merge_resolution",
+                    gobby_ai::llm::TextGenerationRequest {
+                        prompt,
+                        caller: Some("merge_resolve".into()),
+                        total_timeout_seconds: Some(90.0),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .ok()
+                .map(|result| result.text)
+        })
+    }
 }
 
 /// The Sessions terminal owner over the served home, announcing through the served terminal
@@ -268,9 +412,16 @@ pub fn production_registry(deps: &mut ServeDeps<'_>) -> Result<ToolRegistry, Reg
 pub(crate) fn registry_with_broker(
     deps: &mut ServeDeps<'_>,
     broker: crate::websocket::broker::BroadcastBroker,
+    task_writes: Vec<Fragment>,
+    close_and_landing: Vec<Fragment>,
 ) -> Result<ToolRegistry, RegistryError> {
     deps.services.insert(NativeToolsSlot::default());
-    ToolRegistry::new(production_families_with_broker(deps, Some(broker)))
+    ToolRegistry::new(production_families_with_broker(
+        deps,
+        Some(broker),
+        task_writes,
+        close_and_landing,
+    ))
 }
 
 #[cfg(all(test, unix))]

@@ -3,12 +3,16 @@
 use super::{
     ActiveChannel, ActiveChannels, AdapterError, Arc, BindingComms, BindingSession, BoxFut,
     ChannelConfig, ChannelConfigWriter, ChannelRuntime, FallbackComms, FallbackSession, Map, Mutex,
-    Path, PathBuf, Pool, Row, RuntimeView, SendError, StoreError, TELEGRAM_AGENT_TARGETS, Uuid,
-    Value, open_transcript, send,
+    NativeSend, Outgoing, Path, PathBuf, Pool, Row, RuntimeView, SendError, StoreError,
+    TELEGRAM_AGENT_TARGETS, Uuid, Value, open_transcript,
 };
+use gobby_comms::inbound::OperatorSessions;
 use gobby_comms::store;
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_sessions::variables::effective_agent_role;
 use gobby_templates::{DefinitionUnread, enabled_definition};
+
+use crate::comms_activation::native_actions::is_terminal_session;
 
 tokio::task_local! {
     /// The channel selection an agent-menu press was admitted against. A target write made
@@ -21,6 +25,7 @@ pub(super) struct OperatorStore {
     pub(super) pool: Arc<Pool>,
     pub(super) machine: Uuid,
     pub(super) view: Arc<RuntimeView>,
+    pub(super) sender: NativeSend,
     pub(super) roots: Arc<[PathBuf]>,
     pub(super) writes: Arc<Mutex<()>>,
 }
@@ -48,7 +53,7 @@ impl ChannelConfigWriter for OperatorStore {
     fn update(&self, id: Uuid, values: Map<String, Value>) -> BoxFut<'_, Result<(), AdapterError>> {
         let store = self.clone();
         Box::pin(async move {
-            tokio::spawn(async move {
+            tokio::spawn(FenceCapture::carry(async move {
                 let _write = store.writes.lock().await;
                 let selected = store.select(id).ok_or(StoreError::Insert)?;
                 store
@@ -69,7 +74,7 @@ impl ChannelConfigWriter for OperatorStore {
                     .await?;
                 store.mirror(&selected, &values);
                 Ok::<(), StoreError>(())
-            })
+            }))
             .await
             .ok()
             .and_then(Result::ok)
@@ -142,52 +147,43 @@ impl BindingComms for OperatorStore {
         id: Uuid,
         conversation: &'a str,
         session: Option<Uuid>,
+        retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let store = self.clone();
             let conversation = conversation.to_owned();
+            let retire_sessions = retire_sessions.to_vec();
             let admitted = ADMITTED.try_with(ActiveChannel::clone).ok();
-            tokio::spawn(async move {
+            tokio::spawn(FenceCapture::carry(async move {
                 let _write = store.writes.lock().await;
                 let selected = store.select(id).ok_or(StoreError::Insert)?;
                 // A reconnect since the press's admission refuses it before anything is written.
-                if admitted.is_some_and(|admitted| !Arc::ptr_eq(&admitted.adapter, &selected.adapter)) {
+                if admitted
+                    .is_some_and(|admitted| !Arc::ptr_eq(&admitted.adapter, &selected.adapter))
+                {
                     return Err(StoreError::Insert);
                 }
-                let target = session.map(|id| id.to_string());
-                let targets = store.pool.transaction(None, async |tx| {
-                    let row = tx.query_opt(
-                    "UPDATE comms_channels SET config_json = jsonb_set(config_json, '{telegram_agent_targets}',
-                        CASE WHEN $3::text IS NULL THEN COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) - $2::text
-                        ELSE COALESCE(config_json->'telegram_agent_targets', '{}'::jsonb) || jsonb_build_object($2::text, $3::text) END)
-                     WHERE id = $1 AND enabled AND channel_type = 'telegram'
-                     RETURNING config_json->'telegram_agent_targets'",
-                    &[&id, &conversation, &target],
-                    ).await?.ok_or(StoreError::Insert)?;
-                    Ok::<_, StoreError>(row.try_get(0)?)
-                }).await?;
-                store.mirror(&selected, &Map::from_iter([(TELEGRAM_AGENT_TARGETS.into(), targets)]));
+                let targets = store::set_telegram_agent_target(
+                    &store.pool,
+                    id,
+                    &conversation,
+                    session,
+                    &retire_sessions,
+                )
+                .await?;
+                store.mirror(
+                    &selected,
+                    &Map::from_iter([(TELEGRAM_AGENT_TARGETS.into(), targets)]),
+                );
                 Ok(())
-            }).await.map_err(|_| StoreError::Insert)?
+            }))
+            .await
+            .map_err(|_| StoreError::Insert)?
         })
     }
 
     fn cancel_transcript_messages(&self, session: Uuid) -> BoxFut<'_, Result<(), StoreError>> {
-        Box::pin(async move {
-            self.pool
-                .transaction(None, async |tx| {
-                    tx.execute(
-                        "UPDATE comms_messages SET status = 'cancelled',
-                   error = 'Transcript attachment changed before delivery'
-                 WHERE session_id = $1 AND metadata_json ? 'transcript_message_id'
-                   AND status IN ('pending', 'failed')",
-                        &[&session],
-                    )
-                    .await?;
-                    Ok(())
-                })
-                .await
-        })
+        Box::pin(store::cancel_transcript_messages(&self.pool, session))
     }
 
     fn transcript_offset<'a>(&'a self, path: &'a str) -> BoxFut<'a, u64> {
@@ -203,8 +199,10 @@ impl BindingComms for OperatorStore {
         })
     }
 
-    /// A commit task keeps the press's admitted selection, which a bare spawn would drop.
+    /// A commit task keeps the press's admitted selection and the lease its caller was admitted
+    /// under, both of which a bare spawn would drop.
     fn spawn_commit(&self, commit: BoxFut<'static, ()>) -> tokio::task::JoinHandle<()> {
+        let commit = FenceCapture::carry(commit);
         match ADMITTED.try_with(ActiveChannel::clone) {
             Ok(admitted) => tokio::spawn(ADMITTED.scope(admitted, commit)),
             Err(_) => tokio::spawn(commit),
@@ -250,11 +248,7 @@ impl ProjectSessions<'_> {
     ) -> Result<bool, StoreError> {
         if !LIVE.contains(&row.status.as_str())
             || row.project_id != Some(self.project)
-            || row.session_type.as_deref() == Some("web_chat")
-            || matches!(
-                row.source.as_str(),
-                "comms" | "web-chat" | "web_chat" | "system"
-            )
+            || !is_terminal_session(&row.source, row.session_type.as_deref())
         {
             return Ok(false);
         }
@@ -274,6 +268,19 @@ impl ProjectSessions<'_> {
             Err(DefinitionUnread::Invalid) => Ok(false),
             Err(DefinitionUnread::Failed) => Err(StoreError::Insert),
         }
+    }
+}
+
+impl OperatorSessions for ProjectSessions<'_> {
+    fn live_project_sessions(
+        &self,
+        project_id: Uuid,
+        limit: usize,
+    ) -> BoxFut<'_, Result<Vec<FallbackSession>, StoreError>> {
+        if project_id != self.project {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+        self.live_sessions(limit)
     }
 }
 
@@ -377,9 +384,11 @@ impl FallbackComms for ProjectSessions<'_> {
                 .active_channel(name)
                 .filter(|entry| super::operator_project(&entry.config) == Some(self.project))
                 .ok_or(SendError::Unavailable)?;
-            send(&entry, content, metadata)
-                .await
-                .map_err(|_| SendError::Unavailable)
+            let outgoing = Outgoing::text(content, None, metadata, None);
+            match self.store.sender.deliver(entry, outgoing).await {
+                Ok(message) if message.status == "sent" => Ok(()),
+                Ok(_) | Err(_) => Err(SendError::Unavailable),
+            }
         })
     }
 }

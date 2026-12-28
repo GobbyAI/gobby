@@ -25,7 +25,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -34,6 +34,7 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 use super::{BoundDispatch, NativeDispatch, bind_daemon_owned, bind_verified_dispatch};
+use crate::front_door::admission::agent::AuthorityUnavailable;
 use crate::front_door::admission::browser::{
     BrowserTestingOwner, BrowserTestingRegistry, CapabilityLiveness,
 };
@@ -1132,8 +1133,11 @@ async fn dispatch_matches_all_five_callers_and_refuses_absence() {
 struct AlwaysLive;
 
 impl CapabilityLiveness for AlwaysLive {
-    fn is_live<'a>(&'a self, _claims: &'a AgentClaims) -> BoxFut<'a, bool> {
-        Box::pin(async { true })
+    fn try_is_live<'a>(
+        &'a self,
+        _claims: &'a AgentClaims,
+    ) -> BoxFut<'a, Result<bool, AuthorityUnavailable>> {
+        Box::pin(async { Ok(true) })
     }
 }
 
@@ -1426,20 +1430,11 @@ struct Hub {
 }
 
 impl Hub {
-    /// The hub, or `None` when `DATABASE_URL` is unset.
-    #[allow(
-        clippy::print_stderr,
-        reason = "isolated database tests report when DATABASE_URL is unset"
-    )]
+    /// The hub. Always `Some`: a missing or refused hub panics.
     async fn open() -> Option<Self> {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => {
-                eprintln!("skipped: DATABASE_URL is not set");
-                return None;
-            }
-            Err(error) => panic!("DATABASE_URL must name the isolated test hub: {error}"),
-        };
+        let url = database_url_for_tests().unwrap_or_else(|error| {
+            panic!("DATABASE_URL must name the isolated test hub: {error}")
+        });
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("the test hub guard admits the URL");
         let run = tokio::task::spawn_blocking(move || {

@@ -77,10 +77,47 @@ pub async fn serve(services: Option<&ProjectServices>, request: Request<Body>) -
         Ok(read) => read,
         Err(error) => return refusal(error),
     };
-    match decide(authority.as_ref(), &question, op).await {
-        Ok(decision) => json_reply(&node, &question.project_id, decision),
-        Err(error) => refusal(error),
-    }
+    let decision = match decide(authority.as_ref(), &question, op).await {
+        Ok(decision) => decision,
+        Err(error) => return refusal(error),
+    };
+    let checkout = if matches!(&decision, Decision::Admitted { .. })
+        && crate::node_admission::checkout_read(op.path).is_some()
+    {
+        match checkout_binding(services, &question.project_id, &node).await {
+            Ok(checkout) => checkout,
+            Err(error) => return refusal(error),
+        }
+    } else {
+        None
+    };
+    json_reply(&node, &question.project_id, decision, checkout)
+}
+
+async fn checkout_binding(
+    services: Option<&ProjectServices>,
+    project: &str,
+    machine: &str,
+) -> Result<Option<gobby_core::admission::NodeCheckoutBinding>, Refusal> {
+    let Some(pool) = services.and_then(ProjectServices::serve_pool) else {
+        return Ok(None);
+    };
+    let (project, machine) = (
+        uuid::Uuid::parse_str(project),
+        uuid::Uuid::parse_str(machine),
+    );
+    let (Ok(project), Ok(machine)) = (project, machine) else {
+        return Ok(None);
+    };
+    let root = crate::checkout_files::registered(pool, project, Some(machine), true)
+        .await
+        .map_err(|_| unavailable())?
+        .flatten();
+    Ok(
+        root.map(|root_path| gobby_core::admission::NodeCheckoutBinding {
+            root_path: root_path.into(),
+        }),
+    )
 }
 
 /// Reads the question from the body: at most the cap, a JSON object with exactly the
@@ -196,8 +233,13 @@ async fn project_live(
 }
 
 /// The hub's reply for a decision, naming the node's own machine.
-fn json_reply(node: &str, project_id: &str, decision: Decision) -> Response<Body> {
-    let body = match decision {
+fn json_reply(
+    node: &str,
+    project_id: &str,
+    decision: Decision,
+    checkout: Option<gobby_core::admission::NodeCheckoutBinding>,
+) -> Response<Body> {
+    let mut body = match decision {
         Decision::Refused => json!({"admitted": false, "machine_id": node}),
         Decision::Admitted {
             class,
@@ -212,6 +254,9 @@ fn json_reply(node: &str, project_id: &str, decision: Decision) -> Response<Body
             "machine_id": node,
         }),
     };
+    if let Some(checkout) = checkout {
+        body["checkout"] = json!(checkout);
+    }
     let mut response = Response::new(Body::from(body.to_string()));
     response
         .headers_mut()

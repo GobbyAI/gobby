@@ -9,6 +9,7 @@ use gobby_core::recovery_step::{RecoverySlot, StepOutput};
 use gobby_core::route_family::RouteFamily;
 use gobby_cron::family::ManualService;
 use gobby_cron::protection::ProtectedService;
+use gobby_cron::scheduler::RecoveryReport;
 use serde_json::json;
 
 use super::{OrderState, Ran, RecoveryDriver, WRONG_OUTPUT, undecodable};
@@ -79,6 +80,33 @@ impl RecoveryDriver {
             .clone()
     }
 
+    fn native_cron_selected(&self) -> bool {
+        matches!(self.owner_for(RecoverySlot::CronScheduler), OwnerSelection::Native(family)
+            if family == RouteFamily::<()>::name(&gobby_cron::family::CRON))
+    }
+
+    pub(super) fn selected_native_cron_lease(&self) -> Option<Arc<CronLease>> {
+        self.native_cron_selected()
+            .then(|| self.cron_lease())
+            .flatten()
+    }
+
+    pub(super) fn record_bound_cron(&self, order: &OrderState, report: RecoveryReport) {
+        self.record_cron_held(
+            order,
+            RecoverySlot::CronScheduler,
+            report.held.into_iter().map(|held| HeldRun {
+                cron_run_id: held.run_id.to_string(),
+                reason: held.reason,
+                candidates: held
+                    .candidates
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect(),
+            }),
+        );
+    }
+
     fn record_cron_held(
         &self,
         order: &OrderState,
@@ -101,7 +129,7 @@ impl RecoveryDriver {
 
     /// Why the cron slot is withheld in this order: an incomplete barrier, or an agent run
     /// reconciliation that did not succeed in this spawn. `None` when the op may run.
-    fn cron_withheld(&self, order: &OrderState) -> Option<&'static str> {
+    pub(super) fn cron_withheld(&self, order: &OrderState) -> Option<&'static str> {
         if !order.barrier_complete() {
             return Some("the hook replay barrier is incomplete");
         }
@@ -135,7 +163,7 @@ impl RecoveryDriver {
             return Ok(());
         }
         let owner = self.owner_for(slot);
-        let native_cron = matches!(owner, OwnerSelection::Native(family) if family == RouteFamily::<()>::name(&gobby_cron::family::CRON));
+        let native_cron = self.native_cron_selected();
         if (matches!(owner, OwnerSelection::Legacy) || native_cron)
             && let Some(lease) = self.cron_lease()
         {
@@ -148,19 +176,7 @@ impl RecoveryDriver {
             }
             match lease.recover().await {
                 Ok(report) => {
-                    self.record_cron_held(
-                        order,
-                        slot,
-                        report.held.into_iter().map(|held| HeldRun {
-                            cron_run_id: held.run_id.to_string(),
-                            reason: held.reason,
-                            candidates: held
-                                .candidates
-                                .into_iter()
-                                .map(|id| id.to_string())
-                                .collect(),
-                        }),
-                    );
+                    self.record_bound_cron(order, report);
                     if native_cron {
                         session.record_owner_skip(OwnerKey::Recovery(slot));
                     }
@@ -168,6 +184,10 @@ impl RecoveryDriver {
                 }
                 Err(error) => self.fail(order, slot, &error.to_string()),
             }
+            return Ok(());
+        }
+        if native_cron {
+            self.fail(order, slot, "native_cron_binding_unavailable");
             return Ok(());
         }
         let entry = SlotSpec {

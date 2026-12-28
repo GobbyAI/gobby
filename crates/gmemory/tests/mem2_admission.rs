@@ -52,6 +52,7 @@ use tower::ServiceExt;
 
 const PROJECT: &str = "00000000-0000-4000-8000-0000000000a1";
 const FOREIGN_PROJECT: &str = "00000000-0000-4000-8000-0000000000b1";
+const INVALIDATE: &str = "/api/memories/invalidate";
 const REBUILD: &str = "/api/memories/graph/rebuild";
 const REBUILD_STATUS: &str = "/api/memories/graph/rebuild/status";
 const OWN_MEMORY: &str = "00000000-0000-4000-8000-000000000001";
@@ -131,8 +132,9 @@ fn context_with(
     pool: Arc<Pool>,
     settings: Value,
     revision: i64,
-    extensions: Extensions,
+    mut extensions: Extensions,
 ) -> FamilyContext {
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let (config_publisher, config) = config_channel(ConfigEpoch {
         revision,
         active_values: Arc::new(settings.as_object().expect("fixture settings").clone()),
@@ -169,9 +171,7 @@ struct GraphFixture {
 
 impl GraphFixture {
     fn seed(db: &RunDatabase) -> Self {
-        let isolated = isolated_falkor()
-            .expect("verify isolated graph endpoint")
-            .expect("configure isolated graph credential");
+        let isolated = isolated_falkor().expect("verify isolated graph endpoint");
         let config = FalkorConfig {
             host: isolated.host,
             port: isolated.port,
@@ -273,6 +273,78 @@ async fn answer(response: Response) -> (StatusCode, Value) {
     )
 }
 
+#[test]
+fn native_serve_claims_only_post_for_invalidate() {
+    let native = MemoryFamily::serve_records(true);
+    let proxy = MemoryFamily::serve_records(false);
+    let native: &dyn RouteFamily<()> = &native;
+    let proxy: &dyn RouteFamily<()> = &proxy;
+    let (get, _) = Request::get(INVALIDATE).body(()).unwrap().into_parts();
+    let (post, _) = Request::post(INVALIDATE).body(()).unwrap().into_parts();
+
+    assert!(!native.claims(&get));
+    assert!(!proxy.claims(&post));
+    assert!(
+        native.claims(&post),
+        "Native serve must own POST invalidate before readiness"
+    );
+}
+
+#[tokio::test]
+async fn native_serve_invalidate_checks_operator_before_readiness() {
+    let family = MemoryFamily::serve_records(true);
+    let family: &dyn RouteFamily<()> = &family;
+    let router = family.router();
+    let path = format!("{INVALIDATE}?project_id={PROJECT}&project_id={FOREIGN_PROJECT}");
+    for (label, caller, expected_status, expected_code) in [
+        (
+            "anonymous",
+            Admission::Unauthenticated,
+            StatusCode::UNAUTHORIZED,
+            "missing_auth",
+        ),
+        (
+            "agent",
+            agent_caller(),
+            StatusCode::UNAUTHORIZED,
+            "route_not_permitted",
+        ),
+        (
+            "confined browser",
+            confined_browser(),
+            StatusCode::FORBIDDEN,
+            "browser_authority_refused",
+        ),
+        (
+            "break-glass operator",
+            Admission::Admitted(Caller::BreakGlass),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory_unavailable",
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(&path)
+                    .extension(caller)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status, "{label} status");
+        let (_, body) = answer(response).await;
+        assert_eq!(body["code"], expected_code, "{label} response code");
+        if expected_status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(
+                body,
+                json!({"code": "memory_unavailable", "detail": "Memory service unavailable"}),
+                "{label} response body"
+            );
+        }
+    }
+}
+
 async fn retained_job(router: &Router, job_id: &str) -> Value {
     let path = format!("{REBUILD_STATUS}?job_id={job_id}");
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -320,10 +392,7 @@ fn assert_relayed(path: &str) {
     }
 }
 
-/// A managed browser reads the graph and the rebuild status as the operator does for the
-/// same request, as Python serves it: native code confines no browser to its project, and
-/// the door has already refused a selector naming another project. Classes Python refuses
-/// a read get admit_read's answer before any graph or job state is read.
+/// Graph reads that use selectors and rebuild status for a managed browser.
 mod managed_browser_reads_as_python {
     use super::*;
 
@@ -424,23 +493,46 @@ mod managed_browser_reads_as_python {
     }
 
     #[tokio::test]
-    async fn graph_without_selector_reads_every_project() {
+    async fn graph_without_selector_defaults_to_the_browser_project() {
         let fixture = fixture().await;
-        let graph = as_operator(&fixture.router, GRAPH).await;
+        let operator = get(
+            &fixture.router,
+            GRAPH,
+            Admission::Admitted(Caller::BreakGlass),
+        )
+        .await;
+        assert_eq!(operator.0, StatusCode::OK);
         assert!(
-            keys(&graph["memories"], "id").contains(&FOREIGN_MEMORY.to_owned()),
-            "/graph with no selector reads every project: {graph}"
+            keys(&operator.1["memories"], "id").contains(&FOREIGN_MEMORY.to_owned()),
+            "the operator still reads every project: {}",
+            operator.1
+        );
+        let scoped = as_operator(&fixture.router, &format!("{GRAPH}?project_id={PROJECT}")).await;
+        assert_eq!(
+            get(&fixture.router, GRAPH, confined_browser()).await,
+            (StatusCode::OK, scoped),
         );
     }
 
     #[tokio::test]
-    async fn counts_without_selector_are_unfiltered() {
+    async fn counts_without_selector_defaults_to_the_browser_project() {
         let fixture = fixture().await;
-        let counts = as_operator(&fixture.router, COUNTS).await;
+        let (status, counts) = get(
+            &fixture.router,
+            COUNTS,
+            Admission::Admitted(Caller::BreakGlass),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(counts["total_nodes"], 8, "every node is counted: {counts}");
         assert_eq!(
             counts["relationships"], 7,
             "every edge is counted: {counts}"
+        );
+        let scoped = as_operator(&fixture.router, &format!("{COUNTS}?project_id={PROJECT}")).await;
+        assert_eq!(
+            get(&fixture.router, COUNTS, confined_browser()).await,
+            (StatusCode::OK, scoped),
         );
     }
 
@@ -612,20 +704,24 @@ mod managed_browser_reads_as_python {
         );
     }
 
-    /// The memory browser scope serves a managed browser the five reads with its selectors,
-    /// as Python does, and names no graph write. The door consults it on a claimed request
-    /// only, so this is where the scope is pinned while the graph routes stay relayed.
+    /// The browser scope distinguishes selector-based reads from the stored rebuild job.
     #[test]
     fn browser_scope_serves_the_graph_reads() {
         let family: &dyn RouteFamily<()> = &gobby_memory::MEMORY;
         let scope = family.browser_scope().expect("the memory browser scope");
-        for path in [GRAPH, COUNTS, ENTITIES, NEIGHBORS, REBUILD_STATUS] {
+        for path in [GRAPH, COUNTS, ENTITIES, NEIGHBORS] {
             assert_eq!(
                 scope.object_scope(&Method::GET, path),
                 Some(ObjectScope::ProjectSelector),
                 "GET {path}"
             );
         }
+        assert_eq!(
+            scope.object_scope(&Method::GET, REBUILD_STATUS),
+            Some(ObjectScope::Object {
+                kind: "memory_graph_rebuild"
+            }),
+        );
         for path in [REBUILD, "/api/memories/graph/clear"] {
             assert_eq!(scope.object_scope(&Method::POST, path), None, "POST {path}");
         }
@@ -655,11 +751,14 @@ mod managed_browser_reads_as_python {
     }
 
     #[tokio::test]
-    async fn status_reads_any_job_as_operator() {
+    async fn status_confines_jobs_to_the_browser_project() {
         assert_relayed(REBUILD_STATUS);
         let fixture = fixture().await;
         seed_rebuild_prompts(&fixture.context).await;
         let router = maintenance_fixture(&fixture.context);
+        let idle = get(&router, REBUILD_STATUS, confined_browser()).await;
+        assert_eq!(idle.0, StatusCode::OK);
+        assert_eq!(idle.1["status"], "idle");
         let connection = fixture
             .context
             .serve_pool()
@@ -670,7 +769,7 @@ mod managed_browser_reads_as_python {
         // Every answer is collected first, each lock released and each job drained, so one
         // mismatch cannot hide the rest of the matrix.
         let mut reads = Vec::new();
-        for selector in [Some(FOREIGN_PROJECT), None] {
+        for selector in [Some(PROJECT), Some(FOREIGN_PROJECT), None] {
             connection
                 .batch_execute(LOCK)
                 .await
@@ -701,6 +800,8 @@ mod managed_browser_reads_as_python {
                 state,
                 operator,
                 browser,
+                own_project,
+                explicit,
             } = read;
             match state {
                 Some(state) => {
@@ -710,10 +811,17 @@ mod managed_browser_reads_as_python {
                 }
                 None => assert_eq!(operator.0, StatusCode::NOT_FOUND, "{label}: {}", operator.1),
             }
-            assert_eq!(
-                browser, operator,
-                "the browser reads {label} as the operator"
-            );
+            let expected = if state.is_none() || own_project {
+                operator
+            } else if explicit {
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"detail": format!("Rebuild job not found: {id}")}),
+                )
+            } else {
+                idle.clone()
+            };
+            assert_eq!(browser, expected, "confined browser: {label}");
         }
     }
 
@@ -725,6 +833,8 @@ mod managed_browser_reads_as_python {
         state: Option<&'static str>,
         operator: (StatusCode, Value),
         browser: (StatusCode, Value),
+        own_project: bool,
+        explicit: bool,
     }
 
     async fn status_read(
@@ -740,6 +850,8 @@ mod managed_browser_reads_as_python {
             state,
             operator: get(router, path, Admission::Admitted(Caller::BreakGlass)).await,
             browser: get(router, path, confined_browser()).await,
+            own_project: selector == Some(PROJECT),
+            explicit: path != REBUILD_STATUS,
         }
     }
 
@@ -958,7 +1070,6 @@ mod internal_errors_are_safe_and_waived {
     const FIXTURE_PASSWORD: &str = "mem2-test-only";
     const REINDEX: &str = "/api/memories/embeddings/reindex";
     const RECONCILE: &str = "/api/memories/reconcile";
-    const INVALIDATE: &str = "/api/memories/invalidate";
 
     enum ReadSource {
         Memories,
@@ -1505,16 +1616,9 @@ mod internal_errors_are_safe_and_waived {
 
     #[tokio::test]
     async fn s4_mcp_graph_search() {
-        let case_name = "mcp_graph_search";
-        let case = waiver(case_name);
+        const SENTINEL: &str = "S4_MCP_GRAPH_SEARCH";
         let db = database().await;
-        let mut graph = FailingGraph::start(
-            case["sentinel"]
-                .as_str()
-                .expect("injected error text")
-                .to_owned(),
-        )
-        .await;
+        let mut graph = FailingGraph::start(SENTINEL.to_owned()).await;
         let context = context(&db, graph.settings.clone());
         let body = read_tool_fixture(
             &context,
@@ -1528,7 +1632,8 @@ mod internal_errors_are_safe_and_waived {
             graph.faults.try_recv().is_ok(),
             "graph search reaches the injected error"
         );
-        assert_eq!(check_public_error(case_name, &case, 200, &body), Ok(()));
+        assert!(!body.to_string().contains(SENTINEL));
+        assert_eq!(body, json!({"success": true, "results": []}));
     }
 
     #[tokio::test]

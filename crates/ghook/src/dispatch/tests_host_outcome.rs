@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
@@ -75,12 +75,17 @@ fn refused_dispatch(source: &str) -> usize {
             }
         }
     };
+    // The listener polls, but accepted sockets may inherit its nonblocking mode.
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let mut request = [0; 4096];
-    let request_len = stream.read(&mut request).unwrap();
-    assert!(request[..request_len].starts_with(b"POST /api/hooks/execute "));
+    const REQUEST_PREFIX: &[u8] = b"POST /api/hooks/execute ";
+    let mut request_prefix = [0; REQUEST_PREFIX.len()];
+    BufReader::new(&mut stream)
+        .read_exact(&mut request_prefix)
+        .unwrap();
+    assert_eq!(&request_prefix, REQUEST_PREFIX);
     let body = r#"{"status":"unavailable","backend":{"state":"starting","admission":{"state":"pending"}}}"#;
     write!(
         stream,

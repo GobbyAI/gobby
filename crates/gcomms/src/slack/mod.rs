@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use crate::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
-    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, SecretLookup,
+    InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, RateLimitReporter,
+    RateLimitSink, SecretLookup,
 };
 use crate::message_chunks::chunk_message;
 use crate::model::ChannelConfig;
@@ -37,6 +38,7 @@ pub struct SlackAdapter {
     api_root: String,
     upload_origin: UploadOrigin,
     connection: Mutex<Connection>,
+    rate_limit: RateLimitReporter,
 }
 
 impl SlackAdapter {
@@ -46,6 +48,7 @@ impl SlackAdapter {
             api_root: API_ROOT.into(),
             upload_origin: UploadOrigin::Slack,
             connection: Mutex::default(),
+            rate_limit: RateLimitReporter::default(),
         }
     }
 
@@ -64,6 +67,7 @@ impl SlackAdapter {
             api_root: api.to_string(),
             upload_origin,
             connection: Mutex::default(),
+            rate_limit: RateLimitReporter::default(),
         })
     }
 
@@ -162,6 +166,7 @@ impl SlackAdapter {
                 .unwrap_or_else(|| json!("Message from Gobby"));
             return post_message(
                 &client,
+                &self.rate_limit,
                 json!({"channel": destination, "blocks": blocks, "text": fallback}),
                 thread(message),
             )
@@ -176,7 +181,7 @@ impl SlackAdapter {
                     "text": {"type": "mrkdwn", "text": chunk},
                 }]);
             }
-            last = post_message(&client, payload, thread(message)).await?;
+            last = post_message(&client, &self.rate_limit, payload, thread(message)).await?;
         }
         Ok(last)
     }
@@ -189,6 +194,10 @@ impl Default for SlackAdapter {
 }
 
 impl ChannelAdapter for SlackAdapter {
+    fn bind_rate_limit(&self, sink: RateLimitSink) {
+        self.rate_limit.bind(sink);
+    }
+
     fn supports_webhooks(&self) -> bool {
         true
     }
@@ -243,7 +252,15 @@ impl ChannelAdapter for SlackAdapter {
     ) -> AdapterCall<'a, Option<String>> {
         Box::pin(async {
             let client = self.client()?;
-            upload::send(&client, &self.upload_origin, message, attachment, bytes).await
+            upload::send(
+                &client,
+                &self.rate_limit,
+                &self.upload_origin,
+                message,
+                attachment,
+                bytes,
+            )
+            .await
         })
     }
 
@@ -294,6 +311,7 @@ fn parse_blocks(content: &str) -> Result<Vec<Value>, AdapterError> {
 
 async fn post_message(
     client: &PlatformHttp,
+    rate_limit: &RateLimitReporter,
     mut payload: Value,
     thread: Option<&str>,
 ) -> Result<Option<String>, AdapterError> {
@@ -301,9 +319,12 @@ async fn post_message(
         payload["thread_ts"] = json!(thread);
     }
     let data = client
-        .send(Method::POST, "chat.postMessage", &|_| {}, |request| {
-            request.json(&payload)
-        })
+        .send(
+            Method::POST,
+            "chat.postMessage",
+            &|wait| rate_limit.report(wait),
+            |request| request.json(&payload),
+        )
         .await?
         .json(PLATFORM)?;
     if data.get("ok").and_then(Value::as_bool) != Some(true) {

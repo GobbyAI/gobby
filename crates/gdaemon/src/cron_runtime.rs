@@ -1,5 +1,10 @@
 mod actions;
 mod binding;
+mod production;
+pub use production::NativeCronHandlers;
+pub(crate) use production::{
+    bind_production, check_output_schema, install_output_files, scheduler_cut,
+};
 
 #[cfg(test)]
 #[allow(dead_code)]
@@ -11,9 +16,9 @@ use std::future::Future;
 use chrono::{DateTime, Utc};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::domain_error::DomainError;
+use gobby_core::postgres_pool::Pool;
 use gobby_cron::admission::ManualAdmission;
 use gobby_cron::scheduler::{ClaimedRun, RecoveryReport, RunOutcome, Scheduler, SchedulerConfig};
-use tokio_postgres::Client;
 use uuid::Uuid;
 
 use crate::lifecycle::worker_handshake::RunnerMode;
@@ -75,7 +80,7 @@ impl CronRuntime {
 
     pub async fn recover(
         &mut self,
-        db: &mut Client,
+        db: &Pool,
         now: DateTime<Utc>,
     ) -> Result<RecoveryReport, DomainError> {
         self.scheduler.reconcile(db, now).await
@@ -83,7 +88,7 @@ impl CronRuntime {
 
     pub async fn tick(
         &mut self,
-        db: &mut Client,
+        db: &Pool,
         config: &SchedulerConfig,
         now: DateTime<Utc>,
     ) -> Result<Vec<ClaimedRun>, DomainError> {
@@ -92,7 +97,7 @@ impl CronRuntime {
 
     pub async fn manual(
         &mut self,
-        db: &mut Client,
+        db: &Pool,
         project_id: Uuid,
         job_id: Uuid,
         config: &SchedulerConfig,
@@ -105,7 +110,7 @@ impl CronRuntime {
 
     pub async fn finish<E>(
         &mut self,
-        db: &mut Client,
+        db: &Pool,
         run_id: Uuid,
         outcome: RunOutcome,
         now: DateTime<Utc>,

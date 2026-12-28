@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from functools import wraps
 from importlib.util import resolve_name
 from pathlib import Path
@@ -22,6 +22,10 @@ from typing import Any, TextIO
 from unittest.mock import patch
 
 import psutil
+
+SESSION_EXPIRY_STAGE = "first session-expire pass"
+OBSERVE_SESSION_EXPIRY = "--observe-session-expire"
+StageRecord = Callable[[str, str, float | None, int | None], None]
 
 
 @contextmanager
@@ -66,7 +70,9 @@ _MODULE_PROGRESS_INTERVAL_SECONDS = 1.0
 
 
 @contextmanager
-def stage_timings(stream: TextIO) -> Iterator[Callable[[str], AbstractContextManager[None]]]:
+def stage_timings(
+    stream: TextIO,
+) -> Iterator[tuple[Callable[[str], AbstractContextManager[None]], StageRecord]]:
     started_at = time.monotonic()
     lock = threading.Lock()
 
@@ -113,7 +119,7 @@ def stage_timings(stream: TextIO) -> Iterator[Callable[[str], AbstractContextMan
     watcher = threading.Thread(target=watch_module_growth, name="startup-module-watch", daemon=True)
     watcher.start()
     try:
-        yield stage
+        yield stage, record
     finally:
         stop.set()
         watcher.join(timeout=1)
@@ -215,12 +221,55 @@ def instrument_startup(
         yield
 
 
+@contextmanager
+def observe_first_session_expiry(record: StageRecord) -> Iterator[None]:
+    """Record the first expiry pass across its worker segments."""
+    from gobby.worker.periodic.runtime import AttemptRunner, _Group
+
+    original = AttemptRunner._run
+    started_at: float | None = None
+    failed = False
+    ended = False
+
+    @wraps(original)
+    async def observe(
+        runner: AttemptRunner, state: _Group, segment: int, *args: Any, **kwargs: Any
+    ) -> None:
+        nonlocal started_at, failed, ended
+        if ended or state.definition.name != "session-expire" or state.seq != 1:
+            await original(runner, state, segment, *args, **kwargs)
+            return
+        if started_at is None:
+            started_at = time.monotonic()
+            record(SESSION_EXPIRY_STAGE, "started", None, None)
+        try:
+            await original(runner, state, segment, *args, **kwargs)
+        except BaseException:
+            ended = True
+            record(SESSION_EXPIRY_STAGE, "failed", time.monotonic() - started_at, None)
+            raise
+        if state.retained is None:
+            return
+        reply = state.retained[1]
+        failed = failed or reply["ok"] is not True
+        if segment == len(state.plan) - 1 or reply["skip_rest"]:
+            ended = True
+            status = "failed" if failed else "completed"
+            record(SESSION_EXPIRY_STAGE, status, time.monotonic() - started_at, None)
+
+    with patch.object(AttemptRunner, "_run", observe):
+        yield
+
+
 def main() -> None:
     # Executed only by spawn_daemon_instance, with a temporary fixture home.
     if os.environ.get("GOBBY_TEST_PROTECT") != "1":
         raise RuntimeError("Readiness diagnostics require an isolated test process")
     log_dir = Path(os.environ["GOBBY_HOME"]) / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
+    observe_expiry = sys.argv[1] == OBSERVE_SESSION_EXPIRY
+    if observe_expiry:
+        sys.argv.pop(1)
     module = sys.argv.pop(1)
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from tests.fixtures.external_write_audit import daemon_write_audit
@@ -232,7 +281,7 @@ def main() -> None:
         (log_dir / "startup-tasks.log").open("w") as tasks,
         # Append: the supervisor adds progress records to this file during silent waits.
         (log_dir / "startup-timings.jsonl").open("a") as timings,
-        stage_timings(timings) as stage,
+        stage_timings(timings) as (stage, record),
     ):
 
         def dump_tasks(_signal: int, _frame: FrameType | None) -> None:
@@ -257,7 +306,8 @@ def main() -> None:
         (log_dir / "readiness-tasks.ready").unlink(missing_ok=True)
         marker.write_text(str(os.getpid()))
         try:
-            with instrument_startup(stage), stage("runner execution"):
+            expiry = observe_first_session_expiry(record) if observe_expiry else nullcontext()
+            with instrument_startup(stage), expiry, stage("runner execution"):
                 runpy.run_module(module, run_name="__main__")
         finally:
             # Interpreter thread joins happen after this scope. Preserve the

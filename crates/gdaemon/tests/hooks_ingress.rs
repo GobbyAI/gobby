@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
-use axum::http::{HeaderValue, Request, Response};
+use axum::http::{HeaderValue, Request, Response, StatusCode};
 use gobby_core::admission::AgentClaims;
 use gobby_core::api_key_format;
 use gobby_core::bootstrap::RouteBackend;
@@ -57,6 +57,8 @@ use crate::hook_execution::lane_handles;
 
 #[path = "hooks_ingress/answer_hold.rs"]
 mod answer_hold;
+#[path = "hooks_ingress/answer_notice.rs"]
+mod answer_notice;
 #[path = "hooks_ingress/delivery_facts.rs"]
 mod delivery_facts;
 #[path = "hooks_ingress/door_composition.rs"]
@@ -202,6 +204,9 @@ async fn unsupported_file_effects_preserve_unowned_paths() -> anyhow::Result<()>
                 force_delete_branch: false,
                 merged_into: None,
                 surface,
+                leaving_session: None,
+                #[cfg(unix)]
+                admission: None,
             })
             .await;
         assert!(
@@ -696,6 +701,126 @@ async fn ingress_sequences_replay() {
 }
 
 #[tokio::test]
+async fn saved_hook_replies_only_strip_agy_continuations() {
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let ledger = home.ledger();
+    let door = door(&home.path, unkeyed_resolver());
+    let peer = PEER.parse().expect("the peer address");
+    let reason = json!({"decision": "continue", "reason": "synthetic stop"});
+    let post = json!({"terminationBehavior": "force_continue", "injectSteps": [
+        {"ephemeralMessage": "synthetic denial"},
+    ]});
+    let refusal = json!({"decision": "deny", "reason": "synthetic tool refusal"});
+    for (name, source, kind, original, expected, with_receipt) in [
+        ("agy-stop", "agy", "Stop", reason.clone(), json!({}), true),
+        (
+            "agy-post",
+            "agy",
+            "PostInvocation",
+            post.clone(),
+            json!({"injectSteps": post["injectSteps"]}),
+            true,
+        ),
+        (
+            "agy-post-without-receipt",
+            "agy",
+            "PostInvocation",
+            post.clone(),
+            json!({"injectSteps": post["injectSteps"]}),
+            false,
+        ),
+        (
+            "claude-stop",
+            "claude",
+            "Stop",
+            reason.clone(),
+            reason,
+            true,
+        ),
+        (
+            "agy-tool",
+            "agy",
+            "PreToolUse",
+            refusal.clone(),
+            refusal,
+            true,
+        ),
+    ] {
+        let id = format!("n-1767225600000-fixture-{name}");
+        let mut original = original;
+        let mut expected = expected;
+        if with_receipt {
+            // The door in this test has no receipt store. It can only return the saved field.
+            let receipt = json!({
+                "receipt_id": "ec684b63-171e-4966-98f4-de5bb2084dbf",
+                "original_envelope_id": id,
+                "delivery_generation": 1,
+            });
+            original["_gobby_delivery_receipt"] = receipt.clone();
+            expected["_gobby_delivery_receipt"] = receipt;
+        }
+        ledger
+            .mark_processed(&id, Some(original.clone()), Some(kind))
+            .await
+            .expect("the terminal marker");
+        let mut body = envelope(HUB_MACHINE_ID, json!(kind));
+        body["source"] = json!(source);
+        let response = door.handle(hook_post(&id, &body, None), peer, false).await;
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("saved reply bytes");
+        if expected == original {
+            assert_eq!(bytes.as_ref(), expected.to_string().as_bytes(), "{name}");
+        } else {
+            let reply: Value = serde_json::from_slice(&bytes).expect("filtered saved reply");
+            assert_eq!(reply, expected, "{name}");
+        }
+        assert_eq!(
+            ledger
+                .terminal_response(&id, None)
+                .await
+                .expect("read the terminal marker"),
+            Some(original),
+            "{name} keeps its original saved reply"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_in_flight_agy_duplicate_never_forces_a_second_continuation() {
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let gate = Gate::new(false);
+    let mut resolution = continue_answer();
+    resolution.response =
+        Map::from_iter([("terminationBehavior".to_owned(), json!("force_continue"))]);
+    let adapter = ScriptedAdapter::new([Step::GatedOutcome(Arc::clone(&gate), resolution)]);
+    let door = scripted_door(&home.path, Arc::clone(&adapter), json!({}));
+    let peer = PEER.parse().expect("the peer address");
+    let id = "n-1767225600000-fixture-agy-in-flight";
+    let mut body = envelope(HUB_MACHINE_ID, json!("PostInvocation"));
+    body["source"] = json!("agy");
+    let first = door.handle(hook_post(id, &body, None), peer, false);
+    let concurrent = async {
+        gate.wait_started().await;
+        let response = door.handle(hook_post(id, &body, None), peer, false).await;
+        gate.open();
+        response
+    };
+    let (first, concurrent) = tokio::join!(first, concurrent);
+    assert_eq!(concurrent.status(), StatusCode::CONFLICT);
+    assert!(observe(concurrent).await["body"]["terminationBehavior"].is_null());
+    assert_eq!(
+        observe(first).await["body"]["terminationBehavior"],
+        "force_continue"
+    );
+    let replay = door.handle(hook_post(id, &body, None), peer, false).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(observe(replay).await["body"], json!({}));
+    assert_eq!(adapter.calls(), 1);
+}
+
+#[tokio::test]
 async fn delivery_origin_and_unavailable_checkout() {
     let corrected = corpus_rows("corrected_outcomes");
     let peer: SocketAddr = PEER.parse().expect("the peer address");
@@ -996,7 +1121,7 @@ fn scrub_session_text(text: &str) -> String {
 
 /// The rule pass renders one synthetic denial for each CLI whose adapter has landed: the
 /// Claude row `denial` and the Codex row `codex_denial`, each after its CLI's SessionStart.
-/// Hub-backed: without DATABASE_URL naming the isolated test hub it prints a skip line.
+/// Hub-backed: without DATABASE_URL naming the isolated test hub it fails.
 #[test]
 fn five_cli_decisions_and_git_exit_codes() {
     let Some(run) = crate::fixture_database::ready_database() else {
@@ -1293,6 +1418,7 @@ fn continue_answer() -> AdapterOutcome {
         evaluated: true,
         credential: None,
         hold: None,
+        notice: None,
     }
 }
 
@@ -2342,6 +2468,7 @@ fn outcome(response: Value, evaluated: bool) -> Step {
         evaluated,
         credential: None,
         hold: None,
+        notice: None,
     })
 }
 
@@ -2508,9 +2635,69 @@ async fn a_live_decision_carries_its_delivery_id() {
     );
 }
 
+/// The door's answer that the hook client denies a tool or a permission on, whether or not Gobby
+/// spawned the session (crates/ghook/src/dispatch.rs).
+fn denied_by_the_client() -> Value {
+    let mut answer = with_calls(&corpus_rows("retry_classes")["manager_unavailable"], 1);
+    answer["verdict"] = Value::Null;
+    answer
+}
+
+/// Every source and hook name on which the hook client decides (crates/ghook/src/decision.rs,
+/// `DecisionHook::for_hook`). None of them ever gets `adapter_timeout`, on which the client of a
+/// session nobody spawned runs the tool: not when the worker misses its deadline, and not when
+/// the rule evaluation times out. RED: both answers are `adapter_timeout`.
+#[tokio::test]
+async fn no_hook_the_client_decides_on_gets_an_adapter_timeout() {
+    let home = Home::new(Some(HUB_MACHINE_ID));
+    let peer: SocketAddr = PEER.parse().expect("the peer address");
+    for (source, hook_type) in [
+        ("claude", "PreToolUse"),
+        ("claude", "pre-tool-use"),
+        ("codex", "PreToolUse"),
+        ("grok", "PreToolUse"),
+        ("grok", "pre_tool_use"),
+        ("agy", "PreToolUse"),
+        ("agy", "pre_tool_use"),
+        ("droid", "PreToolUse"),
+        ("claude", "PermissionRequest"),
+        ("claude", "permission-request"),
+        ("codex", "PermissionRequest"),
+    ] {
+        for (late, step) in [
+            ("worker", Step::Stall(Duration::from_secs(5))),
+            (
+                "rules",
+                Step::Fail(AdapterExecutionError::EvaluationTimedOut {
+                    message: "synthetic rule timeout".into(),
+                }),
+            ),
+        ] {
+            let adapter = ScriptedAdapter::new([step]);
+            let door = scripted_door(
+                &home.path,
+                Arc::clone(&adapter),
+                json!({"hooks.adapter_timeout": 0.2, "hooks.blocking_call_reserve": 0.0}),
+            );
+            let mut body = envelope(HUB_MACHINE_ID, json!(hook_type));
+            body["source"] = json!(source);
+            let live = Uuid::new_v4().to_string();
+            let session = format!("synthetic-late-{source}-{hook_type}-{late}");
+            let response = door
+                .handle(live_post(&live, &body, &session), peer, false)
+                .await;
+            assert_eq!(
+                observe_verdict(response, &adapter).await,
+                denied_by_the_client(),
+                "{source} {hook_type}, late {late}"
+            );
+        }
+    }
+}
+
 /// The daemon's half of ruling 44's timeout contract. A timed-out decision gets the same
-/// retry answer whatever the seat: the door sees no spawned flag, and ghook applies the
-/// deny-or-warn split (crates/ghook/tests/contract/live_decisions.rs:127, :139, :151). An
+/// refusal whatever the seat: the door sees no spawned flag, and the adapter timeout would let
+/// the client of a session nobody spawned run the tool. An
 /// observer never blocks, and a response-capable Stop retries. Every answer arrives near the
 /// deadline while the stalled worker keeps running.
 #[tokio::test]
@@ -2519,10 +2706,11 @@ async fn decision_timeouts_split_by_spawn_and_observers_never_block() {
     let home = Home::new(Some(HUB_MACHINE_ID));
     let stall = || Step::Stall(Duration::from_secs(5));
     let adapter = ScriptedAdapter::new([stall(), stall()]);
+    // No reserve: the default is longer than this timeout and would refuse the decision at once.
     let door = scripted_door(
         &home.path,
         Arc::clone(&adapter),
-        json!({"hooks.adapter_timeout": 0.2}),
+        json!({"hooks.adapter_timeout": 0.2, "hooks.blocking_call_reserve": 0.0}),
     );
     let peer: SocketAddr = PEER.parse().expect("the peer address");
     // Well under the 5 s stall: an answer past it waited on the worker.
@@ -2541,12 +2729,10 @@ async fn decision_timeouts_split_by_spawn_and_observers_never_block() {
             false,
         )
         .await;
-    let mut want = with_calls(&retry["adapter_timeout"], 1);
-    want["verdict"] = Value::Null;
     assert_eq!(
         observe_verdict(response, &adapter).await,
-        want,
-        "a timed-out decision retries with no verdict, the same for every seat"
+        denied_by_the_client(),
+        "a timed-out decision is refused with no verdict, the same for every seat"
     );
     assert!(
         started.elapsed() < prompt,

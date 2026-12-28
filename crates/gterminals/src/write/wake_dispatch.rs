@@ -5,50 +5,62 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use gobby_core::postgres_pool::FenceCapture;
+
 use super::{
     BatchRuntime, BatchTarget, Delivery, Kind, Phased, Prepared, Stage, WakeStep, WriteFailure,
+    authority_lost,
 };
 use crate::write_api::Fence;
 
-/// Result ids whose token has retired since their request was admitted.
-fn retired_ids(prepared: &[Prepared]) -> HashSet<String> {
+type Refuse = fn(Stage) -> WriteFailure;
+
+/// The refusal of each target that must not reach the host: every target once `lease` was
+/// lost, else those whose token has retired since their request was admitted.
+fn refusals(prepared: &[Prepared], lease: &FenceCapture) -> HashMap<String, Refuse> {
+    let lost = lease.authority_lost();
     prepared
         .iter()
-        .filter(|item| !item.fence.as_ref().is_none_or(Fence::holds))
-        .map(|item| item.target.result_id.clone())
+        .filter(|item| lost || !item.fence.as_ref().is_none_or(Fence::holds))
+        .map(|item| {
+            let refuse: Refuse = if lost {
+                authority_lost
+            } else {
+                retired_failure
+            };
+            (item.target.result_id.clone(), refuse)
+        })
         .collect()
 }
 
 /// The refusal for a target whose token retired before its next host request.
 /// Only `Partial` leaves its text in the composer, so only it keeps the latch.
-fn retired_failure(stage: Stage) -> Result<Delivery, WriteFailure> {
+fn retired_failure(stage: Stage) -> WriteFailure {
     let detail = match stage {
         Stage::None => "the write token was retired before the effect was dispatched",
         Stage::Partial => "the write token was retired before the Enter was dispatched",
     };
-    Err(WriteFailure {
+    WriteFailure {
         stage,
         code: "retired_token".into(),
         detail: detail.into(),
-    })
+    }
 }
 
-/// Drops the targets whose token retired, recording each refusal at `step`.
-fn refuse_retired(
+/// Drops the refused targets, recording each refusal at `step`.
+fn refuse_dead(
     prepared: &[Prepared],
+    lease: &FenceCapture,
     targets: &mut Vec<BatchTarget>,
     step: WakeStep,
     by_id: &mut HashMap<String, Phased>,
 ) {
-    let dead = retired_ids(prepared);
+    let dead = refusals(prepared, lease);
     targets.retain(|target| {
-        if !dead.contains(&target.result_id) {
+        let Some(refuse) = dead.get(&target.result_id) else {
             return true;
-        }
-        by_id.insert(
-            target.result_id.clone(),
-            (step, retired_failure(Stage::None)),
-        );
+        };
+        by_id.insert(target.result_id.clone(), (step, Err(refuse(Stage::None))));
         false
     });
 }
@@ -56,8 +68,12 @@ fn refuse_retired(
 /// Two host requests: every prelude, then the Enter of each target whose
 /// prelude was delivered. A transport failure leaves every target uncertain.
 /// Each request refuses the targets whose token has retired before it is
-/// sent, so a retired token never reaches the host.
-pub(super) async fn dispatch_wake(batch: &dyn BatchRuntime, prepared: &[Prepared]) -> Vec<Phased> {
+/// sent, so a retired token never reaches the host. A lost `lease` refuses every target.
+pub(super) async fn dispatch_wake(
+    batch: &dyn BatchRuntime,
+    prepared: &[Prepared],
+    lease: &FenceCapture,
+) -> Vec<Phased> {
     let mut prelude = Vec::new();
     let mut enter = Vec::new();
     let mut has_prelude = HashSet::new();
@@ -102,8 +118,14 @@ pub(super) async fn dispatch_wake(batch: &dyn BatchRuntime, prepared: &[Prepared
             .map(|item| unknown(entered, item, detail))
             .collect()
     };
-    refuse_retired(prepared, &mut prelude, WakeStep::Preflight, &mut by_id);
-    refuse_retired(prepared, &mut enter, WakeStep::Preflight, &mut by_id);
+    refuse_dead(
+        prepared,
+        lease,
+        &mut prelude,
+        WakeStep::Preflight,
+        &mut by_id,
+    );
+    refuse_dead(prepared, lease, &mut enter, WakeStep::Preflight, &mut by_id);
     if !prelude.is_empty() {
         match batch.write_batch(prelude).await {
             Ok(results) => {
@@ -128,17 +150,17 @@ pub(super) async fn dispatch_wake(batch: &dyn BatchRuntime, prepared: &[Prepared
         // Pace before submitting, so a hook read during the text/Enter gap
         // cannot acknowledge the new prompt.
         tokio::time::sleep(Duration::from_millis(pace)).await;
-        // A token retired during the pace sends no Enter. Text that already
-        // reached the composer keeps the wake partial, so its latch stays.
-        let dead = retired_ids(prepared);
+        // A token retired or a lease lost during the pace sends no Enter. Text that
+        // already reached the composer keeps the wake partial, so its latch stays.
+        let dead = refusals(prepared, lease);
         ready.retain(|target| {
-            if !dead.contains(&target.result_id) {
+            let Some(refuse) = dead.get(&target.result_id) else {
                 return true;
-            }
+            };
             let refusal = if has_prelude.contains(&target.result_id) {
-                (WakeStep::Enter, retired_failure(Stage::Partial))
+                (WakeStep::Enter, Err(refuse(Stage::Partial)))
             } else {
-                (WakeStep::Preflight, retired_failure(Stage::None))
+                (WakeStep::Preflight, Err(refuse(Stage::None)))
             };
             by_id.insert(target.result_id.clone(), refusal);
             false

@@ -49,7 +49,6 @@ use crate::front_door::hook_runtime::hold_open::{Hook, Interaction};
 use crate::front_door::hook_runtime::policy::RegisteredTools;
 use crate::hook_agent_prompts::HubAgentPrompts;
 use crate::hook_deferred_activation::{AgentInstructions, StartupClaimCommit};
-use crate::hook_edit_owners::IndexNotification;
 use crate::hook_handlers::compaction::{CompactionPorts, CompactionTarget, pre_compact_with_proof};
 use crate::hook_handlers::composer::agent_ports::AgentHostServices;
 use crate::hook_handlers::composer::end_ports::EndServices;
@@ -65,6 +64,7 @@ use crate::websocket::broker::BroadcastBroker;
 
 mod agent;
 mod compaction;
+pub(crate) use compaction::summary_scheduler;
 mod composition;
 mod continuation;
 mod hold_open;
@@ -81,10 +81,15 @@ mod session_end;
 mod session_start;
 mod session_start_response;
 mod stop;
+#[cfg(test)]
+mod test_speech;
 mod tool;
 mod tool_attribution;
 mod turns;
 mod webhooks;
+
+#[cfg(test)]
+pub(crate) mod replay_observation;
 mod worker_handoff;
 mod worktree;
 
@@ -102,7 +107,9 @@ pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) use session_end::complete_dead_run;
-pub(super) use session_start::{ClearRollout, StartLane, ThreadHook};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use session_start::LiveWindows;
+pub(super) use session_start::{ClearRollout, ClearScan, StartLane, ThreadHook};
 pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 #[cfg(test)]
@@ -115,6 +122,8 @@ pub use worktree::WorktreeLane;
 pub struct LaneHandles {
     /// The published native transcript attachment reader when communications owns it.
     pub comms_mirror_read: Option<Arc<dyn gobby_core::comms_mirror_read::CommsMirrorRead>>,
+    /// Speaks final replies to attached listeners when Voice is native.
+    pub attached_speech: Option<Arc<gobby_voice::attached::AttachedSpeech>>,
     /// The serve pool.
     pub pool: Arc<Pool>,
     /// The Gobby home.
@@ -158,13 +167,22 @@ pub struct LaneHandles {
 /// The turn reducer and composer ledger half of each turn transition. Every write takes the
 /// admitted binding; a reducer error is logged and swallowed by the owner.
 pub trait TurnComposer: Send + Sync {
-    fn submitted<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
+    /// `at` is the hook's own time, for a record that must wait for a worker.
+    fn submitted<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        at: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>>;
     fn queued_submitted<'a>(
         &'a self,
         binding: WakeBinding<'a>,
         consumed_at: DateTime<Utc>,
     ) -> BoxFut<'a, anyhow::Result<()>>;
-    fn clear_submit<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
+    fn clear_submit<'a>(
+        &'a self,
+        binding: WakeBinding<'a>,
+        at: DateTime<Utc>,
+    ) -> BoxFut<'a, anyhow::Result<()>>;
     fn open_wait<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, anyhow::Result<()>>;
     fn close_wait<'a>(
         &'a self,
@@ -261,6 +279,14 @@ pub trait HookBroadcast: Send + Sync {
     ) -> BoxFut<'a, ()>;
 }
 
+/// What admits a terminal question's row, and the bounds of that write.
+#[derive(Clone, Copy)]
+pub struct HoldAdmission<'a> {
+    pub authority: Option<&'a gobby_ingress::adapter_execution::InteractionAuthority>,
+    pub deadline: tokio::time::Instant,
+    pub write_timeout: std::time::Duration,
+}
+
 /// The pending interactions a held answer resolves through.
 pub trait Interactions: Send + Sync {
     fn pending_count(&self, session: Uuid) -> BoxFut<'_, anyhow::Result<usize>>;
@@ -279,6 +305,7 @@ pub trait Interactions: Send + Sync {
         hook: Hook,
         call_id: &'a str,
         arguments: &'a Map<String, Value>,
+        admission: HoldAdmission<'a>,
     ) -> BoxFut<'a, anyhow::Result<Option<Value>>>;
 }
 
@@ -376,7 +403,6 @@ pub trait ToolAttribution: SkillMetadataSource + Sync {
 pub struct AttributionBundle<'a> {
     pub services: &'a dyn ToolAttribution,
     pub receipts: ShellReceiptOwner<LaneShellLedger>,
-    pub notify_index: Option<IndexNotification<'a>>,
     pub skills: &'a dyn SkillMetadataSource,
 }
 
@@ -387,6 +413,10 @@ pub trait WorkerHandoff: Send + Sync {
     fn stop<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, ()>;
     fn compact_boundary<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, ()>;
     fn codex_compact_watch<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, ()>;
+    /// True when this lane owns continuation, even if delivery is unavailable.
+    fn continue_native<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// The prompt lane's ports.
@@ -477,28 +507,62 @@ pub struct Lanes {
     hold_open: Arc<dyn HoldOpen>,
     attribution: Arc<dyn ToolAttribution + Send>,
     worker_handoff: Arc<dyn WorkerHandoff>,
+    native_handoff: Option<Arc<crate::hook_handoff_delivery::ProductionHandoff>>,
     help_routing: Arc<dyn HelpRoutingSource>,
     startup_claim_commit: Arc<dyn StartupClaimCommit>,
     processor: Option<Arc<Processor>>,
     remaining_preparation: Arc<dyn PreparationOwner + Send + Sync>,
     observation: ObservationLane,
     end_services: Arc<dyn EndServices + Send + Sync>,
+    end_admissions: crate::hook_session_end::durable::Admissions,
     compaction: Arc<dyn CompactionPart>,
     stop_runtime: Option<Arc<StopRuntime>>,
     receipt_inbox: Option<PathBuf>,
     terminal_repair: TerminalRepair,
     worktree: WorktreeLane,
     start: StartLane,
+    pub(super) launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
 }
 
 impl Lanes {
+    pub(super) fn build_owned_composer(
+        handles: LaneHandles,
+        ledger: Option<Arc<crate::wake_host::NativeComposerLedger>>,
+        handoff: Option<Arc<crate::hook_handoff_delivery::ProductionHandoff>>,
+    ) -> Self {
+        struct OwnedComposer {
+            turns: Arc<dyn TurnComposer>,
+            handoff: Arc<dyn WorkerHandoff>,
+        }
+
+        impl LaneOverrides for OwnedComposer {
+            fn turns(&self) -> Option<Arc<dyn TurnComposer>> {
+                Some(Arc::clone(&self.turns))
+            }
+
+            fn worker_handoff(&self) -> Option<Arc<dyn WorkerHandoff>> {
+                Some(Arc::clone(&self.handoff))
+            }
+        }
+
+        let composer = turns::native_composer(&handles, ledger);
+        let mut lanes = Self::build(
+            handles,
+            Some(Arc::new(OwnedComposer {
+                turns: composer,
+                handoff: Arc::new(worker_handoff::NativeLane(handoff.clone())),
+            })),
+        );
+        lanes.native_handoff = handoff;
+        lanes
+    }
+
     /// Asks every lane for its part; an override replaces that lane's part.
     pub fn build(handles: LaneHandles, overrides: Option<Arc<dyn LaneOverrides>>) -> Self {
         let swap = overrides.as_deref();
         tool::bind(&handles);
         let start = session_start::bind(&handles);
         let worktree = worktree::bind(&handles);
-        continuation::bind(&handles);
         // Attribution schedules its handoffs through this lane's worker handoff.
         let worker_handoff = swap
             .and_then(LaneOverrides::worker_handoff)
@@ -522,9 +586,9 @@ impl Lanes {
             background_waits: swap
                 .and_then(LaneOverrides::background_waits)
                 .unwrap_or_else(|| agent::background_waits(&handles)),
-            agent_host: swap.and_then(LaneOverrides::agent_host).unwrap_or_else(|| {
-                agent::agent_host(&handles, compaction::summary_scheduler(&handles))
-            }),
+            agent_host: swap
+                .and_then(LaneOverrides::agent_host)
+                .unwrap_or_else(|| agent::agent_host(&handles, summary_scheduler())),
             prompt: swap
                 .and_then(LaneOverrides::prompt)
                 .unwrap_or_else(|| prompt::ports(&handles)),
@@ -558,6 +622,7 @@ impl Lanes {
             end_services: swap
                 .and_then(LaneOverrides::end_services)
                 .unwrap_or_else(|| session_end::end_services(&handles)),
+            end_admissions: Default::default(),
             compaction: swap.and_then(LaneOverrides::compaction).unwrap_or_else(|| {
                 compaction::part(&handles, Arc::clone(&turns), Arc::clone(&worker_handoff))
             }),
@@ -571,10 +636,20 @@ impl Lanes {
             ),
             turns,
             worker_handoff,
+            native_handoff: None,
             worktree,
             start,
+            launch_attention: None,
             handles,
         }
+    }
+
+    pub(crate) fn with_launch_attention(
+        mut self,
+        host: Option<Arc<crate::wake_host::NativeAttentionHost>>,
+    ) -> Self {
+        self.launch_attention = host;
+        self
     }
 
     /// The session-start admission lane.

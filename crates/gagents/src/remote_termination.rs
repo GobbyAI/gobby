@@ -194,7 +194,7 @@ async fn admit(
     let metadata: Option<Value> = row.get("resume_metadata_json");
     let task: Option<Uuid> = row.get("task_id");
     if request.terminal.is_none()
-        || protected(metadata.as_ref())
+        || resume_in_progress(metadata.as_ref())
         || task_closed(tx, task, metadata.as_ref()).await?
     {
         return Ok(Admission::Refused(Retry));
@@ -305,7 +305,7 @@ async fn admit(
     })))
 }
 
-fn protected(metadata: Option<&Value>) -> bool {
+pub fn resume_in_progress(metadata: Option<&Value>) -> bool {
     metadata.is_some_and(|metadata| {
         metadata
             .get("reconciliation_pending")

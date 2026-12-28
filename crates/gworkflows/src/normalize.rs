@@ -117,7 +117,7 @@ pub use tools::{
 };
 pub use {
     path_scope::{EXTRA_TEMP_ROOTS, PROVIDER_USER_DIRECTORIES, current_tool_cwd},
-    shell_workdir::literal_shell_workdir,
+    shell_workdir::{literal_formatter_workdir, literal_shell_workdir},
 };
 
 #[cfg(test)]

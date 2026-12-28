@@ -528,6 +528,275 @@ async fn seed_compact_attempt(fixture: &Fixture) -> anyhow::Result<String> {
     Ok(attempt)
 }
 
+#[test]
+fn shutdown_during_compact_preparation_keeps_attempt_reclaimable() -> anyhow::Result<()> {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_sessions::handoff_dispatch::{
+        ClaimSite, RecoveredCompact, claim_staged_compact, inspect_reclaimed_compact,
+    };
+    use gobby_terminals::family::{RouteLatch, WsRoutes};
+    use tokio::sync::Notify;
+
+    use crate::hook_handoff_delivery::{
+        ContinuationTarget, Owner as DeliveryOwner, StagedDelivery,
+        boundary::BoundaryBinding,
+        command::{CompactComposer, InterruptFailure, Renewal, Submission},
+    };
+
+    #[derive(Default)]
+    struct Preparing {
+        started: Notify,
+        stopped: Notify,
+    }
+
+    impl CompactComposer for Arc<Preparing> {
+        fn renew(&self) -> BoxFut<'_, Renewal> {
+            Box::pin(async { Renewal::Renewed })
+        }
+
+        fn has_exact_command<'a>(&'a self, _: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(async { false })
+        }
+
+        fn prepare<'a>(&'a self, _: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(async {
+                self.started.notify_one();
+                self.stopped.notified().await;
+                false
+            })
+        }
+
+        fn preparation_failure(&self) -> Option<InterruptFailure> {
+            Some(InterruptFailure::Unconfirmed)
+        }
+
+        fn wipe(&self) -> BoxFut<'_, bool> {
+            Box::pin(async { panic!("a stopped preparation must never wipe") })
+        }
+
+        fn submit<'a>(&'a self, _: &'a str, _: bool) -> BoxFut<'a, Submission> {
+            Box::pin(async { panic!("a stopped preparation must never submit") })
+        }
+    }
+
+    with_fixture(async move |fixture| {
+        let attempt_id = seed_compact_attempt(&fixture).await?;
+        let latch = RouteLatch::new(RouteBackend::Native, WsRoutes::Registered)?;
+        let owner = DeliveryOwner::bind(&latch).expect("fixture native owner");
+        let composer = Arc::new(Preparing::default());
+        let delivery_composer = composer.clone();
+        assert!(owner.schedule(
+            fixture.pool.clone(),
+            StagedDelivery {
+                binding: BoundaryBinding {
+                    session_id: SESSION,
+                    machine_id: SCOPE.machine_id,
+                    project_id: Some(SCOPE.project_id),
+                    source: "codex".into(),
+                    external_id: SESSION.to_string(),
+                    process: None,
+                },
+                attempt_id: attempt_id.clone(),
+                site: ClaimSite::Stop,
+                composer: async { Some(delivery_composer) },
+                observe_boundary: std::future::pending(),
+                agy_observer: None,
+                codex_readiness: None,
+                continuation_owner: Arc::new(fixture.owner(&Arc::new(Ports::default()))),
+                continuation_target: |_| async { None::<ContinuationTarget> },
+                transcripts: None,
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(5), composer.started.notified()).await?;
+        tokio::join!(biased; owner.stop(), async { composer.stopped.notify_one() });
+
+        let resumed = claim_staged_compact(
+            &fixture.pool,
+            SESSION,
+            &attempt_id,
+            Uuid::new_v4(),
+            ClaimSite::Stop,
+        )
+        .await?
+        .expect("the next daemon can still claim the staged compact");
+        let started = resumed
+            .reclaimed_dispatch_started_at
+            .expect("the previous daemon claimed the attempt");
+        assert!(matches!(
+            inspect_reclaimed_compact(&fixture.pool, &resumed, started, None).await?,
+            RecoveredCompact::Undispatched
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn restart_recovers_dead_dispatch_and_unconfirmed_compact_without_a_draft() -> anyhow::Result<()> {
+    use gobby_core::bootstrap::RouteBackend;
+    use gobby_sessions::handoff_dispatch::{
+        ClaimSite, claim_staged_compact, prepare_compact_continuation,
+    };
+    use gobby_terminals::family::{RouteLatch, WsRoutes};
+    use tokio::sync::Notify;
+
+    use crate::hook_handoff_delivery::{
+        ContinuationTarget, Owner as DeliveryOwner, StagedDelivery,
+        boundary::BoundaryBinding,
+        command::{CompactComposer, Renewal, Submission},
+    };
+
+    #[derive(Default)]
+    struct Composer {
+        draft: Mutex<String>,
+        submitted: Notify,
+    }
+
+    impl CompactComposer for Arc<Composer> {
+        fn renew(&self) -> BoxFut<'_, Renewal> {
+            Box::pin(async { Renewal::Renewed })
+        }
+
+        fn has_exact_command<'a>(&'a self, command: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(async move { self.draft.lock().unwrap().as_str() == command })
+        }
+
+        fn prepare<'a>(&'a self, _: &'a str) -> BoxFut<'a, bool> {
+            Box::pin(async { false })
+        }
+
+        fn wipe(&self) -> BoxFut<'_, bool> {
+            Box::pin(async { panic!("the recovered command requires Enter alone") })
+        }
+
+        fn submit<'a>(&'a self, command: &'a str, enter_only: bool) -> BoxFut<'a, Submission> {
+            Box::pin(async move {
+                assert!(enter_only);
+                let mut draft = self.draft.lock().unwrap();
+                assert_eq!(draft.as_str(), command);
+                draft.clear();
+                self.submitted.notify_one();
+                Submission::Submitted
+            })
+        }
+    }
+
+    for expired in [false, true] {
+        with_fixture(async move |fixture| {
+            let attempt_id = seed_compact_attempt(&fixture).await?;
+            let dead = claim_staged_compact(
+                &fixture.pool,
+                SESSION,
+                &attempt_id,
+                Uuid::new_v4(),
+                ClaimSite::Stop,
+            )
+            .await?
+            .expect("the old owner claimed the attempt");
+            let connection = fixture.pool.get().await?;
+            connection
+                .execute(
+                    "UPDATE sessions SET source = 'claude' WHERE id = $1",
+                    &[&SESSION],
+                )
+                .await?;
+            if expired {
+                assert!(prepare_compact_continuation(&fixture.pool, &dead).await?);
+                let stale = Utc::now() - TimeDelta::minutes(31);
+                connection
+                    .execute(
+                        "UPDATE session_variables SET variables = jsonb_set(variables,
+                         '{set_handoff_pending,dispatch_started_at}', to_jsonb($2::timestamptz))
+                     WHERE session_id = $1",
+                        &[&SESSION, &stale],
+                    )
+                    .await?;
+                connection
+                    .execute(
+                        "UPDATE session_handoffs SET authored_at = $2 WHERE session_id = $1",
+                        &[&SESSION, &stale],
+                    )
+                    .await?;
+            }
+            drop(connection);
+
+            let composer = Arc::new(Composer::default());
+            if !expired {
+                *composer.draft.lock().unwrap() = CLAUDE_COMPACT.into();
+            }
+            let latch = RouteLatch::new(RouteBackend::Native, WsRoutes::Registered)?;
+            let owner = DeliveryOwner::bind(&latch).expect("fixture native owner");
+            let continuation = Arc::new(fixture.owner(&Arc::new(Ports::default())));
+            owner
+                .resume(
+                    &fixture.pool,
+                    SCOPE.machine_id,
+                    None,
+                    |session_id, attempt_id| {
+                        assert_eq!(session_id, SESSION);
+                        let composer = composer.clone();
+                        std::future::ready(Some(StagedDelivery {
+                            binding: BoundaryBinding {
+                                session_id,
+                                machine_id: SCOPE.machine_id,
+                                project_id: Some(SCOPE.project_id),
+                                source: "claude".into(),
+                                external_id: SESSION.to_string(),
+                                process: None,
+                            },
+                            attempt_id,
+                            site: ClaimSite::Stop,
+                            composer: async move {
+                                assert!(
+                                    !expired,
+                                    "expired compact must never acquire the composer"
+                                );
+                                Some(composer)
+                            },
+                            observe_boundary: std::future::pending(),
+                            agy_observer: None,
+                            codex_readiness: None,
+                            continuation_owner: continuation.clone(),
+                            continuation_target: |_| async { None::<ContinuationTarget> },
+                            transcripts: None,
+                        }))
+                    },
+                )
+                .await?;
+            if !expired {
+                tokio::time::timeout(Duration::from_secs(5), composer.submitted.notified()).await?;
+            }
+            owner.stop().await;
+
+            let variables: Value = fixture
+                .pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT variables FROM session_variables WHERE session_id = $1",
+                    &[&SESSION],
+                )
+                .await?
+                .get(0);
+            assert!(variables.get("set_handoff_pending").is_none());
+            assert_eq!(
+                variables["failed_handoff_attempt"]["attempt_id"],
+                attempt_id
+            );
+            if expired {
+                assert!(variables.get("context_compact_handoff_result").is_none());
+            } else {
+                assert_eq!(
+                    variables["context_compact_handoff_result"]["error_code"],
+                    "compact_unconfirmed"
+                );
+            }
+            assert!(composer.draft.lock().unwrap().is_empty());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum AgyCompactOutcome {
     Boundary,
@@ -656,33 +925,29 @@ fn exercise_held_agy_compact(
             )
         };
 
-        assert!(
-            owner
-                .schedule(
-                    fixture.pool.clone(),
-                    StagedDelivery {
-                        binding: binding.clone(),
-                        attempt_id: attempt_id.clone(),
-                        site: ClaimSite::Stop,
-                        composer,
-                        observe_boundary: std::future::pending(),
-                        agy_observer: Some(observation),
-                        codex_readiness: None,
-                        continuation_owner: Arc::new(fixture.owner(&ports)),
-                        continuation_target: |session_id| async move {
-                            (session_id == SESSION).then(|| ContinuationTarget {
-                                target: Target {
-                                    source: SessionSource::Agy,
-                                    ..target()
-                                },
-                                proof: None,
-                            })
+        assert!(owner.schedule(
+            fixture.pool.clone(),
+            StagedDelivery {
+                binding: binding.clone(),
+                attempt_id: attempt_id.clone(),
+                site: ClaimSite::Stop,
+                composer,
+                observe_boundary: std::future::pending(),
+                agy_observer: Some(observation),
+                codex_readiness: None,
+                continuation_owner: Arc::new(fixture.owner(&ports)),
+                continuation_target: |session_id| async move {
+                    (session_id == SESSION).then(|| ContinuationTarget {
+                        target: Target {
+                            source: SessionSource::Agy,
+                            ..target()
                         },
-                        transcripts: None,
-                    }
-                )
-                .await
-        );
+                        proof: None,
+                    })
+                },
+                transcripts: None,
+            }
+        ));
         let deadline = Duration::from_secs(5);
         timeout(deadline, composer_requested.notified())
             .await
@@ -854,38 +1119,34 @@ fn staged_owner_releases_hold_then_waits_for_receipt_and_codex_readiness() -> an
         let composer = HeldCompact(released.clone());
         let observe_ready = ready.clone();
         let observe_checked = readiness_checked.clone();
-        assert!(
-            owner
-                .schedule(
-                    fixture.pool.clone(),
-                    StagedDelivery {
-                        binding: binding.clone(),
-                        attempt_id: attempt.clone(),
-                        site: ClaimSite::Stop,
-                        composer: async move { Some(composer) },
-                        observe_boundary: std::future::pending::<bool>(),
-                        agy_observer: None,
-                        codex_readiness: Some(Box::new(move || {
-                            observe_checked.notify_one();
-                            let outcome = if observe_ready.load(Ordering::Acquire) {
-                                Readiness::Ready
-                            } else {
-                                Readiness::Waiting
-                            };
-                            Box::pin(std::future::ready(outcome))
-                        })),
-                        continuation_owner: Arc::new(fixture.owner(&ports)),
-                        continuation_target: |session_id| async move {
-                            (session_id == SESSION).then(|| ContinuationTarget {
-                                target: target(),
-                                proof: None,
-                            })
-                        },
-                        transcripts: None,
-                    }
-                )
-                .await
-        );
+        assert!(owner.schedule(
+            fixture.pool.clone(),
+            StagedDelivery {
+                binding: binding.clone(),
+                attempt_id: attempt.clone(),
+                site: ClaimSite::Stop,
+                composer: async move { Some(composer) },
+                observe_boundary: std::future::pending::<bool>(),
+                agy_observer: None,
+                codex_readiness: Some(Box::new(move || {
+                    observe_checked.notify_one();
+                    let outcome = if observe_ready.load(Ordering::Acquire) {
+                        Readiness::Ready
+                    } else {
+                        Readiness::Waiting
+                    };
+                    Box::pin(std::future::ready(outcome))
+                })),
+                continuation_owner: Arc::new(fixture.owner(&ports)),
+                continuation_target: |session_id| async move {
+                    (session_id == SESSION).then(|| ContinuationTarget {
+                        target: target(),
+                        proof: None,
+                    })
+                },
+                transcripts: None,
+            }
+        ));
         let deadline = Duration::from_secs(5);
         timeout(deadline, released.notified()).await?;
         assert!(ports.trace().is_empty());

@@ -280,6 +280,11 @@ async fn setup() -> (RunDatabase, Arc<MemoryDreamService<Planner>>) {
     })
     .await
     .expect("prepare dream route database");
+    let service = dream_service(&db, DreamServiceConfig::default());
+    (db, service)
+}
+
+fn dream_service(db: &RunDatabase, config: DreamServiceConfig) -> Arc<MemoryDreamService<Planner>> {
     let pool = Pool::build(
         db.url(),
         PoolSettings {
@@ -289,8 +294,7 @@ async fn setup() -> (RunDatabase, Arc<MemoryDreamService<Planner>>) {
         },
     )
     .expect("build private pool");
-    let service = MemoryDreamService::new(Arc::new(pool), Planner, DreamServiceConfig::default());
-    (db, Arc::new(service))
+    Arc::new(MemoryDreamService::new(Arc::new(pool), Planner, config))
 }
 
 async fn request(router: &Router, method: Method, path: &str, input: Value) -> (StatusCode, Value) {
@@ -355,10 +359,26 @@ async fn dream_trigger_matches_python() {
     assert_eq!(body["coalesced"], true);
     assert_eq!(body["run_id"], json!(run_id));
     assert_eq!(body["active"]["run_id"], json!(run_id));
+    assert!(body["active"]["options"].get("_admitted_planner").is_none());
     let (status, body) = request(&router, Method::POST, ROOT, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error_code"], "dream_run_conflict");
     assert_eq!(body["conflict"]["run_id"], json!(run_id));
+    assert!(
+        body["conflict"]["options"]
+            .get("_admitted_planner")
+            .is_none()
+    );
+    let (status, body) = request(
+        &router,
+        Method::GET,
+        &format!("{ROOT}/{run_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["run"]["options"]["project_id"], json!(PROJECT));
+    assert!(body["run"]["options"].get("_admitted_planner").is_none());
     let (status, _) = request(
         &router,
         Method::POST,
@@ -367,6 +387,75 @@ async fn dream_trigger_matches_python() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn dream_fails_a_run_with_malformed_admitted_planner_settings() {
+    let (database, service) = setup().await;
+    let Admission::Admitted(id) = service
+        .admit(&DreamRunRequest {
+            project_id: Some(PROJECT),
+            dry_run: true,
+            ..DreamRunRequest::default()
+        })
+        .await
+        .expect("admit a dream run")
+    else {
+        panic!("isolated run must be admitted");
+    };
+    let (database, before) = tokio::task::spawn_blocking(move || {
+        let mut connection = connect_readwrite_without_grant(database.url())
+            .expect("open private database");
+        let rows = connection
+            .execute(
+                "UPDATE memory_dream_runs SET options = jsonb_set(options, '{_admitted_planner}', 'false')
+                 WHERE id = $1",
+                &[&id],
+            )
+            .expect("replace the saved planner pair with malformed data");
+        assert_eq!(rows, 1);
+        let runs: i64 = connection
+            .query_one("SELECT count(*) FROM memory_dream_runs", &[])
+            .expect("count seeded runs")
+            .get(0);
+        (database, runs)
+    })
+    .await
+    .expect("corrupt the private fixture row");
+    let run = service.execute_run(id).await.expect("finish the run");
+    assert_eq!(run.status, "failed");
+    assert_eq!(run.error.as_deref(), Some("dream storage request failed"));
+    assert!(run.plan.is_none());
+
+    let mut config = DreamServiceConfig::default();
+    config.sweep.planner.candidates = vec![
+        json!("endpoint:fixture-first/first-model"),
+        json!({"candidate": "endpoint:fixture-second/second-model", "extra": "private fixture"}),
+    ];
+    let service = dream_service(&database, config);
+    let router = MemoryFamily::dream_http_fixture(Some(Arc::clone(&service)));
+    let (status, body) = request(&router, Method::POST, ROOT, json!({"project_id": PROJECT})).await;
+    let reason = "memory.dream.candidates entry 2 is invalid";
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body,
+        json!({"success": false, "error_code": "unavailable", "error": reason})
+    );
+    let error = service
+        .run_nightly()
+        .await
+        .expect_err("refuse the nightly run");
+    assert_eq!(error.to_string(), reason);
+    let after: i64 = tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(database.url())
+            .expect("open private database")
+            .query_one("SELECT count(*) FROM memory_dream_runs", &[])
+            .expect("count runs after both refusals")
+            .get(0)
+    })
+    .await
+    .expect("read refused admissions");
+    assert_eq!(after, before);
 }
 
 #[tokio::test]
@@ -599,11 +688,68 @@ async fn dream_front_door_refusals_take_precedence() {
 
 #[tokio::test]
 async fn dream_confined_browser_can_read_status_but_cannot_trigger_or_revert() {
-    let (_db, service) = setup().await;
-    let router = MemoryFamily::dream_http_fixture(Some(service));
+    use gobby_core::{
+        family::{ConfigEpoch, ContextParts, Extensions, LeaseState, config_channel},
+        recovery_step::{RecoveryProgress, RecoveryRegistry, RecoverySlot},
+    };
+
+    let (db, service) = setup().await;
+    let foreign_project = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let global = Uuid::new_v4();
+    let aggregate = Uuid::new_v4();
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut connection = connect_readwrite_without_grant(&url).expect("open private database");
+        connection
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1, 'other dream project')",
+                &[&foreign_project],
+            )
+            .expect("seed the foreign project");
+        connection
+            .execute(
+                "INSERT INTO memory_dream_runs (id, project_id, status, options) VALUES
+                    ($1, $2, 'completed', '{}'),
+                    ($3, NULL, 'completed', '{}'),
+                    ($4, NULL, 'completed', '{\"aggregate\": true}')",
+                &[&foreign, &foreign_project, &global, &aggregate],
+            )
+            .expect("seed status scope controls");
+    })
+    .await
+    .expect("prepare status controls");
+
+    let family = MemoryFamily::serve_records(true);
+    assert!(family.bind_dream_http(service));
+    let progress = RecoveryProgress::new();
+    let mut extensions = Extensions::new();
+    extensions.insert(RecoveryRegistry::default());
+    extensions.insert(progress.clone());
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let (_lease, lease) = tokio::sync::watch::channel(LeaseState::Active);
+    let ctx = FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: Some(lease),
+        budget: None,
+        serve_pool: None,
+        config,
+        home: Default::default(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    RouteFamily::<()>::start(&family, &ctx)
+        .await
+        .expect("start the served memory family");
+    progress.succeed(0, RecoverySlot::MemoryProjectionRepair);
+    progress.succeed(0, RecoverySlot::MemoryDreamReconcile);
+    let router = RouteFamily::<()>::router(&family);
     let browser = HttpAdmission::Admitted(Caller::BrowserConfined(Confinement {
         user_id: Uuid::new_v4().to_string(),
-        project_id: Uuid::new_v4().to_string(),
+        project_id: PROJECT.to_string(),
         session_id: Some(Uuid::new_v4().to_string()),
         run_id: None,
         expires_at: i64::MAX,
@@ -618,6 +764,22 @@ async fn dream_confined_browser_can_read_status_but_cannot_trigger_or_revert() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["run"]["id"], json!(COMPLETED));
+    for id in [foreign, global, aggregate, UNKNOWN] {
+        let path = format!("{ROOT}/{id}?project_id={PROJECT}");
+        let (status, body) =
+            request_as(&router, Method::GET, &path, Value::Null, browser.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body,
+            json!({"detail": format!("Dream run not found: {id}")})
+        );
+    }
+    for id in [COMPLETED, foreign, global, aggregate] {
+        let (status, body) =
+            request(&router, Method::GET, &format!("{ROOT}/{id}"), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["run"]["id"], json!(id));
+    }
     let (status, _) = request_as(&router, Method::POST, ROOT, json!({}), browser.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = request_as(

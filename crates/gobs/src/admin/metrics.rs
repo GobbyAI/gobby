@@ -5,7 +5,7 @@
 //! operator reads.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
@@ -17,13 +17,50 @@ use serde_json::{Map, Value, json};
 
 use super::query::{Checks, Filter, Pairs};
 use super::{internal, reply};
+use crate::MetricsOwner;
 
-/// `GET /api/metrics/current`: the process registry, one series per metric name.
+/// Overlay live registry entries on the newest Python snapshot while Python owns the writer.
+pub(crate) async fn current(
+    started: Instant,
+    pool: Option<&Pool>,
+    owner: MetricsOwner,
+) -> Response<Body> {
+    let mut live = collect_current_metrics(started);
+    if owner == MetricsOwner::Python
+        && let Some(pool) = pool
+        && let Ok(Some(snapshot)) = tokio::time::timeout(Duration::from_secs(1), newest(pool)).await
+    {
+        for series in ["counters", "gauges", "histograms"] {
+            if let (Some(live), Some(snapshot)) = (
+                live.get_mut(series).and_then(Value::as_object_mut),
+                snapshot.get(series).and_then(Value::as_object),
+            ) {
+                for (name, value) in snapshot {
+                    live.entry(name.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
+    reply((StatusCode::OK, live))
+}
+
+async fn newest(pool: &Pool) -> Option<Value> {
+    let client = pool.get().await.ok()?;
+    let row = client
+        .query_opt(
+            "SELECT metrics_json FROM metric_snapshots ORDER BY timestamp DESC, id DESC LIMIT 1",
+            &[],
+        )
+        .await
+        .ok()??;
+    row.try_get(0).ok()
+}
+
+/// Collect live process metrics in the shape shared by the current route and snapshots.
 ///
-/// Rust series carry labels that can name a session or a project, while Python's
-/// registry reports `labels: {}` on every metric; the series of a name are summed so
-/// no label reaches the body. The registry keeps no buckets, so `buckets` is empty.
-pub(crate) fn current(started: Instant) -> Response<Body> {
+/// Series with the same metric name are summed. The payload uses empty `labels` and
+/// histogram `buckets` objects, matching Python's current metrics shape.
+pub fn collect_current_metrics(started: Instant) -> Value {
     let mut counters: BTreeMap<&str, u64> = BTreeMap::new();
     let mut gauges: BTreeMap<&str, f64> = BTreeMap::new();
     let mut histograms: BTreeMap<&str, (u64, f64)> = BTreeMap::new();
@@ -56,15 +93,12 @@ pub(crate) fn current(started: Instant) -> Response<Body> {
             (name.to_owned(), body)
         })
         .collect();
-    reply((
-        StatusCode::OK,
-        json!({
-            "counters": counters,
-            "gauges": gauges,
-            "histograms": histograms,
-            "uptime_seconds": started.elapsed().as_secs_f64(),
-        }),
-    ))
+    json!({
+        "counters": counters,
+        "gauges": gauges,
+        "histograms": histograms,
+        "uptime_seconds": started.elapsed().as_secs_f64(),
+    })
 }
 
 /// `GET /api/metrics/snapshots`: the stored snapshots of the last `hours`, oldest first.

@@ -58,3 +58,15 @@ def test_terminal_host_frame_attach_ack_timeout_is_positive() -> None:
     assert host.frame_attach_ack_timeout_seconds == 0.25
     with pytest.raises(ValidationError, match="greater than 0"):
         TerminalHostConfig(frame_attach_ack_timeout_seconds=0)
+
+
+def test_terminal_host_write_ack_timeout_is_configurable() -> None:
+    assert TerminalHostConfig().model_dump().get("write_ack_timeout_seconds") == 6.0
+    config = TerminalHostConfig.model_validate({"write_ack_timeout_seconds": 0.25})
+    assert config.model_dump()["write_ack_timeout_seconds"] == 0.25
+
+
+@pytest.mark.parametrize("value", [0, -1, 30.01, float("inf"), float("-inf"), float("nan")])
+def test_terminal_host_rejects_invalid_write_ack_timeout(value: float) -> None:
+    with pytest.raises(ValidationError, match="write_ack_timeout_seconds"):
+        TerminalHostConfig.model_validate({"write_ack_timeout_seconds": value})

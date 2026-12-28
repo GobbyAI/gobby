@@ -3,8 +3,9 @@
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, StatusCode, header::CONTENT_TYPE, request::Parts},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{post, put},
 };
@@ -18,6 +19,7 @@ use uuid::Uuid;
 use super::{PREFIX, StoreState, error, internal_error, unavailable};
 use crate::{
     mark_due::Scheduled,
+    mcp::surface::class,
     store::{MemoryStore, MemoryType, StoreError},
     write::{
         policy::{MAX_SUPERSEDES, ScopeError, WriteScope, over_content_cap},
@@ -56,6 +58,14 @@ pub(super) fn router() -> Router<StoreState> {
         .route("/api/memories/{memory_id}/promote", post(promote))
         .route("/api/memories/{memory_id}/demote", post(demote))
         .route("/api/memories/{memory_id}/move", post(move_project))
+}
+
+pub(super) async fn admit_write(request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    match scope(&parts) {
+        Ok(_) => next.run(Request::from_parts(parts, body)).await,
+        Err(refusal) => refusal.into_response(),
+    }
 }
 
 async fn create(State(state): State<StoreState>, parts: Parts, body: Bytes) -> WriteReply {
@@ -98,7 +108,7 @@ async fn create(State(state): State<StoreState>, parts: Parts, body: Bytes) -> W
     detached(async move {
         let store = started(&state)?;
         let created = store.create(&new).await.map_err(|error| {
-            log::error!("Failed to create memory: {error}");
+            tracing::error!(error_class = class(&error), "Failed to create memory");
             internal_error()
         })?;
         for id in &new.supersedes {
@@ -242,7 +252,7 @@ async fn apply(state: StoreState, raw_id: String, id: Uuid, change: Change) -> W
 /// Finish a write after its client disconnects, so that a committed row still gets its
 /// projections.
 async fn detached(work: impl Future<Output = WriteReply> + Send + 'static) -> WriteReply {
-    tokio::spawn(work)
+    tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(work))
         .await
         .unwrap_or_else(|_| Err(internal_error().into()))
 }
@@ -278,7 +288,7 @@ fn failure(raw_id: &str, cause: &StoreError) -> Failure {
         StoreError::NotFound => error(StatusCode::NOT_FOUND, &format!("Memory {raw_id} not found")),
         StoreError::Rejected(message) => error(StatusCode::NOT_FOUND, message),
         cause => {
-            log::error!("Memory write failed: {cause}");
+            tracing::error!(error_class = class(cause), "Memory write failed");
             internal_error()
         }
     }

@@ -6,17 +6,20 @@ mod writes;
 use std::sync::{Arc, OnceLock};
 
 use axum::{
-    Json, Router,
-    extract::{Path, State},
+    Extension, Json, Router,
+    extract::{Path, Request, State},
     http::{Method, StatusCode, Uri},
-    middleware,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
 };
+use gobby_core::admission::Admission;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use self::query::Fields;
 use crate::{
+    projection_repair::Gate,
     search::Search,
     store::{ListFilter, MemoryLookup, MemoryStore, MemoryType, Visibility},
     write::policy::py_strip,
@@ -26,6 +29,7 @@ pub(crate) const PREFIX: &str = "/api/memories";
 const STATS: &str = "/api/memories/stats";
 const SEARCH: &str = "/api/memories/search";
 type StoreState = Arc<OnceLock<MemoryStore>>;
+pub(crate) type ReadyState = (StoreState, Arc<OnceLock<Gate>>);
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 /// Which of the 11 record rows a method and path name.
@@ -71,6 +75,18 @@ pub(crate) fn record_request(method: &Method, uri: &Uri) -> bool {
     record_row(method, uri.path()).is_some()
 }
 
+pub(crate) fn graph_read_request(method: &Method, path: &str) -> bool {
+    *method == Method::GET
+        && match path.strip_prefix("/api/memories/graph") {
+            Some("" | "/counts" | "/entities") => true,
+            Some(rest) => rest
+                .strip_prefix("/entities/")
+                .and_then(|tail| tail.strip_suffix("/neighbors"))
+                .is_some_and(|key| !key.is_empty() && !key.contains('/')),
+            None => false,
+        }
+}
+
 /// The first segments of the other memory routes under the prefix.
 const LITERALS: [&str; 7] = [
     "graph",
@@ -82,16 +98,55 @@ const LITERALS: [&str; 7] = [
     "crossrefs",
 ];
 
-pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Router<S> {
-    Router::new()
+pub(crate) fn router<S: Clone + Send + Sync + 'static>(
+    state: StoreState,
+    gate: Option<Arc<OnceLock<Gate>>>,
+) -> Router<S> {
+    let reads = Router::new()
         .route(PREFIX, get(list))
         .route(STATS, get(stats))
         .route(SEARCH, get(search))
-        .route("/api/memories/{memory_id}", get(one))
+        .route("/api/memories/{memory_id}", get(one));
+    let writes = writes::router();
+    let ready = gate.map(|gate| (Arc::clone(&state), gate));
+    let (reads, writes) = if let Some(ready) = ready.clone() {
+        (
+            reads.route_layer(middleware::from_fn_with_state(ready.clone(), admit_ready)),
+            writes
+                .route_layer(middleware::from_fn_with_state(ready, admit_ready))
+                .route_layer(middleware::from_fn(writes::admit_write)),
+        )
+    } else {
+        (reads, writes)
+    };
+    reads
         .route_layer(middleware::from_fn(admission::admit_read))
-        .merge(writes::router())
-        .merge(graph_reads::router())
+        .merge(writes)
+        .merge(graph_reads::router(ready))
         .with_state(state)
+}
+
+pub(crate) async fn admit_ready(
+    State((store, gate)): State<ReadyState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if gate.get().is_some_and(Gate::admits)
+        && store
+            .get()
+            .is_some_and(|store| store.family_context().config_epoch().revision > 0)
+    {
+        next.run(request).await
+    } else {
+        not_ready().into_response()
+    }
+}
+
+pub(crate) fn not_ready() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"code": "memory_unavailable", "detail": "Memory service unavailable"})),
+    )
 }
 
 /// The graph reads' project selector (`graph_reads.rs`).
@@ -134,13 +189,17 @@ impl ListQuery {
     }
 }
 
-async fn list(State(state): State<StoreState>, uri: Uri) -> Reply {
+async fn list(
+    State(state): State<StoreState>,
+    Extension(caller): Extension<Admission>,
+    uri: Uri,
+) -> Reply {
     let query = ListQuery::parse(&uri)?;
     let store = state.get().ok_or_else(unavailable)?;
     store
         .list_with_tags(
             ListFilter {
-                project_id: query.project_id.as_deref(),
+                project_id: admission::read_project(&caller, query.project_id.as_deref()),
                 memory_type: query.memory_type,
                 limit: query.limit.unwrap_or(50),
                 offset: query.offset.unwrap_or_default(),
@@ -165,11 +224,16 @@ fn parse_tags(value: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-async fn one(State(state): State<StoreState>, Path(id): Path<String>, uri: Uri) -> Reply {
+async fn one(
+    State(state): State<StoreState>,
+    Extension(caller): Extension<Admission>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Reply {
     let project_id = project_query(&uri);
     let store = state.get().ok_or_else(unavailable)?;
     match store
-        .get_live_reference(&id, project_id.as_deref())
+        .get_live_reference(&id, admission::read_project(&caller, project_id.as_deref()))
         .await
         .map_err(|_| internal_error())?
     {
@@ -181,11 +245,15 @@ async fn one(State(state): State<StoreState>, Path(id): Path<String>, uri: Uri) 
     }
 }
 
-async fn stats(State(state): State<StoreState>, uri: Uri) -> Reply {
+async fn stats(
+    State(state): State<StoreState>,
+    Extension(caller): Extension<Admission>,
+    uri: Uri,
+) -> Reply {
     let project_id = project_query(&uri);
     let store = state.get().ok_or_else(unavailable)?;
     store
-        .stats(project_id.as_deref())
+        .stats(admission::read_project(&caller, project_id.as_deref()))
         .await
         .map(Json)
         .map_err(|_| internal_error())
@@ -212,7 +280,11 @@ impl SearchQuery {
     }
 }
 
-async fn search(State(state): State<StoreState>, uri: Uri) -> Reply {
+async fn search(
+    State(state): State<StoreState>,
+    Extension(caller): Extension<Admission>,
+    uri: Uri,
+) -> Reply {
     let query = SearchQuery::parse(&uri)?;
     let store = state.get().ok_or_else(unavailable)?;
     let results = crate::search::search(
@@ -220,7 +292,7 @@ async fn search(State(state): State<StoreState>, uri: Uri) -> Reply {
         &Search {
             query: &query.q,
             embed_text: None,
-            project_id: query.project_id.as_deref(),
+            project_id: admission::read_project(&caller, query.project_id.as_deref()),
             include_global: true,
             memory_type: query.memory_type,
             limit: query.limit.unwrap_or(10).max(0) as usize,
@@ -231,7 +303,10 @@ async fn search(State(state): State<StoreState>, uri: Uri) -> Reply {
         },
     )
     .await
-    .map_err(|_| internal_error())?;
+    .map_err(|error| match error {
+        crate::store::StoreError::InvalidEmbeddingDimension => not_ready(),
+        _ => internal_error(),
+    })?;
     Ok(Json(
         json!({"query": query.q, "count": results.len(), "results": results}),
     ))

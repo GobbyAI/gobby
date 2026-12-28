@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use super::content::normalize_notification;
-use super::diagnostics::{compact_stderr, diagnostic_excerpt, redact, redacted_repr};
+use super::diagnostics::{compact_stderr, redact, redacted_repr};
 use super::filesystem::Root;
 use super::grok::normalize_grok_notification;
 use super::session::{SessionState, extract_session_id};
@@ -22,13 +22,12 @@ use super::{AcpEvent, ChildEnvironment, ClientError, PreToolCallback, requests};
 
 const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 const STDERR_SETTLE: Duration = Duration::from_millis(100);
-const WARN_EXCERPT: usize = 200;
 
 /// Explicit positive override, else a positive environment value, else 120 s
 /// (rulings §11). A value `Duration` cannot represent (NaN, infinity, or a finite
 /// value past its range) is unusable, like a nonpositive one, so precedence falls
 /// through to the next source.
-pub(crate) fn prompt_idle_timeout(explicit: Option<f64>, environment: Option<&OsStr>) -> Duration {
+pub fn prompt_idle_timeout(explicit: Option<f64>, environment: Option<&OsStr>) -> Duration {
     let usable = |seconds: f64| {
         (seconds > 0.0)
             .then(|| Duration::try_from_secs_f64(seconds).ok())
@@ -51,8 +50,8 @@ pub(crate) async fn cancel_preserving_interruption(
     interruption: io::Error,
     cancel: impl AsyncFnOnce() -> io::Result<()>,
 ) -> io::Error {
-    if let Err(error) = cancel().await {
-        log::debug!("ACP session/cancel failed during prompt cancellation: {error}");
+    if cancel().await.is_err() {
+        tracing::debug!("ACP session/cancel failed during prompt cancellation");
     }
     interruption
 }
@@ -158,7 +157,7 @@ impl Connection {
     }
 
     /// Parse one stdout line into a JSON object; blank and non-JSON lines are skipped.
-    fn parse_line(&self, line: &[u8], context: &str) -> Option<Map<String, Value>> {
+    fn parse_line(line: &[u8], phase: &'static str) -> Option<Map<String, Value>> {
         let lossy = String::from_utf8_lossy(line);
         let text = lossy.trim();
         if text.is_empty() {
@@ -171,10 +170,7 @@ impl Connection {
         match parsed {
             Some(Value::Object(message)) => Some(message),
             _ => {
-                log::warn!(
-                    "Non-JSON line {context}: {}",
-                    diagnostic_excerpt(text, &self.credentials, WARN_EXCERPT, false)
-                );
+                tracing::warn!(phase, bytes = line.len(), "Non-JSON ACP line");
                 None
             }
         }
@@ -221,7 +217,7 @@ impl Connection {
                 Ok(Ok(None)) => return Err(self.eof_error(method).await),
                 Ok(Ok(Some(line))) => line,
             };
-            let Some(message) = self.parse_line(&line, &format!("during {method}")) else {
+            let Some(message) = Self::parse_line(&line, "request") else {
                 continue;
             };
             if is_request(&message) {
@@ -234,9 +230,10 @@ impl Connection {
             }
             if let Some(response_id) = message.get("id") {
                 if *response_id != json!(id) {
-                    log::debug!(
-                        "Ignoring stale ACP {method} response id={}",
-                        redacted_repr(response_id, &self.credentials)
+                    tracing::debug!(
+                        target: "gobby.acp",
+                        bytes = response_id.to_string().len(),
+                        "Ignoring stale ACP response"
                     );
                     continue;
                 }
@@ -299,6 +296,12 @@ pub struct AcpPrompt {
     pub(crate) request_id: i64,
     pub(crate) session_id: String,
     pub(crate) pre_tool: Option<PreToolCallback>,
+    pub(crate) scoped_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    // If polling next() is interrupted during the callback, resume or drop
+    // rejects this request instead of leaving the provider waiting for it.
+    pub(crate) pending_permission: Option<Value>,
+    pub(crate) permission_closed: bool,
+    pub(crate) read_ahead: VecDeque<io::Result<Option<Vec<u8>>>>,
     pub(crate) pending: VecDeque<AcpEvent>,
     /// An authorized write that runs once its queued call event is delivered.
     pub(crate) write: Option<requests::PendingWrite>,
@@ -318,8 +321,69 @@ impl AcpPrompt {
         }
     }
 
+    async fn scoped_permission<'a>(&mut self, message: &'a Map<String, Value>) -> Option<&'a str> {
+        if self.permission_closed {
+            return None;
+        }
+        let cancelled = self.scoped_cancel.as_mut()?;
+        let reader = self.guard.as_mut()?;
+        let callback = self.pre_tool.as_ref();
+        let id = message.get("id")?;
+        if !(id.is_i64() || id.is_u64() || id.is_string()) {
+            return None;
+        }
+        let decision = requests::scoped_permission_option(
+            &self.conn,
+            message,
+            callback,
+            &self.session_id,
+            cancelled,
+        );
+        tokio::pin!(decision);
+        // The provider can finish while application policy is still deciding.
+        // Read ahead to reject the pending permission on finish, EOF or overflow.
+        let mut buffered_bytes = self
+            .read_ahead
+            .iter()
+            .filter_map(|frame| frame.as_ref().ok().and_then(Option::as_ref).map(Vec::len))
+            .sum::<usize>();
+        loop {
+            tokio::select! {
+                biased;
+                frame = reader.read_line() => {
+                    if let Ok(Some(line)) = &frame {
+                        buffered_bytes += line.len();
+                        if buffered_bytes > 16 * 1024 * 1024 || self.read_ahead.len() >= 64 {
+                            self.read_ahead.push_back(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "ACP permission backlog limit exceeded",
+                            )));
+                            self.permission_closed = true;
+                            return None;
+                        }
+                        self.permission_closed = serde_json::from_slice::<Map<String, Value>>(line)
+                            .is_ok_and(|message| {
+                                !is_request(&message)
+                                    && message.get("id").and_then(Value::as_i64) == Some(self.request_id)
+                            });
+                    } else {
+                        self.permission_closed = true;
+                    }
+                    self.read_ahead.push_back(frame);
+                    if self.permission_closed {
+                        return None;
+                    }
+                }
+                option = &mut decision => return option,
+            }
+        }
+    }
+
     /// The next event; `None` once the turn is complete.
     pub async fn next(&mut self) -> Option<Result<AcpEvent, ClientError>> {
+        if let Some(id) = self.pending_permission.take() {
+            requests::write_permission_outcome(&self.conn, &id, None).await;
+        }
         loop {
             if let Some(event) = self.pending.pop_front() {
                 return Some(Ok(event));
@@ -328,32 +392,57 @@ impl AcpPrompt {
                 return Some(Ok(write.complete(&self.conn).await));
             }
             let reader = self.guard.as_mut()?;
-            let line =
-                match tokio::time::timeout(self.conn.prompt_timeout, reader.read_line()).await {
-                    Err(_) => {
-                        self.finish();
-                        return Some(Err(ClientError::Timeout(format!(
-                            "Timed out waiting for ACP session/prompt response after {}s",
-                            seconds(self.conn.prompt_timeout)
-                        ))));
-                    }
-                    Ok(Err(error)) => {
-                        self.finish();
-                        return Some(Err(ClientError::Io(error)));
-                    }
-                    Ok(Ok(None)) => {
-                        log::debug!("{} ACP stdout EOF", self.conn.display_name);
-                        self.finish();
-                        return None;
-                    }
-                    Ok(Ok(Some(line))) => line,
-                };
-            let context = format!("from {} ACP", self.conn.display_name);
-            let Some(message) = self.conn.parse_line(&line, &context) else {
+            let frame = match self.read_ahead.pop_front() {
+                Some(buffered) => Ok(buffered),
+                None => tokio::time::timeout(self.conn.prompt_timeout, reader.read_line()).await,
+            };
+            let line = match frame {
+                Err(_) => {
+                    self.finish();
+                    return Some(Err(ClientError::Timeout(format!(
+                        "Timed out waiting for ACP session/prompt response after {}s",
+                        seconds(self.conn.prompt_timeout)
+                    ))));
+                }
+                Ok(Err(error)) => {
+                    self.finish();
+                    return Some(Err(ClientError::Io(error)));
+                }
+                Ok(Ok(None)) => {
+                    tracing::debug!(target: "gobby.acp", "ACP stdout EOF");
+                    self.finish();
+                    return None;
+                }
+                Ok(Ok(Some(line))) => line,
+            };
+            let Some(message) = Connection::parse_line(&line, "prompt") else {
                 continue;
             };
             if is_request(&message) {
                 let callback = self.pre_tool.as_ref().or(self.conn.pre_tool.as_ref());
+                if self.scoped_cancel.is_some()
+                    && message.get("method").and_then(Value::as_str)
+                        == Some("session/request_permission")
+                {
+                    let id = message["id"].clone();
+                    self.pending_permission = Some(id.clone());
+                    let option = self.scoped_permission(&message).await;
+                    let option = option.filter(|_| {
+                        self.scoped_cancel
+                            .as_ref()
+                            .is_some_and(|cancelled| !*cancelled.borrow())
+                    });
+                    self.pending_permission = None;
+                    requests::write_permission_outcome(&self.conn, &id, option).await;
+                    continue;
+                }
+                if self.permission_closed {
+                    self.conn
+                        .writer
+                        .error(&message["id"], -32000, "ACP prompt finished")
+                        .await;
+                    continue;
+                }
                 let (events, write) = requests::dispatch(&self.conn, &message, callback).await;
                 self.pending.extend(events);
                 self.write = write;
@@ -401,7 +490,11 @@ impl Drop for AcpPrompt {
         };
         let conn = self.conn.clone();
         let session_id = self.session_id.clone();
+        let pending_permission = self.pending_permission.take();
         runtime.spawn(async move {
+            if let Some(id) = pending_permission {
+                requests::write_permission_outcome(&conn, &id, None).await;
+            }
             let interruption = cancel_preserving_interruption(
                 io::Error::new(io::ErrorKind::Interrupted, "ACP prompt dropped"),
                 async || {
@@ -412,7 +505,7 @@ impl Drop for AcpPrompt {
             )
             .await;
             drop(guard);
-            log::debug!("{interruption}");
+            tracing::debug!(target: "gobby.acp", error_kind = ?interruption.kind(), "ACP prompt interrupted");
         });
     }
 }

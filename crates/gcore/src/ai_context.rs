@@ -87,8 +87,8 @@ impl AiContext {
         #[cfg(feature = "ai")]
         let tool_loop_limits = match ToolLoopLimits::resolve(source) {
             Ok(limits) => limits,
-            Err(error) if !strict_tool_loop_limits => {
-                log::warn!("failed to resolve tool-loop limits; using defaults: {error}");
+            Err(_) if !strict_tool_loop_limits => {
+                tracing::warn!("failed to resolve tool-loop limits; using defaults");
                 ToolLoopLimits::default()
             }
             Err(error) => return Err(error.into()),
@@ -354,7 +354,8 @@ impl ConfigSource for NoPrimaryAiConfigSource {
 pub struct PostgresAiConfigSource<'a, R> {
     conn: &'a mut postgres::Client,
     _resolver: R,
-    config_store_available: bool,
+    // Unknown until the first lookup. Cache the result only for this source.
+    config_store_available: Option<bool>,
 }
 
 #[cfg(feature = "postgres")]
@@ -366,12 +367,12 @@ where
         Self {
             conn,
             _resolver: resolver,
-            config_store_available: true,
+            config_store_available: None,
         }
     }
 
     pub fn config_store_available(&self) -> bool {
-        self.config_store_available
+        self.config_store_available != Some(false)
     }
 }
 
@@ -381,24 +382,33 @@ where
     R: FnMut(&str, &mut postgres::Client) -> anyhow::Result<String>,
 {
     fn snapshot_revision(&mut self) -> anyhow::Result<Option<i64>> {
-        if !self.config_store_available {
+        if !self.config_store_available() {
             return Ok(None);
         }
         crate::postgres::read_config_revision(self.conn).map(Some)
     }
 
     fn config_value(&mut self, key: &str) -> Option<String> {
-        if !self.config_store_available {
+        if self.config_store_available.is_none() {
+            match crate::postgres::can_read_config_value(self.conn) {
+                Ok(readable) => self.config_store_available = Some(readable),
+                Err(_) => {
+                    tracing::warn!("failed to check AI config read privileges");
+                    return None;
+                }
+            }
+        }
+        if !self.config_store_available() {
             return None;
         }
         match crate::postgres::read_config_value(self.conn, key) {
             Ok(raw) => raw.and_then(|raw| crate::config::decode_config_value(&raw)),
             Err(error) if config_store_unreadable(&error) => {
-                self.config_store_available = false;
+                self.config_store_available = Some(false);
                 None
             }
-            Err(error) => {
-                log::warn!("failed to read AI config key {key:?}: {error}");
+            Err(_) => {
+                tracing::warn!("failed to read AI config key {key:?}");
                 None
             }
         }

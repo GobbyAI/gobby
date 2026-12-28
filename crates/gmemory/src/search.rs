@@ -86,7 +86,7 @@ pub(crate) async fn search_with_metadata(
         .await
         .is_err()
     {
-        log::warn!("Memory surfaced statistics transaction failed");
+        tracing::warn!("Memory surfaced statistics transaction failed");
     }
     Ok(rows)
 }
@@ -105,6 +105,9 @@ async fn search_candidates_with_settings(
 ) -> Result<Vec<Value>> {
     if request.limit == 0 {
         return Ok(Vec::new());
+    }
+    if !request.query.is_empty() && settings.embedding_dimension().is_none() {
+        return Err(StoreError::InvalidEmbeddingDimension);
     }
     let rows = if request.query.is_empty() {
         let listed = store
@@ -133,7 +136,16 @@ async fn search_candidates_with_settings(
             .ok()
             .flatten()
             .ok_or(StoreError::Embedding)?;
-        let graph = settings.graph();
+        let graph = match settings.graph() {
+            Some(graph) => match graph.resolve(store.family_context()).await {
+                Ok(graph) => Some(graph),
+                Err(_) => {
+                    tracing::warn!("Memory graph search credential unavailable");
+                    None
+                }
+            },
+            None => None,
+        };
         hybrid(
             store,
             request,
@@ -251,7 +263,7 @@ async fn hybrid(
             transport::semantic(services.vector, services.embedding, width, filter.clone());
         let (keyword, graph, semantic) = tokio::join!(keyword, graph, semantic);
         let keyword = keyword.unwrap_or_else(|_| {
-            log::warn!("Memory hybrid keyword search failed");
+            tracing::warn!("Memory hybrid keyword search failed");
             Vec::new()
         });
         let semantic_ok = semantic.is_some();

@@ -48,6 +48,24 @@ impl DeliveryClaim {
                 == Some(self.dispatch_owner)
             && dispatch_started_at(marker) == Some(self.dispatch_started_at)
     }
+
+    pub async fn is_current(&self, pool: &Pool) -> Result<bool, DomainError> {
+        pool.read_snapshot(async |tx| -> Result<_, TransactionError> {
+            let Some(row) = tx
+                .query_opt(
+                    "SELECT variables -> $2::text FROM session_variables WHERE session_id = $1",
+                    &[&self.session_id, &PENDING],
+                )
+                .await?
+            else {
+                return Ok(false);
+            };
+            let marker: Option<Value> = row.try_get(0)?;
+            Ok(marker.as_ref().is_some_and(|marker| self.owns(marker)))
+        })
+        .await
+        .map_err(DomainError::internal)
+    }
 }
 
 fn dispatch_started_at(marker: &Value) -> Option<DateTime<Utc>> {

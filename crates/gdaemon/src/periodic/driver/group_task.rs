@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 
+use crate::lifecycle::no_worker::NoWorkerAuthority;
 use crate::periodic::admission::PlanSegment;
 use crate::periodic::registry::{
     AttemptContext, GroupSpec, LastResult, NativeStop, Registry, StepOutcome, StepResult,
@@ -163,6 +164,7 @@ pub(super) struct GroupTask {
     pub(super) mode: watch::Receiver<Mode>,
     /// Fires at lease stop, or when this group's generation is replaced or detached.
     pub(super) native_stop: watch::Receiver<bool>,
+    pub(super) authority: Option<Arc<NoWorkerAuthority>>,
     /// Fences results to the attached generation. Lease-native tasks use their lease's registry.
     pub(super) generation: Option<u64>,
     /// The next lease-owned due time when the mapped effect must reattach to each generation.
@@ -171,7 +173,12 @@ pub(super) struct GroupTask {
 
 impl GroupTask {
     fn stopped(&self) -> bool {
-        *self.mode.borrow() != Mode::Run || *self.native_stop.borrow()
+        *self.mode.borrow() != Mode::Run
+            || *self.native_stop.borrow()
+            || self
+                .authority
+                .as_ref()
+                .is_some_and(|proof| !proof.is_current())
     }
 
     /// Sleeps until `due`. False when the lease or the group's generation stopped first.
@@ -225,8 +232,9 @@ impl GroupTask {
             |saved| *saved.lock().unwrap_or_else(PoisonError::into_inner),
         );
         let mut seq: u64 = 0;
+        let mut previous_failure = None;
         loop {
-            if !self.sleep_until(due).await {
+            if !self.sleep_until(due).await || self.authority.is_some() && self.stopped() {
                 return;
             }
             seq += 1;
@@ -244,17 +252,18 @@ impl GroupTask {
                 .await
             {
                 Ok(iteration) => {
-                    let delay = iteration
-                        .next_delay
-                        .unwrap_or_else(|| self.cadence_delay(context.as_ref(), &iteration.result));
-                    if !iteration.result.ok {
+                    let delay = iteration.next_delay.unwrap_or_else(|| {
+                        self.cadence_delay(context.as_ref(), &iteration.result, worker.is_none())
+                    });
+                    let failure = (!iteration.result.ok).then_some(iteration.result.timed_out);
+                    if let Some(timed_out) = failure.filter(|_| failure != previous_failure) {
                         tracing::warn!(
                             group = %self.spec.group,
-                            error = iteration.result.error.as_deref().unwrap_or(""),
-                            timed_out = iteration.result.timed_out,
+                            timed_out,
                             "periodic iteration failed"
                         );
                     }
+                    previous_failure = failure;
                     self.registry.update(self.index, generation, |status| {
                         let now = Utc::now();
                         status.tick_count = status.tick_count.saturating_add(1);
@@ -274,7 +283,6 @@ impl GroupTask {
                 Err(Halt::Refused(reason)) => {
                     tracing::warn!(
                         group = %self.spec.group,
-                        %reason,
                         "worker refused a periodic request; the group is disabled"
                     );
                     self.registry.update(self.index, generation, |status| {
@@ -287,16 +295,25 @@ impl GroupTask {
         }
     }
 
-    /// The delay after an iteration that reported no explicit one. A group with a captured
-    /// cadence takes its interval from the attempt's epoch, and a failed run retries at the
-    /// lesser of that interval and its declared retry. Any other group keeps its fixed cadence.
-    fn cadence_delay(&self, context: Option<&AttemptContext>, result: &LastResult) -> Duration {
+    /// The delay after an iteration that reported no explicit one. The owning step's cadence
+    /// takes precedence, including its shorter failure retry. Workerless runs then use the
+    /// group's interval rule, with the fixed cadence as the default.
+    fn cadence_delay(
+        &self,
+        context: Option<&AttemptContext>,
+        result: &LastResult,
+        workerless: bool,
+    ) -> Duration {
         let captured = self.registry.captured_cadence(&self.spec.group);
         let Some((interval, retry)) = captured
             .zip(context)
             .map(|(resolve, context)| resolve(&context.epoch))
         else {
-            return self.spec.cadence.next;
+            return context
+                .filter(|_| workerless)
+                .map_or(self.spec.cadence.next, |context| {
+                    self.spec.native_interval(&context.epoch)
+                });
         };
         match retry {
             Some(retry) if !result.ok => interval.min(retry),

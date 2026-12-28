@@ -278,8 +278,8 @@ impl CheckoutProbe for GitCheckoutProbe {
                 Ok(Some(dirty)) if dirty.is_empty() => CheckoutState::Clean,
                 Ok(Some(dirty)) => CheckoutState::Dirty(dirty),
                 Ok(None) => CheckoutState::Unresolved,
-                Err(error) => {
-                    tracing::warn!(%error, "holder checkout read failed");
+                Err(_) => {
+                    tracing::warn!("holder checkout read failed");
                     CheckoutState::Unresolved
                 }
             }
@@ -288,12 +288,10 @@ impl CheckoutProbe for GitCheckoutProbe {
 
     fn recipient_checkout<'a>(&'a self, recipient: &'a str) -> BoxFut<'a, Option<String>> {
         Box::pin(async move {
-            self.recipient_root(recipient)
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "recipient checkout read failed");
-                    None
-                })
+            self.recipient_root(recipient).await.unwrap_or_else(|_| {
+                tracing::warn!("recipient checkout read failed");
+                None
+            })
         })
     }
 

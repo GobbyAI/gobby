@@ -267,6 +267,35 @@ async def test_dispatch_records_the_write_origin_in_the_composer_ledger(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("remote", [False, True], ids=["non-control", "remote"])
+async def test_non_control_dispatch_records_once(
+    monkeypatch: pytest.MonkeyPatch, remote: bool
+) -> None:
+    coordinator, _, store = _coordinator()
+    terminal_id = next(iter(store.rows))
+    ledger = coordinator.composer_ledger
+    ledger.release(terminal_id)
+    monkeypatch.setattr("gobby.terminals.write_coordinator.is_local_machine", lambda _: not remote)
+
+    async def remote_write(terminal: Terminal, request: WriteRequest) -> Delivered:
+        assert ledger.read(terminal.id).pending == request.payload
+        return Delivered()
+
+    monkeypatch.setattr("gobby.terminals.write_coordinator.remote_terminal.write", remote_write)
+    result = await coordinator.write(
+        WriteRequest(
+            terminal_id=terminal_id,
+            action_key="one",
+            origin="automatic",
+            kind="text",
+            payload="continue",
+        )
+    )
+    assert isinstance(result, Delivered)
+    assert ledger.read(terminal_id) == LedgerRead("held", pending="continue", unsubmitted=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("delivered", [True, False])
 async def test_operator_type_erase_requires_delivery_confirmation(delivered: bool) -> None:
     coordinator, runtime, _store, terminal = _counting_coordinator()

@@ -135,6 +135,6 @@ fn report_join(result: Result<(), JoinError>) {
     if let Err(error) = result
         && !error.is_cancelled()
     {
-        tracing::warn!(%error, "WebSocket callback task failed");
+        tracing::warn!("WebSocket callback task panicked");
     }
 }

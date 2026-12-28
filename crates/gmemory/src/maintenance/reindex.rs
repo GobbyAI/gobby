@@ -69,14 +69,14 @@ impl Maintenance {
                 state.flight = Some(flight.clone());
                 let invalidation = state.invalidation;
                 let service = Arc::clone(self);
-                tokio::spawn(async move {
+                tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
                     let result = service.rebuild(None).await;
                     let mut state = service.reindex.state();
                     send.send_replace(Some(result));
                     if state.invalidation == invalidation {
                         state.flight = None;
                     }
-                });
+                }));
                 flight
             }
         };
@@ -95,14 +95,14 @@ impl Maintenance {
                 return json!({"success": false, "error": "Vector store or embedding function not configured"});
             }
             Err(_) => {
-                log::warn!("Memory embedding reindex unavailable");
+                tracing::warn!("Memory embedding reindex unavailable");
                 return failed(0);
             }
         };
         let rows = match self.rows(project).await {
             Ok(rows) => rows,
             Err(_) => {
-                log::warn!("Memory embedding reindex source read failed");
+                tracing::warn!("Memory embedding reindex source read failed");
                 return failed(0);
             }
         };
@@ -112,7 +112,7 @@ impl Maintenance {
                 if project.is_none() {
                     self.reindex.state().completed = None;
                 }
-                log::warn!("Memory embedding reindex failed");
+                tracing::warn!("Memory embedding reindex failed");
                 failed(rows.len())
             }
         }
@@ -143,7 +143,7 @@ impl Maintenance {
         let points = if collection_exists {
             vectors.ids(project).await?
         } else {
-            vectors.ensure(&self.store, project).await?;
+            vectors.create_missing(&self.store, project).await?;
             Default::default()
         };
         if eligible && collection_exists && points == expected_ids {

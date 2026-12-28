@@ -2,11 +2,47 @@ import type { ChatMessage } from "../../types/chat";
 import { mapStoredChatMessage } from "../../lib/chatMessageMapping";
 import { routeTransportMessage } from "./transportRouter";
 import type {
+  ConnectionRefs,
+  StreamExpiry,
   TransportConnectRef,
   UseChatTransportParams,
 } from "./transportTypes";
 
-const RECONNECT_DELAY_MS = 2000;
+export function cancelStreamExpiry(ref: ConnectionRefs["streamExpiryRef"]) {
+  if (ref.current && ref.current.timer !== null) {
+    window.clearTimeout(ref.current.timer);
+  }
+  ref.current = null;
+}
+
+function scheduleStreamExpiry(ctx: UseChatTransportParams) {
+  const ref = ctx.streamExpiryRef;
+  const requestId = ctx.activeRequestIdRef.current;
+  // A direct, queued or voice request can take over before the open stabilizes.
+  if (ref.current && ref.current.requestId !== requestId) {
+    cancelStreamExpiry(ref);
+  }
+
+  const expire = () => {
+    ref.current = null;
+    if (ctx.activeRequestIdRef.current !== requestId) return;
+    ctx.setIsStreaming(false);
+    ctx.setIsThinking(false);
+    ctx.activeRequestIdRef.current = null;
+  };
+  if (ref.current) {
+    if (ref.current.timer === null) expire();
+    return;
+  }
+
+  const expiry: StreamExpiry = { requestId, timer: null };
+  expiry.timer = window.setTimeout(() => {
+    if (ref.current !== expiry) return;
+    expiry.timer = null;
+    if (ctx.wsRef.current?.readyState !== WebSocket.OPEN) expire();
+  }, 30_000);
+  ref.current = expiry;
+}
 
 function reconnectAfterCriticalRoutingError(
   ctx: UseChatTransportParams,
@@ -19,18 +55,12 @@ function reconnectAfterCriticalRoutingError(
   ctx.wsRef.current = null;
   ctx.setIsConnected(false);
   ctx.setIsReconnecting(true);
-  if (ctx.reconnectTimeoutRef.current) {
-    window.clearTimeout(ctx.reconnectTimeoutRef.current);
-  }
   try {
     ws.close();
   } catch (error) {
     console.error("Failed to close WebSocket after routing error:", error);
   }
-  ctx.reconnectTimeoutRef.current = window.setTimeout(() => {
-    ctx.reconnectTimeoutRef.current = null;
-    connectRef.current?.();
-  }, RECONNECT_DELAY_MS);
+  ctx.backoff.schedule(() => connectRef.current?.());
 }
 
 export function connectChatTransport(
@@ -53,6 +83,10 @@ export function connectChatTransport(
 
   ws.onopen = () => {
     if (ctx.wsRef.current !== ws) return;
+    ctx.backoff.opened(
+      () => ctx.wsRef.current === ws && ws.readyState === WebSocket.OPEN,
+      () => cancelStreamExpiry(ctx.streamExpiryRef),
+    );
     if (import.meta.env.DEV) {
       console.debug("WebSocket connected");
     }
@@ -144,25 +178,11 @@ export function connectChatTransport(
     }
     ctx.setIsConnected(false);
     ctx.setIsReconnecting(true);
-    // Don't clear isStreaming/isThinking/activeRequestIdRef — the backend
-    // may still be working. Clearing these causes post-reconnect tool_status
-    // updates to be dropped as "stale". Only clear on explicit cancel or
-    // if reconnect timeout expires (30s).
-    window.setTimeout(() => {
-      // If still disconnected after 30s, assume the stream is dead
-      if (
-        !ctx.wsRef.current ||
-        ctx.wsRef.current.readyState !== WebSocket.OPEN
-      ) {
-        ctx.setIsStreaming(false);
-        ctx.setIsThinking(false);
-        ctx.activeRequestIdRef.current = null;
-      }
-    }, 30_000);
+    // The backend may still be working. Keep one deadline for the entire
+    // outage so failed attempts don't extend it or invalidate a later request.
+    scheduleStreamExpiry(ctx);
 
-    ctx.reconnectTimeoutRef.current = window.setTimeout(() => {
-      connectRef.current?.();
-    }, RECONNECT_DELAY_MS);
+    ctx.backoff.schedule(() => connectRef.current?.());
   };
 
   ws.onerror = (error) => {

@@ -128,7 +128,7 @@ impl RouteHandle {
         let metadata = event.metadata();
         let target = metadata.target();
         let (Some(surface), Some(level)) = (
-            classify::surface_for_target(target),
+            classify::surface_for_metadata(metadata),
             Level::from_tracing(*metadata.level()),
         ) else {
             return;

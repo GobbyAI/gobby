@@ -4,7 +4,7 @@ use std::path::Path;
 
 use axum::Json;
 use axum::body::Body;
-use axum::http::{HeaderValue, Request, StatusCode};
+use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use gobby_core::admission::{self, Admission, Caller};
 use gobby_core::postgres_pool::Pool;
@@ -15,14 +15,14 @@ use uuid::Uuid;
 use super::hub_ingress::read_checkout;
 use crate::node_commands::CheckoutResult;
 
-/// Hub-only handler. The front door binds admission and captures all client
-/// machine header values before stripping and stamping identity headers.
+/// Hub-only handler. The front door records whether the client supplied a machine
+/// header before stripping it and binding the verified identity.
 pub async fn serve(
     request: Request<Body>,
     hub_machine: &str,
     pool: Option<&Pool>,
     max_request_bytes: usize,
-    client_machine_headers: &[HeaderValue],
+    client_machine_header_supplied: bool,
 ) -> Response {
     let (parts, body) = request.into_parts();
     let Admission::Admitted(Caller::ApiKey { machine_id, .. }) = admission::of(&parts) else {
@@ -35,12 +35,7 @@ pub async fn serve(
     if machine_id == hub_machine {
         return detail(StatusCode::FORBIDDEN, "machine_is_local");
     }
-    let machine_header_agrees = match client_machine_headers {
-        [] => true,
-        [value] => value.to_str().ok() == Some(machine_id.as_str()),
-        _ => false,
-    };
-    if !machine_header_agrees {
+    if client_machine_header_supplied {
         return detail(StatusCode::UNPROCESSABLE_ENTITY, "invalid_body");
     }
     let checkout = match read_checkout(body, max_request_bytes).await {

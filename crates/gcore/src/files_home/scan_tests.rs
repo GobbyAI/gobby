@@ -109,6 +109,21 @@ fn fail_at(point: Point, nth: usize) -> Hook {
     })
 }
 
+/// The root's identity is that of the held directory, also once its path names another one.
+#[test]
+fn root_identity_stays_with_the_held_directory() -> TestResult {
+    let (_scratch, base) = scratch();
+    let root = private_root(&base);
+    let held = identity_of(&root);
+    let home = FilesHome::hold(&root)?;
+    assert_eq!(home.root_identity(), held);
+    fs::rename(&root, root.with_file_name("moved"))?;
+    fs::create_dir(&root)?;
+    assert_ne!(identity_of(&root), held);
+    assert_eq!(home.root_identity(), held);
+    Ok(())
+}
+
 /// Listing streams immediate names through independent cursors; a symlink root is refused for
 /// identity and removal; an interior symlink is removed as a leaf without being followed; a
 /// stale identity removes nothing.

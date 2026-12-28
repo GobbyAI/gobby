@@ -174,15 +174,16 @@ impl<C: WorkerChannel + Send + 'static> WorkerAction<C> {
             WorkerStatus::Timeout => {
                 let error = result.error.ok_or(ExchangeError::Unknown)?;
                 // The Python owner closes the execution, its active steps and child session.
-                if let Err(delivery_error) = invoke(
+                if invoke(
                     &self.exchange,
                     "cron.pipeline_failure",
                     json!({"project_id": project_id, "execution_id": execution_id, "error": error}),
                     None,
                 )
                 .await
+                .is_err()
                 {
-                    tracing::warn!(%execution_id, ?delivery_error, "cron pipeline timeout cleanup failed");
+                    tracing::warn!(%execution_id, "cron pipeline timeout cleanup failed");
                 }
                 Ok(Some(error))
             }

@@ -3,16 +3,26 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::write::{Kind, Origin, Step};
 
+#[cfg(unix)]
+mod guards;
 #[path = "composer_ledger/host_receipts.rs"]
 mod host_receipts;
 mod input;
 mod persistence;
+#[cfg(unix)]
+pub mod saver;
+#[cfg(unix)]
+pub(crate) use guards::WriteGuard;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +44,20 @@ pub enum ComposerRead {
         unsubmitted: bool,
     },
     Empty,
+}
+
+/// The parts of a held composer that a receipted clear key cannot change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldLineage {
+    epoch: String,
+    clean: u64,
+    human: u64,
+    typed: u64,
+    blocked: u64,
+    flagged: u64,
+    unflagged: u64,
+    dialog: u64,
+    wait_clean: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,6 +125,11 @@ pub struct ComposerLedger {
     subscription: Subscription,
     terminals: BTreeMap<String, Entry>,
     verified_writes: BTreeMap<String, host_receipts::PendingWrite>,
+    #[cfg(unix)]
+    guards: guards::WriteGuards,
+    unreadable_snapshot: bool,
+    #[cfg(unix)]
+    delivery_owner: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
@@ -129,6 +158,7 @@ struct Entry {
     interrupt_prior_human_seq: Option<u64>,
     interrupt_at: Option<f64>,
     flagged_at: Option<f64>,
+    daemon_enter_at: Option<f64>,
     #[serde(skip)]
     edit_count: Option<u32>,
     #[serde(skip)]
@@ -159,20 +189,76 @@ pub enum WaitOutcome {
 }
 
 impl ComposerLedger {
+    /// The previous state could not be recovered. Host events cannot prove it clean.
+    pub fn unreadable() -> Self {
+        Self {
+            unreadable_snapshot: true,
+            subscription: Subscription::Awaiting,
+            ..Self::default()
+        }
+    }
+
     /// Inspect recorded content. Write admission uses `read_for_delivery`.
     pub fn read(&self, terminal_id: &str) -> ComposerRead {
+        if self.unreadable_snapshot {
+            return ComposerRead::Blocked(BlockReason::Gap);
+        }
         self.terminals
             .get(terminal_id)
             .map_or(ComposerRead::Blocked(BlockReason::Untracked), Entry::read)
     }
 
-    /// Withhold proof for delivery until the current host subscription has caught up.
+    /// Read for delivery, withholding proof when the ledger cannot admit writes.
     pub fn read_for_delivery(&self, terminal_id: &str) -> ComposerRead {
-        if matches!(self.subscription, Subscription::Live) {
+        if self.delivery_ready() {
             self.read(terminal_id)
         } else {
             ComposerRead::Blocked(BlockReason::Gap)
         }
+    }
+
+    /// Read a known composer without mistaking a ledger-wide gap for a pane's gap.
+    pub fn tracked_read_for_delivery(&self, terminal_id: &str) -> Option<ComposerRead> {
+        if !self.delivery_ready() {
+            return None;
+        }
+        self.terminals.get(terminal_id).map(Entry::read)
+    }
+
+    fn delivery_ready(&self) -> bool {
+        #[cfg(unix)]
+        if self
+            .delivery_owner
+            .as_ref()
+            .is_some_and(|open| !open.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        !self.unreadable_snapshot && matches!(self.subscription, Subscription::Live)
+    }
+
+    /// Compare this before each clear step and settlement. Daemon erase steps
+    /// intentionally invalidate pending text without freeing the original hold.
+    pub fn held_lineage(&self, terminal_id: &str) -> Option<HeldLineage> {
+        if !matches!(
+            self.read_for_delivery(terminal_id),
+            ComposerRead::Held { .. }
+        ) {
+            return None;
+        }
+        let (epoch, _) = self.host_cursor()?;
+        let entry = self.terminals.get(terminal_id)?;
+        Some(HeldLineage {
+            epoch: epoch.into(),
+            clean: entry.clean_seq,
+            human: entry.human_seq,
+            typed: entry.typed_seq,
+            blocked: entry.unsafe_seq,
+            flagged: entry.flagged_seq,
+            unflagged: entry.unflagged_seq,
+            dialog: entry.dialog_seq,
+            wait_clean: entry.wait_clean,
+        })
     }
 
     pub fn await_subscription(&mut self) {
@@ -191,8 +277,15 @@ impl ComposerLedger {
             self.terminals.clear();
             self.host = Some((epoch.into(), 0));
             self.subscription = Subscription::Live;
+            #[cfg(unix)]
+            {
+                self.guards.retain_epoch(epoch);
+                if self.delivery_owner.is_some() {
+                    self.await_subscription();
+                }
+            }
         }
-        self.release(terminal_id);
+        self.reset_entry(terminal_id);
     }
 
     pub fn observe_host_event(
@@ -231,9 +324,13 @@ impl ComposerLedger {
                 if restoring || writer_connection != Some(connection_id) {
                     self.mark_gap(Some(&[terminal_id]));
                 }
+                #[cfg(unix)]
+                self.guards.observe(epoch, terminal_id, connection_id);
             }
             HostEvent::Exited { terminal_id } => {
                 self.terminals.remove(terminal_id);
+                #[cfg(unix)]
+                self.guards.forget_terminal(terminal_id);
             }
             HostEvent::Input {
                 terminal_id,
@@ -272,7 +369,11 @@ impl ComposerLedger {
             composer_gap,
         } = resume;
         match self.host_cursor() {
-            Some((prior, _)) if prior != epoch => self.terminals.clear(),
+            Some((prior, _)) if prior != epoch => {
+                self.terminals.clear();
+                #[cfg(unix)]
+                self.guards.retain_epoch(epoch);
+            }
             Some((_, seen)) if seq >= seen && gap => {
                 let complete = since == Some(seen)
                     && seq > seen
@@ -308,7 +409,7 @@ impl ComposerLedger {
     ) -> Option<WriteReceipt> {
         let entry = self.terminals.get_mut(terminal_id)?;
         if !matches!(origin, Origin::Operator | Origin::Attention) {
-            entry.daemon_write(next(&mut self.seq), step);
+            entry.daemon_write(next(&mut self.seq), step, received_at);
             return None;
         }
         let observed = input::operator(step, received_at);
@@ -359,16 +460,33 @@ impl ComposerLedger {
 
     pub fn record_submit(&mut self, terminal_id: &str, adopt: bool) {
         if adopt && !self.terminals.contains_key(terminal_id) {
-            self.release(terminal_id);
+            self.reset_entry(terminal_id);
         }
         if let Some(entry) = self.terminals.get_mut(terminal_id) {
-            entry.close_wait(WaitOutcome::Resumed);
-            let seq = next(&mut self.seq);
-            if entry.unflagged_seq > entry.clean_seq {
-                entry.clean_seq = seq;
-            } else {
-                entry.clean_seq = entry.clean_seq.max(entry.flagged_seq);
-            }
+            #[cfg(unix)]
+            self.guards
+                .retire_after_proof(terminal_id, || entry.consume_submit(&mut self.seq));
+            #[cfg(not(unix))]
+            entry.consume_submit(&mut self.seq);
+        }
+    }
+
+    /// Settle only the observed Enter covered by a delayed submit receipt.
+    pub fn record_late_submit(&mut self, terminal_id: &str, submitted_at: f64) {
+        let Some(entry) = self.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        if entry.flagged_seq <= entry.clean_seq || !submitted_at.is_finite() {
+            return;
+        }
+        let entered_at = if entry.human_seq == entry.flagged_seq {
+            entry.flagged_at
+        } else {
+            entry.daemon_enter_at
+        };
+        if entered_at.is_some_and(|at| at <= submitted_at) {
+            entry.clean_seq = entry.flagged_seq;
+            next(&mut self.seq);
         }
     }
 
@@ -409,6 +527,41 @@ impl ComposerLedger {
         self.terminals.get(terminal_id)?.unconsumed_submit_at()
     }
 
+    /// Capture a pending human submit's identity before reading its transcript.
+    pub fn pending_human_submits(&self) -> Vec<(String, u64, f64)> {
+        if !self.delivery_ready() {
+            return Vec::new();
+        }
+        self.terminals
+            .iter()
+            .filter_map(|(id, entry)| {
+                Some((id.clone(), entry.flagged_seq, entry.unconsumed_submit_at()?))
+            })
+            .collect()
+    }
+
+    /// Apply transcript evidence only if the captured human submit is still current.
+    pub fn settle_local_command(
+        &mut self,
+        terminal_id: &str,
+        epoch: &str,
+        submit_seq: u64,
+        submitted_at: f64,
+        row_at: f64,
+    ) {
+        if self.delivery_ready()
+            && self
+                .host_cursor()
+                .is_some_and(|(current, _)| current == epoch)
+            && self.terminals.get(terminal_id).is_some_and(|entry| {
+                entry.flagged_seq == submit_seq
+                    && entry.unconsumed_submit_at() == Some(submitted_at)
+            })
+        {
+            self.record_local_command(terminal_id, row_at);
+        }
+    }
+
     pub fn record_local_command(&mut self, terminal_id: &str, row_at: f64) {
         if let Some(entry) = self.terminals.get_mut(terminal_id)
             && entry.unconsumed_submit_at().is_some_and(|at| row_at >= at)
@@ -419,6 +572,12 @@ impl ComposerLedger {
     }
 
     pub fn release(&mut self, terminal_id: &str) {
+        #[cfg(unix)]
+        self.guards.retire_after_proof(terminal_id, || true);
+        self.reset_entry(terminal_id);
+    }
+
+    fn reset_entry(&mut self, terminal_id: &str) {
         self.terminals.insert(
             terminal_id.into(),
             Entry {
@@ -500,6 +659,18 @@ struct HumanInput<'a> {
 }
 
 impl Entry {
+    fn consume_submit(&mut self, sequence: &mut u64) -> bool {
+        self.close_wait(WaitOutcome::Resumed);
+        let prior_clean = self.clean_seq;
+        let seq = next(sequence);
+        if self.unflagged_seq > self.clean_seq {
+            self.clean_seq = seq;
+        } else {
+            self.clean_seq = self.clean_seq.max(self.flagged_seq);
+        }
+        self.clean_seq > prior_clean && matches!(self.read(), ComposerRead::Empty)
+    }
+
     fn active_block(&self) -> Option<BlockReason> {
         self.blocked.filter(|_| self.unsafe_seq > self.clean_seq)
     }
@@ -552,11 +723,11 @@ impl Entry {
         self.dialog_interrupt = false;
     }
 
-    fn daemon_write(&mut self, seq: u64, step: &Step) {
+    fn daemon_write(&mut self, seq: u64, step: &Step, received_at: f64) {
         self.edit_count = None;
         if step.kind == Kind::Key {
             match step.payload.as_str() {
-                "enter" => self.flagged_seq = seq,
+                "enter" => self.daemon_enter(seq, received_at),
                 "ctrl_u" | "ctrl_k" | "backspace" | "delete" => {
                     if self.pending_seq > self.clean_seq {
                         self.pending_text = None;
@@ -582,8 +753,13 @@ impl Entry {
                 text
             });
         if step.submit || (step.kind == Kind::Input && step.payload.contains('\r')) {
-            self.flagged_seq = seq;
+            self.daemon_enter(seq, received_at);
         }
+    }
+
+    fn daemon_enter(&mut self, seq: u64, received_at: f64) {
+        self.flagged_seq = seq;
+        self.daemon_enter_at = received_at.is_finite().then_some(received_at);
     }
 
     fn human(&mut self, seq: &mut u64, event: HumanInput<'_>) {
@@ -675,6 +851,7 @@ impl Entry {
             Some(true) => {
                 self.flagged_seq = seq;
                 self.flagged_at = event.received_at.is_finite().then_some(event.received_at);
+                self.daemon_enter_at = None;
             }
             Some(false) => {}
         }
@@ -684,4 +861,44 @@ impl Entry {
 fn next(seq: &mut u64) -> u64 {
     *seq += 1;
     *seq
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracked_delivery_refuses_unreadable_snapshot_with_pane_gap() {
+        let mut ledger = ComposerLedger::unreadable();
+        ledger.record_spawn("pane", "epoch");
+        ledger.block("pane", BlockReason::Gap);
+
+        assert_eq!(
+            ledger.read_for_delivery("pane"),
+            ComposerRead::Blocked(BlockReason::Gap)
+        );
+        assert_eq!(ledger.tracked_read_for_delivery("pane"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_delivery_refuses_closed_owner_with_pane_gap() {
+        let mut ledger = ComposerLedger::default();
+        ledger.record_spawn("pane", "epoch");
+        ledger.block("pane", BlockReason::Gap);
+        let owner = Arc::new(AtomicBool::new(true));
+        ledger.delivery_owner = Some(Arc::clone(&owner));
+
+        assert_eq!(
+            ledger.tracked_read_for_delivery("pane"),
+            Some(ComposerRead::Blocked(BlockReason::Gap))
+        );
+        owner.store(false, Ordering::Release);
+
+        assert_eq!(
+            ledger.read_for_delivery("pane"),
+            ComposerRead::Blocked(BlockReason::Gap)
+        );
+        assert_eq!(ledger.tracked_read_for_delivery("pane"), None);
+    }
 }
