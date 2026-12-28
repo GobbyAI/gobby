@@ -161,6 +161,7 @@ impl Rig {
         let control = Arc::new(RunControl::new(
             fx.pool(),
             RunPorts {
+                machine_id: MACHINE,
                 executor,
                 loader,
                 sessions: sessions.clone(),
