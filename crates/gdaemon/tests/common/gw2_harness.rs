@@ -1710,7 +1710,18 @@ fn run_rust_daemon() -> ! {
         GatewayMount::Proxy
     };
     let selection = std::env::var(NATIVE_TOOLS_VARIABLE).unwrap_or_default();
-    if selection == NATIVE_EXTERNAL_FIXTURE {
+    let native_tools: Vec<ToolKey> = selection
+        .split(',')
+        .filter(|key| !key.is_empty() && *key != NATIVE_EXTERNAL_FIXTURE)
+        .map(|key| {
+            let (server, tool) = key.split_once(':').expect("a server:tool key");
+            ToolKey::new(server, tool)
+        })
+        .collect();
+    if selection
+        .split(',')
+        .any(|key| key == NATIVE_EXTERNAL_FIXTURE)
+    {
         assert_eq!(mount, GatewayMount::Native);
         // This binary hosts no child watchdog, and a launch refuses a server log behind a link,
         // as the system temporary directory is on macOS.
@@ -1721,20 +1732,15 @@ fn run_rust_daemon() -> ! {
             server_log: home.join("logs").join("mcp-servers.log"),
             ..PoolConfig::default()
         };
-        gobby_daemon::serve::run_form_with_native_external_mcp(StartForm::Worker, config, |_| {
-            FixtureProbes
-        })
+        gobby_daemon::serve::run_form_with_native_external_mcp(
+            StartForm::Worker,
+            &native_tools,
+            config,
+            |_| FixtureProbes,
+        )
         .expect("serve the isolated Rust runner with native external MCP");
         std::process::exit(0);
     }
-    let native_tools: Vec<ToolKey> = selection
-        .split(',')
-        .filter(|key| !key.is_empty())
-        .map(|key| {
-            let (server, tool) = key.split_once(':').expect("a server:tool key");
-            ToolKey::new(server, tool)
-        })
-        .collect();
     gobby_daemon::serve::run_form_with_native_tools(
         StartForm::Worker,
         RunnerMode::Rust,

@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 
 use crate::common::gw2_harness::{
     AgentSession, GatewayHarness, HarnessOptions, NATIVE_EXTERNAL_FIXTURE, POLICY_PROBE_BOOTSTRAP,
-    SEED_MACHINE_ID, SEED_PROJECT_ID, seed_project, seed_recording_server,
+    RECORDING_SERVER, RECORDING_TOOL, SEED_MACHINE_ID, SEED_PROJECT_ID, seed_project,
+    seed_recording_server,
 };
 use crate::mcp_gw2_agent::{
     CALL_PATH, Counts, MARKS, Mark, NOTHING, OPEN_ERRORS, OTHER_PROJECT, assert_blocked,
@@ -124,6 +125,133 @@ fn serve_external_mcp_scopes_cancellation_before_and_after_send() {
     });
     assert_eq!(own_cancel, (200, json!({"cancelled": true})));
     assert_eq!(reply.1["error_code"], "CANCELLED", "{reply:?}");
+}
+
+/// The management tool that connects a server before it answers.
+const ADD_SERVER: (&str, &str) = ("gobby", "add_mcp_server");
+const REFRESH_TIMEOUT: &str = "mcp_client_proxy.refresh_timeout";
+
+#[test]
+fn a_management_tool_connects_a_server_on_the_gateways_backend() {
+    let harness = management_harness();
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    let before = mark(&harness);
+    assert!(
+        add_recording_server(&harness, "fixture-added"),
+        "the management tool reaches an external backend"
+    );
+    let child = harness.recording_server_pid();
+    let answered = post(
+        &harness,
+        CALL_PATH,
+        &agent.headers(),
+        &json!({
+            "server_name": "fixture-added",
+            "tool_name": RECORDING_TOOL,
+            "arguments": {"payload": "same child"},
+        }),
+    );
+    assert_completed(&answered, "same child");
+    assert_eq!(
+        harness.recording_server_pid(),
+        child,
+        "the call reuses the connection the management tool opened"
+    );
+    assert_eq!(
+        events(&harness, &before, "call_request").len(),
+        0,
+        "the worker dispatches neither call"
+    );
+}
+
+#[test]
+fn a_published_configuration_change_reaches_a_tool_call() {
+    let harness = management_harness();
+    assert!(
+        add_recording_server(&harness, "fixture-before"),
+        "the default budget connects the server"
+    );
+    // No process starts and lists its tools within one millisecond.
+    publish_refresh_timeout(&harness, 0.001);
+    wait_for_connected(&harness, "short", false);
+    publish_refresh_timeout(&harness, 300.0);
+    wait_for_connected(&harness, "restored", true);
+}
+
+fn management_harness() -> GatewayHarness {
+    let (server, tool) = ADD_SERVER;
+    external_harness(&[NATIVE_EXTERNAL_FIXTURE, &format!("{server}:{tool}")])
+}
+
+/// Adds the seeded recording server once more under `name`, and answers whether it connected.
+/// Its own description keeps the daemon from asking a model for one.
+fn add_recording_server(harness: &GatewayHarness, name: &str) -> bool {
+    let rows = harness.query(
+        "SELECT args ->> 0 FROM mcp_servers WHERE name = $1",
+        &[&RECORDING_SERVER],
+    );
+    let launcher: String = rows.first().expect("the seeded recording server").get(0);
+    let (server, tool) = ADD_SERVER;
+    let headers = [(
+        "authorization",
+        format!("Bearer {}", harness.operator_key()),
+    )];
+    let (status, answer) = post(
+        harness,
+        CALL_PATH,
+        &headers,
+        &json!({
+            "server_name": server,
+            "tool_name": tool,
+            "arguments": {
+                "name": name,
+                "transport": "stdio",
+                "command": "/bin/sh",
+                "args": [launcher],
+                "description": "Records its calls.",
+                "scope": "global",
+            },
+        }),
+    );
+    assert_eq!(status, 200, "adding {name} answered {answer}");
+    assert_eq!(
+        answer["result"]["success"], true,
+        "adding {name} answered {answer}"
+    );
+    answer["result"]["connected"]
+        .as_bool()
+        .expect("the add answers its connection state")
+}
+
+fn publish_refresh_timeout(harness: &GatewayHarness, seconds: f64) {
+    let path = gobby_runtime::PUBLIC_CONFIG_VALUES_PATH;
+    let operator = json!({"Authorization": format!("Bearer {}", harness.operator_key())});
+    let (status, current) = harness.request("GET", path, operator.clone(), Value::Null);
+    assert_eq!(status, 200, "reading the configuration answered {current}");
+    let (status, applied) = harness.request(
+        "PATCH",
+        path,
+        operator,
+        json!({
+            "expected_revision": current["revision"],
+            "values": {REFRESH_TIMEOUT: seconds},
+        }),
+    );
+    assert_eq!(status, 200, "publishing {seconds} answered {applied}");
+}
+
+/// Adds servers until one answers `connected`. Serve reads a published change within seconds.
+fn wait_for_connected(harness: &GatewayHarness, prefix: &str, connected: bool) {
+    let mut added = 0;
+    poll_fixture(Instant::now() + Duration::from_secs(60), || {
+        added += 1;
+        if add_recording_server(harness, &format!("fixture-{prefix}-{added}")) == connected {
+            return Some(());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        None
+    })
+    .unwrap_or_else(|| panic!("no add answered connected={connected} after {added} adds"));
 }
 
 #[path = "mcp_gw2_native_deadline.rs"]

@@ -142,10 +142,12 @@ where
 }
 
 /// Serve with native external MCP ownership for an isolated harness. The daemon CLI cannot select
-/// this entry point; the daemon itself always uses the default pool policy.
+/// this entry point; the daemon itself always uses the default pool policy. `native_tools` are
+/// compiled Native.
 #[cfg(any(unix, windows))]
 pub fn run_form_with_native_external_mcp<P, F>(
     form: StartForm,
+    native_tools: &[ToolKey],
     config: crate::mcp_client::PoolConfig,
     probes: F,
 ) -> Result<ServeExit>
@@ -157,7 +159,7 @@ where
         form,
         RunnerMode::Rust,
         GatewayMount::Native,
-        &[],
+        native_tools,
         probes,
         None,
         Some(start::ServeFixture::NativeExternalMcp(config)),
