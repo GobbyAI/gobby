@@ -181,7 +181,8 @@ impl Fixture {
         let registry =
             ToolRegistry::new(vec![Box::new(Family(Arc::clone(&probe)))]).expect("fixture tools");
         let table = BackendTable::new(
-            ["echo", "fail", "held"].map(|tool| (ToolKey::new(SERVER, tool), Backend::Native)),
+            ["echo", "fail", "crash", "held"]
+                .map(|tool| (ToolKey::new(SERVER, tool), Backend::Native)),
             Some(Arc::new(Unused)),
         )
         .expect("native fixture backends");
