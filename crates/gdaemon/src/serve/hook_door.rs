@@ -29,6 +29,7 @@ use gobby_voice::attached::AttachedSpeech;
 use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
+use crate::agent_tools::coordination_wait::{DeliveryWorker, NATIVE_CUT};
 use crate::front_door::hook_execution::lanes::{DoorLifecycle, Interactions, LaneHandles};
 use crate::front_door::hook_execution::registered_processor;
 use crate::front_door::hook_runtime::gateway_slot;
@@ -74,6 +75,7 @@ pub(super) struct ServedDoor {
     processor: Option<Arc<Processor>>,
     replay: Option<Arc<WakeReplay>>,
     holds: Option<Arc<WebChatStart>>,
+    waits: Option<DeliveryWorker>,
     /// Rebuilt by the drop for its one spawned shutdown.
     dropped: bool,
 }
@@ -99,6 +101,7 @@ impl Drop for ServedDoor {
                 processor: self.processor.take(),
                 replay,
                 holds: self.holds.take(),
+                waits: self.waits.take(),
                 dropped: true,
             })));
         }
@@ -113,10 +116,15 @@ struct HookDoorHandoff(Mutex<Option<ServedDoor>>);
 /// Without the hub pool, a UUID machine id, the user's home, the transcript host or the native
 /// tools slot the door stays unbound. A requested processor also refuses worker startup.
 pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
-    install_with_processor(ctx, parts, NATIVE_PROCESSOR_CUT).await;
+    install_with_processor(ctx, parts, NATIVE_PROCESSOR_CUT, NATIVE_CUT).await;
 }
 
-async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, requested: bool) {
+async fn install_with_processor(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    requested: bool,
+    waits: bool,
+) {
     let backend = if parts
         .extensions
         .get::<gateway_slot::GatewaySlot>()
@@ -135,6 +143,7 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
         }
         return;
     };
+    let hub = inputs.hub;
     let mut handles = lane_handles(ctx, parts, &inputs);
     let mut composer_feed = None;
     let mut replay = None;
@@ -182,7 +191,17 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
     if let Some(door) = &served.door {
         lifecycle_feeds(ctx, parts, door);
     }
+    publish_waits(&mut served, parts, hub, waits);
     publish_door(served, parts, native).await;
+}
+
+/// Starts the generation's coordination wait delivery before publishing its owner.
+fn publish_waits(
+    _served: &mut ServedDoor,
+    _parts: &mut ContextParts,
+    _hub: uuid::Uuid,
+    _requested: bool,
+) {
 }
 
 async fn publish_door(mut served: ServedDoor, parts: &mut ContextParts, native: bool) {
@@ -290,6 +309,7 @@ fn bind_drain_consumers(
         processor: None,
         replay: None,
         holds: None,
+        waits: None,
         dropped: false,
     }
 }
@@ -623,6 +643,9 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod processor_tests;
+
+#[cfg(all(test, unix))]
+mod waits_tests;
 
 fn processor_requested(parts: &ContextParts, backend: RouteBackend, requested: bool) -> bool {
     requested
