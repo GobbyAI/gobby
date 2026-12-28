@@ -31,6 +31,10 @@ fn effects(fence: &WriteFence, rig: &Rig) -> TerminalWsEffects<FakeWorker> {
     effects_over(Arc::new(pool), rig)
 }
 
+async fn held() -> tokio::sync::OwnedMutexGuard<()> {
+    Arc::new(tokio::sync::Mutex::new(())).lock_owned().await
+}
+
 fn create() -> CreateTerminal {
     CreateTerminal {
         project_id: "synthetic-project".into(),
@@ -45,6 +49,7 @@ fn create() -> CreateTerminal {
 #[tokio::test(start_paused = true)]
 async fn after_the_loss_no_terminal_effect_reaches_the_worker() {
     let (_, terminal, request) = fixture();
+    let held = held().await;
     let created = Uuid::from_u128(9);
     let answers = [
         json!({"outcome": "delivered", "reason": null}),
@@ -59,7 +64,7 @@ async fn after_the_loss_no_terminal_effect_reaches_the_worker() {
     assert!(!effects.authority_lost());
 
     assert!(matches!(
-        effects.operator_write(&terminal, &request).await,
+        effects.operator_write(&held, &terminal, &request).await,
         Ok(OperatorWriteOutcome::Delivered)
     ));
     assert_eq!(effects.create(create()).await.terminal_id, Some(created));
@@ -69,7 +74,7 @@ async fn after_the_loss_no_terminal_effect_reaches_the_worker() {
     assert_eq!(before.len(), 4, "{before:?}");
 
     fence.mark_lost();
-    let written = effects.operator_write(&terminal, &request).await;
+    let written = effects.operator_write(&held, &terminal, &request).await;
     let after_create = effects.create(create()).await;
     let resized = effects.resize(&terminal, 40, 120).await;
     let killed = effects.kill(&terminal).await;
@@ -89,13 +94,14 @@ async fn after_the_loss_no_terminal_effect_reaches_the_worker() {
 #[tokio::test(start_paused = true)]
 async fn a_terminal_effect_queued_before_the_loss_is_refused_at_its_dispatch() {
     let (_, terminal, request) = fixture();
+    let held = held().await;
     let rig = rig([
         Answer::Held(json!({"outcome": "delivered", "reason": null})),
         Answer::Reply(json!({"killed": true, "error": null})),
     ]);
     let fence = WriteFence::new("terminallost0002", 1);
     let effects = effects(&fence, &rig);
-    let mut in_flight = effects.operator_write(&terminal, &request);
+    let mut in_flight = effects.operator_write(&held, &terminal, &request);
     assert!(futures_util::poll!(in_flight.as_mut()).is_pending());
     tokio::task::yield_now().await;
     assert_eq!(rig.worker.ops(), [OP]);
@@ -118,13 +124,14 @@ async fn a_terminal_effect_queued_before_the_loss_is_refused_at_its_dispatch() {
 #[tokio::test(start_paused = true)]
 async fn a_resize_queued_before_the_loss_sends_no_frame() {
     let (_, terminal, request) = fixture();
+    let held = held().await;
     let rig = rig([
         Answer::Held(json!({"outcome": "delivered", "reason": null})),
         Answer::Reply(json!({"applied": true})),
     ]);
     let fence = WriteFence::new("terminallost0003", 1);
     let effects = effects(&fence, &rig);
-    let mut in_flight = effects.operator_write(&terminal, &request);
+    let mut in_flight = effects.operator_write(&held, &terminal, &request);
     assert!(futures_util::poll!(in_flight.as_mut()).is_pending());
     tokio::task::yield_now().await;
     assert_eq!(rig.worker.ops(), [OP]);
@@ -145,6 +152,7 @@ async fn a_resize_queued_before_the_loss_sends_no_frame() {
 #[tokio::test(start_paused = true)]
 async fn terminal_tool_effects_queued_before_the_loss_send_no_frame() {
     let (_, terminal, request) = fixture();
+    let held = held().await;
     let rig = rig([
         Answer::Held(json!({"outcome": "delivered", "reason": null})),
         Answer::Reply(json!({"_type": "Delivered"})),
@@ -160,7 +168,7 @@ async fn terminal_tool_effects_queued_before_the_loss_send_no_frame() {
         native_gate: None,
     }
     .under_lease(&effects.pool);
-    let mut in_flight = effects.operator_write(&terminal, &request);
+    let mut in_flight = effects.operator_write(&held, &terminal, &request);
     assert!(futures_util::poll!(in_flight.as_mut()).is_pending());
     tokio::task::yield_now().await;
     assert_eq!(rig.worker.ops(), [OP]);

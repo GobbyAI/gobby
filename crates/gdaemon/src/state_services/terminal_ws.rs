@@ -108,6 +108,7 @@ pub(super) struct TerminalWsEffects<C = WorkerLink> {
 impl<C: WorkerChannel + Send + 'static> TerminalEffects for TerminalWsEffects<C> {
     fn operator_write<'a>(
         &'a self,
+        _: &'a tokio::sync::OwnedMutexGuard<()>,
         terminal: &'a Terminal,
         request: &'a gobby_terminals::ws::OperatorWrite,
     ) -> BoxFuture<

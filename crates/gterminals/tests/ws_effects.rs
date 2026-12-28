@@ -30,7 +30,7 @@ use gobby_terminals::ws::{
     TerminalLease, TerminalWs,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, OwnedMutexGuard, mpsc};
 use uuid::Uuid;
 
 use super::common::{Hub, terminal};
@@ -215,6 +215,7 @@ impl Effects {
 impl TerminalEffects for Effects {
     fn operator_write<'a>(
         &'a self,
+        _: &'a OwnedMutexGuard<()>,
         terminal: &'a Terminal,
         request: &'a OperatorWrite,
     ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {

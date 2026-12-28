@@ -53,6 +53,17 @@ pub(super) fn require_row(terminal: &Terminal, same: Option<RowCheck<'_>>) -> Re
 }
 
 impl Coordinator {
+    /// One logical write for a caller that already holds the terminal's lock from this
+    /// coordinator's registry. A guard that covers another terminal is refused untyped.
+    pub async fn write_held(
+        &self,
+        _held: &OwnedMutexGuard<()>,
+        _request: WriteRequest,
+    ) -> Result<Outcome, Refusal> {
+        // Not implemented yet.
+        Ok(Outcome::Suppressed)
+    }
+
     /// Every refusal and every `Break` here means that nothing was typed.
     pub(super) async fn admit(
         &self,

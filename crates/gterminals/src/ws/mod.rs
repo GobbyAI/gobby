@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use gobby_core::family::websocket::{WsConnectionId, WsSender};
 use serde_json::{Map, Value};
+use tokio::sync::OwnedMutexGuard;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -210,6 +211,7 @@ pub trait TerminalEffects: Send + Sync + 'static {
     /// Dispatch an admitted operator write through the configured host owner.
     fn operator_write<'a>(
         &'a self,
+        _held: &'a OwnedMutexGuard<()>,
         _terminal: &'a Terminal,
         _request: &'a OperatorWrite,
     ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {

@@ -1222,3 +1222,65 @@ async fn unnamed_keys_are_refused_before_any_latch() -> anyhow::Result<()> {
     assert!(hub.unresolved(row).await?.is_empty());
     Ok(())
 }
+
+fn typed() -> Step {
+    Step {
+        kind: Kind::Input,
+        payload: "typed".into(),
+        submit: false,
+    }
+}
+
+/// The WebSocket family already holds the terminal's lock when it dispatches operator input.
+#[tokio::test]
+async fn a_held_operator_write_finishes_and_lifts_the_quarantine() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let row = hub.insert(Backend::Native).await?;
+    let (leases, _events) = Registry::new(16);
+    let leases = Arc::new(leases);
+    let native = FakeRuntime::new();
+    let claim = pane_claim(&leases, row).await?;
+    let coordinator = Coordinator::new(hub.pool.clone(), Arc::clone(&leases), runtimes(&native));
+    coordinator.quarantine(row, "stuck").await?;
+
+    let held = leases.lock(row).await;
+    let request = operator(row, "operator-input", typed(), Some(claim));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        coordinator.write_held(&held, request),
+    )
+    .await??;
+
+    assert_eq!(outcome, Outcome::Delivered);
+    assert_eq!(native.payloads(), ["typed"]);
+    assert_eq!(hub.quarantine_key(row).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_write_refuses_a_guard_that_does_not_cover_its_terminal() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let row = hub.insert(Backend::Native).await?;
+    let other = hub.insert(Backend::Native).await?;
+    let (leases, _events) = Registry::new(16);
+    let leases = Arc::new(leases);
+    let (foreign, _foreign_events) = Registry::new(16);
+    let native = FakeRuntime::new();
+    let claim = pane_claim(&leases, row).await?;
+    let coordinator = Coordinator::new(hub.pool.clone(), Arc::clone(&leases), runtimes(&native));
+
+    let guards = [
+        ("another terminal", leases.lock(other).await),
+        ("another registry", foreign.lock(row).await),
+    ];
+    for (case, held) in &guards {
+        let request = operator(row, "operator-input", typed(), Some(claim));
+        let result = coordinator.write_held(held, request).await;
+        assert!(
+            matches!(result, Err(Refusal::StaleLease)),
+            "{case}: {result:?}"
+        );
+    }
+    assert!(native.calls().is_empty());
+    Ok(())
+}

@@ -149,7 +149,7 @@ async fn deliver(
     requester: Requester,
     write: &OperatorWrite,
 ) -> OperatorWriteOutcome {
-    let _terminal = lease.registry().lock(token.terminal_id).await;
+    let guard = lease.registry().lock(token.terminal_id).await;
     if lease
         .registry()
         .check_write_lease(token, requester, write.lease.generation)
@@ -171,7 +171,7 @@ async fn deliver(
     };
     let result = lease
         .effects()
-        .operator_write(&terminal, write)
+        .operator_write(&guard, &terminal, write)
         .await
         .unwrap_or_else(|_| OperatorWriteOutcome::Refused {
             reason: "runtime_unavailable".into(),
