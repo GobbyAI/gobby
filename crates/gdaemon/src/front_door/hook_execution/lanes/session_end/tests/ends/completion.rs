@@ -5,7 +5,7 @@
 
 use gobby_ingress::adapter_execution::{AdapterExecution, AdapterExecutionError};
 
-use super::super::live_message;
+use super::super::{Worker, live_message};
 use super::sweep::{Deliveries, hook_delivery};
 use super::*;
 use crate::front_door::hook_execution::lanes::LaneHandles;
