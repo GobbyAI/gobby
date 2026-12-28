@@ -186,7 +186,7 @@ pub struct LaunchEndpoint {
     pub codex_config_overrides: Vec<String>,
     /// The key's variable for the child alone.
     pub child_env: BTreeMap<String, String>,
-    /// Whether the server runs on this machine.
+    /// Whether the server runs on the agent's machine.
     pub is_local: bool,
     pub route: Option<LocalContextRoute>,
 }
@@ -215,11 +215,11 @@ pub async fn prepare_launch(
     state: &AiState,
     provider: &str,
     model: &str,
-    _elsewhere: bool,
+    elsewhere: bool,
     busy: BoxFut<'_, bool>,
 ) -> Result<Option<LaunchEndpoint>, &'static str> {
     let codex = provider == "codex";
-    let Some(ready) = ready(state, model, codex, Some(busy)).await? else {
+    let Some(ready) = ready(state, model, codex, elsewhere, Some(busy)).await? else {
         return Ok(None);
     };
     let Ready {
@@ -295,7 +295,7 @@ pub async fn prepare(
     state: &AiState,
     model: &str,
 ) -> Result<Option<PreparedEndpoint>, &'static str> {
-    let ready = ready(state, model, false, None).await?;
+    let ready = ready(state, model, false, false, None).await?;
     Ok(ready.map(|ready| PreparedEndpoint {
         model: ready.model,
         api_base: ready.endpoint.api_base,
@@ -317,12 +317,13 @@ struct Ready {
     identity: EndpointIdentity,
 }
 
-/// `codex` tells whether Codex itself talks to the endpoint. Without `busy` a loaded model is
-/// replaced unasked.
+/// `codex` tells whether Codex itself talks to the endpoint, `elsewhere` whether another machine
+/// does. Without `busy` a loaded model is replaced unasked.
 async fn ready(
     state: &AiState,
     model: &str,
     codex: bool,
+    elsewhere: bool,
     busy: Option<BoxFut<'_, bool>>,
 ) -> Result<Option<Ready>, &'static str> {
     // The caller passes a plain model on as it is.
@@ -376,9 +377,11 @@ async fn ready(
         base: vllm_origin(&endpoint.api_base),
         auth,
     };
+    // There the address is another server than the one this machine reaches.
+    let unseen = elsewhere && is_local && requested != AUTO;
     let model = match endpoint.protocol.as_str() {
         // Python asks a Responses endpoint nothing beforehand.
-        _ if responses => requested,
+        _ if responses || unseen => requested,
         "vllm" => server.vllm(requested).await?,
         "lmstudio" => server.lm_studio(requested, busy).await?,
         "ollama" => {
@@ -407,7 +410,7 @@ async fn ready(
         endpoint,
         model,
         key,
-        route: route.filter(|route| route.is_local && !responses),
+        route: route.filter(|route| route.is_local && !responses && !unseen),
         is_local,
         identity,
     }))

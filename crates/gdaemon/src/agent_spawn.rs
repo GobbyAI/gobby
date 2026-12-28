@@ -376,7 +376,7 @@ impl SpawnHost {
         if let Some(model) = &selection.model {
             let prepared = self
                 .io
-                .local_endpoint(self.machine, &selection.provider, model);
+                .local_endpoint(selection.machine, &selection.provider, model);
             selection.endpoint = match prepared.await {
                 Ok(endpoint) => endpoint,
                 Err(error) => return Ok(refusal(error)),
