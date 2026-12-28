@@ -75,13 +75,18 @@ impl BackupTool {
             return failure("Memory backup requires a verified project");
         };
         let family = store.family_context();
-        let values = family.config_epoch().active_values;
-        let enabled = values
-            .get("memory_backup.enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let epoch = family.config_epoch();
+        if epoch.revision <= 0 {
+            return failure("Memory backup configuration not available");
+        }
+        let values = epoch.active_values;
+        let enabled = match values.get("memory_backup.enabled") {
+            None => true,
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(_) => return failure("Memory backup configuration is invalid"),
+        };
         if !enabled {
-            return self.outcome(Ok(0));
+            return failure("Memory backup manager not available");
         }
         let path = match self {
             Self::Backup => {
