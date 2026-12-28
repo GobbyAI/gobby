@@ -15,6 +15,7 @@ use std::time::SystemTime;
 
 use super::comms::Console;
 use super::gdaemon_exec::Gdaemon;
+use super::observations;
 use super::operator::{projects, tasks, OperatorClient, OperatorOutput};
 use super::rollback::python_repr;
 use super::{
@@ -142,6 +143,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "health" => health::run(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
         "lease" => lease::run(rest, context).await,
+        "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
         // Three modules answer for this group, so that each has one owner. `postgres` owns the
         // group's own help and usage errors.
