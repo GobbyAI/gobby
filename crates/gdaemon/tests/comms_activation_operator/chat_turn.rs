@@ -237,6 +237,8 @@ impl Chat {
 
     async fn with_candidates(candidates: Value) -> Result<Self> {
         let native = Native::new().await?;
+        // Only a daemon with its lease stores a chat.
+        native.lease(1).await?;
         let pool = native.rig.pool.clone();
         pool.get()
             .await?
@@ -597,7 +599,6 @@ async fn a_failed_turn_is_told_once() -> Result<()> {
 async fn a_lost_lease_stores_no_chat_and_sends_no_reply() -> Result<()> {
     for loss in Loss::ALL {
         let chat = Chat::new().await?;
-        chat.native.lease(1).await?;
         chat.says(Uuid::new_v4(), "one").await?;
         assert_eq!(
             chat.comms.texts(),
@@ -611,7 +612,6 @@ async fn a_lost_lease_stores_no_chat_and_sends_no_reply() -> Result<()> {
         assert_eq!(chat.comms.texts(), ["answer: one"], "{loss:?}");
 
         let chat = Chat::new().await?;
-        chat.native.lease(1).await?;
         let turn = chat.waiting(Uuid::new_v4()).await?;
         let finish = async {
             chat.host.finish.notify_one();
@@ -648,6 +648,7 @@ async fn composed(name: &str) -> Result<(Native, Arc<Host>, ChannelConfig)> {
     ]);
     native.rig.seed_channel(&channel).await?;
     native.start(&channel).await?;
+    native.lease(1).await?;
     Ok((native, host, channel))
 }
 
@@ -800,7 +801,6 @@ async fn a_refused_message_reaches_no_chat() -> Result<()> {
 #[tokio::test]
 async fn an_answered_decision_runs_in_the_chat_and_shows_its_status() -> Result<()> {
     let (native, host, channel) = composed("chat-decision").await?;
-    native.lease(1).await?;
     let pool = &native.rig.pool;
     let fence = pool.capture_fence().write_fence_for(pool)?;
     responder(&native)?.bind_lease(&fence).await;
