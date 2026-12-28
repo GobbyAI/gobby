@@ -23,7 +23,7 @@ use gobby_core::{
     embedding_generation::{EmbeddingGenerationState, EmbeddingServingSlot, ProjectionSourceKind},
     family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, StartForm, config_channel},
     mcp::ToolRegistry,
-    postgres_pool::Pool,
+    postgres_pool::{Pool, TransactionError},
 };
 use gobby_runtime::{
     active_credentials::ActiveCredentials, config::active_state, secrets::SecretStore,
@@ -552,21 +552,20 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
             );
             points.insert(legacy.clone(), json!({"id": legacy}));
         }
-        {
-            let mut connection = pool.get().await.unwrap();
-            let transaction = connection.transaction().await.unwrap();
+        pool.fenced_transaction(None, async |transaction| {
             let deleted = transaction
                 .execute("DELETE FROM tools WHERE id = $1", &[&removed_tool])
-                .await
-                .unwrap();
+                .await?;
             assert_eq!(deleted, 1, "the downtime fixture must delete its source");
             let sequence = EmbeddingGenerationState::new(Arc::clone(&pool))
-                .append_change(&transaction, ProjectionSourceKind::Tool, &legacy, true)
+                .append_change(transaction, ProjectionSourceKind::Tool, &legacy, true)
                 .await
-                .unwrap();
+                .expect("record the downtime tombstone");
             assert!(sequence > journal["caught_up_watermark"].as_i64().unwrap());
-            transaction.commit().await.unwrap();
-        }
+            Ok::<_, TransactionError>(())
+        })
+        .await
+        .unwrap();
 
         let restart_revision = active_state(&pool, &token).await.unwrap().unwrap().revision;
         let door =
