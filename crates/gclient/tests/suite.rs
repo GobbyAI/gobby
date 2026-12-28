@@ -32,6 +32,9 @@ mod config_verb;
 #[path = "v1b_tokens.rs"]
 mod v1b_tokens;
 
+#[path = "v1b_ui.rs"]
+mod v1b_ui;
+
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;
 
