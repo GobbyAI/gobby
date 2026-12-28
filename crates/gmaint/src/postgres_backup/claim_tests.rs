@@ -4,7 +4,7 @@ use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use uuid::Uuid;
 
 use super::{Database, Inspection, PostgresBackup, RestoreOptions};
-use crate::files_archive::{HomeClaim, maintenance_claim};
+use crate::files_archive::{FilesArchiveError, HomeClaim, maintenance_claim};
 
 struct UnreachableDatabase;
 
@@ -39,10 +39,38 @@ async fn a_foreign_maintenance_claim_is_refused_before_postgres_io()
     Ok(())
 }
 
+#[tokio::test]
+async fn a_matching_maintenance_claim_reaches_bootstrap_lookup_and_stays_held()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let claim = maintenance_claim(home.path())?;
+    let expected =
+        "PostgreSQL bootstrap DSN is not configured. Run `gobby postgres install` first.";
+    let (backup, restore) = borrowed_errors(home.path(), &claim).await;
+
+    assert_eq!(backup.as_deref(), Some(expected));
+    assert_eq!(restore.as_deref(), Some(expected));
+    assert!(matches!(
+        maintenance_claim(home.path()),
+        Err(FilesArchiveError::Busy)
+    ));
+    drop(claim);
+    let _next = maintenance_claim(home.path())?;
+    Ok(())
+}
+
 async fn assert_claim_refused(home: &Path, claim: &HomeClaim) {
+    let expected = "Maintenance claim does not hold this Gobby home";
+    let (backup, restore) = borrowed_errors(home, claim).await;
+    assert_eq!(backup.as_deref(), Some(expected));
+    assert_eq!(restore.as_deref(), Some(expected));
+    assert!(!home.join("gobby.pid").exists());
+    assert!(!home.join("gobby.pid.lock").exists());
+}
+
+async fn borrowed_errors(home: &Path, claim: &HomeClaim) -> (Option<String>, Option<String>) {
     let postgres = PostgresBackup::new(home.into(), ProviderEnvironment::new());
     let cancel = CancelSignal::new();
-    let expected = "Maintenance claim does not hold this Gobby home";
 
     let backup = postgres
         .backup_with_claim(&UnreachableDatabase, None, &cancel, Some(claim))
@@ -57,8 +85,5 @@ async fn assert_claim_refused(home: &Path, claim: &HomeClaim) {
         )
         .await;
 
-    assert_eq!(backup.err().as_deref(), Some(expected));
-    assert_eq!(restore.err().as_deref(), Some(expected));
-    assert!(!home.join("gobby.pid").exists());
-    assert!(!home.join("gobby.pid.lock").exists());
+    (backup.err(), restore.err())
 }
