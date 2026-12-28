@@ -159,7 +159,7 @@ fn no_worker_native_invalidate_shares_maintenance_coordination() -> Result<()> {
          (gen_random_uuid(), 'memory/delete_relations', '{{ existing_relations }} {{ new_relations }}', '{}', 'global');",
     )?;
 
-    let graph = isolated_falkor()?.context("set the isolated Falkor fixture credential")?;
+    let graph = isolated_falkor()?;
     let config = FalkorConfig {
         host: graph.host,
         port: graph.port,

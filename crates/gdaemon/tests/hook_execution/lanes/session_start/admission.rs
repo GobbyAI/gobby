@@ -71,7 +71,7 @@ const RUN: &str = "26898000-0000-4000-8000-0000000000a1";
 /// because a rollout is never read through a symlink.
 pub(crate) fn start_hub() -> Result<Hub> {
     let mut hub = Hub::new(Some(HUB))?;
-    hub.pool = Arc::new(own_pool(&hub)?.with_fence(WriteFence::new(DEPLOYMENT, 1)));
+    hub.replace_pool(own_pool(&hub)?.with_fence(WriteFence::new(DEPLOYMENT, 1)));
     hub.home = hub.home.canonicalize()?;
     sql(
         &hub,

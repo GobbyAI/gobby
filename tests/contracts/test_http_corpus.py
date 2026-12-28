@@ -42,26 +42,6 @@ RECORD_ENV = "GOBBY_RECORD_HTTP_CONTRACTS"
 # A deployment token is 16 hex digits; a repeated digit keeps secret scanners quiet.
 SYNTHETIC_DEPLOYMENT_TOKEN = "f" * 16
 PYTHON_CASES = http_corpus.load_cases()
-# The object Rust mode adds to the recorded health body (docs/contracts/worker-protocol.md, the
-# admission report).
-RUST_MODE_HEALTH = {
-    "admission": {
-        "generation": 1,
-        "state": "open",
-        "failing_slot": None,
-        "incomplete_generations": 0,
-        "opened_worker_live": True,
-    },
-    "degraded": [],
-    "periodic": {
-        "withheld": {
-            "code-index-maintenance": "withheld:not_built",
-            "provider-capability-refresh": "withheld:not_built",
-            "session-kg": "withheld:not_built",
-        },
-        "missing_owners": [],
-    },
-}
 
 
 @pytest.fixture
@@ -435,11 +415,12 @@ def test_case_replays_equal(boundary: BoundaryHarness) -> None:
             result, actual = http_corpus.replay_case(
                 client, case, waivers=waivers, **_credentials(boundary)
             )
-            if case["name"] == "health_ok" and rust_runner:
-                # Compared as JSON text, because Python's == takes 1 and 1.0 for true.
-                added = json.dumps(actual["body"].pop("gdaemon", None), sort_keys=True)
-                assert added == json.dumps(RUST_MODE_HEALTH, sort_keys=True)
-                result = http_corpus.classify_replay(http_corpus.replay_view(case), actual, waivers)
+            if case["name"] == "health_ok" and not rust_runner:
+                # The recording holds the object only Rust mode adds
+                # (docs/contracts/worker-protocol.md, the admission report).
+                expected = http_corpus.replay_view(copy.deepcopy(case))
+                del expected["response"]["body"]["gdaemon"]
+                result = http_corpus.classify_replay(expected, actual, waivers)
             assert result.outcome in (PASSED, WAIVED), case["name"]
             if result.outcome == WAIVED:
                 assert result.waiver and result.decision, case["name"]

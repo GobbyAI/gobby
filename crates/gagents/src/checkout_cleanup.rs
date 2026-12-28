@@ -551,6 +551,7 @@ fn worktree_removal(entry: &mut Value, outcome: Outcome) -> bool {
                     | "merge_state_unresolvable",
                 ) if entry["reason"] == "expired" => "Git no longer reports the branch as merged",
                 Some("worktree_status_unavailable") => "Could not verify worktree status",
+                Some("merge_target_unresolvable") => "Landing branch unavailable",
                 _ if error["uncommitted_changes"] == true => "Worktree has uncommitted changes",
                 _ => error["error"]
                     .as_str()

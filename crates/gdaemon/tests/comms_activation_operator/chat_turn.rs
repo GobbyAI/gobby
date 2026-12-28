@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use gobby_chat::turn_output::{TurnOutput, TurnStreamError};
-use gobby_chat::ws_config::{ChatMode, LiveConfig};
+use gobby_chat::ws_config::{
+    AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
+    PersonaDelivery, WorktreeSelector,
+};
 use gobby_chat::ws_decisions::{DecisionError, DecisionHost, DecisionOutcome, DecisionRequest};
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_chat::ws_turn::{
@@ -60,6 +63,8 @@ struct Ran {
 struct Host {
     pool: OnceLock<Arc<Pool>>,
     ran: Mutex<Vec<Ran>>,
+    /// The session and mode of every stored mode.
+    modes: Mutex<Vec<(String, &'static str)>>,
     ended: Mutex<Vec<String>>,
     /// The sessions whose waiting turn was dropped.
     stopped: Mutex<Vec<String>>,
@@ -237,6 +242,68 @@ impl DecisionHost for Host {
     }
 }
 
+fn not_in_fixture() -> ConfigError {
+    ConfigError {
+        code: "FIXTURE",
+        message: "the fixture only stores modes".into(),
+    }
+}
+
+/// A turn stores its configured mode before the agent runs. Nothing else is configured here.
+impl ConfigHost for Host {
+    fn attached<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<AttachedConfig>, ConfigError>> {
+        Box::pin(async { Err(not_in_fixture()) })
+    }
+
+    fn worktree<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: Option<&'a str>,
+        _: WorktreeSelector<'a>,
+    ) -> BoxFut<'a, Result<ConfigWorktree, ConfigError>> {
+        Box::pin(async { Err(not_in_fixture()) })
+    }
+
+    fn validate_agent<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), ConfigError>> {
+        Box::pin(async { Err(not_in_fixture()) })
+    }
+
+    fn apply<'a>(
+        &'a self,
+        _: &'a Caller,
+        effect: ConfigEffect<'a>,
+    ) -> BoxFut<'a, Result<(), ConfigError>> {
+        Box::pin(async move {
+            let ConfigEffect::PersistModeVariables { session_id, mode } = effect else {
+                return Err(not_in_fixture());
+            };
+            let stored = (session_id.to_owned(), mode.as_str());
+            self.modes.lock().unwrap().push(stored);
+            Ok(())
+        })
+    }
+
+    fn dispatch_persona<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, PersonaDelivery> {
+        Box::pin(async { PersonaDelivery::Failed })
+    }
+}
+
 /// The backend over the hub, with a chat host and a chat in memory.
 struct Chat {
     native: Native,
@@ -276,8 +343,9 @@ impl Chat {
             revision: 1,
             active_values: Arc::new(values),
         });
+        let runtime = ChatRuntime::with_config_host(host.clone()).with_turn_host(host.clone());
         let backend = Arc::new(ChatSessionBackend::new(ChatSessionParts {
-            runtime: Arc::new(ChatRuntime::default().with_turn_host(host.clone())),
+            runtime: Arc::new(runtime),
             comms: comms.clone(),
             pool,
             machine_id: native.rig.machine,
@@ -370,6 +438,9 @@ async fn a_comms_sessions_messages_share_one_chat_with_its_settings() -> Result<
         content: content.into(),
     };
     assert_eq!(chat.host.ran(), [ran("one"), ran("two")]);
+    let mut modes = chat.host.modes.lock().unwrap().clone();
+    modes.dedup();
+    assert_eq!(modes, [(session.clone(), "plan")], "the stored mode");
     assert_eq!(chat.comms.texts(), ["answer: one", "answer: two"]);
     assert_eq!(chat.host.ended(), [] as [String; 0]);
 
@@ -429,23 +500,30 @@ async fn two_first_messages_at_once_store_one_chat() -> Result<()> {
     let sender = Uuid::new_v4();
     let (first, second) = tokio::join!(chat.says(sender, "one"), chat.says(sender, "two"));
     assert_eq!(chat.chats().await?.len(), 1);
-    // The responder never runs two turns of a conversation at once. Here the later one may
-    // interrupt the earlier, and nothing else may keep a turn from its answer.
-    let answered = match (&first, &second) {
-        (Ok(_), Ok(_)) => return Ok(()),
-        (Ok(_), Err(_)) => "one",
-        (Err(_), Ok(_)) => "two",
-        (Err(_), Err(_)) => "",
-    };
-    let ran = chat.host.ran();
-    let ran: Vec<_> = ran.iter().map(|ran| ran.content.as_str()).collect();
-    let told = format!(
-        "{first:?}, {second:?}, ran {ran:?}, told {:?}",
-        chat.comms.texts()
-    );
-    assert_eq!(chat.host.superseded.load(Ordering::SeqCst), 1, "{told}");
-    assert_eq!(ran.len(), 2, "{told}");
-    assert_eq!(ran[1], answered, "{told}");
+    // The later turn can interrupt the first before it reaches the host.
+    let mut expected = Vec::new();
+    if first.is_ok() {
+        expected.push("answer: one");
+    }
+    if second.is_ok() {
+        expected.push("answer: two");
+    }
+    assert!(!expected.is_empty(), "{first:?}, {second:?}");
+    let mut answers = chat.comms.texts();
+    answers.sort_unstable();
+    assert_eq!(answers, expected, "{first:?}, {second:?}");
+
+    // Hold a turn in the stream so this replacement must supersede an active turn.
+    let active = chat.waiting(sender).await?;
+    let superseded = chat.host.superseded.load(Ordering::SeqCst);
+    chat.says(sender, "replacement").await?;
+    assert_eq!(timeout(WAIT, active).await??, None);
+    assert_eq!(chat.host.superseded.load(Ordering::SeqCst), superseded + 1);
+    assert_eq!(chat.chats().await?.len(), 1);
+    let mut answers = chat.comms.texts();
+    assert_eq!(answers.pop().as_deref(), Some("answer: replacement"));
+    answers.sort_unstable();
+    assert_eq!(answers, expected);
     Ok(())
 }
 
@@ -685,7 +763,7 @@ async fn a_lost_lease_stores_no_chat_and_sends_no_reply() -> Result<()> {
 /// admit the member.
 async fn composed(name: &str) -> Result<(Native, Arc<Host>, ChannelConfig)> {
     let host = Arc::new(Host::default());
-    let runtime = ChatRuntime::default()
+    let runtime = ChatRuntime::with_config_host(host.clone())
         .with_turn_host(host.clone())
         .with_decision_host(host.clone());
     let native = chatting_with(Arc::new(runtime)).await?;
