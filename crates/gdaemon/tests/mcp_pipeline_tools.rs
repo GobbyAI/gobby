@@ -209,7 +209,7 @@ impl Rig {
         });
         let fixture = hub
             .runtime
-            .block_on(Fixture::serving(&hub, SERVER, families));
+            .block_on(Fixture::serving(&hub, SERVER, families, USER, MACHINE));
         Self {
             hub,
             fixture,

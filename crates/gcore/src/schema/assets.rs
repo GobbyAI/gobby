@@ -672,6 +672,12 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
         checksum: "fc068d034ec37b153547b51ebdfd924faed6ad8604b1a42fe1af5eeb1717e2d7",
         sql: include_str!("../../assets/schema/migrations/520_pipeline_execution_launch_scope.sql"),
     },
+    EmbeddedMigration {
+        version: 521,
+        filename: "521_fence_agent_run_credentials.sql",
+        checksum: "a17781e410618839cedcd87555cc39958822dac7ded65cf53a973b9413d37f0e",
+        sql: include_str!("../../assets/schema/migrations/521_fence_agent_run_credentials.sql"),
+    },
 ];
 // Numbered migrations after canonical baseline@420 land here.
 const _: &str = include_str!("../../assets/schema/migrations/.gitkeep");

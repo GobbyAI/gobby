@@ -521,8 +521,7 @@ async fn remove_with_services(
                 }
                 let remote = machine != local;
                 if (remote || expiry)
-                    && matches!(kind, Kind::Worktree)
-                    && crate::remote_stop::workspace_held_in(tx, id, machine)
+                    && crate::remote_stop::checkout_blocked_in(tx, machine, &path)
                         .await
                         .map_err(|_| unavailable("remote workspace hold unavailable"))?
                 {
