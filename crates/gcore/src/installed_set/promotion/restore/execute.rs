@@ -110,20 +110,30 @@ pub(super) fn execute_with(
         Ok(outcome) => return Ok(outcome),
         Err(cause) => cause,
     };
-    let not_replaced: Vec<&str> = stage
+    Err(failed_restore(&bin_dir, &request, &progress, cause))
+}
+
+fn failed_restore(
+    bin_dir: &Path,
+    request: &RestoreExecution<'_>,
+    progress: &Progress,
+    cause: io::Error,
+) -> io::Error {
+    let not_replaced: Vec<&str> = request
+        .stage
         .members()
         .iter()
         .map(|member| member.name)
         .filter(|name| !progress.replaced.contains(name))
         .collect();
-    let burn_note = burn_swapped_over(&bin_dir, &request, &progress);
-    Err(io::Error::other(format!(
+    let burn_note = burn_swapped_over(bin_dir, request, progress);
+    io::Error::other(format!(
         "restore of generation {} failed after the daemon was stopped; replaced: {}; \
          not replaced: {}; cause: {cause}; {burn_note}the daemon is stopped and was not restarted",
         request.generation_id,
         names(&progress.replaced),
         names(&not_replaced),
-    )))
+    ))
 }
 
 /// What the restore has done so far, which a failure reports and burns from.
