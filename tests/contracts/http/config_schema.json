@@ -2033,6 +2033,16 @@
           "machineExport": false,
           "default": 3
         },
+        "communications.chat_stop_timeout_seconds": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Seconds a native chat command waits for a stopped turn to end"
+        },
         "communications.enabled": {
           "type": "boolean",
           "namespace": "communications",

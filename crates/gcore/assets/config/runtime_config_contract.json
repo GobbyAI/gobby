@@ -2364,6 +2364,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 30,
+      "description": "Seconds a native chat command waits for a stopped turn to end",
+      "key": "communications.chat_stop_timeout_seconds",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": false,
       "key": "communications.enabled",
       "machineExport": false,
