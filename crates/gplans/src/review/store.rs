@@ -31,6 +31,9 @@ pub struct ReviewEvidence {
     pub lesson_mint_status: Option<String>,
     pub lesson_mint_detail: Option<Value>,
     pub manifest_state: Option<String>,
+    pub manifest_digest: Option<String>,
+    pub manifest_payload: Option<Value>,
+    pub manifest_result: Option<Value>,
 }
 
 impl ReviewEvidence {
@@ -64,6 +67,9 @@ impl ReviewEvidence {
             lesson_mint_status: row.try_get("lesson_mint_status")?,
             lesson_mint_detail: row.try_get("lesson_mint_detail")?,
             manifest_state: row.try_get("manifest_state")?,
+            manifest_digest: row.try_get("manifest_digest")?,
+            manifest_payload: row.try_get("manifest_payload")?,
+            manifest_result: row.try_get("manifest_result")?,
         })
     }
 
@@ -83,6 +89,53 @@ impl ReviewEvidence {
             "sections": self.sections
         })
     }
+}
+
+/// Record the publication intent before replacing the plan. Pending hashes live in the
+/// nullable result slot until the applied result replaces them.
+pub async fn begin_manifest_apply(
+    tx: &Transaction<'_>,
+    record: &ReviewEvidence,
+    digest: &str,
+    payload: &Value,
+    hashes: &Value,
+) -> Result<(), EvidenceError> {
+    tx.execute(
+        "UPDATE plan_review_evidence SET manifest_state = 'pending', manifest_digest = $2,
+                manifest_payload = $3, round_result = $3, manifest_result = $4
+         WHERE evidence_id = $1",
+        &[&record.id, &digest, payload, hashes],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn revoke_manifest_intent(
+    tx: &Transaction<'_>,
+    record: &ReviewEvidence,
+) -> Result<(), EvidenceError> {
+    tx.execute(
+        "UPDATE plan_review_evidence SET manifest_state = 'revoked', round_result = NULL
+         WHERE evidence_id = $1 AND manifest_state = 'pending'
+           AND finalized_at IS NULL AND expired_at IS NULL",
+        &[&record.id],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn complete_manifest_apply(
+    tx: &Transaction<'_>,
+    record: &ReviewEvidence,
+    result: &Value,
+) -> Result<(), EvidenceError> {
+    tx.execute(
+        "UPDATE plan_review_evidence SET manifest_state = 'applied', manifest_result = $2,
+                manifest_applied_at = now() WHERE evidence_id = $1",
+        &[&record.id, result],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Acquire the same per-plan transaction lock as Python, before taking evidence row locks.
