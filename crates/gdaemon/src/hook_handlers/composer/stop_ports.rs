@@ -83,6 +83,7 @@ pub struct StopRuntime {
     pub status: StatusSink,
     pub processor: Arc<Processor>,
     pub terminal: Arc<dyn StopTerminal>,
+    pub attached_speech: Option<Arc<gobby_voice::attached::AttachedSpeech>>,
     pub resume_wake: Arc<dyn ProviderResumeWake>,
 }
 

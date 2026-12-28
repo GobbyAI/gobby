@@ -374,6 +374,7 @@ fn lane_handles(
     );
     Some(LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         pool: Arc::clone(&inputs.pool),
         home: inputs.home.clone(),
         user_home: inputs.observer.user_home.clone(),

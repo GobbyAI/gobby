@@ -735,6 +735,7 @@ fn binding_with_summary_model<D: RuleDriver + 'static>(
             .unwrap_or_else(|| Arc::clone(&handles.attention));
         let handles = LaneHandles {
             comms_mirror_read: None,
+            attached_speech: None,
             status,
             stop,
             attention,

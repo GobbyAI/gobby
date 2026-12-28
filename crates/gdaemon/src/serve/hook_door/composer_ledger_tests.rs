@@ -113,6 +113,7 @@ impl Fixture {
         ));
         let handles = LaneHandles {
             comms_mirror_read: None,
+            attached_speech: None,
             pool: Arc::clone(&pool),
             home: path.clone(),
             user_home: path.clone(),

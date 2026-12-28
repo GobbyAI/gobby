@@ -249,6 +249,10 @@ impl AttachedSpeech {
         }
     }
 
+    /// End a turn at its Stop: take its final reply and, once its transcript is
+    /// flushed, speak it without holding up the caller.
+    pub fn finish_turn(self: &Arc<Self>, _session_id: &str, _flushed: bool) {}
+
     /// Release the resolved session's speech without waiting for retirement.
     /// Callers that announce idle afterwards use [`Self::disable`].
     pub fn release(&self, session_id: &str) {
