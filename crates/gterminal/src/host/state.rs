@@ -13,7 +13,9 @@ use tokio::sync::{watch, Mutex, RwLock};
 use super::backpressure::FrameMailbox;
 use super::config::HostConfig;
 use super::events::{EventReceiver, HostEvents};
-use super::helpers::{err, list_rows, resolved_spawn_cwd, s, spawn_fingerprint};
+use super::helpers::{
+    err, list_rows, prepared_spawn_replay, resolved_spawn_cwd, s, spawn_fingerprint,
+};
 use super::image::PinnedImage;
 #[cfg(feature = "vt-engine")]
 use super::spawn::{spawn_prepared, PreparedChild};
@@ -382,6 +384,11 @@ impl HostState {
         if self.draining.load(Ordering::SeqCst) {
             return err("host_draining");
         }
+        let clear_env = match extra.get("clear_env") {
+            None => false,
+            Some(Value::Bool(clear_env)) => *clear_env,
+            Some(_) => return err("invalid_clear_env"),
+        };
         let terminal_id = s(extra, "terminal_id");
         let spawn_key = s(extra, "spawn_key");
         let reservation_id = s(extra, "reservation_id");
@@ -419,6 +426,12 @@ impl HostState {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        if clear_env
+            && argv.first().is_some_and(|program| !program.contains('/'))
+            && !env.iter().any(|(name, _)| name == "PATH")
+        {
+            return err("spawn_path_required");
+        }
         let deadline_ms = extra
             .get("commit_deadline_ms")
             .and_then(Value::as_u64)
@@ -435,6 +448,8 @@ impl HostState {
             spawn_key: spawn_key.clone(),
         };
         let fingerprint = spawn_fingerprint(&argv, &env, &cwd, dims, &reservation_id, &reserve_key);
+        // Preserve the legacy fingerprint and distinguish the same spawn in clean mode.
+        let fingerprint = if clear_env { !fingerprint } else { fingerprint };
         // The child waits at the gate until commit, so the theme resolved here
         // answers its first OSC 10/11 query: the spawning client's own theme,
         // else the current ground of the `theme_from` pane (the daemon names
@@ -449,25 +464,7 @@ impl HostState {
         let spawn_theme = {
             let inner = self.inner.lock().await;
             if let Some(existing) = inner.terminals.get(&identity) {
-                if existing.fingerprint == fingerprint {
-                    return json!({
-                        "ok": true,
-                        "method": "spawn_prepared",
-                        "terminal_id": terminal_id,
-                        "spawn_key": spawn_key,
-                        "host_terminal_id": existing.host_terminal_id,
-                        "pgid": existing.pgid,
-                        "start_time": existing.start_time,
-                        "reservation_id": existing.reservation_id,
-                        "reserve_key": existing.reserve_key,
-                        "reserve_generation": existing.reserve_generation,
-                        "commit_state": match existing.commit_state {
-                            CommitState::Prepared => "prepared",
-                            CommitState::Committed => "committed",
-                        },
-                    });
-                }
-                return err("spawn_conflict");
+                return prepared_spawn_replay(existing, fingerprint);
             }
             let res = inner.reservations.get(&reservation_id);
             let Some(res) = res else {
@@ -486,11 +483,11 @@ impl HostState {
         #[cfg(feature = "vt-engine")]
         {
             let child = match spawn_prepared(
-                dims.0,
-                dims.1,
+                dims,
                 &cwd,
                 &argv,
                 &env,
+                clear_env,
                 self.config.scrollback_limits(),
                 spawn_theme.as_ref(),
             ) {
@@ -498,21 +495,9 @@ impl HostState {
                 Err(_) => return err("spawn_failed"),
             };
             let mut inner = self.inner.lock().await;
-            if inner.terminals.contains_key(&identity) {
+            if let Some(existing) = inner.terminals.get(&identity) {
                 drop(child);
-                let existing = inner.terminals.get(&identity).expect("just inserted");
-                return json!({
-                    "ok": true,
-                    "method": "spawn_prepared",
-                    "terminal_id": terminal_id,
-                    "spawn_key": spawn_key,
-                    "host_terminal_id": existing.host_terminal_id,
-                    "pgid": existing.pgid,
-                    "start_time": existing.start_time,
-                    "reservation_id": existing.reservation_id,
-                    "reserve_key": existing.reserve_key,
-                    "reserve_generation": existing.reserve_generation,
-                });
+                return prepared_spawn_replay(existing, fingerprint);
             }
             let Some(res) = inner.reservations.get_mut(&reservation_id) else {
                 drop(child);
