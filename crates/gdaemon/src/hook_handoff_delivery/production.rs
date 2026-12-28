@@ -655,7 +655,7 @@ impl TerminalContinuation {
             ledger: &self.panes.ledger.0,
             probe,
             pane,
-            receipts: &self.panes.receipts,
+            receipts: self.panes.receipts.as_ref(),
         }
     }
 }

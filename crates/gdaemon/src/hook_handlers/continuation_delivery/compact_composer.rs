@@ -6,7 +6,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_sessions::handoff_dispatch::DeliveryClaim;
 use gobby_sessions::tail_cursor::TailCursor;
 use gobby_sessions::transcript_service::HubTranscripts;
-use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
+use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_terminals::hold::HoldError;
 use gobby_terminals::write::verified_submit::{
     ComposerKey, ComposerProbe, ComposerState, VerifiedSubmitOutcome, VerifiedSubmitRequest,

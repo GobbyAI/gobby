@@ -925,33 +925,29 @@ fn exercise_held_agy_compact(
             )
         };
 
-        assert!(
-            owner
-                .schedule(
-                    fixture.pool.clone(),
-                    StagedDelivery {
-                        binding: binding.clone(),
-                        attempt_id: attempt_id.clone(),
-                        site: ClaimSite::Stop,
-                        composer,
-                        observe_boundary: std::future::pending(),
-                        agy_observer: Some(observation),
-                        codex_readiness: None,
-                        continuation_owner: Arc::new(fixture.owner(&ports)),
-                        continuation_target: |session_id| async move {
-                            (session_id == SESSION).then(|| ContinuationTarget {
-                                target: Target {
-                                    source: SessionSource::Agy,
-                                    ..target()
-                                },
-                                proof: None,
-                            })
+        assert!(owner.schedule(
+            fixture.pool.clone(),
+            StagedDelivery {
+                binding: binding.clone(),
+                attempt_id: attempt_id.clone(),
+                site: ClaimSite::Stop,
+                composer,
+                observe_boundary: std::future::pending(),
+                agy_observer: Some(observation),
+                codex_readiness: None,
+                continuation_owner: Arc::new(fixture.owner(&ports)),
+                continuation_target: |session_id| async move {
+                    (session_id == SESSION).then(|| ContinuationTarget {
+                        target: Target {
+                            source: SessionSource::Agy,
+                            ..target()
                         },
-                        transcripts: None,
-                    }
-                )
-                .await
-        );
+                        proof: None,
+                    })
+                },
+                transcripts: None,
+            }
+        ));
         let deadline = Duration::from_secs(5);
         timeout(deadline, composer_requested.notified())
             .await
@@ -1123,38 +1119,34 @@ fn staged_owner_releases_hold_then_waits_for_receipt_and_codex_readiness() -> an
         let composer = HeldCompact(released.clone());
         let observe_ready = ready.clone();
         let observe_checked = readiness_checked.clone();
-        assert!(
-            owner
-                .schedule(
-                    fixture.pool.clone(),
-                    StagedDelivery {
-                        binding: binding.clone(),
-                        attempt_id: attempt.clone(),
-                        site: ClaimSite::Stop,
-                        composer: async move { Some(composer) },
-                        observe_boundary: std::future::pending::<bool>(),
-                        agy_observer: None,
-                        codex_readiness: Some(Box::new(move || {
-                            observe_checked.notify_one();
-                            let outcome = if observe_ready.load(Ordering::Acquire) {
-                                Readiness::Ready
-                            } else {
-                                Readiness::Waiting
-                            };
-                            Box::pin(std::future::ready(outcome))
-                        })),
-                        continuation_owner: Arc::new(fixture.owner(&ports)),
-                        continuation_target: |session_id| async move {
-                            (session_id == SESSION).then(|| ContinuationTarget {
-                                target: target(),
-                                proof: None,
-                            })
-                        },
-                        transcripts: None,
-                    }
-                )
-                .await
-        );
+        assert!(owner.schedule(
+            fixture.pool.clone(),
+            StagedDelivery {
+                binding: binding.clone(),
+                attempt_id: attempt.clone(),
+                site: ClaimSite::Stop,
+                composer: async move { Some(composer) },
+                observe_boundary: std::future::pending::<bool>(),
+                agy_observer: None,
+                codex_readiness: Some(Box::new(move || {
+                    observe_checked.notify_one();
+                    let outcome = if observe_ready.load(Ordering::Acquire) {
+                        Readiness::Ready
+                    } else {
+                        Readiness::Waiting
+                    };
+                    Box::pin(std::future::ready(outcome))
+                })),
+                continuation_owner: Arc::new(fixture.owner(&ports)),
+                continuation_target: |session_id| async move {
+                    (session_id == SESSION).then(|| ContinuationTarget {
+                        target: target(),
+                        proof: None,
+                    })
+                },
+                transcripts: None,
+            }
+        ));
         let deadline = Duration::from_secs(5);
         timeout(deadline, released.notified()).await?;
         assert!(ports.trace().is_empty());
