@@ -1,5 +1,6 @@
 //! One-shot workspace commands. Parsing is kept separate from the TUI startup parser.
 
+pub(crate) mod click;
 pub mod comms;
 pub mod config;
 pub mod cron;
