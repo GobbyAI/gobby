@@ -1172,13 +1172,14 @@ fn start_input() -> StepInput<'static> {
     }
 }
 
+/// Renames the table as its owner; the pool's runtime role may not.
 async fn rename_interactions(pool: &Pool, from: &str, to: &str) -> Result<()> {
-    let sql = format!("ALTER TABLE {from} RENAME TO {to}");
-    pool.transaction::<_, TransactionError, _>(None, async |tx| {
-        tx.execute(sql.as_str(), &[]).await?;
-        Ok(())
-    })
-    .await?;
+    pool.get()
+        .await?
+        .batch_execute(&format!(
+            "RESET ROLE; ALTER TABLE {from} RENAME TO {to}; SET ROLE gobby_daemon_runtime"
+        ))
+        .await?;
     Ok(())
 }
 
