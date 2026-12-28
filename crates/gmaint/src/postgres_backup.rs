@@ -28,6 +28,9 @@ pub mod target;
 pub use hub::HubDatabase;
 use target::Target;
 
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+mod claim_tests;
+
 /// The dump inside a backup directory.
 pub const DUMP_NAME: &str = "gobby.dump";
 /// The dump until the backup is complete. A directory without [`DUMP_NAME`] is no backup.
@@ -101,6 +104,29 @@ pub struct PostgresBackup {
 }
 
 impl PostgresBackup {
+    #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+    async fn backup_with_claim(
+        &self,
+        _database: &impl Database,
+        _output: Option<&Path>,
+        _cancel: &CancelSignal,
+        _claim: &crate::files_archive::HomeClaim,
+    ) -> Result<Backup, String> {
+        Err("Borrowed maintenance claims are unavailable".into())
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+    async fn restore_with_claim(
+        &self,
+        _database: &impl Database,
+        _source: &Path,
+        _options: RestoreOptions,
+        _cancel: &CancelSignal,
+        _claim: &crate::files_archive::HomeClaim,
+    ) -> Result<Restored, String> {
+        Err("Borrowed maintenance claims are unavailable".into())
+    }
+
     pub fn new(home: PathBuf, environment: ProviderEnvironment) -> Self {
         Self { home, environment }
     }
