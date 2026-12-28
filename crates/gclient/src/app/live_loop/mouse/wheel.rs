@@ -124,6 +124,8 @@ pub(super) fn wheel<W: WorkspaceView>(
         | Hit::WorktreeGlyph(_)
         | Hit::GroupToggle(_)
         | Hit::Agent(_)
+        | Hit::AgentSort
+        | Hit::AgentSortArrow
         | Hit::SidebarScrollbar { .. }
         | Hit::SidebarEmpty
         | Hit::SidebarDivider

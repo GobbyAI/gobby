@@ -17,7 +17,7 @@ use crate::ui::sidebar::{section_metrics, ALL_MACHINES};
 use crate::ui::sidebar_rows::displayed_project_ids;
 use crate::ui::{Action, Chrome, WorkspaceView};
 
-use super::super::menu::{open_menu, ContextMenuKind};
+use super::super::menu::{open_agent_sort, open_menu, ContextMenuKind};
 use super::super::modal_input::persist_prefs;
 use super::{
     focus_active_tab, forward, links, on_roster, select, MouseGesture, MouseOutcome,
@@ -240,6 +240,15 @@ pub(super) fn down<W: WorkspaceView>(
             // A blocked row only reveals its terminal, which already shows the
             // question; `respond` stays on prefix+a and the row menu.
             MouseOutcome::FocusAgent(entry_id)
+        }
+        Hit::AgentSort => {
+            open_agent_sort(ws, chrome);
+            MouseOutcome::Handled
+        }
+        Hit::AgentSortArrow => {
+            chrome.prefs.agent_sort = chrome.prefs.agent_sort.flipped();
+            persist_prefs(ws.gobby_home(), chrome);
+            MouseOutcome::Handled
         }
         Hit::SidebarDivider => {
             chrome.gesture = Some(MouseGesture::SidebarDrag);

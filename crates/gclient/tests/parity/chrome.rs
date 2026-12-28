@@ -1243,12 +1243,15 @@ switch_project = "ctrl+1..9"
                     // its own fill, its scrollbar lane included (#23416), then
                     // the menu bar stepped off that fill onto its own bar
                     // (#23626 C), then blank states drew no glyph and pane
-                    // titles kept their state cell (#25790): 4.1.3
+                    // titles kept their state cell (#25790), then the status bar
+                    // matched inactive tabs and the sidebar edge matched the
+                    // menu bar (#27495), then the Agents heading gained
+                    // its sort control (#27493): 4.1.3
                     // requires a glyph change to fail here, so this digest
                     // moves only alongside a deliberate render change.
                     assert_eq!(
                         frame_digest(&terminal),
-                        "58656ae717ab360489f7d2c63315f42d8f2ced4d0f14b6f22c58d11aa92804af",
+                        "bb0c07e9b727e2a3eeb27c41b5eeaa1df0ff01a20503a20cb3b4086d96e58bb0",
                         "the frame moved; read it against the boards before pinning:\n{}",
                         rect_rows(&terminal, frame).join("\n")
                     );
@@ -1753,6 +1756,57 @@ fn open_pane_below_stacks_the_new_slot_under_the_focused_one() {
     empty.open_pane_below(beta, "beta");
     assert_eq!(empty.tabs().tabs.len(), 1);
     assert_eq!(empty.focused_pane(), Some(beta));
+}
+
+#[test]
+fn status_and_sidebar_divider_match_the_tab_and_menu_fills_in_every_theme() {
+    use gobby_client::theme::{contrast_ratio, ThemeKind, ThemeName, TEXT_CONTRAST};
+
+    let ws = scripted(&["test"]);
+    let mut chrome = chrome_for(&ws, "test");
+    add_tab(&mut chrome, "logs");
+    chrome.mode = Mode::Terminal;
+    let area = Rect::new(0, 0, 80, 20);
+
+    for side in [SidebarSide::Left, SidebarSide::Right] {
+        chrome.sidebar.side = side;
+        for kind in [ThemeKind::Dark, ThemeKind::Light] {
+            for name in ThemeName::ALL {
+                chrome.prefs.palette = name;
+                chrome.set_theme(kind);
+                chrome.compute_view(&ws, area);
+                let terminal = render_full(&ws, &chrome, area);
+                let inactive = tab_view(&ws, &chrome, area).tab_hit_areas[0];
+                let inactive_fill = cell(&terminal, inactive.x + 1, inactive.y).bg;
+                let status = chrome.view.status_rect;
+                let divider_x = chrome.view.sidebar_divider_x.expect("pinned divider");
+                let menu_fill = cell(&terminal, 0, chrome.view.menu_bar_rect.y).bg;
+                let prefix = cell(&terminal, status.right() - 2, status.y);
+                let (Color::Rgb(r, g, b), Color::Rgb(br, bg, bb)) = (prefix.fg, inactive_fill)
+                else {
+                    panic!("expected painted colors: {name:?} {kind:?}");
+                };
+                assert!(
+                    contrast_ratio((r, g, b), (br, bg, bb)) >= TEXT_CONTRAST,
+                    "status text contrast: {name:?} {kind:?}"
+                );
+                for x in status.x..status.right() {
+                    assert_eq!(
+                        cell(&terminal, x, status.y).bg,
+                        inactive_fill,
+                        "status: {name:?} {kind:?}, x={x}"
+                    );
+                }
+                for y in chrome.view.sidebar_rect.y..chrome.view.sidebar_rect.bottom() {
+                    assert_eq!(
+                        cell(&terminal, divider_x, y).bg,
+                        menu_fill,
+                        "divider: {name:?} {kind:?} {side:?}, y={y}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 // The upstream parity case keeps its pinned identity above; this names the
