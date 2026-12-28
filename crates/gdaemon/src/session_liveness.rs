@@ -300,7 +300,7 @@ impl Monitor {
 
     async fn settle_terminal(&self, row: &SessionRow) -> anyhow::Result<bool> {
         self.pool
-            .transaction(None, async |tx| {
+            .transaction(None, async |tx| -> anyhow::Result<bool> {
                 let observed = tx
                     .query_opt(
                         "SELECT id, agent_run_id
@@ -311,7 +311,7 @@ impl Monitor {
                     )
                     .await?;
                 let Some(observed) = observed else {
-                    return lock_expired_version(tx, row).await;
+                    return Ok(lock_expired_version(tx, row).await?);
                 };
                 let id: Uuid = observed.try_get(0)?;
                 let run_id: Option<Uuid> = observed.try_get(1)?;
