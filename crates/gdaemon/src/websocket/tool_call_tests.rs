@@ -99,6 +99,11 @@ impl ToolFamily for Family {
                     },
                 ),
                 ToolDefinition::new(
+                    "crash",
+                    "Panics with its sample.",
+                    |_: ToolContext, input: Input| async { crash(input) },
+                ),
+                ToolDefinition::new(
                     "held",
                     "Runs until it is released.",
                     move |_: ToolContext, _: Input| {
@@ -114,6 +119,10 @@ impl ToolFamily for Family {
             ],
         )
     }
+}
+
+fn crash(input: Input) -> Result<Value, ToolError> {
+    panic!("{}", input.sample.expect("a panic text"))
 }
 
 /// No policy pass, session lookup or upstream call belongs to a socket call.
@@ -436,6 +445,36 @@ async fn a_failed_call_is_answered_and_the_next_frame_still_works() {
     assert_eq!(
         socket.ask(call("third", "echo")).await,
         answer("third", json!({"echo": null}))
+    );
+}
+
+#[tokio::test]
+async fn a_panicking_tool_is_answered_without_its_panic_text() {
+    let fixture = Fixture::new();
+    let mut socket = fixture.open(api_key()).await;
+    // The shared entry reads the second text as an argument error and adds the tool's schema.
+    for text in ["fixture detail", "missing argument: fixture detail"] {
+        let mut frame = call("first", "crash");
+        frame["args"] = json!({"sample": text});
+        assert_eq!(
+            socket.ask(frame).await,
+            answer(
+                "first",
+                json!({
+                    "success": false,
+                    "error": "Tool call ended without a result",
+                    "error_code": "EXECUTION_ERROR",
+                    "server_name": SERVER,
+                    "tool_name": "crash",
+                    "fallback_suggestions": [],
+                })
+            ),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        socket.ask(call("second", "echo")).await,
+        answer("second", json!({"echo": null}))
     );
 }
 
