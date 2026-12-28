@@ -20,7 +20,7 @@ use gobby_ai::switch::{
 use gobby_core::{
     api_key_format,
     bootstrap::RouteBackend,
-    embedding_generation::EmbeddingServingSlot,
+    embedding_generation::{EmbeddingGenerationState, EmbeddingServingSlot, ProjectionSourceKind},
     family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, StartForm, config_channel},
     mcp::ToolRegistry,
     postgres_pool::Pool,
@@ -528,6 +528,35 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         fixture.release_memory_embedding.notify_one();
         let _second_fence = arm_fence(&pool, 2).await;
 
+        // Model points left by an earlier fill, then delete their source while
+        // the switch is down. The resumed fill cannot see the deleted row.
+        let canonical = point_id(&rows.server.to_string(), "removed_tool");
+        let legacy = removed_tool.to_string();
+        {
+            let mut vector = fixture.data.lock().unwrap();
+            let points = &mut vector.collections.get_mut(&tool_collection).unwrap().points;
+            points.insert(
+                canonical.clone(),
+                json!({"id": canonical, "payload": {"source_id": removed_tool}}),
+            );
+            points.insert(legacy.clone(), json!({"id": legacy}));
+        }
+        {
+            let mut connection = pool.get().await.unwrap();
+            let transaction = connection.transaction().await.unwrap();
+            let deleted = transaction
+                .execute("DELETE FROM tools WHERE id = $1", &[&removed_tool])
+                .await
+                .unwrap();
+            assert_eq!(deleted, 1, "the downtime fixture must delete its source");
+            let sequence = EmbeddingGenerationState::new(Arc::clone(&pool))
+                .append_change(&transaction, ProjectionSourceKind::Tool, &legacy, true)
+                .await
+                .unwrap();
+            assert!(sequence > journal["caught_up_watermark"].as_i64().unwrap());
+            transaction.commit().await.unwrap();
+        }
+
         // Represent the normal configuration publisher catching up to the persisted journal revision.
         pool.get().await.unwrap().execute(
             "UPDATE config_active_state SET revision = (SELECT revision FROM config_state WHERE id IS TRUE)
@@ -553,35 +582,10 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         timeout(WATCHDOG, fixture.tool_upsert_held.notified())
             .await
             .expect("resumed switch must build real tool points");
-        let canonical = point_id(&rows.server.to_string(), "removed_tool");
-        let legacy = removed_tool.to_string();
-        {
-            let mut vector = fixture.data.lock().unwrap();
-            assert!(
-                vector.aliases.is_empty(),
-                "held build must not flip aliases"
-            );
-            let points = &mut vector.collections.get_mut(&tool_collection).unwrap().points;
-            points.insert(
-                canonical.clone(),
-                json!({"id": canonical, "payload": {"source_id": removed_tool}}),
-            );
-            points.insert(legacy.clone(), json!({"id": legacy}));
-        }
-        let connection = pool.get().await.unwrap();
-        connection
-            .execute("DELETE FROM tools WHERE id = $1", &[&removed_tool])
-            .await
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO embedding_projection_changes (source_kind, source_id, is_tombstone)
-             VALUES ('tool', $1, true)",
-                &[&legacy],
-            )
-            .await
-            .unwrap();
-        drop(connection);
+        assert!(
+            fixture.data.lock().unwrap().aliases.is_empty(),
+            "held build must not flip aliases"
+        );
         fixture.release_tool_upsert.notify_one();
 
         let completed = timeout(WATCHDOG, async {
@@ -622,11 +626,11 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
         );
         assert!(
             !tools.contains_key(&canonical),
-            "replay must remove the canonical source point"
+            "replay must remove the canonical point deleted during downtime"
         );
         assert!(
             !tools.contains_key(&legacy),
-            "replay must remove the legacy UUID point"
+            "replay must remove the legacy UUID point deleted during downtime"
         );
         server.abort();
     });
