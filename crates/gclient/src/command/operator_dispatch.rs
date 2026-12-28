@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::comms::Console;
+use super::feedback;
 use super::gdaemon_exec::Gdaemon;
 use super::observations;
 use super::operator::{projects, tasks, OperatorClient, OperatorOutput};
@@ -140,6 +141,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "config" => config::run(rest, context).await,
         "cutover" => cutover::run(rest, context).await,
         "datastores" => datastores::run(rest, context).await,
+        "feedback" => feedback::run(rest, context).await,
         "health" => health::run(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
         "lease" => lease::run(rest, context).await,
