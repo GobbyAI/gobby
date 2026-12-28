@@ -70,11 +70,20 @@ pub enum ToolCaller {
     DaemonOwned { launcher: LauncherScope },
 }
 
+/// The origin of work that has no bound user scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnboundOrigin {
+    NoRequest,
+    Internal,
+    BreakGlass,
+}
+
 /// The caller scope daemon-owned work inherits from the request that launched it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LauncherScope {
     /// No caller scope is bound: no request launched the work, or its caller binds none.
     Unbound {
+        origin: UnboundOrigin,
         /// The verified run and step the work was invoked from, if any.
         run_fact: Option<VerifiedRunFact>,
     },
@@ -88,9 +97,17 @@ pub enum LauncherScope {
 }
 
 impl LauncherScope {
-    /// An unbound scope that carries no run fact.
+    /// A launch with no request and no run fact.
     pub fn unbound() -> Self {
-        Self::Unbound { run_fact: None }
+        Self::unbound_from(UnboundOrigin::NoRequest)
+    }
+
+    /// A launch with an explicit unbound origin and no run fact.
+    pub fn unbound_from(origin: UnboundOrigin) -> Self {
+        Self::Unbound {
+            origin,
+            run_fact: None,
+        }
     }
 
     /// A scope bound with `user_id`, or with no user, that carries no run fact.
@@ -104,7 +121,7 @@ impl LauncherScope {
     /// The verified run fact this launch carries, on either variant.
     pub fn run_fact(&self) -> Option<&VerifiedRunFact> {
         match self {
-            Self::Unbound { run_fact } | Self::Bound { run_fact, .. } => run_fact.as_ref(),
+            Self::Unbound { run_fact, .. } | Self::Bound { run_fact, .. } => run_fact.as_ref(),
         }
     }
 
@@ -112,7 +129,7 @@ impl LauncherScope {
     #[must_use]
     pub fn with_run_fact(mut self, fact: VerifiedRunFact) -> Self {
         match &mut self {
-            Self::Unbound { run_fact } | Self::Bound { run_fact, .. } => *run_fact = Some(fact),
+            Self::Unbound { run_fact, .. } | Self::Bound { run_fact, .. } => *run_fact = Some(fact),
         }
         self
     }

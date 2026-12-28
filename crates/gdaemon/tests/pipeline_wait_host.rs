@@ -22,6 +22,7 @@ use gobby_test_support::database::RunDatabase;
 use postgres::Client;
 use serde_json::{Map, Value, json};
 use tokio::runtime::{Builder, Runtime};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
@@ -32,8 +33,8 @@ mod expansions;
 
 pub(crate) const PROJECT: Uuid = Uuid::from_u128(0x7a01);
 pub(crate) const OTHER_PROJECT: Uuid = Uuid::from_u128(0x7a02);
-const USER: Uuid = Uuid::from_u128(0x7a03);
-const MACHINE: Uuid = Uuid::from_u128(0x7a04);
+pub(crate) const USER: Uuid = Uuid::from_u128(0x7a03);
+pub(crate) const MACHINE: Uuid = Uuid::from_u128(0x7a04);
 /// Two sessions that can subscribe to a run.
 pub(crate) const FIRST: Uuid = Uuid::from_u128(0x7a11);
 pub(crate) const SECOND: Uuid = Uuid::from_u128(0x7a12);
@@ -92,6 +93,14 @@ impl Fixture {
     pub(crate) fn run<F: Future>(&self, future: F) -> F::Output {
         self.runtime
             .block_on(async { timeout(LIMIT, future).await.expect("the test ends in time") })
+    }
+
+    pub(crate) fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.runtime.spawn(future)
     }
 
     pub(crate) fn sql(&self, statements: &str) {

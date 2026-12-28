@@ -904,8 +904,8 @@ impl Project {
 }
 
 impl ProjectContext for Project {
-    fn project_path(&self) -> Option<String> {
-        self.path.clone()
+    fn project_path(&self, _: Uuid) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { self.path.clone() })
     }
 
     fn current_branch<'a>(&'a self, project_path: &'a str) -> BoxFuture<'a, Option<String>> {

@@ -25,7 +25,12 @@ fn simple() -> Value {
 }
 
 fn request(inputs: Value, session: Option<uuid::Uuid>) -> ExecuteRequest {
-    let mut call = ExecuteRequest::new(simple(), object(inputs), PROJECT);
+    let mut call = ExecuteRequest::new(
+        simple(),
+        object(inputs),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    );
     call.session_id = session;
     call
 }
@@ -167,7 +172,12 @@ fn nested_run_inherits_the_pipeline_session() {
         .executor(Runner::new(), Gate::open())
         .with_sessions(sessions.clone())
         .with_loader(Loader::with(&[inner]));
-    let mut call = ExecuteRequest::new(outer, object(json!({})), PROJECT);
+    let mut call = ExecuteRequest::new(
+        outer,
+        object(json!({})),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    );
     call.session_id = Some(CALLER);
     let result = fx.run(executor.execute(call));
     assert_eq!(outcome(&result), "ok:completed");

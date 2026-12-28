@@ -3,26 +3,24 @@
 use std::sync::{Arc, Mutex};
 
 use gobby_agents::completion_wait::CompletionWaiter;
+use gobby_agents::messaging::Mailbox;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::mcp::compat_client::CompatClient;
-use gobby_daemon::pipeline_host::CompletionReads;
-use gobby_pipelines::executions::{ExecutionStatus, ExecutionStore};
+use gobby_daemon::pipeline_host::{PipelineRuntime, PipelineToolHost, RuntimePorts};
+use gobby_pipelines::executions::{ExecutionStatus, PipelineExecution};
 use gobby_pipelines::executor::{
-    ApprovalManager, BoxFuture, CommandRunner, ExecError, ExecOutcome, ExecRequest, Executor,
-    PipelineLoader, PipelineSessions, PromptFailure, PromptRunner, RegisterSession, SessionRecord,
+    BoxFuture, CommandRunner, ExecError, ExecOutcome, ExecRequest, PipelineLoader,
+    PipelineSessions, PromptFailure, PromptRunner, RegisterSession, SessionRecord,
 };
-use gobby_pipelines::runs::{ChildRun, ResumeRequest, RunControl, RunHost, RunPorts, RunRequest};
+use gobby_pipelines::runs::{ChildRun, ResumeRequest, RunControl, RunHost, RunRequest};
 use gobby_pipelines::{model, render::StepRenderer};
 use gobby_workflows::templates::Templates;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{
-    FIRST, Fixture, Gateway, LauncherScope, Launchers, PROJECT, SERVER, Shared, ToolCaller,
-    api_key_launcher,
-};
-use crate::pipeline_completions::{Dispatcher, Forward, Wake, completions};
-use crate::pipeline_wait_host::{OTHER_PROJECT, host};
+use super::{FIRST, Fixture, Gateway, LauncherScope, PROJECT, SERVER, Shared, ToolCaller};
+use crate::pipeline_completions::{Dispatcher, Wake};
+use crate::pipeline_wait_host::{MACHINE, OTHER_PROJECT, USER};
 
 #[path = "runtime/operator.rs"]
 mod operator;
@@ -140,60 +138,45 @@ impl RunHost for Sessions {
 struct Harness {
     control: Arc<RunControl>,
     shared: Arc<Shared>,
-    launchers: Arc<Launchers>,
     waiter: Arc<CompletionWaiter>,
 }
 
 fn compose(fx: &Fixture, loader: Arc<Loader>, compat: Option<Arc<CompatClient>>) -> Harness {
-    let Gateway {
-        host: tools,
-        shared,
-        launchers,
-    } = Gateway::new(fx, Some(api_key_launcher()));
+    let (entry, shared) = Gateway::entry();
+    let tools = PipelineToolHost::native(entry, Arc::clone(&fx.pool), MACHINE);
     let tools = match compat {
         Some(compat) => tools.with_compat(compat),
         None => tools,
     };
-    let waiter = Arc::<CompletionWaiter>::default();
     let prompt: Arc<dyn PromptRunner> = Arc::new(Prompt);
     let sessions = Arc::new(Sessions);
-    let delivery = Arc::new(Forward(completions(
-        fx,
-        &waiter,
-        &Dispatcher::new(Wake::Delivered),
-    )));
-    let store = || ExecutionStore::new(Arc::clone(&fx.pool), Some(PROJECT));
-    let executor = Executor::new(
-        store(),
-        StepRenderer::new(Some(Arc::new(Templates::new()))).with_env(Vec::new()),
-        Arc::new(ApprovalManager::new(store())),
-        Arc::new(Command),
-        FIRST,
-    )
-    .with_wait_host(Arc::new(host(
-        &waiter,
-        CompletionReads::native(Arc::clone(&fx.pool)),
-    )))
-    .with_tool_host(Arc::new(tools))
-    .with_loader(loader.clone())
-    .with_sessions(sessions.clone())
-    .with_delivery(delivery.clone())
-    .with_prompt_runners(Arc::new(move || Some(Arc::clone(&prompt))));
-    let control = Arc::new(RunControl::new(
+    let mailbox = Arc::new(Mailbox::new(
         Arc::clone(&fx.pool),
-        RunPorts {
-            executor,
+        Dispatcher::new(Wake::Delivered),
+    ));
+    let PipelineRuntime { control, waiter } = PipelineRuntime::new(
+        Arc::clone(&fx.pool),
+        RuntimePorts {
+            machine_id: MACHINE,
+            system_session_id: FIRST,
+            mailbox,
+            renderer: StepRenderer::new(Some(Arc::new(Templates::new()))).with_env(Vec::new()),
+            commands: Arc::new(Command),
             loader,
             sessions: sessions.clone(),
-            delivery,
-            host: sessions,
+            runs: sessions,
+            tools: Arc::new(tools),
+            project: None,
+            prompts: Some(Arc::new(move || Some(Arc::clone(&prompt)))),
+            settings: None,
+            events: None,
+            webhooks: None,
         },
-    ));
+    );
     assert!(shared.control.set(Arc::downgrade(&control)).is_ok());
     Harness {
         control,
         shared,
-        launchers,
         waiter,
     }
 }
@@ -205,7 +188,7 @@ fn call(name: &str) -> RunRequest {
         project_id: PROJECT,
         session_id: Some(FIRST),
         continuation_prompt: None,
-        launcher: LauncherScope::unbound(),
+        launcher: LauncherScope::bound(Some(USER.to_string())),
     }
 }
 
@@ -337,22 +320,24 @@ fn held_rows(fx: &Fixture) -> (Uuid, Value, Value) {
 
 #[test]
 fn active_calls_cannot_write_after_lease_supersession() {
-    assert_active_call_cannot_write(Loss::Superseded);
+    let Some(fx) = Fixture::new() else { return };
+    assert!(active_call_after_loss(&fx, Loss::Superseded).is_err());
 }
 
 #[test]
 fn active_calls_cannot_write_after_lease_revocation() {
-    assert_active_call_cannot_write(Loss::Revoked);
+    let Some(fx) = Fixture::new() else { return };
+    assert!(active_call_after_loss(&fx, Loss::Revoked).is_err());
 }
 
 #[test]
 fn active_calls_cannot_write_after_lease_reacquisition() {
-    assert_active_call_cannot_write(Loss::Regained);
+    let Some(fx) = Fixture::new() else { return };
+    assert!(active_call_after_loss(&fx, Loss::Regained).is_err());
 }
 
-fn assert_active_call_cannot_write(loss: Loss) {
-    let Some(fx) = Fixture::new() else { return };
-    epoch(&fx, 1);
+fn active_call_after_loss(fx: &Fixture, loss: Loss) -> Result<PipelineExecution, ExecError> {
+    epoch(fx, 1);
     fx.pool.rebind_fence(WriteFence::new(LEASE, 1));
     let definition = model::normalize(json!({
         "name": "fixture-held",
@@ -367,21 +352,18 @@ fn assert_active_call_cannot_write(loss: Loss) {
         shared,
         waiter,
         ..
-    } = compose(&fx, Loader::new(vec![definition]), None);
-    let pending = fx.run(async {
-        let run = Arc::clone(&control);
-        let pending = tokio::spawn(async move { run.run_foreground(call("fixture-held")).await });
-        shared.hold_started.notified().await;
-        pending
-    });
-    let before = held_rows(&fx);
+    } = compose(fx, Loader::new(vec![definition]), None);
+    let run = Arc::clone(&control);
+    let pending = fx.spawn(async move { run.run_foreground(call("fixture-held")).await });
+    fx.run(shared.hold_started.notified());
+    let before = held_rows(fx);
     assert!(control.is_active(before.0), "{loss:?}");
     match loss {
-        Loss::Superseded => epoch(&fx, 2),
+        Loss::Superseded => epoch(fx, 2),
         Loss::Revoked => fx.pool.revoke_fence(),
         Loss::Regained => {
             fx.pool.revoke_fence();
-            epoch(&fx, 2);
+            epoch(fx, 2);
             fx.pool.rebind_fence(WriteFence::new(LEASE, 2));
         }
     }
@@ -390,10 +372,10 @@ fn assert_active_call_cannot_write(loss: Loss) {
         .run(pending)
         .expect("the call task returned")
         .expect("started");
-    assert!(outcome.is_err(), "a stale write must fail after {loss:?}");
-    assert_eq!(held_rows(&fx), before, "{loss:?}");
+    assert_eq!(held_rows(fx), before, "{loss:?}");
     assert!(shared.seen().is_empty(), "{loss:?}");
     assert_eq!(waiter.notify(before.0, &Value::Null), 0, "{loss:?}");
+    outcome
 }
 
 fn run_count(fx: &Fixture) -> i64 {
@@ -464,15 +446,12 @@ fn one_controller_routes_start_resume_approve_and_cancel_in_both_projects() {
             panic!("project {project} must reach the approval gate, got {paused:?}");
         };
         let id = approval.execution_id;
-        let pending = fx.run(async {
-            let run = Arc::clone(&control);
-            let pending = tokio::spawn(async move {
-                run.approve(&approval.token, None, LauncherScope::unbound())
-                    .await
-            });
-            shared.hold_started.notified().await;
-            pending
+        let run = Arc::clone(&control);
+        let pending = fx.spawn(async move {
+            run.approve(&approval.token, None, LauncherScope::unbound())
+                .await
         });
+        fx.run(shared.hold_started.notified());
         assert!(control.is_active(id), "project {project}");
         let resume = fx
             .run(control.resume(ResumeRequest {
