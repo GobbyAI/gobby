@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{groups, python_rule};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::AdmissionDeps;
-use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
+use crate::periodic::natives::{NativeContext, registered};
 use crate::periodic::registry::{GroupOrigin, GroupSpec, Registry, SegmentSpec};
 
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
@@ -424,11 +424,17 @@ fn native_cuts_match_the_loop_list() {
         clock: None,
     };
     let mut failures = Vec::new();
-    for entry in NATIVE_STEPS
-        .iter()
-        .filter(|entry| entry.family.is_some() || entry.cut.is_some())
-    {
+    for entry in registered().filter(|entry| entry.family.is_some() || entry.cut.is_some()) {
         let key = format!("{}/{}", entry.group, entry.step);
+        let key_parts = (entry.group, entry.step);
+        let held_back = HELD_BACK.contains(&key_parts) || OBS_HELD_BACK.contains(&key_parts);
+        // A generation-native job needs a ledger row if listed there or held for its cut.
+        if entry.spec.is_some()
+            && !held_back
+            && !groups.iter().any(|group| group["group"] == entry.group)
+        {
+            continue;
+        }
         let matching: Vec<_> = groups
             .iter()
             .filter(|group| group["group"] == entry.group)
@@ -461,8 +467,6 @@ fn native_cuts_match_the_loop_list() {
             ));
         }
         let active = (cut.active)(cut.id, &context);
-        let key_parts = (entry.group, entry.step);
-        let held_back = HELD_BACK.contains(&key_parts) || OBS_HELD_BACK.contains(&key_parts);
         if active == held_back {
             failures.push(format!(
                 "{key}: predicate answers {active} for its declared cut {:?}",
