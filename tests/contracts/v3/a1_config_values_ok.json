@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:6d75834c9ce677f799673c66e82977ccf321dce1"
+    "head:4ae22d0900519e7c3ee5f3cb409248c3d2079aa5"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -336,6 +336,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {
@@ -1532,6 +1533,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {

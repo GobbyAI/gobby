@@ -553,14 +553,44 @@ impl GatewayHarness {
             Some(old),
             "the held op runs in the worker"
         );
-        let killed = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{old}")])
-            .status()
-            .expect("run kill");
-        assert!(killed.success(), "kill the held worker's group");
+        #[cfg(unix)]
+        let old_group = {
+            use nix::sys::signal::{Signal, killpg};
+            use nix::unistd::{Pid, getpgid, getpgrp};
+
+            let leader = Pid::from_raw(i32::try_from(old).expect("worker PID fits in pid_t"));
+            assert!(leader.as_raw() > 1, "worker PID must name one process");
+            let group = getpgid(Some(leader))
+                .unwrap_or_else(|error| panic!("read the held worker {old}'s group: {error}"));
+            assert_eq!(group, leader, "the held worker must lead its own group");
+            assert_ne!(
+                group,
+                getpgrp(),
+                "the worker must be outside the test group"
+            );
+            killpg(group, Signal::SIGKILL)
+                .unwrap_or_else(|error| panic!("kill the held worker group {old}: {error}"));
+            leader
+        };
+        #[cfg(not(unix))]
+        {
+            let killed = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{old}")])
+                .status()
+                .expect("run kill");
+            assert!(killed.success(), "kill the held worker's group");
+        }
         loop {
             match self.daemon.current_worker_pid() {
-                Some(new) if new != old => return (old, new),
+                Some(new) if new != old => {
+                    #[cfg(unix)]
+                    assert_eq!(
+                        nix::unistd::getpgid(Some(old_group)),
+                        Err(nix::errno::Errno::ESRCH),
+                        "gdaemon must reap held worker {old} before replacing it with {new}"
+                    );
+                    return (old, new);
+                }
                 _ => {
                     assert!(Instant::now() < deadline, "gdaemon launched no new worker");
                     std::thread::sleep(Duration::from_millis(50));

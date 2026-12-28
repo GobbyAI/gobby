@@ -431,6 +431,9 @@ class ProcessorLifecycleMixin:
                     else:
                         state.pending_tool_calls[call.id] = call
                         state.tool_call_messages[call.id] = message
+            if index.last_group_closed:
+                # The group was complete before the restart; its tool calls can still finish.
+                state.current_message = None
             self._render_states[session_id] = state
             self._restored_render_sessions.add(session_id)
 

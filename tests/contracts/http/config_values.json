@@ -330,6 +330,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {
@@ -1526,6 +1527,7 @@
           "enabled": true,
           "max_concurrent_jobs": 5,
           "running_timeout_seconds": 1440,
+          "shell_pipe_drain_grace_ms": 50,
           "stale_run_grace_seconds": 120
         },
         "database_concurrency": {

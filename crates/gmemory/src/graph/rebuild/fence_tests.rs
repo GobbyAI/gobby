@@ -26,9 +26,7 @@ struct Graph(GraphRead);
 
 impl Graph {
     fn new() -> Self {
-        let isolated = isolated_falkor()
-            .unwrap()
-            .expect("configure the isolated graph");
+        let isolated = isolated_falkor().unwrap();
         let settings = json!({
             "databases.falkordb.host": isolated.host,
             "databases.falkordb.port": isolated.port,

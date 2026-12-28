@@ -15,7 +15,7 @@ use gobby_core::{
 };
 use gobby_test_support::{
     database::start_run_database,
-    hub_guard::{DbUrlError, check_test_hub, database_url_for_tests},
+    hub_guard::{check_test_hub, database_url_for_tests},
 };
 use serde_json::{Value, json};
 
@@ -314,14 +314,7 @@ fn find_row<'a>(
 
 #[test]
 fn snapshot_reads_global_and_per_row_revisions_with_json_nulls() {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = start_run_database(&guard).expect("start an isolated run database");
@@ -385,11 +378,7 @@ fn serving_binding_accepts_python_completion_with_absent_default_overrides() {
 fn check_python_lifecycle_binding(
     has_previous_overrides: bool,
 ) -> Result<(), (bool, bool, bool, bool)> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => return Ok(()),
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = start_run_database(&guard).expect("start an isolated run database");

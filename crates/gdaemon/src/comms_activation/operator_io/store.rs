@@ -12,6 +12,8 @@ use gobby_core::postgres_pool::FenceCapture;
 use gobby_sessions::variables::effective_agent_role;
 use gobby_templates::{DefinitionUnread, enabled_definition};
 
+use crate::comms_activation::native_actions::is_terminal_session;
+
 tokio::task_local! {
     /// The channel selection an agent-menu press was admitted against. A target write made
     /// in its scope commits only while that exact selection is still active.
@@ -255,11 +257,7 @@ impl ProjectSessions<'_> {
     ) -> Result<bool, StoreError> {
         if !LIVE.contains(&row.status.as_str())
             || row.project_id != Some(self.project)
-            || row.session_type.as_deref() == Some("web_chat")
-            || matches!(
-                row.source.as_str(),
-                "comms" | "web-chat" | "web_chat" | "system"
-            )
+            || !is_terminal_session(&row.source, row.session_type.as_deref())
         {
             return Ok(false);
         }

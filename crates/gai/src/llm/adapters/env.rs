@@ -16,6 +16,15 @@ use super::codex::KEY_VARIABLE;
 use crate::llm::generation::GenerationError;
 
 const AGENT_TOKEN: &str = "GOBBY_AGENT_API_TOKEN";
+/// Credentials of the daemon that no provider CLI and no gcode tool call inherits.
+pub(crate) const INHERITED_CREDENTIALS: &[&str] = &[
+    KEY_VARIABLE,
+    AGENT_TOKEN,
+    "DATABASE_URL",
+    "GCODE_DATABASE_URL",
+    "GOBBY_POSTGRES_DSN",
+    "GOBBY_DATABASE_URL",
+];
 const SDK_VERSION: &str = "0.2.144";
 const REMOVE_TOKEN: &[&str] = &[AGENT_TOKEN];
 // The Python daemon drops the agent token from its own environment at startup (runner.py:677-683),
@@ -48,10 +57,11 @@ pub(crate) fn prepare(
     let args = protective_args(provider, &cwd, &home, args)?;
     let (remove, mut overlay) = policy(provider, &cwd)?;
     overlay.extend(extra);
-    // An endpoint credential the daemon inherited reaches no child; an endpoint child gets its
-    // own only through `extra`. It leaves the snapshot because the remove set applies after the
-    // overlay. Python passes it through (child env :190-193); operator ruling "7. Strip".
-    let snapshot = strip_endpoint_key(std::env::vars_os().collect(), KeyCase::HOST);
+    // No credential the daemon inherited reaches a child; an endpoint child gets its own only
+    // through `extra`. They leave the snapshot because the remove set applies after the overlay.
+    // Python passes the endpoint key and the database addresses through (child env :190-193);
+    // operator ruling "7. Strip" for the key, docs/port/record.md (#27345) for the addresses.
+    let snapshot = strip_credentials(std::env::vars_os().collect(), KeyCase::HOST);
     if provider == "droid" {
         seed_droid_factory(&snapshot, &cwd.join("home"))
             .map_err(|_| failed("could not seed the Droid isolated home"))?;
@@ -61,10 +71,10 @@ pub(crate) fn prepare(
         .env(snapshot, EnvPolicy::Inherit { remove, overlay }))
 }
 
-/// The inherited environment without the endpoint credential, with keys compared under `case`.
-fn strip_endpoint_key(snapshot: ProviderEnvironment, case: KeyCase) -> ProviderEnvironment {
+/// The inherited environment without the daemon's credentials, with keys compared under `case`.
+fn strip_credentials(snapshot: ProviderEnvironment, case: KeyCase) -> ProviderEnvironment {
     let policy = EnvPolicy::Inherit {
-        remove: &[KEY_VARIABLE],
+        remove: INHERITED_CREDENTIALS,
         overlay: ProviderEnvironment::new(),
     };
     compose_env_with(&snapshot, &policy, case)
@@ -317,7 +327,7 @@ mod tests {
 
     use gobby_core::child::{EnvPolicy, KeyCase, ProviderEnvironment, compose_env};
 
-    use super::{KEY_VARIABLE, os, policy, protective_args, strip_endpoint_key};
+    use super::{KEY_VARIABLE, os, policy, protective_args, strip_credentials};
 
     /// The endpoint credential leaves the inherited environment under the host's key rule: only
     /// its exact name where keys are byte-exact, and any ASCII spelling where they are not.
@@ -333,16 +343,46 @@ mod tests {
             (spelled.clone(), OsString::from("synthetic-spelled")),
             (kept.clone(), OsString::from("synthetic-kept")),
         ]);
-        let exact = strip_endpoint_key(snapshot.clone(), KeyCase::Exact);
+        let exact = strip_credentials(snapshot.clone(), KeyCase::Exact);
         assert!(
             exact.keys().eq([&spelled, &kept]),
             "byte-exact keys remove only the exact name"
         );
-        let insensitive = strip_endpoint_key(snapshot, KeyCase::Insensitive);
+        let insensitive = strip_credentials(snapshot, KeyCase::Insensitive);
         assert!(
             insensitive.keys().eq([&kept]),
             "case-insensitive keys remove every spelling of the name"
         );
+    }
+
+    /// No provider CLI learns a database address that the daemon inherited.
+    #[test]
+    fn no_provider_inherits_a_database_address() {
+        let names = [
+            "DATABASE_URL",
+            "GCODE_DATABASE_URL",
+            "GOBBY_POSTGRES_DSN",
+            "GOBBY_DATABASE_URL",
+        ];
+        let mut inherited: ProviderEnvironment = names
+            .iter()
+            .map(|name| (OsString::from(name), OsString::from("fixture-only")))
+            .collect();
+        inherited.insert("SYNTHETIC_KEPT".into(), "kept".into());
+        let directory = tempfile::tempdir().expect("temporary cwd");
+        for provider in ["codex", "grok", "agy", "droid", "claude"] {
+            let snapshot = strip_credentials(inherited.clone(), KeyCase::HOST);
+            let (remove, overlay) = policy(provider, directory.path()).expect("known provider");
+            let child = compose_env(&snapshot, &EnvPolicy::Inherit { remove, overlay });
+            let left: Vec<_> = names
+                .iter()
+                .filter(|name| child.contains_key(&OsString::from(name)))
+                .collect();
+            assert!(left.is_empty(), "{provider} inherits {left:?}");
+            assert!(child.contains_key(&OsString::from("SYNTHETIC_KEPT")));
+        }
+        let spelled = ProviderEnvironment::from([("Database_Url".into(), "fixture-only".into())]);
+        assert!(strip_credentials(spelled, KeyCase::Insensitive).is_empty());
     }
 
     fn protected(provider: &str, ordinary: &[&str]) -> Option<Vec<OsString>> {

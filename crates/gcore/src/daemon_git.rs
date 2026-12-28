@@ -2,8 +2,8 @@
 //!
 //! Ports `src/gobby/utils/daemon_git.py` and the environment policy in
 //! `src/gobby/utils/git.py:26-27,125-153`. Each command is argv-only and has a deadline
-//! that includes spawn. Its owned child is killed and reaped on timeout or caller
-//! cancellation.
+//! that includes spawn. The worker kills and reaps its child at the deadline.
+//! Caller cancellation also kills the child by default.
 
 mod control;
 mod spawn;
@@ -47,6 +47,7 @@ pub struct GitRequest {
     pub env: Option<EnvVars>,
     /// Bytes written to stdin. `run` reads them and `stream_bytes` ignores them.
     pub stdin: Option<Vec<u8>>,
+    cancel_on_drop: bool,
 }
 
 impl GitRequest {
@@ -61,6 +62,7 @@ impl GitRequest {
             timeout,
             env: None,
             stdin: None,
+            cancel_on_drop: true,
         }
     }
 
@@ -82,6 +84,14 @@ impl GitRequest {
     #[must_use]
     pub fn with_stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.stdin = Some(bytes.into());
+        self
+    }
+
+    /// Let a `DaemonGit::run` worker finish after its caller drops the future.
+    /// The worker still enforces the original deadline and reaps the process group.
+    #[must_use]
+    pub fn finish_after_drop(mut self) -> Self {
+        self.cancel_on_drop = false;
         self
     }
 }
@@ -187,6 +197,7 @@ impl DaemonGit {
             timeout,
             env,
             stdin,
+            cancel_on_drop,
         } = request;
         let (plan, control) = match self.prepare(args, &cwd, timeout, env.as_deref()) {
             Ok(prepared) => prepared,
@@ -194,7 +205,7 @@ impl DaemonGit {
         };
         let worker = Arc::clone(&control);
         let report = launch(move || stream::run_worker(&plan, stdin, &worker));
-        match control::finish(&control, timeout, report).await {
+        match control::finish(&control, timeout, report, cancel_on_drop).await {
             Ok(Report::Exited {
                 code,
                 output,
@@ -230,15 +241,16 @@ impl DaemonGit {
         };
         let worker = Arc::clone(&control);
         let report = launch(move || stream::stream_worker(&plan, &worker));
-        let (code, mut stdout, stderr) = match control::finish(&control, timeout, report).await {
-            Ok(Report::Exited {
-                code,
-                output,
-                stderr,
-            }) => (code, output, stderr),
-            Ok(Report::SpawnFailed(failure)) => return Ok(GitOutcome::SpawnFailed(failure)),
-            Err(outcome) => return Ok(outcome),
-        };
+        let (code, mut stdout, stderr) =
+            match control::finish(&control, timeout, report, true).await {
+                Ok(Report::Exited {
+                    code,
+                    output,
+                    stderr,
+                }) => (code, output, stderr),
+                Ok(Report::SpawnFailed(failure)) => return Ok(GitOutcome::SpawnFailed(failure)),
+                Err(outcome) => return Ok(outcome),
+            };
         if code == 0 {
             match stream::consume_spool(&control, &mut stdout, consume) {
                 Ok(Ok(true)) => {}

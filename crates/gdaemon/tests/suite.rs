@@ -115,6 +115,10 @@ mod callers_replay;
 mod chat_history;
 
 #[cfg(unix)]
+#[path = "chat_host_claude.rs"]
+mod chat_host_claude;
+
+#[cfg(unix)]
 #[path = "child_watchdog.rs"]
 mod child_watchdog;
 
@@ -391,6 +395,10 @@ mod mcp_policy_bind;
 mod mcp_preflight;
 
 #[cfg(unix)]
+#[path = "mcp_pipeline_tools.rs"]
+mod mcp_pipeline_tools;
+
+#[cfg(unix)]
 #[path = "mcp_proxy_compat.rs"]
 mod mcp_proxy_compat;
 
@@ -497,6 +505,10 @@ mod obs_observations;
 
 #[path = "obs_feedback.rs"]
 mod obs_feedback;
+#[path = "obs_feedback_routes.rs"]
+mod obs_feedback_routes;
+#[path = "obs_feedback_tools.rs"]
+mod obs_feedback_tools;
 
 #[path = "obs_periodic.rs"]
 mod obs_periodic;

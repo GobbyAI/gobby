@@ -3,7 +3,7 @@ use super::*;
 use gobby_daemon::{
     node_commands::{CONTRACT_VERSION, SandboxBackend},
     nodes::{
-        agents::commands::dispatch,
+        agents::{commands::dispatch, workspace::retry_removals},
         channel::{ChannelTiming, serve_channel},
     },
 };
@@ -411,6 +411,86 @@ async fn dispatch_rejects_bad_frames() -> Result<()> {
         assert!(!fixture.ready.exists());
         assert!(fixture.launch.host.requests().is_empty());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unattended_workspace_remove_is_not_admitted_on_the_node() -> Result<()> {
+    let fixture = CommandsFixture::new(false).await?;
+    let before = persisted_state(&fixture.launch.agents.home)?;
+    let frame = command(
+        "unattended-remove",
+        "workspace.remove",
+        json!({
+            "project_id": PROJECT_ID,
+            "mode": "worktree",
+            "path": fixture.launch._root.path().join("unattended-checkout"),
+            "source_root": fixture.launch.payload.source_root,
+            "branch_name": "unattended-checkout",
+            "force": false,
+            "force_delete_branch": false,
+        }),
+    );
+    error(
+        &fixture.call(frame).await,
+        "unattended-remove",
+        "unknown_command",
+        "none",
+    );
+    assert_eq!(persisted_state(&fixture.launch.agents.home)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_cancel_and_removal_retry_preserve_a_recreated_workspace() -> Result<()> {
+    let fixture = CommandsFixture::new(true).await?;
+    let run = &fixture.launch.payload.run_id;
+    ok(
+        &fixture.call(fixture.spawn("spawn")).await,
+        "spawn",
+        json!({"accepted":true}),
+    );
+    fixture.seed_entered().await;
+    let state = persisted_state(&fixture.launch.agents.home)?;
+    let record = state.runs[run]
+        .workspace
+        .as_ref()
+        .context("recorded workspace")?;
+    let workspace = record.path.to_str().context("workspace path")?;
+    let moved = fixture.launch._root.path().join("first-workspace");
+    let moved_path = moved.to_str().context("moved workspace path")?;
+    git(
+        &record.source_root,
+        &["worktree", "move", workspace, moved_path],
+    )?;
+    git(&moved, &["switch", "--detach"])?;
+    git(
+        &record.source_root,
+        &["worktree", "add", workspace, &record.branch_name],
+    )?;
+
+    ok(
+        &fixture.call(fixture.cancel("cancel", run, "TERM")).await,
+        "cancel",
+        json!({"stopped":true}),
+    );
+    fixture.exit(ExitReason::Cancelled, false).await?;
+    assert!(
+        record.path.is_dir(),
+        "cancellation removed a different workspace"
+    );
+    assert!(
+        persisted_state(&fixture.launch.agents.home)?
+            .removals
+            .contains_key(run)
+    );
+    retry_removals(&fixture.launch.agents).await?;
+    assert!(record.path.is_dir(), "retry removed a different workspace");
+    assert!(
+        persisted_state(&fixture.launch.agents.home)?
+            .removals
+            .contains_key(run)
+    );
     Ok(())
 }
 

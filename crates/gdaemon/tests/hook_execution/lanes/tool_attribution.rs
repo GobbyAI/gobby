@@ -568,19 +568,57 @@ fn a_git_operation_begins_and_finishes_through_the_door() -> Result<()> {
 /// live is blocked and names that task; an edit of a free path is allowed and bound.
 #[test]
 fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
-    for (name, held) in [("held.rs", true), ("free.rs", false)] {
+    for (name, bound, owner_has_worktree) in [
+        ("held.rs", false, false),
+        ("free.rs", true, true),
+        ("held.rs", true, true),
+        ("held.rs", true, false),
+    ] {
         let claimed = Claimed::new("claude")?;
-        connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        let mut hub = connect_readwrite_without_grant(claimed.hub.database.url())?;
+        hub.execute(
             "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
              VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
             &[&OTHER_TASK, &PROJECT, &SESSION],
         )?;
+        if !bound {
+            hub.execute(
+                "DELETE FROM worktrees WHERE worktree_path = $1",
+                &[&claimed.root],
+            )?;
+        }
+        let owner_worktree = tempfile::tempdir()?;
+        let owner_path = owner_worktree.path().canonicalize()?;
+        let owner_path = owner_path.to_str().context("owner worktree path")?;
+        if owner_has_worktree {
+            hub.execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path,
+                                        task_id, status)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, 'other', $3,
+                         $4::text::uuid, 'active')",
+                &[&PROJECT, &HUB, &owner_path, &OTHER_TASK],
+            )?;
+        }
+        let expected = match (name, bound, owner_has_worktree) {
+            ("free.rs", _, _) => None,
+            (_, true, true) => Some(format!(
+                "Paths held.rs are live-attributed to #2; edit them in #2's worktree at {owner_path}."
+            )),
+            (_, true, false) => Some(
+                "Paths held.rs are live-attributed to #2, which has no registered worktree; finish #2 before editing them.".into(),
+            ),
+            _ => Some(
+                "Paths held.rs are live-attributed to #2; select #2 with claim_task or finish that task before editing them.".into(),
+            ),
+        };
+        let selected = if bound { OTHER_TASK } else { TASK };
         claimed.hub.variables(
             SESSION,
             &json!({
                 "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
+                "active_task_id": selected,
                 "task_selection_history": [
-                    {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
+                    {"epoch": "1970-01-01T00:01:40.000000", "task_id": selected},
                 ],
                 "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {"held.rs": 100.0}}},
             }),
@@ -589,17 +627,23 @@ fn an_edit_of_a_path_another_task_holds_is_blocked() -> Result<()> {
 
         let response = claimed.answer_with(allow, "pre-tool-use", pre)?;
 
-        assert_eq!(denied(&response), held, "{name}: {response:?}");
         assert_eq!(
-            text(&response).contains("are live-attributed to #2"),
-            held,
+            denied(&response),
+            expected.is_some(),
             "{name}: {response:?}"
         );
+        if let Some(expected) = &expected {
+            assert_eq!(
+                response["hookSpecificOutput"]["permissionDecisionReason"],
+                json!(expected),
+                "{name}: {response:?}"
+            );
+        }
         // A refused edit completes its binding as a failure (_tool.py): the key stays, no longer
         // pending.
         let pending = claimed.variables()?["task_tool_bindings"][format!("claude:{CALL}")]["pending"]
             == json!(true);
-        assert_eq!(pending, !held, "{name}: task binding pending");
+        assert_eq!(pending, expected.is_none(), "{name}: task binding pending");
     }
     Ok(())
 }

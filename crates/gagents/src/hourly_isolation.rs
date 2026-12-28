@@ -14,13 +14,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use gobby_core::checkout_admission;
 use gobby_core::{
     domain_error::DomainError,
     family::FamilyContext,
     machine::read_machine_id_from_home,
     postgres_pool::{FenceCapture, Pool, Transaction, TransactionError},
 };
-use serde_json::json;
 use tokio::time::{Instant, timeout_at};
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
@@ -29,17 +29,14 @@ use crate::{
     deletion::{
         self, CLEANUP_TASK_CLOSED, Finalization, Kind, Outcome, RemovalIdentity, WriteError,
     },
-    effects::{
-        LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects,
-        PreparedLocalRemoval,
-    },
+    effects::{LocalRemovalSurface, LocalRemoveOutcome, LocalWorkspaceRemove, MachineEffects},
     runs::RunReadError,
 };
 
 const LOCAL_EXPIRY_LIMIT: i64 = 50;
 const REGISTRY_SCAN_LIMIT: i64 = 1_000;
-// Durable deleting worktree rows belong to startup recovery, even if Git already removed the path.
-const MISSING_WORKTREE_STATUS: &str = "AND w.status IS DISTINCT FROM 'deleting'";
+// Durable deleting checkout rows belong to startup recovery even after the path disappears.
+const MISSING_STATUS: &str = "AND w.status IS DISTINCT FROM 'deleting'";
 type ExpiryCursor = (DateTime<Utc>, Uuid);
 
 /// One operation in the hourly isolation pass, in worker order.
@@ -175,12 +172,9 @@ async fn candidates(
     let path = kind.path_column();
     let (predicate, order) = match selection {
         Selection::Missing => match kind {
-            Kind::Worktree => (
-                MISSING_WORKTREE_STATUS.to_owned(),
-                "w.created_at DESC, w.id",
-            ),
+            Kind::Worktree => (MISSING_STATUS.to_owned(), "w.created_at DESC, w.id"),
             Kind::Clone => (
-                String::new(),
+                MISSING_STATUS.to_owned(),
                 "(w.status='cleanup') DESC, w.created_at DESC, w.id",
             ),
         },
@@ -359,8 +353,7 @@ async fn last_candidate_recheck(
     let path = candidate.kind.path_column();
     let expiry = match expected {
         Expected::Expired => "AND w.status='merged' AND w.cleanup_after < now()",
-        Expected::Missing if matches!(candidate.kind, Kind::Worktree) => MISSING_WORKTREE_STATUS,
-        Expected::Missing => "",
+        Expected::Missing => MISSING_STATUS,
     };
     let eligible = tx
         .query_opt(
@@ -394,6 +387,17 @@ async fn last_candidate_recheck(
     let Some(eligible) = eligible else {
         return Ok(false);
     };
+    if checkout_admission::occupied(
+        tx,
+        candidate.machine,
+        matches!(candidate.kind, Kind::Worktree).then_some(candidate.id),
+        None,
+        &candidate.path,
+    )
+    .await?
+    {
+        return Ok(false);
+    }
     // Do not wait on a task writer while holding a workspace row. Python also skips
     // tasks under mutation and holds closed tasks through the local removal.
     if let Some(task) = eligible.get::<_, Option<Uuid>>(0)
@@ -437,41 +441,6 @@ async fn last_candidate_recheck(
     Ok(true)
 }
 
-pub(crate) async fn finish_local_expiry(
-    tx: &Transaction<'_>,
-    candidate: &Candidate,
-    request: LocalWorkspaceRemove,
-    remove: PreparedLocalRemoval,
-) -> Result<Outcome, WriteError> {
-    let branch = request.branch_name.clone();
-    Ok(match remove(request).await {
-        LocalRemoveOutcome::Removed => {
-            let artifacts = deletion::finalize_removed(
-                tx,
-                candidate.identity(),
-                Some(&candidate.path),
-                Finalization::Hourly,
-            )
-            .await?;
-            Outcome::Removed {
-                id: candidate.id,
-                project: candidate.project,
-                machine: candidate.machine,
-                branch,
-                path: candidate.path.clone(),
-                artifacts,
-                remote: false,
-            }
-        }
-        LocalRemoveOutcome::Refused {
-            error, error_code, ..
-        } => Outcome::Refused(json!({"error": error, "error_code": error_code})),
-        LocalRemoveOutcome::Incomplete {
-            error, error_code, ..
-        } => Outcome::Incomplete(json!({"error": error, "error_code": error_code})),
-    })
-}
-
 async fn cleanup_absent_targets(effects: &dyn MachineEffects, candidate: &Candidate) -> bool {
     if !provably_absent(Path::new(&candidate.path)).await {
         return false;
@@ -488,7 +457,9 @@ async fn cleanup_absent_targets(effects: &dyn MachineEffects, candidate: &Candid
             force_delete_branch: false,
             merged_into: None,
             surface: LocalRemovalSurface::MissingRegistry,
-            recovery: None,
+            leaving_session: None,
+            #[cfg(unix)]
+            admission: None,
         })
         .await;
     if !matches!(outcome, LocalRemoveOutcome::Removed) {
@@ -540,6 +511,9 @@ async fn missing_candidate_is_current(
     tx: &Transaction<'_>,
     candidate: &Candidate,
 ) -> Result<bool, WriteError> {
+    if !deletion::try_admission_key(tx, candidate.machine, &candidate.path).await? {
+        return Ok(false);
+    }
     let table = candidate.kind.table();
     let found = tx
         .query_opt(

@@ -2,8 +2,8 @@
 //! calls reader returns, on the isolated store.
 //!
 //! Each test reaches only the store `gobby_test_support::falkor_store::isolated_falkor` admits
-//! (which refuses the live store's address), returns early when `GOBBY_TEST_FALKOR_PASSWORD` is
-//! unset, and writes into a uniquely named graph that is deleted when the test ends.
+//! (which refuses the live store's address), fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset,
+//! and writes into a uniquely named graph that is deleted when the test ends.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,9 +26,7 @@ impl Drop for LiveGraph {
 }
 
 fn live_graph(prefix: &str) -> anyhow::Result<Option<LiveGraph>> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(None);
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let config = gobby_core::config::FalkorConfig {
         host: store.host,
         port: store.port,

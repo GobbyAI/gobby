@@ -89,8 +89,7 @@ mod serial_db {
 
     impl FullRepairFixture {
         fn new(sources: &[(&str, &str)]) -> anyhow::Result<Self> {
-            let store = gobby_test_support::falkor_store::isolated_falkor()?
-                .expect("isolated FalkorDB is required for the repair projection worker");
+            let store = gobby_test_support::falkor_store::isolated_falkor()?;
             let database_url = crate::test_env::postgres_test_database_url("repair hold tests");
             let (project_id, cleanup) = fresh_project(&database_url);
             let root = tempfile::tempdir()?;

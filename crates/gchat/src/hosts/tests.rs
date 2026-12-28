@@ -87,6 +87,7 @@ impl WsSender for Output {
 
 #[derive(Default)]
 struct Fake {
+    system_prompt_override: Mutex<Option<String>>,
     normal_mode: AtomicBool,
     provider_mode_context: AtomicBool,
     mode_gate_results: Mutex<Vec<provider_mode::ObservedGate>>,
@@ -179,7 +180,7 @@ impl HostPorts for Fake {
                 session_ref: None,
                 source_session_id: None,
                 history: LaunchHistory::None,
-                system_prompt_override: None,
+                system_prompt_override: self.system_prompt_override.lock().unwrap().clone(),
                 agy_hook_proof: None,
             })
         })

@@ -1,6 +1,7 @@
 //! Dormant adapter from active Voice configuration to AI audio status.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gobby_ai::AiState;
 use gobby_ai::llm::status::{
@@ -12,10 +13,10 @@ use gobby_core::postgres_pool::Pool;
 use gobby_runtime::config::{ActiveState, active_state};
 use gobby_voice::VoiceSttProbe;
 use gobby_voice::audio_config::{AudioConfig, AudioConfigError, WhisperAvailability as Readiness};
-use gobby_voice::stt::whisper_engine;
+use gobby_voice::stt::{SttEngine, daemon_whisper_engine, whisper_engine};
 use serde_json::Value;
 
-/// Bind the dormant Voice readiness service in the route service bag.
+/// Bind native Voice readiness and the shared daemon STT engine.
 pub fn bind_voice_probe(
     services: &mut Extensions,
     mode: RunMode,
@@ -25,6 +26,9 @@ pub fn bind_voice_probe(
 ) {
     if backend == RouteBackend::Native && matches!(mode, RunMode::Hub | RunMode::Standalone) {
         services.insert(VoiceSttProbe::new(home, search_path));
+        if let Ok(engine) = daemon_whisper_engine(home, search_path) {
+            services.insert(Arc::<dyn SttEngine>::from(engine));
+        }
     }
 }
 

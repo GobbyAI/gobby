@@ -4,7 +4,7 @@
 //! `:806-842`. The hub's machine is the drain's own Gobby home `machine_id`, read at each pass,
 //! never a caller's value or an envelope's. Hook envelopes reach a recorded
 //! [`ReplayDispatch`] and delivery receipts a recorded [`ReceiptAck`], so every row can count
-//! the calls that did not happen. The rows seed Python-shaped rows (D19) and skip when no test
+//! the calls that did not happen. The rows seed Python-shaped rows (D19) and fail when no test
 //! database URL is set.
 //!
 //! Native differences pinned here: a consumed receipt is not counted in `replayed` (Python

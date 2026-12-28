@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 pub use self::checkout::CheckoutBusy;
 use self::checkout::CheckoutLookup;
+pub(crate) use self::contract::{AdmittedCheckoutUnavailable, AdmittedPlan, PLAN_CHECKOUT_OPTION};
 use self::contract::{ContractJob, Source, compile_contract, open_folder, read_source};
 use self::inputs::{Agents, parent_task, tdd_skills};
 use self::publication::{
@@ -79,6 +80,15 @@ impl ExpansionCompiler {
             Recovery::Recovered(recovered) => Ok(Some(recovered)),
             Recovery::Unprepared(_) => Ok(None),
         }
+    }
+
+    pub(crate) async fn preflight_plan(
+        &self,
+        project: Uuid,
+        session: Uuid,
+        requested: &str,
+    ) -> Result<AdmittedPlan, CompileError> {
+        contract::preflight_plan(&self.pool, self.machine_id, project, session, requested).await
     }
 
     /// Compile a running expansion or resume its pending publication after the runtime admits

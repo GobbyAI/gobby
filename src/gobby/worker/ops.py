@@ -532,6 +532,19 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         params={"terminal_ids": StrArray()},
     ),
     DomainOp(
+        name="terminal_focus_changed",
+        func="gobby.worker.terminal_ops:terminal_focus_changed",
+        params={
+            "kind": Literal(("refill_pending", "snapshot", "change")),
+            "epoch": Str(),
+            "generation": Int(),
+            "sequence": Int(),
+            "focused_terminals": Optional(StrArray()),
+            "terminal_id": Optional(Str()),
+            "focused": Optional(Bool()),
+        },
+    ),
+    DomainOp(
         name="terminal_operator_write",
         func="gobby.worker.terminal_ops:terminal_operator_write",
         params={

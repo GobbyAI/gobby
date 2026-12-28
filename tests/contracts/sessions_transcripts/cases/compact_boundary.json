@@ -641,7 +641,8 @@
                   "message_count": 2,
                   "turn_count": 1,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Widget check passed."
+                  "new_assistant_content": null,
+                  "refreshed_assistant_content": "Widget check passed."
                 },
                 "outcome": "ok"
               }
@@ -910,7 +911,8 @@
                   "message_count": 3,
                   "turn_count": 2,
                   "tool_call_count": 0,
-                  "last_assistant_content": "Another widget answer."
+                  "new_assistant_content": "Another widget answer.",
+                  "refreshed_assistant_content": null
                 },
                 "outcome": "ok"
               }

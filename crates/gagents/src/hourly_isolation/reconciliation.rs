@@ -10,6 +10,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use gobby_core::{
+    checkout_admission::{self, Error as CheckoutError, Key},
+    domain_error::DomainError,
     family::FamilyContext,
     git_child::{GitExit, run_git},
     postgres_pool::{FenceCapture, LockTarget, Pool},
@@ -200,7 +202,14 @@ async fn register(
     let Some(root) = project.source.to_str() else {
         return Ok(0);
     };
-    pool.fenced_transaction(Some(&ReconciliationLock(machine)), async |tx| {
+    let key = Key::new(machine, &inspected.path).map_err(DomainError::internal)?;
+    pool.fenced_transaction(None, async |tx| {
+        match key.try_acquire(tx).await {
+            Ok(()) => (),
+            Err(CheckoutError::Busy | CheckoutError::Stale) => return Ok(0),
+            Err(CheckoutError::Transaction(error)) => return Err(error.into()),
+        }
+        tx.acquire_lock(&ReconciliationLock(machine)).await?;
         let source = tx
             .query_opt(
                 "SELECT 1 FROM project_checkouts WHERE project_id=$1 AND machine_id=$2
@@ -211,6 +220,7 @@ async fn register(
             .map_err(WriteError::row_statement)?;
         if source.is_none()
             || !checkout_is_current(identity).await
+            || checkout_admission::occupied(tx, machine, None, None, path).await?
             || !tokio::fs::symlink_metadata(&inspected.path)
                 .await
                 .is_ok_and(|entry| entry.is_dir() && !entry.is_symlink())

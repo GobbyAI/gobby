@@ -1,9 +1,11 @@
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use gobby_core::host_usage::file_identity;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -165,6 +167,10 @@ impl Fixture {
         self.root.path().join(PLAN_PATH)
     }
 
+    fn plan_identity(&self) -> Result<(u64, u64)> {
+        file_identity(&self.plan_path()).context("read published plan file identity")
+    }
+
     async fn registry_hash(&self) -> Result<String> {
         let row = self
             .pool
@@ -236,14 +242,14 @@ async fn competing_prepare_cannot_overwrite_a_prior_publication() -> Result<()> 
         .await?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
     let accepted_hash = fixture.registry_hash().await?;
-    let inode = fs::metadata(fixture.plan_path())?.ino();
+    let identity = fixture.plan_identity()?;
 
     assert!(fixture.finish_run(competing_run).await.is_err());
     assert_eq!(
         fs::read_to_string(fixture.plan_path())?,
         fixture.prepared.candidate
     );
-    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    assert_eq!(fixture.plan_identity()?, identity);
     assert_eq!(fixture.registry_hash().await?, accepted_hash);
     Ok(())
 }
@@ -292,9 +298,9 @@ async fn prepared_running_run_publishes_and_replays_without_rewriting() -> Resul
         fixture.registry_hash().await?,
         decode_plan(fixture.prepared.candidate.as_bytes())?.source_hash
     );
-    let inode = fs::metadata(fixture.plan_path())?.ino();
+    let identity = fixture.plan_identity()?;
     assert_eq!(fixture.finish().await?, (status, spec));
-    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    assert_eq!(fixture.plan_identity()?, identity);
     Ok(())
 }
 
@@ -337,12 +343,12 @@ async fn rejected_commit_recovers_published_bytes_without_renaming_again() -> Re
         fs::read_to_string(fixture.plan_path())?,
         fixture.prepared.candidate
     );
-    let inode = fs::metadata(fixture.plan_path())?.ino();
+    let identity = fixture.plan_identity()?;
     fixture
         .ddl("DROP TRIGGER reject_compiled ON expansion_runs")
         .await?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
-    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    assert_eq!(fixture.plan_identity()?, identity);
     Ok(())
 }
 
@@ -378,9 +384,9 @@ async fn aborted_finalize_recovers_a_rename_without_doing_it_again() -> Result<(
         fixture.registry_hash().await?,
         fixture.prepared.original_hash
     );
-    let inode = fs::metadata(fixture.plan_path())?.ino();
+    let identity = fixture.plan_identity()?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
-    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    assert_eq!(fixture.plan_identity()?, identity);
     Ok(())
 }
 
@@ -425,9 +431,9 @@ async fn fence_lost_after_rename_leaves_recovery_to_the_successor() -> Result<()
         )
         .await?;
     fixture.pool.rebind_fence(WriteFence::new(TOKEN, 2));
-    let inode = fs::metadata(fixture.plan_path())?.ino();
+    let identity = fixture.plan_identity()?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
-    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    assert_eq!(fixture.plan_identity()?, identity);
     Ok(())
 }
 
@@ -622,6 +628,7 @@ async fn pending_metadata_and_symlink_refuse_before_publication() -> Result<()> 
     let fixture = Fixture::new("running").await?;
     let journal = fixture.root.path().join(".gobby/.project-update-recovery");
     fs::create_dir(&journal)?;
+    #[cfg(unix)]
     fs::set_permissions(&journal, fs::Permissions::from_mode(0o700))?;
     let pending = journal.join("fixture.pending");
     fs::write(&pending, b"pending")?;
@@ -639,22 +646,25 @@ async fn pending_metadata_and_symlink_refuse_before_publication() -> Result<()> 
         fixture.prepared.original_hash
     );
 
-    fs::remove_file(&pending)?;
-    let external = tempfile::tempdir()?;
-    let external_plan = external.path().join("synthetic.md");
-    fs::rename(fixture.plan_path(), &external_plan)?;
-    symlink(&external_plan, fixture.plan_path())?;
-    let error = fixture.finish().await.expect_err("a symlink must refuse");
-    assert!(matches!(
-        error.downcast_ref::<FileError>(),
-        Some(FileError::Symlink)
-    ));
-    assert!(fs::symlink_metadata(fixture.plan_path())?.is_symlink());
-    assert_eq!(fs::read_to_string(external_plan)?, ORIGINAL);
-    assert_eq!(
-        fixture.registry_hash().await?,
-        fixture.prepared.original_hash
-    );
+    #[cfg(unix)]
+    {
+        fs::remove_file(&pending)?;
+        let external = tempfile::tempdir()?;
+        let external_plan = external.path().join("synthetic.md");
+        fs::rename(fixture.plan_path(), &external_plan)?;
+        symlink(&external_plan, fixture.plan_path())?;
+        let error = fixture.finish().await.expect_err("a symlink must refuse");
+        assert!(matches!(
+            error.downcast_ref::<FileError>(),
+            Some(FileError::Symlink)
+        ));
+        assert!(fs::symlink_metadata(fixture.plan_path())?.is_symlink());
+        assert_eq!(fs::read_to_string(external_plan)?, ORIGINAL);
+        assert_eq!(
+            fixture.registry_hash().await?,
+            fixture.prepared.original_hash
+        );
+    }
     Ok(())
 }
 

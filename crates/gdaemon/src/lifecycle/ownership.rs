@@ -97,6 +97,14 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: "agents",
         cut: crate::completion_delivery::native::cut_active,
     },
+    OwnerRow {
+        keys: &[
+            OwnerKey::Recovery(RecoverySlot::AgentRunReconciliation),
+            OwnerKey::Recovery(RecoverySlot::RestartSessionReconciliation),
+        ],
+        family: "agents",
+        cut: crate::wake_host::restart_reconciliation_cut,
+    },
     // The web-chat start (#27031). Dormant: CP-WAVE3-CUT activates it, after #26936(b) registers
     // the native step; an active cut without that registration fails the slot (D-27031-2).
     OwnerRow {

@@ -6,6 +6,9 @@
 #[path = "tests/restart_handover.rs"]
 mod restart_handover;
 
+#[path = "tests/restart_reconciliation.rs"]
+mod restart_reconciliation;
+
 #[cfg(test)]
 #[path = "tests/composer_feed.rs"]
 mod composer_feed;

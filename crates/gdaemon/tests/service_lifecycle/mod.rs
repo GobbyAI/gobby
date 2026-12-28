@@ -3,15 +3,15 @@
 //!
 //! The full-daemon harness serves with `examples/rust_runner_serve_fixture`. The backend script is
 //! `tests/e2e/service_lifecycle_bootstrap.py`, which steers and records the start ops and then
-//! runs `tests/e2e/recovery_park_bootstrap.py` and the genuine runner. Tests print the skip line
-//! and return when `DATABASE_URL` is unset.
+//! runs `tests/e2e/recovery_park_bootstrap.py` and the genuine runner. Tests fail when
+//! `DATABASE_URL` is unset.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use gobby_core::bootstrap::RouteBackend;
-use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_skip};
+use gobby_test_support::full_daemon::{FullDaemon, SeedContext, required_test_hub_url};
 use gobby_test_support::http_sender::{agent, post_json};
 use serde_json::{Value, json};
 
@@ -69,15 +69,18 @@ from gobby.config.bootstrap_io import update_bootstrap_yaml
 def route_row(data):
     routes = data.setdefault("front_door", {}).setdefault("routes", {})
     routes["startup_progress"] = "native"
-    if len(sys.argv) > 2:
+    if sys.argv[2]:
         routes["hooks"] = sys.argv[2]
+    if sys.argv[3]:
+        routes["terminal_ws"] = "proxy"
 
 
 update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", route_row)
 "#;
 
+/// Always `Some`: a missing hub panics.
 fn test_hub() -> Option<String> {
-    test_hub_url_or_skip(&|name| std::env::var(name).ok())
+    Some(required_test_hub_url())
 }
 
 fn checkout_python() -> PathBuf {
@@ -216,7 +219,12 @@ fn seed(case: Case) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
             .arg("-c")
             .arg(ROUTE_OVERRIDE)
             .arg(context.home)
-            .args(hooks_backend)
+            .arg(hooks_backend.unwrap_or_default())
+            .arg(if case.directives["terminal_ws_proxy"] == true {
+                "proxy"
+            } else {
+                ""
+            })
             .current_dir(context.repo_root)
             .env("GOBBY_HOME", context.home)
             .env("GOBBY_TEST_PROTECT", "1")

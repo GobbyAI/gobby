@@ -15,7 +15,7 @@ use gobby_core::session_ref;
 use gobby_daemon::front_door::admission::agent::{AgentAuthority, HubAgentAuthority};
 use gobby_daemon::front_door::admission::browser::CapabilityLiveness;
 use gobby_test_support::database::RunDatabase;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
 use super::{
     KEY, KeyHome, MACHINE, Mint, OTHER_PROJECT, PROJECT, RUN, SESSION, UNBOUND, admitted,
@@ -49,16 +49,9 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// A fresh run database with the schema applied and the user, machine, projects and
-/// sessions the tests address, or `None` after printing a skip line.
+/// sessions the tests address. Always `Some`: a missing or refused hub panics.
 fn run_database() -> Option<(RunDatabase, postgres::Client)> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = migrated_database(&guard).expect("start a migrated run database");

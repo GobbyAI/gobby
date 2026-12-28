@@ -11,6 +11,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use super::*;
 
 mod epoch;
+mod explicit_payloads;
 mod native_roots;
 mod routing;
 mod settings;

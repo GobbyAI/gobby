@@ -12,7 +12,8 @@ use crate::events::{StatusEffects, StatusTransition};
 use crate::expiry::{HandoffCandidate, ReleasedTerminals};
 use crate::model::session_ref_text;
 use crate::mutate::{StatusSink, dispatch_after_commit};
-use crate::register::{LIVE_STATUSES, recorded_process_runs, same_process};
+use crate::recorded_process::{recorded_process_runs, same_process};
+use crate::register::LIVE_STATUSES;
 use crate::variables::HAS_UNCLAIMED_EDITS;
 
 /// One owned step of the hourly expiry pass.

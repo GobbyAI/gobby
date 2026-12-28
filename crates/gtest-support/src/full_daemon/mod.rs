@@ -46,10 +46,6 @@ use terminal_host::{
 /// The readiness URL path the daemon must answer 200 on.
 const READY_PATH: &str = "/api/auth/status";
 
-/// The line a database-backed test prints when `DATABASE_URL` is unset.
-pub const SKIP_LINE: &str =
-    "skipped: DATABASE_URL is unset (P0-HARNESS needs the isolated test hub)";
-
 /// The machine the isolated daemon is pinned to (tests/e2e/conftest.py:583).
 const MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";
 /// Ready ceiling, the e2e fixture's (tests/e2e/conftest.py:70-71).
@@ -70,14 +66,14 @@ const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 #[cfg(windows)]
 const SYSTEM_PATH: &str = "";
 
-/// The test hub URL from `lookup`, or the skip line printed and `None` returned.
-pub fn test_hub_url_or_skip(lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    match lookup("DATABASE_URL") {
-        Some(url) if !url.trim().is_empty() => Some(url),
-        _ => {
-            println!("{SKIP_LINE}");
-            None
-        }
+/// `DATABASE_URL` as it is set; `FullDaemon::start` runs the guard on it.
+///
+/// Panics when it is not set, so a test without its hub fails and never passes by returning early.
+#[track_caller]
+pub fn required_test_hub_url() -> String {
+    match std::env::var("DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ => panic!("DATABASE_URL is not set: this test needs the isolated test hub"),
     }
 }
 
@@ -455,6 +451,7 @@ impl FullDaemonBuilder<'_> {
         daemon.watch = Some(GroupWatch::start(
             daemon.daemon_pid,
             &host_dir.join("gterm.pid"),
+            &daemon.run_root().join("watchdog.stderr"),
         )?);
 
         if let Err(reason) = wait_ready(&mut daemon, &home).and_then(|()| daemon.record_worker()) {

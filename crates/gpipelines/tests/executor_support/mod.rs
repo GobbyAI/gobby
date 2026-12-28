@@ -1,8 +1,7 @@
 //! Shared fixture and fakes for the `executor_*` integration tests.
 //!
-//! DB-backed tests run against an isolated migrated database on the test hub and skip with a
-//! message when `DATABASE_URL` is unset. Every collaborator is an in-memory fake; no test
-//! spawns a process or reads the real environment.
+//! DB-backed tests run against an isolated migrated database on the test hub. Every collaborator
+//! is an in-memory fake; no test spawns a process or reads the real environment.
 
 #![allow(dead_code)]
 
@@ -28,7 +27,7 @@ use gobby_pipelines::executor::{
 use gobby_pipelines::model;
 use gobby_pipelines::render::StepRenderer;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use gobby_workflows::templates::Templates;
 use postgres::Client;
 use serde_json::{Map, Value};
@@ -126,14 +125,7 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Option<Self> {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => {
-                eprintln!("skipped: DATABASE_URL is not set");
-                return None;
-            }
-            Err(_) => panic!("invalid test database settings"),
-        };
+        let url = database_url_for_tests().expect("valid test database settings");
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("test hub guard accepted the database settings");
         let identity = schema_identity();

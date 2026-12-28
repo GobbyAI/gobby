@@ -5,6 +5,9 @@ use std::task::{Context, Waker};
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::pipeline_host::ExpansionCleanup;
 
+#[path = "expansion_recovery.rs"]
+mod recovery;
+
 const ROOT: Uuid = Uuid::from_u128(0x7a51);
 const TOKEN: &str = "expansion-cleanup-test";
 const STALE: &str = "Expansion run exceeded stale timeout (30m)";
@@ -71,19 +74,27 @@ fn assert_pending(wait: Pin<&mut impl Future>) {
 }
 
 #[test]
-fn expansion_slot_reads_only_durable_terminal_outcomes() {
+fn expansion_slot_leaves_unfinished_runs_pending_and_reads_terminal_outcomes() {
     let fixture = fixture();
     let reads = CompletionReads::native(Arc::clone(&fixture.pool));
     for (status, auto_apply) in [
         ("pending", true),
         ("running", true),
         ("compiled", true),
-        ("compiled", false),
         ("applying", true),
     ] {
         let id = run(&fixture, status, 60, auto_apply);
         assert_eq!(fixture.run(reads.read(id)), Ok(DurableCompletion::Pending));
     }
+    let legacy = run(&fixture, "compiled", 60, true);
+    fixture.query(
+        "UPDATE expansion_runs SET options_json = '{}' WHERE id = $1",
+        &[&legacy],
+    );
+    assert_eq!(
+        fixture.run(reads.read(legacy)),
+        Ok(DurableCompletion::Pending)
+    );
     for status in ["completed", "failed", "cancelled"] {
         let id = run(&fixture, status, 60, true);
         let Ok(DurableCompletion::Settled(outcome)) = fixture.run(reads.read(id)) else {
@@ -99,6 +110,23 @@ fn expansion_slot_reads_only_durable_terminal_outcomes() {
         fixture.run(reads.read(DONE)),
         Ok(DurableCompletion::Missing)
     );
+}
+
+#[test]
+fn compile_only_expansion_settles_a_durable_wait_at_compiled() {
+    let fixture = fixture();
+    let id = run(&fixture, "compiled", 60, false);
+    let reads = CompletionReads::native(Arc::clone(&fixture.pool));
+
+    let read = fixture.run(reads.read(id));
+    let Ok(DurableCompletion::Settled(outcome)) = read else {
+        panic!("a committed compile-only run must settle its waiter: {read:?}");
+    };
+    assert_eq!(outcome["status"], "compiled");
+    assert_eq!(outcome["run"]["id"], id.to_string());
+    assert_eq!(outcome["run"]["status"], "compiled");
+    assert_eq!(outcome["run"]["options"]["auto_apply"], false);
+    assert_eq!(row(&fixture, id).0, "compiled");
 }
 
 #[test]
@@ -133,6 +161,51 @@ fn expansion_cleanup_publishes_once_and_leaves_other_runs_alone() {
     for (id, status) in watching {
         assert_eq!(row(&fixture, id), (status.into(), None, false));
     }
+}
+
+#[test]
+fn expansion_startup_retains_a_prepare_with_no_registered_checkout() {
+    let fixture = fixture();
+    let prepared = run(&fixture, "running", 60, false);
+    let unprepared = run(&fixture, "running", 60, false);
+    let path = ".gobby/plans/task-1-synthetic.md";
+    let checkpoint = json!({
+        "compile_prepare": {
+            "registry_id": Uuid::new_v4(),
+            "plan_path": path,
+            "original_hash": "a".repeat(64),
+            "candidate": "# Synthetic plan\n",
+            "compiled_spec": {},
+            "compile_validation": {},
+            "expansion_qa": {},
+            "checkout": {"kind": "primary", "root_digest": "b".repeat(64)}
+        }
+    });
+    fixture.query(
+        "UPDATE expansion_runs
+         SET input_source = 'plan', plan_file = $2, checkpoints_json = $3
+         WHERE id = $1",
+        &[&prepared, &path, &checkpoint],
+    );
+    let pool = pool(&fixture);
+    let reads = CompletionReads::native(Arc::clone(&pool));
+    let cleanup = ExpansionCleanup::new(pool, Arc::new(CompletionWaiter::default()));
+
+    fixture
+        .run(cleanup.run())
+        .expect("startup cleanup succeeds");
+
+    assert_eq!(row(&fixture, unprepared).0, "failed");
+    assert_eq!(row(&fixture, prepared).0, "running");
+    assert_eq!(
+        fixture.run(reads.read(prepared)),
+        Ok(DurableCompletion::Pending)
+    );
+    let rows = fixture.query(
+        "SELECT checkpoints_json FROM expansion_runs WHERE id = $1",
+        &[&prepared],
+    );
+    assert_eq!(rows[0].get::<_, Value>(0), checkpoint);
 }
 
 #[test]

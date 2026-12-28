@@ -36,6 +36,7 @@ use super::policy::{
 use super::proxy_hooks::native_proxy_hooks;
 use crate::codex_thread_credential::ThreadCredentialDoor;
 use crate::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
+use crate::hook_fact_reads::StopConfirmationModel;
 use crate::hook_flip_lifecycle::{AdmittedDispatch, HookFlipLifecycle};
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::hook_receipt_ack::HubReceiptAck;
@@ -253,6 +254,7 @@ pub(crate) async fn hook_extensions_for_backend(
             activation,
         },
         commands,
+        extensions.get::<StopConfirmationModel>(),
     );
     // One admission table for the live hooks, the replayed ones and the gateway's rule pass.
     let admission = Arc::clone(&passes.admission);

@@ -30,7 +30,7 @@ pub fn coerce_value(value: Value) -> Value {
 /// Python `int(text)`, then `float(text)`, as a JSON number. A value JSON cannot hold (an
 /// integer past 64 bits, an infinity or a NaN) is not a number here. An integer `int()`
 /// accepts never falls through to `float()`, so a wide one keeps its exact text.
-pub(super) fn numeric(text: &str) -> Option<Value> {
+pub(crate) fn numeric(text: &str) -> Option<Value> {
     match python_int(text) {
         Some(parsed) => json_number(&parsed),
         None => python_float(text),

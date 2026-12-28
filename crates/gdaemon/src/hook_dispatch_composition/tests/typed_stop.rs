@@ -27,13 +27,20 @@ use super::{
     Pool, PoolSettings, SessionCoordinator, StatusSink, UnboundCompactionReader,
     UnboundDeferredMaterialization, Uuid, WorkerOps, database, deliver_event, event, json, seed,
 };
-use crate::hook_fact_reads::HookFactReads;
+use crate::hook_fact_reads::{HookFactReads, StopConfirmationSettings};
 
 const ENDPOINT: &str = "http://127.0.0.1:9000/v1/chat/completions";
-const PROVIDER: &str = "endpoint:fixture-stop";
 const MODEL: &str = "fixture-stop-model";
 const MESSAGE: &str = "The build failed. Should I fix it?";
 const INSTRUCTION: &str = "Check the build.";
+
+/// The default settings with one candidate model.
+fn settings(candidate: &str) -> StopConfirmationSettings {
+    StopConfirmationSettings {
+        candidates: vec![candidate.into()],
+        ..StopConfirmationSettings::default()
+    }
+}
 
 struct StopTransport {
     replies: Mutex<VecDeque<&'static str>>,
@@ -178,7 +185,10 @@ impl RuleDriver for ConfirmationProbe {
                 || NoNode,
             );
             let reads = if let Some(generation) = &self.generation {
-                reads.with_stop_confirmation(generation.clone(), PROVIDER.into(), MODEL.into())
+                reads.with_stop_confirmation(
+                    generation.clone(),
+                    settings(&format!("endpoint:fixture-stop/{MODEL}")),
+                )
             } else {
                 reads
             };
@@ -205,9 +215,9 @@ fn dormant_stop_dispatch_reads_typed_ai_confirmation() -> anyhow::Result<()> {
     let database = database()?;
     let host = Arc::new(StopTransport {
         replies: Mutex::new(VecDeque::from([
-            r#"{"block":true}"#,
-            r#"{"block":false}"#,
-            r#"{"block":"true"}"#,
+            r#"{"block":true,"reason":"fixture"}"#,
+            r#"{"block":false,"reason":"fixture"}"#,
+            r#"{"block":"true","reason":"fixture"}"#,
         ])),
         requests: Mutex::new(Vec::new()),
         fake_agy: None,
@@ -339,11 +349,7 @@ async fn stop_confirmation_cleans_up_a_slow_cli_before_returning() -> anyhow::Re
             deadline,
             || NoNode,
         )
-        .with_stop_confirmation(
-            generation.clone(),
-            "agy".into(),
-            "gemini-3.7-flash".into(),
-        )
+        .with_stop_confirmation(generation.clone(), settings("agy/gemini-3.7-flash"))
     };
     let too_short = confirmation(Instant::now() + Duration::from_secs(1));
     assert_eq!(

@@ -17,9 +17,7 @@ use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{
-    DbUrlError, GuardMode, check_test_hub, database_url_for_tests,
-};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use serde_json::json;
 use tracing::field::{Field, Visit};
 use tracing::instrument::WithSubscriber;
@@ -97,11 +95,7 @@ struct Rig {
 
 impl Rig {
     async fn open(stall: bool) -> Result<Option<Self>> {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
+        let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
         ensure!(
             guard.mode == GuardMode::TestHub,

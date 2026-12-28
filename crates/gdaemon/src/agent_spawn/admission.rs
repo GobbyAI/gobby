@@ -310,6 +310,7 @@ pub(super) async fn prepare(
         workflow_name: workflow,
         git_branch: selection.checkout.branch.as_deref(),
         workspace_path: Some(cwd),
+        owns_workspace: selection.machine == host.machine,
         is_local: false,
         sandbox_enabled: true,
         sandbox_policy_hash: None,

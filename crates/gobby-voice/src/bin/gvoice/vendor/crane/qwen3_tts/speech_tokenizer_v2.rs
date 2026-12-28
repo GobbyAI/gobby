@@ -1644,20 +1644,20 @@ impl NativeSpeechTokenizerDecoder {
     /// Returns an error if `config.json` is missing or malformed, no
     /// safetensors files are found, or required decoder weight tensors are
     /// missing or have mismatched shapes.
-    pub fn new(model_dir: &std::path::Path, device: &Device) -> Result<Self> {
+    pub fn new(
+        model_dir: &gobby_core::files_home::held_folder::HeldFolder,
+        device: &Device,
+    ) -> Result<Self> {
         // Always load speech tokenizer weights in F32 for numerical stability.
         // The decoder pipeline uses SnakeBeta (exp/sin/sqr), LayerNorm, and GELU
         // which require F32 precision to produce correct audio waveforms.
         let dtype = DType::F32;
-        let cfg_data = crate::files::read_model_json(
-            &model_dir.join("config.json"),
-            "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167",
-        )?;
+        let cfg_data = crate::files::read_model_asset(model_dir, "speech_tokenizer/config.json")?;
         let cfg: TokenizerV2Config = serde_json::from_slice(&cfg_data)?;
         let dcfg = cfg.decoder_config.clone();
 
         let weights =
-            crate::files::read_weights(&model_dir.join("model.safetensors"), 768 * 1024 * 1024)?;
+            crate::files::read_model_asset(model_dir, "speech_tokenizer/model.safetensors")?;
         let vb = VarBuilder::from_slice_safetensors(&weights, dtype, device)?;
         let decoder_vb = vb.pp("decoder");
 

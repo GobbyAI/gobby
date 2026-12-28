@@ -358,10 +358,17 @@ impl TelegramAdapter {
 
         let mut decoded = Vec::with_capacity(updates.len());
         for update in updates {
-            decoded.push((
-                update.get("update_id").and_then(py_int),
-                self.decode_update(update, &http).await,
-            ));
+            match self.decode_update(update, &http).await.transpose() {
+                Ok(message) => {
+                    decoded.push((update.get("update_id").and_then(py_int), message));
+                }
+                Err(error) if decoded.is_empty() => return Err(error),
+                // What came before is handled now. This update and the rest are asked again.
+                Err(error) => {
+                    tracing::warn!(%error, "a Telegram update could not be decoded yet");
+                    break;
+                }
+            }
         }
         let (messages, unsaved) = {
             let mut state = self.state();
@@ -422,11 +429,10 @@ impl TelegramAdapter {
         let Ok(update) = serde_json::from_slice(payload) else {
             return Ok(Vec::new());
         };
-        Ok(self
-            .decode_update(&update, &connection)
+        self.decode_update(&update, &connection)
             .await
             .into_iter()
-            .collect())
+            .collect()
     }
 
     /// Stores a moved offset; a refused store fails the caller, as Python's raising
@@ -714,6 +720,35 @@ impl ChannelAdapter for TelegramAdapter {
 
     fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>> {
         Box::pin(self.send(message))
+    }
+
+    /// Called once without a retry: after a wait the typing state can be out of date.
+    fn send_typing<'a>(
+        &'a self,
+        conversation: &'a str,
+        thread: Option<&'a str>,
+    ) -> AdapterCall<'a, ()> {
+        Box::pin(async move {
+            let mut payload = json!({"chat_id": conversation, "action": "typing"});
+            if let Some(thread) = thread {
+                payload["message_thread_id"] = json!(outbound_thread_id(thread)?);
+            }
+            let http = self.http()?;
+            let answer = http
+                .call_once("sendChatAction", Some(&payload))
+                .await
+                .map_err(http_error)?;
+            if answer.get("ok").is_some_and(truthy) {
+                return Ok(());
+            }
+            let description = answer
+                .get("description")
+                .map_or_else(|| "unknown Telegram API error".to_owned(), py_str);
+            Err(AdapterError::Platform(format!(
+                "Telegram sendChatAction failed: {}",
+                http.clean_description(&description)
+            )))
+        })
     }
 
     fn edit_stored<'a>(&'a self, edit: StoredEdit<'a>) -> BoxFut<'a, Result<(), EditError>> {

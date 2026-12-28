@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use gobby_core::acp::{ChildEnvironment, SandboxPrepare};
+use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 
@@ -46,6 +47,14 @@ pub struct StagedContext {
     pub rest: Vec<Value>,
 }
 
+/// One answer, and what waits after it.
+pub struct Paged {
+    pub text: Option<String>,
+    pub context: StagedContext,
+    /// How many entries of `context.rest` each given part left, in the order of the parts.
+    pub waiting: Vec<usize>,
+}
+
 pub trait ClaudePort: Send + Sync {
     fn process<'a>(
         &'a self,
@@ -60,6 +69,9 @@ pub trait ClaudePort: Send + Sync {
         source_session_id: Option<&'a str>,
     ) -> BoxFut<'a, LaunchHistory>;
 
+    /// The daemon's write lease as it is now. An error when the daemon holds none.
+    fn lease(&self) -> Result<FenceCapture, String>;
+
     /// Fit queued context, then `owed`, then `parts` to one answer. Reads the stored queue
     /// only without `staged`, and never writes it. An unpaged entry that is already queued is
     /// not queued again.
@@ -69,23 +81,30 @@ pub trait ClaudePort: Send + Sync {
         staged: Option<&'a StagedContext>,
         owed: &'a [Value],
         parts: Vec<String>,
-    ) -> BoxFut<'a, Result<(Option<String>, StagedContext), String>>;
+    ) -> BoxFut<'a, Result<Paged, String>>;
 
-    /// Store the rest. An entry that was added since the queue was read survives.
+    /// Store the rest, but only under `lease`. An entry that was added since the queue was
+    /// read survives.
     fn commit<'a>(
         &'a self,
         target: &'a TurnIdentity,
+        lease: &'a FenceCapture,
         staged: &'a StagedContext,
     ) -> BoxFut<'a, Result<(), String>>;
 
+    /// Store where the CLI keeps the transcript of its session `provider_session_id`.
     fn transcript<'a>(
         &'a self,
         target: &'a TurnIdentity,
+        provider_session_id: &'a str,
         path: &'a Path,
     ) -> BoxFut<'a, Result<(), String>>;
+
+    /// Whether a chat can run on this model at all.
+    fn accepts_model(&self, model: &str) -> bool;
 
     /// Whether a running process can change from one model to the other.
     fn same_endpoint(&self, from: Option<&str>, to: &str) -> bool;
 
-    fn context_window(&self, model: &str) -> Option<u64>;
+    fn context_window<'a>(&'a self, model: &'a str) -> BoxFut<'a, Option<u64>>;
 }

@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use super::{
     BoxFut, EmbeddingGenerationState, EmbeddingServingBinding, Error, Pool, ServingConsumer,
-    ServingSource, tool_rebuild::ToolCollectionRebuild,
+    ServingSource, tool_fill::ToolEmbeddingFill, tool_rebuild::ToolCollectionRebuild,
 };
 use crate::mcp::registry_hook::NativeToolsSlot;
 
@@ -41,15 +41,22 @@ pub(in crate::serve) fn install(context: &FamilyContext, extensions: &mut Extens
     ) else {
         return;
     };
+    let credentials = context.extension::<ActiveCredentials>();
     let source = JointServingSource {
         state: EmbeddingGenerationState::new(Arc::clone(&pool)),
-        credentials: context.extension::<ActiveCredentials>(),
-        pool,
+        credentials: credentials.clone(),
+        pool: Arc::clone(&pool),
         config: context.config_publisher(),
         catalog,
     };
     let consumer = ServingConsumer::new(Arc::new(source));
     extensions.insert_shared(consumer.slot());
+    extensions.insert(ToolEmbeddingFill::new(
+        pool,
+        consumer.slot(),
+        context.config_publisher(),
+        credentials,
+    ));
     extensions.insert(consumer);
 }
 
@@ -61,34 +68,46 @@ struct JointServingSource {
     catalog: Arc<NativeToolsSlot>,
 }
 
-impl JointServingSource {
-    async fn key(&self, epoch: &ConfigEpoch, key: &str) -> Result<Option<String>, Error> {
-        let Some(value) = epoch
-            .active_values
-            .get(key)
-            .filter(|value| !value.is_null())
-        else {
-            return Ok(None);
-        };
-        let value = value.as_str().ok_or(Error::InvalidSnapshot)?;
-        if value.is_empty() {
-            return Ok(None);
-        }
-        let mut credentials = self
-            .credentials
-            .as_ref()
-            .ok_or(Error::Unavailable)?
-            .resolve(epoch.revision, &[key])
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        credentials
-            .remove(key)
-            .flatten()
-            .filter(|value| !value.is_empty())
-            .map(Some)
-            .ok_or(Error::Unavailable)
+async fn active_key(
+    epoch: &ConfigEpoch,
+    credentials: Option<&ActiveCredentials>,
+    key: &str,
+) -> Result<Option<String>, Error> {
+    let Some(value) = epoch
+        .active_values
+        .get(key)
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let value = value.as_str().ok_or(Error::InvalidSnapshot)?;
+    if value.is_empty() {
+        return Ok(None);
     }
+    let mut credentials = credentials
+        .ok_or(Error::Unavailable)?
+        .resolve(epoch.revision, &[key])
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    credentials
+        .remove(key)
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .map(Some)
+        .ok_or(Error::Unavailable)
+}
 
+/// The vector service of one configuration epoch, with its resolved key.
+pub(super) async fn active_qdrant(
+    epoch: &ConfigEpoch,
+    credentials: Option<&ActiveCredentials>,
+) -> Result<QdrantConfig, Error> {
+    let mut qdrant = resolve_qdrant_config(&mut config_values(epoch)).ok_or(Error::Unavailable)?;
+    qdrant.api_key = active_key(epoch, credentials, QDRANT_KEY).await?;
+    Ok(qdrant)
+}
+
+impl JointServingSource {
     async fn capture_binding(&self) -> Result<EmbeddingServingBinding, Error> {
         let epoch = self.config.current();
         let snapshot = EmbeddingGenerationSnapshot::read(&self.pool).await?;
@@ -97,7 +116,12 @@ impl JointServingSource {
         }
         let mut source = config_values(&epoch);
         let mut config = resolve_embedding_config(&mut source).ok_or(Error::Unavailable)?;
-        config.api_key = self.key(&epoch, embedding_keys::AI_API_KEY).await?;
+        config.api_key = active_key(
+            &epoch,
+            self.credentials.as_deref(),
+            embedding_keys::AI_API_KEY,
+        )
+        .await?;
         if let Some(prefix) = epoch.active_values.get(embedding_keys::AI_QUERY_PREFIX) {
             config.query_prefix = prefix.as_str().map(str::to_owned);
         }
@@ -129,9 +153,7 @@ impl JointServingSource {
         if !managed && epoch.revision != binding.revision {
             return Err(Error::StaleRetarget);
         }
-        let mut qdrant =
-            resolve_qdrant_config(&mut config_values(&epoch)).ok_or(Error::Unavailable)?;
-        qdrant.api_key = self.key(&epoch, QDRANT_KEY).await?;
+        let qdrant = active_qdrant(&epoch, self.credentials.as_deref()).await?;
         let memory = binding.collection(ProjectionSourceKind::Memory, MEMORY_COLLECTION)?;
         let tools = binding.collection(ProjectionSourceKind::Tool, TOOL_COLLECTION)?;
         if managed {

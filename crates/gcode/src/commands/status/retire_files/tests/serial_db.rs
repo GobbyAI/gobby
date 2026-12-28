@@ -7,16 +7,15 @@ use serde_json::json;
 #[cfg(unix)]
 type IsolatedProjections = (FalkorConfig, reqwest::Url);
 
-/// The projection endpoints, or `Ok(None)` when either is unconfigured and the test skips. The
-/// graph store comes from the isolated-store helper, which refuses the live store's address.
+/// The projection endpoints. The graph store comes from the isolated-store helper, which
+/// refuses the live store's address. Without either store's setting the test fails.
 #[cfg(unix)]
-fn isolated_projections() -> anyhow::Result<Option<IsolatedProjections>> {
-    let Some(graph) = isolated_graph_config(&|name| std::env::var(name).ok())? else {
-        return Ok(None);
-    };
-    let Ok(raw_vector_url) = std::env::var("GCODE_RETIRE_TEST_QDRANT_URL") else {
-        return Ok(None);
-    };
+fn isolated_projections() -> anyhow::Result<IsolatedProjections> {
+    let graph = isolated_graph_config(&|name| std::env::var(name).ok())?
+        .expect("GOBBY_TEST_FALKOR_PASSWORD is not set: this test needs the isolated graph store");
+    let raw_vector_url = std::env::var("GCODE_RETIRE_TEST_QDRANT_URL").expect(
+        "GCODE_RETIRE_TEST_QDRANT_URL is not set: this test needs the isolated vector store",
+    );
     let vector_url = reqwest::Url::parse(&raw_vector_url)?;
     ensure!(
         vector_url.host_str() == Some("127.0.0.1"),
@@ -26,7 +25,7 @@ fn isolated_projections() -> anyhow::Result<Option<IsolatedProjections>> {
         ![None, Some(6379), Some(6380), Some(6333)].contains(&vector_url.port()),
         "production projection ports refused"
     );
-    Ok(Some((graph, vector_url)))
+    Ok((graph, vector_url))
 }
 
 struct Fixture {
@@ -573,10 +572,7 @@ fn exact_retirement_admits_registered_synthetic_worktree_without_fake_checkout()
 #[test]
 #[serial_test::serial(serial_db)]
 fn exact_retirement_roundtrip_retries_interrupted_sql_deletion() -> anyhow::Result<()> {
-    let Some(projections) = isolated_projections()? else {
-        eprintln!("skipping: isolated FalkorDB and Qdrant projection endpoints are unset");
-        return Ok(());
-    };
+    let projections = isolated_projections()?;
     let mut fixture = Fixture::new()?;
     fixture.enable_isolated_projections(projections)?;
     fixture.seed_projections()?;
@@ -792,10 +788,7 @@ fn exact_retirement_tombstone_requires_empty_facts_and_removed_selector() -> any
     use crate::models::IndexedFile;
     use crate::visibility::{TOMBSTONE_HASH, TOMBSTONE_LANGUAGE};
 
-    let Some(projections) = isolated_projections()? else {
-        eprintln!("skipping: isolated FalkorDB and Qdrant projection endpoints are unset");
-        return Ok(());
-    };
+    let projections = isolated_projections()?;
     let mut fixture = Fixture::new()?;
     fixture.enable_isolated_projections(projections)?;
     fixture.seed_projections()?;
@@ -908,10 +901,7 @@ fn exact_retirement_tombstone_requires_empty_facts_and_removed_selector() -> any
 #[test]
 #[serial_test::serial(serial_db)]
 fn exact_retirement_batches_preserve_unknown_edge_admission() -> anyhow::Result<()> {
-    let Some(projections) = isolated_projections()? else {
-        eprintln!("skipping: isolated FalkorDB and Qdrant projection endpoints are unset");
-        return Ok(());
-    };
+    let projections = isolated_projections()?;
     let mut fixture = Fixture::new()?;
     fixture.enable_isolated_projections(projections)?;
     fixture.seed_projections()?;

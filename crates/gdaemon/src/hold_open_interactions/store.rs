@@ -250,7 +250,6 @@ impl Held {
     }
 
     /// Keeps the waiter for a later [`PendingInteractionStore::wait`] by id.
-    #[cfg(test)]
     pub(super) fn detach(mut self) -> Uuid {
         self.armed = false;
         self.id
@@ -349,7 +348,7 @@ impl PendingInteractionStore {
     }
 
     /// Forgets the waiter of an interaction whose creator never waited on it.
-    fn forget_unclaimed(&self, id: Uuid) {
+    pub(super) fn forget_unclaimed(&self, id: Uuid) {
         let mut live = self.live();
         if live
             .waiters
@@ -656,7 +655,8 @@ impl PendingInteractionStore {
     /// Resolves a pending row, resolves its turn wait by [`wait_resolution`], and wakes its
     /// waiter with `{"decision", "response"}`; `false` when the row is no longer pending or its
     /// timeout already answered. An absent or empty response is stored as NULL, as Python's
-    /// `json.dumps(response) if response else None`.
+    /// `json.dumps(response) if response else None`. The work runs in its own task under the
+    /// caller's lease, so an answer admitted under a lost lease resolves nothing.
     pub async fn resolve(
         self: &Arc<Self>,
         interaction_id: Uuid,
@@ -665,12 +665,12 @@ impl PendingInteractionStore {
     ) -> anyhow::Result<bool> {
         let store = Arc::clone(self);
         let decision = decision.to_owned();
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             let _gate = store.enter_gate().await;
             store
                 .resolve_locked(interaction_id, &decision, response)
                 .await
-        })
+        }))
         .await
         .map_err(|_| anyhow::anyhow!("pending interaction resolve stopped"))?
     }

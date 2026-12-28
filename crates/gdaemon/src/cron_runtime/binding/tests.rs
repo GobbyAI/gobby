@@ -39,7 +39,7 @@ fn workspace_backup_dispatch_requires_native_system_binding() -> Result<()> {
     let binding = CronBinding::new(
         pool,
         || Err(anyhow::anyhow!("test does not capture runtime settings")),
-        |_, _, _| async { None },
+        |_, _, _, _| async { None },
         |_| async {},
     );
     let now = Utc::now();
@@ -98,11 +98,12 @@ async fn manual_dispatch_uses_one_recovered_lease_owner() -> Result<()> {
             Ok(CronSettings {
                 scheduler: SchedulerConfig::default(),
                 running_timeout: Duration::from_secs(1_440),
+                shell_pipe_drain_grace: Duration::ZERO,
                 check_interval_seconds: 60,
                 cleanup_after_days: 7,
             })
         },
-        move |claim, _, mut stop| {
+        move |claim, _, mut stop, _| {
             let seen = seen.clone();
             async move {
                 let _ = seen.send((claim.job.id, claim.run.id));
@@ -365,13 +366,14 @@ fn worker_binding(
     let settings = || CronSettings {
         scheduler: SchedulerConfig::default(),
         running_timeout: Duration::from_secs(1_440),
+        shell_pipe_drain_grace: Duration::ZERO,
         check_interval_seconds: 1,
         cleanup_after_days: 7,
     };
     CronBinding::new(
         pool,
         move || Ok(settings()),
-        |_, _, _| async { panic!("action bypassed the domain worker") },
+        |_, _, _, _| async { panic!("action bypassed the domain worker") },
         |_| async {},
     )
     .with_domain_worker(worker)

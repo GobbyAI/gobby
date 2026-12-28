@@ -19,11 +19,12 @@ use crate::ws_turn::TurnIdentity;
 
 /// Longer than the 600 seconds a user has for a decision.
 const HOOK_TIMEOUT_SECONDS: u32 = 660;
-const HOOKS: [&str; 4] = [
+const HOOKS: [&str; 5] = [
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
     "PreCompact",
+    "Stop",
 ];
 
 pub(super) struct Process {

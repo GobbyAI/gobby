@@ -9,6 +9,8 @@ half reports no missing install dependency (Node.js and the like belong to ``gob
 to the daemon lifecycle), and its direct launch appends ``{"kind": "start_launch"}`` instead of
 starting a daemon the harness does not own. The script refuses unless the test guard is set and ``GOBBY_E2E_ISOLATED_HOME`` names the same home,
 so the CLI can reach only the harness's daemon.
+
+``--drain-fixture`` runs the drain suite's CLI with the real launch and stop paths.
 """
 
 from __future__ import annotations
@@ -18,6 +20,8 @@ import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -36,7 +40,40 @@ def main(argv: list[str]) -> None:
     home = Path(os.environ["GOBBY_HOME"])
     if os.environ.get("GOBBY_E2E_ISOLATED_HOME") != str(home):
         raise RuntimeError("GOBBY_E2E_ISOLATED_HOME must name the harness home")
+    home = home.resolve(strict=True)
+    source = home / "bootstrap.yaml"
+    if home.name != "home" or not home.parent.name.startswith("gobby-full-daemon-"):
+        raise RuntimeError("The CLI requires the full-daemon fixture's temporary home")
+    if source.resolve(strict=True) != source:
+        raise RuntimeError("The bootstrap must belong to the harness home")
 
+    from gobby.cli import cli
+    from gobby.utils import local_token
+
+    # The activation guard resolves the OS account independently of GOBBY_HOME.
+    # Give it a fixture account with the harness's actual credentials.
+    with TemporaryDirectory(prefix="cli-account-", dir=home) as directory:
+        account = Path(directory)
+        bootstrap = account / ".gobby"
+        bootstrap.mkdir(mode=0o700)
+        credential = bootstrap / "bootstrap.yaml"
+        copyfile(source, credential)
+        credential.chmod(0o600)
+        with (
+            patch.object(local_token, "account_home", return_value=account),
+            # The isolated test hub has no managed services for Docker to check.
+            patch("gobby.cli.service_preflight.managed_services_refusal", return_value=None),
+        ):
+            resolved = local_token.operator_bootstrap_path()
+            if resolved is None or resolved.resolve(strict=True) != credential:
+                raise RuntimeError("The operator credential must resolve to the fixture's copy")
+            if argv[:1] == ["--drain-fixture"]:
+                cli(argv[1:], prog_name="gobby")
+            else:
+                _recorded_cli(home, argv)
+
+
+def _recorded_cli(home: Path, argv: list[str]) -> None:
     import httpx
 
     from gobby.cli import cli, daemon_lifecycle
@@ -82,8 +119,6 @@ def main(argv: list[str]) -> None:
         patch("gobby.cli.daemon_start._services_start", return_value=skipped),
         patch("gobby.cli.daemon_start._start_dependency_errors", return_value=[]),
         patch("gobby.cli.daemon_start._launch_direct_runner", recorded_launch),
-        # The restart preflight's Docker health check: the isolated hub has no managed services.
-        patch("gobby.cli.service_preflight.managed_services_refusal", return_value=None),
     ):
         cli(argv, prog_name="gobby")
 

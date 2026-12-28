@@ -61,6 +61,7 @@ pub mod readonly_guard;
 mod readonly_params;
 pub mod readonly_query;
 mod readonly_values;
+mod recorded_process;
 pub mod refs;
 pub mod register;
 mod rendered;

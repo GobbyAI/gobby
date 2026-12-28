@@ -6,6 +6,7 @@
 
 pub mod child_session;
 pub mod completion;
+pub mod restart;
 pub mod row;
 pub mod store;
 

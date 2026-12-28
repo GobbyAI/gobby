@@ -27,7 +27,7 @@ use crate::hook_handlers::composer::worktree_ports::{
 use crate::hook_handlers::worktree::native::{LocalScope, Owner, Registry};
 use crate::hook_handlers::worktree::{
     BranchMode, CreateCheckout, CreateProject, Effect, HookScope, PinnedBase, Record, Recovered,
-    Recovery, Stage, WitnessUpdate, WorktreePorts, worktree_create,
+    Recovery, Stage, WitnessUpdate, WorktreePorts, worktree_create, worktree_remove,
 };
 
 const HUB: Uuid = Uuid::from_u128(0x81f7_0000_0000_4000_8000_0000_0000_0001);
@@ -644,13 +644,43 @@ fn replace_swaps_the_expected_row_for_python_create_fields() -> anyhow::Result<(
         "UPDATE sessions SET workspace_path = $1 WHERE id = $2",
         &[&root.join("c").display().to_string(), &CLAIMANT],
     )?;
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    let mut barrier = client.transaction()?;
+    let key = format!("checkout-admission:{HUB}:{}", existing.path.display());
+    barrier.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&key],
+    )?;
+    let refused = on_runtime(async {
+        let registry = hub_registry(&database, &root).expect("a registry");
+        Registry::replace(&registry, OWNER, Some(&existing), &request)
+    })?;
+    assert_eq!(
+        refused.expect_err("the old path is reserved").0,
+        "Checkout is busy"
+    );
+    barrier.rollback()?;
+    assert_eq!(
+        rows_at(database.url(), &existing.path)?,
+        [("feat/c".into(), CLAIMED_ROW)]
+    );
+    assert!(rows_at(database.url(), &path)?.is_empty());
+    let retained = client.query_one(
+        "SELECT workspace_path, workspace_generation FROM sessions WHERE id=$1",
+        &[&CLAIMANT],
+    )?;
+    assert_eq!(
+        retained.get::<_, String>(0),
+        existing.path.display().to_string()
+    );
+    assert_eq!(retained.get::<_, i32>(1), 0);
+
     let id = on_runtime(async {
         let registry = hub_registry(&database, &root).expect("a registry");
         Registry::replace(&registry, OWNER, Some(&existing), &request)
     })??;
     assert_ne!(id, CLAIMED_ROW);
 
-    let mut client = connect_readwrite_without_grant(database.url())?;
     assert!(
         client
             .query_opt("SELECT 1 FROM worktrees WHERE id = $1", &[&CLAIMED_ROW])?
@@ -928,6 +958,103 @@ fn hub_pool(database: &RunDatabase) -> anyhow::Result<Pool> {
             acquire_timeout: Duration::from_secs(5),
         },
     )?)
+}
+
+#[test]
+fn dormant_checkout_cut_keeps_existing_hook_removal() -> anyhow::Result<()> {
+    let witnessed = Witnessed::new()?;
+    let record = witnessed.record();
+    let ports = witnessed.lane.ports(Some((OWNER, &witnessed.repo.root)));
+    let mut client = connect_readwrite_without_grant(witnessed.database.url())?;
+    let mut barrier = client.transaction()?;
+    let key = format!("checkout-admission:{HUB}:{}", record.path.display());
+    barrier.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&key],
+    )?;
+    on_runtime(worktree_remove(&mut remove_event(&witnessed), &ports))??;
+    barrier.rollback()?;
+    assert!(!record.path.exists());
+    assert!(git(&witnessed.repo.root, &["branch", "--list", "feat/x"]).is_empty());
+    assert!(rows_at(witnessed.database.url(), &record.path)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn enabled_checkout_cut_uses_admission_without_legacy_fallback() -> anyhow::Result<()> {
+    use gobby_core::write_fence::WriteFence;
+
+    let witnessed = Witnessed::new()?;
+    let mut client = connect_readwrite_without_grant(witnessed.database.url())?;
+    let source = witnessed.repo.root.to_str().expect("fixture source");
+    client.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+        &[&HUB, &PROJECT, &source],
+    )?;
+    client.execute(
+        "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+         VALUES ('hook-removal-fixture', 1, 'fixture-signing-placeholder')",
+        &[],
+    )?;
+    let pool = Arc::new(
+        hub_pool(&witnessed.database)?.with_fence(WriteFence::new("hook-removal-fixture", 1)),
+    );
+    let registry = PgWorktreeRegistry::new(Arc::clone(&pool), witnessed.repo.home.clone(), HUB)
+        .with_checkout_admission();
+    let ports = NativeWorktrees {
+        scope: Some(LocalScope {
+            owner: OWNER,
+            repository: &witnessed.repo.root,
+            checkout_root: &witnessed.lane.root,
+        }),
+        registry_enabled: true,
+        registry: &registry,
+        hooks: &witnessed.lane.hooks,
+        index: &witnessed.lane.pin,
+    };
+    let record = witnessed.record();
+    on_runtime(async {
+        let mut blocker = pool.get().await?;
+        let barrier = blocker.transaction().await?;
+        let key = format!("checkout-admission:{HUB}:{}", record.path.display());
+        barrier
+            .query_one(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                &[&key],
+            )
+            .await?;
+        worktree_remove(&mut remove_event(&witnessed), &ports).await?;
+        assert!(record.path.is_dir());
+        barrier.rollback().await?;
+        worktree_remove(&mut remove_event(&witnessed), &ports).await?;
+        Ok::<_, anyhow::Error>(())
+    })??;
+    assert!(!record.path.exists());
+    assert!(rows_at(witnessed.database.url(), &record.path)?.is_empty());
+    Ok(())
+}
+
+fn remove_event(witnessed: &Witnessed) -> HookEvent {
+    let mut event = HookEvent {
+        event_type: HookEventType::WorktreeRemove,
+        session_id: "fixture-session".into(),
+        source: SessionSource::Claude,
+        timestamp: OffsetDateTime::UNIX_EPOCH,
+        machine_id: None,
+        project_id: None,
+        user_id: None,
+        task_id: None,
+        workflow_id: None,
+        cwd: Some(witnessed.repo.root.display().to_string()),
+        data: Default::default(),
+        metadata: Default::default(),
+        lifecycle: Default::default(),
+    };
+    event.data.insert(
+        "worktree_path".into(),
+        witnessed.path.display().to_string().into(),
+    );
+    event
 }
 
 /// Plan §7: under the checkout lock, a continuation re-reads the row at its path and stops,

@@ -30,7 +30,10 @@
 //!   conversation is unset or equal, through [`PendingToolFrames`]. Until the chat runtime's
 //!   [`ConversationLookup`] is bound nothing is published, and there is never a wider fallback.
 //! - N4: no Telegram question is asked until COMMS-2 activates, because the Python worker owns
-//!   every live channel and every inbound answer until then.
+//!   every live channel and every inbound answer until then. [`bind`] therefore leaves out the
+//!   question controller; [`NativeInteractions::with_questions`] adds it.
+//! - A terminal question needs the proof its hook delivery was admitted with. Without it, or
+//!   after any failure, nobody is asked and the terminal's own prompt decides.
 //! - A second wait on an interaction already being waited on is denied as `unknown_interaction`;
 //!   Python's waits share one future.
 //! - The broker's `publish_where` skips a client that is not yet ready for broadcasts.
@@ -39,6 +42,7 @@
 
 pub mod binding;
 pub mod publish;
+mod question;
 pub mod startup;
 pub mod store;
 
@@ -67,6 +71,8 @@ pub use store::{Held, NewInteraction, PendingContext, PendingInteractionStore, w
 mod binding_tests;
 #[cfg(test)]
 mod db_tests;
+#[cfg(test)]
+mod question_tests;
 #[cfg(all(test, unix))]
 mod startup_tests;
 #[cfg(test)]

@@ -95,6 +95,8 @@ pub(crate) mod rest_shapes;
 mod rest_timing;
 pub mod routing;
 pub mod runtime;
+mod status;
+pub use status::StatusPorts;
 pub(crate) mod server_inventory;
 pub mod session;
 pub mod session_argument;

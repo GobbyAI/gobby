@@ -47,13 +47,17 @@ pub struct CronSettings {
     pub scheduler: SchedulerConfig,
     /// The action deadline, before the stale-run reconciliation grace period.
     pub running_timeout: Duration,
+    pub shell_pipe_drain_grace: Duration,
     pub check_interval_seconds: u64,
     pub cleanup_after_days: i64,
 }
 
 type Work = Pin<Box<dyn Future<Output = Option<RunOutcome>> + Send>>;
 type Event = Pin<Box<dyn Future<Output = ()> + Send>>;
-type Dispatch = dyn Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>) -> Work + Send + Sync;
+type StopDeadline = watch::Receiver<Option<std::time::Instant>>;
+type Dispatch = dyn Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>, StopDeadline) -> Work
+    + Send
+    + Sync;
 
 /// Services supplied when the native cron family is activated on a hub.
 pub struct CronBinding {
@@ -73,7 +77,7 @@ impl CronBinding {
     pub fn new<W, E>(
         pool: Arc<Pool>,
         capture: impl Fn() -> Result<CronSettings> + Send + Sync + 'static,
-        dispatch: impl Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>) -> W
+        dispatch: impl Fn(ClaimedRun, Arc<CronSettings>, watch::Receiver<bool>, StopDeadline) -> W
         + Send
         + Sync
         + 'static,
@@ -89,8 +93,8 @@ impl CronBinding {
             native_names: Vec::new(),
             authority: None,
             capture: Box::new(capture),
-            dispatch: Box::new(move |claimed, settings, stop| {
-                Box::pin(dispatch(claimed, settings, stop))
+            dispatch: Box::new(move |claimed, settings, stop, deadline| {
+                Box::pin(dispatch(claimed, settings, stop, deadline))
             }),
             emit: Box::new(move |id| Box::pin(emit(id))),
             output_files: None,
@@ -207,6 +211,7 @@ pub(crate) struct CronLease {
     authority: FenceCapture,
     runtime: Mutex<CronRuntime>,
     stop: StopSignal,
+    stop_deadline: watch::Sender<Option<std::time::Instant>>,
     worker_proof: Option<SyncMutex<Option<ExchangeClient>>>,
 }
 
@@ -230,6 +235,7 @@ impl CronLease {
             authority,
             runtime: Mutex::new(runtime),
             stop,
+            stop_deadline: watch::channel(None).0,
             worker_proof: require_worker_proof.then(|| SyncMutex::new(None)),
         }))
     }
@@ -264,7 +270,7 @@ impl CronLease {
             let state = *authority.borrow();
             let closed = authority.has_changed().is_err();
             if state == LeaseState::Lost || closed {
-                self.stop.request();
+                self.request_stop_by(Instant::now() + LEASE_LOSS_BOUND);
             }
             if state != LeaseState::Active || closed {
                 return Err(DomainError::new(
@@ -277,7 +283,7 @@ impl CronLease {
     }
 
     pub(crate) fn successor(&self, owner_id: Uuid) -> Result<CronRuntime> {
-        self.stop.request();
+        self.request_stop_by(Instant::now() + LEASE_LOSS_BOUND);
         let predecessor = self
             .runtime
             .try_lock()
@@ -362,9 +368,22 @@ impl CronLease {
         Ok(runs)
     }
 
-    pub(crate) async fn stop(&self, bound: Duration) {
+    fn request_stop_by(&self, deadline: Instant) {
+        let deadline = deadline.into_std();
+        self.stop_deadline.send_if_modified(|previous| {
+            if previous.is_some_and(|previous| previous <= deadline) {
+                return false;
+            }
+            *previous = Some(deadline);
+            true
+        });
         self.stop.request();
-        if tokio::time::timeout(bound, async {
+    }
+
+    pub(crate) async fn stop(&self, bound: Duration) {
+        let deadline = Instant::now() + bound;
+        self.request_stop_by(deadline);
+        if tokio::time::timeout_at(deadline, async {
             self.runtime.lock().await.scheduler.stop().await;
         })
         .await
@@ -434,7 +453,7 @@ impl CronLease {
                     () = &mut work => return,
                 }
                 // Release the watch borrow before waiting for cooperative cleanup.
-                lease.stop.request();
+                lease.request_stop_by(Instant::now() + LEASE_LOSS_BOUND);
                 work.await;
             } else {
                 work.await;
@@ -487,7 +506,13 @@ impl CronLease {
             }
             return;
         } else {
-            (self.binding.dispatch)(claim, settings, stop.clone()).await
+            (self.binding.dispatch)(
+                claim,
+                settings,
+                stop.clone(),
+                self.stop_deadline.subscribe(),
+            )
+            .await
         };
         let Some(outcome) = outcome else {
             return;

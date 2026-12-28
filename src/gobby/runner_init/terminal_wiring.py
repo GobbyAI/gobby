@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from gobby.config.app import DaemonConfig
     from gobby.runner import GobbyRunner
+    from gobby.worker.terminal_focus import WorkerTerminalFocus
 
 
 class _WakeWriteServices:
     manager: Any = None
     coordinator: Any = None
+    focus: WorkerTerminalFocus | None = None
 
 
 _WAKE_WRITE_SERVICES = _WakeWriteServices()
@@ -24,10 +27,15 @@ def wake_write_services() -> tuple[Any, Any]:
     return _WAKE_WRITE_SERVICES.manager, _WAKE_WRITE_SERVICES.coordinator
 
 
+def worker_terminal_focus() -> WorkerTerminalFocus | None:
+    return _WAKE_WRITE_SERVICES.focus
+
+
 def bind_wake_write_services(manager: Any, coordinator: Any) -> None:
     """Bind composition-root write services for daemon wake delivery."""
     _WAKE_WRITE_SERVICES.manager = manager
     _WAKE_WRITE_SERVICES.coordinator = coordinator
+    _WAKE_WRITE_SERVICES.focus = None
 
 
 def init_terminal_wiring(runner: GobbyRunner, config: DaemonConfig) -> None:
@@ -51,7 +59,9 @@ def init_terminal_wiring(runner: GobbyRunner, config: DaemonConfig) -> None:
     from gobby.terminals.sync_bridge import TerminalEffectBridge
     from gobby.terminals.write_coordinator import WriteCoordinator
     from gobby.utils.machine_id import require_machine_id
+    from gobby.worker.terminal_focus import NATIVE_FOCUS_BINDING_ENV, WorkerTerminalFocus
 
+    native_focus_binding = os.environ.pop(NATIVE_FOCUS_BINDING_ENV, None)
     runner.terminal_manager = TerminalManager(runner.database)
     runner.terminal_config = config.terminals
     host_config = getattr(config, "terminal_host", None) or TerminalHostConfig()
@@ -125,8 +135,27 @@ def init_terminal_wiring(runner: GobbyRunner, config: DaemonConfig) -> None:
     bind_composer_coordinator(runner.write_coordinator)
     runner.wake_dispatcher.set_terminal_manager(runner.terminal_manager)
     runner.wake_dispatcher.set_terminal_runtime_registry(runner.terminal_runtime_registry)
-    runner.wake_dispatcher.set_lease_registry(runner.lease_registry)
-    runner.lease_registry.set_focus_observer(runner.wake_dispatcher.release_focus_hold)
+    if native_focus_binding is None:
+        runner.wake_dispatcher.set_lease_registry(runner.lease_registry)
+        runner.lease_registry.set_focus_observer(runner.wake_dispatcher.release_focus_hold)
+    else:
+        epoch, _, generation = native_focus_binding.partition(":")
+        if (
+            not epoch
+            or not generation.isascii()
+            or not generation.isdecimal()
+            or len(generation) > 20
+        ):
+            raise RuntimeError("invalid native viewer focus binding")
+        focus = WorkerTerminalFocus(
+            epoch,
+            int(generation),
+            runner.lease_registry.focus_held,
+            runner.wake_dispatcher.release_focus_hold,
+        )
+        _WAKE_WRITE_SERVICES.focus = focus
+        runner.wake_dispatcher.set_lease_registry(focus)
+        runner.lease_registry.set_focus_observer(focus.local_focus_lost)
     runner.terminal_services = TerminalServices(
         manager=runner.terminal_manager,
         registry=runner.terminal_runtime_registry,

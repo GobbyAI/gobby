@@ -969,9 +969,7 @@ fn replace_pins_issues_a_constant_statement_count() {
     ignore = "requires a PostgreSQL test database URL"
 )]
 fn a_pathless_unpin_retire_failure_renders_as_its_message_alone() -> anyhow::Result<()> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(());
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let mut fixture = PinFixture::new()?;
     fixture.ctx.falkordb = Some(FalkorConfig {
         host: store.host,

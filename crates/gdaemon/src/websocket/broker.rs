@@ -313,6 +313,17 @@ struct Entry {
     link: Arc<Link>,
 }
 
+impl Entry {
+    /// Whether a broadcast routed by `filter` reaches this connection.
+    fn takes(&self, filter: &Value) -> bool {
+        if self.confined {
+            self.state.matches_confined(filter)
+        } else {
+            self.state.matches_broadcast(filter)
+        }
+    }
+}
+
 type Entries = HashMap<ConnectionId, Entry>;
 
 /// Retires a registered connection; an absent one is already retired.
@@ -505,13 +516,30 @@ impl BroadcastBroker {
     /// `filter`, the original message even when the frames are fragments.
     /// Returns once each selected connection has queued it or been retired.
     pub fn publish(&self, filter: &Value, batch: &Batch) {
-        self.publish_selected(batch, |entry| {
-            if entry.confined {
-                entry.state.matches_confined(filter)
-            } else {
-                entry.state.matches_broadcast(filter)
-            }
-        });
+        self.publish_selected(batch, |entry| entry.takes(filter));
+    }
+
+    /// Closes every connection `publish` would select for `filter`, and returns how many.
+    pub(super) fn retire_matching(
+        &self,
+        filter: &Value,
+        code: CloseCode,
+        reason: &'static str,
+    ) -> usize {
+        let mut entries = self.entries();
+        let matching: Vec<ConnectionId> = entries
+            .iter()
+            .filter(|(_, entry)| entry.broadcast_ready && entry.takes(filter))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &matching {
+            let frame = CloseFrame {
+                code,
+                reason: Utf8Bytes::from_static(reason),
+            };
+            retire(&mut entries, *id, Retirement::Closed(frame));
+        }
+        matching.len()
     }
 
     /// Queues `batch` for every connection whose id `selects` keeps, whatever its

@@ -319,6 +319,28 @@ fn native_pool_share_config_validation_is_strict_and_bounded() -> Result<()> {
 }
 
 #[test]
+fn shell_pipe_drain_grace_config_is_strict_and_bounded() -> Result<()> {
+    let key = "cron.shell_pipe_drain_grace_ms";
+    assert_eq!(activation_of(key), Some(Activation::Live));
+    for value in ["0", "50", "250"] {
+        assert_eq!(json::dumps(&validate_value(key, &parse(value)?)?), value);
+    }
+    for (value, reason) in [
+        ("-1", "Input should be greater than or equal to 0"),
+        ("251", "Input should be less than or equal to 250"),
+        ("\"50\"", "Input should be a valid integer"),
+        ("50.0", "Input should be a valid integer"),
+    ] {
+        let error = validate_value(key, &parse(value)?).expect_err("invalid grace must be refused");
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid value for configuration key '{key}': {reason}"),
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn per_key_core_cases_match_python() -> Result<()> {
     let corpus = corpus()?;
     let mut failures = Vec::new();

@@ -15,7 +15,7 @@ pub(super) const MAILBOX_RETENTION: &str = "delivered-mailbox-retention";
 #[cfg(unix)]
 pub(super) const PROMPTS: &str = "prompt-file-cleanup";
 
-pub(super) fn cut_active(_id: &str, _context: &NativeContext<'_>) -> bool {
+pub(crate) fn checkout_isolation_active() -> bool {
     false
 }
 

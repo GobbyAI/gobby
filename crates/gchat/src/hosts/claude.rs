@@ -42,6 +42,7 @@ use process::{Process, failure, permission_mode};
 const INTERRUPT_LIMIT: Duration = Duration::from_secs(2);
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const MODE_LIMIT: Duration = Duration::from_secs(2);
+const WINDOW_LIMIT: Duration = Duration::from_secs(2);
 
 /// Stands in for `Host` where the daemon has no Claude port yet.
 pub(super) struct Unavailable;
@@ -75,7 +76,7 @@ struct ChatState {
     resume: Option<String>,
     /// History Claude does not have yet.
     history: LaunchHistory,
-    /// Context that did not fit the answer to an automatic compaction. It joins the queue at
+    /// Context that did not fit an answer and is not known to be stored. It joins the queue at
     /// the main agent's next answer. A daemon restart before that loses it.
     owed: Vec<Value>,
     /// The plan file this chat last wrote in plan mode, with links resolved.
@@ -253,6 +254,8 @@ impl Chat {
         callbacks: Callbacks,
     ) -> Result<TurnCompletion, TurnStreamError> {
         let _reading = self.reading.lock().await;
+        // Before anything is read that a commit of this turn compares.
+        let lease = self.port.lease().map_err(|_| TurnStreamError::Internal)?;
         // Never looser than the stored mode. An unsettled mode counts as plan mode.
         let mode = callbacks
             .permission_state(&request.request_id)
@@ -264,11 +267,15 @@ impl Chat {
             .into_iter()
             .filter(|text| !text.is_empty())
             .collect();
-        parts.extend(self.owed_history().await);
+        let history = self.owed_history().await;
+        let has_history = history.is_some();
+        parts.extend(history);
         let turn = Arc::new(Turn {
             callbacks,
             request_id: request.request_id.clone(),
+            lease,
             parts: Mutex::new(parts),
+            history: has_history,
             delivery: AsyncMutex::new(Delivery::new()),
             rests: AsyncMutex::default(),
             decided: Mutex::default(),
@@ -352,13 +359,17 @@ impl Chat {
                 let state = self.state();
                 (state.resume.clone(), state.model.clone())
             };
+            let context_window = match model.or(configured) {
+                Some(model) => timeout(WINDOW_LIMIT, self.port.context_window(&model))
+                    .await
+                    .unwrap_or_default(),
+                None => None,
+            };
             return Ok(TurnCompletion {
                 sdk_session_id: finished.session_id.or(resume).unwrap_or_default(),
                 tool_calls_count: finished.tool_calls_count,
                 usage: finished.usage,
-                context_window: model
-                    .or(configured)
-                    .and_then(|model| self.port.context_window(&model)),
+                context_window,
                 duration_ms: finished.duration_ms,
             });
         }
@@ -391,7 +402,8 @@ impl Chat {
             return;
         };
         let Staged { context, owed } = &settled.rest;
-        if self.port.commit(&self.target, context).await.is_err() {
+        let stored = self.port.commit(&self.target, &turn.lease, context).await;
+        if stored.is_err() {
             return;
         }
         self.state().owed.drain(..*owed);
@@ -585,10 +597,11 @@ impl ProviderHost for Host {
         model: &'a str,
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            self.chat(target)
-                .ok_or(UNAVAILABLE)?
-                .switch_model(model)
-                .await;
+            let chat = self.chat(target).ok_or(UNAVAILABLE)?;
+            if !self.port.accepts_model(model) {
+                return Err(UNAVAILABLE.into());
+            }
+            chat.switch_model(model).await;
             Ok(())
         })
     }
