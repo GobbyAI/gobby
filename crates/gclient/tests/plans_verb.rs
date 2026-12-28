@@ -103,12 +103,12 @@ async fn plans_list_seeded_and_archived_match_recorded_cli() {
     for (name, arguments, plans) in [
         (
             "cli_v2_plans_list_seeded",
-            json!({}),
+            json!({"project": PROJECT}),
             vec![archived(), strategy()],
         ),
         (
             "cli_v2_plans_list_archived",
-            json!({"state": "archived"}),
+            json!({"state": "archived", "project": PROJECT}),
             vec![archived()],
         ),
     ] {
@@ -135,7 +135,7 @@ async fn plans_show_strategy_matches_recorded_cli() {
         "cli_v2_plans_show_strategy",
         Some((
             GET,
-            json!({"plan_id_or_ref": "cli-v2-strategy"}),
+            json!({"plan_id_or_ref": "cli-v2-strategy", "project": PROJECT}),
             json!({"success": true, "result": {"ok": true, "plan": strategy()}}),
         )),
     )
@@ -148,7 +148,7 @@ async fn plans_show_absent_matches_recorded_cli() {
         "cli_v2_plans_show_absent",
         Some((
             GET,
-            json!({"plan_id_or_ref": "cli-v2-absent"}),
+            json!({"plan_id_or_ref": "cli-v2-absent", "project": PROJECT}),
             json!({"success": false, "ok": false, "error": "plan_not_found", "message": "plan not found: cli-v2-absent"}),
         )),
     )
