@@ -34,6 +34,7 @@ use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions_with_backend,
 };
 use crate::front_door::hook_runtime::observer_host::ObserverHost;
+use crate::front_door::sessions::TranscriptProcessorSlot;
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
 use crate::hook_inbox_drain::{BARRIER_HARD_LIMIT, HubInboxDrain};
 use crate::lifecycle::ownership::ProcessorOwner;
@@ -226,11 +227,16 @@ fn bind_wake_replay(
                 .await
         })
     });
-    let replay = Arc::new(WakeReplay::new(
-        Arc::clone(&inputs.pool),
-        inputs.hub,
-        dispatch,
-    ));
+    let replay = WakeReplay::new(Arc::clone(&inputs.pool), inputs.hub, dispatch);
+    let replay = if let Some(processor) = parts.extensions.get::<TranscriptProcessorSlot>() {
+        replay.with_transcript_refresh(
+            move |session| processor.refresh_for_wake(session),
+            ctx.config_publisher(),
+        )
+    } else {
+        replay
+    };
+    let replay = Arc::new(replay);
     if let Err(error) = replay.register(&registry) {
         tracing::warn!(target: TARGET, ?error, "native wake replay registration refused");
         return None;
@@ -589,6 +595,9 @@ async fn install_processor(
         .await
         .map_err(|_| "native processor registration snapshot unavailable")?;
     served.processor = Some(Arc::clone(&processor));
+    if let Some(slot) = parts.extensions.get::<TranscriptProcessorSlot>() {
+        slot.bind(&processor);
+    }
     parts.extensions.insert(ProcessorOwner::Native(processor));
     Ok(())
 }

@@ -11552,3 +11552,10 @@ The agents cut binds the native completion port once during startup, before fami
 
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
+
+### #27500 Wire native transcript processing into startup, status lines and wakes
+
+- Startup uses #27298's registration barrier. It revalidates local transcripts under the captured generation fence before starting the first poll, then publishes a weak reference to the successful processor for both callers.
+- A nonblank status line flushes through that processor before the store write. An unregistered session can still write its line. An unavailable processor leaves the previous line intact, and a blank line can still clear it.
+- An active wake requests a transcript flush before retrying through the normal live dispatcher. A flush error skips the immediate retry. The same per-session scheduler backs off on a retryable decision, with live defaults of 15 to 240 seconds under `session_lifecycle.wake_replay_delay`. Pause and shutdown cancel the scheduler's outstanding work. Every retry checks the generation fence and uses unread mailbox admission and the native dispatcher, including its guarded idle reconciliation for supported transcript sources.
+- The processor and wake replay bindings remain dormant until their native owners are selected.

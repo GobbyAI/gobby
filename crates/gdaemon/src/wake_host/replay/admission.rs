@@ -119,7 +119,7 @@ pub(super) async fn reserve(
             .and_then(|sent| DateTime::parse_from_rfc3339(sent).ok())
             .is_some_and(|sent| sent.timestamp_micros() >= boundary.timestamp_micros());
         let reserved = previous.is_some_and(|previous| match intent {
-            Intent::Startup => false,
+            Intent::Startup | Intent::Retry => false,
             Intent::Notice { .. } => selected.is_some_and(|at| previous.mail_through >= at),
             Intent::Turn { .. } => {
                 previous.turn_end.timestamp_micros() >= stamp.turn_end.timestamp_micros()

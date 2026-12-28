@@ -161,7 +161,10 @@ fn production_families_with_broker(
             super::registry::management::Service::for_tools(Arc::clone(&deps.pool), deps.services),
         ),
     ));
-    let mut tools = sessions::tools(&deps.pool);
+    let processor = Arc::new(sessions::TranscriptProcessorSlot::default());
+    let mut tools =
+        sessions::tools(&deps.pool).with_transcript_flusher(processor.status_line_flusher());
+    deps.services.insert_shared(processor);
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
     }

@@ -7,7 +7,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::messaging::mailbox::{Message, WakeDispatcher};
 use gobby_agents::messaging::wake::{LiveWake, WakeMethod};
 use gobby_core::domain_error::DomainError;
-use gobby_core::family::FamilyContext;
+use gobby_core::family::{ConfigEpoch, FamilyContext, config_channel};
 use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::recovery_step::{RecoveryRegistry, RecoverySlot, StepTiming};
 use gobby_core::route_family::BoxFut;
@@ -321,16 +321,20 @@ async fn active_wake_refreshes_and_retries_without_a_status_transition() -> Resu
             })
         }
     });
-    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch).with_transcript_refresh({
-        let events = Arc::clone(&events);
-        move |recipient| {
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch).with_transcript_refresh(
+        {
             let events = Arc::clone(&events);
-            Box::pin(async move {
-                assert_eq!(recipient, session);
-                events.lock().unwrap().push("refresh");
-            })
-        }
-    });
+            move |recipient| {
+                let events = Arc::clone(&events);
+                Box::pin(async move {
+                    assert_eq!(recipient, session);
+                    events.lock().unwrap().push("refresh");
+                    Ok(())
+                })
+            }
+        },
+        config_channel(ConfigEpoch::unpublished()).0,
+    );
     replay.open(fence).await?;
     let outcomes = replay.dispatch(&[notice(&hub, session).await?]).await?;
     assert!(!outcomes[0].delivered, "active turns defer the first wake");

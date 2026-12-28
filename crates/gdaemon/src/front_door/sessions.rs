@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use axum::Router;
 use axum::http::request::Parts;
@@ -27,6 +27,8 @@ use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, WebChatRead};
+use gobby_sessions::processor::Processor;
+use gobby_sessions::status_line::{TranscriptFlush, TranscriptFlusher};
 use gobby_sessions::variables::stored_or_default;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
 use gobby_tasks::session_refs::{
@@ -188,6 +190,49 @@ pub fn tools(pool: &Arc<Pool>) -> SessionsTools {
         pool: Arc::clone(pool),
     });
     SessionsTools::new(Arc::clone(pool), tasks, checkouts, read_local_machine_id)
+}
+
+/// The registry is built before the hook door starts its generation's processor.
+#[derive(Default)]
+pub(crate) struct TranscriptProcessorSlot(RwLock<Weak<Processor>>);
+
+impl TranscriptProcessorSlot {
+    pub(crate) fn bind(&self, processor: &Arc<Processor>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(processor);
+    }
+
+    pub(crate) fn status_line_flusher(self: &Arc<Self>) -> Arc<TranscriptFlusher> {
+        let slot = Arc::clone(self);
+        Arc::new(move |session| slot.flush(session))
+    }
+
+    pub(crate) fn refresh_for_wake(&self, session: Uuid) -> BoxFut<'static, Result<(), DomainError>> {
+        let flush = self.flush(session);
+        Box::pin(async move {
+            match flush.await {
+                TranscriptFlush::Flushed | TranscriptFlush::Unregistered => Ok(()),
+                TranscriptFlush::Unavailable => Err(DomainError::internal(std::io::Error::other(
+                    "native transcript flush unavailable",
+                ))),
+            }
+        })
+    }
+
+    fn flush(&self, session: Uuid) -> BoxFut<'static, TranscriptFlush> {
+        let processor = self.0.read().unwrap_or_else(PoisonError::into_inner).upgrade();
+        Box::pin(async move {
+            let Some(processor) = processor else {
+                return TranscriptFlush::Unavailable;
+            };
+            match processor.flush(session).await {
+                Ok(result) if result.flushed => TranscriptFlush::Flushed,
+                Ok(result) if result.error.as_deref() == Some("session is not registered") => {
+                    TranscriptFlush::Unregistered
+                }
+                _ => TranscriptFlush::Unavailable,
+            }
+        })
+    }
 }
 
 /// Compose the dormant Sessions read owners with the shared web-chat runtime.
