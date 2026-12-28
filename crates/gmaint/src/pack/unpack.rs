@@ -224,6 +224,10 @@ impl UnpackPlan {
         let result = (|| {
             for member in directory_members {
                 let relative = &member.relative;
+                if area == Area::Files {
+                    placed.directory(files, relative)?;
+                    continue;
+                }
                 let mode = match files.archive_directory_mode(relative) {
                     Ok(mode) => mode,
                     Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -270,17 +274,16 @@ impl UnpackPlan {
                 offset: member.offset,
                 remaining: member.size,
             };
-            let written = files.write_archive_stream(
-                relative,
-                data,
-                member.size,
-                &cancel,
-                if area == Area::Postgres {
+            let written = if area == Area::Files {
+                files.write_stream(relative, data, member.size, &cancel)?
+            } else {
+                let mode = if area == Area::Postgres {
                     0o600
                 } else {
                     member.mode
-                },
-            )?;
+                };
+                files.write_archive_stream(relative, data, member.size, &cancel, mode)?
+            };
             placed.file(relative, written.identity);
         }
         Ok(())

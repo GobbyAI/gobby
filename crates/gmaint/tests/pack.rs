@@ -341,6 +341,13 @@ fn unpack_writes_through_held_directories() -> TestResult {
             good,
             (EntryType::Directory, "gobby/newdir", 0o4555, b""),
             (EntryType::Regular, "gobby/newdir/newfile", 0o6777, b"new"),
+            (EntryType::Directory, "gobby/files/assets", 0o755, b""),
+            (
+                EntryType::Regular,
+                "gobby/files/assets/new",
+                0o644,
+                b"asset",
+            ),
         ],
     )?;
     UnpackPlan::prepare(&locations, &output, false)?.apply(&claim)?;
@@ -349,6 +356,9 @@ fn unpack_writes_through_held_directories() -> TestResult {
     assert_eq!(fs::read(target.home.join("newdir/newfile"))?, b"new");
     assert_eq!(mode(&target.home.join("newdir/newfile"))?, 0o755);
     assert_eq!(mode(&target.home.join("newdir"))?, 0o555);
+    assert_eq!(mode(&target.files.join("assets"))?, 0o700);
+    assert_eq!(mode(&target.files.join("assets/new"))?, 0o600);
+    assert_eq!(fs::read(target.files.join("assets/new"))?, b"asset");
     fs::set_permissions(target.home.join("newdir"), Permissions::from_mode(0o700))?;
     Ok(())
 }
