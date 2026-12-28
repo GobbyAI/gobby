@@ -1018,17 +1018,21 @@ async fn default_pool_serves_records_during_graph_queue_write() {
         tokio::pin!(record);
         let early_response = timeout(Duration::from_secs(4), &mut record).await;
         release.notify_one();
-        assert_eq!(
+        let settlement = async {
             timeout(BUDGET, &mut queue)
                 .await
                 .expect("queue settles after reply release")
-                .expect("queue pass"),
-            1
-        );
-        let (responded_while_held, (status, body)) = match early_response {
-            Ok(response) => (true, response),
-            Err(_) => (false, record.await),
+                .expect("queue pass")
         };
+        let (responded_while_held, (status, body), processed) = match early_response {
+            Ok(response) => (true, response, settlement.await),
+            Err(_) => {
+                // Keep the existing pool waiter live while the queue settles.
+                let (response, processed) = tokio::join!(record, settlement);
+                (false, response, processed)
+            }
+        };
+        assert_eq!(processed, 1);
         assert_eq!(status, StatusCode::OK, "native record response: {body}");
         assert_eq!(body["id"], OTHER);
         assert_eq!(body["project_id"], OTHER_PROJECT);
