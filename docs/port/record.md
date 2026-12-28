@@ -11545,3 +11545,7 @@ The agents cut binds the native completion port once during startup, before fami
 
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
+
+### #27256 Dispatch lease renewal by the agent monitor
+
+- The native `dispatch-mutex-refresh` step is registered under `CP-WAVE2-CUT` and dormant. Like Python, it renews at most 100 runs a pass and continues by offset, so a run can miss a pass when earlier runs in the list end between two passes. One difference from Python: each renewal first locks the run's row and requires the run to be still active, so a run that ended after the list was read does not keep or regain its lease for another ten minutes.

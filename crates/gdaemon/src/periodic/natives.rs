@@ -29,6 +29,7 @@ use gobby_core::postgres_pool::Pool;
 use crate::hook_inbox_drain::periodic as hook_inbox;
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
+use crate::periodic::dispatch_mutex_refresh;
 use crate::periodic::run_lease::RunLease;
 use crate::periodic::run_recovery;
 use gobby_codeindex::jobs::native as code_index;
@@ -453,6 +454,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         unhealthy_agents::step,
     )
     .cut(unhealthy_agents::CUT, unhealthy_agents::cut_active),
+    dispatch_mutex_refresh::ENTRY,
     NativeEntry::existing(
         agent_monitor::GROUP,
         run_recovery::RUN_RECOVERY_STEP,
