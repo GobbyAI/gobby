@@ -50,13 +50,13 @@ async fn replay(daemon: &MockDaemon, case: &str) {
     );
 }
 
-async fn replay_without_request(case: &str) {
+async fn replay_request_count(case: &str) -> usize {
     let daemon = MockDaemon::start(TOKEN).await;
     replay(&daemon, case).await;
-    assert!(daemon.requests().is_empty());
+    daemon.requests().len()
 }
 
-async fn replay_read(case: &str, route: &str, query: &[(&str, &str)], payload: Value) {
+async fn replay_read(case: &str, route: &str, query: &[(&str, &str)], payload: Value) -> String {
     let daemon = MockDaemon::start(TOKEN).await;
     daemon.enqueue("GET", route, 200, payload);
     replay(&daemon, case).await;
@@ -70,7 +70,6 @@ async fn replay_read(case: &str, route: &str, query: &[(&str, &str)], payload: V
         Some("Bearer feedback-fixture-operator")
     );
     let url = reqwest::Url::parse(&format!("http://localhost{}", request.target)).unwrap();
-    assert_eq!(url.path(), route);
     let mut actual: Vec<_> = url.query_pairs().collect();
     actual.sort();
     let mut expected = query.to_vec();
@@ -82,70 +81,93 @@ async fn replay_read(case: &str, route: &str, query: &[(&str, &str)], payload: V
             .collect::<Vec<_>>(),
         expected
     );
+    url.path().to_owned()
 }
 
 #[tokio::test]
 async fn group_help_matches_recording_without_a_request() {
-    replay_without_request("cli_v4_feedback_help").await;
+    assert_eq!(replay_request_count("cli_v4_feedback_help").await, 0);
 }
 
 #[tokio::test]
 async fn unknown_subcommand_matches_recording_without_a_request() {
-    replay_without_request("cli_v4_feedback_unknown_subcommand").await;
+    assert_eq!(
+        replay_request_count("cli_v4_feedback_unknown_subcommand").await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn digest_unknown_option_matches_recording_without_a_request() {
-    replay_without_request("cli_v4_feedback_digest_unknown_option").await;
+    assert_eq!(
+        replay_request_count("cli_v4_feedback_digest_unknown_option").await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn list_unknown_option_matches_recording_without_a_request() {
-    replay_without_request("cli_v4_feedback_list_unknown_option").await;
+    assert_eq!(
+        replay_request_count("cli_v4_feedback_list_unknown_option").await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn observations_unknown_option_matches_recording_without_a_request() {
-    replay_without_request("cli_v4_feedback_observations_unknown_option_case").await;
+    assert_eq!(
+        replay_request_count("cli_v4_feedback_observations_unknown_option_case").await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn results_unknown_option_matches_recording_without_a_request() {
-    replay_without_request("cli_v4_feedback_results_unknown_option").await;
+    assert_eq!(
+        replay_request_count("cli_v4_feedback_results_unknown_option").await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn status_unknown_option_matches_recording_without_a_request() {
-    replay_without_request("cli_v4_feedback_status_unknown_option").await;
+    assert_eq!(
+        replay_request_count("cli_v4_feedback_status_unknown_option").await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn digest_reads_the_named_run() {
-    replay_read(
+    let route = format!("/api/feedback/review/{RUN}");
+    let requested = replay_read(
         "cli_v4_feedback_digest_seeded",
-        &format!("/api/feedback/review/{RUN}"),
+        &route,
         &[],
         json!({"success": true, "run": seeded_run()}),
     )
     .await;
+    assert_eq!(requested, route);
 }
 
 #[tokio::test]
 async fn list_reads_entries_with_default_limit() {
-    replay_read(
+    let requested = replay_read(
         "cli_v4_feedback_list_seeded",
         "/api/feedback/entries",
         &[("limit", "50")],
-        json!({"success": true, "entries": [], "total": 0, "next_offset": null}),
+        json!({"success": true, "entries": []}),
     )
     .await;
+    assert_eq!(requested, "/api/feedback/entries");
 }
 
 #[tokio::test]
 async fn observations_reads_the_run_page() {
-    replay_read(
+    let route = format!("/api/feedback/review/{RUN}/observations");
+    let requested = replay_read(
         "cli_v4_feedback_observations_seeded",
-        &format!("/api/feedback/review/{RUN}/observations"),
+        &route,
         PAGE,
         json!({
             "run_id": RUN, "observations": [], "total": 0,
@@ -153,13 +175,15 @@ async fn observations_reads_the_run_page() {
         }),
     )
     .await;
+    assert_eq!(requested, route);
 }
 
 #[tokio::test]
 async fn results_reads_the_run_page() {
-    replay_read(
+    let route = format!("/api/feedback/review/{RUN}/results");
+    let requested = replay_read(
         "cli_v4_feedback_results_seeded",
-        &format!("/api/feedback/review/{RUN}/results"),
+        &route,
         PAGE,
         json!({
             "run_id": RUN, "status": "completed", "error": null, "clusters": [],
@@ -167,11 +191,12 @@ async fn results_reads_the_run_page() {
             "review_attempts": [], "total": 0, "next_offset": null,
         }),
     ).await;
+    assert_eq!(requested, route);
 }
 
 #[tokio::test]
 async fn status_reads_the_backlog_run_and_schedule() {
-    replay_read(
+    let requested = replay_read(
         "cli_v4_feedback_status_json",
         "/api/feedback/status",
         &[],
@@ -184,4 +209,5 @@ async fn status_reads_the_backlog_run_and_schedule() {
         }),
     )
     .await;
+    assert_eq!(requested, "/api/feedback/status");
 }
