@@ -158,12 +158,14 @@ async fn takeover_while_waiting_for_row_stops_graph_work() {
     )
     .await
     .unwrap();
+    let mut session = fixture.pool.dedicated_session().await.unwrap();
     let capture = fixture.pool.capture_fence();
-    let waiting = capture
-        .clone()
-        .scope(apply_locked(&fixture.pool, &memory, async {
-            panic!("old owner reached graph work")
-        }));
+    let waiting =
+        capture
+            .clone()
+            .scope(apply_locked(&fixture.pool, &mut session, &memory, async {
+                panic!("old owner reached graph work")
+            }));
     let takeover = async {
         // Wait for an actual blocked row request, not a timing guess.
         loop {
@@ -201,9 +203,10 @@ async fn takeover_during_graph_work_leaves_pending_for_retry() {
     let capture = fixture.pool.capture_fence();
     let service = Maintenance::new(&fixture.context).unwrap();
     let graph = Graph::new();
+    let mut session = fixture.pool.dedicated_session().await.unwrap();
     let (version, outcome) = capture
         .clone()
-        .scope(apply_locked(&fixture.pool, &memory, async {
+        .scope(apply_locked(&fixture.pool, &mut session, &memory, async {
             let outcome = graph.write(&service).await;
             assert!(outcome.status.completed());
             fixture.supersede().await;
@@ -215,18 +218,26 @@ async fn takeover_during_graph_work_leaves_pending_for_retry() {
     assert!(
         capture
             .clone()
-            .scope(settle(&fixture.pool, &memory, &version, outcome, 3))
+            .scope(settle(
+                &fixture.pool,
+                &mut session,
+                &memory,
+                &version,
+                outcome,
+                3
+            ))
             .await
             .is_err()
     );
     assert!(capture.refused());
     assert_eq!(fixture.state(STATE).await, "pending:0");
     assert_eq!(graph.mentions().await, 1);
-    let (version, outcome) = apply_locked(&fixture.pool, &memory, graph.write(&service))
-        .await
-        .unwrap()
-        .unwrap();
-    let result = settle(&fixture.pool, &memory, &version, outcome, 3)
+    let (version, outcome) =
+        apply_locked(&fixture.pool, &mut session, &memory, graph.write(&service))
+            .await
+            .unwrap()
+            .unwrap();
+    let result = settle(&fixture.pool, &mut session, &memory, &version, outcome, 3)
         .await
         .unwrap();
     assert!(result.status.completed());
@@ -243,13 +254,15 @@ async fn settlement_cannot_clear_new_pending_work() {
     ] {
         let fixture = Fixture::new().await;
         let memory = pending(&fixture).await;
-        let (version, outcome) = apply_locked(&fixture.pool, &memory, async { success() })
-            .await
-            .unwrap()
-            .unwrap();
+        let mut session = fixture.pool.dedicated_session().await.unwrap();
+        let (version, outcome) =
+            apply_locked(&fixture.pool, &mut session, &memory, async { success() })
+                .await
+                .unwrap()
+                .unwrap();
         fixture.execute(edit).await;
         let before = fixture.state(STATE).await;
-        let result = settle(&fixture.pool, &memory, &version, outcome, 3)
+        let result = settle(&fixture.pool, &mut session, &memory, &version, outcome, 3)
             .await
             .unwrap();
         assert!(matches!(result.status, Status::Retryable), "{edit}");

@@ -41,6 +41,10 @@ use super::common::rust_serve;
 mod codex_window;
 
 #[cfg(unix)]
+#[path = "full_daemon/lease_loss.rs"]
+mod lease_loss;
+
+#[cfg(unix)]
 #[path = "full_daemon/memory_serve.rs"]
 mod memory_serve;
 

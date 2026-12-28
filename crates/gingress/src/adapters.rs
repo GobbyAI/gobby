@@ -60,10 +60,11 @@ impl Error for ToolNormalizationError {
     }
 }
 
-/// Whether an adapter's translation failed on a shell command that no later try can parse.
-pub fn unparsable_shell(error: &(dyn Error + 'static)) -> bool {
+/// The shell failure an adapter's translation ended on. Only a `Parse` is final: a checkout that
+/// could not be read may be readable later.
+pub fn shell_error<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a ShellError> {
     std::iter::successors(Some(error), |&error| error.source())
-        .any(|error| matches!(error.downcast_ref(), Some(ShellError::Parse(_))))
+        .find_map(|error| error.downcast_ref())
 }
 
 /// Shared translation boundary. Concrete adapters supply the workflow event and response types.

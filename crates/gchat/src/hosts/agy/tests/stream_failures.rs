@@ -595,7 +595,7 @@ async fn assert_fixture_child_reaped(fixture: &Fixture) -> Result<()> {
 async fn agy_provider_loss_after_prompt_never_reconnects_in_that_turn() -> Result<()> {
     let fixture = Fixture::new(concat!(
         "launch 1\n",
-        "expect-stdin-json {\"event\":\"user\",\"message\":{\"content\":\"carried context\\n\\n/fixture message\"}}\n",
+        "expect-stdin-json {\"event\":\"user\",\"message\":{\"content\":\"<gobby-context>\\ncarried context\\n</gobby-context>\\n\\n/fixture message\"}}\n",
         "write first-prompt-seen yes\n",
         "stdout {\"event\":\"init\",\"conversation_id\":\"provider-id\",\"init\":{\"model\":\"fixture-model\"}}\n",
         "stderr provider-diagnostic-sentinel\n",

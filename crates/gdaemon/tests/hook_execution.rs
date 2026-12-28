@@ -120,6 +120,9 @@ mod proven_pane;
 #[path = "hook_execution/run_session_row.rs"]
 mod run_session_row;
 
+#[path = "hook_execution/unreadable_input.rs"]
+mod unreadable_input;
+
 /// Each lane's own rows.
 #[path = "hook_execution/lanes"]
 mod lanes {
@@ -3992,15 +3995,33 @@ fn a_node_tool_call_fails_closed_on_the_unbound_checkout() -> Result<()> {
     });
     let delivery = Delivery::claude("pre-tool-use", node()?, input);
     let outcome = run(&binding(&hub, Parts::with(&pass)), &delivery)?;
+    let response = claude_render(HookResponse {
+        decision: HookDecision::Deny,
+        reason: Some(
+            "Gobby could not read the checkout of this shell command, so the call was blocked. \
+             Trying again may help."
+                .to_owned(),
+        ),
+        ..HookResponse::default()
+    });
+    let text = json!(response).to_string();
+    assert!(gobby_ingress::encodes_denial(&response), "{text}");
+    assert!(!text.contains(NODE), "the answer names the machine: {text}");
+    assert!(
+        !text.contains("CheckoutReadUnavailable"),
+        "the answer carries the error: {text}"
+    );
     assert_eq!(
         outcome,
-        Err(AdapterExecutionError::Failed {
-            message: format!(
-                "Claude tool normalization failed: Read(Unavailable(CheckoutReadUnavailable \
-                 {{ code: ChannelClosed, machine_id: {NODE} }}))"
-            ),
+        Ok(AdapterOutcome {
+            response,
+            evaluated: false,
+            credential: None,
+            hold: None,
+            notice: None,
         })
     );
+    assert_eq!(pass.seen(), None, "the rule pass ran");
     Ok(())
 }
 
@@ -4345,6 +4366,7 @@ mod agy {
         let bound = Some(SESSION);
         let nothing = json!({});
         let denied = json!({"decision": "deny", "reason": DENY_REASON});
+        let refused = json!({"decision": "continue", "reason": DENY_REASON});
         let shown = json!({"injectSteps": [{"ephemeralMessage": "Turn context."}]});
         // A start's own answer also carries its session banner (agy.py:189-200, :243-244).
         let started = json!({"injectSteps": [
@@ -4408,7 +4430,7 @@ mod agy {
                 local,
                 bound,
                 deny,
-                &nothing,
+                &refused,
             ),
             (
                 "turn end",
@@ -4523,6 +4545,230 @@ mod agy {
             }
         }
         assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// A refused Stop stands while its count is unknown, as in Python (agy_contract.py:73-80).
+    /// A spent turn, a delivery whose charge was already recorded and a replay end the loop.
+    #[test]
+    fn a_refused_stop_stands_while_its_count_is_unknown() -> Result<()> {
+        let hub = agy_hub()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let refused = || json!({"decision": "continue", "reason": DENY_REASON});
+        let ended = || json!({});
+        let (local, remote) = (EpochScope::Local, node()?);
+        let rows: [(_, _, Option<Prepare>, bool, _); 9] = [
+            (
+                "tenth",
+                local,
+                Some(|| counted(10)),
+                false,
+                receipted(refused()),
+            ),
+            (
+                "eleventh",
+                local,
+                Some(|| counted(11)),
+                false,
+                receipted(ended()),
+            ),
+            (
+                "already recorded",
+                local,
+                Some(prepared),
+                false,
+                receipted(ended()),
+            ),
+            ("no receipt", local, Some(no_receipt), false, refused()),
+            (
+                "store error",
+                local,
+                Some(receipt_store_down),
+                false,
+                refused(),
+            ),
+            ("no store", local, None, false, refused()),
+            ("remote", remote, None, false, refused()),
+            ("replay", local, None, true, ended()),
+            ("remote replay", remote, None, true, ended()),
+        ];
+        let mut wrong = Vec::new();
+        for (name, scope, prepare, replay, want) in rows {
+            let mut delivery = agy(&hub, "Stop", json!({}));
+            if scope != local {
+                // A node's hook that names a conversation is refused before its pass.
+                delivery.rescope(scope);
+                delivery.header = None;
+                delivery.input = json!({
+                    "workspacePaths": ["/srv/node-app"],
+                    "machine_id": NODE,
+                });
+            }
+            let parts = Parts {
+                receipts: prepare
+                    .map(Receipts::new)
+                    .map(|store| store as Arc<dyn ReceiptPreparation>),
+                ..Parts::with(&Recorder::new(deny))
+            };
+            let execution = binding(&hub, parts);
+            let outcome = if replay {
+                runtime.block_on(execution.replay(delivery.admitted()))
+            } else {
+                run(&execution, &delivery)?
+            };
+            let observed = outcome.map(|outcome| json!(outcome.response));
+            if observed != Ok(want.clone()) {
+                wrong.push((name, observed, want));
+            }
+        }
+        assert!(wrong.is_empty(), "(row, observed, expected): {wrong:#?}");
+        Ok(())
+    }
+
+    /// While the count is unknown, AGY's own number of the Stop ends the loop. AGY 1.1.24
+    /// numbers a turn's Stops from 0 (tests/fixtures/provider_contracts/agy). Each row has
+    /// its own binding, as after a restart. A known count decides alone.
+    #[test]
+    fn a_refused_stop_with_an_unknown_count_ends_at_its_execution_number() -> Result<()> {
+        const PASSED: &str = "a refused AGY Stop passed at its execution number";
+        const UNREADABLE: &str = "a refused AGY Stop has no readable execution number";
+        let hub = agy_hub()?;
+        let refused = || json!({"decision": "continue", "reason": DENY_REASON});
+        let ended = || json!({});
+        let number = |number: i64| json!({"executionNum": number});
+        let (local, remote) = (EpochScope::Local, node()?);
+        let unknown: Option<Prepare> = Some(no_receipt);
+        let down: Option<Prepare> = Some(receipt_store_down);
+        let rows: [(_, _, Option<Prepare>, _, _, Option<&str>); 15] = [
+            ("0", local, unknown, number(0), refused(), None),
+            ("9", local, unknown, number(9), refused(), None),
+            ("10", local, unknown, number(10), ended(), Some(PASSED)),
+            ("11", local, unknown, number(11), ended(), Some(PASSED)),
+            (
+                "store error",
+                local,
+                down,
+                number(10),
+                ended(),
+                Some(PASSED),
+            ),
+            ("no store", local, None, number(10), ended(), Some(PASSED)),
+            ("remote 9", remote, None, number(9), refused(), None),
+            ("remote 10", remote, None, number(10), ended(), Some(PASSED)),
+            (
+                "missing",
+                local,
+                unknown,
+                json!({}),
+                refused(),
+                Some(UNREADABLE),
+            ),
+            (
+                "text",
+                local,
+                unknown,
+                json!({"executionNum": "10"}),
+                refused(),
+                Some(UNREADABLE),
+            ),
+            (
+                "fraction",
+                local,
+                unknown,
+                json!({"executionNum": 10.5}),
+                refused(),
+                Some(UNREADABLE),
+            ),
+            (
+                "negative",
+                local,
+                unknown,
+                number(-1),
+                refused(),
+                Some(UNREADABLE),
+            ),
+            (
+                "known below the limit",
+                local,
+                Some(|| counted(3)),
+                number(10),
+                receipted(refused()),
+                None,
+            ),
+            (
+                "known at the limit",
+                local,
+                Some(|| counted(10)),
+                number(11),
+                receipted(refused()),
+                None,
+            ),
+            (
+                "known above the limit",
+                local,
+                Some(|| counted(11)),
+                number(0),
+                receipted(ended()),
+                None,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, scope, prepare, fields, want, logged) in rows {
+            let mut delivery = agy(&hub, "Stop", fields.clone());
+            if scope != local {
+                // A node's hook that names a conversation is refused before its pass.
+                delivery.rescope(scope);
+                delivery.header = None;
+                delivery.input = json!({
+                    "workspacePaths": ["/srv/node-app"],
+                    "machine_id": NODE,
+                    "executionNum": fields["executionNum"],
+                });
+            }
+            let parts = Parts {
+                receipts: prepare
+                    .map(Receipts::new)
+                    .map(|store| store as Arc<dyn ReceiptPreparation>),
+                ..Parts::with(&Recorder::new(deny))
+            };
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let outcome = tracing::subscriber::with_default(subscriber, || {
+                run(&binding(&hub, parts), &delivery)
+            })?;
+            let observed = outcome.map(|outcome| json!(outcome.response));
+            let lines: Vec<String> = logs
+                .lines()
+                .into_iter()
+                .filter(|line| line.contains("a refused AGY Stop"))
+                .collect();
+            let number = format!("execution_num={}", fields["executionNum"]);
+            let log_stands = match (logged, lines.as_slice()) {
+                (None, []) => true,
+                (Some(message), [line]) => {
+                    line.contains("WARN")
+                        && line.contains(message)
+                        && line.contains(DENY_REASON)
+                        && (scope != local || line.contains(SESSION))
+                        && (message != PASSED || line.contains(&number))
+                }
+                _ => false,
+            };
+            if observed != Ok(want.clone()) || !log_stands {
+                wrong.push((name, observed, want, lines));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "(row, observed, expected, log lines): {wrong:#?}"
+        );
         Ok(())
     }
 

@@ -5460,6 +5460,16 @@
           "default": "~/.gobby",
           "description": "Directory for gterm sockets, pidfile, and control token."
         },
+        "terminal_host.wake_dispatch_timeout_ms": {
+          "type": "integer",
+          "namespace": "terminal_host",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 4000,
+          "description": "Maximum milliseconds the mailbox waits for wake dispatch, including preparation. A write already in flight keeps ownership until acknowledgement settles."
+        },
         "terminal_host.write_ack_timeout_seconds": {
           "type": "number",
           "namespace": "terminal_host",

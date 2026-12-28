@@ -6083,8 +6083,20 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 4000,
+      "description": "Maximum milliseconds the mailbox waits for wake dispatch, including preparation. A write already in flight keeps ownership until acknowledgement settles.",
+      "key": "terminal_host.wake_dispatch_timeout_ms",
+      "machineExport": false,
+      "namespace": "terminal_host",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 6.0,
-      "description": "Seconds allowed for admission and, separately, for a terminal host write acknowledgement before retiring the connection.",
+      "description": "Control write admission and acknowledgement budgets in seconds. The acknowledgement budget also includes the batch's longest scheduled delay.",
       "key": "terminal_host.write_ack_timeout_seconds",
       "machineExport": false,
       "namespace": "terminal_host",

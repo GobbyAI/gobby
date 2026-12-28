@@ -126,7 +126,7 @@ pub(crate) async fn dispatch_live_wakes<C: WorkerChannel + Send + 'static>(
             .await
     } else {
         client
-            .invoke_bounded("submit_live_wakes", params, deadline)
+            .invoke_bounded_with_place("submit_live_wakes", params, deadline)
             .await
     };
     let result = submission.map_err(|error| match error {
