@@ -11545,3 +11545,12 @@ The agents cut binds the native completion port once during startup, before fami
 
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
+
+### #27435 Relaunch transitions of parked runs (dormant)
+
+- `crates/gagents/src/runs/relaunch.rs` ports the refusal, finalization, prepared rollback and failure count of `src/gobby/storage/agent_resume.py`, the relaunch half that D78 gives to AG-WAIT. The waiter registration of that file is already native in the wait tool (`crates/gdaemon/src/agent_tools/wait/agent.rs`). Nothing launches a run and no production caller is bound.
+- **Rollback and waiters, a difference from Python:** sessions waiting on the deleted successor move back to the original. Python leaves them on the deleted run, where nobody answers them.
+- **Rollback and credentials, a difference from Python:** a successor with an unrevoked credential keeps its row, and the caller revokes and retries. Python deletes the run and leaves the credential valid.
+- **Rollback and remote stops, a difference from Python:** a successor whose remote stop is still held keeps its row. Python deletes it.
+- **Unreadable metadata, a difference from Python:** resume metadata that is no JSON object is an error and stays as stored, because it may hold a remote stop. Python treats it as empty. Readable metadata is merged key by key.
+- **Activation condition:** before any production caller is bound, the rollback reads `unrevoked_run_bindings` from schema step 521 (#27386) in place of `managed_binding_states`, that step is live, and the credential issuers take the run key. Until then the rollback sees only credentials issued by the successor's own machine.

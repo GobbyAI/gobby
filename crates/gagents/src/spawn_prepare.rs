@@ -95,7 +95,7 @@ impl From<TransactionError> for SpawnPrepareError {
 }
 
 const SPAWN_LEASE_RUN_ID: &str = "spawn_lease_run_id";
-const DISPATCH_LEASE_TTL: TimeDelta = TimeDelta::seconds(600);
+pub(crate) const DISPATCH_LEASE_TTL: TimeDelta = TimeDelta::seconds(600);
 
 /// On success the new child, pending run and optional direct lease have committed together.
 /// Prepare only admitted launch facts. The caller is responsible for any external launch.

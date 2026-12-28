@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::{RunReadError, RunStatus};
 use crate::termination::{RunEnding, store_ending};
 
-mod credentials;
+pub(super) mod credentials;
 
 const PENDING: &str = "reconciliation_pending";
 const BLOCKED_REASON: &str = "reconciliation_blocked_reason";
