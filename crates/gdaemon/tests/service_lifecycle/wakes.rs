@@ -482,21 +482,29 @@ fn native_grok_briefing_queues_selected_mail_until_a_rendered_receipt_is_acknowl
     assert_eq!(receipt["original_envelope_id"], id);
     acknowledge(&home, &id, receipt);
     assert!(wait_until(WAIT, || briefing() == json!([])));
-    for message in &messages[..2] {
-        assert!(!delivered_at(&daemon, message).is_null());
-    }
+    let delivery_times = [&messages[0], &messages[1]].map(|message| delivered_at(&daemon, message));
+    assert!(delivery_times.iter().all(|time| !time.is_null()));
     assert!(delivered_at(&daemon, &messages[2]).is_null());
     let (status, duplicate) = post_hook_for_session(&daemon, &id, &tool, Some(&credentials))
         .expect("the repeated Grok delivery answered");
     assert_eq!(status, 200);
-    let duplicate = duplicate.to_string();
-    for message in &messages[..2] {
-        assert!(
-            !duplicate.contains(message),
-            "Grok repeated {message}: {duplicate}"
-        );
-    }
+    assert_eq!(duplicate, response);
     assert_eq!(briefing(), json!([]));
+    for (message, time) in messages[..2].iter().zip(delivery_times) {
+        assert_eq!(delivered_at(&daemon, message), time);
+    }
+
+    let fresh_id = envelope_id(now_ms());
+    assert_ne!(fresh_id, id);
+    let (status, fresh) = post_hook_for_session(&daemon, &fresh_id, &tool, Some(&credentials))
+        .expect("the fresh Grok pre-tool hook answered");
+    assert_eq!(status, 200);
+    let fresh = fresh["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    for message in &messages[..2] {
+        assert!(!fresh.contains(message), "Grok repeated {message}: {fresh}");
+    }
     let report = daemon.teardown().expect("teardown");
     assert!(!report.processes_alive_at_drop);
 }
