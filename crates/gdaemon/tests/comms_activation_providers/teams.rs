@@ -509,6 +509,84 @@ async fn teams_verified_route_delivers_after_cache_eviction() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn teams_route_invalidation_survives_reopening_and_requires_fresh_proof() -> Result<()> {
+    let teams = Teams::compose().await?;
+    let channel = verified_route_fixture(&teams).await?;
+    let (_keys, keys_address) = Fake::start(|_| json_reply(StatusCode::OK, key_set())).await?;
+    let router = teams.router_over(keys_address)?;
+    let answer = post_activity(&router, &channel.name, "establish-route").await?;
+    assert!(stored_one(&answer), "verified inbound: {answer:?}");
+    teams.egress(&channel.name).await?;
+
+    let (token, service) = unusable_token();
+    let mut activity: Value = serde_json::from_slice(&activity("invalidate-route", &service))?;
+    activity["from"]["id"] = json!("a-different-fixture-user");
+    let answer = post(
+        &router,
+        &channel.name,
+        Some(&token),
+        Body::from(serde_json::to_vec(&activity)?),
+    )
+    .await?;
+    assert!(stored_one(&answer), "verified invalidation: {answer:?}");
+    assert!(teams.egress(&channel.name).await.is_err());
+
+    drop(router);
+    teams.rig.activation.runtime().stop().await;
+    let reopened = teams.rig.reopen_activation(teams.endpoints.clone())?;
+    let runtime = reopened.runtime();
+    runtime.activate(&channel).await?;
+    let adapter = runtime
+        .active_channel(&channel.name)
+        .context("reopened Teams channel is active")?
+        .adapter;
+    let mut captured_reply = reply();
+    captured_reply.metadata.insert(
+        gobby_comms::teams::TEAMS_REPLY_SERVICE_URL.into(),
+        json!(SERVICE_ROOT),
+    );
+    assert!(adapter.outbound(&reply()).await.is_err());
+    assert!(adapter.outbound(&captured_reply).await.is_err());
+    assert_eq!(teams.sends(), 1);
+    runtime.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn teams_route_is_refused_after_credential_rotation_without_fresh_proof() -> Result<()> {
+    let teams = Teams::compose().await?;
+    let channel = verified_route_fixture(&teams).await?;
+    let (_keys, keys_address) = Fake::start(|_| json_reply(StatusCode::OK, key_set())).await?;
+    let router = teams.router_over(keys_address)?;
+    let answer = post_activity(&router, &channel.name, "establish-route").await?;
+    assert!(stored_one(&answer), "verified inbound: {answer:?}");
+    teams.egress(&channel.name).await?;
+    drop(router);
+    teams.rig.activation.runtime().stop().await;
+
+    // Rotating back to the old bytes is still a credential change.
+    teams
+        .rig
+        .seed_secret(PASSWORD_SECRET, "fixture-app-password-rotated")
+        .await?;
+    teams
+        .rig
+        .seed_secret(PASSWORD_SECRET, "fixture-app-password")
+        .await?;
+    let reopened = teams.rig.reopen_activation(teams.endpoints.clone())?;
+    let runtime = reopened.runtime();
+    runtime.activate(&channel).await?;
+    let adapter = runtime
+        .active_channel(&channel.name)
+        .context("reopened Teams channel is active")?
+        .adapter;
+    assert!(adapter.outbound(&reply()).await.is_err());
+    assert_eq!(teams.sends(), 1);
+    runtime.stop().await;
+    Ok(())
+}
+
 /// A key source whose fetch waits for the test, counting starts.
 struct HeldKeys {
     entered: Notify,
