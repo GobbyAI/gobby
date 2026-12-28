@@ -11841,3 +11841,8 @@ Native related-memory lookup requires the resolved dispatch project to match the
 - **Rollback and remote stops, a difference from Python:** a successor whose remote stop is still held keeps its row. Python deletes it.
 - **Unreadable metadata, a difference from Python:** resume metadata that is no JSON object is an error and stays as stored, because it may hold a remote stop. Python treats it as empty. Readable metadata is merged key by key.
 - **Activation condition:** before any production caller is bound, the rollback reads `unrevoked_run_bindings` from schema step 521 (#27386) in place of `managed_binding_states`, that step is live, and the credential issuers take the run key. Until then the rollback sees only credentials issued by the successor's own machine.
+
+### #27499 Native Codex thread-host pruning
+
+- On the hub, the native hooks family owns the existing `session-expire` prune slot under the daemon lease. The worker owns it in Proxy mode. Pruning covers every machine. A live Codex terminal protects a registration only when the machine and external thread ID match.
+- The cutoff is strictly older than seven days. Rust uses the captured periodic attempt clock. Python uses the database clock when its prune runs. A store error emits a fixed warning and leaves the following expiry steps eligible. A stale lease refuses the write.
