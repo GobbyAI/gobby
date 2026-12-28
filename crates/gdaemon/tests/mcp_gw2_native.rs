@@ -606,15 +606,8 @@ fn stored_results(harness: &GatewayHarness) -> i64 {
     harness.query("SELECT count(*) FROM tool_results", &[])[0].get(0)
 }
 
-/// Asserts that `called` was refused and that no tool ran for it: no Native dispatch, no
-/// stored result and no run by Python.
-fn assert_refused_with_no_tool_run(
-    harness: &GatewayHarness,
-    start: &Before,
-    called: &(u16, Value),
-    case: &str,
-) {
-    assert_ne!(called.1["success"], json!(true), "{case}: {}", called.1);
+/// Verifies the refusal produced no native dispatch, stored result, or Python tool run.
+fn assert_no_tool_run(harness: &GatewayHarness, start: &Before, case: &str) {
     assert_eq!(
         metrics(harness)[start.metrics..],
         [],
@@ -666,7 +659,13 @@ fn a_native_call_naming_an_unrelated_session_is_refused_and_runs_no_tool() {
         &headers,
         &call_body(TASKS, GET_TASK, TASK_REF),
     );
-    assert_refused_with_no_tool_run(&harness, &start, &called, "an unrelated session");
+    assert_ne!(
+        called.1["success"],
+        json!(true),
+        "unrelated session: {}",
+        called.1
+    );
+    assert_no_tool_run(&harness, &start, "an unrelated session");
     harness.teardown();
 }
 
@@ -680,7 +679,13 @@ fn a_cleared_panes_native_call_whose_successor_is_on_another_machine_runs_no_too
 
     let start = before(&harness);
     let called = call(&harness, &agent, "other-machine", (TASKS, GET_TASK));
-    assert_refused_with_no_tool_run(&harness, &start, &called, "a successor on another machine");
+    assert_ne!(
+        called.1["success"],
+        json!(true),
+        "other machine: {}",
+        called.1
+    );
+    assert_no_tool_run(&harness, &start, "a successor on another machine");
     harness.teardown();
 }
 
@@ -707,7 +712,8 @@ fn a_cleared_panes_native_call_without_a_live_mutual_link_runs_no_tool() {
 
         let start = before(&harness);
         let called = call(&harness, &agent, "no-link", (TASKS, GET_TASK));
-        assert_refused_with_no_tool_run(&harness, &start, &called, case);
+        assert_ne!(called.1["success"], json!(true), "{case}: {}", called.1);
+        assert_no_tool_run(&harness, &start, case);
         harness.teardown();
     }
 }
@@ -810,6 +816,77 @@ fn a_break_glass_call_of_a_native_tool_is_run_by_python_once() {
         &[run(GET_FILES, &agent.session_id)],
         "an agent's call of the same tool",
     );
+    harness.teardown();
+}
+
+#[test]
+fn operator_mcp_scopes_a_numbered_caller_and_relays_an_unbound_call() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    let caller = harness.agent_session(SEED_PROJECT_ID);
+    harness.execute(
+        "UPDATE sessions SET seq_num = 27 WHERE id = $1::text::uuid",
+        &[&caller.session_id],
+    );
+    let session = harness.mcp_session();
+    let headers = [
+        (
+            "authorization",
+            format!("Bearer {}", harness.operator_key()),
+        ),
+        ("accept", "application/json, text/event-stream".to_owned()),
+        ("content-type", "application/json".to_owned()),
+        ("mcp-protocol-version", "2025-06-18".to_owned()),
+        ("mcp-session-id", session.clone()),
+        ("x-gobby-project-id", SEED_PROJECT_ID.to_owned()),
+    ];
+    let start = before(&harness);
+    let selector = json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "call_tool", "arguments": {
+            "server_name": OPS, "tool_name": GET_FILES, "session_id": "#27",
+            "project_id": OTHER_PROJECT, "arguments": {"task_id": OTHER_TASK},
+        }},
+    });
+    let (status, _, body) = harness
+        .mcp_exchange("POST", &headers, Some(&selector), Duration::from_secs(30))
+        .expect("numbered MCP caller receives a reply");
+    let reply: Value = serde_json::from_str(
+        body.lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("numbered caller tool result"),
+    )
+    .expect("valid SSE JSON");
+    assert_eq!(
+        (status, &reply["result"]["isError"]),
+        (200, &json!(false)),
+        "{reply}"
+    );
+    let runs = metrics(&harness);
+    assert_eq!(runs.len(), start.metrics + 1);
+    assert_eq!(
+        runs[start.metrics].2.as_deref(),
+        Some(caller.session_id.as_str())
+    );
+    assert_eq!(python_runs(&harness), start.python);
+
+    let arguments = |project: Option<&str>| {
+        json!({
+            "server_name": OPS, "tool_name": GET_FILES, "project_id": project,
+            "arguments": {"task_id": TASK},
+        })
+    };
+    let unknown = harness.mcp_tool(&session, "call_tool", arguments(Some("missing-project")));
+    assert_eq!(unknown["isError"], true);
+    assert_eq!(
+        unknown["content"][0]["text"],
+        "Error: project_id 'missing-project' not found. Use a valid project UUID or name."
+    );
+    assert_eq!(python_runs(&harness), start.python);
+
+    let unbound = harness.mcp_tool(&session, "call_tool", arguments(None));
+    assert_eq!(unbound["isError"], false, "{unbound}");
+    assert_eq!(python_runs(&harness), start.python + 1);
     harness.teardown();
 }
 
