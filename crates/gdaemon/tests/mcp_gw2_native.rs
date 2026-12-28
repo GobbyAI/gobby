@@ -10,6 +10,7 @@
 use std::time::{Duration, Instant};
 
 use gobby_core::process_identity::process_birth_identity;
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_daemon::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use gobby_daemon::mcp::preflight::PREFLIGHT_TIMEOUT;
 use serde_json::{Value, json};
@@ -34,6 +35,8 @@ const GET_FILES: &str = "get_affected_files";
 /// The agents' project's first task, and the other project's. Both are `#1` in their project.
 const TASK: &str = "7e000000-0000-4000-8000-000000000b01";
 const OTHER_TASK: &str = "7e000000-0000-4000-8000-000000000b02";
+/// The global project's first task.
+const GLOBAL_TASK: &str = "7e000000-0000-4000-8000-000000000b03";
 const TASK_REF: &str = "#1";
 const NATIVE_HITS: &str = "fixture_native_gateway_hits";
 const NATIVE_PROJECT: &str = "fixture_native_gateway_project";
@@ -208,6 +211,91 @@ fn a_management_tool_connects_a_server_on_the_gateways_backend() {
     );
 }
 
+/// The project in the body selects where a built-in tool writes and where an external server
+/// is looked up. An agent's calls stay in its own project.
+#[test]
+fn an_operators_call_runs_in_the_project_its_body_names() {
+    let harness = management_harness();
+    let (server, tool) = ADD_SERVER;
+    let name = "fixture-owned";
+    assert!(add_server(
+        &harness,
+        name,
+        &json!({
+            "server_name": server,
+            "tool_name": tool,
+            "project_id": SEED_PROJECT_ID,
+            "arguments": {"name": name, "template": RECORDING_TEMPLATE},
+        }),
+    ));
+    let call = |project: Option<&str>| {
+        let mut body = json!({
+            "server_name": name,
+            "tool_name": RECORDING_TOOL,
+            "arguments": {"payload": "own project"},
+        });
+        if let Some(project) = project {
+            body["project_id"] = json!(project);
+        }
+        body
+    };
+    let operator = operator_headers(&harness);
+    assert_completed(
+        &post(&harness, CALL_PATH, &operator, &call(Some(SEED_PROJECT_ID))),
+        "own project",
+    );
+    let (_, unscoped) = post(&harness, CALL_PATH, &operator, &call(None));
+    assert_ne!(
+        unscoped["success"], true,
+        "the global project does not see another project's server: {unscoped}"
+    );
+    assert_eq!(
+        post(&harness, CALL_PATH, &operator, &call(Some(OTHER_PROJECT))),
+        (400, project_unresolved()),
+        "a project that does not exist"
+    );
+    let agent = harness.agent_session(SEED_PROJECT_ID);
+    assert_completed(
+        &post(
+            &harness,
+            CALL_PATH,
+            &agent.headers(),
+            &call(Some(OTHER_PROJECT)),
+        ),
+        "own project",
+    );
+}
+
+fn project_unresolved() -> Value {
+    json!({"detail": {
+        "success": false,
+        "error": "project_scope_unresolved",
+        "error_code": "project_scope_unresolved",
+    }})
+}
+
+/// `#1` names a task in the project the call names. Without one it names no task, although
+/// the global project has a `#1` of its own.
+#[test]
+fn an_operators_numbered_task_is_never_looked_up_in_the_global_project() {
+    let harness = native_harness();
+    seed_tasks(&harness);
+    seed_task(&harness, GLOBAL_TASK, GLOBAL_PROJECT_ID);
+    let operator = operator_headers(&harness);
+    let mut body = call_body(TASKS, GET_TASK, TASK_REF);
+    for scope in [Value::Null, json!("global")] {
+        body["scope"] = scope;
+        let (_, answer) = post(&harness, CALL_PATH, &operator, &body);
+        assert!(
+            answer["result"]["id"].is_null() && !answer.to_string().contains(GLOBAL_TASK),
+            "a call without a project read a task: {answer}"
+        );
+    }
+    body["scope"] = Value::Null;
+    body["project_id"] = json!(SEED_PROJECT_ID);
+    assert_read(&post(&harness, CALL_PATH, &operator, &body));
+}
+
 #[test]
 fn a_published_configuration_change_reaches_a_tool_call() {
     let harness = management_harness();
@@ -227,17 +315,20 @@ fn management_harness() -> GatewayHarness {
     external_harness(&[NATIVE_EXTERNAL_FIXTURE, &format!("{server}:{tool}")])
 }
 
+/// The headers of an operator's call that names no session and no project.
+fn operator_headers(harness: &GatewayHarness) -> [(&'static str, String); 1] {
+    [(
+        "authorization",
+        format!("Bearer {}", harness.operator_key()),
+    )]
+}
+
 /// Adds the recording server once more under `name`, and answers whether it connected.
 fn add_recording_server(harness: &GatewayHarness, name: &str) -> bool {
     let (server, tool) = ADD_SERVER;
-    let headers = [(
-        "authorization",
-        format!("Bearer {}", harness.operator_key()),
-    )];
-    let (status, answer) = post(
+    add_server(
         harness,
-        CALL_PATH,
-        &headers,
+        name,
         &json!({
             "server_name": server,
             "tool_name": tool,
@@ -247,7 +338,13 @@ fn add_recording_server(harness: &GatewayHarness, name: &str) -> bool {
                 "scope": "global",
             },
         }),
-    );
+    )
+}
+
+/// Sends the operator's call `body`, which adds the server `name`, and answers whether it
+/// connected.
+fn add_server(harness: &GatewayHarness, name: &str, body: &Value) -> bool {
+    let (status, answer) = post(harness, CALL_PATH, &operator_headers(harness), body);
     assert_eq!(status, 200, "adding {name} answered {answer}");
     assert_eq!(answer["success"], true, "adding {name} answered {answer}");
     answer["result"]["connected"]
@@ -335,20 +432,24 @@ fn gateway_harness(proxy_hooks: bool) -> GatewayHarness {
 /// Seeds [`TASK`] and [`OTHER_TASK`]. Each description is over the offload threshold, so a
 /// [`GET_TASK`] that ran leaves a stored result.
 fn seed_tasks(harness: &GatewayHarness) {
-    let description = "stored-row ".repeat(2_000);
-    for (task, project) in [(TASK, SEED_PROJECT_ID), (OTHER_TASK, OTHER_PROJECT)] {
-        harness.execute(
-            "INSERT INTO tasks (id, project_id, title, description, priority, task_type,
-                                review_status, category, review_fail_count, seq_num, path_cache)
-             VALUES ($1::text::uuid, $2::text::uuid, 'Synthetic native task', $3, 2, 'task',
-                     'pending', 'code', 0, 1, '1')",
-            &[&task, &project, &description],
-        );
-    }
+    seed_task(harness, TASK, SEED_PROJECT_ID);
+    seed_task(harness, OTHER_TASK, OTHER_PROJECT);
     harness.execute(
         "INSERT INTO task_affected_files (task_id, file_path, annotation_source)
          VALUES ($1::text::uuid, 'src/fixture.rs', 'manual')",
         &[&TASK],
+    );
+}
+
+/// Seeds `task` as the first task of `project`.
+fn seed_task(harness: &GatewayHarness, task: &str, project: &str) {
+    let description = "stored-row ".repeat(2_000);
+    harness.execute(
+        "INSERT INTO tasks (id, project_id, title, description, priority, task_type,
+                            review_status, category, review_fail_count, seq_num, path_cache)
+         VALUES ($1::text::uuid, $2::text::uuid, 'Synthetic native task', $3, 2, 'task',
+                 'pending', 'code', 0, 1, '1')",
+        &[&task, &project, &description],
     );
 }
 

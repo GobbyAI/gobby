@@ -11876,6 +11876,13 @@ Native related-memory lookup requires the resolved dispatch project to match the
   - Only Native tools run. Any other target gets "Tool call failed" until external tools follow. `SERVER_NOT_FOUND` is answered only where no external or worker backend could know the server.
 - **Dropped connection:** a call that has started finishes after its socket is gone, and a frame queued behind it never runs.
 
+### #27539 The project of an operator's REST tool call
+
+- `settle_operator_project` (`crates/gdaemon/src/mcp/rest/caller_context.rs`) settles the request scope as Python's `resolve_request_scope` does: an explicit `scope: global`, the session's or header's project, an existing `project_id`, then the global project. The body's selectors come before the query's. An unknown project, or `scope: project` without one, answers 400 `project_scope_unresolved`.
+- **External servers** are looked up and run in that project.
+- **Native tools** keep the project values of the session and the headers. When those name none, only a `project_id` in the body fills them, so a call without a project never resolves `#N` in the global project. As in Python, a body with both `scope: global` and a `project_id` gives a Native tool the global project.
+- Agents keep their own project, and a browser session confined to one project is refused before this step.
+
 ### #27256 Dispatch lease renewal by the agent monitor
 
 - The native `dispatch-mutex-refresh` step is registered under `CP-WAVE2-CUT` and dormant. Like Python, it renews at most 100 runs a pass and continues by offset, so a run can miss a pass when earlier runs in the list end between two passes. One difference from Python: each renewal first locks the run's row and requires the run to be still active, so a run that ended after the list was read does not keep or regain its lease for another ten minutes.
