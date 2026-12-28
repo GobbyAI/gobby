@@ -297,24 +297,35 @@ fn discovery_refuses_unported_rerank_modes_before_searching() -> anyhow::Result<
     hub.runtime.block_on(async {
         catalog(&hub).await?;
         let vectors = Vectors::new(vec![hit(POINT, LOCAL, "shared", "inspect", 0.8)]).await?;
-        let (mut epoch, extensions) = vectors.context_parts(&hub).await?;
-        Arc::make_mut(&mut epoch.active_values)
-            .insert("decisions.tool_rerank.mode".into(), json!("shadow"));
-        let mut handles = ContextHandles::new(None, epoch);
-        handles.serve_pool = Some(Arc::clone(&hub.pool));
-        let context = handles
-            .install(extensions, GatewayMount::Native, no_node_name())
-            .await;
+        let (epoch, extensions) = vectors.context_parts(&hub).await?;
         let fixture = Fixture::new(&hub).await;
-        let active = fixture.discovery_door_with_context(Some(context));
         let request = Req::post(
             RECOMMEND,
             &json!({"task_description": "inspect", "search_mode": "hybrid"}),
         )
         .agent();
-        assert_eq!(
-            send(&active, &request).await,
-            ok(json!({"success": false, "error": "Native tool reranking is unavailable", "task": "inspect"})),
+        for mode in ["shadow", "enforce"] {
+            let mut epoch = epoch.clone();
+            Arc::make_mut(&mut epoch.active_values)
+                .insert("ai.decisions.tool_rerank.mode".into(), json!(mode));
+            let mut handles = ContextHandles::new(None, epoch);
+            handles.serve_pool = Some(Arc::clone(&hub.pool));
+            let context = handles
+                .install(extensions.clone(), GatewayMount::Native, no_node_name())
+                .await;
+            let active = fixture.discovery_door_with_context(Some(context));
+            assert_eq!(
+                send(&active, &request).await,
+                ok(json!({"success": false, "error": "Native tool reranking is unavailable", "task": "inspect"})),
+                "registered mode {mode}",
+            );
+        }
+        assert!(
+            vectors
+                .embeddings
+                .lock()
+                .expect("observed embeddings")
+                .is_empty()
         );
         assert!(vectors.searches.lock().expect("observed searches").is_empty());
         assert!(fixture.log.relays().is_empty());
