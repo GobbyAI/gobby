@@ -124,6 +124,8 @@ struct ChannelRow {
     service_url: Option<&'static str>,
 }
 
+const EMAIL_COMMAND_MESSAGE_ID: &str = "<first-command@example.test>";
+
 const CHANNELS: [ChannelRow; 5] = [
     ChannelRow {
         kind: "slack",
@@ -191,10 +193,15 @@ impl ChannelRow {
                 json!({"service_url": service_url, "conversation_id": self.destination}),
             );
         }
+        let message_id = if self.kind == "email" && self.thread.is_none() {
+            EMAIL_COMMAND_MESSAGE_ID.to_owned()
+        } else {
+            Uuid::new_v4().to_string()
+        };
         let message = InboundMessage {
             content: text.into(),
             content_type: "text".into(),
-            platform_message_id: Some(Uuid::new_v4().to_string()),
+            platform_message_id: Some(message_id),
             platform_thread_id: self.thread.map(str::to_owned),
             platform_destination: self.destination.into(),
             sender: Some(PlatformIdentity {
@@ -297,7 +304,14 @@ async fn native_chat_channels_admit_reply_command_and_queue_per_channel() -> Res
             ("/status", "Responder idle."),
             ("/help", "Commands:"),
         ] {
-            row.deliver(&native, &channel, row.sender, command).await?;
+            let first_email = row.kind == "email" && command == "/status";
+            let command_row = ChannelRow {
+                thread: if first_email { None } else { row.thread },
+                ..*row
+            };
+            command_row
+                .deliver(&native, &channel, row.sender, command)
+                .await?;
             let replies = adapter.take();
             assert_eq!(replies.len(), 1, "{} {command}", row.kind);
             assert!(
@@ -306,7 +320,15 @@ async fn native_chat_channels_admit_reply_command_and_queue_per_channel() -> Res
                 row.kind
             );
             assert_eq!(replies[0].platform_destination, row.destination);
-            assert_eq!(replies[0].platform_thread_id.as_deref(), row.thread);
+            let expected_thread = if first_email {
+                Some(EMAIL_COMMAND_MESSAGE_ID)
+            } else {
+                row.thread
+            };
+            assert_eq!(replies[0].platform_thread_id.as_deref(), expected_thread);
+            if let Some(service_url) = row.service_url {
+                assert_eq!(replies[0].metadata["teams_reply_service_url"], service_url);
+            }
         }
         assert_eq!(host.ran().len(), initial_turns + 1, "{} commands", row.kind);
 

@@ -11,11 +11,12 @@ use gobby_comms::telegram_decisions::{DecisionContext, DecisionError, publish_an
 use gobby_comms::telegram_questions::QuestionComms;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::RuntimeView;
 use super::chat_backend::ChatComms;
+use super::chat_transport::reply_metadata;
 use super::outbound::{NativeSend, Outgoing};
 use super::telegram::TelegramComms;
 
@@ -128,20 +129,16 @@ impl ResponderComms for NativeChatComms {
         content: &'a str,
     ) -> BoxFut<'a, Result<(), PlatformError>> {
         Box::pin(async move {
-            let mut metadata = Map::new();
-            metadata.insert(
-                "platform_destination".into(),
-                json!(context.conversation_id),
-            );
             let session_id = context.message.session_id;
+            let tracked;
             let thread = if context.channel.channel_type == "telegram" {
-                session_id.and_then(|session| self.sender.tracked_thread(context.channel.id, session))
+                tracked = session_id
+                    .and_then(|session| self.sender.tracked_thread(context.channel.id, session));
+                tracked.as_deref()
             } else {
-                context.message.platform_thread_id.clone()
+                context.message.platform_thread_id.as_deref()
             };
-            if let Some(thread) = thread {
-                metadata.insert("thread_id".into(), json!(thread));
-            }
+            let metadata = reply_metadata(context, thread);
             self.deliver(&context.channel, content, session_id, metadata).await
         })
     }

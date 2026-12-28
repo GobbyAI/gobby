@@ -17,6 +17,31 @@ use super::chat_backend::{ChatComms, is_private};
 /// What a group or topic gets in place of an error's own text.
 pub const GROUP_ERROR: &str = "The agent could not answer this message.";
 
+/// Routes a reply to its admitted conversation and thread.
+pub(super) fn reply_metadata(context: &ResponderContext, thread: Option<&str>) -> Map<String, Value> {
+    let mut metadata = Map::new();
+    metadata.insert(
+        "platform_destination".into(),
+        json!(context.conversation_id),
+    );
+    if let Some(thread) = thread {
+        metadata.insert("thread_id".into(), json!(thread));
+    } else if context.channel.channel_type == "email"
+        && let Some(thread) = context
+            .message
+            .platform_message_id
+            .as_deref()
+            .and_then(first_reply_thread)
+    {
+        metadata.insert("thread_id".into(), json!(thread));
+    }
+    if context.channel.channel_type == "teams" {
+        let service = context.message.metadata_json["service_url"].as_str();
+        metadata.insert(TEAMS_REPLY_SERVICE_URL.into(), json!(service));
+    }
+    metadata
+}
+
 /// The frame sink of one turn.
 pub struct ChatReplyTransport {
     comms: Arc<dyn ChatComms>,
@@ -132,28 +157,10 @@ impl ChatReplyTransport {
             End::Error(text) if is_private(&self.context) => text,
             End::Error(_) => GROUP_ERROR.to_owned(),
         };
-        let mut metadata = Map::new();
-        metadata.insert(
-            "platform_destination".into(),
-            json!(self.context.conversation_id),
+        let metadata = reply_metadata(
+            &self.context,
+            self.context.message.platform_thread_id.as_deref(),
         );
-        if let Some(thread) = &self.context.message.platform_thread_id {
-            metadata.insert("thread_id".into(), json!(thread));
-        } else if self.context.channel.channel_type == "email"
-            && let Some(thread) = self
-                .context
-                .message
-                .platform_message_id
-                .as_deref()
-                .and_then(first_reply_thread)
-        {
-            metadata.insert("thread_id".into(), json!(thread));
-        }
-        if self.context.channel.channel_type == "teams" {
-            let source = &self.context.message.metadata_json;
-            let service = source["service_url"].as_str();
-            metadata.insert(TEAMS_REPLY_SERVICE_URL.into(), json!(service));
-        }
         self.comms
             .send_reply(&self.context.channel, &text, session_id, metadata)
             .await
