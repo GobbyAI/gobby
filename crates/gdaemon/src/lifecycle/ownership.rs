@@ -16,6 +16,7 @@ use super::recovery::RECOVERY_ORDER;
 use super::service_inventory::{
     LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
 };
+use crate::agent_tools::coordination_wait::WaitsOwner;
 use crate::periodic::{GroupSpec, SegmentSpec, natives, steps};
 
 /// A unit of worker work that a native family can replace.
@@ -75,6 +76,16 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
             matches!(
                 ctx.extension::<ProcessorOwner>().as_deref(),
                 Some(ProcessorOwner::Native(_))
+            )
+        },
+    },
+    OwnerRow {
+        keys: &[OwnerKey::Start(StartEntry::CoordinationWaits)],
+        family: "agents",
+        cut: |ctx| {
+            matches!(
+                ctx.extension::<WaitsOwner>().as_deref(),
+                Some(WaitsOwner::Native)
             )
         },
     },
@@ -268,6 +279,17 @@ impl OwnerSnapshot {
             }
             _ => {}
         }
+        match ctx.extension::<WaitsOwner>().as_deref() {
+            Some(WaitsOwner::Unavailable(reason)) => return Err(OwnerTableError(reason)),
+            Some(WaitsOwner::Native)
+                if !snapshot.native_owns(OwnerKey::Start(StartEntry::CoordinationWaits)) =>
+            {
+                return Err(OwnerTableError(
+                    "native coordination wait ownership unavailable",
+                ));
+            }
+            _ => {}
+        }
         Ok(snapshot)
     }
 
@@ -414,10 +436,7 @@ impl OwnerSnapshot {
 fn validate_key(key: OwnerKey) -> Result<(), OwnerTableError> {
     let known = match key {
         OwnerKey::Start(
-            StartEntry::OwnerLoopBindings
-            | StartEntry::CoordinationWaits
-            | StartEntry::HttpServe
-            | StartEntry::StartupReady,
+            StartEntry::OwnerLoopBindings | StartEntry::HttpServe | StartEntry::StartupReady,
         ) => return Err(OwnerTableError("mandatory worker entry")),
         OwnerKey::Start(start) => SERVICE_START_ORDER.contains(&start),
         OwnerKey::Lifespan(start) => LIFESPAN_START_ORDER.contains(&start),
