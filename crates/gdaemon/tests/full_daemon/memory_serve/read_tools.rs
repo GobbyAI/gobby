@@ -133,10 +133,9 @@ fn native_related_memories_reads_project_visible_crossrefs() -> Result<()> {
     let args = json!({"memory_id": source});
     let (status, reply) = native_read(&daemon, &owner.headers(), RELATED, args.clone());
     assert_eq!(status, 200, "{reply}");
-    let result = &reply["result"];
-    assert_eq!(result["memory_id"], json!(source), "{reply}");
-    assert_eq!(result["count"], 2, "{reply}");
-    let related = result["related"].as_array().context("related rows")?;
+    assert_eq!(reply["memory_id"], json!(source), "{reply}");
+    assert_eq!(reply["count"], 2, "{reply}");
+    let related = reply["related"].as_array().context("related rows")?;
     let observed: Vec<_> = related
         .iter()
         .map(|row| (&row["id"], &row["content"]))
@@ -354,17 +353,11 @@ fn native_graph_search_uses_embedding_and_substring_fallback() -> Result<()> {
                 json!({"query": "shoreline marker"}),
             );
             assert_graph_keys(&reply, &["semantic"])?;
-            assert!(
-                reply.1["result"]["results"][0]["score"].is_number(),
-                "{reply:?}"
-            );
+            assert!(reply.1["results"][0]["score"].is_number(), "{reply:?}");
         }
         let reply = native_read(&daemon, &headers, GRAPH, json!({"query": "aRcHiVe"}));
         assert_graph_keys(&reply, &["text"])?;
-        assert_eq!(
-            reply.1["result"]["results"][0]["name"], "Archive Ledger",
-            "{reply:?}"
-        );
+        assert_eq!(reply.1["results"][0]["name"], "Archive Ledger", "{reply:?}");
         daemon.teardown();
     }
     Ok(())
@@ -372,7 +365,7 @@ fn native_graph_search_uses_embedding_and_substring_fallback() -> Result<()> {
 
 fn assert_graph_keys(reply: &(u16, Value), expected: &[&str]) -> Result<()> {
     assert_eq!(reply.0, 200, "{reply:?}");
-    let keys: Vec<_> = reply.1["result"]["results"]
+    let keys: Vec<_> = reply.1["results"]
         .as_array()
         .with_context(|| format!("graph results: {reply:?}"))?
         .iter()
