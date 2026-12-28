@@ -414,6 +414,11 @@ impl ClaudePort for Fake {
         })
     }
 
+    fn deliverable(&self, text: &str) -> bool {
+        let unsplittable = self.state().script.unsplittable;
+        unsplittable.is_none_or(|run| !text.contains(run))
+    }
+
     fn page<'a>(
         &'a self,
         _: &'a TurnIdentity,
@@ -430,7 +435,9 @@ impl ClaudePort for Fake {
             if staged.is_none() {
                 state.script.order.push("read");
             }
-            if state.page_fails {
+            let run = state.script.unsplittable;
+            let endless = run.is_some_and(|run| parts.iter().any(|part| part.contains(run)));
+            if state.page_fails || endless {
                 return Err(PROVIDER_TEXT.into());
             }
             let mut staged = staged.cloned().unwrap_or_else(|| StagedContext {
