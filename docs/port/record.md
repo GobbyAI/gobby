@@ -11107,6 +11107,9 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### MUX-2
 
 <!-- gport:kept found:MUX-2 -->
+- **Dormant stdio start admission (#26039).** A Gobby home reached through a symlink refuses native stdio launches.
+  An earlier stderr log readable by group or other users is replaced with a private inode. Its old contents are dropped from the log path.
+
 - **Native registry management registration (#27428).** The frozen front-door inventory gains the `mcp-registry` family with Proxy as its default. Native activation requires explicit family selection. Its lifecycle port receives the committed server UUID and scope for live backend integration in #27429.
 
 - **Dormant template instances and registry import (#26496).** Candidate `e7bf9893922ffdd80a1048d35a746dedcd084a6a` landed at `239798fd82b3683feb24496010648bcf2424aeb3`. Native startup expands scoped template instances through TPL and reconciles after publication under the same no-worker startup fence, preserving instance-owned fields. Native writes refuse legacy WebSocket and startup leaves existing unsupported rows untouched. Project import copies selected config without overwriting, retains protected references and refuses unprotected credentials. GitHub input is fixed-origin, bounded and delimited, and applying inference output requires an explicit authenticated add. GREEN 4093 passed strict Clippy and 6/6 on 60895 with exact static `c442e4ed` and security `7dd6c9f0`. Activation remains with cutover.

@@ -6,6 +6,8 @@
 
 mod http;
 pub mod launch_env;
+#[cfg(unix)]
+mod launch_files;
 mod sse;
 mod stdio;
 pub mod wire;
