@@ -5289,6 +5289,19 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
   Rust's `unhealthy_agents` pass at that transfer. Keep local unhealthy-run
   cleanup in both and exclude concurrent Python monitor ownership. Wire the
   live clean-exit and held-run completion and release owners before the cut.
+- Before CP-WAVE5-CUT, the port coordinator names the owner who will settle a
+  pending attempt and its run when the original host epoch is missing. Define
+  the evidence or operator recovery that ends the attempt while preserving
+  its workspace hold until release is authorized. Python ended these attempts
+  on a stop or `not_found` reply. Neither reply gives Rust proof for an attempt
+  without its original epoch, so the pending attempt has no terminal owner yet.
+- Bind the exact-stop timeout (currently 5 s) and the periodic reconcile cadence
+  (first run 5 s, then every 30 s) to named `gobby-config` keys before the cut.
+  Reuse existing keys with matching semantics or add keys with the current
+  defaults. Record the keys at the cut.
+- Before the cut, prove that a completion handoff failure after committed run
+  settlement is delivered by a later pass or after a daemon restart. The
+  completed run must remain eligible for delivery after its status changes.
 <!-- gport:end debt:NODEHUB -->
 
 ### CP-WAVE4-REVIEW: Checkpoint review: Stage 2 wave 4 (hot path, pipelines, node endpoints)
