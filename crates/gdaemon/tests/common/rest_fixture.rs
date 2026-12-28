@@ -24,6 +24,7 @@ use gobby_core::admission::{
     AgentClaims, DispatchAuthority, InProcessDispatch, InProcessDispatchError, InternalCall,
     InternalCallError, OutboundRequest,
 };
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{
     ToolCaller, ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer,
@@ -954,6 +955,14 @@ impl Fixture {
 
     pub(crate) async fn mounted(hub: &Hub, mount: GatewayMount) -> Self {
         Self::built(hub, mount, None, Extra::None).await
+    }
+
+    pub(crate) fn discovery_door(&self) -> FrontDoor {
+        let state = state_over(self.python, None, &self._home, None);
+        let families = GatewayMount::Native.families(FAMILIES);
+        let backends = BTreeMap::from([("mcp_discovery".to_owned(), RouteBackend::Native)]);
+        let routes = RouteTable::new(&families, &backends, &state);
+        FrontDoor::new(state, routes)
     }
 
     /// The native mount with the endpoint client's `slack` over a call's tool timeout and
