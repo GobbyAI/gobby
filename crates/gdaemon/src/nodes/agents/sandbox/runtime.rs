@@ -165,6 +165,16 @@ pub(in crate::nodes::agents) fn prepare_launch_assets(
     prompt_file: &Path,
     installation: &SrtInstallation,
 ) -> Result<SandboxLaunch, SandboxError> {
+    prepare_launch_assets_with_endpoint(inputs, prompt_file, installation, None)
+}
+
+#[cfg(unix)]
+pub(super) fn prepare_launch_assets_with_endpoint(
+    inputs: &PolicyInputs,
+    prompt_file: &Path,
+    installation: &SrtInstallation,
+    endpoint_host: Option<&str>,
+) -> Result<SandboxLaunch, SandboxError> {
     require_managed_srt(&inputs.sandbox)?;
     if inputs.provider == "grok" && inputs.platform == "linux" {
         return Err(SandboxError::new(
@@ -241,6 +251,14 @@ pub(in crate::nodes::agents) fn prepare_launch_assets(
     }
 
     let mut resolved = compiled.resolved;
+    if let Some(host) = endpoint_host {
+        if !resolved.allowed_domains.iter().any(|domain| domain == host) {
+            resolved.allowed_domains.push(host.to_owned());
+        }
+        for credential in &mut resolved.credential_env_vars {
+            credential.inject_hosts = vec![host.to_owned()];
+        }
+    }
     // Resolved like every compiled grant, as Python resolves them before rendering.
     resolved
         .read_paths

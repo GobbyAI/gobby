@@ -15,7 +15,6 @@ use gobby_core::admission::{self, Admission, Caller};
 use gobby_core::config::exact_key_default;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::ConfigEpoch;
-use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -37,7 +36,6 @@ use gobby_templates::{DefinitionUnread, enabled_definition};
 #[cfg(unix)]
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 #[cfg(unix)]
 use tokio::time::Instant;
@@ -241,34 +239,9 @@ pub fn native_read_mount(
 /// Use one active revision per read, including reloads after the mount was built.
 pub fn current_chat_policy(config: watch::Receiver<ConfigEpoch>) -> Arc<CurrentChatPolicy> {
     Arc::new(move || {
-        let values = Arc::clone(&config.borrow().active_values);
-        // Match Python's versioned web_chat_sandbox_policy_hash payload and JSON bytes.
-        let mut policy = json!({"version": 2, "scope": "web_chat"});
-        for field in [
-            "enabled",
-            "backend",
-            "mode",
-            "allow_network",
-            "extra_read_paths",
-            "extra_write_paths",
-            "extra_deny_read_paths",
-            "extra_deny_write_paths",
-            "allowed_domains",
-            "denied_domains",
-            "allow_git_network",
-            "allow_package_registries",
-            "allow_unix_sockets",
-        ] {
-            let key = format!("web_chat_sandbox.{field}");
-            policy[field] = values
-                .get(&key)
-                .or_else(|| exact_key_default(&key))
-                .cloned()
-                .expect("each WebChat sandbox field has a registered default");
-        }
-        let bytes = dumps(&Json::from(&policy), CANONICAL)
-            .expect("the WebChat sandbox policy contains only strings, booleans and lists");
-        format!("{:x}", Sha256::digest(bytes.as_bytes())).into()
+        crate::chat_launch::web_chat_sandbox(&config.borrow())
+            .map(|snapshot| Arc::from(snapshot.policy_hash))
+            .unwrap_or_default()
     })
 }
 

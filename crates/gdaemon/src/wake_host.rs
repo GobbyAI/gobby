@@ -81,6 +81,10 @@ pub(crate) use terminal::launch::{
 };
 
 impl NativeAttentionHost {
+    pub(crate) fn terminal_handles(&self) -> Option<&TerminalHandles> {
+        self.terminal.as_ref()
+    }
+
     /// `sink` carries the status effects of a reconcile that idles a session.
     pub fn new(
         pool: Arc<Pool>,

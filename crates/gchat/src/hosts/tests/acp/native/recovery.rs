@@ -5,6 +5,7 @@ use super::{
 use crate::acp_lifecycle::LifecycleError;
 use crate::ws_turn::TurnHost;
 use gobby_core::family::websocket::WsClaimPort;
+use gobby_test_support::full_daemon::pid_alive;
 use tokio::time::timeout;
 
 async fn outcome(rig: &Rig, request_id: &str) -> Vec<Value> {
@@ -139,7 +140,16 @@ async fn exit_before_first_prompt_can_start_fresh_with_the_system_context() {
         .prepare(&super::super::super::request("grok"))
         .await
         .unwrap();
-    let _ = wait_for_record(&root.join("exits")).await;
+    let exited = wait_for_record(&root.join("exits")).await;
+    let pid = exited.lines().next().unwrap().parse().unwrap();
+    // The fixture records its PID from an EXIT trap, before the process has ended.
+    timeout(Duration::from_secs(4), async {
+        while pid_alive(pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first provider exits before the next prepare");
     assert_eq!(prompts(root), 0);
     fs::remove_file(root.join("die-after-attach")).unwrap();
     rig.hosts

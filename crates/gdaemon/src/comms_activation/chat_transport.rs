@@ -60,6 +60,7 @@ struct Turn {
     waited: bool,
     ended: bool,
     stopped: bool,
+    answered: bool,
 }
 
 /// How a turn ended, with the text it leaves to send.
@@ -126,6 +127,7 @@ impl ChatReplyTransport {
             waited: false,
             ended: false,
             stopped: false,
+            answered: false,
         });
         Self {
             comms,
@@ -143,6 +145,10 @@ impl ChatReplyTransport {
 
     pub(super) fn is_stopped(&self) -> bool {
         self.turn().stopped
+    }
+
+    pub(super) fn answered(&self) -> bool {
+        self.turn().answered
     }
 
     fn turn(&self) -> MutexGuard<'_, Turn> {
@@ -210,7 +216,14 @@ impl WsSender for ChatReplyTransport {
         };
         Box::pin(async move {
             match end {
-                Some(end) => self.finish(end, session_id).await,
+                Some(end) => {
+                    let answered = matches!(end, End::Reply(_));
+                    self.finish(end, session_id).await?;
+                    if answered {
+                        self.turn().answered = true;
+                    }
+                    Ok(())
+                }
                 None => Ok(()),
             }
         })

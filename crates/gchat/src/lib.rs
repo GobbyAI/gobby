@@ -5,6 +5,7 @@ mod admission;
 mod attachment_view;
 pub mod caller_turn;
 mod cleanup;
+pub use cleanup::{ChatAttachmentMutation, clear_history_in};
 pub mod cli_attachments;
 pub mod codex_items;
 pub mod family;

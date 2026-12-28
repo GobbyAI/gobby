@@ -200,6 +200,9 @@ HOOKS = initialize["request"].get("hooks") or {}
 log(**entry, hooks=HOOKS)
 if os.path.exists(os.path.join(ROOT, "refuse")):
     sys.exit(1)
+resuming = any(flag == "--resume" or flag.startswith("--resume=") for flag in flags)
+if resuming and os.path.exists(os.path.join(ROOT, "refuse-resume")):
+    sys.exit(1)
 reply(initialize)
 "#;
 
@@ -208,6 +211,7 @@ const TURNS: &str = "while True:\n    turn()\n";
 
 struct State {
     mode: ChatMode,
+    resume: Option<String>,
     /// The launch value holds the first entry; every later read takes the next one.
     history: VecDeque<LaunchHistory>,
     queue: Vec<Value>,
@@ -306,9 +310,13 @@ impl HostPorts for Fake {
         row: &'a StoredChat,
     ) -> BoxFut<'a, Result<ProviderLaunch, String>> {
         Box::pin(async move {
-            let (sandbox, history) = {
+            let (sandbox, history, resume) = {
                 let mut state = self.state();
-                (state.sandbox.clone(), state.history.pop_front())
+                (
+                    state.sandbox.clone(),
+                    state.history.pop_front(),
+                    state.resume.clone(),
+                )
             };
             Ok(ProviderLaunch {
                 cwd: self.root.clone(),
@@ -322,7 +330,7 @@ impl HostPorts for Fake {
                 },
                 daemon_port: 1,
                 websocket_port: 2,
-                provider_resume_id: None,
+                provider_resume_id: resume,
                 session_ref: Some("#1".into()),
                 source_session_id: None,
                 history: history.unwrap_or(LaunchHistory::None),
@@ -356,7 +364,13 @@ impl HostPorts for Fake {
         None
     }
 
-    fn set_context_route(&self, _: &TurnIdentity, _: &str) {}
+    fn set_context_route<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn plan_timed_out<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
@@ -760,8 +774,12 @@ impl TurnHost for Recorder {
             .cancel_preparation(target, selection, configuration_changed)
     }
 
-    fn publish_preparation_model(&self, target: &TurnIdentity, model: &str) {
-        self.hosts.publish_preparation_model(target, model);
+    fn publish_preparation_model<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.hosts.publish_preparation_model(target, model)
     }
 
     fn tool_policy(&self, target: &TurnIdentity) -> TurnPolicy {
@@ -819,6 +837,7 @@ impl Rig {
             pool: port::unconnected_pool(),
             state: Mutex::new(State {
                 mode: ChatMode::Bypass,
+                resume: None,
                 history: VecDeque::new(),
                 queue: Vec::new(),
                 limit: 1,
@@ -1369,6 +1388,25 @@ async fn a_stop_after_a_dropped_start_returns_when_its_process_is_gone() {
 // History
 
 #[tokio::test]
+async fn an_unconfirmed_stored_resume_falls_back_to_owned_history_before_prompt() {
+    let rig = Rig::new(TURNS);
+    rig.touch("refuse-resume");
+    {
+        let mut state = rig.fake.state();
+        state.resume = Some("stored-provider-id".into());
+        state.history = [LaunchHistory::None, said("earlier question")].into();
+    }
+    rig.turn("first").await;
+    let starts = rig.logged("start");
+    assert_eq!(starts.len(), 2);
+    assert_eq!(argument(&starts[0], "--resume"), Some("stored-provider-id"));
+    assert_eq!(argument(&starts[1], "--resume"), None);
+    let contexts = rig.contexts("UserPromptSubmit");
+    assert_eq!(contexts.len(), 1);
+    assert!(contexts[0].contains("**User:** earlier question"));
+}
+
+#[tokio::test]
 async fn history_is_sent_until_a_request_proves_that_it_arrived() {
     let rig = Rig::new("opening()\ndone()\nwhile True:\n    turn()\n");
     rig.fake.state().history = [said("earlier question")].into();
@@ -1857,6 +1895,24 @@ fn rendered_lists() -> SandboxLists {
         allow_write: vec!["/fixture".into()],
         allowed_domains: vec!["localhost".into()],
     }
+}
+
+#[tokio::test]
+async fn sandbox_settings_can_omit_an_empty_allow_write_list() {
+    let rig = Rig::new(TURNS);
+    let mut settings = rendered_settings();
+    settings["sandbox"]["filesystem"]
+        .as_object_mut()
+        .unwrap()
+        .remove("allowWrite");
+    rig.fake
+        .state()
+        .sandbox_lists
+        .as_mut()
+        .unwrap()
+        .allow_write
+        .clear();
+    assert!(rig.starts_with(&settings).await);
 }
 
 impl Rig {
