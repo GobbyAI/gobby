@@ -19,7 +19,10 @@ use super::mutations::{
 use super::{Stopped, admit, detail, internal_error, json_response};
 use crate::family::SessionsHost;
 use crate::refs::{python_uuid, resolve_project, resolve_session_ref};
-use crate::variables::{VariableScope, VariableWrite, layered, set_variable, step_variables};
+use crate::variables::{
+    OperatorSessionVariableWrite, VariableScope, VariableWrite, layered,
+    set_operator_session_variable, set_variable, step_variables,
+};
 
 /// The agent bridge sends this header on every call it makes for its session.
 const WRAPPER_HEADER: &str = "x-gobby-mcp-wrapper-protocol-version";
@@ -332,13 +335,35 @@ async fn set_answer<S: SessionsHost>(
     };
     let target = target(pool, &parts.headers, &reference).await?;
     let value = body.remove("value").unwrap_or_default();
-    let write = VariableWrite {
-        name: body.get("name").and_then(Value::as_str).unwrap_or_default(),
-        value,
-        target,
-        scope,
+    let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+    let result = if caller.is_none()
+        && scope == VariableScope::Session
+        && host.proves_operator_variable_write(parts).await
+    {
+        set_operator_session_variable(
+            pool,
+            OperatorSessionVariableWrite {
+                name,
+                value,
+                target,
+            },
+        )
+        .await
+    } else {
+        set_variable(
+            pool,
+            definitions.as_ref(),
+            caller,
+            VariableWrite {
+                name,
+                value,
+                target,
+                scope,
+            },
+        )
+        .await
     };
-    match set_variable(pool, definitions.as_ref(), caller, write).await {
+    match result {
         Ok(answer) => Ok(json_response(StatusCode::OK, &answer)),
         Err(_) => Err(Box::new(internal_error())),
     }
