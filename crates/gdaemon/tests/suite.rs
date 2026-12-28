@@ -15,6 +15,7 @@ mod admin_lifecycle;
 mod agent_workspace_maintenance;
 mod agent_workspaces;
 mod agent_workspaces_routed;
+mod dispatch_mutex_refresh;
 mod fixture_database;
 mod hook_session_end_termination;
 
