@@ -374,6 +374,9 @@ async fn an_uncertain_recovery_never_becomes_ready() -> anyhow::Result<()> {
     case.fence.mark_lost();
     assert!(case.recover(vec![complete], &[]).await.is_err());
     assert_eq!(case.published(), None, "a lost write fence");
+    // The hub reads through the same fence, so the check needs one that still holds.
+    let held = WriteFence::new(case.fence.token(), case.fence.epoch());
+    case.hub.pool.rebind_fence(held);
     assert_eq!(case.state(&row).await?, State::Live);
     Ok(())
 }
