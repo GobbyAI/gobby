@@ -114,7 +114,7 @@ impl KeyResolver for PostgresKeyResolver {
                 Ok(result) => result?,
                 Err(error) => {
                     // A query that may still be running must not go back into the pool.
-                    drop(deadpool_postgres::Client::take(client));
+                    drop(client.detach());
                     return Err(error.into());
                 }
             };
