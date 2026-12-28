@@ -63,7 +63,7 @@ mod policy_route;
 use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
 use super::completion::{self, Finish};
 use super::discovery;
-use super::dispatch::{CallContext, CanonicalCall, PreDispatch};
+use super::dispatch::{CallContext, CanonicalCall};
 use super::error_code;
 use super::external::{self, GatewayCall};
 use super::guards::{self, Era, HostPolicy, Verdict};
@@ -73,14 +73,16 @@ use super::preflight::Served;
 use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyCall, RestForm};
 use super::py_text;
 use super::request_budget::{self, DispatchPhase, NativeCallMetrics};
-use super::routing::{Backend, BackendTable, Dispatch};
+use super::routing::{Backend, Dispatch};
 use super::runtime::NativeRuntime;
 use super::session::{
     EffectGuard, OwnerKey, ProbeOutcome, SESSION_HEADER, SessionTable, Ticket, session_not_found,
 };
 use super::surface::{Read, read_capped, resend, too_large};
 use super::variable_doors;
-pub(super) use policy_route::policy_route_where;
+pub(super) use policy_route::{
+    Target, admits_effect, policy_pass, policy_route, policy_route_where,
+};
 
 /// The principal a Native handler is given for a caller Python reads as the operator.
 const OPERATOR_PRINCIPAL: &str = "operator";
@@ -571,62 +573,6 @@ impl Call<'_> {
             McpAnswer::ToolResult(result) => Some(sse(id, self.session, result)),
         }
     }
-}
-
-/// Whether the decision `policy` stamped on `context` still authorizes an effect. A context
-/// no stamping policy decided is admitted.
-pub(super) fn admits_effect(policy: &dyn PreDispatch, context: &CallContext) -> bool {
-    context
-        .policy_stamp
-        .get()
-        .is_none_or(|stamp| policy.admits_effect(stamp))
-}
-
-/// The backend a decided call is dispatched by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Target {
-    /// In process, through the composed registry.
-    Native,
-    /// Through the compatibility endpoint.
-    Proxy,
-}
-
-/// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch,
-/// or the payload that answers instead. A Rewrite whose target is not Native fails closed.
-pub(super) async fn policy_pass(
-    table: &BackendTable,
-    policy: &dyn PreDispatch,
-    context: &CallContext,
-    call: CanonicalCall,
-) -> Result<CanonicalCall, Value> {
-    policy_route(table, policy, context, call, false)
-        .await
-        .map(|(call, _)| call)
-}
-
-/// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch
-/// and its backend, or the payload that answers instead. The deadline is one absolute
-/// instant, set once on the context before the pass, so the policy hands the same instant
-/// to its own transport. The decided names are routed through `table` once more and the
-/// policy is never asked again: a Native target is dispatched natively, with a Rewrite's
-/// arguments merged over the call's; any other target is dispatched with exactly the
-/// decided arguments through the Proxy backend when `proxy` is bound, and fails closed
-/// otherwise.
-pub(super) async fn policy_route(
-    table: &BackendTable,
-    policy: &dyn PreDispatch,
-    context: &CallContext,
-    call: CanonicalCall,
-    proxy: bool,
-) -> Result<(CanonicalCall, Target), Value> {
-    policy_route_where(
-        |server, tool| matches!(table.dispatch(server, tool), Dispatch::Native(_)),
-        policy,
-        context,
-        call,
-        proxy,
-    )
-    .await
 }
 
 /// What [`invoke`] made of one call.
