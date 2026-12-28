@@ -5,6 +5,7 @@ use gobby_comms::store::{self, MessageQuery};
 use serde_json::{Map, json};
 use uuid::Uuid;
 
+#[path = "transcript_delivery/sender.rs"]
 mod sender;
 
 use super::{
