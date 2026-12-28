@@ -16,7 +16,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::process_identity::process_birth_identity;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
-use gobby_ingress::adapter_execution::AdmittedDelivery;
+use gobby_ingress::adapter_execution::{AdapterExecution, AdmittedDelivery};
 use gobby_ingress::envelope::Envelope;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
@@ -443,17 +443,25 @@ impl Fixture {
         Ok(delivery)
     }
 
-    fn during_snapshot(&mut self, delivery: AdmittedDelivery, path: &Path) -> Result<()> {
-        let door = self
+    fn hook_door(&self) -> Result<Arc<dyn AdapterExecution>> {
+        Ok(self
             .served
             .door
             .as_ref()
             .context("bound hook door")?
-            .lifecycle_execution();
+            .lifecycle_execution())
+    }
+
+    fn during_snapshot(
+        &mut self,
+        deliveries: impl IntoIterator<Item = AdmittedDelivery>,
+        path: &Path,
+    ) -> Result<()> {
+        let door = self.hook_door()?;
         self.with_snapshot(async {
-            door.execute(delivery)
-                .await
-                .map_err(|error| anyhow!("hook delivery failed: {error:?}"))?;
+            for delivery in deliveries {
+                execute_hook(door.as_ref(), delivery).await?;
+            }
             // A second registration after the live delivery would move the mirror
             // floor past this append. Keep the captured rows stale until then.
             append_message(path, "new")?;
@@ -540,6 +548,13 @@ impl Fixture {
     }
 }
 
+async fn execute_hook(door: &dyn AdapterExecution, delivery: AdmittedDelivery) -> Result<()> {
+    door.execute(delivery)
+        .await
+        .map_err(|error| anyhow!("hook delivery failed: {error:?}"))?;
+    Ok(())
+}
+
 fn append_message(path: &Path, id: &str) -> Result<u64> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -578,7 +593,7 @@ fn startup_registration_precedes_every_pass() -> Result<()> {
     let transcript = fixture.transcript("initial");
     append_message(&transcript, "initial")?;
     let assistant = json!({
-        "type": "assistant", "uuid": "answer", "timestamp": "2026-01-02T03:04:06Z",
+        "type": "assistant", "uuid": "answer", "timestamp": chrono::Utc::now().to_rfc3339(),
         "message": {"id": "answer", "role": "assistant", "model": "claude-sonnet-4-5",
             "content": [{"type": "text", "text": "answer"}],
             "usage": {"input_tokens": 10, "output_tokens": 5}},
@@ -638,8 +653,19 @@ fn start_during_snapshot_registers_once() -> Result<()> {
     let floor = append_message(&path, "initial")?;
     let child = FixtureCli::launch(fixture.project.path(), "claude")?;
     let cli = Cli::of(child.child.id())?;
-    let delivery = fixture.start(external, "startup", &path, &cli)?;
-    fixture.during_snapshot(delivery, &path)?;
+    let start = fixture.start(external, "startup", &path, &cli)?;
+    let mut prompt = fixture.delivery(
+        external,
+        "user-prompt-submit",
+        json!({
+            "hook_event_name": "UserPromptSubmit", "prompt": "Summarise the open tasks.",
+            "transcript_path": path, "terminal_context": cli.context(),
+        }),
+    )?;
+    // There is no platform binding until the first work prompt materializes the row.
+    prompt.platform_session_id = None;
+    prompt.peer = Some(cli.peer());
+    fixture.during_snapshot([start, prompt], &path)?;
     assert_registered(&fixture, external, &path, floor)?;
     fixture.close()
 }
@@ -661,7 +687,24 @@ fn resume_during_snapshot_replaces_stale_registration() -> Result<()> {
     let child = FixtureCli::launch(fixture.project.path(), "claude")?;
     let cli = Cli::of(child.child.id())?;
     let delivery = fixture.start(id, "resume", &path, &cli)?;
-    fixture.during_snapshot(delivery, &path)?;
+    let door = fixture.hook_door()?;
+    let pool = fixture.parts.serve_pool.clone().context("serve pool")?;
+    fixture.with_snapshot(async {
+        // The captured row was live, but Resume can rebind it only after its old seat expires.
+        let changed = pool
+            .transaction(None, async |tx| {
+                tx.execute(
+                    "UPDATE sessions SET status = 'expired' WHERE id = $1 AND status = 'active'",
+                    &[&id],
+                )
+                .await
+            })
+            .await?;
+        ensure!(changed == 1, "missing active resume predecessor");
+        execute_hook(door.as_ref(), delivery).await?;
+        append_message(&path, "new")?;
+        Ok(())
+    })?;
     assert_eq!(fixture.row(id)?.0, id);
     assert_registered(&fixture, id, &path, floor)?;
     fixture.close()
@@ -689,7 +732,7 @@ fn clear_during_snapshot_registers_only_the_successor() -> Result<()> {
     std::fs::write(&path, format!("{header}\n"))?;
     let floor = std::fs::metadata(&path)?.len();
     let delivery = fixture.start(external, "clear", &path, &cli)?;
-    fixture.during_snapshot(delivery, &path)?;
+    fixture.during_snapshot([delivery], &path)?;
     assert_eq!(fixture.row(old)?.1, "expired");
     assert!(fixture.processor.state(old).is_none());
     assert!(
@@ -730,7 +773,7 @@ fn end_during_snapshot_is_not_reregistered() -> Result<()> {
         }),
     )?;
     end.peer = Some(cli.peer());
-    fixture.during_snapshot(end, &path)?;
+    fixture.during_snapshot([end], &path)?;
     assert_eq!(fixture.row(id)?.1, "expired");
     assert!(fixture.processor.state(id).is_none());
     let steps: i64 = db
