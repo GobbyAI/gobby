@@ -449,7 +449,7 @@ pub(crate) async fn search_in(
             match project_id.as_deref() {
                 Some(project) => row["project_id"].is_null() || owner == Some(project),
                 // With no dispatch project, both Cypher queries already require is_global.
-                None => owner == Some(GLOBAL_PROJECT_ID),
+                None => row["project_id"].is_null() || owner == Some(GLOBAL_PROJECT_ID),
             }
         };
         if let Some(embedding) =
