@@ -934,22 +934,25 @@ fn native_memory_restore_refuses_agent_foreign_and_global_writes_atomically() {
     }
 
     let mut outcomes = Vec::new();
-    for (label, existing, input_global) in [
-        ("new global row", None, true),
-        ("widen a local row", Some(false), true),
-        ("replace an existing global row", Some(true), false),
+    for (label, existing, input_global, stale) in [
+        ("new global row", None, true, false),
+        ("widen a local row", Some(false), true, false),
+        ("replace an existing global row", Some(true), false, false),
+        ("stale update to a global row", Some(true), false, true),
     ] {
         let valid = uuid::Uuid::new_v4().to_string();
         let rejected = uuid::Uuid::new_v4().to_string();
         if let Some(global) = existing {
             seed_backup_memory(&daemon, &rejected, SEED_PROJECT_ID, global);
         }
+        let mut record = backup_record(&rejected, SEED_PROJECT_ID, input_global);
+        if stale {
+            record["created_at"] = json!("2024-01-01T00:00:00Z");
+            record["updated_at"] = record["created_at"].clone();
+        }
         write_restore_source(
             &source,
-            &[
-                backup_record(&valid, SEED_PROJECT_ID, false),
-                backup_record(&rejected, SEED_PROJECT_ID, input_global),
-            ],
+            &[backup_record(&valid, SEED_PROJECT_ID, false), record],
         );
         let ids = [valid, rejected];
         let before = memory_snapshot(&daemon, &ids);

@@ -46,6 +46,8 @@ pub(crate) enum StoreError {
     Variables(#[from] SessionVariableError),
     #[error("memory not found")]
     NotFound,
+    #[error("{0}")]
+    RestoreScope(&'static str),
     /// A write rule refused the values. The message is safe to return to the caller.
     #[error("memory write rejected")]
     Rejected(String),

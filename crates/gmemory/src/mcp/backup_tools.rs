@@ -9,7 +9,13 @@ use gobby_core::mcp::ToolContext;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{backup, store::MemoryStore};
+use crate::{
+    backup,
+    store::{MemoryStore, StoreError},
+    write::store::RestoreScope,
+};
+
+use super::scope::ToolScope;
 
 const DEFAULT_RESTORE_PATH: &str = ".gobby/memories.jsonl";
 
@@ -54,7 +60,8 @@ impl BackupTool {
             Self::Backup => &manager.backup_target,
             Self::Restore => &manager.restore_source,
         };
-        self.run(path, manager.backup_project, state, store).await
+        self.run(path, manager.backup_project, state, store, None)
+            .await
     }
 
     pub(crate) async fn serve(
@@ -90,6 +97,21 @@ impl BackupTool {
         if !enabled {
             return failure("Memory backup manager not available");
         }
+        let scope = if matches!(self, Self::Restore) {
+            let caller = match ToolScope::of(context) {
+                Ok(caller) => caller,
+                Err(error) => return error,
+            };
+            if caller.current_project != Some(project) {
+                return failure("Memory restore project is outside the verified scope");
+            }
+            Some(RestoreScope {
+                project,
+                allow_global: !caller.confined,
+            })
+        } else {
+            None
+        };
         let configured = match values.get("memory_backup.backup_path") {
             None => DEFAULT_RESTORE_PATH,
             Some(Value::String(path)) if !path.trim().is_empty() => path,
@@ -115,7 +137,7 @@ impl BackupTool {
                 None => return failure("Memory backup target not available"),
             }
         };
-        self.run(&path, project, state, store).await
+        self.run(&path, project, state, store, scope).await
     }
 
     async fn run(
@@ -124,13 +146,14 @@ impl BackupTool {
         project: Uuid,
         state: &Arc<OnceLock<MemoryStore>>,
         store: &MemoryStore,
+        scope: Option<RestoreScope>,
     ) -> Value {
         let count = match self {
             Self::Backup => {
                 backup::export(store, path, Some(&project.to_string()), ready(())).await
             }
             Self::Restore => {
-                match backup::restore(Arc::clone(state), path).await {
+                match backup::restore_with_scope(Arc::clone(state), path, scope).await {
                     // Restore emits an I/O error only when reading the configured source.
                     Err(backup::Error::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(0),
                     result => result,
@@ -144,6 +167,7 @@ impl BackupTool {
         match (self, count) {
             (Self::Backup, Ok(count)) => json!({"success": true, "backed_up": count}),
             (Self::Restore, Ok(count)) => json!({"success": true, "restored": count}),
+            (_, Err(backup::Error::Store(StoreError::RestoreScope(reason)))) => failure(reason),
             (_, Err(_)) => failure("Memory backup operation failed"),
         }
     }
