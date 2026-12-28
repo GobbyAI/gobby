@@ -293,6 +293,66 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 }
 
 #[tokio::test]
+async fn liveness_retirement_only_removes_the_observed_registration() {
+    let dir = TempDir::new().unwrap();
+    let original = dir.path().join("original.jsonl");
+    let replacement = dir.path().join("replacement.jsonl");
+    let host = Arc::new(FakeHost::default());
+    host.own(SESSION, Some(original.clone()), "claude");
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    assert!(processor.registration_snapshot(SESSION).is_none());
+    processor
+        .register(SESSION, &original, "claude")
+        .await
+        .unwrap();
+    let snapshot = processor.registration_snapshot(SESSION).unwrap();
+
+    host.own(SESSION, Some(replacement.clone()), "claude");
+    processor
+        .register(SESSION, &replacement, "claude")
+        .await
+        .unwrap();
+    assert!(!processor.unregister_if_current(&snapshot));
+    assert_eq!(
+        processor.state(SESSION).unwrap().transcript_path,
+        replacement
+    );
+
+    let current = processor.registration_snapshot(SESSION).unwrap();
+    assert!(processor.unregister_if_current(&current));
+    assert!(processor.state(SESSION).is_none());
+    assert!(!processor.unregister_if_current(&current));
+}
+
+#[tokio::test]
+async fn liveness_retirement_preserves_a_suspended_replacement() {
+    let dir = TempDir::new().unwrap();
+    let original = dir.path().join("original.jsonl");
+    let replacement = dir.path().join("replacement.jsonl");
+    let host = Arc::new(FakeHost::default());
+    host.own(SESSION, Some(original.clone()), "claude");
+    let processor = Processor::new(host.clone(), dir.path().join("cache"));
+    processor
+        .register(SESSION, &original, "claude")
+        .await
+        .unwrap();
+    let snapshot = processor.registration_snapshot(SESSION).unwrap();
+
+    host.own(SESSION, Some(replacement.clone()), "claude");
+    let release = host.suspend_lookup();
+    let mut registration = std::pin::pin!(processor.register(SESSION, &replacement, "claude"));
+    assert!(poll_once(registration.as_mut()).await.is_pending());
+    assert!(processor.unregister_if_current(&snapshot));
+    assert!(processor.state(SESSION).is_none());
+    release.send(()).unwrap();
+    registration.await.unwrap();
+    assert_eq!(
+        processor.state(SESSION).unwrap().transcript_path,
+        replacement
+    );
+}
+
+#[tokio::test]
 async fn unregister_cancels_suspended_registration() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("pending.jsonl");

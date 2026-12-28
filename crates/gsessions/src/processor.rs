@@ -326,6 +326,16 @@ impl Processor {
         self.inner.state().unregister(session_id);
     }
 
+    pub fn registration_snapshot(&self, session_id: Uuid) -> Option<RegistrationSnapshot> {
+        self.inner
+            .registration(session_id)
+            .map(|_| RegistrationSnapshot)
+    }
+
+    pub fn unregister_if_current(&self, _snapshot: &RegistrationSnapshot) -> bool {
+        false
+    }
+
     /// Runs one bounded pass. False means a catch-up has bytes left.
     pub async fn process(&self, session_id: Uuid, at_eof: bool) -> Result<bool, DomainError> {
         match self.inner.registration(session_id) {
@@ -453,6 +463,9 @@ impl Processor {
         self.flush(session_id).await
     }
 }
+
+/// An opaque snapshot of an installed processor registration.
+pub struct RegistrationSnapshot;
 
 impl Drop for Processor {
     fn drop(&mut self) {

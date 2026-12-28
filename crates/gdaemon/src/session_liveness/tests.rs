@@ -20,6 +20,8 @@ use serde_json::json;
 
 use super::*;
 use crate::hook_handlers::compaction::CompactionTarget;
+use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey};
+use crate::lifecycle::services::LifespanEntry;
 
 const MACHINE: Uuid = Uuid::from_u128(10);
 const OTHER_MACHINE: Uuid = Uuid::from_u128(11);
@@ -514,4 +516,22 @@ async fn liveness_loop_waits_for_startup_and_stops_with_the_lease() {
     task.await.unwrap();
     tokio::time::advance(interval).await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn liveness_replacement_claims_only_the_existing_worker_monitor() {
+    let key = OwnerKey::Lifespan(LifespanEntry::SessionLivenessMonitor);
+    let owners: Vec<_> = OWNER_TABLE
+        .iter()
+        .filter(|row| row.keys.contains(&key))
+        .collect();
+    assert_eq!(
+        owners.len(),
+        1,
+        "exactly one native owner row must cover the monitor"
+    );
+    assert_eq!(owners[0].keys, [key]);
+    assert!(!(owners[0].cut)(
+        &gobby_core::family::FamilyContext::unconfigured()
+    ));
 }
