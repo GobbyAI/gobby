@@ -1,4 +1,6 @@
-use super::{ProviderErrorKind, TranscriptFolders, WatchdogSnapshot, read_watchdog};
+use super::{
+    ProviderErrorKind, TranscriptFolders, WatchdogActivity, WatchdogSnapshot, read_watchdog,
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use std::fs;
@@ -448,15 +450,17 @@ struct ActivityEvidence {
 
 fn activity(source: &str, path: &str, records: &[Value], now: DateTime<Utc>) -> ActivityEvidence {
     let snapshot = fixture_snapshot(source, path, &jsonl(records));
-    // The current snapshot exposes a turn timestamp, but neither a tail nor activity.
-    let latest_timestamp = snapshot
-        .latest_turn()
-        .and_then(|(_, event)| event.timestamp);
     ActivityEvidence {
-        latest_kind: None,
-        latest_timestamp,
-        open_tool: false,
-        live: latest_timestamp.is_some_and(|stamp| now - stamp < TimeDelta::seconds(60)),
+        latest_kind: snapshot.latest_activity_kind().map(|kind| match kind {
+            WatchdogActivity::Reasoning => "reasoning",
+            WatchdogActivity::Message => "message",
+            WatchdogActivity::Tool => "tool",
+            WatchdogActivity::UserInput => "user_input",
+            WatchdogActivity::Other => "other",
+        }),
+        latest_timestamp: snapshot.latest_tail_timestamp(),
+        open_tool: snapshot.has_open_tool_call(),
+        live: snapshot.is_live_transcript_activity(now, TimeDelta::seconds(60)),
     }
 }
 
