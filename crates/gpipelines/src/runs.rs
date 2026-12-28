@@ -18,6 +18,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::mcp::LauncherScope;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
@@ -329,6 +330,15 @@ impl RunControl {
         request.session_id = session_id;
         self.execute(execution.id, request, reply);
         Ok(execution.id)
+    }
+
+    /// Attempts to recover an approved run left undispatched before daemon startup.
+    pub async fn recover_approved(
+        &self,
+        _execution_id: Uuid,
+        _created_before: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        Ok(false)
     }
 
     /// Resumes a failed execution from its failure point, on the definition it was launched with.

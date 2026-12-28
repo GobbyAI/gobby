@@ -17,6 +17,8 @@ use crate::periodic::registry::SegmentSpec;
 
 const DEPLOYMENT: &str = "pipeline-maintenance-fixture";
 const PROJECT: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000001);
+const MACHINE: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000003);
+const OTHER_MACHINE: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000004);
 const STOPPED_OWNER: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000005);
 const STOPPED_CLAIM: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000007);
 
@@ -157,8 +159,8 @@ impl Fixture {
         client
             .execute(
                 "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
-                 VALUES ($1, $2, 'd0274470-0000-4000-8000-000000000003', 'pipeline', $3, 'active')",
-                &[&child, &external_id, &PROJECT],
+                 VALUES ($1, $2, $3, 'pipeline', $4, 'active')",
+                &[&child, &external_id, &MACHINE, &PROJECT],
             )
             .await?;
         client
@@ -330,6 +332,146 @@ async fn stop_during_expiry_closes_the_committed_child_and_leaves_the_next_row()
         .await?
         .try_get(0)?;
     assert_eq!(status, "deleted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_closes_the_child_after_a_crash_between_expiry_and_close() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let execution = fixture.seed_expiry("crash-before-child-close", 61).await?;
+    let child = fixture.seed_pipeline_child(execution).await?;
+    let client = fixture.pool.get().await?;
+    let step: i32 = client
+        .query_one(
+            "SELECT id FROM step_executions WHERE execution_id = $1",
+            &[&execution],
+        )
+        .await?
+        .try_get(0)?;
+    drop(client);
+    let store = ExecutionStore::new(Arc::clone(&fixture.pool), Some(PROJECT));
+    // Leave the durable state at the boundary between expiry and session closure.
+    store.expire_approval_timeout(step, execution).await?;
+    assert_expired_child_recovers(&fixture, execution, child).await
+}
+
+#[tokio::test]
+async fn restart_closes_the_child_after_lease_loss_between_expiry_and_close() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let execution = fixture
+        .seed_expiry("lose-lease-before-child-close", 61)
+        .await?;
+    let child = fixture.seed_pipeline_child(execution).await?;
+    let mut client = fixture.pool.get().await?;
+    let held = client.transaction().await?;
+    held.query_one(
+        "SELECT id FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
+        &[&child],
+    )
+    .await?;
+    let (pass, revoke) = tokio::join!(run_expiry(&fixture.maintenance, fixture.at), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if fixture.expiry_row(execution).await?["execution"] == "cancelled" {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("expiry must commit before the lease is revoked")??;
+        fixture.pool.revoke_fence();
+        held.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    revoke?;
+    if let Ok(expired) = pass {
+        assert_eq!(expired, 1);
+    }
+    drop(client);
+    assert_expired_child_recovers(&fixture, execution, child).await
+}
+
+#[tokio::test]
+async fn restart_retries_closing_an_expired_child_after_a_failed_close_write() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    let execution = fixture.seed_expiry("failed-child-close", 61).await?;
+    let child = fixture.seed_pipeline_child(execution).await?;
+    let client = fixture.pool.get().await?;
+    client
+        .batch_execute(
+            "CREATE FUNCTION fixture_refuse_child_close() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'synthetic child close write failure'; END;
+             $$;
+             CREATE TRIGGER fixture_refuse_child_close BEFORE UPDATE OF status ON sessions
+             FOR EACH ROW WHEN (NEW.status = 'deleted')
+             EXECUTE FUNCTION fixture_refuse_child_close();",
+        )
+        .await?;
+    assert_eq!(run_expiry(&fixture.maintenance, fixture.at).await?, 1);
+    assert_eq!(child_status(&fixture, child).await?, "active");
+    client
+        .batch_execute("DROP TRIGGER fixture_refuse_child_close ON sessions")
+        .await?;
+    drop(client);
+    assert_expired_child_recovers(&fixture, execution, child).await
+}
+
+async fn child_status(fixture: &Fixture, child: Uuid) -> Result<String> {
+    Ok(fixture
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&child])
+        .await?
+        .try_get(0)?)
+}
+
+async fn assert_expired_child_recovers(
+    fixture: &Fixture,
+    execution: Uuid,
+    child: Uuid,
+) -> Result<()> {
+    assert_eq!(
+        fixture.expiry_row(execution).await?["execution"],
+        "cancelled"
+    );
+    assert_eq!(child_status(fixture, child).await?, "active");
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    let fence = WriteFence::new(DEPLOYMENT, 2);
+    fixture.pool.rebind_fence(fence.clone());
+    let restarted = Maintenance::new(Arc::clone(&fixture.pool), &fence).context("restart lease")?;
+    assert_eq!(run_expiry(&restarted, fixture.at).await?, 0);
+    assert_eq!(child_status(fixture, child).await?, "active");
+    let sink: gobby_sessions::mutate::StatusSink = Arc::new(|_| {});
+    assert_eq!(
+        restarted
+            .recover_expired_children(fixture.at, OTHER_MACHINE, &sink)
+            .await?,
+        0
+    );
+    assert_eq!(child_status(fixture, child).await?, "active");
+    assert_eq!(
+        restarted
+            .recover_expired_children(fixture.at, MACHINE, &sink)
+            .await?,
+        1
+    );
+    assert_eq!(child_status(fixture, child).await?, "deleted");
+    assert_eq!(
+        restarted
+            .recover_expired_children(fixture.at, MACHINE, &sink)
+            .await?,
+        0
+    );
     Ok(())
 }
 

@@ -4,6 +4,9 @@
 
 mod executor_support;
 
+#[path = "runs/recovery.rs"]
+mod recovery;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::pin;

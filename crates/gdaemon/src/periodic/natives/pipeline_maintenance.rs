@@ -184,6 +184,17 @@ impl Maintenance {
         }).await
     }
 
+    /// Recover children whose approval expiry committed before daemon startup.
+    #[cfg(test)]
+    pub(super) async fn recover_expired_children(
+        &self,
+        _created_before: DateTime<Utc>,
+        _machine: Uuid,
+        _sink: &StatusSink,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+
     async fn close_child(
         &self,
         execution: Uuid,
