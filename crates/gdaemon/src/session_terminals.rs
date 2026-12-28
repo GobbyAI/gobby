@@ -22,7 +22,7 @@ use std::time::Duration;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::FramePublisher;
 use gobby_core::machine::read_machine_id_from_home;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
 use gobby_sessions::ports::{TerminalBinding, recorded_cli_runs, terminate_untracked};
@@ -162,6 +162,10 @@ impl SlotIdentity {
         {
             return None;
         }
+        Self::recorded(row)
+    }
+
+    fn recorded(row: &Terminal) -> Option<Self> {
         let process = row.process.as_ref()?;
         Some(Self {
             epoch: row.host_epoch.clone()?,
@@ -244,6 +248,7 @@ async fn terminate_fenced(
     host: &dyn ExpiryHost,
     session_id: Uuid,
     terminal_id: Uuid,
+    chat: Option<(&FenceCapture, Uuid)>,
 ) -> Result<bool, DomainError> {
     let pool = &owner.pool;
     // Another machine's row, or a slot the session does not hold, is refused unopened.
@@ -270,6 +275,9 @@ async fn terminate_fenced(
             };
             if row.machine_id != host.machine()
                 || SlotIdentity::of(&row, session_id).as_ref() != Some(&identity)
+                || chat.is_some_and(|(fence, project)| {
+                    row.project_id != project || !fence.is_current_for(pool)
+                })
             {
                 return Ok(None);
             }
@@ -289,6 +297,9 @@ async fn terminate_fenced(
     let Some(row) = fenced else {
         return Ok(false);
     };
+    if chat.is_some_and(|(fence, _)| !fence.is_current_for(pool)) {
+        return Ok(false);
+    }
     owner.announce(terminal_id, State::Orphaned);
     let killed = timeout(
         KILL_DEADLINE,
@@ -315,6 +326,33 @@ async fn terminate_fenced(
         owner.announce(terminal_id, State::Exited);
     }
     Ok(true)
+}
+
+fn settled_chat_owner(row: &Terminal, session: Uuid, project: Uuid, machine: Uuid) -> bool {
+    row.backend == repository::Backend::Native
+        && row.state == State::Exited
+        && row.session_id == Some(session)
+        && row.project_id == project
+        && row.machine_id == machine
+        && row.agent_run_id.is_none()
+}
+
+/// Recheck the exact settled terminal under the conversion transaction's source lock.
+pub(crate) async fn verify_chat_release(
+    tx: &Transaction<'_>,
+    proof: &Terminal,
+    session: Uuid,
+    project: Uuid,
+    machine: Uuid,
+) -> Result<bool, RepositoryError> {
+    let Some(row) = repository::get_for_update(tx, proof.id).await? else {
+        return Ok(false);
+    };
+    let identity = SlotIdentity::recorded(proof);
+    Ok(settled_chat_owner(&row, session, project, machine)
+        && row.attempt_generation == proof.attempt_generation
+        && identity.is_some()
+        && SlotIdentity::recorded(&row) == identity)
 }
 
 /// The terminal ports Sessions needs, over the daemon's pool.
@@ -345,11 +383,69 @@ impl SessionTerminals {
     }
 
     /// Release the tracked terminal before continuing its session as a chat.
-    pub async fn release_for_chat(&self, session_id: Uuid) -> Result<bool, DomainError> {
-        let Some(terminal_id) = self.find_tracked(session_id).await? else {
-            return Ok(false);
+    pub(crate) async fn release_for_chat(
+        &self,
+        session_id: Uuid,
+        project_id: Uuid,
+    ) -> Result<Option<Terminal>, DomainError> {
+        let Some(host) = &self.host else {
+            return Ok(None);
         };
-        self.terminate_tracked(session_id, terminal_id).await
+        let fence = self.pool.capture_fence();
+        if !fence.is_current_for(&self.pool) {
+            return Ok(None);
+        }
+        let machine = host.machine();
+        let tracked = self.find_tracked(session_id).await?;
+        if let Some(terminal_id) = tracked
+            && !terminate_fenced(
+                self,
+                host.as_ref(),
+                session_id,
+                terminal_id,
+                Some((&fence, project_id)),
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        let row =
+            self.pool
+                .transaction(None, async |tx| -> Result<_, RepositoryError> {
+                    let id = match tracked {
+                        Some(id) => id,
+                        None => {
+                            let Some(settled) = tx.query_opt(
+                        "SELECT id FROM terminals WHERE session_id = $1 AND project_id = $2
+                         AND machine_id = $3 AND state = 'exited' AND backend = 'native'
+                         AND agent_run_id IS NULL ORDER BY updated_at DESC, id DESC LIMIT 1",
+                        &[&session_id, &project_id, &machine],
+                    ).await? else {
+                        return Ok(None);
+                    };
+                            settled
+                                .try_get(0)
+                                .map_err(gobby_core::postgres_pool::TransactionError::from)?
+                        }
+                    };
+                    repository::get(tx, id).await
+                })
+                .await
+                .map_err(DomainError::internal)?;
+        let Some(row) = row.filter(|row| settled_chat_owner(row, session_id, project_id, machine))
+        else {
+            return Ok(None);
+        };
+        let Some(identity) = SlotIdentity::recorded(&row) else {
+            return Ok(None);
+        };
+        let Ok(Ok(mut control)) = timeout(HOST_REPLY_DEADLINE, host.open()).await else {
+            return Ok(None);
+        };
+        let Ok(Ok(inventory)) = timeout(HOST_REPLY_DEADLINE, control.list()).await else {
+            return Ok(None);
+        };
+        Ok((fence.is_current_for(&self.pool) && identity.proven_absent(&inventory)).then_some(row))
     }
 
     /// Tracked termination through the gterm host `home` configures, on the machine its
@@ -435,7 +531,7 @@ impl ExpiryTerminal for SessionTerminals {
             let Some(host) = host else {
                 return Err(DomainError::new(DomainErrorClass::Unavailable, UNAVAILABLE));
             };
-            terminate_fenced(self, host.as_ref(), session_id, terminal_id).await
+            terminate_fenced(self, host.as_ref(), session_id, terminal_id, None).await
         })
     }
 

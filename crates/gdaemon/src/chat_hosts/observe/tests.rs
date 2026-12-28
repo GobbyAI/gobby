@@ -54,7 +54,10 @@ struct ScriptedTerminal {
 }
 
 impl ObserveTerminal for ScriptedTerminal {
-    fn release<'a>(&'a self, source: &'a SessionRow) -> BoxFut<'a, Result<bool, ObserveError>> {
+    fn release<'a>(
+        &'a self,
+        source: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Option<Terminal>, ObserveError>> {
         Box::pin(async move {
             self.releases.fetch_add(1, Ordering::SeqCst);
             let outcome = *self.release.lock().expect("release script");
@@ -80,7 +83,27 @@ impl ObserveTerminal for ScriptedTerminal {
                     .await
                     .map_err(|_| unavailable())?;
             }
-            Ok(!matches!(outcome, Release::Unconfirmed))
+            if matches!(outcome, Release::Unconfirmed) {
+                return Ok(None);
+            }
+            client
+                .execute(
+                    "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                    project_id, session_id, locator, locator_key, host_epoch, process)
+                 VALUES ($1, 'native', 'gobby', 'exited', 'observe-scripted', $2, $3, $4,
+                    '{\"host_terminal_id\":\"scripted-pane\"}'::jsonb,
+                    'native:observe-host:scripted-pane', 'observe-host',
+                    '{\"pgid\":1234,\"start_time\":1700000000}'::jsonb)
+                 ON CONFLICT (id) DO NOTHING",
+                    &[&TRACKED, &source.machine_id, &source.project_id, &source.id],
+                )
+                .await
+                .map_err(|_| unavailable())?;
+            drop(client);
+            self.pool
+                .read_snapshot(async |tx| gobby_terminals::repository::get(tx, TRACKED).await)
+                .await
+                .map_err(|_| unavailable())
         })
     }
 
@@ -563,9 +586,9 @@ fn serial_db_continue_requires_the_lease_that_released_the_terminal() -> Result<
             .await?;
         drop(client);
         let host = Arc::new(ReleaseHost::default());
-        let terminal = Arc::new(ReleaseAdapter {
+        let terminal = Arc::new(NativeObserveTerminal {
+            pool: f.pool.clone(),
             terminals: SessionTerminals::with_host(f.pool.clone(), host.clone()),
-            delivery: f.terminal.clone(),
         });
         let observe = NativeObserve::new(
             f.pool.clone(),
@@ -751,31 +774,6 @@ async fn bind_replacement(pool: &Pool) -> Result<BindOutcome, RepositoryError> {
         session_binding::bind_session(tx, REPLACEMENT, SOURCE, PROJECT, None).await
     })
     .await
-}
-
-struct ReleaseAdapter {
-    terminals: SessionTerminals,
-    delivery: Arc<ScriptedTerminal>,
-}
-
-impl ObserveTerminal for ReleaseAdapter {
-    fn release<'a>(&'a self, source: &'a SessionRow) -> BoxFut<'a, Result<bool, ObserveError>> {
-        Box::pin(async move {
-            self.terminals
-                .release_for_chat(source.id)
-                .await
-                .map_err(|_| unavailable())
-        })
-    }
-
-    fn deliver<'a>(
-        &'a self,
-        caller: &'a Caller,
-        target: &'a SessionRow,
-        message: CliMessage<'a>,
-    ) -> BoxFut<'a, Result<CliReceipt, ObserveError>> {
-        self.delivery.deliver(caller, target, message)
-    }
 }
 
 #[derive(Clone, Default)]

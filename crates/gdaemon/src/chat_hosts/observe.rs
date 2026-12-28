@@ -8,14 +8,14 @@ use gobby_chat::cli_attachments::{CliAttachmentError, prepare_cli_attachments};
 use gobby_chat::resume_read::{CurrentChatPolicy, web_chat_policy_mismatch};
 use gobby_chat::ws_config::ChatMode;
 use gobby_chat::ws_observe::{
-    CliMessage, CliReceipt, ContinueRequest, ContinuedSession, FallbackContext, ObservationBinding,
-    ObserveError, ObserveHost, ObserveMetadata, ObservedSession, ObservedSessionType,
-    permits_observed_session,
+    CliDelivery, CliMessage, CliReceipt, ContinueRequest, ContinuedSession, FallbackContext,
+    ObservationBinding, ObserveError, ObserveHost, ObserveMetadata, ObservedSession,
+    ObservedSessionType, permits_observed_session,
 };
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::WsConnectionId;
 use gobby_core::files_home::Cancel;
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableTransfer;
 use gobby_sessions::chat_rows::WEB_CHAT_CLEARED;
@@ -26,6 +26,7 @@ use gobby_sessions::register::{
     web_chat_bootstrap_id,
 };
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
+use gobby_terminals::repository::Terminal;
 use serde_json::Value;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
@@ -45,8 +46,11 @@ pub struct NativeObserve {
 
 /// Terminal effects owned by the daemon's terminal and messaging services.
 pub trait ObserveTerminal: Send + Sync {
-    /// Preserve the session row's `terminal_context` and return true for an already gone terminal so a retry can continue.
-    fn release<'a>(&'a self, source: &'a SessionRow) -> BoxFut<'a, Result<bool, ObserveError>>;
+    /// Preserve `terminal_context` and return the tracked row that proves release.
+    fn release<'a>(
+        &'a self,
+        source: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Option<Terminal>, ObserveError>>;
 
     fn deliver<'a>(
         &'a self,
@@ -54,6 +58,76 @@ pub trait ObserveTerminal: Send + Sync {
         target: &'a SessionRow,
         message: CliMessage<'a>,
     ) -> BoxFut<'a, Result<CliReceipt, ObserveError>>;
+}
+
+pub(super) struct NativeObserveTerminal {
+    pub(super) pool: Arc<Pool>,
+    pub(super) terminals: crate::session_terminals::SessionTerminals,
+}
+
+impl ObserveTerminal for NativeObserveTerminal {
+    fn release<'a>(
+        &'a self,
+        source: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Option<Terminal>, ObserveError>> {
+        Box::pin(async move {
+            self.terminals
+                .release_for_chat(source.id, source.project_id)
+                .await
+                .map_err(|_| unavailable())
+        })
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        caller: &'a Caller,
+        target: &'a SessionRow,
+        message: CliMessage<'a>,
+    ) -> BoxFut<'a, Result<CliReceipt, ObserveError>> {
+        Box::pin(async move {
+            let source = message
+                .attached_origin
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|_| refused())?
+                .unwrap_or(target.id);
+            self.pool
+                .fenced_transaction(None, async |tx| {
+                    let rows = session_rows(
+                        tx,
+                        SessionSelector::SessionIds(&[source, target.id]),
+                        RowLock::ForNoKeyUpdate,
+                    )
+                    .await?;
+                    let allowed = |row: &SessionRow| {
+                        row.project_id == target.project_id && permits(caller, row)
+                    };
+                    if !rows.iter().any(|row| row.id == source && allowed(row))
+                        || !rows.iter().any(|row| {
+                            row.id == target.id
+                                && row.machine_id == target.machine_id
+                                && row.session_type == "terminal"
+                                && allowed(row)
+                        })
+                    {
+                        return Err(refused().into());
+                    }
+                    let id = gobby_agents::messaging::mailbox::queue_web_chat_in(
+                        tx,
+                        source,
+                        target.id,
+                        message.content,
+                    )
+                    .await?;
+                    Ok::<_, ObserveFailure>(CliReceipt {
+                        message_id: id.to_string(),
+                        delivery: CliDelivery::Queued,
+                    })
+                })
+                .await
+                .map_err(ObserveFailure::wire)
+        })
+    }
 }
 
 impl NativeObserve {
@@ -162,13 +236,22 @@ impl NativeObserve {
         {
             return Err(refused());
         }
-        let proof = self
-            .released
-            .lock()
-            .map_err(|_| unavailable())?
-            .remove(&source_id);
+        let proof = {
+            let mut released = self.released.lock().map_err(|_| unavailable())?;
+            if released
+                .get(&source_id)
+                .is_some_and(|proof| &proof.caller == caller)
+            {
+                released.remove(&source_id)
+            } else {
+                None
+            }
+        };
+        let fence = proof
+            .as_ref()
+            .map_or_else(|| self.pool.capture_fence(), |proof| proof.fence.clone());
         let policy = (self.policy)();
-        self.pool.fenced_transaction(None, async |tx| {
+        fence.scope(self.pool.fenced_transaction(None, async |tx| {
             if tx.query_opt("SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR SHARE", &[&project]).await?.is_none() {
                 return Err(refused().into());
             }
@@ -229,8 +312,23 @@ impl NativeObserve {
             let target = rows.iter().find(|row| row.id == destination_id)
                 .filter(|row| eligible_destination(row, caller, project, self.machine_id, in_place))
                 .ok_or_else(refused)?;
-            if in_place && !proof.as_ref().is_some_and(|proof| proof.matches_owner(current)) {
-                return Err(refused().into());
+            if in_place {
+                // A bind takes the source lock before the terminal lock and must
+                // recheck the new session type before attaching after conversion.
+                if tx.query_opt(
+                    "SELECT id FROM terminals WHERE session_id = $1
+                       AND state IN ('pending', 'live', 'orphaned') LIMIT 1",
+                    &[&source_id],
+                ).await?.is_some() {
+                    return Err(refused().into());
+                }
+                let proof = proof.as_ref().filter(|proof| proof.matches_owner(current))
+                    .ok_or_else(refused)?;
+                if !crate::session_terminals::verify_chat_release(
+                    tx, &proof.terminal, current.id, current.project_id, current.machine_id,
+                ).await.map_err(|_| unavailable())? {
+                    return Err(refused().into());
+                }
             }
             let resume_candidate = in_place && current.source == provider
                 && !current.external_id.trim().is_empty()
@@ -278,7 +376,7 @@ impl NativeObserve {
                 resume_notice,
                 injected_context: if resumed { None } else { fallback(current, request.fallback_context) },
             })
-        }).await.map_err(ObserveFailure::wire)
+        })).await.map_err(ObserveFailure::wire)
     }
 }
 
@@ -336,6 +434,9 @@ impl From<TransactionError> for ObserveFailure {
 }
 
 struct ReleasedTerminal {
+    caller: Caller,
+    fence: FenceCapture,
+    terminal: Terminal,
     machine: Uuid,
     project: Uuid,
     provider: String,
@@ -354,7 +455,12 @@ impl Drop for AttachmentCancellation {
 }
 
 impl ReleasedTerminal {
-    async fn from_released_row(row: &SessionRow) -> Self {
+    async fn from_released_row(
+        row: &SessionRow,
+        caller: Caller,
+        fence: FenceCapture,
+        terminal: Terminal,
+    ) -> Self {
         let transcript_available = match &row.transcript_path {
             Some(path) => tokio::fs::metadata(path)
                 .await
@@ -362,6 +468,9 @@ impl ReleasedTerminal {
             None => true,
         };
         Self {
+            caller,
+            fence,
+            terminal,
             machine: row.machine_id,
             project: row.project_id,
             provider: row.source.clone(),
@@ -635,20 +744,30 @@ impl ObserveHost for NativeObserve {
             if row.session_type != "terminal" || row.machine_id != self.machine_id {
                 return Err(refused());
             }
-            self.released
-                .lock()
-                .map_err(|_| unavailable())?
-                .remove(&row.id);
+            {
+                let mut released = self.released.lock().map_err(|_| unavailable())?;
+                if released
+                    .get(&row.id)
+                    .is_some_and(|proof| &proof.caller == caller)
+                {
+                    released.remove(&row.id);
+                }
+            }
             if let Some(reason) = reason {
                 return Err(resume_blocked(reason));
             }
-            if !self.terminal.release(&row).await? {
+            let fence = self.pool.capture_fence();
+            if !fence.is_current_for(&self.pool) {
+                return Err(unavailable());
+            }
+            let Some(terminal) = fence.clone().scope(self.terminal.release(&row)).await? else {
                 return Err(ObserveError {
                     code: "ERROR",
                     message: "Failed to release source session".into(),
                 });
-            }
-            let proof = ReleasedTerminal::from_released_row(&row).await;
+            };
+            let proof =
+                ReleasedTerminal::from_released_row(&row, caller.clone(), fence, terminal).await;
             self.released
                 .lock()
                 .map_err(|_| unavailable())?
