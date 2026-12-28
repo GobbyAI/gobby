@@ -224,12 +224,14 @@ fn process_alive(pid: u32) -> Result<bool> {
 
 fn runtime_teardown_during_reference_transaction(phase: &str) -> Result<()> {
     with_database_url(async |client, url| {
-        let world = World::new(client, &url).await?;
+        let world = World::new(client, &url, CheckoutExpiryOwner::Native).await?;
         let sha = world.candidate("lane", &[("docs/lane.md", "x\n")], &world.base)?;
         let task = world.task(&[&sha]).await?;
         let barrier = RefBarrier::install(&world, phase)?;
         let old_pool = Arc::new(pool(&url)?.with_fence(WriteFence::new(LEASE, 1)));
         let services = LandCandidateServices {
+            config: tokio::sync::watch::channel(gobby_core::family::ConfigEpoch::unpublished()).1,
+            checkout_expiry_owner: CheckoutExpiryOwner::Native,
             git: Arc::new(DaemonGit::with_environment([
                 ("PATH", "/usr/bin:/bin"),
                 ("HOME", world.temp.0.to_str().context("UTF-8")?),

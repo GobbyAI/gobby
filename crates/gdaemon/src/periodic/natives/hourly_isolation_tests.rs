@@ -1069,7 +1069,9 @@ async fn hourly_expiry_keeps_a_clone_with_a_live_process_in_its_descendant() -> 
         force_delete_branch: false,
         merged_into: None,
         surface: LocalRemovalSurface::HourlyExpiry,
-        recovery: None,
+        leaving_session: None,
+        #[cfg(unix)]
+        admission: None,
     };
     // The periodic slot only counts clones today. Exercise the deletion effect directly.
     fixture.run(EXPIRED_CLONES).await?;

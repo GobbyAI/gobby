@@ -26,7 +26,6 @@ use gobby_ingress::adapters::capabilities::is_tool_decision;
 use gobby_ingress::adapters::claude::is_post_tool;
 use gobby_ingress::adapters::{AdapterKind, select};
 use gobby_ingress::encodes_denial;
-use gobby_ingress::envelope::Envelope;
 use gobby_ingress::handlers::agent::messages::PendingMessageReservations;
 use gobby_ingress::pipeline::ordering::HookManager;
 use gobby_ingress::pipeline::receipt::{

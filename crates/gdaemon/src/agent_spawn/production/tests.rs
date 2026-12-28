@@ -84,6 +84,7 @@ async fn exercise_spawn_base(url: &str) -> Result<()> {
         provider: "claude".to_owned(),
         model: None,
         prompt: "Synthetic".to_owned(),
+        prompt_transport: None,
         provider_args: Vec::new(),
         reasoning_effort: None,
         sandbox: Sandbox {

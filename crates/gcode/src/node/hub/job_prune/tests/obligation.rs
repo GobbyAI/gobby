@@ -331,7 +331,6 @@ fn a_deleted_project_is_found_through_another_machines_unconfirmed_delete() {
 #[test]
 fn a_deleted_project_settles_only_obligations_it_observed_while_deleted() {
     let graph = gobby_test_support::falkor_store::isolated_falkor()
-        .expect("isolated graph store")
         .expect("deleted project cleanup requires the isolated graph store");
     for (write_later, reinstate) in [(false, false), (true, false), (false, true)] {
         let run = run_database();
@@ -733,7 +732,6 @@ fn scheduled_prune_keeps_points_without_the_target_project_label() {
 #[test]
 fn operator_prune_clears_legacy_vectors_for_deleted_or_missing_checkouts() {
     let graph = gobby_test_support::falkor_store::isolated_falkor()
-        .expect("isolated graph store")
         .expect("operator cleanup requires the isolated graph store");
     for deleted in [false, true] {
         let run = run_database();

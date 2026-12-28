@@ -448,7 +448,7 @@ async fn remove_with_services(
                     )
                     .await?;
                 }
-                let expiry = if matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
+                let expired_only = if matches!(cleanup, Some(Cleanup::ExpiredWorktree(_))) {
                     format!(" AND w.cleanup_after < now() AND {CLEANUP_TASK_CLOSED}")
                 } else {
                     String::new()
@@ -462,7 +462,7 @@ async fn remove_with_services(
                          FROM {table} w JOIN machines m ON m.id=w.machine_id
                          LEFT JOIN project_checkouts pc
                            ON pc.project_id=w.project_id AND pc.machine_id=w.machine_id
-                         WHERE w.id=$1{expiry} FOR UPDATE OF w"
+                         WHERE w.id=$1{expired_only} FOR UPDATE OF w"
                         ),
                         &[&id],
                     )

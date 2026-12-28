@@ -129,6 +129,7 @@ fn prompt_test_attempt(identity: crate::hub_launch::composition::LaunchIdentity)
         actor: identity.parent_session_id,
         identity,
         claimed_task: None,
+        docs_task: false,
         seat: admission::Seat::Fresh,
         placement: None,
     }
