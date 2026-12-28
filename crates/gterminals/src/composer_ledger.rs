@@ -207,29 +207,33 @@ impl ComposerLedger {
             .map_or(ComposerRead::Blocked(BlockReason::Untracked), Entry::read)
     }
 
-    /// Withhold proof for delivery until the current host subscription has caught up.
+    /// Read for delivery, withholding proof when the ledger cannot admit writes.
     pub fn read_for_delivery(&self, terminal_id: &str) -> ComposerRead {
-        #[cfg(unix)]
-        if self
-            .delivery_owner
-            .as_ref()
-            .is_some_and(|open| !open.load(Ordering::Acquire))
-        {
-            return ComposerRead::Blocked(BlockReason::Gap);
-        }
-        if matches!(self.subscription, Subscription::Live) {
+        if self.delivery_ready() {
             self.read(terminal_id)
         } else {
             ComposerRead::Blocked(BlockReason::Gap)
         }
     }
 
-    /// Read a known composer once the host input subscription is reconciled.
+    /// Read a known composer without mistaking a ledger-wide gap for a pane's gap.
     pub fn tracked_read_for_delivery(&self, terminal_id: &str) -> Option<ComposerRead> {
-        if !matches!(self.subscription, Subscription::Live) {
+        if !self.delivery_ready() {
             return None;
         }
         self.terminals.get(terminal_id).map(Entry::read)
+    }
+
+    fn delivery_ready(&self) -> bool {
+        #[cfg(unix)]
+        if self
+            .delivery_owner
+            .as_ref()
+            .is_some_and(|open| !open.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        !self.unreadable_snapshot && matches!(self.subscription, Subscription::Live)
     }
 
     /// Compare this before each clear step and settlement. Daemon erase steps
@@ -796,4 +800,44 @@ impl Entry {
 fn next(seq: &mut u64) -> u64 {
     *seq += 1;
     *seq
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracked_delivery_refuses_unreadable_snapshot_with_pane_gap() {
+        let mut ledger = ComposerLedger::unreadable();
+        ledger.record_spawn("pane", "epoch");
+        ledger.block("pane", BlockReason::Gap);
+
+        assert_eq!(
+            ledger.read_for_delivery("pane"),
+            ComposerRead::Blocked(BlockReason::Gap)
+        );
+        assert_eq!(ledger.tracked_read_for_delivery("pane"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_delivery_refuses_closed_owner_with_pane_gap() {
+        let mut ledger = ComposerLedger::default();
+        ledger.record_spawn("pane", "epoch");
+        ledger.block("pane", BlockReason::Gap);
+        let owner = Arc::new(AtomicBool::new(true));
+        ledger.delivery_owner = Some(Arc::clone(&owner));
+
+        assert_eq!(
+            ledger.tracked_read_for_delivery("pane"),
+            Some(ComposerRead::Blocked(BlockReason::Gap))
+        );
+        owner.store(false, Ordering::Release);
+
+        assert_eq!(
+            ledger.read_for_delivery("pane"),
+            ComposerRead::Blocked(BlockReason::Gap)
+        );
+        assert_eq!(ledger.tracked_read_for_delivery("pane"), None);
+    }
 }
