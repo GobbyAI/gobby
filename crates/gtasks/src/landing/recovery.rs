@@ -47,14 +47,22 @@ fn unknown(landed: &Landed<'_>) -> Map<String, Value> {
     .collect()
 }
 
-pub(super) async fn recover(landed: &Landed<'_>, sha: &str) -> Map<String, Value> {
+pub(super) struct Recovery {
+    pub(super) facts: Map<String, Value>,
+    pub(super) index_range: Option<(String, String)>,
+}
+
+pub(super) async fn recover(landed: &Landed<'_>, sha: &str) -> Recovery {
     match read(landed, sha).await {
-        Ok(Some(facts)) => facts,
-        Ok(None) | Err(_) => unknown(landed),
+        Ok(Some(recovery)) => recovery,
+        Ok(None) | Err(_) => Recovery {
+            facts: unknown(landed),
+            index_range: None,
+        },
     }
 }
 
-async fn read(landed: &Landed<'_>, sha: &str) -> Result<Option<Map<String, Value>>, GitError> {
+async fn read(landed: &Landed<'_>, sha: &str) -> Result<Option<Recovery>, GitError> {
     let Landed { git, main, tip, .. } = *landed;
     if git.text(main, &["rev-parse", "--show-ref-format"]).await? != "files" {
         return Ok(None);
@@ -105,7 +113,10 @@ async fn read(landed: &Landed<'_>, sha: &str) -> Result<Option<Map<String, Value
             let merged = git.merge_tree(main, old, sha).await?;
             let paths = git.candidate_paths(main, old, sha, merged.tree()).await?;
             set("activation_class", classify(&paths));
-            return Ok(Some(facts));
+            return Ok(Some(Recovery {
+                facts,
+                index_range: None,
+            }));
         }
         set(
             "activation_class",
@@ -120,7 +131,10 @@ async fn read(landed: &Landed<'_>, sha: &str) -> Result<Option<Map<String, Value
             if !version_transform(&git.0, main, [sha, old, &source, new]).await {
                 let mut facts = unknown(landed);
                 facts.insert("version_bump_commit".to_owned(), json!(new));
-                return Ok(Some(facts));
+                return Ok(Some(Recovery {
+                    facts,
+                    index_range: None,
+                }));
             }
             set("reviewed_sha", sha);
             set("version_source_commit", &source);
@@ -129,7 +143,10 @@ async fn read(landed: &Landed<'_>, sha: &str) -> Result<Option<Map<String, Value
                 set("merge_commit", &source);
             }
         }
-        return Ok(Some(facts));
+        return Ok(Some(Recovery {
+            facts,
+            index_range: Some((old.to_owned(), new.to_owned())),
+        }));
     }
     Ok(None)
 }

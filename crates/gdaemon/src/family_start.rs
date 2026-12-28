@@ -49,6 +49,15 @@ pub struct PoolState {
 /// activation. The phase shares it across every deactivate it calls.
 pub const FAMILY_STOP_BUDGET: Duration = Duration::from_secs(5);
 
+struct StartConfigChannel(Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch>);
+
+/// Give the tool registry a receiver before family preparation publishes its first epoch.
+pub(crate) fn install_config_channel(extensions: &mut Extensions) -> watch::Receiver<ConfigEpoch> {
+    let (publisher, config) = config_channel(ConfigEpoch::unpublished());
+    extensions.insert(StartConfigChannel(publisher, config.clone()));
+    config
+}
+
 /// The family name of a start failure that the pool budget caused.
 const DATABASE_POOL: &str = "database_pool";
 
@@ -121,7 +130,10 @@ async fn prepare_from(
     let metrics_started = gobby_obs::MetricsStarted(std::time::Instant::now());
     let pool = fold_outcome(outcome)?;
     let mut start_warnings = Vec::new();
-    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let (config_publisher, config) = inputs.extensions.get::<StartConfigChannel>().map_or_else(
+        || config_channel(ConfigEpoch::unpublished()),
+        |channel| (Arc::clone(&channel.0), channel.1.clone()),
+    );
     let source = Arc::clone(&inputs.epoch_source);
     let config_read = match config_publisher.reload(|| source.read()).await {
         Ok(_) => true,
@@ -178,9 +190,13 @@ async fn prepare_from(
             ),
         }
     }
-    if let Some(hooks) = activation
-        .iter()
-        .find(|entry| entry.family.name() == HOOKS_FAMILY)
+    if parts
+        .extensions
+        .get::<gobby_tasks::closure::ClosureEvaluatorPort>()
+        .is_none()
+        && let Some(hooks) = activation
+            .iter()
+            .find(|entry| entry.family.name() == HOOKS_FAMILY)
     {
         crate::closure_evaluator::install(&mut parts.extensions, hooks.backend);
     }
@@ -191,6 +207,7 @@ async fn prepare_from(
     if let Some(preview) = ctx.extension::<crate::agent_tools::PreviewCapabilities>() {
         preview.bind(ctx.extension());
     }
+    crate::task_candidates::bind_task_candidates(&ctx);
     #[cfg(unix)]
     bind_terminal_transcripts(&ctx);
     #[cfg(not(unix))]
