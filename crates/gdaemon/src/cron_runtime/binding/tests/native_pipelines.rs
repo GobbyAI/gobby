@@ -24,8 +24,8 @@ use tokio::time::{interval, timeout};
 use uuid::Uuid;
 
 use super::{
-    CronBinding, MAX_DOMAIN_OP_REQUEST_BYTES, cron_fixture, machine, read_frame, recovered_lease,
-    worker_binding, worker_link,
+    CronBinding, CronLease, CronSettings, MAX_DOMAIN_OP_REQUEST_BYTES, cron_fixture, machine,
+    read_frame, recovered_lease, worker_binding, worker_link,
 };
 use executor_support::{CHILD, Delivery, Loader, Log, SYSTEM, pipeline, renderer};
 
@@ -171,6 +171,29 @@ fn recorded(id: &str) -> Result<Value> {
         .with_context(|| format!("missing Python cron recording {id}"))
 }
 
+async fn tick_at_catalog_time(
+    lease: &Arc<CronLease>,
+    settings: &Arc<CronSettings>,
+) -> Result<usize> {
+    let mut runtime = lease.runtime.lock().await;
+    lease.require_worker_proof()?;
+    let claims = runtime
+        .tick(
+            &lease.binding.pool,
+            &settings.scheduler,
+            cron_fixture::fixed_now(),
+        )
+        .await?;
+    let count = claims.len();
+    for claim in claims {
+        ensure!(
+            lease.track(&mut runtime, claim, Arc::clone(settings))?,
+            "could not track the claimed catalog occurrence"
+        );
+    }
+    Ok(count)
+}
+
 async fn exercise(id: &str, behavior: Behavior, child_status: Option<&str>) -> Result<()> {
     let oracle = recorded(id)?;
     let expected = &oracle["expect"]["result"]["outcome"]["run"];
@@ -264,7 +287,7 @@ async fn exercise(id: &str, behavior: Behavior, child_status: Option<&str>) -> R
         .with_authority(state)
         .with_native_pipeline_control(Arc::clone(&control));
     let (lease, settings) = recovered_lease(machine_id, binding).await?;
-    lease.tick(settings).await?;
+    assert_eq!(tick_at_catalog_time(&lease, &settings).await?, 1);
 
     let outcome = tokio::select! {
         biased;
@@ -354,7 +377,7 @@ async fn exercise(id: &str, behavior: Behavior, child_status: Option<&str>) -> R
         let binding =
             worker_binding(&fixture, worker).with_native_pipeline_control(Arc::clone(&control));
         let (successor, settings) = recovered_lease(machine_id, binding).await?;
-        successor.tick(settings).await?;
+        assert_eq!(tick_at_catalog_time(&successor, &settings).await?, 0);
         successor.stop(BOUND).await;
         let linked = Runs::get(db, project, Uuid::parse_str(&outcome.id)?)
             .await?
