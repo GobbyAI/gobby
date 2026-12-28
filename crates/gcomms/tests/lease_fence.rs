@@ -29,6 +29,7 @@ const MACHINE: Uuid = Uuid::from_u128(0x7c1d2e3f_0000_4000_8000_0000000000c2);
 struct Planted {
     session: Uuid,
     channel: Uuid,
+    telegram_channel: Uuid,
     /// An identity with no linked session.
     identity: Uuid,
     /// A pending inbound operator row.
@@ -49,9 +50,20 @@ async fn plant(hub: &Fixture) -> Result<Planted> {
         .iter()
         .find(|row| row["session_id"].is_string())
         .context("a captured row with a session")?;
+    let telegram_channel = hub
+        .client
+        .query_one(
+            "SELECT id FROM comms_channels \
+             WHERE name = 'corpus-telegram' AND channel_type = 'telegram' AND enabled",
+            &[],
+        )
+        .await
+        .context("the enabled Telegram fixture channel")?
+        .try_get("id")?;
     let planted = Planted {
         session: serde_json::from_value(seeded["session_id"].clone())?,
         channel: serde_json::from_value(seeded["channel_id"].clone())?,
+        telegram_channel,
         identity: Uuid::new_v4(),
         pending: Uuid::new_v4(),
         pending_answer: Uuid::new_v4(),
@@ -309,15 +321,16 @@ async fn an_identity_is_linked_only_under_the_lease() -> Result<()> {
 #[tokio::test]
 async fn a_telegram_target_is_set_only_under_the_lease() -> Result<()> {
     writes_only_under_the_lease(async |pool, planted| {
-        store::set_telegram_agent_target(
+        let targets = store::set_telegram_agent_target(
             pool,
-            planted.channel,
+            planted.telegram_channel,
             "dm:42",
             Some(planted.session),
             &[planted.session],
         )
-        .await
-        .map(drop)
+        .await?;
+        assert_eq!(targets["dm:42"], json!(planted.session));
+        Ok(())
     })
     .await
 }
@@ -325,9 +338,20 @@ async fn a_telegram_target_is_set_only_under_the_lease() -> Result<()> {
 #[tokio::test]
 async fn a_telegram_target_is_cleared_only_under_the_lease() -> Result<()> {
     writes_only_under_the_lease(async |pool, planted| {
-        store::set_telegram_agent_target(pool, planted.channel, "dm:42", None, &[planted.session])
-            .await
-            .map(drop)
+        let targets = store::set_telegram_agent_target(
+            pool,
+            planted.telegram_channel,
+            "dm:42",
+            None,
+            &[planted.session],
+        )
+        .await?;
+        assert!(
+            targets
+                .as_object()
+                .is_some_and(|map| !map.contains_key("dm:42"))
+        );
+        Ok(())
     })
     .await
 }
