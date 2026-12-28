@@ -1,5 +1,7 @@
 //! Dormant fill of one project's cached external tools into the tool vectors.
 
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::{collections::BTreeMap, sync::Arc};
 
 use gobby_core::{
@@ -51,6 +53,8 @@ pub(in crate::serve) struct ToolEmbeddingFill {
     slot: Arc<EmbeddingServingSlot>,
     config: Arc<ConfigEpochPublisher>,
     credentials: Option<Arc<ActiveCredentials>>,
+    #[cfg(test)]
+    pub(in crate::serve) write_attempts: AtomicUsize,
 }
 
 impl ToolEmbeddingFill {
@@ -65,6 +69,8 @@ impl ToolEmbeddingFill {
             slot,
             config,
             credentials,
+            #[cfg(test)]
+            write_attempts: AtomicUsize::new(0),
         }
     }
 

@@ -34,6 +34,7 @@ struct Services {
     gate: Semaphore,
     started: Notify,
     texts: Mutex<Vec<String>>,
+    /// Writes between their embedding call and the cleanup after their upsert.
     in_flight: AtomicUsize,
     peak: AtomicUsize,
     vectors_down: AtomicBool,
@@ -92,10 +93,7 @@ impl Services {
                 }),
             )
             .route("/collections/{collection}/points", put(write_points))
-            .route(
-                "/collections/{collection}/points/delete",
-                post(|| async { qdrant_ok() }),
-            )
+            .route("/collections/{collection}/points/delete", post(end_write))
             .route(
                 "/collections/{collection}/points/search",
                 post(search_points),
@@ -127,14 +125,23 @@ async fn embeddings(State(services): State<Arc<Services>>, Json(body): Json<Valu
     if services.held.load(Ordering::Relaxed) {
         services.gate.acquire().await.unwrap().forget();
     } else {
-        // Long enough for a second concurrent write to overlap this one.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        overlap().await;
     }
-    services.in_flight.fetch_sub(1, Ordering::Relaxed);
     if text.contains(REFUSED) {
+        services.in_flight.fetch_sub(1, Ordering::Relaxed);
         return StatusCode::BAD_REQUEST.into_response();
     }
     super::embeddings(Json(body)).await.into_response()
+}
+
+/// Long enough for a second concurrent write to overlap this one.
+async fn overlap() {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+async fn end_write(State(services): State<Arc<Services>>) -> Json<Value> {
+    services.in_flight.fetch_sub(1, Ordering::Relaxed);
+    qdrant_ok()
 }
 
 async fn write_points(
@@ -143,6 +150,7 @@ async fn write_points(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     assert_eq!(collection, TOOL_COLLECTION);
+    overlap().await;
     let mut points = services.points.lock().unwrap();
     for point in body["points"].as_array().expect("fixture point batch") {
         points.insert(point["id"].as_str().unwrap().to_owned(), point.clone());
@@ -409,6 +417,7 @@ fn fills_of_several_projects_write_one_tool_at_a_time() {
         }
         assert_eq!(fixture.services.embedding_calls(), 4);
         assert_eq!(fixture.services.peak.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.services.in_flight.load(Ordering::Relaxed), 0);
     });
 }
 
@@ -607,6 +616,7 @@ fn busy_project_fence_counts_the_tool_as_failed_without_a_retry() {
             .expect("a busy project does not end the fill");
         assert_eq!((stats.embedded, stats.skipped, stats.failed), (0, 0, 1));
         assert_eq!(stats.errors.len(), 1);
+        assert_eq!(fixture.fill.write_attempts.load(Ordering::Relaxed), 1);
         assert_eq!(fixture.services.embedding_calls(), 0);
 
         assert_eq!(
