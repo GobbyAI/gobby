@@ -144,7 +144,10 @@ async fn list(
         )
         .await?;
     if reply.status.is_server_error() {
-        return Err(CommandError::connection(status_error(reply.status)));
+        return Err(CommandError {
+            code: 1,
+            message: status_error(reply.status),
+        });
     }
     render(reply.into_json()?, json)
 }
