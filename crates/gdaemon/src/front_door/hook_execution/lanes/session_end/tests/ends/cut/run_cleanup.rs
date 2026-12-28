@@ -11,6 +11,7 @@ use gobby_agents::unhealthy::SweepPass;
 use gobby_core::deployment::terminal_fence_key;
 use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
 use gobby_core::periodic::NativeStop;
+use gobby_core::process_identity::table;
 use gobby_tasks::write::dispatch_mutex::{DispatchLease, acquire_dispatch_lease_in};
 use tokio::sync::watch;
 
@@ -396,8 +397,10 @@ impl Runner {
         Ok(runner)
     }
 
-    fn running(&mut self) -> anyhow::Result<bool> {
-        Ok(self.0.try_wait()?.is_none())
+    /// What the reap itself waits on. The runner stays unreaped until `drop`, so its pid is
+    /// still its own; `try_wait` can lag behind the end the reap already saw.
+    fn running(&self) -> bool {
+        table::is_alive(self.0.id())
     }
 }
 
@@ -415,13 +418,13 @@ fn the_first_pass_reaps_runners_without_an_active_run() -> anyhow::Result<()> {
     run(async |fixture| {
         seed_runs(&fixture).await?;
         let home = &fixture.homes.home;
-        let mut orphan = Runner::spawn(home, ORIGINAL_RUN)?;
-        let mut active = Runner::spawn(home, OTHER_RUN)?;
+        let orphan = Runner::spawn(home, ORIGINAL_RUN)?;
+        let active = Runner::spawn(home, OTHER_RUN)?;
 
         run_step(&fixture, Arc::new(Deliveries::default())).await?;
 
-        assert!(!orphan.running()?, "the orphan is gone");
-        assert!(active.running()?, "an active run's runner stays");
+        assert!(!orphan.running(), "the orphan is gone");
+        assert!(active.running(), "an active run's runner stays");
         Ok(())
     })
 }
@@ -446,7 +449,7 @@ async fn successor_admitted(fixture: &Fixture) -> anyhow::Result<bool> {
 fn a_replaced_deployment_reaps_no_runner() -> anyhow::Result<()> {
     run(async |fixture| {
         seed_runs(&fixture).await?;
-        let mut orphan = Runner::spawn(&fixture.homes.home, ORIGINAL_RUN)?;
+        let orphan = Runner::spawn(&fixture.homes.home, ORIGINAL_RUN)?;
         let extensions = installed(
             handles(Arc::clone(&fixture.pool), &fixture.homes),
             Arc::new(Deliveries::default()),
@@ -458,13 +461,13 @@ fn a_replaced_deployment_reaps_no_runner() -> anyhow::Result<()> {
             .sql("UPDATE deployment_runtime SET fencing_epoch = 2")
             .await?;
         cleanup.reap_orphans(machine_id).await;
-        assert!(orphan.running()?, "a replaced deployment signals nothing");
+        assert!(orphan.running(), "a replaced deployment signals nothing");
 
         fixture
             .sql("UPDATE deployment_runtime SET fencing_epoch = 1")
             .await?;
         cleanup.reap_orphans(machine_id).await;
-        assert!(!orphan.running()?, "the attempt was repeated");
+        assert!(!orphan.running(), "the attempt was repeated");
         Ok(())
     })
 }
@@ -477,7 +480,7 @@ fn a_successor_waits_until_the_reap_has_ended() -> anyhow::Result<()> {
         seed_runs(&fixture).await?;
         let home = &fixture.homes.home;
         let terminated = home.join("terminated");
-        let mut orphan = Runner::ignoring_terminate(home, ORIGINAL_RUN, &terminated).await?;
+        let orphan = Runner::ignoring_terminate(home, ORIGINAL_RUN, &terminated).await?;
         assert!(successor_admitted(&fixture).await?, "nothing holds it yet");
 
         {
@@ -496,7 +499,7 @@ fn a_successor_waits_until_the_reap_has_ended() -> anyhow::Result<()> {
             !successor_admitted(&fixture).await?,
             "a cancelled step leaves the reap its fence"
         );
-        assert!(orphan.running()?, "the reap was still waiting");
+        assert!(orphan.running(), "the reap was still waiting");
 
         tokio::time::timeout(Duration::from_secs(10), async {
             while !successor_admitted(&fixture).await? {
@@ -505,7 +508,7 @@ fn a_successor_waits_until_the_reap_has_ended() -> anyhow::Result<()> {
             anyhow::Ok(())
         })
         .await??;
-        assert!(!orphan.running()?, "the fence outlived the last signal");
+        assert!(!orphan.running(), "the fence outlived the last signal");
         Ok(())
     })
 }
