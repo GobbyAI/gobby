@@ -344,6 +344,14 @@ impl SessionTerminals {
         }
     }
 
+    /// Release the tracked terminal before continuing its session as a chat.
+    pub async fn release_for_chat(&self, session_id: Uuid) -> Result<bool, DomainError> {
+        let Some(terminal_id) = self.find_tracked(session_id).await? else {
+            return Ok(false);
+        };
+        self.terminate_tracked(session_id, terminal_id).await
+    }
+
     /// Tracked termination through the gterm host `home` configures, on the machine its
     /// `machine_id` names. A missing or non-UUID machine id binds no host.
     pub fn for_home(pool: Arc<Pool>, home: &Path) -> Self {
