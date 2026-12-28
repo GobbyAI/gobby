@@ -8,8 +8,8 @@
 
 use super::common;
 
-#[path = "native_ws_transport/message_readers.rs"]
-mod message_readers;
+#[path = "native_ws_transport/message_events.rs"]
+mod message_events;
 #[path = "native_ws_transport/restamping.rs"]
 mod restamping;
 

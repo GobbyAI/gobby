@@ -756,10 +756,10 @@ mod leg_free {
         })
     }
 
-    /// Only a caller who may list messages hears that messages changed, whoever publishes.
+    /// Python selects by subscription only, so every caller it lets in hears the whole event.
     #[tokio::test]
-    async fn leg_free_tells_only_message_readers_that_messages_changed() {
-        let agent = || AgentClaims {
+    async fn leg_free_socket_of_every_caller_hears_message_events() {
+        let agent = Caller::Agent(AgentClaims {
             kind: "session".into(),
             session_id: "fixture-session".into(),
             project_id: "fixture-project".into(),
@@ -768,8 +768,8 @@ mod leg_free {
             managed_execution_id: None,
             iat: 0,
             exp: i64::MAX,
-        };
-        let browser = Caller::Browser {
+        });
+        let login = Caller::Browser {
             user_id: "fixture-user".into(),
         };
         let confined = Caller::BrowserConfined(Confinement {
@@ -779,21 +779,16 @@ mod leg_free {
             run_id: None,
             expires_at: i64::MAX,
         });
-        let internal = Caller::Internal {
-            family: "fixture",
-            on_behalf: Some(Box::new(api_key())),
-        };
-        let changed = json!({"type": "communications_event"});
-        let marker = json!({"type": "config_event"});
-        let mut heard = Vec::new();
+        let event = json!({
+            "type": "communications_event",
+            "event": "comms.message_received",
+            "message": {"content": "synthetic text"},
+        });
         for (name, caller) in [
             ("api key", api_key()),
-            ("break-glass", Caller::BreakGlass),
-            ("login", browser),
-            ("agent", Caller::Agent(agent())),
-            ("agent renewal", Caller::AgentRenewal(agent())),
+            ("login", login),
+            ("agent", agent),
             ("confined browser", confined),
-            ("internal", internal),
         ] {
             let broker = BroadcastBroker::default();
             let native = NativeWs::new(
@@ -816,43 +811,17 @@ mod leg_free {
                 // A confined socket hears only what the server subscribes it to.
                 broker.add_subscriptions(
                     ConnectionId::new(1),
-                    [&changed, &marker]
-                        .map(|event| {
-                            let kind = event["type"].as_str().expect("event type");
-                            format!("{kind}:type={kind}")
-                        })
-                        .to_vec(),
+                    vec!["communications_event:type=communications_event".into()],
                 );
             }
-            for event in [&changed, &marker] {
-                let batch = Batch::new(vec![event.to_string()]).expect("bounded batch");
-                broker.publish(event, &batch);
-            }
-            let first = read_json(&mut client).await;
-            if first == changed {
-                assert_eq!(read_json(&mut client).await, marker, "{name}");
-            } else {
-                assert_eq!(first, marker, "{name}");
-            }
-            heard.push((name, first == changed));
+            let batch = Batch::new(vec![event.to_string()]).expect("bounded batch");
+            broker.publish(&event, &batch);
+            assert_eq!(read_json(&mut client).await, event, "{name}");
         }
-        assert_eq!(
-            heard,
-            [
-                ("api key", true),
-                ("break-glass", true),
-                ("login", true),
-                ("agent", false),
-                ("agent renewal", false),
-                ("confined browser", false),
-                ("internal", false),
-            ]
-        );
     }
 
-    /// The right to read messages does not subscribe a socket.
     #[tokio::test]
-    async fn leg_free_reader_without_a_subscription_hears_nothing() {
+    async fn leg_free_message_events_need_a_subscription() {
         let broker = BroadcastBroker::default();
         let native = NativeWs::new(
             broker.clone(),

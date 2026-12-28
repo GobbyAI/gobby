@@ -76,8 +76,8 @@ impl OutboundEvents for NoEvents {
     }
 }
 
-/// Tells the browser that messages changed. The frame carries no message data; a client
-/// reads the messages again through the authorized routes.
+/// Publishes Python's `communications_event`, the whole message included, to every
+/// subscribed socket.
 pub struct BrowserEvents {
     publisher: Option<Arc<dyn FramePublisher>>,
 }
@@ -87,8 +87,8 @@ impl BrowserEvents {
         Self { publisher }
     }
 
-    /// Publishes the fixed frame. Without a publisher nobody listens.
-    pub fn changed(&self) -> Result<(), PublishRefused> {
+    /// Without a publisher nobody listens.
+    pub fn message_received(&self, _: &CommsMessage) -> Result<(), PublishRefused> {
         let _ = &self.publisher;
         Ok(())
     }

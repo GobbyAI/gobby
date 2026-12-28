@@ -1,4 +1,4 @@
-//! Who hears that messages changed, on sockets that Python's worker serves too.
+//! Who hears communications events, on sockets that Python's worker serves too.
 
 use std::sync::Arc;
 
@@ -34,24 +34,25 @@ fn confined() -> Caller {
     })
 }
 
-/// Only a verified caller who may list messages hears it. Python's view of the socket can
-/// take that away and never grants it.
+/// Python selects by subscription only, so every caller it lets in hears the whole event.
 #[tokio::test]
-async fn a_worker_socket_tells_only_message_readers_that_messages_changed() {
+async fn a_worker_socket_of_every_caller_hears_message_events() {
     let login = Caller::Browser {
         user_id: "transport-user".into(),
     };
-    let changed = json!({"type": "communications_event"});
-    let marker = json!({"type": "config_event"});
-    let mut heard = Vec::new();
-    for (name, caller, python_confined) in [
-        ("api key", Some(caller()), false),
-        ("login", Some(login), false),
-        ("agent", Some(agent()), false),
-        ("confined browser", Some(confined()), true),
-        ("api key that Python confines", Some(caller()), true),
-        ("no caller", None, false),
+    let event = json!({
+        "type": "communications_event",
+        "event": "comms.message_received",
+        "message": {"content": "synthetic text"},
+    });
+    for (name, caller) in [
+        ("api key", Some(caller())),
+        ("login", Some(login)),
+        ("agent", Some(agent())),
+        ("confined browser", Some(confined())),
+        ("no caller", None),
     ] {
+        let python_confined = matches!(caller, Some(Caller::BrowserConfined(_)));
         let mut h = Harness::start().await;
         let generation = h.bind().await;
         let registry = Arc::new(WsRegistry::default());
@@ -67,36 +68,12 @@ async fn a_worker_socket_tells_only_message_readers_that_messages_changed() {
         wait_connections(&h.broker, 1).await;
         if python_confined {
             // A confined socket hears only what the server subscribes it to.
-            let events = [
-                "communications_event:type=communications_event",
-                "config_event:type=config_event",
-            ];
+            let events = ["communications_event:type=communications_event"];
             h.publish(json!([subscribe_op(leg.id(), &events)])).await;
         }
-        let publisher = BroadcastBrokerPublisher::new(h.broker.clone());
-        for event in [&changed, &marker] {
-            publisher
-                .publish_frames(event, vec![event.to_string()])
-                .expect("bounded frame");
-        }
-        let first = public.text(name).await;
-        let reads = first == changed.to_string();
-        if reads {
-            assert_eq!(public.text(name).await, marker.to_string(), "{name}");
-        } else {
-            assert_eq!(first, marker.to_string(), "{name}");
-        }
-        heard.push((name, reads));
+        BroadcastBrokerPublisher::new(h.broker.clone())
+            .publish_frames(&event, vec![event.to_string()])
+            .expect("bounded frame");
+        assert_eq!(public.text(name).await, event.to_string(), "{name}");
     }
-    assert_eq!(
-        heard,
-        [
-            ("api key", true),
-            ("login", true),
-            ("agent", false),
-            ("confined browser", false),
-            ("api key that Python confines", false),
-            ("no caller", false),
-        ]
-    );
 }
