@@ -578,7 +578,9 @@ fn liveness_terminal_settlement_locks_run_owned_terminal_before_session() -> Res
                 .send(())
                 .map_err(|()| anyhow::anyhow!("terminal settlement stopped before the lock"))?;
             tokio::time::timeout(Duration::from_secs(5), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(10));
                 loop {
+                    poll.tick().await;
                     let waiting: bool = tx
                         .query_one(
                             "SELECT EXISTS (SELECT 1 FROM pg_locks
@@ -590,7 +592,6 @@ fn liveness_terminal_settlement_locks_run_owned_terminal_before_session() -> Res
                     if waiting {
                         return Ok::<_, TransactionError>(());
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await??;
