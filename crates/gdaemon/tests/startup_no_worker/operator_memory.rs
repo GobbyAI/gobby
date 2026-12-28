@@ -204,7 +204,10 @@ fn no_worker_operator_memory_requires_verified_write_authority() -> Result<()> {
     let (browser_status, browser_reply) =
         fixture.call(MEMORY, "create_memory", &browser, &arguments)?;
     assert_eq!(browser_status, 200);
-    assert_eq!(browser_reply["success"], false);
+    assert_eq!(
+        browser_reply["success"], false,
+        "temporary slice 1 refusal until native writes support the ordinary Python login cookie"
+    );
     let (agent_status, agent_reply) = fixture.call(MEMORY, "create_memory", &agent, &arguments)?;
     assert_eq!(agent_status, 200, "{agent_reply}");
     assert_eq!(agent_reply["success"], false);
