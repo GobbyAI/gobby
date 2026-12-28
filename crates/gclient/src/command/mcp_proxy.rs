@@ -131,20 +131,20 @@ Options:
   Execute a tool on an MCP server.
 
 Options:
-  --arg TEXT        Tool argument in key=value format
-  --json-args TEXT  Tool arguments as JSON string
-  --raw             Output raw result without formatting
-  --help            Show this message and exit.
+  -a, --arg TEXT        Tool argument in key=value format
+  -j, --json-args TEXT  Tool arguments as JSON string
+  --raw                 Output raw result without formatting
+  --help                Show this message and exit.
 ",
         switches: &["--raw"],
         values: &[
             ValueOption {
                 long: "--arg",
-                short: None,
+                short: Some("-a"),
             },
             ValueOption {
                 long: "--json-args",
-                short: None,
+                short: Some("-j"),
             },
         ],
         arguments: &["SERVER_NAME", "TOOL_NAME"],

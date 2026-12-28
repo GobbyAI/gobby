@@ -187,13 +187,13 @@ async fn group_option_terminator_preserves_recorded_subcommand_usage() {
 }
 
 #[tokio::test]
-async fn call_tool_matches_recorded_output_with_the_retained_long_option() {
+async fn call_tool_matches_recorded_output_with_the_short_option() {
     let case = "cli_v5b_mcp_proxy_call_tool";
     let golden = CliGolden::load(case).expect("recorded call-tool case");
     let result: Value = serde_json::from_str(&golden_stdout(case)).expect("recorded tool result");
     let checkout = marked(PROJECT);
     let (output, requests) = run_words(
-        &["call-tool", SERVER, "echo", "--arg", "text=cli-v5b"],
+        &["call-tool", SERVER, "echo", "-a", "text=cli-v5b"],
         checkout.path(),
         vec![
             healthy(),
@@ -247,7 +247,7 @@ async fn call_tool_raw_disables_offloading_and_repeated_args_override_json() {
     let (output, requests) = run_words(
         &[
             "call-tool",
-            "--json-args={\"count\":1,\"keep\":null}",
+            "-j{\"count\":1,\"keep\":null}",
             "--arg=count=2",
             "--arg",
             "enabled=true",
@@ -273,6 +273,17 @@ async fn call_tool_raw_disables_offloading_and_repeated_args_override_json() {
             "offload": false, "arguments": {"count": 2, "keep": null, "enabled": true},
         }))
     );
+}
+
+#[tokio::test]
+async fn call_tool_help_lists_the_python_short_options() {
+    let checkout = unmarked();
+    let (output, requests) = run_words(&["call-tool", "--help"], checkout.path(), vec![]).await;
+    assert_eq!(output.exit, 0);
+    assert!(output.stderr.is_empty());
+    assert!(output.stdout.contains("-a, --arg TEXT"));
+    assert!(output.stdout.contains("-j, --json-args TEXT"));
+    assert!(requests.is_empty());
 }
 
 #[tokio::test]
