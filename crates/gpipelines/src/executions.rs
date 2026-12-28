@@ -408,11 +408,10 @@ impl ExecutionStore {
                     "INSERT INTO pipeline_executions (
                             id, pipeline_name, project_id, status, inputs_json,
                             session_id, parent_execution_id, continuation_prompt,
-                            definition_json, launch_scope, started_at
+                            definition_json, launch_scope
                          )
                          VALUES (gen_random_uuid(), $1, $2, $3, $4::text::jsonb,
-                                 $5, $6, $7, $8::text::jsonb, $9,
-                                 CASE WHEN $3 = 'running' THEN statement_timestamp() END)
+                                 $5, $6, $7, $8::text::jsonb, $9)
                          RETURNING *",
                     &[
                         &input.pipeline_name,

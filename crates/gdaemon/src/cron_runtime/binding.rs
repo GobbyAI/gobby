@@ -466,7 +466,8 @@ impl CronLease {
             && let Some(control) = &self.binding.native_pipeline_control
         {
             if self
-                .dispatch_pipeline(control, run_id, &claim, &settings, stop)
+                .authority
+                .scope(self.dispatch_pipeline(control, run_id, &claim, &settings, stop))
                 .await
                 .is_err()
             {
