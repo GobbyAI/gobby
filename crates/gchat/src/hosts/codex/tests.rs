@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use gobby_core::acp::{ChildEnvironment, SandboxPrepare};
 use gobby_core::admission::Caller;
-use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSender};
+use gobby_core::family::websocket::{
+    WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
@@ -268,23 +270,28 @@ struct Output {
     frames: Mutex<Vec<Value>>,
     delivery_at_terminal: Mutex<Vec<usize>>,
     ports: Arc<Ports>,
+    terminal: Notify,
 }
 
 impl WsSender for Output {
     fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
-        Box::pin(async move {
-            if let WsFrame::Text(text) = frame {
-                let value: Value = serde_json::from_str(&text).unwrap();
-                if value["done"] == true || value["type"] == "error" {
-                    self.delivery_at_terminal
-                        .lock()
-                        .unwrap()
-                        .push(*self.ports.acknowledgements.lock().unwrap());
-                }
-                self.frames.lock().unwrap().push(value);
+        // The frame is queued during the call, even if the receipt is dropped.
+        if let WsFrame::Text(text) = frame {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            let terminal = value["done"] == true
+                || matches!(value["type"].as_str(), Some("error" | "chat_error"));
+            if value["done"] == true || value["type"] == "error" {
+                self.delivery_at_terminal
+                    .lock()
+                    .unwrap()
+                    .push(*self.ports.acknowledgements.lock().unwrap());
             }
-            Ok(())
-        })
+            self.frames.lock().unwrap().push(value);
+            if terminal {
+                self.terminal.notify_one();
+            }
+        }
+        Box::pin(async { Ok(()) })
     }
 
     fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
@@ -394,6 +401,7 @@ impl Fixture {
             frames: Mutex::new(Vec::new()),
             delivery_at_terminal: Mutex::new(Vec::new()),
             ports: ports.clone(),
+            terminal: Notify::new(),
         });
         let runtime = ChatRuntime::default()
             .with_turn_host(hosts.clone())
@@ -438,6 +446,60 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[tokio::test]
+async fn codex_receives_the_added_context_once_before_the_prompt() {
+    let fixture = Fixture::new(COMPLETED, None);
+    let connection = WsConnection {
+        id: WsConnectionId::new(1),
+        caller: Caller::BreakGlass,
+        sender: fixture.output.clone(),
+    };
+    let frame = json!({
+        "type": "chat_message", "conversation_id": ID, "request_id": "wire-context",
+        "provider": "codex", "content": "fixture prompt", "inject_context": "wire-only note",
+    });
+    fixture
+        .runtime
+        .handle_turn(&connection, "chat_message", &frame)
+        .await
+        .expect("runtime handles chat messages")
+        .expect("fixture accepts frames");
+    let terminal = tokio::time::timeout(LIMIT, fixture.output.terminal.notified()).await;
+    let wire = fixture.wire();
+    let inputs: Vec<Value> = wire
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|frame| frame["method"] == "turn/start")
+        .map(|frame| frame["params"]["input"].clone())
+        .collect();
+    let frames = fixture.output.frames.lock().unwrap();
+    assert!(
+        terminal.is_ok()
+            && frames
+                .iter()
+                .any(|frame| { frame["request_id"] == "wire-context" && frame["done"] == true }),
+        "terminal: {terminal:?}, frames: {frames:?}, peer inputs: {inputs:?}"
+    );
+    drop(frames);
+    assert_eq!(inputs.len(), 1);
+    let input = inputs[0].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[0]["type"], "text");
+    let context = input[0]["text"].as_str().unwrap();
+    assert!(
+        context.ends_with("wire-only note\n</gobby-context>"),
+        "{context:?}"
+    );
+    assert_eq!(context.matches("<gobby-context>").count(), 1, "{context:?}");
+    assert_eq!(
+        context.matches("</gobby-context>").count(),
+        1,
+        "{context:?}"
+    );
+    assert_eq!(context.matches("wire-only note").count(), 1, "{context:?}");
+    assert_eq!(input[1], json!({"type": "text", "text": "fixture prompt"}));
 }
 
 #[tokio::test]

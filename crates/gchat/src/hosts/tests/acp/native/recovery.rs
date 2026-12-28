@@ -1,12 +1,19 @@
+use std::sync::Arc;
+
 use super::{
     Duration, ID, Ordering, Path, ProviderHost, Rig, TURN, Value, assert_internal_chat_error,
     chat_error_text, fixture, fs, json, send_turn, target,
 };
 use crate::acp_lifecycle::LifecycleError;
+use crate::hosts::StopOutcome;
+use crate::hosts::tests::storage;
 use crate::ws_turn::TurnHost;
 use gobby_core::family::websocket::WsClaimPort;
+use gobby_sessions::chat_rows;
+use gobby_sessions::register::{WebChatRegistration, register_web_chat_in};
 use gobby_test_support::full_daemon::pid_alive;
 use tokio::time::timeout;
+use uuid::Uuid;
 
 async fn outcome(rig: &Rig, request_id: &str) -> Vec<Value> {
     let mut frames = Vec::new();
@@ -530,6 +537,131 @@ async fn switch_model_without_resume_or_load_keeps_old_peer() {
     assert!(switched.is_err());
     assert!(next.iter().any(|frame| frame["done"] == true));
     assert_eq!(launches(root).len(), 1);
+    assert_eq!(prompts(root), 2);
+}
+
+#[tokio::test]
+async fn change_effort_without_resume_or_load_keeps_old_peer() -> anyhow::Result<()> {
+    let (_database, pool) = storage::fixture().await?.expect("isolated chat database");
+    let pool = Arc::new(pool);
+    let (workspace, mut rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    let mut identity = target();
+    let project = Uuid::parse_str(&identity.project_id)?;
+    let session = pool
+        .transaction(None, async |tx| {
+            register_web_chat_in(
+                tx,
+                WebChatRegistration {
+                    machine_id: Uuid::parse_str("fa891f34-4c7d-40e9-9257-ba4a0f340dea").unwrap(),
+                    project_id: project,
+                    source: "grok",
+                    model: Some("old"),
+                    is_local: true,
+                    sandbox_policy_hash: "fixture-policy",
+                },
+            )
+            .await
+        })
+        .await?;
+    let read_chat = async || {
+        let row = pool
+            .transaction(None, async |tx| chat_rows::read(tx, session, project).await)
+            .await?
+            .expect("registered Grok web chat");
+        Ok::<_, anyhow::Error>(row)
+    };
+    let registered = read_chat().await?;
+    assert_eq!(registered.source, "grok");
+    assert_eq!(registered.reasoning_effort, None);
+    identity.session_id = session.to_string();
+    *rig.fake.row.lock().unwrap() = Some(identity.clone());
+    rig.runtime = rig.runtime.with_turn_storage(pool.clone(), None);
+    release_turn(root);
+
+    let send_effort = async |request_id: &str, effort: &str| {
+        rig.runtime
+            .handle(
+                &rig.connection,
+                "chat_message",
+                json!({
+                    "type": "chat_message", "conversation_id": ID, "request_id": request_id,
+                    "content": request_id, "provider": "grok", "reasoning_effort": effort,
+                }),
+            )
+            .await
+            .unwrap();
+        outcome(&rig, request_id).await
+    };
+    let first = send_effort(TURN, "high").await;
+    assert!(first.iter().any(|frame| frame["done"] == true), "{first:?}");
+    assert_eq!(read_chat().await?.reasoning_effort.as_deref(), Some("high"));
+    let initial_launches = launches(root);
+    assert_eq!(initial_launches.len(), 1);
+    assert!(initial_launches[0].contains("--reasoning-effort high"));
+
+    let refused = send_effort("effort-change", "low").await;
+    assert!(
+        refused.iter().any(|frame| frame["type"] == "chat_error"),
+        "{refused:?}"
+    );
+    let after_refusal = read_chat().await?.reasoning_effort;
+    let next = send_effort("after-effort-refusal", "high").await;
+    host.stop(&identity).await.unwrap();
+
+    assert_eq!(after_refusal.as_deref(), Some("high"));
+    assert_eq!(
+        launches(root),
+        initial_launches,
+        "effort refusal retired the original peer"
+    );
+    assert!(next.iter().any(|frame| frame["done"] == true), "{next:?}");
+    assert_eq!(prompts(root), 2);
+    assert_eq!(read_chat().await?.reasoning_effort.as_deref(), Some("high"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn change_effort_after_the_acp_peer_is_gone_relaunches_with_history() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    fs::write(root.join("resume-only"), "").unwrap();
+    release_turn(root);
+    send_turn(&rig, TURN).await;
+    let first = outcome(&rig, TURN).await;
+    assert!(first.iter().any(|frame| frame["done"] == true), "{first:?}");
+    assert_eq!(launches(root).len(), 1);
+    assert!(matches!(
+        host.stop(&target()).await.unwrap(),
+        StopOutcome::Stopped
+    ));
+    assert!(matches!(
+        host.stop(&target()).await.unwrap(),
+        StopOutcome::AlreadyGone
+    ));
+    *rig.fake.launch_resume_id.lock().unwrap() = Some("local-acp".into());
+
+    let request = "effort-change-after-stop";
+    rig.runtime
+        .handle(
+            &rig.connection,
+            "chat_message",
+            json!({
+                "type": "chat_message", "conversation_id": ID, "request_id": request,
+                "content": "send once", "provider": "grok", "reasoning_effort": "low",
+            }),
+        )
+        .await
+        .unwrap();
+    let next = outcome(&rig, request).await;
+    host.stop(&target()).await.unwrap();
+    assert!(next.iter().any(|frame| frame["done"] == true), "{next:?}");
+    let starts = launches(root);
+    assert_eq!(starts.len(), 2);
+    assert!(starts[1].contains("--reasoning-effort low"));
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 1);
+    assert_eq!(requests.matches("\"method\":\"session/resume\"").count(), 1);
     assert_eq!(prompts(root), 2);
 }
 
