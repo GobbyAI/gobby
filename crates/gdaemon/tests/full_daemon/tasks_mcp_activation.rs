@@ -211,7 +211,12 @@ fn production_mcp_task_writes_refuse_startup_without_a_machine_binding() {
         })
         .start();
     match started {
-        Err(FullDaemonError::Ready(reason)) => assert!(
+        Err(FullDaemonError::FailedStart {
+            reason,
+            worker_pid: None,
+            teardown: None,
+            ..
+        }) => assert!(
             reason.contains("native task writes require a valid machine ID"),
             "startup must name the missing Tasks write binding"
         ),
