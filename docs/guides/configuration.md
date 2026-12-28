@@ -332,15 +332,15 @@ surfaces the front door claims itself are always `native`, whatever the map says
 The runtime family (`/api/runtime` and `/api/config`, A1) is the first family to
 activate, and every later family repeats these steps with its own names.
 
-- Dormant carrier. `RuntimeFamily` in `crates/gruntime/src/lib.rs` overrides no
-  `default_backend`, so it takes the trait default, `proxy`, and a daemon with no
-  `front_door.routes.runtime` entry proxies every runtime route to Python.
+- Compiled default. The runtime family served through Proxy during development.
+  The activation commit sets its `default_backend` to Native. An isolated home
+  with no `front_door.routes.runtime` entry exercises that default.
 - Harness mode selection. Tests pick the backend in a temporary home only, by
   writing `front_door.routes.runtime` as `proxy`, `compare` or `native` into that
   home's `bootstrap.yaml` and restarting the isolated gdaemon with the same
   binaries. `crates/gdaemon/tests/a1_native_replay.rs` replays every A1 corpus case
-  natively with the backend down, and its `dormant_leg_replays_unchanged` replays
-  every case on the compiled default.
+  natively with the backend down. Its `dormant_leg_replays_unchanged` uses
+  explicit Proxy selection for the recorded HTTP and non-stdio MCP responses.
 - Compare smoke. `tests/e2e/test_runtime_family.py` runs the family in `compare` on
   an isolated daemon, exercises its routes, and passes only when
   `gdaemon compare-report` exits 0 over that window.
@@ -348,6 +348,8 @@ activate, and every later family repeats these steps with its own names.
   Python backend, and checks that the runtime routes still answer while a route no
   family claims returns the typed backend-down 503. With the backend killed, a
   managed challenge, a first handshake and a rotating second handshake still serve.
+  A separate periodic test suspends the admitted Python worker after the first
+  handshake and checks that the native rotation step persists one due successor.
 - Cuts. Each ready family is its own checkpoint (ruling 49 in
   `docs/port/rulings.md`). The port coordinator cuts it once its dormant code has
   landed, its activation dependencies are met and its proof is green. Its activation
@@ -357,9 +359,9 @@ activate, and every later family repeats these steps with its own names.
   the day it is ready. Non-family checkpoint cuts stay under the operator's authority.
   Compare stays an isolated proof: the Compare smoke above, the corpus replay and the
   forward rehearsal still run before the cut.
-- The way back to Proxy. Before a cut, clearing a test home's entry returns the
-  family to its compiled default, Proxy, which is the dormancy proof the E2E
-  asserts. After a cut, a misbehaving family takes a fix forward: a new commit,
+- The way back to Proxy. The E2E switches an isolated home to explicit Proxy,
+  then clears the entry to exercise the compiled Native default with the same
+  binary. After a cut, a misbehaving family takes a fix forward: a new commit,
   which may set the compiled default back to Proxy, ships through the next
   `gobby cutover`. Restoring a retained generation is an unrehearsed recovery that
   runs only on the operator's word.

@@ -544,6 +544,7 @@ def test_managed_handshake_and_rotation_survive_backend_kill(
     assert observed.presented == 200, observed
 
 
+@pytest.mark.timeout(600)
 @pytest.mark.skipif(os.name == "nt", reason="requires observing a stopped worker process")
 def test_periodic_rotation_advances_with_worker_suspended(
     daemon_instance: DaemonInstance, managed: ManagedRun, postgres_db: HubDatabase
@@ -620,7 +621,8 @@ def test_periodic_rotation_advances_with_worker_suspended(
             generations = admin.execute(
                 sql.SQL(
                     "SELECT credential_generation, "
-                    "revoked_at IS NULL AND predecessor_drain_deadline IS NULL AS current "
+                    "revoked_at IS NULL AND revocation_requested_at IS NULL "
+                    "AND predecessor_drain_deadline IS NULL AS current "
                     "FROM {} WHERE managed_execution_id = %s ORDER BY credential_generation"
                 ).format(bindings),
                 (managed.run_id,),

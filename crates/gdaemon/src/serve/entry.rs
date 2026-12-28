@@ -24,11 +24,24 @@ use crate::startup::readiness::ReadinessProbes;
 
 /// The individually reviewed Tasks MCP reads selected by production serve.
 #[cfg(any(unix, windows))]
-static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 2]> =
+static PRODUCTION_NATIVE_TOOLS: std::sync::LazyLock<[ToolKey; 15]> =
     std::sync::LazyLock::new(|| {
         [
+            ToolKey::new("gobby-hub", "list_cross_project_tasks"),
+            ToolKey::new("gobby-tasks-ops", "find_file_overlaps"),
+            ToolKey::new("gobby-tasks-ops", "get_affected_files"),
+            ToolKey::new("gobby-tasks-ops", "get_artifacts"),
+            ToolKey::new("gobby-tasks", "check_dependency_cycles"),
+            ToolKey::new("gobby-tasks", "get_dependency_tree"),
+            ToolKey::new("gobby-tasks", "get_session_tasks"),
             ToolKey::new("gobby-tasks", "get_task"),
+            ToolKey::new("gobby-tasks", "get_task_diff"),
+            ToolKey::new("gobby-tasks", "get_task_sessions"),
+            ToolKey::new("gobby-tasks", "list_blocked_tasks"),
+            ToolKey::new("gobby-tasks", "list_ready_tasks"),
             ToolKey::new("gobby-tasks", "list_tasks"),
+            ToolKey::new("gobby-tasks", "search_tasks"),
+            ToolKey::new("gobby-tasks", "suggest_next_task"),
         ]
     });
 

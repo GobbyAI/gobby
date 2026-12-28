@@ -3350,6 +3350,12 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:CP-TEMPLATE-CLOSE-CUT -->
+- Native exact `PATCH /api/config/values` admits ordinary agent writes only when installed
+  `config_patch_authorization` rules permit the session. Proxy and Compare return 401 for
+  agent writes. All three modes refuse agent endpoint address writes and leave the config
+  revision unchanged.
+- Before serving agents without a Python worker, admit `agent-monitor` natively without a
+  worker row (#27503/#27504) so the periodic sweep can renew managed logins.
 <!-- gport:end debt:CP-TEMPLATE-CLOSE-CUT -->
 
 ### TERM-1: Terminal family: WS, inventory, viewports and operator input
