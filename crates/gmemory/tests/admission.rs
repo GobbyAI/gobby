@@ -445,15 +445,10 @@ async fn managed_browser_stats_keep_the_vector_count() {
     )
     .await;
     assert_eq!(operator.0, StatusCode::OK);
-    assert!(
-        operator.1.get("vector_count").is_some(),
-        "the fixture configures a vector store: {}",
-        operator.1
-    );
-    assert_eq!(
-        read(family, "/api/memories/stats", Some(managed_browser())).await,
-        operator
-    );
+    assert_eq!(operator.1["vector_count"], 7);
+    let browser = read(family, "/api/memories/stats", Some(managed_browser())).await;
+    assert_eq!(browser.1["vector_count"], 7);
+    assert_eq!(browser, operator);
 }
 
 // Malformed record queries (memory-family, #26005 orders 5208/5209). Python's FastAPI answers a
