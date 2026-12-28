@@ -1,4 +1,4 @@
-//! Dormant operator mcp-proxy read verbs, as `gobby mcp-proxy` prints them
+//! Dormant operator mcp-proxy verbs, as `gobby mcp-proxy` prints them
 //! (`src/gobby/cli/mcp_proxy.py` and `src/gobby/cli/mcp_proxy_templates.py`).
 
 use std::fmt::Write as _;
@@ -13,6 +13,8 @@ use super::operator::{
     escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply,
 };
 use super::CommandError;
+
+mod call;
 
 #[cfg(test)]
 #[path = "../../tests/mcp_proxy_verb.rs"]
@@ -52,6 +54,7 @@ enum Kind {
     ListServers,
     ListTools,
     GetSchema,
+    CallTool,
     Status,
     ListTemplates,
     ShowTemplate,
@@ -65,8 +68,8 @@ struct Verb {
     /// The help text after the usage line.
     help: &'static str,
     switches: &'static [&'static str],
-    /// Whether `--server` (and `-s`) takes a value.
-    server: bool,
+    /// Options that take a value.
+    values: &'static [ValueOption],
     arguments: &'static [&'static str],
 }
 
@@ -83,7 +86,7 @@ Options:
   --help  Show this message and exit.
 ",
         switches: &["--json"],
-        server: false,
+        values: &[],
         arguments: &[],
     },
     Verb {
@@ -99,7 +102,10 @@ Options:
   --help             Show this message and exit.
 ",
         switches: &["--json"],
-        server: true,
+        values: &[ValueOption {
+            long: "--server",
+            short: Some("-s"),
+        }],
         arguments: &[],
     },
     // Python's help adds an examples paragraph that names third-party servers.
@@ -114,7 +120,33 @@ Options:
   --help  Show this message and exit.
 ",
         switches: &[],
-        server: false,
+        values: &[],
+        arguments: &["SERVER_NAME", "TOOL_NAME"],
+    },
+    Verb {
+        name: "call-tool",
+        kind: Kind::CallTool,
+        synopsis: "[OPTIONS] SERVER_NAME TOOL_NAME",
+        help: "
+  Execute a tool on an MCP server.
+
+Options:
+  --arg TEXT        Tool argument in key=value format
+  --json-args TEXT  Tool arguments as JSON string
+  --raw             Output raw result without formatting
+  --help            Show this message and exit.
+",
+        switches: &["--raw"],
+        values: &[
+            ValueOption {
+                long: "--arg",
+                short: None,
+            },
+            ValueOption {
+                long: "--json-args",
+                short: None,
+            },
+        ],
         arguments: &["SERVER_NAME", "TOOL_NAME"],
     },
     Verb {
@@ -129,7 +161,7 @@ Options:
   --help  Show this message and exit.
 ",
         switches: &["--json"],
-        server: false,
+        values: &[],
         arguments: &[],
     },
     Verb {
@@ -145,7 +177,7 @@ Options:
   --help    Show this message and exit.
 ",
         switches: &["--global", "--json"],
-        server: false,
+        values: &[],
         arguments: &[],
     },
     Verb {
@@ -160,23 +192,18 @@ Options:
   --help    Show this message and exit.
 ",
         switches: &["--global"],
-        server: false,
+        values: &[],
         arguments: &["NAME"],
     },
 ];
 
 impl Verb {
     fn parse<'a>(&self, arguments: &'a [String]) -> Result<Arguments<'a>, OperatorOutput> {
-        const SERVER_OPTIONS: &[ValueOption] = &[ValueOption {
-            long: "--server",
-            short: Some("-s"),
-        }];
         let click = Click {
             command: &format!("mcp-proxy {}", self.name),
             usage: &format!("Usage: gobby mcp-proxy {} {}\n", self.name, self.synopsis),
         };
-        let values = if self.server { SERVER_OPTIONS } else { &[] };
-        let call = click.parse(arguments, self.switches, values)?;
+        let call = click.parse(arguments, self.switches, self.values)?;
         if call.has("--help") {
             return Err(click.help(self.help));
         }
@@ -214,6 +241,7 @@ async fn dispatch(
         Kind::ListServers => list_servers(cwd, client, json).await,
         Kind::ListTools => list_tools(cwd, client, call.value("--server"), json).await,
         Kind::GetSchema => get_schema(cwd, client, call.positions[0], call.positions[1]).await,
+        Kind::CallTool => call::run(cwd, client, &call).await,
         Kind::Status => status(client, json).await,
         Kind::ListTemplates => list_templates(cwd, client, global, json).await,
         Kind::ShowTemplate => show_template(cwd, client, global, call.positions[0]).await,
