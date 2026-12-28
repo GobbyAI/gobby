@@ -14,6 +14,7 @@ use tempfile::TempDir;
 
 const LIST_PATH: &str = "/api/sessions";
 const SHOW_PATH: &str = "/api/mcp/gobby-sessions/tools/get_session";
+const MESSAGES_PATH: &str = "/api/sessions/a3110000-0000-4000-8000-000000000001/messages";
 const ATTENTION_PATH: &str = "/api/attention/roster";
 const PROJECT: &str = "00000000-0000-0000-0000-000000000e2e";
 const PROJECT_PATH: &str = "/api/projects/00000000-0000-0000-0000-000000000e2e";
@@ -213,6 +214,105 @@ async fn show_unknown_matches_recorded_cli() {
     )
     .await;
     assert_eq!(requests, 1);
+}
+
+fn enqueue_message_session(daemon: &MockDaemon, found: bool) {
+    let result = if found {
+        json!({"found": true, "id": SESSION})
+    } else {
+        json!({"found": false, "error": "Session not found"})
+    };
+    daemon.enqueue(
+        "POST",
+        SHOW_PATH,
+        200,
+        json!({"success": true, "result": result}),
+    );
+}
+
+fn assert_message_window(daemon: &MockDaemon, reference: &str, query: &[(&str, &str)]) {
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].target, SHOW_PATH);
+    assert_eq!(requests[0].body, Some(json!({"session_id": reference})));
+    assert_eq!(requests[1].method, "GET");
+    let target = reqwest::Url::parse(&format!("{}{}", daemon.url(), requests[1].target))
+        .expect("recorded request URL");
+    let actual: BTreeMap<_, _> = target.query_pairs().into_owned().collect();
+    let expected: BTreeMap<_, _> = query
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    assert_eq!(target.path(), MESSAGES_PATH);
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn messages_seeded_matches_recorded_cli() {
+    let case = golden("cli_v3_sessions_messages_seeded");
+    let daemon = MockDaemon::start("operator").await;
+    enqueue_message_session(&daemon, true);
+    daemon.enqueue(
+        "GET",
+        MESSAGES_PATH,
+        200,
+        json!({"status": "success", "format": "flat", "messages": [], "total_count": 0}),
+    );
+    replay(&case, &daemon).await;
+    assert_message_window(
+        &daemon,
+        SESSION,
+        &[("flat", "true"), ("limit", "50"), ("offset", "0")],
+    );
+}
+
+#[tokio::test]
+async fn messages_unknown_matches_recorded_cli() {
+    let case = golden("cli_v3_sessions_messages_unknown");
+    let daemon = MockDaemon::start("operator").await;
+    enqueue_message_session(&daemon, false);
+    replay(&case, &daemon).await;
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, SHOW_PATH);
+    assert_eq!(
+        requests[0].body,
+        Some(json!({"session_id": case.invocation.argv[2]}))
+    );
+}
+
+#[tokio::test]
+async fn messages_sends_click_window_options_and_prints_the_tool_name() {
+    let daemon = MockDaemon::start("operator").await;
+    enqueue_message_session(&daemon, true);
+    daemon.enqueue(
+        "GET",
+        MESSAGES_PATH,
+        200,
+        json!({"status": "success", "format": "flat", "total_count": 7,
+               "messages": [{"role": "tool", "message_index": 3,
+                             "tool_name": "fixture-tool", "content": "not printed"}]}),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+    let args = ["messages", "#17", "-n1", "-o2", "-rtool"].map(str::to_owned);
+    let output = sessions::run(&args, cwd.path(), &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(output.stderr, "");
+    assert_eq!(
+        output.stdout,
+        "Messages for session a3110000-000 (1/7):\n\n🔧 [3] tool: fixture-tool\n"
+    );
+    assert_message_window(
+        &daemon,
+        "#17",
+        &[
+            ("flat", "true"),
+            ("limit", "1"),
+            ("offset", "2"),
+            ("role", "tool"),
+        ],
+    );
 }
 
 #[tokio::test]
