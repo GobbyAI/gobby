@@ -162,11 +162,12 @@ fi
             Ok(CronSettings {
                 scheduler: SchedulerConfig::default(),
                 running_timeout: Duration::from_secs(30),
+                shell_pipe_drain_grace: Duration::ZERO,
                 check_interval_seconds: 1,
                 cleanup_after_days: 7,
             })
         },
-        |_, _, _| async { None },
+        |_, _, _, _| async { None },
         |_| async {},
     )
     .with_authority(owner.subscribe())

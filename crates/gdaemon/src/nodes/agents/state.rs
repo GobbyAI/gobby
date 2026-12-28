@@ -58,6 +58,10 @@ pub struct WorkspaceRecord {
     /// a path or branch that already existed when create refused it is never this run's.
     #[serde(default)]
     pub created: bool,
+    /// Durable proof for cancellation and retirement of a tree this run created.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_witness: Option<gobby_core::checkout_admission::removal::Witness>,
 }
 
 impl WorkspaceRecord {

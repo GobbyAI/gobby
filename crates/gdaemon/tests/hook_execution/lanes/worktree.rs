@@ -24,7 +24,7 @@ use gobby_workflows::event::{HookDecision, HookResponse};
 use serde_json::{Map, Value, json};
 
 use crate::hook_execution::{
-    Delivery, EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder, SESSION, allow, binding,
+    Delivery, EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder, SESSION, allow, binding, claims,
     claude_render_for, node, unverified,
 };
 
@@ -571,5 +571,48 @@ fn a_node_delivery_has_no_local_effects() -> Result<()> {
     assert_eq!(world.checkouts()?, 1, "no registered checkout");
     assert_eq!(world.tip()?, None, "no branch");
     assert!(world.rows()?.is_empty(), "no row");
+    Ok(())
+}
+
+#[test]
+fn site_19_a_verified_node_run_allows_without_hub_effects() -> Result<()> {
+    const NODE_SESSION: &str = "51b00000-0000-4000-8000-000000000001";
+    const NODE_RUN: &str = "51b00000-0000-4000-8000-000000000002";
+    let world = World::new()?;
+    world
+        .hub
+        .session(NODE_SESSION, NODE_SESSION, NODE, "claude", PROJECT)?;
+    let path = world.expected()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    for (hook_type, event) in [
+        ("worktree-create", "WorktreeCreate"),
+        ("worktree-remove", "WorktreeRemove"),
+    ] {
+        let input = json!({
+            "cwd": "/srv/node-app",
+            "machine_id": NODE,
+            "hook_event_name": event,
+            "name": BRANCH,
+            "worktree_path": path_text(&path)?,
+        });
+        let mut delivery = Delivery::claude(hook_type, node()?, input)
+            .header(NODE_SESSION)
+            .agent_run();
+        let mut agent = claims(NODE_SESSION, NODE);
+        agent.agent_run_id = Some(NODE_RUN.to_owned());
+        delivery.agent = Some(agent);
+        let outcome = runtime.block_on(world.door.execute(delivery.admitted()))?;
+        assert_eq!(
+            outcome.response,
+            claude_render_for(hook_type, HookResponse::default())
+        );
+        assert!(!world.hub.home.join("worktrees").exists());
+        assert_eq!(world.checkouts()?, 1);
+        assert_eq!(world.tip()?, None);
+        assert!(world.rows()?.is_empty());
+    }
     Ok(())
 }

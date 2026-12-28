@@ -3,6 +3,8 @@
 pub mod attachment_delivery;
 mod channel_credentials;
 pub mod channel_owner;
+pub mod chat_backend;
+pub mod chat_transport;
 mod inbound_store;
 pub mod ingress;
 mod native_actions;
@@ -42,6 +44,7 @@ use self::inbound_store::{Answers, HubInboundStore};
 use self::native_actions::NativeActions;
 use self::operator_io::NativeOperator;
 use self::outbound::{NativeSend, NativeSendParts, NoEvents};
+use self::telegram::decision_callbacks::native_context;
 
 /// The connect-time key that carries the trusted webhook base (as Telegram's does).
 const WEBHOOK_BASE_URL: &str = "webhook_base_url";
@@ -167,7 +170,11 @@ impl CommsActivation {
         let view = Arc::new(RuntimeView::default());
         let context = match &inputs.actions {
             CommsActions::Supplied(actions) => actions.decision_context().cloned(),
-            CommsActions::Native(_) => None,
+            // Without a chat behind the comms sessions, no press answers a decision.
+            CommsActions::Native(_) => operator.chat_backend.is_some().then(|| {
+                let locks = decision_locks.clone().unwrap_or_default();
+                native_context(&inputs.pool, inputs.machine_id, locks)
+            }),
         };
         if let (Some(context), Some(locks)) = (&context, &decision_locks)
             && !Arc::ptr_eq(&context.locks, locks)
@@ -209,14 +216,17 @@ impl CommsActivation {
         );
         let answers = match inputs.actions {
             CommsActions::Supplied(actions) => Answers::Supplied(actions),
-            CommsActions::Native(wakes) => Answers::native(NativeActions::new(
-                Arc::clone(&inputs.pool),
-                inputs.machine_id,
-                view.clone(),
+            CommsActions::Native(wakes) => Answers::native(
+                NativeActions::new(
+                    Arc::clone(&inputs.pool),
+                    inputs.machine_id,
+                    view.clone(),
+                    Arc::clone(&telegram),
+                    operator.clone(),
+                    wakes,
+                ),
                 Arc::clone(&telegram),
-                operator.clone(),
-                wakes,
-            )),
+            ),
         };
         let store = Arc::new(HubInboundStore::new(
             Arc::clone(&inputs.pool),
@@ -337,6 +347,13 @@ impl CommsActivation {
     /// The question port that GREEN 5293 binds to the native owner.
     pub fn question_comms(&self) -> Option<&dyn gobby_comms::telegram_questions::QuestionComms> {
         Some(self.telegram.as_ref())
+    }
+
+    /// The controller that asks a terminal session's questions; `None` for supplied actions.
+    pub fn telegram_questions(
+        &self,
+    ) -> Option<Arc<gobby_comms::telegram_questions::TelegramQuestionController>> {
+        self.store.questions()
     }
 
     /// The decision port that GREEN 5293 binds to the native owner.

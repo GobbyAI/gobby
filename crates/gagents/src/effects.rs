@@ -15,8 +15,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::recovery::RecoveryReservation;
 use gobby_core::route_family::BoxFut;
+#[cfg(unix)]
+use gobby_core::{checkout_admission::removal::Reservation, postgres_pool::FenceCapture};
 use uuid::Uuid;
 
 /// The kind of workspace a merge or removal addresses.
@@ -120,8 +121,29 @@ pub struct LocalWorkspaceRemove {
     pub merged_into: Option<String>,
     /// The surface the reply is shaped for.
     pub surface: LocalRemovalSurface,
-    /// The exact database reservation that startup recovery may remove.
-    pub recovery: Option<RecoveryReservation>,
+    /// A live standalone session explicitly leaving its worktree through the hook.
+    pub leaving_session: Option<Uuid>,
+    /// Exact reservation to revalidate in the local effect runner.
+    #[cfg(unix)]
+    pub admission: Option<LocalRemovalAdmission>,
+}
+
+/// The committed checkout reservation and the lease that authorized the effect.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct LocalRemovalAdmission {
+    pub reservation: Reservation,
+    pub authority: FenceCapture,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for LocalRemovalAdmission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LocalRemovalAdmission")
+            .field("reservation", &self.reservation)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The result of a local removal.

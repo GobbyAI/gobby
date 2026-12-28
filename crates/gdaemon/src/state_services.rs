@@ -78,6 +78,7 @@ impl ActiveServices {
         let terminal_ws = serves_terminal_ws(families, mode);
         let mut host = None;
         let mut recovery_pool = None;
+        let mut terminal_turn_authority = None;
         if let Some(url) = &bootstrap.database_url {
             let machine = gobby_core::machine::read_machine_id_from_home(home)?;
             let share = crate::native_pools::lease_pool_share(families.ctx.budget());
@@ -107,10 +108,14 @@ impl ActiveServices {
                     .map(HostAttach::new);
             }
             let active = Arc::new(pools.active);
+            let machine_id = uuid::Uuid::parse_str(&machine)?;
+            if terminal_ws && fence.is_some() {
+                terminal_turn_authority = Some((Arc::clone(&active), machine_id));
+            }
             recovery_pool = Some(Arc::clone(&active));
             services.retention = Some(tokio::spawn(crate::retention::run(
                 active,
-                uuid::Uuid::parse_str(&machine)?,
+                machine_id,
                 retention_shutdown,
             )));
         }
@@ -137,7 +142,7 @@ impl ActiveServices {
         }
         services.activated = families.activation.clone();
         if terminal_ws {
-            services.terminal_ws = bind_terminal_ws(families, host);
+            services.terminal_ws = bind_terminal_ws(families, host, terminal_turn_authority);
         }
         services.bm25_repair = crate::serve::bm25_startup::start(
             &families.ctx,

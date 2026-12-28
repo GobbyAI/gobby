@@ -15,6 +15,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::ws_config::{ChatMode, LiveConfig};
 use crate::ws_heartbeat::{ChatRuntime, LiveConversation, caller_permits};
+use crate::ws_turn::TurnIdentity;
 
 pub(crate) const fn observe_claim(message_type: &'static str) -> WsClaim {
     WsClaim {
@@ -72,6 +73,11 @@ pub struct ObservedSession {
     pub metadata: ObserveMetadata,
 }
 
+/// Check a stored session against the authenticated observation scope.
+pub fn permits_observed_session(caller: &Caller, project: &str, session: &str) -> bool {
+    caller_permits(caller, Some(project), Some(session))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObservationBinding {
     pub session_id: String,
@@ -111,7 +117,7 @@ pub struct ContinueRequest<'a> {
     pub fallback_context: FallbackContext,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ContinuedSession {
     pub session_id: String,
     pub reference: String,
@@ -121,6 +127,8 @@ pub struct ContinuedSession {
     pub mode: Option<ChatMode>,
     pub resumed: bool,
     pub resume_notice: Option<String>,
+    /// Private carryover for the destination's next provider turn.
+    pub injected_context: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,6 +530,16 @@ impl ChatRuntime {
         let _destination_guard = lock.lock().await;
         let existing_session_id = {
             let mut state = self.state();
+            if state.conversations.iter().any(|(key, (live, _))| {
+                key != &conversation_id
+                    && live.session_id == id
+                    && live.project_id == source.project_id
+            }) {
+                return Err(ObserveError {
+                    code: "RESUME_BLOCKED",
+                    message: "Cannot resume session: session is active in another web chat".into(),
+                });
+            }
             let crate::ws_heartbeat::ChatState {
                 conversations,
                 continuation_sources,
@@ -567,7 +585,7 @@ impl ChatRuntime {
         if in_place {
             host.release_source(caller, id).await?;
         }
-        let result = host.continue_session(caller, request).await?;
+        let mut result = host.continue_session(caller, request).await?;
         if (in_place && result.session_id != id)
             || existing_session_id
                 .as_ref()
@@ -602,6 +620,19 @@ impl ChatRuntime {
             state
                 .continuation_sources
                 .insert(conversation_id.clone(), id.into());
+            state.clear_continuation_context(&conversation_id);
+            if !result.resumed
+                && let Some(context) = result.injected_context.take()
+            {
+                state.continuation_contexts.insert(
+                    TurnIdentity {
+                        conversation_id: conversation_id.clone(),
+                        project_id: source.project_id.clone(),
+                        session_id: result.session_id.clone(),
+                    },
+                    context,
+                );
+            }
         }
         let mode = result.mode.map(ChatMode::as_str);
         let restored_mode = mode.filter(|_| result.resumed).map(|mode| {
@@ -659,6 +690,15 @@ impl ChatRuntime {
         if target.session_type != ObservedSessionType::Terminal {
             return Err(ObserveError::terminal_only("send_to_cli_session"));
         }
+        let origin = self.observed_session(connection.id);
+        if let Some(binding) = &origin
+            && binding.session_id != id
+        {
+            let origin = scoped_session(host, caller, &binding.session_id, false).await?;
+            if origin.project_id != target.project_id {
+                return Err(ObserveError::refused());
+            }
+        }
         let prepared;
         let content = if attachments.is_empty() {
             content
@@ -668,9 +708,6 @@ impl ChatRuntime {
                 .await?;
             &prepared
         };
-        let origin = self
-            .observed_session(connection.id)
-            .filter(|binding| binding.project_id == target.project_id);
         let message = CliMessage {
             session_id: id,
             content,
@@ -691,5 +728,12 @@ impl ChatRuntime {
             "delivered": delivered,
             "delivery_method": method,
         }))
+    }
+}
+
+impl crate::ws_heartbeat::ChatState {
+    pub(crate) fn clear_continuation_context(&mut self, conversation: &str) {
+        self.continuation_contexts
+            .retain(|identity, _| identity.conversation_id != conversation);
     }
 }

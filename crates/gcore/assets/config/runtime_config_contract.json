@@ -2634,6 +2634,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 50,
+      "description": "Maximum milliseconds to wait for native shell output to close after stopping",
+      "key": "cron.shell_pipe_drain_grace_ms",
+      "machineExport": false,
+      "namespace": "cron",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 120,
       "description": "Additional grace before running cron records are considered stale",
       "key": "cron.stale_run_grace_seconds",
@@ -4086,6 +4098,30 @@
       "namespace": "mcp_client_proxy",
       "secrecy": "none",
       "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": false,
+      "default": 1024,
+      "description": "Maximum UTF-8 bytes accepted from the native MCP description model.",
+      "key": "mcp_client_proxy.description_output_bytes",
+      "machineExport": false,
+      "namespace": "mcp_client_proxy",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": false,
+      "default": 8192,
+      "description": "Maximum UTF-8 bytes in the native MCP description prompts combined.",
+      "key": "mcp_client_proxy.description_prompt_bytes",
+      "machineExport": false,
+      "namespace": "mcp_client_proxy",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {
@@ -6083,8 +6119,20 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 4000,
+      "description": "Maximum milliseconds the mailbox waits for wake dispatch, including preparation. A write already in flight keeps ownership until acknowledgement settles.",
+      "key": "terminal_host.wake_dispatch_timeout_ms",
+      "machineExport": false,
+      "namespace": "terminal_host",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 6.0,
-      "description": "Seconds allowed for admission and, separately, for a terminal host write acknowledgement before retiring the connection.",
+      "description": "Control write admission and acknowledgement budgets in seconds. The acknowledgement budget also includes the batch's longest scheduled delay.",
       "key": "terminal_host.write_ack_timeout_seconds",
       "machineExport": false,
       "namespace": "terminal_host",

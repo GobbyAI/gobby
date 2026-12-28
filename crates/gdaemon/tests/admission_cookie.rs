@@ -27,7 +27,7 @@ use gobby_daemon::front_door::admission::cookie::{
     BROWSER_COOKIE_PREFIX, SessionCookieVerifier, class_a_candidate, session_cookie, token_hash,
 };
 use gobby_test_support::database::RunDatabase;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use sha2::{Digest, Sha256};
 
 pub(super) const USER: &str = "41000000-0000-4000-8000-000000000001";
@@ -230,16 +230,9 @@ async fn an_unreachable_hub_is_refused_with_a_503_and_never_admitted() {
     assert_eq!(refusal.code, Some("key_resolver_unavailable"));
 }
 
-/// A fresh run database with the schema applied, or `None` after printing a skip line.
+/// A fresh run database with the schema applied. Always `Some`: a missing or refused hub panics.
 pub(super) fn run_database() -> Option<(RunDatabase, postgres::Client)> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = migrated_database(&guard).expect("start a migrated run database");

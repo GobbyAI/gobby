@@ -15,6 +15,7 @@ mod admin_lifecycle;
 mod agent_workspace_maintenance;
 mod agent_workspaces;
 mod agent_workspaces_routed;
+mod chat_launch;
 mod fixture_database;
 mod hook_session_end_termination;
 
@@ -113,6 +114,10 @@ mod callers_replay;
 
 #[path = "chat_history.rs"]
 mod chat_history;
+
+#[cfg(unix)]
+#[path = "chat_host_claude.rs"]
+mod chat_host_claude;
 
 #[cfg(unix)]
 #[path = "child_watchdog.rs"]
@@ -387,8 +392,14 @@ mod mcp_mount;
 #[path = "mcp_policy_bind.rs"]
 mod mcp_policy_bind;
 
+mod mcp_bridge_routes;
+
 #[path = "mcp_preflight.rs"]
 mod mcp_preflight;
+
+#[cfg(unix)]
+#[path = "mcp_pipeline_tools.rs"]
+mod mcp_pipeline_tools;
 
 #[cfg(unix)]
 #[path = "mcp_proxy_compat.rs"]
@@ -497,6 +508,10 @@ mod obs_observations;
 
 #[path = "obs_feedback.rs"]
 mod obs_feedback;
+#[path = "obs_feedback_routes.rs"]
+mod obs_feedback_routes;
+#[path = "obs_feedback_tools.rs"]
+mod obs_feedback_tools;
 
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
@@ -686,6 +701,7 @@ mod ui_lifecycle;
 
 mod voice_cutover;
 mod voice_registration;
+mod voice_speech;
 
 #[cfg(unix)]
 mod voice_vocab;

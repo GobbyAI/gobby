@@ -9,7 +9,7 @@ use gobby_core::acp::claude::ClaudeEvent;
 use gobby_core::acp::{ClientError, PromptInput};
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -35,13 +35,14 @@ mod tests;
 
 use delivery::Delivery;
 use hooks::{Staged, Turn};
-use ports::ClaudePort;
+use ports::{ClaudePort, PreparedModel};
 use process::{Process, failure, permission_mode};
 
 /// Together they stay below the time the router gives an interrupt.
 const INTERRUPT_LIMIT: Duration = Duration::from_secs(2);
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 const MODE_LIMIT: Duration = Duration::from_secs(2);
+const WINDOW_LIMIT: Duration = Duration::from_secs(2);
 
 /// Stands in for `Host` where the daemon has no Claude port yet.
 pub(super) struct Unavailable;
@@ -59,23 +60,26 @@ struct Chat {
     launch: AsyncMutex<ProviderLaunch>,
     /// Held by whoever reads the CLI's events.
     reading: AsyncMutex<()>,
+    /// A stop has begun, so no process may start or take a prompt, and no model may load.
+    stopped: watch::Sender<bool>,
     state: Mutex<ChatState>,
 }
 
 struct ChatState {
     /// It stays here until it is known to be gone.
     process: Option<Arc<Process>>,
-    /// A stop has begun, so no process may start or take a prompt.
-    stopped: bool,
+    /// The model `process` runs on. `None` when the CLI chose it.
+    prepared: Option<PreparedModel>,
     /// The next turn needs a new process.
     stale: bool,
     /// A prompt was sent and its Result has not been read.
     busy: bool,
+    /// As the user selected it. It can be an endpoint selector.
     model: Option<String>,
     resume: Option<String>,
     /// History Claude does not have yet.
     history: LaunchHistory,
-    /// Context that did not fit the answer to an automatic compaction. It joins the queue at
+    /// Context that did not fit an answer and is not known to be stored. It joins the queue at
     /// the main agent's next answer. A daemon restart before that loses it.
     owed: Vec<Value>,
     /// The plan file this chat last wrote in plan mode, with links resolved.
@@ -123,12 +127,32 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// The next turn gets a new process, unless the running one confirmed its new model. That also
+/// holds for a switch that is dropped.
+struct Switch<'a> {
+    chat: &'a Chat,
+    confirmed: bool,
+}
+
+impl Drop for Switch<'_> {
+    fn drop(&mut self) {
+        if !self.confirmed {
+            self.chat.state().stale = true;
+        }
+    }
+}
+
+/// Which endpoint serves a model. Nothing for a plain model.
+fn endpoint(model: Option<&PreparedModel>) -> Option<u64> {
+    Some(model?.endpoint.as_ref()?.identity)
+}
+
 impl Chat {
     fn new(target: TurnIdentity, port: Arc<dyn ClaudePort>, mut launch: ProviderLaunch) -> Self {
         let history = std::mem::replace(&mut launch.history, LaunchHistory::None);
         let state = ChatState {
             process: None,
-            stopped: false,
+            prepared: None,
             stale: false,
             busy: false,
             model: launch.model.clone(),
@@ -144,12 +168,31 @@ impl Chat {
             port,
             launch: AsyncMutex::new(launch),
             reading: AsyncMutex::new(()),
+            stopped: watch::Sender::new(false),
             state: Mutex::new(state),
         }
     }
 
     fn state(&self) -> MutexGuard<'_, ChatState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stopped.borrow()
+    }
+
+    /// The result of `work`, or `None` once a stop has begun. That drops the work, and with it
+    /// the wait for a model server.
+    async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let mut stopped = self.stopped.subscribe();
+        let stop = async {
+            let _ = stopped.wait_for(|stopped| *stopped).await;
+        };
+        tokio::select! {
+            biased;
+            () = stop => None,
+            result = work => Some(result),
+        }
     }
 
     /// The running process, or a new one that resumes the session. A caller that goes away
@@ -165,48 +208,63 @@ impl Chat {
             .unwrap_or(Err(TurnStreamError::Internal))
     }
 
+    /// Whether the process still has the address and key its endpoint is configured with.
+    fn is_current(&self, state: &ChatState) -> bool {
+        let Some(running) = endpoint(state.prepared.as_ref()) else {
+            return true;
+        };
+        let selected = state.model.as_deref();
+        selected.and_then(|model| self.port.endpoint_identity(model)) == Some(running)
+    }
+
     /// The old process has ended before the new one starts.
     async fn connect(
         self: &Arc<Self>,
         mode: Option<ChatMode>,
     ) -> Result<Arc<Process>, TurnStreamError> {
+        let internal = TurnStreamError::Internal;
         let mut launch = self.launch.lock().await;
+        if self.is_stopped() {
+            return Err(internal);
+        }
         {
             let state = self.state();
-            if state.stopped {
-                return Err(TurnStreamError::Internal);
-            }
             if let Some(process) = &state.process
                 && !state.stale
                 && !state.busy
+                && self.is_current(&state)
             {
                 return Ok(process.clone());
             }
         }
         self.end_process().await.map_err(|error| failure(&error))?;
         {
-            let state = self.state();
+            let mut state = self.state();
             launch.model.clone_from(&state.model);
             launch.provider_resume_id.clone_from(&state.resume);
+            // A switch while the process starts sets it again.
+            state.stale = false;
         }
         if let Some(mode) = mode {
             launch.permission_mode = mode;
         }
+        // Only this wait ends with a stop. Once the CLI starts, its process has an owner.
+        let inputs = self.unless_stopped(self.port.process(&self.target, &launch));
+        let inputs = inputs.await.and_then(Result::ok).ok_or(internal)?;
+        let prepared = inputs.model.clone();
         let control = hooks::control(Arc::downgrade(self));
-        let process = Process::start(&*self.port, &self.target, &launch, control).await?;
+        let process = Process::start(inputs, &self.target, &launch, control).await?;
         let process = Arc::new(process);
-        let stopped = {
+        {
             let mut state = self.state();
             state.process = Some(process.clone());
-            // The model can have changed while the process started.
-            state.stale = state.model != launch.model;
+            state.prepared = prepared;
             state.busy = false;
-            state.stopped
-        };
-        if stopped {
+        }
+        if self.is_stopped() {
             // The stop may have given up waiting for `launch`.
             self.end_process().await.map_err(|error| failure(&error))?;
-            return Err(TurnStreamError::Internal);
+            return Err(internal);
         }
         Ok(process)
     }
@@ -223,11 +281,9 @@ impl Chat {
     }
 
     async fn stop(&self) -> Result<bool, ClientError> {
-        {
-            let mut state = self.state();
-            state.stopped = true;
-            state.turn = None;
-        }
+        // Before the wait for `launch`, which a start holds while a model loads.
+        self.stopped.send_replace(true);
+        self.state().turn = None;
         let _launch = self.launch.lock().await;
         self.end_process().await
     }
@@ -253,6 +309,8 @@ impl Chat {
         callbacks: Callbacks,
     ) -> Result<TurnCompletion, TurnStreamError> {
         let _reading = self.reading.lock().await;
+        // Before anything is read that a commit of this turn compares.
+        let lease = self.port.lease().map_err(|_| TurnStreamError::Internal)?;
         // Never looser than the stored mode. An unsettled mode counts as plan mode.
         let mode = callbacks
             .permission_state(&request.request_id)
@@ -264,11 +322,24 @@ impl Chat {
             .into_iter()
             .filter(|text| !text.is_empty())
             .collect();
-        parts.extend(self.owed_history().await);
+        let history = self.owed_history().await;
+        // Such history would fail every turn. This process gives it up before the prompt is sent.
+        if history
+            .as_deref()
+            .is_some_and(|text| !self.port.deliverable(text))
+        {
+            self.state().history = LaunchHistory::None;
+            tracing::warn!(session_id = %self.target.session_id, "Chat history cannot be split");
+            return Err(TurnStreamError::Internal);
+        }
+        let has_history = history.is_some();
+        parts.extend(history);
         let turn = Arc::new(Turn {
             callbacks,
             request_id: request.request_id.clone(),
+            lease,
             parts: Mutex::new(parts),
+            history: has_history,
             delivery: AsyncMutex::new(Delivery::new()),
             rests: AsyncMutex::default(),
             decided: Mutex::default(),
@@ -348,17 +419,30 @@ impl Chat {
                 };
                 emit(output, TurnEvent::Text(chunk)).await?;
             }
-            let (resume, configured) = {
+            let (resume, running) = {
                 let state = self.state();
-                (state.resume.clone(), state.model.clone())
+                (state.resume.clone(), state.prepared.clone())
+            };
+            let plain = |name| PreparedModel {
+                name,
+                endpoint: None,
+            };
+            // The name in an answer says nothing about an endpoint.
+            let model = match running {
+                Some(running) if running.endpoint.is_some() => Some(running),
+                running => model.map(plain).or(running),
+            };
+            let context_window = match model {
+                Some(model) => timeout(WINDOW_LIMIT, self.port.context_window(&model))
+                    .await
+                    .unwrap_or_default(),
+                None => None,
             };
             return Ok(TurnCompletion {
                 sdk_session_id: finished.session_id.or(resume).unwrap_or_default(),
                 tool_calls_count: finished.tool_calls_count,
                 usage: finished.usage,
-                context_window: model
-                    .or(configured)
-                    .and_then(|model| self.port.context_window(&model)),
+                context_window,
                 duration_ms: finished.duration_ms,
             });
         }
@@ -391,7 +475,8 @@ impl Chat {
             return;
         };
         let Staged { context, owed } = &settled.rest;
-        if self.port.commit(&self.target, context).await.is_err() {
+        let stored = self.port.commit(&self.target, &turn.lease, context).await;
+        if stored.is_err() {
             return;
         }
         self.state().owed.drain(..*owed);
@@ -478,21 +563,35 @@ impl Chat {
         }
     }
 
-    async fn switch_model(&self, model: &str) {
-        let (process, from) = {
+    /// The running process keeps its endpoint's address and key, so it can only change to a
+    /// model of the same one.
+    async fn switch_model(&self, model: &str, prepared: PreparedModel) {
+        let mut switch = Switch {
+            chat: self,
+            confirmed: false,
+        };
+        let process = {
             let mut state = self.state();
-            let from = state.model.replace(model.into());
-            (state.process.clone().filter(|_| !state.stale), from)
+            state.model = Some(model.into());
+            let same = endpoint(state.prepared.as_ref()) == endpoint(Some(&prepared));
+            state.process.clone().filter(|_| same && !state.stale)
         };
-        let switched = match process {
-            Some(process) if self.port.same_endpoint(from.as_deref(), model) => {
-                let client = process.client.read().await;
-                client.set_model(Some(model)).await.is_ok()
-            }
-            _ => false,
+        let Some(process) = process else {
+            return;
         };
-        if !switched {
-            self.state().stale = true;
+        let changed = {
+            let client = process.client.read().await;
+            client.set_model(Some(&prepared.name)).await.is_ok()
+        };
+        let mut state = self.state();
+        let current = state.process.as_ref();
+        // Another switch or a new process can have come first.
+        if changed
+            && current.is_some_and(|current| Arc::ptr_eq(current, &process))
+            && state.model.as_deref() == Some(model)
+        {
+            state.prepared = Some(prepared);
+            switch.confirmed = true;
         }
     }
 }
@@ -585,10 +684,10 @@ impl ProviderHost for Host {
         model: &'a str,
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            self.chat(target)
-                .ok_or(UNAVAILABLE)?
-                .switch_model(model)
-                .await;
+            let chat = self.chat(target).ok_or(UNAVAILABLE)?;
+            let prepared = chat.unless_stopped(self.port.prepare(target, model)).await;
+            let prepared = prepared.and_then(Result::ok).ok_or(UNAVAILABLE)?;
+            chat.switch_model(model, prepared).await;
             Ok(())
         })
     }

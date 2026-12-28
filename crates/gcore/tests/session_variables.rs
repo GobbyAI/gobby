@@ -5,7 +5,7 @@
 //! `SessionVariableManager.append_to_set_variable(preserve_order=True)` over the
 //! same seed, so no Python runs at test time. Each
 //! database case runs on its own run database of the isolated test hub, with the
-//! schema applied; it skips when `DATABASE_URL` is unset. Fixture names are synthetic.
+//! schema applied. Fixture names are synthetic.
 
 use std::future::Future;
 use std::time::Duration;
@@ -19,7 +19,7 @@ use gobby_core::session_variables::{
     mutate_in,
 };
 use gobby_test_support::database::{RunDatabase, start_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -115,14 +115,7 @@ struct Hub {
 }
 
 fn hub() -> Option<Hub> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = start_run_database(&guard).expect("start a run database");

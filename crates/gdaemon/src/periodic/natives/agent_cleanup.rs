@@ -15,8 +15,10 @@ pub(super) const MAILBOX_RETENTION: &str = "delivered-mailbox-retention";
 #[cfg(unix)]
 pub(super) const PROMPTS: &str = "prompt-file-cleanup";
 
-pub(super) fn cut_active(_id: &str, _context: &NativeContext<'_>) -> bool {
-    false
+pub(crate) fn checkout_isolation_active() -> bool {
+    use gobby_core::config::landing_worktree_limits::CheckoutExpiryOwner;
+
+    CheckoutExpiryOwner::current() == CheckoutExpiryOwner::Native
 }
 
 pub(super) fn zombies(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {

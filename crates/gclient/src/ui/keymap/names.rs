@@ -34,6 +34,7 @@ pub enum Action {
     ToggleGroup,
     CycleMachineFilter,
     ToggleAgentSort,
+    OpenAgentSort,
     ToggleProjectsFilter,
     ToggleSessionsScope,
     PreviousAttention,
@@ -165,6 +166,11 @@ pub const BINDINGS: &[BindingSpec] = &[
         "toggle_agent_sort",
         "Toggle grouped/priority session order",
         &[],
+    ),
+    spec(
+        "open_agent_sort",
+        "Open the Agents sort menu",
+        &["prefix+shift+s"],
     ),
     spec(
         "toggle_projects_filter",
@@ -324,6 +330,7 @@ action_names! {
     "next_terminal" => NextTerminal, "previous_project" => PreviousProject,
     "next_project" => NextProject, "toggle_group" => ToggleGroup,
     "cycle_machine_filter" => CycleMachineFilter, "toggle_agent_sort" => ToggleAgentSort,
+    "open_agent_sort" => OpenAgentSort,
     "toggle_projects_filter" => ToggleProjectsFilter,
     "toggle_sessions_scope" => ToggleSessionsScope,
     "previous_attention" => PreviousAttention,

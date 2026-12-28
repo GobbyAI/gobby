@@ -286,11 +286,12 @@ async fn no_worker_bound_cron_failure_omits_the_underlying_error() {
             Ok(CronSettings {
                 scheduler: SchedulerConfig::default(),
                 running_timeout: Duration::from_secs(60),
+                shell_pipe_drain_grace: Duration::ZERO,
                 check_interval_seconds: 1,
                 cleanup_after_days: 7,
             })
         },
-        |_, _, _| async { None },
+        |_, _, _, _| async { None },
         |_| async {},
     ));
     let runtime = CronRuntime::prepare(

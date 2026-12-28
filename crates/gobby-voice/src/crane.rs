@@ -385,7 +385,7 @@ fn read_reference_wav(
     Ok(wav)
 }
 
-fn expand_home(path: &Path) -> Option<PathBuf> {
+pub(crate) fn expand_home(path: &Path) -> Option<PathBuf> {
     if let Ok(relative) = path.strip_prefix("~") {
         Some(std::env::home_dir()?.join(relative))
     } else {

@@ -16,10 +16,12 @@ use crate::ws_turn::{
 };
 
 mod acp;
+pub use acp::{AcpProviderConfig, ConfiguredAcpHost};
 mod agy;
 pub use agy::{Host as AgyHost, LaunchConfig as AgyHostConfig};
 pub mod claude;
 pub mod codex;
+mod connect_task;
 mod droid;
 pub mod interactions;
 pub mod launch;
@@ -52,8 +54,8 @@ pub trait ProviderHost: Send + Sync {
         interactions::managed_mode_context(mode, approved, feedback)
     }
 
-    /// A failed start must leave no provider process behind. A cancelled start
-    /// may be partial, so the router calls stop on the provider it selected.
+    /// Keep ownership of a connect and any child it spawns until a checked stop
+    /// confirms cleanup. The router may drop a pending start before calling stop.
     fn start<'a>(
         &'a self,
         _request: &'a TurnRequest,
@@ -94,8 +96,8 @@ pub struct ChatHosts {
     registry: Arc<Registry>,
 }
 
-#[derive(Default)]
 struct Registry {
+    ports: Arc<dyn HostPorts>,
     sessions: Mutex<HashMap<TurnIdentity, Arc<Session>>>,
     // A provider can be evicted while its turn still owns final writes.
     storage_generations: Mutex<HashMap<TurnIdentity, Arc<()>>>,
@@ -184,19 +186,21 @@ impl Registry {
             if ending {
                 self.storage_generations().remove(target);
             }
-            let Some(session) = sessions.get(target) else {
-                return Ok(());
-            };
-            if !session.revoke(ending, turn.as_ref()) {
-                return Ok(());
-            }
-            session.clone()
+            sessions
+                .get(target)
+                .filter(|session| session.revoke(ending, turn.as_ref()))
+                .cloned()
         };
-        session.join_interrupt().await;
-        if ending {
-            self.stop(&session).await?;
-        } else if session.state().must_stop {
-            self.stop_after_interrupt(&session).await?;
+        if let Some(session) = session {
+            session.join_interrupt().await;
+            if ending {
+                self.stop(&session).await?;
+            } else if session.state().must_stop {
+                self.stop_after_interrupt(&session).await?;
+            }
+        }
+        if reason == TurnEnd::Clear && !self.ports.clear(target).await.map_err(|_| UNAVAILABLE)? {
+            return Err(UNAVAILABLE.into());
         }
         Ok(())
     }
@@ -240,6 +244,27 @@ fn launch_effort(effort: &str) -> Option<&str> {
     (effort != "auto").then_some(effort)
 }
 
+impl Starting {
+    async fn retire(&mut self) -> Result<(), String> {
+        // Keep the same checked stop and gate if the preparation waiter is dropped.
+        let gate = self.gate.take();
+        let session = self.session.clone();
+        session.state().preparation_stop_failed = true;
+        let (gate, result) = tokio::spawn(async move {
+            let result = Registry::retire(&session).await;
+            if result.is_ok() {
+                session.state().preparation_stop_failed = false;
+            }
+            (gate, result)
+        })
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+        self.gate = gate;
+        self.session.state().preparation_stop_failed = false;
+        result
+    }
+}
+
 impl Drop for Starting {
     fn drop(&mut self) {
         if let Some(gate) = self.gate.take() {
@@ -250,10 +275,13 @@ impl Drop for Starting {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
                     let _gate = gate;
-                    if retain_session {
-                        let _ = Registry::retire(&session).await;
+                    let result = if retain_session {
+                        Registry::retire(&session).await
                     } else {
-                        let _ = registry.stop(&session).await;
+                        registry.stop(&session).await
+                    };
+                    if result.is_err() {
+                        session.state().preparation_stop_failed = true;
                     }
                 });
             }
@@ -283,9 +311,14 @@ impl ChatHosts {
         providers: HashMap<&'static str, Arc<dyn ProviderHost>>,
     ) -> Self {
         Self {
-            ports,
+            ports: ports.clone(),
             providers,
-            registry: Arc::new(Registry::default()),
+            registry: Arc::new(Registry {
+                ports,
+                sessions: Mutex::default(),
+                storage_generations: Mutex::default(),
+                gates: Mutex::default(),
+            }),
         }
     }
 
@@ -309,6 +342,19 @@ impl ChatHosts {
         }))
     }
 
+    async fn read_for_target(&self, target: &TurnIdentity) -> Result<StoredChat, String> {
+        let row = self
+            .read(&target.conversation_id, Some(&target.session_id))
+            .await?;
+        if let Some(row) = row.filter(|row| row.target == *target) {
+            return Ok(row);
+        }
+        if let Some(session) = self.session(target) {
+            self.registry.stop(&session).await?;
+        }
+        Err(UNAVAILABLE.into())
+    }
+
     pub async fn switch_model(&self, target: &TurnIdentity, model: &str) -> Result<(), String> {
         self.switch_model_inner(target, model, false).await
     }
@@ -319,16 +365,29 @@ impl ChatHosts {
         model: &str,
         defer_relaunch: bool,
     ) -> Result<(), String> {
-        let _gate = self.registry.lock(target).await;
+        let gate = self.registry.lock(target).await;
         let session = self.registry.ready(target).await?.ok_or(UNAVAILABLE)?;
+        if defer_relaunch {
+            let mut switching = Starting {
+                registry: self.registry.clone(),
+                session: session.clone(),
+                gate: Some(gate),
+                retain_session: true,
+            };
+            let result = session.provider.switch_model(target, model).await;
+            // Keep the registry locked through publication on normal completion.
+            let _gate = switching.gate.take();
+            result.map_err(|_| UNAVAILABLE)?;
+            if !session.needs_relaunch() {
+                session.state().model = Some(model.into());
+            }
+            return Ok(());
+        }
         session
             .provider
             .switch_model(target, model)
             .await
             .map_err(|_| UNAVAILABLE)?;
-        if defer_relaunch && session.needs_relaunch() {
-            return Ok(());
-        }
         self.ports.set_context_route(target, model);
         session.state().model = Some(model.into());
         Ok(())
@@ -364,7 +423,7 @@ impl ChatHosts {
             gate: Some(gate),
             retain_session: true,
         };
-        if needs_stop && let Err(error) = Registry::retire(&session).await {
+        if needs_stop && let Err(error) = starting.retire().await {
             starting.gate.take();
             return Err(error);
         }
@@ -413,7 +472,7 @@ impl ChatHosts {
                 {
                     state.plan.set_mode(effective_mode);
                 }
-                state.ended_row = row.ended;
+                state.cleared_external_id = row.cleared_external_id;
                 state.reasoning_effort = effort;
                 if selection.model.is_some() {
                     state.model = row.model;
@@ -421,13 +480,10 @@ impl ChatHosts {
                 state.started = Some(started.clone());
                 state.relaunch_pending = false;
             }
-            if let Some(model) = selection.model {
-                self.ports.set_context_route(&request.target, model);
-            }
             starting.gate.take();
             return Ok(started);
         }
-        let stopped = Registry::retire(&session).await;
+        let stopped = starting.retire().await;
         starting.gate.take();
         stopped?;
         Err(UNAVAILABLE.into())
@@ -440,12 +496,21 @@ impl ChatHosts {
     ) -> Result<(TurnSession, bool), String> {
         let target = &request.target;
         let gate = self.registry.lock(target).await;
-        let current = self.registry.current(target).await?;
-        let row = self
-            .read(&target.conversation_id, Some(&target.session_id))
-            .await?
-            .filter(|row| row.target == *target)
-            .ok_or(UNAVAILABLE)?;
+        let mut current = self.registry.current(target).await?;
+        let row = self.read_for_target(target).await?;
+        if let Some(live) = &current {
+            let stale = {
+                let state = live.state();
+                state.ending
+                    || state.root != row.project_root
+                    || (row.cleared_external_id.is_some()
+                        && state.cleared_external_id != row.cleared_external_id)
+            };
+            if stale {
+                self.registry.stop(live).await?;
+                current = None;
+            }
+        }
         let name = request
             .provider
             .as_deref()
@@ -480,7 +545,7 @@ impl ChatHosts {
             if let Some(effort) = effort {
                 state.reasoning_effort = Some(effort.into());
             }
-            state.ended_row = row.ended;
+            state.cleared_external_id = row.cleared_external_id;
             let mut started = state.started.clone().ok_or(UNAVAILABLE)?;
             if let Some(config) = &request.live_config {
                 if config.mode != started.config.mode {
@@ -522,7 +587,9 @@ impl ChatHosts {
         };
         let result = provider.start(request, launch).await;
         let Ok(started) = result else {
-            self.registry.sessions().remove(target);
+            // A provider may have retained an unconfirmed child. Keep its
+            // registry slot unavailable until a later operation confirms stop.
+            session.state().must_stop = true;
             starting.gate.take();
             return Err(UNAVAILABLE.into());
         };
@@ -539,9 +606,6 @@ impl ChatHosts {
             if web && let Some(model) = &request.model {
                 state.model = Some(model.clone());
             }
-        }
-        if web && let Some(model) = &request.model {
-            self.ports.set_context_route(target, model);
         }
         starting.gate.take();
         Ok((started, true))
@@ -645,12 +709,37 @@ impl TurnHost for ChatHosts {
                 .await
                 .map_err(|_| TurnStreamError::Internal)?
                 .ok_or(TurnStreamError::Internal)?;
-            if session.state().ended_row {
-                self.ports
-                    .activate(&request.target)
+            let row = self
+                .read_for_target(&request.target)
+                .await
+                .map_err(|_| TurnStreamError::Internal)?;
+            let (workspace_changed, cleared_external_id) = {
+                let state = session.state();
+                (
+                    state.root != row.project_root,
+                    state.cleared_external_id.clone(),
+                )
+            };
+            if workspace_changed {
+                self.registry
+                    .stop(&session)
                     .await
                     .map_err(|_| TurnStreamError::Internal)?;
-                session.state().ended_row = false;
+                return Err(TurnStreamError::Internal);
+            }
+            if row.ended || row.cleared_external_id.is_some() || cleared_external_id.is_some() {
+                let activated = self
+                    .ports
+                    .activate(&request.target, cleared_external_id.as_deref())
+                    .await;
+                if !matches!(activated, Ok(true)) {
+                    self.registry
+                        .stop(&session)
+                        .await
+                        .map_err(|_| TurnStreamError::Internal)?;
+                    return Err(TurnStreamError::Internal);
+                }
+                session.state().cleared_external_id = None;
             }
             let (mut guard, context, callbacks) = session
                 .install(&request.request_id, output.hooks())
@@ -676,6 +765,65 @@ impl TurnHost for ChatHosts {
     fn live_model(&self, target: &TurnIdentity) -> Option<String> {
         self.session(target)
             .and_then(|session| session.state().model.clone())
+    }
+
+    fn preparation_selection(
+        &self,
+        target: &TurnIdentity,
+    ) -> Option<crate::ws_turn::PreparationSelection> {
+        let session = self.session(target)?;
+        let needs_relaunch = session.needs_relaunch();
+        let state = session.state();
+        Some(crate::ws_turn::PreparationSelection {
+            model: state.model.clone(),
+            reasoning_effort: state.reasoning_effort.clone(),
+            needs_relaunch,
+        })
+    }
+
+    fn cancel_preparation<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        selection: Option<&'a crate::ws_turn::PreparationSelection>,
+        configuration_changed: bool,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            // Starting's cleanup owns this gate until it confirms the process stopped.
+            let _gate = self.registry.lock(target).await;
+            let Some(session) = self.session(target) else {
+                return Ok(());
+            };
+            if std::mem::take(&mut session.state().preparation_stop_failed) {
+                return Err(UNAVAILABLE.into());
+            }
+            let Some(selection) = selection else {
+                return self.registry.stop(&session).await;
+            };
+            let needs_relaunch = session.needs_relaunch();
+            let already_stopped = {
+                let mut state = session.state();
+                if state.model == selection.model
+                    && state.reasoning_effort == selection.reasoning_effort
+                    && !state.must_stop
+                    && !needs_relaunch
+                    && !selection.needs_relaunch
+                    && !configuration_changed
+                {
+                    return Ok(());
+                }
+                state.model = selection.model.clone();
+                state.reasoning_effort = selection.reasoning_effort.clone();
+                state.relaunch_pending && !state.must_stop
+            };
+            if !already_stopped {
+                Registry::retire(&session).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn publish_preparation_model(&self, target: &TurnIdentity, model: &str) {
+        self.ports.set_context_route(target, model);
     }
 
     fn tool_policy(&self, target: &TurnIdentity) -> TurnPolicy {
@@ -725,3 +873,5 @@ use crate::ws_reconnect::{ReconnectHost, ReconnectSnapshot};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::preparation_test_host;

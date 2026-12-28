@@ -1,6 +1,7 @@
 //! Stored autonomous loop progress.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::DomainError;
@@ -8,7 +9,6 @@ use gobby_core::postgres_pool::{Pool, TransactionError};
 use serde::Deserialize;
 use serde::de::value::{Error as DecodeError, StrDeserializer};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -17,9 +17,46 @@ mod classify;
 pub mod hook_tools;
 pub use classify::{classify_tool_call, classify_tool_start};
 
-// As in the Python tracker, an event and its in-process streak transition are
-// serialized together. Persisted history is not a streak after a restart.
-static PASSIVE_WAITS: Mutex<BTreeMap<Uuid, u64>> = Mutex::const_new(BTreeMap::new());
+/// One session's passive-wait streak. Its lock covers a whole write of that session.
+type Streak = Arc<tokio::sync::Mutex<u64>>;
+
+/// The sessions with a streak or a write in progress. This lock covers the map alone and is
+/// never held across an await, so a write that waits holds up only its own session.
+/// Persisted history is not a streak after a restart.
+static PASSIVE_WAITS: Mutex<BTreeMap<Uuid, Streak>> = Mutex::new(BTreeMap::new());
+
+fn passive_waits() -> MutexGuard<'static, BTreeMap<Uuid, Streak>> {
+    PASSIVE_WAITS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One write's use of its session's streak, from before it waits for the lock until it ends or
+/// is cancelled. The last user takes an entry without a streak out of the map.
+struct StreakUse {
+    session_id: Uuid,
+    streak: Streak,
+}
+
+impl StreakUse {
+    fn of(session_id: Uuid) -> Self {
+        let streak = Arc::clone(passive_waits().entry(session_id).or_default());
+        Self { session_id, streak }
+    }
+}
+
+impl Drop for StreakUse {
+    fn drop(&mut self) {
+        let mut streaks = passive_waits();
+        // Released under the map lock, so of two uses that end together one is the last.
+        drop(std::mem::take(&mut self.streak));
+        let unused = streaks
+            .get_mut(&self.session_id)
+            .and_then(Arc::get_mut)
+            .is_some_and(|streak| *streak.get_mut() == 0);
+        if unused {
+            streaks.remove(&self.session_id);
+        }
+    }
+}
 
 // Keep this expression and the exceptional-key bucket in sync with the index.
 const FIND_CALL: &str = "SELECT details, recorded_at FROM (
@@ -100,23 +137,24 @@ impl ProgressEvent {
 /// id and progress type: a replay writes nothing, leaves the passive-wait streak alone, and
 /// returns the stored row's `recorded_at`. Without one it records as Python does.
 ///
-/// The check and the insert are one transaction under `PASSIVE_WAITS`, which serializes the
-/// daemon's writers; a second concurrent writer on the hub would void the once-only guarantee.
+/// The check and the insert are one transaction under the session's streak lock, which serializes
+/// the daemon's writers of that session and of no other; a second concurrent writer on the hub
+/// would void the once-only guarantee. A failed or cancelled write leaves the streak alone.
 pub async fn record_event(
     pool: &Pool,
     session_id: Uuid,
     call_id: Option<&str>,
     mut event: ProgressEvent,
 ) -> Result<ProgressEvent, DomainError> {
-    let mut streaks = PASSIVE_WAITS.lock().await;
+    let streak_use = StreakUse::of(session_id);
+    let mut waits = streak_use.streak.lock().await;
     let call_id = call_id.filter(|id| !id.is_empty());
     if let Some(id) = call_id {
         event.details["call_id"] = json!(id);
     }
     let passive = event.is_passive_wait();
     let completed = event.kind != ProgressKind::ToolStarted;
-    let streak = passive
-        .then(|| streaks.get(&session_id).copied().unwrap_or_default() + u64::from(completed));
+    let streak = passive.then(|| *waits + u64::from(completed));
     let mut stored = event.details.clone();
     if let Some(count) = streak {
         stored["consecutive_passive_waits"] = json!(count);
@@ -173,12 +211,8 @@ pub async fn record_event(
     event.details = stored;
 
     match streak {
-        Some(count) if completed => {
-            streaks.insert(session_id, count);
-        }
-        None => {
-            streaks.remove(&session_id);
-        }
+        Some(count) if completed => *waits = count,
+        None => *waits = 0,
         Some(_) => {}
     }
     Ok(event)
@@ -283,6 +317,8 @@ pub async fn prune_older_than(pool: &Pool, cutoff: DateTime<Utc>) -> Result<u64,
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::context_reuse::support::{SESSION, with_fixture};
     use chrono::TimeDelta;
@@ -428,5 +464,41 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    fn kept(session_id: Uuid) -> bool {
+        passive_waits().contains_key(&session_id)
+    }
+
+    /// One session has one lock while any write holds it or waits for it, also when the holder
+    /// ends first or a waiter is cancelled. The entry outlives its writes only with a streak.
+    #[tokio::test]
+    async fn a_sessions_lock_lasts_while_it_is_used_or_counts() {
+        let session_id = Uuid::from_u128(0x32000000000040008000000000000021);
+
+        let holder = StreakUse::of(session_id);
+        let mut held = holder.streak.lock().await;
+        let waiter = StreakUse::of(session_id);
+        assert!(Arc::ptr_eq(&holder.streak, &waiter.streak), "two locks");
+        let cancelled = tokio::time::timeout(Duration::ZERO, waiter.streak.lock())
+            .await
+            .is_err();
+        assert!(cancelled, "the waiter passed the holder");
+        drop(waiter);
+        assert!(kept(session_id), "a cancelled wait took the held lock away");
+
+        let next = StreakUse::of(session_id);
+        *held = 1;
+        drop(held);
+        drop(holder);
+        assert!(kept(session_id), "the holder took its waiter's lock away");
+        assert_eq!(*next.streak.lock().await, 1);
+        drop(next);
+        assert!(kept(session_id), "a streak was lost with its last write");
+
+        let active = StreakUse::of(session_id);
+        *active.streak.lock().await = 0;
+        drop(active);
+        assert!(!kept(session_id), "an entry without a streak stayed");
     }
 }

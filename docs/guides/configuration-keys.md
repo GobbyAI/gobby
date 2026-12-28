@@ -278,6 +278,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `cron.enabled` | `boolean` | `true` | — | live | public | Enable the cron scheduler |
 | `cron.max_concurrent_jobs` | `integer` | `5` | — | live | public | Maximum number of concurrently running cron jobs |
 | `cron.running_timeout_seconds` | `integer` | `1440` | — | live | public | Maximum duration for bounded cron actions |
+| `cron.shell_pipe_drain_grace_ms` | `integer` | `50` | ≥ `0`, ≤ `250` | live | public | Maximum milliseconds to wait for native shell output to close after stopping |
 | `cron.stale_run_grace_seconds` | `integer` | `120` | — | live | public | Additional grace before running cron records are considered stale |
 
 ### daemon_health_check_interval
@@ -707,7 +708,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `terminal_host.restart_max_attempts` | `integer` | `5` | ≥ `1` | live | public | Consecutive host restart failures before native launch is disabled. |
 | `terminal_host.shutdown_grace_seconds` | `number` | `10.0` | ≥ `0` | live | public | Grace period for host_shutdown and process-group reaping. |
 | `terminal_host.socket_dir` | `string` | `"~/.gobby"` | — | live | public | Directory for gterm sockets, pidfile, and control token. |
-| `terminal_host.write_ack_timeout_seconds` | `number` | `6.0` | > `0`, ≤ `30` | restart_required | public | Seconds allowed for admission and, separately, for a terminal host write acknowledgement before retiring the connection. |
+| `terminal_host.wake_dispatch_timeout_ms` | `integer` | `4000` | ≥ `100`, ≤ `4500` | restart_required | public | Maximum milliseconds the mailbox waits for wake dispatch, including preparation. A write already in flight keeps ownership until acknowledgement settles. |
+| `terminal_host.write_ack_timeout_seconds` | `number` | `6.0` | > `0`, ≤ `30` | live | public | Control write admission and acknowledgement budgets in seconds. The acknowledgement budget also includes the batch's longest scheduled delay. |
 
 ### terminals
 

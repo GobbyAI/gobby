@@ -10,7 +10,7 @@ use super::{
     routed::{RoutedActivation, routed_backend_command},
 };
 use crate::front_door::{
-    FrontDoor,
+    FrontDoor, FrontDoorState,
     admission::{agent::HubAgentAuthority, cookie::SessionCookieVerifier},
     auth::{AuthState, KeyResolver, PostgresKeyResolver},
     compare::CompareLog,
@@ -38,7 +38,7 @@ use crate::websocket::{broker::BroadcastBrokerPublisher, transport::NativeWs};
 use anyhow::{Context, Result};
 use gobby_core::{
     bootstrap::{RouteBackend, RunMode, backend_ports, bootstrap_path},
-    family::FamilyContext,
+    family::{FamilyContext, lifecycle::ActivationEntry},
     recovery_step::{RecoveryProgress, RecoveryRegistry},
 };
 use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
@@ -345,6 +345,7 @@ where
         if let Some(admission) = &admission {
             extensions.insert(admission.clone());
         }
+        extensions.insert(crate::periodic::owners::PeriodicHealth::default());
         extensions.insert(gobby_sessions::activity_pulse::ActivityPulse::default());
         extensions.insert(Arc::new(crate::agent_effects::AgentEffects::new(
             home.to_owned(),
@@ -438,7 +439,7 @@ where
             policy_worker(),
             mcp::serve_compat_client(target, Arc::clone(&auth), form),
         ));
-        extensions.insert(tools);
+        extensions.insert(mcp::runtime::attach_external(tools, &extensions));
         extensions.insert(crate::front_door::sessions::status_worker(
             supervisor.exchange_watch(),
         ));
@@ -448,6 +449,10 @@ where
         ));
         extensions.insert(McpBindHost(bootstrap.bind_host.clone(), mount));
         extensions.insert(gobby_core::bootstrap::DaemonPort(bootstrap.daemon_port));
+        extensions.insert(mcp::StatusPorts {
+            http: bootstrap.daemon_port,
+            websocket: bootstrap.websocket_port,
+        });
         extensions.insert(diagnostics.clone());
         let cron_owner = Arc::new(std::sync::OnceLock::new());
         if let Some((registry, progress)) = &recovery {
@@ -553,6 +558,11 @@ where
         } else {
             ai::install(&mut extensions, &pool, home)
         };
+        if let Some(backend) = extensions.get::<mcp::external::ExternalBackend>()
+            && let Some(model) = extensions.get::<gobby_ai::llm::TextGenerationService>()
+        {
+            backend.bind_description_model(model);
+        }
         let families = ai::bind_routes(
             &mut extensions,
             &pool,
@@ -617,6 +627,12 @@ where
             families,
             &bootstrap.front_door.routes,
         );
+        super::speech::install_for_native(
+            &mut extensions,
+            families,
+            &bootstrap.front_door.routes,
+            home,
+        )?;
         let outcome = crate::startup::sequence::before_bind(
             form,
             BeforeBind {
@@ -782,6 +798,24 @@ where
             let _ = cron_owner.set(Arc::downgrade(&driver));
             supervisor = supervisor.with_recovery(driver);
         }
+        #[cfg(unix)]
+        if form == StartForm::Worker
+            && runner == RunnerMode::Rust
+            && crate::front_door::routes::terminal_host_route(&bootstrap.front_door.routes)
+                == gobby_core::bootstrap::RouteBackend::Proxy
+            && let Ok(started) = &started
+            && started.activation.iter().any(|entry| {
+                entry.backend == gobby_core::bootstrap::RouteBackend::Native
+                    && entry.family.name() == gobby_terminals::FAMILY_NAME
+            })
+            && let Some(handle) = started.ctx.extension::<gobby_terminals::ws::TerminalHandle>()
+        {
+            supervisor = supervisor.with_terminal_focus(handle);
+        }
+        let speech = started
+            .as_ref()
+            .ok()
+            .and_then(|started| super::speech::SpeechTask::start(&started.ctx));
         stop_control = (runner == RunnerMode::Rust).then(|| supervisor.stop_control());
         let owner = Owner {
             state,
@@ -821,6 +855,9 @@ where
         let served = async {
             let tasks = tasks.into_iter().flatten().collect();
             let signalled = serve_owned(owner, doors, tasks, signal).await;
+            if let Some(speech) = speech {
+                speech.stop().await;
+            }
             hook_door::shutdown(hook_door).await;
             let signalled = signalled?;
             Ok(ServeExit::of(stop_control.as_ref(), signalled))
@@ -837,6 +874,7 @@ struct McpBindHost(String, GatewayMount);
 
 pub(crate) async fn install_mcp_runtime(
     mut parts: gobby_core::family::ContextParts,
+    activation: &[ActivationEntry<FrontDoorState>],
 ) -> gobby_core::family::ContextParts {
     // Start with the prepared handles. The final context also owns the runtime itself.
     let ctx = FamilyContext::new(gobby_core::family::ContextParts {
@@ -852,10 +890,6 @@ pub(crate) async fn install_mcp_runtime(
         startup: parts.startup.clone(),
         extensions: parts.extensions.clone(),
     });
-    // Before admission, so no family dispatches through an empty slot.
-    if let Some(consumer) = ctx.extension::<ServingConsumer>() {
-        parts.extensions.insert_shared(consumer.slot());
-    }
     if let (Some(pool), Some(inputs)) = (
         ctx.serve_pool(),
         ctx.extension::<gobby_ai::switch::SwitchRouteInputs>(),
@@ -864,6 +898,12 @@ pub(crate) async fn install_mcp_runtime(
     }
     gobby_workflows::registry::bind_export_home(&ctx);
     mcp::registry_hook::fill_native_tools(&ctx);
+    if activation
+        .iter()
+        .any(|entry| entry.family.name() == "memory" && entry.backend == RouteBackend::Native)
+    {
+        super::embedding_generation::production::install(&ctx, &mut parts.extensions);
+    }
     hook_door::install(&ctx, &mut parts).await;
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native

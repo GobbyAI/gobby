@@ -3,7 +3,6 @@
 use std::{io, sync::Arc};
 
 use gobby_agents::hourly_isolation::{self, Step};
-use gobby_core::config::landing_worktree_limits::CheckoutExpiryOwner;
 use gobby_core::family::FamilyContext;
 
 use super::{Construct, NativeContext, NativeEntry, agent_cleanup};
@@ -26,11 +25,9 @@ pub(super) const fn entry(step: &'static str, construct: Construct) -> NativeEnt
         construct,
     )
     .atomic_row()
-    .cut(agent_cleanup::CUT, cut_active)
-}
-
-fn cut_active(_id: &str, _context: &NativeContext<'_>) -> bool {
-    CheckoutExpiryOwner::current() == CheckoutExpiryOwner::Native
+    .cut(agent_cleanup::CUT, |_, _| {
+        super::checkout_isolation_active()
+    })
 }
 
 pub(super) fn worktrees(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {

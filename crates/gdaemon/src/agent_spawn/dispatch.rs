@@ -180,7 +180,9 @@ pub(super) fn payload(
             .as_ref()
             .map(|resume| resume.target.provider_thread.clone()),
         execution_mode: Some(execution_mode.to_owned()),
-        code_index_preflight: None,
+        code_index_preflight: (matches!(mode, SpawnMode::Worktree | SpawnMode::Clone)
+            && !attempt.docs_task)
+            .then(|| "best_effort".to_owned()),
         task_id: args.task_id.clone(),
         extra_env: Default::default(),
         codex_config_overrides: Vec::new(),

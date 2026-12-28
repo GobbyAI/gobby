@@ -583,12 +583,21 @@ async fn crane_provider_selects_engine() {
 #[test]
 fn unregistered_providers_are_unknown() {
     let settings = CraneSettings::new("http://127.0.0.1:1", Path::new("unused.wav"), TRANSCRIPT);
-    for name in ["local", "chatterbox", "other", "", "Crane"] {
+    for name in ["chatterbox", "other", "", "Crane"] {
         assert_eq!(
             select_speech_engine(name, settings.clone()).err(),
             Some(EngineError::UnknownProvider)
         );
     }
+}
+
+#[test]
+fn unprovisioned_local_speech_is_unavailable() {
+    let settings = CraneSettings::new("http://127.0.0.1:1", Path::new("unused.wav"), TRANSCRIPT);
+    let error = select_speech_engine("local", settings)
+        .err()
+        .expect("no local engine has been provisioned");
+    assert_eq!(error.to_string(), "Local speech engine is not provisioned");
 }
 
 const DEFAULT_REFERENCE_BYTES: usize = 16 * 1024 * 1024;
@@ -705,21 +714,17 @@ async fn fifo_reference_is_refused_without_opening_it() {
     let observed = timeout(WAIT, engine.ready()).await;
     if observed.is_err() {
         // Release the old blocking reader after recording the timeout so the runtime can exit.
-        let mut writer = Command::new("sh")
+        let mut writer = tokio::process::Command::new("sh")
             .arg("-c")
             .arg("exec 3>\"$1\"")
             .arg("crane-fifo-fixture")
             .arg(&path)
+            .kill_on_drop(true)
             .spawn()
             .expect("start FIFO cleanup writer");
-        let _ = timeout(WAIT, async {
-            while writer.try_wait().expect("check FIFO writer").is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        let _ = writer.kill();
-        let _ = writer.wait();
+        if !matches!(timeout(WAIT, writer.wait()).await, Ok(Ok(_))) {
+            let _ = writer.kill().await;
+        }
     }
 
     assert!(

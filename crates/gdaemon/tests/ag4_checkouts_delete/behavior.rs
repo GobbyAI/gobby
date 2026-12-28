@@ -17,6 +17,7 @@ use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, c
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
+use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -177,7 +178,11 @@ impl Fixture {
                     &[&task, &project],
                 )?;
                 db.execute(
-                    "INSERT INTO task_artifacts(task_id, worktree_id, worktree_path) VALUES ($1, $2, $3) ON CONFLICT (task_id) DO UPDATE SET worktree_id = EXCLUDED.worktree_id, worktree_path = EXCLUDED.worktree_path",
+                    "INSERT INTO task_artifacts (task_id, worktree_id, worktree_path, target_branch)
+                     VALUES ($1, $2, $3, 'main')
+                     ON CONFLICT (task_id) DO UPDATE
+                     SET worktree_id=EXCLUDED.worktree_id, worktree_path=EXCLUDED.worktree_path,
+                         target_branch=EXCLUDED.target_branch",
                     &[&task, &id, &checkout_text],
                 )?;
                 db.execute(
@@ -192,15 +197,24 @@ impl Fixture {
                 )?;
             }
         }
+        const FIXTURE_DEPLOYMENT: &str = "checkout-delete-fixture-default";
+        db.execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 1, 'fixture-signing-placeholder')",
+            &[&FIXTURE_DEPLOYMENT],
+        )?;
         drop(db);
-        let pool = Arc::new(Pool::build(
-            database.url(),
-            PoolSettings {
-                max_size: 2,
-                application_name: "gobby-gdaemon-ag4-delete-fixture".into(),
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )?);
+        let pool = Arc::new(
+            Pool::build(
+                database.url(),
+                PoolSettings {
+                    max_size: 2,
+                    application_name: "gobby-gdaemon-ag4-delete-fixture".into(),
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )?
+            .with_fence(WriteFence::new(FIXTURE_DEPLOYMENT, 1)),
+        );
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let mut extensions = Extensions::new();
         let effects = effects.unwrap_or_else(|| {
@@ -442,9 +456,7 @@ async fn confirmed_worktree_removal_retires_only_its_proved_index_selector() -> 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn confirmed_worktree_removal_preserves_selectors_when_its_path_is_a_symlink() -> Result<()> {
-    // Let the removal effect report success to exercise finalization independently of Git's
-    // own path checks.
+async fn symlinked_worktree_is_refused_before_removal_and_preserves_selectors() -> Result<()> {
     let effects = RemoteEffects::new(RemoveOutcome::Removed, false);
     let fixture = Fixture::open_with_effects(Kind::Worktree, Some(effects.clone())).await?;
     let target = fixture.checkout.with_file_name("live-overlay");
@@ -459,11 +471,18 @@ async fn confirmed_worktree_removal_preserves_selectors_when_its_path_is_a_symli
 
     let (status, _) = fixture.http_delete().await?;
 
-    assert_eq!(status, 200);
+    assert_eq!(status, 409);
+    assert!(
+        effects
+            .local_calls
+            .lock()
+            .expect("fixture calls")
+            .is_empty()
+    );
     assert_eq!(
         fixture.row_status().await?,
-        None,
-        "confirmed deletion still finalizes"
+        Some("active".into()),
+        "the unresolved path keeps its registry row"
     );
     assert!(selector_exists(&fixture, fixture.machine, recorded_id).await?);
     assert!(selector_exists(&fixture, fixture.machine, target_id).await?);
@@ -476,6 +495,7 @@ async fn confirmed_worktree_removal_preserves_selectors_when_its_path_is_a_symli
         .await?
         .get(0);
     assert_eq!(retained, 2);
+    assert!(std::fs::symlink_metadata(&fixture.checkout)?.is_symlink());
     assert_eq!(
         std::fs::read_to_string(target.join("tracked.txt"))?,
         "fixture\n"
@@ -486,6 +506,79 @@ async fn confirmed_worktree_removal_preserves_selectors_when_its_path_is_a_symli
 #[tokio::test]
 async fn recorded_http_clone_deletes_row_and_local_tree() -> Result<()> {
     assert_http_delete(Kind::Clone, CLONE_HTTP).await
+}
+
+#[tokio::test]
+async fn clone_delete_clears_its_artifact_base_and_preserves_the_worktree_base() -> Result<()> {
+    let fixture = Fixture::open(Kind::Clone).await?;
+    let clone_path = fixture.checkout.to_str().context("clone path")?;
+    let retained_path = fixture.checkout.with_file_name("retained-worktree");
+    let retained_path = retained_path.to_str().context("retained worktree path")?;
+    let retained_worktree = Uuid::new_v4();
+    let retained_task = Uuid::new_v4();
+    let base = "0123456789abcdef0123456789abcdef01234567";
+    let connection = fixture.pool.get().await?;
+    connection
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, validation_criteria)
+             VALUES ($1, $3, 'deleted checkout', 'fixture'), ($2, $3, 'retained checkout', 'fixture')",
+            &[&fixture.task, &retained_task, &fixture.project],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path)
+             VALUES ($1, $2, $3, 'retained-worktree', $4)",
+            &[
+                &retained_worktree,
+                &fixture.project,
+                &fixture.machine,
+                &retained_path,
+            ],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO task_artifacts (task_id, clone_id, clone_path, base_commit_sha, target_branch)
+             VALUES ($1, $2, $3, $4, 'main')",
+            &[&fixture.task, &fixture.id, &clone_path, &base],
+        )
+        .await?;
+    connection
+        .execute(
+            "INSERT INTO task_artifacts (task_id, worktree_id, worktree_path, base_commit_sha)
+             VALUES ($1, $2, $3, $4)",
+            &[&retained_task, &retained_worktree, &retained_path, &base],
+        )
+        .await?;
+    drop(connection);
+
+    let (status, body) = fixture.http_delete().await?;
+
+    assert_eq!(status, 200, "{body}");
+    fixture.assert_deleted().await?;
+    let connection = fixture.pool.get().await?;
+    let deleted = connection
+        .query_one(
+            "SELECT clone_id, clone_path, base_commit_sha, target_branch
+             FROM task_artifacts WHERE task_id=$1",
+            &[&fixture.task],
+        )
+        .await?;
+    assert_eq!(deleted.get::<_, Option<Uuid>>(0), None);
+    assert_eq!(deleted.get::<_, Option<String>>(1), None);
+    assert_eq!(deleted.get::<_, Option<String>>(2), None);
+    assert_eq!(deleted.get::<_, String>(3), "main");
+    let retained = connection
+        .query_one(
+            "SELECT worktree_id, worktree_path, base_commit_sha FROM task_artifacts WHERE task_id=$1",
+            &[&retained_task],
+        )
+        .await?;
+    assert_eq!(retained.get::<_, Uuid>(0), retained_worktree);
+    assert_eq!(retained.get::<_, String>(1), retained_path);
+    assert_eq!(retained.get::<_, String>(2), base);
+    Ok(())
 }
 
 const WORKTREE_MCP: &str = include_str!(
@@ -522,12 +615,15 @@ impl Fixture {
         let connection = self.pool.get().await?;
         let task = connection
             .query_one(
-                "SELECT worktree_id, worktree_path FROM task_artifacts WHERE task_id = $1",
+                "SELECT worktree_id, worktree_path, base_commit_sha, target_branch
+                 FROM task_artifacts WHERE task_id=$1",
                 &[&self.task],
             )
             .await?;
         assert_eq!(task.get::<_, Option<Uuid>>(0), None);
         assert_eq!(task.get::<_, Option<String>>(1), None);
+        assert_eq!(task.get::<_, Option<String>>(2), None);
+        assert_eq!(task.get::<_, String>(3), "main");
         let session = connection
             .query_one(
                 "SELECT workspace_path, workspace_generation FROM sessions WHERE id = $1",

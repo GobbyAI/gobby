@@ -3,7 +3,7 @@
 //! the full one, whose stored values the readers keep.
 //!
 //! It reaches only the store `gobby_test_support::falkor_store::isolated_falkor` admits (which
-//! refuses the live store's address), returns early when `GOBBY_TEST_FALKOR_PASSWORD` is unset, and
+//! refuses the live store's address), fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset, and
 //! writes into a uniquely named graph that is deleted when the test ends.
 
 use std::collections::HashMap;
@@ -81,9 +81,7 @@ fn metadata_of(rows: &[Row], key: &str, value: &str) -> Option<ProjectionMetadat
 
 #[test]
 fn link_metadata_reconstructs_calls_and_defines() -> anyhow::Result<()> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(());
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let config = gobby_core::config::FalkorConfig {
         host: store.host,
         port: store.port,

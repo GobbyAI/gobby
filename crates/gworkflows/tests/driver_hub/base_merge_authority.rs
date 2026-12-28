@@ -219,7 +219,7 @@ fn definition(capability: bool) -> Value {
 
 /// Seed `case`'s hub rows in a fresh database and drive one node delivery of
 /// `git merge fixture-integration` from ROOT: whether the witness saw the step admitted, and
-/// every git read the node received. `None` when no test hub is configured.
+/// every git read the node received. Always `Some`: a missing hub panics.
 fn admitted(session: Uuid, case: Case) -> Option<(bool, Vec<(String, String)>)> {
     let db = migrated_database()?;
     seed_step_fixture(db.url(), session);

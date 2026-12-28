@@ -2,9 +2,11 @@
 
 #![cfg(unix)]
 
-use std::fs;
+use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::process::Command;
+use std::{env, fs, thread};
 
 use gobby_core::tailscale::serve::{ExposureRoute, McpMode, reconcile_exposures, remove_route};
 use tempfile::TempDir;
@@ -91,8 +93,39 @@ const UI_COMMAND: &str = "serve --yes --bg --https=443 --set-path=/ http://local
 const MCP_COMMAND: &str =
     "serve --yes --bg --https=8443 --set-path=/mcp http://localhost:60887/mcp\n";
 
+// Re-run only this test when it needs a different protection setting. Changing
+// the child environment keeps other tests in the suite protected.
+fn rerun_with_protection(value: Option<&str>) -> bool {
+    const PROTECT: &str = "GOBBY_TEST_PROTECT";
+    if env::var_os(PROTECT).as_deref() == value.map(OsStr::new) {
+        return false;
+    }
+
+    let thread = thread::current();
+    let test = thread.name().expect("libtest thread has the test name");
+    let mut child = Command::new(env::current_exe().expect("locate the suite test binary"));
+    child.args(["--exact", test, "--nocapture"]);
+    if let Some(value) = value {
+        child.env(PROTECT, value);
+    } else {
+        child.env_remove(PROTECT);
+    }
+    let output = child.output().expect("run the isolated Tailscale fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("running 1 test\n"),
+        "{test} in the fixture process exited {}\n{stdout}\n{stderr}",
+        output.status
+    );
+    true
+}
+
 #[test]
 fn reconcile_applies_only_missing_routes() {
+    if rerun_with_protection(None) {
+        return;
+    }
     let fake = FakeTailscale::new("{}", UI_APPLIED, "");
     let command = fake.command();
 
@@ -120,6 +153,9 @@ fn a_foreign_route_is_never_replaced() {
 
 #[test]
 fn a_failed_route_does_not_block_the_next() {
+    if rerun_with_protection(None) {
+        return;
+    }
     let fake = FakeTailscale::new("{}", MCP_APPLIED, "/");
 
     let results = reconcile_exposures(
@@ -153,6 +189,9 @@ fn funnel_never_publishes_a_ui_handler() {
 
 #[test]
 fn verification_failure_leaves_a_foreign_replacement_alone() {
+    if rerun_with_protection(None) {
+        return;
+    }
     let fake = FakeTailscale::new("{}", FOREIGN_UI, "");
 
     let results = reconcile_exposures(&fake.command(), DAEMON_PORT, Some(443), None);
@@ -164,6 +203,9 @@ fn verification_failure_leaves_a_foreign_replacement_alone() {
 
 #[test]
 fn funnel_installs_only_the_mcp_path() {
+    if rerun_with_protection(None) {
+        return;
+    }
     let fake = FakeTailscale::new("{}", FUNNEL_APPLIED, "");
 
     let results = reconcile_exposures(
@@ -187,6 +229,9 @@ fn funnel_installs_only_the_mcp_path() {
 
 #[test]
 fn removal_restores_the_old_route_when_persistence_fails() {
+    if rerun_with_protection(None) {
+        return;
+    }
     let fake = FakeTailscale::new(UI_APPLIED, UI_APPLIED, "");
     let command = fake.command();
 
@@ -205,4 +250,20 @@ fn removal_restores_the_old_route_when_persistence_fails() {
     let results = reconcile_exposures(&command, DAEMON_PORT, Some(443), None);
     assert_eq!(results.len(), 1);
     assert!(!results[0].as_ref().unwrap().changed);
+}
+
+#[test]
+fn test_protection_blocks_tailscale_mutations() {
+    if rerun_with_protection(Some("1")) {
+        return;
+    }
+    let fake = FakeTailscale::new("{}", UI_APPLIED, "");
+
+    let results = reconcile_exposures(&fake.command(), DAEMON_PORT, Some(443), None);
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].as_ref().unwrap_err().to_string(),
+        "Tailscale mutation blocked by GOBBY_TEST_PROTECT"
+    );
+    assert!(fake.mutations().is_empty());
 }

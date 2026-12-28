@@ -61,7 +61,7 @@ pub trait LandedIndex: Send + Sync {
     fn refresh<'a>(&'a self, landed: LandedPaths<'a>) -> BoxFut<'a, ()>;
 }
 
-/// The message was not stored, or its commit was not observed.
+/// The mailbox could not confirm that it stored the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageNotStored;
 

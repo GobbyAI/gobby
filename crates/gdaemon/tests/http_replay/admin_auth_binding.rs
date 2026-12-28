@@ -49,7 +49,7 @@ struct Rig {
 }
 
 impl Rig {
-    /// `None` when no test hub is configured.
+    /// Always `Some`: a missing hub panics.
     fn new() -> Option<Self> {
         let (run, mut client) = run_database()?;
         insert_session(&mut client, "live", "1 hour");

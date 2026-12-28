@@ -10,6 +10,7 @@ pub(crate) mod embed_cache;
 pub(crate) mod embed_transport;
 mod endpoint;
 pub mod endpoint_chat;
+pub mod endpoint_prepare;
 pub mod generate;
 pub mod generation;
 pub(crate) mod images;

@@ -15,7 +15,7 @@ use crate::ui::{
     status, tab_surface,
 };
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Clear;
 use ratatui::Frame;
 
@@ -208,6 +208,10 @@ fn render_navigation_chrome<W: WorkspaceView>(
     // The sidebar's panel only sets colours, so the overlay first wipes the
     // pane glyphs under it; the pinned column holds none.
     frame.render_widget(Clear, rect);
+    let divider = Rect::new(chrome.sidebar.edge_x(rect), rect.y, 1, rect.height);
+    frame
+        .buffer_mut()
+        .set_style(divider, Style::new().bg(chrome.palette.bar));
     sidebar::render_sidebar(frame, rect, ws, chrome)
 }
 

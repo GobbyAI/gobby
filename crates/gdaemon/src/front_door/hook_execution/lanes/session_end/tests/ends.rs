@@ -12,7 +12,7 @@ use gobby_core::write_fence::WriteFence;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::processor::Processor;
-use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, SessionSource};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -208,14 +208,14 @@ impl Fixture {
     /// Ends the fixture session through the handler and the lane's own end services, and
     /// requires the allow every accepted end answers.
     async fn end(&self, ended: Ended<'_>) -> anyhow::Result<()> {
-        self.end_with(ended, None).await
+        self.end_with(ended, None).await.map(|_| ())
     }
 
     async fn end_with(
         &self,
         ended: Ended<'_>,
         receipts: Option<&ShellReceiptOwner<NoLedger>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<HookResponse> {
         let processor = self.lanes.processor().context("the end lane's processor")?;
         let status: StatusSink = Arc::new(|_| {});
         let ports = NativeEnd {
@@ -266,7 +266,7 @@ impl Fixture {
             .await
             .map_err(|error| anyhow::anyhow!("the lane refused the session end: {error:?}"))?;
         assert_eq!(response.decision, HookDecision::Allow);
-        Ok(())
+        Ok(response)
     }
 
     /// How many hold the pool. A link task owns a clone of it until its last write is done.
@@ -605,6 +605,121 @@ fn session_end_links_the_commits_made_since_it_started() -> anyhow::Result<()> {
         assert_eq!(linked.as_array().map(Vec::len), Some(1));
         Ok(())
     })
+}
+
+async fn install_auto_link_read_probe(fixture: &Fixture, outage: bool) -> anyhow::Result<()> {
+    // Sequences keep the observations even when the failing statement rolls back.
+    fixture
+        .sql(&format!(
+            r#"BEGIN;
+             SET LOCAL ROLE NONE;
+             CREATE SEQUENCE end_link_start_reads;
+             CREATE SEQUENCE end_link_job_reads;
+             GRANT SELECT, USAGE ON SEQUENCE end_link_start_reads, end_link_job_reads
+                 TO gobby_daemon_runtime;
+             CREATE FUNCTION end_link_read_probe(session_id uuid) RETURNS boolean
+                 LANGUAGE plpgsql AS $$
+             DECLARE statement text := regexp_replace(btrim(current_query()), '[[:space:]]+', ' ', 'g');
+             BEGIN
+                 IF session_id <> '{SESSION}'::uuid THEN
+                     RETURN true;
+                 END IF;
+                 IF statement = 'SELECT to_char(created_at AT TIME ZONE ''UTC'', ''YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"'') FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3' THEN
+                     PERFORM nextval('end_link_start_reads');
+                     IF {outage} THEN
+                         RAISE EXCEPTION 'session end auto-link start read failed';
+                     END IF;
+                 ELSIF statement = 'SELECT project_id::text, machine_id::text FROM sessions WHERE id::text = $1' THEN
+                     PERFORM nextval('end_link_job_reads');
+                 END IF;
+                 RETURN true;
+             END $$;
+             ALTER TABLE sessions RENAME TO end_link_sessions;
+             CREATE VIEW sessions AS SELECT * FROM end_link_sessions WHERE end_link_read_probe(id);
+             GRANT SELECT, UPDATE ON sessions TO gobby_daemon_runtime;
+             COMMIT"#,
+        ))
+        .await
+}
+
+#[test]
+fn session_end_keeps_cleanup_when_auto_link_start_read_fails() -> anyhow::Result<()> {
+    let mut responses = Vec::new();
+    for outage in [false, true] {
+        run(async |fixture| {
+            let root = fixture.homes.user_home.join("checkout");
+            tagged_repo(&root)?;
+            register_checkout(&fixture, &root).await?;
+            fixture.seed_task(json!([])).await?;
+            fixture.seed_steps().await?;
+            fixture.seed_pane().await?;
+            fixture
+                .seed_variables(json!({EPIC: "/end-lane/epic"}))
+                .await?;
+            install_auto_link_read_probe(&fixture, outage).await?;
+
+            let response = fixture
+                .end_with(
+                    Ended {
+                        cwd: Some(&root),
+                        ..Ended::new("exit")
+                    },
+                    None,
+                )
+                .await?;
+            responses.push(response);
+            assert_eq!(fixture.status().await?, "expired");
+            assert_eq!(fixture.variables().await?, json!({}));
+            assert_eq!(fixture.steps(SESSION).await?, 0);
+            assert_eq!(fixture.steps(OTHER).await?, 1);
+            assert_eq!(fixture.pane().await?, json!(["live", null]));
+
+            let linked = tokio::time::timeout(LINK_WAIT, async {
+                let mut poll = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    poll.tick().await;
+                    let commits = fixture.commits().await?;
+                    if commits != json!([]) {
+                        return Ok::<_, anyhow::Error>(commits);
+                    }
+                }
+            })
+            .await;
+            let reads = fixture
+                .pool
+                .get()
+                .await?
+                .query_one(
+                    "SELECT start.last_value, start.is_called, job.is_called
+                     FROM end_link_start_reads AS start CROSS JOIN end_link_job_reads AS job",
+                    &[],
+                )
+                .await?;
+            assert_eq!(reads.try_get::<_, i64>(0)?, 1);
+            assert!(reads.try_get::<_, bool>(1)?, "the scoped start query ran");
+            assert_ne!(reads.try_get::<_, bool>(2)?, outage, "detached job entry");
+            if outage {
+                assert!(
+                    linked.is_err(),
+                    "the task stayed unlinked during the outage"
+                );
+            } else {
+                let commits = linked.context("the auto-link job did not finish")??;
+                let output = std::process::Command::new("/usr/bin/git")
+                    .args(["rev-parse", "--short", "HEAD"])
+                    .current_dir(&root)
+                    .env_clear()
+                    .output()?;
+                anyhow::ensure!(output.status.success(), "could not read the fixture commit");
+                let sha = std::str::from_utf8(&output.stdout)?.trim();
+                assert_eq!(commits, json!([sha]));
+            }
+            Ok(())
+        })?;
+    }
+    assert_eq!(responses[0], responses[1]);
+    assert_eq!(responses[0].context_parts, responses[1].context_parts);
+    Ok(())
 }
 
 /// Static E2. Two commits name the task; the older one predates the session.

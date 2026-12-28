@@ -634,6 +634,46 @@ fn admission_and_owner_fail_before_io() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn rendered_messages_http_clamps_large_limit_and_preserves_continuation() -> Result<()> {
+    let text: String = (0..=200)
+        .map(|index| {
+            let line = json!({
+                "type": "user",
+                "uuid": format!("synthetic-{index}"),
+                "timestamp": "2026-01-01T00:00:00Z",
+                "message": {"role": "user", "content": format!("Group {index}")}
+            });
+            format!("{line}\n")
+        })
+        .collect();
+
+    let ((first_status, first), (last_status, last)) =
+        row_fixture(&text, async |home, pool, _, _| {
+            let door = front_door(home, pool, RouteBackend::Native)?;
+            let first = request(&door, "GET", SESSION, "messages?limit=10000").await?;
+            let last = request(&door, "GET", SESSION, "messages?limit=10000&offset=200").await?;
+            Ok((response_json(first)?, response_json(last)?))
+        })?;
+
+    assert_eq!(first_status, 200, "{first}");
+    assert_eq!(first["rendered_count"], 201);
+    assert_eq!(first["returned_count"], 200);
+    assert_eq!(first["degraded"], false);
+    let groups = first["messages"].as_array().context("first-page groups")?;
+    assert_eq!(groups.len(), 200);
+    assert_eq!(groups[0]["content"], "Group 0");
+    assert_eq!(groups[199]["content"], "Group 199");
+
+    assert_eq!(last_status, 200, "{last}");
+    assert_eq!(last["rendered_count"], 201);
+    assert_eq!(last["returned_count"], 1);
+    let groups = last["messages"].as_array().context("last-page groups")?;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["content"], "Group 200");
+    Ok(())
+}
+
 fn window_fixture() -> Result<Value> {
     let corpus: Value = serde_json::from_str(WINDOW_CORPUS)?;
     corpus["cases"]

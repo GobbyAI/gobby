@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use gobby_agents::messaging::{Message, WakeDispatcher, WakeOutcome};
 use gobby_comms::model::ChannelConfig;
+use gobby_comms::responder::ResponderBackend;
 use gobby_comms::store;
 use gobby_comms::telegram_adapter::TelegramAdapter;
 use gobby_comms::telegram_fallback::NO_ELIGIBLE_RUNNING_NOTICE;
@@ -16,7 +17,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::comms_activation::OperatorIoInputs;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{CHAT, Rig, TelegramLoopback, WAIT, sink_failure, telegram_channel};
@@ -57,26 +58,56 @@ impl WakeDispatcher for Wakes {
     }
 }
 
-struct Native {
-    rig: Rig,
-    loopback: TelegramLoopback,
+/// How a daemon's lease ends while it still has work.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Loss {
+    /// The next lease already raised the epoch.
+    Replaced,
+    /// The pool's binding was revoked.
+    Revoked,
+    /// Only the fence is marked: the epoch is still its own and the pool still bound to it.
+    Marked,
+}
+
+impl Loss {
+    pub(super) const ALL: [Self; 3] = [Self::Replaced, Self::Revoked, Self::Marked];
+}
+
+pub(super) struct Native {
+    pub(super) rig: Rig,
+    pub(super) loopback: TelegramLoopback,
     wakes: Arc<Wakes>,
-    project: Uuid,
+    pub(super) project: Uuid,
     identity: Uuid,
 }
 
 impl Native {
-    async fn new() -> Result<Self> {
+    pub(super) async fn new() -> Result<Self> {
+        Self::configured(Map::new()).await
+    }
+
+    /// With `config` added to the rig's active values.
+    pub(super) async fn configured(config: Map<String, Value>) -> Result<Self> {
+        Self::with_chat(config, None).await
+    }
+
+    /// With `chat_backend` behind its comms sessions.
+    pub(super) async fn with_chat(
+        mut config: Map<String, Value>,
+        chat_backend: Option<Arc<dyn ResponderBackend>>,
+    ) -> Result<Self> {
         let loopback = TelegramLoopback::new().await?;
+        config.extend(loopback.config());
         let root = loopback.root.clone();
         let wakes = Arc::new(Wakes::default());
         let rig = Rig::composed(
             [],
-            loopback.config(),
+            config,
             OperatorIoInputs {
                 telegram_adapter: Some(Arc::new(move |writer| {
                     TelegramAdapter::with_api_root(&root, writer)
                 })),
+                chat_backend,
                 ..Default::default()
             },
             Some(wakes.clone()),
@@ -92,7 +123,7 @@ impl Native {
         })
     }
 
-    async fn seat(&self, status: &str) -> Result<Uuid> {
+    pub(super) async fn seat(&self, status: &str) -> Result<Uuid> {
         self.rig.session(self.project, status, "codex", None).await
     }
 
@@ -124,12 +155,12 @@ impl Native {
     }
 
     /// An enrolled operator channel whose saved target is `holder`.
-    async fn saved_channel(&self, name: &str, holder: Uuid) -> Result<ChannelConfig> {
+    pub(super) async fn saved_channel(&self, name: &str, holder: Uuid) -> Result<ChannelConfig> {
         self.saved_targets(name, json!({CONVERSATION: holder}))
             .await
     }
 
-    async fn saved_targets(&self, name: &str, targets: Value) -> Result<ChannelConfig> {
+    pub(super) async fn saved_targets(&self, name: &str, targets: Value) -> Result<ChannelConfig> {
         let mut channel = telegram_channel(name, self.project);
         channel
             .config_json
@@ -184,7 +215,47 @@ impl Native {
         Ok(id)
     }
 
-    async fn start(&self, channel: &ChannelConfig) -> Result<()> {
+    /// Gives the daemon the deployment's lease at `epoch`; what still runs under another is stale.
+    pub(super) async fn lease(&self, epoch: i64) -> Result<()> {
+        const DEPLOYMENT: &str = "native-operator-fixture";
+        self.rig
+            .pool
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO deployment_runtime \
+                   (deployment_token, fencing_epoch, grant_signing_secret) \
+                 VALUES ($1, $2, 'synthetic') \
+                 ON CONFLICT (deployment_token) DO UPDATE SET fencing_epoch = $2",
+                &[&DEPLOYMENT, &epoch],
+            )
+            .await?;
+        self.rig
+            .pool
+            .rebind_fence(WriteFence::new(DEPLOYMENT, epoch));
+        Ok(())
+    }
+
+    /// What `work` gives when it was admitted under lease 1 and that lease then ended by `loss`.
+    pub(super) async fn after_losing<T>(
+        &self,
+        loss: Loss,
+        work: impl Future<Output = T>,
+    ) -> Result<T> {
+        let pool = &self.rig.pool;
+        let admitted = pool.capture_fence();
+        match loss {
+            Loss::Replaced => self.lease(2).await?,
+            Loss::Revoked => {
+                pool.revoke_fence();
+                return Ok(work.await);
+            }
+            Loss::Marked => admitted.write_fence_for(pool)?.mark_lost(),
+        }
+        Ok(admitted.scope(work).await)
+    }
+
+    pub(super) async fn start(&self, channel: &ChannelConfig) -> Result<()> {
         self.rig
             .activation
             .operator_io()
@@ -194,7 +265,7 @@ impl Native {
             .map_err(sink_failure)
     }
 
-    async fn empty_poll(&self, channel: &ChannelConfig) -> Result<()> {
+    pub(super) async fn empty_poll(&self, channel: &ChannelConfig) -> Result<()> {
         self.rig
             .activation
             .sink()
@@ -223,12 +294,12 @@ impl Native {
         });
     }
 
-    async fn target(&self, channel: &ChannelConfig) -> Result<Value> {
+    pub(super) async fn target(&self, channel: &ChannelConfig) -> Result<Value> {
         Ok(self.rig.config(channel).await?["telegram_agent_targets"][CONVERSATION].clone())
     }
 
     /// Mailbox rows as (id, sender, recipient, content, operator mark), oldest first.
-    async fn mailbox(&self) -> Result<Vec<(Uuid, Uuid, Uuid, String, bool)>> {
+    pub(super) async fn mailbox(&self) -> Result<Vec<(Uuid, Uuid, Uuid, String, bool)>> {
         Ok(self
             .rig
             .pool
@@ -252,7 +323,7 @@ impl Native {
     }
 
     /// How many chat messages containing `text` Telegram received.
-    fn sent(&self, text: &str) -> usize {
+    pub(super) fn sent(&self, text: &str) -> usize {
         self.loopback
             .calls("sendMessage")
             .iter()
@@ -434,7 +505,6 @@ async fn a_deleted_target_with_no_eligible_seat_is_cleared_with_the_notice() -> 
 /// order: once the second is settled, the first has had its turn.
 #[tokio::test]
 async fn a_transition_from_a_lost_lease_writes_nothing_after_the_lease_returns() -> Result<()> {
-    const DEPLOYMENT: &str = "native-operator-fixture";
     let native = Native::new().await?;
     let stale = native.seat("active").await?;
     let current = native.seat("active").await?;
@@ -445,22 +515,15 @@ async fn a_transition_from_a_lost_lease_writes_nothing_after_the_lease_returns()
         )
         .await?;
     native.start(&channel).await?;
+    native.lease(1).await?;
     let client = native.rig.pool.get().await?;
-    client
-        .execute(
-            "INSERT INTO deployment_runtime \
-               (deployment_token, fencing_epoch, grant_signing_secret) \
-             VALUES ($1, 1, 'synthetic')",
-            &[&DEPLOYMENT],
-        )
-        .await?;
-    native.rig.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
     client
         .execute(
             "DELETE FROM sessions WHERE id = ANY($1)",
             &[&vec![stale, current]],
         )
         .await?;
+    drop(client);
 
     // The first transition's drain waits here until the lease has changed hands.
     let held = native
@@ -470,14 +533,7 @@ async fn a_transition_from_a_lost_lease_writes_nothing_after_the_lease_returns()
         .binding_lock(channel.id)
         .await;
     native.transition(stale, "deleted");
-    client
-        .execute(
-            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
-            &[&DEPLOYMENT],
-        )
-        .await?;
-    drop(client);
-    native.rig.pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+    native.lease(2).await?;
     drop(held);
     native.transition(current, "deleted");
 
@@ -587,7 +643,7 @@ async fn an_interrupted_delivery_is_settled_once_and_keeps_its_wake() -> Result<
     Ok(())
 }
 
-/// Until a question controller is composed, an answer is an ordinary message.
+/// The replied-to message names no pending question, so the reply is an ordinary message.
 #[tokio::test]
 async fn a_reply_to_a_question_reaches_the_session_as_a_message() -> Result<()> {
     let native = Native::new().await?;

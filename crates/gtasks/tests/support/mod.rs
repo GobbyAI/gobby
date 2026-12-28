@@ -2,7 +2,7 @@ use anyhow::Result;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::start_migrated_run_database;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use tokio_postgres::{Client, NoTls};
 
 pub const PROJECT: &str = "10000000-0000-0000-0000-000000000001";
@@ -20,14 +20,7 @@ pub fn with_database(test: impl AsyncFnOnce(Client) -> Result<()>) -> Result<()>
 }
 
 pub fn with_database_url(test: impl AsyncFnOnce(Client, String) -> Result<()>) -> Result<()> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
     let database = start_migrated_run_database(

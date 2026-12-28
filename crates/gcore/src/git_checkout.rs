@@ -37,7 +37,8 @@ const HISTORY_CAP: u64 = 16 * 1024 * 1024;
 
 /// The read cannot answer: the checkout failed verification, holds metadata the snapshot does
 /// not carry, or Git failed or ran out of time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("checkout evidence is unavailable")]
 pub struct Unavailable;
 
 /// A no-follow observation of the Git metadata belonging to a held checkout directory.
@@ -49,6 +50,13 @@ pub struct CheckoutIdentity {
     own: Identity,
     common: Identity,
     linked: bool,
+}
+
+/// Digests of the effective repository-local files admitted for a removal.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemovalConfig {
+    common: [u8; 32],
+    worktree: Option<[u8; 32]>,
 }
 
 impl CheckoutIdentity {
@@ -74,6 +82,10 @@ impl CheckoutIdentity {
 
     pub fn is_current(&self) -> bool {
         Self::at_path(&self.root_path).ok().as_ref() == Some(self)
+    }
+
+    pub fn removal_config(&self) -> Result<RemovalConfig, Unavailable> {
+        snapshot::removal_config(self).map_err(|_| Unavailable)
     }
 
     /// The registered root owns this common directory through its own `.git` directory.

@@ -403,7 +403,10 @@ def _validated_annotation(spec: RegistrySpec) -> object:
 
 
 def _carrier_spec(spec: RegistrySpec) -> dict[str, Any]:
-    serializer = CarrierSerializer()
+    schema = CarrierSerializer().schema(TypeAdapter(_validated_annotation(spec)).core_schema)
+    # Two-sided integer spec bounds precede strictness in the native registry.
+    if schema["type"] == "int" and {"ge", "le", "strict"} <= schema.keys():
+        schema["strict"] = schema.pop("strict")
     entry: dict[str, Any] = {
         "key": spec.key,
         "pattern": isinstance(spec, ConfigPatternSpec),
@@ -413,7 +416,7 @@ def _carrier_spec(spec: RegistrySpec) -> dict[str, Any]:
         "sourcePath": spec.source_path,
         "placeholders": list(spec.placeholders) if isinstance(spec, ConfigPatternSpec) else [],
         "referenceFields": [field.name for field in config_structured_reference_fields(spec)],
-        "schema": serializer.schema(TypeAdapter(_validated_annotation(spec)).core_schema),
+        "schema": schema,
         "fields": [
             {
                 "name": field.name,

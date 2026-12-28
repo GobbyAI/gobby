@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -15,6 +16,7 @@ use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, json};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_postgres::{Client, error::SqlState};
 
@@ -29,7 +31,8 @@ const RUN: Uuid = Uuid::from_u128(4);
 const TERMINAL: Uuid = Uuid::from_u128(5);
 const DEPLOYMENT: &str = "9700000000000001";
 
-struct DeadTerminal;
+#[derive(Default)]
+struct DeadTerminal(AtomicUsize);
 
 impl SpawnIo for DeadTerminal {
     fn node_connected(&self, _: Uuid) -> bool {
@@ -46,7 +49,10 @@ impl SpawnIo for DeadTerminal {
     }
 
     fn compensate(&self, _: Uuid, _: bool) -> BoxFut<'_, bool> {
-        Box::pin(async { true })
+        Box::pin(async {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            true
+        })
     }
 
     fn stop_unsettled_launch(&self, _: Uuid, _: TerminalIncarnation) -> BoxFut<'_, bool> {
@@ -63,7 +69,11 @@ impl SpawnIo for DeadTerminal {
 }
 
 #[derive(Default)]
-struct WaitingParent(Mutex<Vec<CompletionHandoff>>);
+struct WaitingParent {
+    delivered: Mutex<Vec<CompletionHandoff>>,
+    interrupt_next: AtomicBool,
+    offered: Notify,
+}
 
 impl CompletionDelivery for WaitingParent {
     fn deliver_completion(
@@ -71,7 +81,11 @@ impl CompletionDelivery for WaitingParent {
         handoff: CompletionHandoff,
     ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
         Box::pin(async move {
-            self.0.lock().unwrap().push(handoff);
+            if self.interrupt_next.swap(false, Ordering::Relaxed) {
+                self.offered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.delivered.lock().unwrap().push(handoff);
             Ok(())
         })
     }
@@ -80,7 +94,7 @@ impl CompletionDelivery for WaitingParent {
 #[test]
 fn a_recovered_spawn_end_hands_completion_to_its_waiting_parent_once() -> Result<()> {
     assert!(
-        matches!(recover_completion(false)?.as_slice(), [CompletionHandoff::Existing { run_id, .. }] if *run_id == RUN)
+        matches!(recover_completion(RecoveryCase::Uninterrupted)?.as_slice(), [CompletionHandoff::Existing { run_id, .. }] if *run_id == RUN)
     );
     Ok(())
 }
@@ -88,50 +102,112 @@ fn a_recovered_spawn_end_hands_completion_to_its_waiting_parent_once() -> Result
 #[test]
 fn a_retired_lease_cannot_settle_or_deliver_an_uncertain_spawn() -> Result<()> {
     assert!(
-        matches!(recover_completion(true)?.as_slice(), [CompletionHandoff::Existing { run_id, .. }] if *run_id == RUN)
+        matches!(recover_completion(RecoveryCase::ReplacedLease)?.as_slice(), [CompletionHandoff::Existing { run_id, .. }] if *run_id == RUN)
     );
     Ok(())
 }
 
-fn recover_completion(replace_lease: bool) -> Result<Vec<CompletionHandoff>> {
-    with_spawn_fixture(async move |pool, host, parent| {
+#[test]
+fn interrupted_retirement_retries_completion_without_repeating_cleanup() -> Result<()> {
+    let delivered = recover_completion(RecoveryCase::InterruptedDelivery)?;
+    assert_eq!(
+        delivered,
+        [CompletionHandoff::Existing {
+            run_id: RUN,
+            message: None
+        }]
+    );
+    Ok(())
+}
+
+enum RecoveryCase {
+    Uninterrupted,
+    ReplacedLease,
+    InterruptedDelivery,
+}
+
+fn recover_completion(case: RecoveryCase) -> Result<Vec<CompletionHandoff>> {
+    with_spawn_fixture(async move |pool, host, parent, io| {
         let client = pool.get().await?;
-        let host =
-            if replace_lease {
-                pool.revoke_fence();
-                client.execute(
-                "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
-                &[&DEPLOYMENT],
-            ).await?;
-                pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
-                host.fence
-                    .clone()
-                    .scope(host.recover_unsettled(false))
-                    .await;
-                let unchanged: String = client
-                    .query_one("SELECT status FROM agent_runs WHERE id = $1", &[&RUN])
-                    .await?
-                    .get(0);
-                assert_eq!(unchanged, "pending");
-                assert!(parent.0.lock().unwrap().is_empty());
-                SpawnHost::new(
-                    Arc::clone(&pool),
-                    MACHINE,
-                    Arc::new(DeadTerminal),
-                    Duration::ZERO,
+        let host = if matches!(case, RecoveryCase::ReplacedLease) {
+            pool.revoke_fence();
+            client
+                .execute(
+                    "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                    &[&DEPLOYMENT],
                 )
+                .await?;
+            pool.rebind_fence(WriteFence::new(DEPLOYMENT, 2));
+            host.fence
+                .clone()
+                .scope(host.recover_unsettled(false))
+                .await;
+            let unchanged: String = client
+                .query_one("SELECT status FROM agent_runs WHERE id = $1", &[&RUN])
+                .await?
+                .get(0);
+            assert_eq!(unchanged, "pending");
+            assert!(parent.delivered.lock().unwrap().is_empty());
+            SpawnHost::new(Arc::clone(&pool), MACHINE, io.clone(), Duration::ZERO)
                 .map_err(|error| anyhow::anyhow!(error))?
                 .with_completion(Some(parent.clone()))
-            } else {
-                host
-            };
-        host.fence
-            .clone()
-            .scope(async {
-                host.recover_unsettled(false).await;
-                host.recover_unsettled(false).await;
-            })
-            .await;
+        } else {
+            host
+        };
+        if matches!(case, RecoveryCase::InterruptedDelivery) {
+            client
+                .execute(
+                    "INSERT INTO completion_subscribers (completion_id, session_id) VALUES ($1, $2)",
+                    &[&RUN, &PARENT],
+                )
+                .await?;
+            parent.interrupt_next.store(true, Ordering::Relaxed);
+            {
+                let recovery = host.fence.clone().scope(host.recover_unsettled(false));
+                tokio::pin!(recovery);
+                tokio::select! {
+                    offered = tokio::time::timeout(Duration::from_secs(5), parent.offered.notified()) => {
+                        offered?;
+                    }
+                    _ = &mut recovery => anyhow::bail!("recovery ended without offering a completion"),
+                }
+            }
+            let retired = client
+                .query_one(
+                    "SELECT status, EXISTS (SELECT 1 FROM completion_subscribers
+                     WHERE completion_id = $1 AND session_id = $2)
+                     FROM agent_runs WHERE id = $1",
+                    &[&RUN, &PARENT],
+                )
+                .await?;
+            assert_eq!(retired.get::<_, String>(0), "cancelled");
+            assert!(
+                retired.get::<_, bool>(1),
+                "the waiting parent is still subscribed"
+            );
+            assert!(parent.delivered.lock().unwrap().is_empty());
+            assert_eq!(io.0.load(Ordering::Relaxed), 1, "cleanup already ran");
+            host.fence
+                .clone()
+                .scope(async {
+                    host.retry_retirements().await;
+                    host.retry_retirements().await;
+                })
+                .await;
+            assert_eq!(
+                io.0.load(Ordering::Relaxed),
+                1,
+                "completion retry must not repeat cleanup"
+            );
+        } else {
+            host.fence
+                .clone()
+                .scope(async {
+                    host.recover_unsettled(false).await;
+                    host.recover_unsettled(false).await;
+                })
+                .await;
+        }
         let row = client
             .query_one(
                 "SELECT status, parent_session_id FROM agent_runs WHERE id = $1",
@@ -142,12 +218,12 @@ fn recover_completion(replace_lease: bool) -> Result<Vec<CompletionHandoff>> {
             (row.get::<_, String>(0).as_str(), row.get::<_, Uuid>(1)),
             ("cancelled", PARENT)
         );
-        Ok(std::mem::take(&mut *parent.0.lock().unwrap()))
+        Ok(std::mem::take(&mut *parent.delivered.lock().unwrap()))
     })
 }
 
 fn with_spawn_fixture<T>(
-    exercise: impl AsyncFnOnce(Arc<Pool>, SpawnHost, Arc<WaitingParent>) -> Result<T>,
+    exercise: impl AsyncFnOnce(Arc<Pool>, SpawnHost, Arc<WaitingParent>, Arc<DeadTerminal>) -> Result<T>,
 ) -> Result<T> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
@@ -187,7 +263,8 @@ fn with_spawn_fixture<T>(
             )).await?;
             pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
             let parent = Arc::new(WaitingParent::default());
-            let host = SpawnHost::new(Arc::clone(&pool), MACHINE, Arc::new(DeadTerminal), Duration::ZERO)
+            let io = Arc::new(DeadTerminal::default());
+            let host = SpawnHost::new(Arc::clone(&pool), MACHINE, io.clone(), Duration::ZERO)
                 .map_err(|error| anyhow::anyhow!(error))?
                 .with_completion(Some(parent.clone()));
             let metadata = json!({
@@ -211,7 +288,7 @@ fn with_spawn_fixture<T>(
             )).await?;
 
             drop(client);
-            exercise(pool, host, parent).await
+            exercise(pool, host, parent, io).await
         });
     database.teardown()?;
     result
@@ -265,7 +342,7 @@ fn reserve_failed_recovery_leaves_session_unlocked_while_waiting_for_the_end() -
 }
 
 fn overlap_with_session_end(settlement: SpawnSettlement) -> Result<(bool, EndedRunOutcome)> {
-    with_spawn_fixture(async move |pool, host, parent| {
+    with_spawn_fixture(async move |pool, host, parent, _io| {
         let observer = pool.get().await?;
         let terminal = observer
             .query_one(
@@ -414,7 +491,7 @@ fn overlap_with_session_end(settlement: SpawnSettlement) -> Result<(bool, EndedR
             &[&CHILD],
         ).await?.get(0);
         assert_eq!(starts, 0);
-        assert_eq!(parent.0.lock().unwrap().len(), 1);
+        assert_eq!(parent.delivered.lock().unwrap().len(), 1);
         Ok((changed, ended))
     })
 }

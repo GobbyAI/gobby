@@ -22,6 +22,8 @@ use std::time::Duration;
 use gobby_agents::capture::TerminalIncarnation;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
+use gobby_agents::spawn_prepare::SpawnPrepareError;
+use gobby_core::checkout_admission::{self, Error as CheckoutError, Kind as CheckoutKind};
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
@@ -58,13 +60,7 @@ pub trait SpawnIo: Send + Sync {
         _: &'a SpawnPayload,
         cwd: &'a str,
     ) -> BoxFut<'a, Option<LaunchPlan>> {
-        Box::pin(async move {
-            Some(LaunchPlan {
-                argv: Vec::new(),
-                env: BTreeMap::new(),
-                cwd: cwd.to_owned(),
-            })
-        })
+        Box::pin(async move { Some(LaunchPlan::new(Vec::new(), BTreeMap::new(), cwd.to_owned())) })
     }
 
     fn build_root<'a>(&'a self, root: &'a str) -> BoxFut<'a, Option<String>> {
@@ -85,6 +81,14 @@ pub struct LaunchPlan {
     env: BTreeMap<String, String>,
     cwd: String,
 }
+
+impl LaunchPlan {
+    /// Assemble the command, environment, and working directory for a local spawn.
+    pub fn new(argv: Vec<String>, env: BTreeMap<String, String>, cwd: String) -> Self {
+        Self { argv, env, cwd }
+    }
+}
+
 pub(crate) type SpawnSlot = tokio::sync::watch::Receiver<Option<Arc<SpawnHost>>>;
 
 /// A health probe distinguishes authoritative death from a missing answer.
@@ -251,6 +255,30 @@ impl SpawnHost {
         let result = self
             .pool
             .transaction(None, async |tx| {
+                if selection.machine == self.machine {
+                    let selected = selection
+                        .checkout
+                        .worktree
+                        .map(|id| (CheckoutKind::Worktree, id))
+                        .or_else(|| selection.checkout.clone.map(|id| (CheckoutKind::Clone, id)));
+                    let admitted = checkout_admission::admit_path(
+                        tx,
+                        selection.machine,
+                        selection.project,
+                        &selection.checkout.cwd,
+                    )
+                    .await;
+                    match admitted {
+                        Ok(identity) if selected.is_none() || selected == identity => (),
+                        Ok(_) | Err(CheckoutError::Stale) => {
+                            return Ok(Err(routed_refusal("checkout_stale", "Checkout changed")));
+                        }
+                        Err(CheckoutError::Busy) => {
+                            return Ok(Err(routed_refusal("checkout_busy", "Checkout is busy")));
+                        }
+                        Err(CheckoutError::Transaction(error)) => return Err(error.into()),
+                    }
+                }
                 // Task claims take the task row before session-variable locks.
                 let locked_task = match args.task_id.as_deref() {
                     Some(reference) => {
@@ -355,7 +383,18 @@ impl SpawnHost {
         {
             self.release_placement(attempt);
         }
-        let result = result.map_err(|_| SpawnError::Failed)?;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => match error.downcast_ref::<SpawnPrepareError>() {
+                Some(SpawnPrepareError::Checkout(CheckoutError::Busy)) => {
+                    return Ok(routed_refusal("checkout_busy", "Checkout is busy"));
+                }
+                Some(SpawnPrepareError::Checkout(CheckoutError::Stale)) => {
+                    return Ok(routed_refusal("checkout_stale", "Checkout changed"));
+                }
+                _ => return Err(SpawnError::Failed),
+            },
+        };
         let (attempt, sandbox) = match result {
             Ok(prepared) => prepared,
             Err(refusal) => return Ok(refusal),
@@ -623,22 +662,25 @@ impl SpawnHost {
         if attempt.identity.machine_id == self.machine {
             self.finish_retirement(attempt.identity.run_id, clean_isolation)
                 .await;
+        } else {
+            self.deliver_failed_completion(attempt.identity.run_id)
+                .await;
         }
-        self.deliver_failed_completion(attempt.identity.run_id)
-            .await;
     }
 
-    async fn deliver_failed_completion(&self, run_id: Uuid) {
+    async fn deliver_failed_completion(&self, run_id: Uuid) -> bool {
         if let Some(completion) = &self.completion
             && self.holds_lease().await
         {
-            let _ = completion
+            return completion
                 .deliver_completion(CompletionHandoff::Existing {
                     run_id,
                     message: None,
                 })
-                .await;
+                .await
+                .is_ok();
         }
+        false
     }
 }
 

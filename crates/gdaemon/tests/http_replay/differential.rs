@@ -36,7 +36,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::common::{close_read_client, serve_http1};
+use crate::common::{close_read_client, serve_http1_with_close_trace};
 
 use super::backend::{
     Backends, Leg, NO_NATIVE_BACKEND, native_family, start_listener_task, stub_target_task,
@@ -402,13 +402,20 @@ where
 /// test, so it is real. The caller stops it, so a caller that starts many targets can stop each
 /// one, and a connection that fails to serve or close fails the caller's leg.
 pub async fn recorded_target_task(recorded: &Value) -> RecordedTarget {
+    recorded_target_with_close_trace(recorded, false).await
+}
+
+pub(super) async fn recorded_target_with_close_trace(
+    recorded: &Value,
+    trace_close: bool,
+) -> RecordedTarget {
     let content_type = recorded["headers"]["content-type"].as_str();
     let body: Vec<u8> = match &recorded["body"] {
         Value::Null => Vec::new(),
         Value::String(text) if !is_json(content_type) => text.clone().into_bytes(),
         body => serde_json::to_vec(body).expect("serialize recorded body"),
     };
-    serve_recorded(recorded, Vec::new(), body).await
+    serve_recorded_with_close_trace(recorded, Vec::new(), body, trace_close).await
 }
 
 /// Serve `body` with the status and headers of `recorded`, plus `extra` headers after them.
@@ -416,6 +423,15 @@ pub(super) async fn serve_recorded(
     recorded: &Value,
     extra: Vec<(String, String)>,
     body: Vec<u8>,
+) -> RecordedTarget {
+    serve_recorded_with_close_trace(recorded, extra, body, false).await
+}
+
+async fn serve_recorded_with_close_trace(
+    recorded: &Value,
+    extra: Vec<(String, String)>,
+    body: Vec<u8>,
+    trace_close: bool,
 ) -> RecordedTarget {
     let status = u16::try_from(recorded["status"].as_u64().expect("recorded status"))
         .expect("status fits u16");
@@ -452,7 +468,7 @@ pub(super) async fn serve_recorded(
                 )
             }
         });
-        serve_http1(stream, service)
+        serve_http1_with_close_trace(stream, service, trace_close)
     })
 }
 

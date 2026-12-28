@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, HTTPException, Request
 from mcp.types import CallToolResult
 from starlette.requests import HTTPConnection
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from gobby import runner_backend
@@ -48,6 +48,7 @@ from gobby.servers.auth_service import request_path
 from gobby.servers.responses import JSONResponse
 from gobby.servers.routes._database import require_hub_database
 from gobby.servers.routes.mcp.endpoints import request_context
+from gobby.servers.routes.mcp.endpoints._compat_stream import stream_json_reply
 from gobby.servers.routes.mcp.endpoints.compat_server_check import server_resolution
 from gobby.servers.routes.mcp.endpoints.discovery import _mcp_call_timeout
 from gobby.servers.routes.mcp.endpoints.execution import _http_request_scope
@@ -282,9 +283,7 @@ def _encode_reply(reply: Any, cap: int) -> tuple[int, Callable[[], Iterator[byte
 
 def _streamed(encoded: tuple[int, Callable[[], Iterator[bytes]]]) -> Response:
     size, body = encoded
-    return StreamingResponse(
-        body(), media_type="application/json", headers={"content-length": str(size)}
-    )
+    return stream_json_reply(body(), size)
 
 
 def _route_reply(reply: Any) -> Response:

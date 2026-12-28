@@ -133,7 +133,14 @@ where
             context.extension::<VoiceWsHostPort>(),
         ) {
             (Some(attached), Some(host)) => {
-                Arc::new(VoiceWs::new(host.0.clone(), attached, None)).ports()
+                let service = context
+                    .extension::<Arc<dyn stt::SttEngine>>()
+                    .map(|engine| VoiceService::new(Some(Arc::clone(engine.as_ref())), None));
+                Arc::new(
+                    VoiceWs::new(host.0.clone(), attached, service)
+                        .with_config(context.subscribe_config()),
+                )
+                .ports()
             }
             _ => WsFamilyPorts::default(),
         }

@@ -263,10 +263,7 @@ fn lifecycle_routes_follow_python_order_and_bodies() {
 
 #[test]
 fn clear_marks_project_files_pending_and_preserves_other_projects() {
-    let Some(falkor) = isolated_falkor().expect("Falkor test guard") else {
-        eprintln!("lifecycle projection checks require GOBBY_TEST_FALKOR_PASSWORD");
-        return;
-    };
+    let falkor = isolated_falkor().expect("Falkor test guard");
     let fixture = Fixture::new();
     let project = fixture.projected_checkout(&falkor);
     let other = PROJECT.to_owned();
@@ -379,10 +376,7 @@ fn clear_marks_project_files_pending_and_preserves_other_projects() {
 
 #[test]
 fn rebuild_returns_the_cli_payload_and_400_on_failure() {
-    let Some(falkor) = isolated_falkor().expect("Falkor test guard") else {
-        eprintln!("lifecycle projection checks require GOBBY_TEST_FALKOR_PASSWORD");
-        return;
-    };
+    let falkor = isolated_falkor().expect("Falkor test guard");
     let fixture = Fixture::new();
     assert!(
         fixture.database().name().is_some(),
@@ -421,10 +415,7 @@ fn rebuild_returns_the_cli_payload_and_400_on_failure() {
 
 #[test]
 fn clear_waits_for_the_existing_project_lock() {
-    let Some(falkor) = isolated_falkor().expect("Falkor test guard") else {
-        eprintln!("lifecycle lock checks require GOBBY_TEST_FALKOR_PASSWORD");
-        return;
-    };
+    let falkor = isolated_falkor().expect("Falkor test guard");
     let fixture = Fixture::new();
     let project = fixture.projected_checkout(&falkor);
     let mut router = fixture.router(true);

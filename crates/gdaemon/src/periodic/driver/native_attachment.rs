@@ -68,5 +68,6 @@ impl Lease {
         let succeeded = current.succeeded.clone();
         self.start_natives(&succeeded, Some(proof));
         self.start_generation_natives(None);
+        self.registry.warn_periodic_health(proof.generation());
     }
 }

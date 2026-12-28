@@ -1,7 +1,7 @@
 //! Engine-backed check of the provenance column the wiki facts edge queries return.
 //!
 //! It reaches only the store `gobby_test_support::falkor_store::isolated_falkor` admits (which
-//! refuses the live store's address), returns early when `GOBBY_TEST_FALKOR_PASSWORD` is unset, and
+//! refuses the live store's address), fails when `GOBBY_TEST_FALKOR_PASSWORD` is unset, and
 //! writes into a uniquely named graph that is deleted when the test ends.
 
 use super::*;
@@ -57,9 +57,7 @@ fn provenances(
 /// UNRESOLVED.
 #[test]
 fn call_edges_default_to_extracted() -> anyhow::Result<()> {
-    let Some(store) = gobby_test_support::falkor_store::isolated_falkor()? else {
-        return Ok(());
-    };
+    let store = gobby_test_support::falkor_store::isolated_falkor()?;
     let config = gobby_core::config::FalkorConfig {
         host: store.host,
         port: store.port,

@@ -25,7 +25,7 @@ use super::GitVerificationError as Error;
 /// The daemon's limit for reading a checkout, `OUTPUT_MAX` in `checkout_read.rs`.
 const OUTPUT_MAX: u64 = 8 * 1024 * 1024;
 /// The daemon's limit for one file, `FILE_MAX` in `checkout_create_effects.rs`.
-const FILE_MAX: u64 = 1024 * 1024;
+pub(super) const FILE_MAX: u64 = 1024 * 1024;
 /// The Python merge resolver's limit for one Git merge, in `worktrees/merge/resolver.py`.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 /// The mode Git gives a tracked symbolic link.
@@ -142,6 +142,11 @@ impl Repository {
 
     pub(super) fn root(&self) -> &Path {
         self.identity.root_path()
+    }
+
+    pub(super) fn into_verification_directory(self) -> Result<(OwnedFd, CheckoutIdentity), Error> {
+        self.current()?;
+        Ok((self.root, self.identity))
     }
 
     pub(super) fn owns_repository_of(&self, other: &Self) -> bool {
@@ -704,7 +709,7 @@ impl Repository {
     }
 }
 
-fn git_command(args: &[&str], env: &[(&str, &OsStr)]) -> Command {
+pub(super) fn git_command(args: &[&str], env: &[(&str, &OsStr)]) -> Command {
     let mut command = clean_git();
     command
         .envs(env.iter().copied())
