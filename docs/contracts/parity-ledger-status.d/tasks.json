@@ -197,15 +197,15 @@
   },
   "HTTP GET /api/tasks/{task_id}": {
     "status": "delegated",
-    "note": "Native for admitted Tasks reads. Recording: `tasks_http_get_uuid` in `tests/contracts/fixtures/b0_read/matrix.json`. D84 `tasks.http-detail.foreign-object`: HTTP 404 with {\"detail\":\"Not Found\"} for the foreign task. Isolated variant: `tests/contracts/fixtures/b0_read/confinement.json`."
+    "note": "Native for admitted Tasks reads. Recording: `tasks_http_get_uuid` in `tests/contracts/fixtures/b0_read/matrix.json`."
   },
   "HTTP GET /api/tasks/{task_id}/comments": {
     "status": "delegated",
-    "note": "Native for admitted Tasks reads. Recording: `tasks_http_comments_list_paged_thread` in `tests/contracts/fixtures/b0_read/matrix.json`. D84 `tasks.http-comments.foreign-object`: HTTP 404 with {\"detail\":\"Not Found\"} for the foreign task. Isolated variant: `tests/contracts/fixtures/b0_read/confinement.json`."
+    "note": "Native for admitted Tasks reads. Recording: `tasks_http_comments_list_paged_thread` in `tests/contracts/fixtures/b0_read/matrix.json`."
   },
   "HTTP GET /api/tasks/{task_id}/dependencies": {
     "status": "delegated",
-    "note": "Native for admitted Tasks reads. Recording: `tasks_http_dependencies_list_both` in `tests/contracts/fixtures/b0_read/matrix.json`. D84 `tasks.http-dependencies.foreign-root`: HTTP 404 with {\"detail\":\"Not Found\"} for the foreign root. Isolated variant: `tests/contracts/fixtures/b0_read/confinement.json`. D84 `tasks.http-dependencies.foreign-branch`: HTTP 200 with the local root and the locally reachable nodes. Foreign nodes and their incident edges are excluded before traversal. Isolated variant: `tests/contracts/fixtures/b0_read/confinement.json`."
+    "note": "Native for admitted Tasks reads. Recording: `tasks_http_dependencies_list_both` in `tests/contracts/fixtures/b0_read/matrix.json`."
   },
   "HTTP PATCH /api/tasks/{task_id}": {
     "status": "proxied",
