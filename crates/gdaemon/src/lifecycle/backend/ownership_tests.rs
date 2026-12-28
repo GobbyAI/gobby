@@ -620,7 +620,7 @@ const EXPIRY_COHORT: [OwnerKey; 2] = [
     OwnerKey::Recovery(RecoverySlot::PendingInteractionExpire),
 ];
 
-fn chat_native() -> [ActivationEntry<()>; 1] {
+fn chat_native() -> [ActivationEntry<Arc<FamilyContext>>; 1] {
     [ActivationEntry {
         family: &gobby_chat::CHAT,
         backend: RouteBackend::Native,
