@@ -16,7 +16,7 @@ use super::services::ServiceConfigSource;
 pub(crate) struct ConfigLayers {
     daemon: Option<DaemonServedConfig>,
     mode: ConfigMode,
-    hub_fallback_reason: Option<String>,
+    daemon_fallback: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,7 +48,7 @@ pub(crate) fn read_config_layers() -> anyhow::Result<ConfigLayers> {
         Ok(ConfigLayers {
             daemon: None,
             mode: ConfigMode::Hub,
-            hub_fallback_reason: None,
+            daemon_fallback: false,
         })
     }
 }
@@ -63,20 +63,13 @@ fn layers_from_daemon_result(
             ConfigLayers {
                 daemon: Some(daemon),
                 mode: ConfigMode::Daemon,
-                hub_fallback_reason: None,
+                daemon_fallback: false,
             }
         }
-        Ok(None) => ConfigLayers {
+        Ok(None) | Err(_) => ConfigLayers {
             daemon: None,
             mode: ConfigMode::Hub,
-            hub_fallback_reason: Some(
-                "daemon runtime mode returned no served configuration".to_string(),
-            ),
-        },
-        Err(error) => ConfigLayers {
-            daemon: None,
-            mode: ConfigMode::Hub,
-            hub_fallback_reason: Some(format!("daemon runtime configuration unavailable: {error}")),
+            daemon_fallback: true,
         },
     }
 }
@@ -84,9 +77,8 @@ fn layers_from_daemon_result(
 fn warn_for_unregistered_served_keys(served: &DaemonServedConfig) {
     for key in served.served_keys() {
         if !gobby_core::config::is_registered_runtime_key(key) {
-            log::warn!(
-                "daemon served configuration key {key:?} that this gcode binary's compiled \
-                 contract does not register; ignoring it — rebuild and reinstall gcode"
+            tracing::warn!(
+                "daemon served an unregistered configuration key; ignoring it — rebuild and reinstall gcode"
             );
         }
     }
@@ -139,8 +131,10 @@ impl ServiceSource {
             }
             ConfigMode::Hub => match capture_hub_snapshot(conn) {
                 Ok(snapshot) => {
-                    if let Some(reason) = &layers.hub_fallback_reason {
-                        log::warn!("{reason}; using PostgreSQL snapshot");
+                    if layers.daemon_fallback {
+                        tracing::warn!(
+                            "daemon runtime configuration unavailable; using PostgreSQL snapshot"
+                        );
                     }
                     let revision = snapshot.revision();
                     Ok((
@@ -149,9 +143,7 @@ impl ServiceSource {
                         HubConfigCaptureStatus::Complete,
                     ))
                 }
-                Err(error) => {
-                    capture_failure(error, layers.hub_fallback_reason.as_deref(), hub_capture)
-                }
+                Err(error) => capture_failure(error, layers.daemon_fallback, hub_capture),
             },
         }
     }
@@ -249,13 +241,13 @@ impl ServiceConfigSource for ServiceSource {
 
 fn capture_failure(
     error: anyhow::Error,
-    daemon_reason: Option<&str>,
+    daemon_fallback: bool,
     hub_capture: HubConfigCapture,
 ) -> anyhow::Result<(ServiceSource, Option<i64>, HubConfigCaptureStatus)> {
     if hub_capture == HubConfigCapture::Required {
         return Err(required_capture_error(error));
     }
-    warn_capture_failure(daemon_reason, &error);
+    warn_capture_failure(daemon_fallback, &error);
     Ok((
         ServiceSource::empty_daemon(),
         None,
@@ -263,22 +255,22 @@ fn capture_failure(
     ))
 }
 
-fn warn_capture_failure(daemon_reason: Option<&str>, error: &anyhow::Error) {
+fn warn_capture_failure(daemon_fallback: bool, error: &anyhow::Error) {
     if super::runtime_contract::hub_capture_permission_denied(error) {
-        log::warn!(
+        tracing::warn!(
             "runtime configuration is unavailable to this scoped database role; using \
              defaults/env/grant-backed config because scoped roles intentionally cannot read config_store \
              values or secret material directly"
         );
-    } else if let Some(reason) = daemon_reason {
-        log::warn!(
-            "{reason}; PostgreSQL runtime configuration capture also failed; using \
-             defaults/env/grant-backed config: {error:#}"
+    } else if daemon_fallback {
+        tracing::warn!(
+            "daemon runtime configuration unavailable; PostgreSQL runtime configuration capture also failed; using defaults/env/grant-backed config: {}",
+            gobby_core::postgres::error_class(error.as_ref())
         );
     } else {
-        log::warn!(
-            "PostgreSQL runtime configuration capture failed; using defaults/env/grant-backed config: \
-             {error:#}"
+        tracing::warn!(
+            "PostgreSQL runtime configuration capture failed; using defaults/env/grant-backed config: {}",
+            gobby_core::postgres::error_class(error.as_ref())
         );
     }
 }
@@ -441,7 +433,7 @@ mod tests {
         let layers = ConfigLayers {
             daemon: None,
             mode: ConfigMode::Hub,
-            hub_fallback_reason: Some("daemon runtime configuration unavailable".to_string()),
+            daemon_fallback: true,
         };
 
         let (source, revision, status) = ServiceSource::new(
@@ -469,7 +461,7 @@ mod tests {
 
         let (source, revision, status) = capture_failure(
             anyhow::anyhow!("connection refused"),
-            Some("daemon runtime configuration unavailable"),
+            true,
             HubConfigCapture::ImmediateBestEffort,
         )
         .expect("best-effort reads tolerate every runtime capture failure");
@@ -480,7 +472,7 @@ mod tests {
         let warnings = captured_warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("daemon runtime configuration unavailable"));
-        assert!(warnings[0].contains("connection refused"));
+        assert!(!warnings[0].contains("connection refused"));
         assert!(warnings[0].contains("defaults/env/grant-backed config"));
     }
 
@@ -500,7 +492,7 @@ mod tests {
                 "http://daemon-qdrant.example",
             )])),
             mode: ConfigMode::Daemon,
-            hub_fallback_reason: None,
+            daemon_fallback: false,
         };
 
         let (source, revision, status) = ServiceSource::new(
@@ -529,7 +521,7 @@ mod tests {
         let layers = ConfigLayers {
             daemon: None,
             mode: ConfigMode::Hub,
-            hub_fallback_reason: Some("daemon runtime configuration unavailable".to_string()),
+            daemon_fallback: true,
         };
 
         let error = match ServiceSource::new(&mut connection, &layers, HubConfigCapture::Required) {
@@ -694,10 +686,11 @@ mod tests {
         warn_for_unregistered_served_keys(&source);
         let warning = captured_warnings()
             .iter()
-            .find(|message| message.contains("contract.unknown.key"))
+            .find(|message| message.contains("unregistered configuration key"))
             .cloned()
-            .expect("stale-binary warning names the served key");
+            .expect("stale-binary warning reports an unregistered key");
         assert!(warning.contains("rebuild and reinstall gcode"));
+        assert!(!warning.contains("contract.unknown.key"));
         assert!(
             !warning.contains("served-value"),
             "warning must not leak the served value"
@@ -708,7 +701,7 @@ mod tests {
         assert!(
             captured_warnings()
                 .iter()
-                .all(|message| !message.contains("served configuration key"))
+                .all(|message| !message.contains("unregistered configuration key"))
         );
     }
 
@@ -739,10 +732,11 @@ mod tests {
 
         let warning = captured_warnings()
             .iter()
-            .find(|message| message.contains("contract.unknown.key"))
+            .find(|message| message.contains("unregistered configuration key"))
             .cloned()
             .expect("read_config_layers emits the stale-binary warning");
         assert!(warning.contains("rebuild and reinstall gcode"));
+        assert!(!warning.contains("contract.unknown.key"));
         assert!(!warning.contains("served-value"));
     }
 
