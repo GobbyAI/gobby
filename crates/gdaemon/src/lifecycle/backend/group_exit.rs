@@ -241,6 +241,7 @@ mod tests {
                 if info.si_code != 0 {
                     return Ok(info.si_code);
                 }
+                // test-quality: allow SLEEP_IN_TEST -- rate-limits the bounded WNOWAIT poll for a real stop event without consuming it
                 sleep(POLL).await;
             }
         })
