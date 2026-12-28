@@ -71,7 +71,7 @@ pub(crate) struct Rig {
     pub(super) providers: Arc<ProviderAdapters>,
     pub(super) pool: Arc<Pool>,
     pub(super) secrets: Arc<SecretStore>,
-    machine_id: Uuid,
+    pub(super) machine_id: Uuid,
     config: watch::Sender<ConfigEpoch>,
     home: tempfile::TempDir,
     _database: RunDatabase,
@@ -91,11 +91,12 @@ impl Rig {
         let home = tempfile::tempdir()?;
         private_dir(&home.path().join("comms_attachments"))?;
         let (config, receiver) = watch::channel(epoch(options.base_url.as_deref()));
+        let secrets = Arc::new(SecretStore::new(pool.clone(), home.path().to_owned()));
         let providers = Arc::new(
             ProviderAdapters::for_loopback(options.endpoints)
-                .map_err(|error| anyhow::anyhow!("loopback providers: {error}"))?,
+                .map_err(|error| anyhow::anyhow!("loopback providers: {error}"))?
+                .with_teams_storage(pool.clone(), secrets.clone()),
         );
-        let secrets = Arc::new(SecretStore::new(pool.clone(), home.path().to_owned()));
         let machine_id = Uuid::new_v4();
         let inputs = NativeCommsInputs {
             pool: pool.clone(),
@@ -137,7 +138,8 @@ impl Rig {
         endpoints: LoopbackEndpoints,
     ) -> Result<CommsActivation> {
         let adapters = ProviderAdapters::for_loopback(endpoints)
-            .map_err(|error| anyhow::anyhow!("loopback providers: {error}"))?;
+            .map_err(|error| anyhow::anyhow!("loopback providers: {error}"))?
+            .with_teams_storage(self.pool.clone(), self.secrets.clone());
         CommsActivation::compose(
             true,
             self.home.path(),

@@ -13,7 +13,7 @@ use crate::secrets::{SecretError, SecretStore};
 
 /// The encrypted value of `$1` for the nullable project `$2`: the project's own row
 /// first, else the global row. A null `$2` matches the global row alone.
-pub(crate) const SCOPED_READ: &str = "SELECT encrypted_value FROM secrets \
+pub(crate) const SCOPED_READ: &str = "SELECT encrypted_value, id, updated_at FROM secrets \
      WHERE name = $1 \
        AND project_id IN (COALESCE($2::uuid, '00000000-0000-0000-0000-000000000002'::uuid), \
                           '00000000-0000-0000-0000-000000000002'::uuid) \

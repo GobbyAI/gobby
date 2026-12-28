@@ -19,10 +19,12 @@ use axum::response::{IntoResponse, Json, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gobby_comms::adapter::{AdapterCall, AdapterError, OutboundMessage};
+use gobby_comms::channels::CommsChannels;
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::runtime::ActiveChannels;
 use gobby_comms::teams_webhook::TeamsKeySource;
 use gobby_comms::webhook_ingress::VERIFICATIONS_BUSY;
+use gobby_daemon::comms_activation::channel_owner::{NativeChannelParts, NativeChannels};
 use gobby_daemon::comms_activation::providers::{LiveTeamsKeys, LoopbackEndpoints, TeamsLoopback};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, Semaphore, watch};
@@ -583,6 +585,61 @@ async fn teams_route_is_refused_after_credential_rotation_without_fresh_proof() 
         .adapter;
     assert!(adapter.outbound(&reply()).await.is_err());
     assert_eq!(teams.sends(), 1);
+    runtime.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn teams_route_survives_renaming_but_not_reverting_a_credential_reference() -> Result<()> {
+    let teams = Teams::compose().await?;
+    let channel = verified_route_fixture(&teams).await?;
+    let runtime = teams.rig.activation.runtime();
+    let owner = NativeChannels::new(NativeChannelParts {
+        pool: teams.rig.pool.clone(),
+        machine_id: teams.rig.machine_id,
+        secrets: teams.rig.secrets.clone(),
+        runtime: runtime.clone(),
+    });
+    let (_keys, keys_address) = Fake::start(|_| json_reply(StatusCode::OK, key_set())).await?;
+    let router = teams.router_over(keys_address)?;
+    let answer = post_activity(&router, &channel.name, "establish-route").await?;
+    assert!(stored_one(&answer), "verified inbound: {answer:?}");
+
+    let renamed = "teams-renamed-route-persistence";
+    owner
+        .update(
+            channel.id,
+            serde_json::from_value(json!({ "name": renamed }))?,
+        )
+        .await?;
+    teams.egress(renamed).await?;
+    assert_eq!(teams.sends(), 1, "rename preserves the verified route");
+
+    let other_password = "TEAMS_FIXTURE_OTHER_PASSWORD";
+    teams
+        .rig
+        .seed_secret(other_password, "other-fixture-password")
+        .await?;
+    for reference in [other_password, PASSWORD_SECRET] {
+        owner
+            .update(
+                channel.id,
+                serde_json::from_value(json!({
+                    "config": { "app_password": format!("$secret:{reference}") },
+                }))?,
+            )
+            .await?;
+        assert!(matches!(
+            teams.egress(renamed).await,
+            Err(AdapterError::Config(reason)) if reason == "Teams conversation has no verified route"
+        ));
+    }
+    assert_eq!(teams.sends(), 1, "old proof cannot be revived");
+
+    let answer = post_activity(&router, renamed, "refresh-route").await?;
+    assert!(stored_one(&answer), "fresh verified inbound: {answer:?}");
+    teams.egress(renamed).await?;
+    assert_eq!(teams.sends(), 2);
     runtime.stop().await;
     Ok(())
 }
