@@ -110,7 +110,7 @@ pub fn claim(home: &Path) -> Result<HomeClaim, String> {
 struct RestoreInputs {
     files: File,
     files_sha256: String,
-    globals: ArtifactRecord,
+    globals: globals::PreparedGlobals,
     dump: ArtifactRecord,
 }
 
@@ -148,6 +148,7 @@ fn inputs(backup: &Path) -> Result<RestoreInputs, String> {
     files
         .rewind()
         .map_err(|_| "Hub files archive cannot be read")?;
+    let globals = globals::prepare(&backup.join(GLOBALS_PATH), &globals.sha256)?;
     Ok(RestoreInputs {
         files,
         files_sha256: sha256,
@@ -216,6 +217,7 @@ pub async fn restore(
     cancel: &CancelSignal,
 ) -> Result<RestoreReport, String> {
     let claim = claim(runner.home())?;
+    let runner = &PostgresBackup::new(claim.gobby_home().to_owned(), runner.environment().clone());
     let backup = request.backup.to_owned();
     let RestoreInputs {
         files,
@@ -225,10 +227,7 @@ pub async fn restore(
     } = tokio::task::spawn_blocking(move || inputs(&backup))
         .await
         .map_err(|_| "Unable to validate hub backup artifacts")??;
-    let target = runner
-        .explicit_target(&claim, request.database_url)
-        .await
-        .map_err(|_| "The explicit destination is not an admitted PostgreSQL target")?;
+    let target = runner.explicit_target(&claim, request.database_url).await?;
     let docker = runner.docker()?;
     prove_target(runner, database, &docker, &target, cancel).await?;
     let prepared = runner
@@ -243,8 +242,7 @@ pub async fn restore(
             },
             cancel,
         )
-        .await
-        .map_err(|_| "Unable to prepare the PostgreSQL restore archive")?;
+        .await?;
     if cancel.is_cancelled() {
         return Err("Hub backup restore was interrupted before any change".into());
     }
@@ -264,23 +262,36 @@ pub async fn restore(
     .await
     .map_err(|_| "Hub files restore stopped unexpectedly")?
     .map_err(|error| error.to_string())?;
-    globals::replay(
-        runner,
-        &target,
-        &request.backup.join(GLOBALS_PATH),
-        &globals.sha256,
-        cancel,
-    )
-    .await?;
+    const FILES: &str = "files_home restored";
+    const GLOBALS: &str = "files_home restored, globals replayed";
+    globals::apply(runner, &target, globals, cancel)
+        .await
+        .map_err(|error| incomplete(FILES, error))?;
+    if cancel.is_cancelled() {
+        return Err(incomplete(GLOBALS, "Restore was interrupted"));
+    }
     let restored = runner
         .apply_restore(database, &target, &docker, prepared, request.clean, cancel)
-        .await?;
+        .await
+        .map_err(|error| incomplete(GLOBALS, error))?;
     let drained_principals = database
         .drain_restored_principals(&target.database_url)
-        .await?;
+        .await
+        .map_err(|error| {
+            incomplete(
+                "files_home restored, globals replayed, dump restored",
+                error,
+            )
+        })?;
     drop(claim);
     Ok(RestoreReport {
         released_epoch: restored.released_epoch,
         drained_principals,
     })
+}
+
+fn incomplete(completed: &str, error: impl std::fmt::Display) -> String {
+    format!(
+        "{error}. Completed steps: {completed}. After resolving the error, run the restore again."
+    )
 }

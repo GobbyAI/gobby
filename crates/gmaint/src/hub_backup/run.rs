@@ -4,6 +4,7 @@ use std::{
     fs, io,
     io::{Read as _, Write as _},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
@@ -13,7 +14,7 @@ use rustix::fd::OwnedFd;
 use serde_json::{Map, Value, json};
 
 use super::integrity::{
-    PublishError, create_artifact, create_staging_directory, digest_reader, open_regular_binary,
+    PublishError, StagingBackup, create_artifact, digest_reader, open_regular_binary,
     publish_with_parent_sync, verify_artifacts,
 };
 use super::manifest::{
@@ -45,6 +46,7 @@ pub struct RunRequest<'a> {
     pub falkordb_container: &'a str,
     pub falkordb_save_limit: Duration,
     pub volumes: &'a [&'a str],
+    pub volume_containers: &'a [&'a str],
     pub images: VerificationImages<'a>,
 }
 
@@ -55,12 +57,14 @@ pub async fn run(
     cancel: &CancelSignal,
 ) -> Result<HubBackupManifest, String> {
     let claim = claim(runner.home())?;
+    let runner = &PostgresBackup::new(claim.gobby_home().to_owned(), runner.environment().clone());
     let target = runner.target_with_claim(&claim).await?;
     let docker = runner.docker()?;
     prove_target(runner, &HubDatabase, &docker, &target, cancel).await?;
-    let staging = create_staging_directory(request.output).map_err(publication_error)?;
+    let stage_owner = Arc::new(StagingBackup::create(request.output).map_err(publication_error)?);
+    let staging = stage_owner.path();
     let environment = runner.environment();
-    let mut postgres = postgres::capture(runner, &target, &staging, cancel).await?;
+    let mut postgres = postgres::capture(runner, &target, staging, cancel).await?;
     // Capture drains ended managed roles before dumping. Probe the same cold state.
     let source = postgres::inventory(&target.database_url).await?;
     postgres
@@ -70,41 +74,46 @@ pub async fn run(
     let (qdrant_artifacts, qdrant_details) = qdrant::capture(
         request.qdrant_url,
         request.qdrant_api_key,
-        &staging,
+        staging,
         request.qdrant_options,
         cancel,
     )
     .await
-    .map_err(|_| "Unable to capture Qdrant")?;
+    .map_err(|error| format!("Unable to capture Qdrant: {error}"))?;
     let (falkor_artifacts, falkor_details) = falkordb::capture(
         &docker,
         environment,
-        &staging,
+        staging,
         request.falkordb_container,
         request.falkordb_save_limit,
         cancel,
     )
     .await
-    .map_err(|_| "Unable to capture FalkorDB")?;
-    let (volume_artifacts, volume_details) = volumes::capture(
+    .map_err(|error| format!("Unable to capture FalkorDB: {error}"))?;
+    let (volume_artifacts, volume_details) = volumes::capture_cold(
         &docker,
         environment,
-        &staging,
+        staging,
         request.volumes,
         request.images.volumes,
+        volumes::VolumeServices {
+            home: claim.gobby_home(),
+            containers: request.volume_containers,
+        },
         cancel,
     )
     .await
-    .map_err(|_| "Unable to archive hub volumes")?;
+    .map_err(|error| format!("Unable to archive hub volumes: {error}"))?;
 
     let files_home = request.files_home.to_owned();
-    let stage = staging.clone();
+    let stage = Arc::clone(&stage_owner);
     let (claim, (files_artifact, files_store), ancillary) =
         tokio::task::spawn_blocking(move || {
-            let files = archive_hub_files(&claim, &files_home, &stage)?;
+            let files = archive_hub_files(&claim, &files_home, stage.path())?;
             let mut ancillary =
-                postgres::archive_allow_audit_logs(&claim.gobby_home().join("logs"), &stage)?;
-            ancillary.extend(archive_machine_identity(&claim, &stage).map_err(publication_error)?);
+                postgres::archive_allow_audit_logs(&claim.gobby_home().join("logs"), stage.path())?;
+            ancillary
+                .extend(archive_machine_identity(&claim, stage.path()).map_err(publication_error)?);
             Ok::<_, String>((claim, files, ancillary))
         })
         .await
@@ -154,7 +163,7 @@ pub async fn run(
         let context = VerifyContext {
             docker: &docker,
             environment,
-            root: &staging,
+            root: staging,
             image,
             cancel,
         };
@@ -175,10 +184,13 @@ pub async fn run(
             }
         }
         if cancel.is_cancelled() {
-            break;
+            return Err("Hub backup was interrupted before publication".into());
         }
     }
-    finish_backup(&claim, &staging, request.output, &manifest)?;
+    if cancel.is_cancelled() {
+        return Err("Hub backup was interrupted before publication".into());
+    }
+    finish_backup(&claim, staging, request.output, &manifest)?;
     Ok(manifest)
 }
 
@@ -343,7 +355,7 @@ fn finish_backup_with_parent_sync(
 }
 
 fn publication_error(error: io::Error) -> String {
-    format!("Hub backup could not be written: {}", error.kind())
+    format!("Hub backup could not be written: {error}")
 }
 
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]

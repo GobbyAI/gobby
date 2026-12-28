@@ -326,6 +326,9 @@ impl PostgresBackup {
                 cancel,
             )
             .await?;
+        if cancel.is_cancelled() {
+            return Err("PostgreSQL restore was interrupted before any change".into());
+        }
         self.apply_restore(database, &target, &docker, prepared, options.clean, cancel)
             .await
     }
@@ -404,10 +407,6 @@ impl PostgresBackup {
         clean: bool,
         cancel: &CancelSignal,
     ) -> Result<Restored, String> {
-        if cancel.is_cancelled() {
-            return Err("PostgreSQL restore was interrupted before any change".into());
-        }
-
         let incomplete = |text: String| {
             format!(
                 "{text}. The target database is incomplete: run the restore again with --clean."

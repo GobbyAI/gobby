@@ -6,15 +6,18 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::{fs, io, path::Path, time::Duration};
 
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::integrity::{file_digest, open_exclusive_binary, open_regular_binary};
 use super::inventory::{archive_inventory, tar_stream_inventory};
 use super::manifest::ArtifactRecord;
 use crate::services::docker_guard::{Docker, DockerError, Invocation, Output};
+use crate::services::lock;
 
 const ARCHIVE_LIMIT: Duration = Duration::from_secs(3600);
 const CONTROL_LIMIT: Duration = Duration::from_secs(15);
+const RESTART_LIMIT: Duration = Duration::from_secs(90);
 #[cfg(unix)]
 const BYTES_LIMIT: u64 = 32 * 1024 * 1024 * 1024;
 #[cfg(unix)]
@@ -34,22 +37,7 @@ pub async fn capture(
     image: &str,
     cancel: &CancelSignal,
 ) -> io::Result<(Vec<ArtifactRecord>, Map<String, Value>)> {
-    if !image
-        .strip_prefix("sha256:")
-        .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return Err(invalid("volume capture requires a local Docker image ID"));
-    }
-    for (index, volume) in volumes.iter().enumerate() {
-        if !volume.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-            || !volume
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
-            || volumes[..index].contains(volume)
-        {
-            return Err(invalid("invalid or duplicate Docker volume name"));
-        }
-    }
+    validate_inputs(volumes, image)?;
     let capture = Capture {
         docker,
         environment,
@@ -71,6 +59,263 @@ pub async fn capture(
             ("source_inventories".into(), Value::Object(inventories)),
         ]),
     ))
+}
+
+fn validate_inputs(volumes: &[&str], image: &str) -> io::Result<()> {
+    if !image
+        .strip_prefix("sha256:")
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(invalid("volume capture requires a local Docker image ID"));
+    }
+    for (index, volume) in volumes.iter().enumerate() {
+        if !volume.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            || !volume
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
+            || volumes[..index].contains(volume)
+        {
+            return Err(invalid("invalid or duplicate Docker volume name"));
+        }
+    }
+    Ok(())
+}
+
+/// The caller's admitted, full Docker IDs for the managed hub services.
+pub struct VolumeServices<'a> {
+    pub home: &'a Path,
+    pub containers: &'a [&'a str],
+}
+
+/// Archives volumes while their services are cold, then restores the prior running set.
+pub async fn capture_cold(
+    docker: &Docker,
+    environment: &ProviderEnvironment,
+    root: &Path,
+    volumes: &[&str],
+    image: &str,
+    services: VolumeServices<'_>,
+    cancel: &CancelSignal,
+) -> io::Result<(Vec<ArtifactRecord>, Map<String, Value>)> {
+    validate_inputs(volumes, image)?;
+    if volumes.is_empty() {
+        return capture(docker, environment, root, volumes, image, cancel).await;
+    }
+    if services.containers.is_empty() {
+        return Err(invalid(
+            "cold volume capture requires admitted managed services",
+        ));
+    }
+    for (index, id) in services.containers.iter().enumerate() {
+        if id.len() != 64
+            || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || services.containers[..index].contains(id)
+        {
+            return Err(invalid("invalid or duplicate managed container ID"));
+        }
+    }
+
+    let control = ServiceControl {
+        docker,
+        environment,
+        home: services.home,
+    };
+    let lock = lock::acquire(
+        services.home,
+        "cold hub volume backup",
+        CONTROL_LIMIT,
+        cancel,
+    )
+    .await
+    .map_err(io::Error::other)?;
+    let mut running = Vec::new();
+    for &id in services.containers {
+        if control.state(id, cancel).await?.running {
+            running.push(id);
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(interrupted());
+    }
+    let mut restart = RestoreServices {
+        control: &control,
+        running: &running,
+        lock: Some(lock),
+    };
+    let archived = async {
+        if !running.is_empty() {
+            control.action("stop", &running, cancel).await?;
+        }
+        for id in services.containers {
+            if control.state(id, cancel).await?.running {
+                return Err(io::Error::other(
+                    "managed container still running after stop",
+                ));
+            }
+        }
+        for volume in volumes {
+            let filter = format!("volume={volume}");
+            let mounts = control
+                .run(
+                    &["ps", "--no-trunc", "--quiet", "--filter", &filter],
+                    cancel,
+                )
+                .await?;
+            if !mounts.trim_ascii().is_empty() {
+                return Err(io::Error::other(
+                    "a running container still mounts a backup volume",
+                ));
+            }
+        }
+        capture(docker, environment, root, volumes, image, cancel).await
+    }
+    .await;
+
+    match (archived, restart.finish().await) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(restart)) => Err(io::Error::other(format!(
+            "Service restart failed: {restart}"
+        ))),
+        (Err(archive), Err(restart)) => Err(io::Error::other(format!(
+            "Volume archive failed: {archive}. Service restart also failed: {restart}"
+        ))),
+    }
+}
+
+struct RestoreServices<'a> {
+    control: &'a ServiceControl<'a>,
+    running: &'a [&'a str],
+    lock: Option<lock::ServicesLock>,
+}
+
+impl RestoreServices<'_> {
+    async fn finish(&mut self) -> io::Result<()> {
+        let result = self.control.restart(self.running).await;
+        self.lock = None;
+        result
+    }
+}
+
+impl Drop for RestoreServices<'_> {
+    fn drop(&mut self) {
+        let Some(lock) = self.lock.take() else { return };
+        if self.running.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let docker = self.control.docker.clone();
+        let environment = self.control.environment.clone();
+        let home = self.control.home.to_owned();
+        let ids: Vec<_> = self.running.iter().map(|id| (*id).to_owned()).collect();
+        // Keep the service lock until the compensating restart finishes.
+        drop(runtime.spawn(async move {
+            let _lock = lock;
+            let control = ServiceControl {
+                docker: &docker,
+                environment: &environment,
+                home: &home,
+            };
+            let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+            if let Err(error) = control.restart(&ids).await {
+                eprintln!("Hub backup service restart after abandonment failed: {error}");
+            }
+        }));
+    }
+}
+
+struct ServiceControl<'a> {
+    docker: &'a Docker,
+    environment: &'a ProviderEnvironment,
+    home: &'a Path,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerState {
+    running: bool,
+    health: Option<ContainerHealth>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerHealth {
+    status: String,
+}
+
+impl ServiceControl<'_> {
+    async fn run(&self, args: &[&str], cancel: &CancelSignal) -> io::Result<Vec<u8>> {
+        let output = self
+            .docker
+            .run(Invocation {
+                context: "hub backup volume service control",
+                args: args.iter().map(OsString::from).collect(),
+                directory: self.home,
+                environment: self.environment,
+                overlay: ProviderEnvironment::default(),
+                limit: CONTROL_LIMIT,
+                cancel,
+            })
+            .await
+            .map_err(docker_error)?;
+        if output.code != 0 || output.stdout_cut {
+            return Err(io::Error::other(format!(
+                "Docker {} returned incomplete or unsuccessful output (exit {})",
+                args[0], output.code
+            )));
+        }
+        Ok(output.stdout)
+    }
+
+    async fn state(&self, id: &str, cancel: &CancelSignal) -> io::Result<ContainerState> {
+        let output = self
+            .run(&["inspect", "--format", "{{json .State}}", id], cancel)
+            .await?;
+        serde_json::from_slice(&output).map_err(|_| invalid("invalid managed container state"))
+    }
+
+    async fn action(&self, action: &str, ids: &[&str], cancel: &CancelSignal) -> io::Result<()> {
+        let args: Vec<_> = std::iter::once(action).chain(ids.iter().copied()).collect();
+        self.run(&args, cancel).await.map(drop)
+    }
+
+    async fn restart(&self, ids: &[&str]) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let cancel = CancelSignal::new();
+        let mut failed = Vec::new();
+        for id in ids {
+            if let Err(error) = self.action("start", &[*id], &cancel).await {
+                failed.push(error.to_string());
+            }
+        }
+        if !failed.is_empty() {
+            return Err(io::Error::other(failed.join(". ")));
+        }
+        tokio::time::timeout(RESTART_LIMIT, async {
+            loop {
+                let mut healthy = true;
+                for id in ids {
+                    let state = self.state(id, &cancel).await?;
+                    healthy &= state.running
+                        && state.health.is_none_or(|health| health.status == "healthy");
+                }
+                if healthy {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "managed containers did not become healthy",
+            )
+        })?
+    }
 }
 
 struct Capture<'a> {

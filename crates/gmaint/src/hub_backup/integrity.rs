@@ -235,32 +235,119 @@ fn private_staging(directory: &OwnedFd) -> io::Result<fs::Stat> {
 pub fn create_staging_directory(final_root: &Path) -> io::Result<PathBuf> {
     #[cfg(unix)]
     {
-        let final_root = std::path::absolute(final_root)?;
-        let (parent, name) = parent_and_name(&final_root)?;
-        let fd = open_backup_parent(parent, true)?;
-        match fs::statat(&fd, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "backup output exists",
-                ));
-            }
-        }
-        let mut staging = std::ffi::OsString::from(".");
-        staging.push(name);
-        staging.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
-        fs::mkdirat(&fd, &staging, Mode::RWXU)?;
-        let directory = fs::openat(&fd, &staging, DIR_FLAGS, Mode::empty())?;
-        fs::fchmod(&directory, Mode::RWXU)?;
-        Ok(parent.join(staging))
+        Ok(create_staging(final_root)?.0)
     }
     #[cfg(not(unix))]
     {
         let _ = final_root;
         Err(unsupported())
     }
+}
+
+#[cfg(unix)]
+fn create_staging(final_root: &Path) -> io::Result<(PathBuf, OwnedFd, OwnedFd)> {
+    let final_root = std::path::absolute(final_root)?;
+    let (parent, name) = parent_and_name(&final_root)?;
+    let fd = open_backup_parent(parent, true)?;
+    match fs::statat(&fd, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "backup output exists",
+            ));
+        }
+    }
+    let mut staging = std::ffi::OsString::from(".");
+    staging.push(name);
+    staging.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    fs::mkdirat(&fd, &staging, Mode::RWXU)?;
+    let opened = fs::openat(&fd, &staging, DIR_FLAGS, Mode::empty()).and_then(|directory| {
+        fs::fchmod(&directory, Mode::RWXU)?;
+        Ok(directory)
+    });
+    match opened {
+        Ok(directory) => Ok((parent.join(staging), fd, directory)),
+        Err(error) => {
+            let _ = fs::unlinkat(&fd, &staging, fs::AtFlags::REMOVEDIR);
+            Err(error.into())
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(super) struct StagingBackup {
+    path: PathBuf,
+    parent: OwnedFd,
+    directory: OwnedFd,
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+impl StagingBackup {
+    pub(super) fn create(output: &Path) -> io::Result<Self> {
+        let (path, parent, directory) = create_staging(output)?;
+        Ok(Self {
+            path,
+            parent,
+            directory,
+        })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+impl Drop for StagingBackup {
+    fn drop(&mut self) {
+        if let Some(name) = self.path.file_name()
+            && let Err(error) = remove_held_directory(&self.parent, name, &self.directory)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("Hub backup staging cleanup failed: {error}");
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn remove_held_directory(
+    parent: &OwnedFd,
+    name: &std::ffi::OsStr,
+    dir: &OwnedFd,
+) -> io::Result<()> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let held = fs::fstat(dir)?;
+    let named = || fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW);
+    if !same_object(&held, &named()?) {
+        return Ok(());
+    }
+    for entry in fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        let child = OsStr::from_bytes(entry.file_name().to_bytes());
+        if child == "." || child == ".." {
+            continue;
+        }
+        match fs::openat(dir, child, DIR_FLAGS, Mode::empty()) {
+            Ok(subdir) if fs::fstat(&subdir)?.st_dev == held.st_dev => {
+                remove_held_directory(dir, child, &subdir)?;
+            }
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "backup staging contains a mounted directory",
+                ));
+            }
+            Err(Errno::NOTDIR | Errno::LOOP) => fs::unlinkat(dir, child, fs::AtFlags::empty())?,
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if same_object(&held, &named()?) {
+        fs::unlinkat(parent, name, fs::AtFlags::REMOVEDIR)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

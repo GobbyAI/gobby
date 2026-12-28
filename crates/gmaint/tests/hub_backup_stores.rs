@@ -1032,6 +1032,7 @@ async fn cold_volume_capture_restarts_services_even_on_failure()
         ("", b"before".as_slice()),
         ("archive-fails", b"after".as_slice()),
         ("foreign-mount", b"before".as_slice()),
+        ("restart-fails", b"before".as_slice()),
         ("restart-fails", b"after".as_slice()),
     ] {
         let root = tempdir()?;
@@ -1064,7 +1065,7 @@ async fn cold_volume_capture_restarts_services_even_on_failure()
             if fault == "foreign-mount" {
                 assert!(error.contains("running container"), "{error}");
             } else {
-                assert!(error.contains("inventory"), "{error}");
+                assert_eq!(error.contains("inventory"), payload == b"after", "{error}");
             }
             if fault == "restart-fails" {
                 assert!(error.contains("restart"), "{error}");
