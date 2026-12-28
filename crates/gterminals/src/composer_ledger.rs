@@ -224,6 +224,14 @@ impl ComposerLedger {
         }
     }
 
+    /// Read a known composer once the host input subscription is reconciled.
+    pub fn tracked_read_for_delivery(&self, terminal_id: &str) -> Option<ComposerRead> {
+        if !matches!(self.subscription, Subscription::Live) {
+            return None;
+        }
+        self.terminals.get(terminal_id).map(Entry::read)
+    }
+
     /// Compare this before each clear step and settlement. Daemon erase steps
     /// intentionally invalidate pending text without freeing the original hold.
     pub fn held_lineage(&self, terminal_id: &str) -> Option<HeldLineage> {
