@@ -186,6 +186,18 @@ fn refuse_link(files: &FilesHome, member: &Member) -> Result<(), FilesArchiveErr
     }
 }
 
+/// Checks the archive's member graph and digest without restoring files.
+pub(crate) fn verify_archive(
+    mut archive: impl Read + Seek,
+    expected_sha256: &str,
+) -> Result<usize, FilesArchiveError> {
+    let (members, sha256) = checked_members(&mut archive, "")?;
+    if sha256 != expected_sha256 {
+        return Err(FilesArchiveError::Hash);
+    }
+    Ok(members.len())
+}
+
 /// Every member below `prefix`, once all of them are known to be safe, and the SHA-256 of the whole
 /// archive. Both come from one pass, so they describe the same bytes.
 fn checked_members(
